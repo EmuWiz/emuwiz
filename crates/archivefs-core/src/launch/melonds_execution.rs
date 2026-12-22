@@ -313,11 +313,13 @@ mod tests {
         let roots = MelonDsProfileDiscoveryRoots {
             home: dir.path().to_path_buf(),
             xdg_config_home: dir.path().join("unused"),
+            xdg_data_home: dir.path().join(".local/share"),
             explicit_configuration_roots: vec![config_dir],
             portable_configuration_roots: vec![],
             explicit_executables: vec![executable_path.clone()],
             known_version_outputs: BTreeMap::new(),
             appimage_directory: None,
+            path_override: None,
         };
         let profile = &discover_melonds_profiles(&roots).profiles[0];
         let content_identity =
@@ -369,11 +371,13 @@ mod tests {
         let roots = MelonDsProfileDiscoveryRoots {
             home: dir.path().to_path_buf(),
             xdg_config_home: dir.path().join("unused"),
+            xdg_data_home: dir.path().join(".local/share"),
             explicit_configuration_roots: vec![config_dir],
             portable_configuration_roots: vec![],
             explicit_executables: vec![executable.clone()],
             known_version_outputs: BTreeMap::new(),
             appimage_directory: None,
+            path_override: None,
         };
         let profile = &discover_melonds_profiles(&roots).profiles[0];
         let capture = |p: &Path| CapturedFileIdentity::capture(&fs::symlink_metadata(p).unwrap());

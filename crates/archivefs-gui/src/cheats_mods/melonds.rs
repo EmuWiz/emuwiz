@@ -1,4 +1,5 @@
 //! Standalone native melonDS local-file journey; no emulator/config selection writes.
+use crate::emulator_setup::play_copy::{self, PlayCopy, SameCopy};
 use crate::*;
 use archivefs_core::patch_manager::*;
 use std::path::{Path, PathBuf};
@@ -59,9 +60,45 @@ struct Loaded {
     source_sha256: String,
     file: MelonDsInstallSource,
     profile: MelonDsProfile,
+    /// The melonDS Play used when the file was chosen; the install is
+    /// written only while Play still uses it.
+    planned: SameCopy,
+}
+/// Where melonDS cheats may go: the melonDS Play uses, or why there is none.
+enum CheatTarget {
+    Copy(Box<MelonDsProfile>, SameCopy),
+    Unanswered(PlayCopy<()>),
+}
+/// The melonDS Play uses, when the installer supports it (the ordinary
+/// native settings folder). A Flatpak or other copy is refused with its
+/// folder named, so the cheats never go into a copy Play does not start.
+fn cheat_target(now: PlayCopy<MelonDsProfile>) -> Result<CheatTarget, String> {
+    match now {
+        PlayCopy::Exact(profile, copy)
+            if profile.installation_type == MelonDsInstallationType::Native =>
+        {
+            Ok(CheatTarget::Copy(Box::new(profile), copy))
+        }
+        PlayCopy::Exact(profile, _) => Err(format!(
+            "Play uses the melonDS in {}. Cheats can be added only to the ordinary native melonDS, so nothing was changed. To add cheats, choose the native melonDS in Emulator Setup.",
+            profile.configuration_path.display()
+        )),
+        other => Ok(CheatTarget::Unanswered(other.without_profile())),
+    }
+}
+/// Which melonDS Play uses, asked on a worker.
+#[cfg(not(test))]
+fn play_copy_now() -> PlayCopy<MelonDsProfile> {
+    play_copy::melonds_play_copy_now()
+}
+/// Tests have no config isolation, so Play's own lookup is never asked;
+/// they drive [`cheat_target`] and [`install_if_still_the_copy`] directly.
+#[cfg(test)]
+fn play_copy_now() -> PlayCopy<MelonDsProfile> {
+    PlayCopy::NotFound
 }
 enum Message {
-    Loaded(Loaded),
+    Loaded(Box<Loaded>),
     Preview(Box<MelonDsInstallPreview>),
     Applied(Box<SharedApplyResult>),
     History(
@@ -70,6 +107,8 @@ enum Message {
     ),
     UndoPreview(SharedRollbackPreview),
     Undone(SharedRollbackResult),
+    /// No single melonDS Play uses: nothing is loaded or written.
+    Unanswered(PlayCopy<()>),
 }
 #[derive(Default)]
 pub(crate) struct MelonDsPageState {
@@ -88,6 +127,8 @@ pub(crate) struct MelonDsPageState {
     outcome: Option<String>,
     failure: Option<String>,
     identity_key: Option<String>,
+    /// Why no melonDS can take cheats now (Play's answer was not one copy).
+    play: Option<PlayCopy<()>>,
 }
 impl MelonDsPageState {
     /// A task running until the returned sender is dropped.
@@ -140,11 +181,19 @@ impl MelonDsPageState {
             Err(e) => {
                 self.failure = Some(e);
                 self.outcome = None;
+                self.play = None;
+            }
+            Ok(Message::Unanswered(answer)) => {
+                self.play = Some(answer);
+                self.loaded = None;
+                self.preview = None;
+                self.outcome = None;
             }
             Ok(Message::Loaded(l)) => {
+                self.play = None;
                 self.selected = vec![false; l.file.entries.len()];
                 self.enabled = vec![false; l.file.entries.len()];
-                self.loaded = Some(l);
+                self.loaded = Some(*l);
                 self.preview = None;
                 self.outcome = None;
             }
@@ -205,6 +254,17 @@ fn timestamp() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+/// Right before writing: only while Play still uses the melonDS the
+/// preview was made for; otherwise nothing is written.
+fn install_if_still_the_copy(
+    p: &MelonDsInstallPreview,
+    env: &Environment,
+    planned: &SameCopy,
+    now: &PlayCopy<MelonDsProfile>,
+) -> Result<SharedApplyResult, String> {
+    play_copy::still_the_copy("melonDS", planned, now)?;
+    apply_preview(p, env)
+}
 fn apply_preview(
     p: &MelonDsInstallPreview,
     env: &Environment,
@@ -230,8 +290,10 @@ fn apply_preview(
         },
     )
 }
-pub(crate) fn show(ui: &mut egui::Ui, state: &mut MelonDsPageState, rom: &Path) {
+/// Returns whether the player asked to open Emulator Setup.
+pub(crate) fn show(ui: &mut egui::Ui, state: &mut MelonDsPageState, rom: &Path) -> bool {
     use crate::widgets;
+    let mut open_setup = false;
     state.poll();
     let identity_hash: Result<String, String> = if state.expected.trim().len() == 64
         && state.expected.trim().bytes().all(|b| b.is_ascii_hexdigit())
@@ -258,7 +320,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut MelonDsPageState, rom: &Path) 
     ui.label("Backend: native format inspection available. Preview: compares your source declaration to the selected DS file SHA-256. Installation: requires the supported subset and an exact confirmed Preview. In-game effectiveness: unverified.");
     ui.label("Only one native entry with aligned DS main-RAM direct writes is installable per new MCH file. Conditional/opaque operations, multi-entry installs, existing destinations and guessed paths are unavailable. usrcheat.dat import stays in melonDS; EmuWiz does not install it.");
     ui.label("Choose the local MCH source from a dedicated folder, such as Downloads, that does not contain EmuWiz's History or backups.");
-    ui.label("This does not change Launch selection. Installation requires the official melonDS 1.1 Ubuntu x86-64 binary and ordinary XDG melonDS.toml profile, using existing AUTO/remembered profile selection. Unknown builds, AppImage, Flatpak, portable, DSi and multi-instance profiles are unavailable.");
+    ui.label("Cheats go only into the melonDS Play uses (chosen in Emulator Setup); this does not change that choice. Installation requires the official melonDS 1.1 Ubuntu x86-64 binary and ordinary XDG melonDS.toml profile. Unknown builds, AppImage, Flatpak, portable, DSi and multi-instance profiles are unavailable.");
     if let Err(e) = &identity_hash {
         ui.colored_label(egui::Color32::YELLOW, e);
     }
@@ -268,18 +330,24 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut MelonDsPageState, rom: &Path) 
         .clicked()
     {
         state.spawn(ui.ctx(), false, || {
+            // The melonDS Play uses, never a separate scan's pick.
+            let (profile, planned) = match cheat_target(play_copy_now())? {
+                CheatTarget::Copy(profile, planned) => (*profile, planned),
+                CheatTarget::Unanswered(answer) => return Ok(Message::Unanswered(answer)),
+            };
             let source = pick_source()?;
-            let env = environment()?;
-            let remembered = env.remembered()?;
-            let profile = select_melonds_cheat_profile(&env.roots, remembered.as_deref())?;
             let (file, source_sha256) = inspect_melonds_local_cheats(&source)?;
-            Ok(Message::Loaded(Loaded {
+            Ok(Message::Loaded(Box::new(Loaded {
                 source,
                 source_sha256,
                 file,
                 profile,
-            }))
+                planned,
+            })))
         });
+    }
+    if let Some(answer) = &state.play {
+        open_setup |= play_copy::show_unanswered(ui, "melonDS", answer);
     }
     let mut edit = false;
     ui.add_enabled_ui(idle, |ui| {
@@ -410,8 +478,11 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut MelonDsPageState, rom: &Path) 
             .clicked()
         {
             let p = p.clone();
+            let planned = state.loaded.as_ref().map(|l| l.planned.clone());
             state.spawn(ui.ctx(), true, move || {
-                apply_preview(&p, &environment()?).map(|r| Message::Applied(Box::new(r)))
+                let planned = planned.ok_or_else(|| play_copy::changed_sentence("melonDS"))?;
+                install_if_still_the_copy(&p, &environment()?, &planned, &play_copy_now())
+                    .map(|r| Message::Applied(Box::new(r)))
             });
         }
     }
@@ -575,6 +646,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &mut MelonDsPageState, rom: &Path) 
             });
         }
     }
+    open_setup
 }
 
 #[cfg(test)]

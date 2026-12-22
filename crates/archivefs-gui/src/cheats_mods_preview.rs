@@ -2074,11 +2074,13 @@ pub(crate) fn show_cheats_mods_page(
             CheatEmulatorAdapter::Unsupported
                 if crate::cheats_mods::melonds::is_melonds_route(workflow) =>
             {
-                crate::cheats_mods::melonds::show(
+                if crate::cheats_mods::melonds::show(
                     ui,
                     &mut workflow.melonds,
                     &workflow.archive_path,
-                );
+                ) {
+                    action = Some(CheatWorkflowAction::OpenEmulatorSetup);
+                }
             }
             CheatEmulatorAdapter::Unsupported if crate::cheats_mods::ppsspp::is_route(workflow) => {
                 let identity = crate::ready_game_identity(workflow).cloned();

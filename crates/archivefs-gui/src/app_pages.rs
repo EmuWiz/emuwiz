@@ -1361,6 +1361,9 @@ pub(crate) fn show_pages(
                         app.shared_history = SharedHistoryState::NotLoaded;
                         app.view = MainView::HistoryLogs;
                     }
+                    Some(CheatWorkflowAction::OpenEmulatorSetup) => {
+                        app.navigate_to_main_view(MainView::EmulatorSetup);
+                    }
                     None => {}
                 }
                 let picker_action = app.cheat_archive_picker.as_mut().and_then(|picker| {

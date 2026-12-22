@@ -18,13 +18,14 @@ use archivefs_core::emulator_install_choice::{self, Choice, ChosenCopyProblem};
 use archivefs_core::launch::installation::LaunchInstallation;
 use archivefs_core::launch::rpcs3_installed::{Rpcs3HddLocation, rpcs3_dev_hdd0_location};
 use archivefs_core::patch_manager::{
-    CemuLaunchBlockerKind, CemuProfile, CemuProfileDiscoveryRoots, Pcsx2LaunchBlockerKind,
-    Pcsx2Profile, Pcsx2ProfileDiscoveryRoots, PpssppLaunchBlockerKind, PpssppProfile,
+    CemuLaunchBlockerKind, CemuProfile, CemuProfileDiscoveryRoots, MelonDsLaunchBlockerKind,
+    MelonDsProfile, MelonDsProfileDiscoveryRoots, Pcsx2LaunchBlockerKind, Pcsx2Profile,
+    Pcsx2ProfileDiscoveryRoots, PpssppLaunchBlockerKind, PpssppProfile,
     PpssppProfileDiscoveryRoots, Rpcs3LaunchBlockerKind, Rpcs3Profile, Rpcs3ProfileDiscoveryRoots,
-    discover_cemu_profiles, discover_pcsx2_profiles, discover_ppsspp_profiles,
-    discover_rpcs3_profiles, resolve_cemu_native_launch_binding,
-    resolve_pcsx2_native_launch_binding, resolve_ppsspp_native_launch_binding,
-    resolve_rpcs3_native_launch_binding,
+    discover_cemu_profiles, discover_melonds_profiles, discover_pcsx2_profiles,
+    discover_ppsspp_profiles, discover_rpcs3_profiles, resolve_cemu_native_launch_binding,
+    resolve_melonds_native_launch_binding, resolve_pcsx2_native_launch_binding,
+    resolve_ppsspp_native_launch_binding, resolve_rpcs3_native_launch_binding,
 };
 
 use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
@@ -490,6 +491,13 @@ pub(crate) fn rpcs3_play_roots(
     Some(roots)
 }
 
+/// melonDS's roots as Play's readiness and launch context build them (the
+/// one builder both call). Play adds no managed AppImages or Setup override
+/// for melonDS; the saved choice is applied by its finder.
+pub(crate) fn melonds_play_roots() -> Option<MelonDsProfileDiscoveryRoots> {
+    MelonDsProfileDiscoveryRoots::from_environment().ok()
+}
+
 // ---------------------------------------------------------------------
 // Per emulator
 // ---------------------------------------------------------------------
@@ -608,6 +616,44 @@ pub(crate) fn cemu_play_copy(
         )
         .collect();
     decide_bound(answers, saved)
+}
+
+/// melonDS, with Play's own binding (`resolve_melonds_native_launch_binding`,
+/// which readiness uses to mark a profile Play may start).
+pub(crate) fn melonds_play_copy(
+    roots: &MelonDsProfileDiscoveryRoots,
+    saved: &SavedChoice,
+) -> PlayCopy<MelonDsProfile> {
+    let answers = discover_melonds_profiles(roots)
+        .profiles
+        .into_iter()
+        .map(
+            |profile| match resolve_melonds_native_launch_binding(&profile) {
+                Ok(binding) => Bound::One(Candidate {
+                    folder: profile.configuration_path.clone(),
+                    program: binding.executable,
+                    launch: binding.installation,
+                    profile,
+                }),
+                Err(blocker) if blocker.kind == MelonDsLaunchBlockerKind::AmbiguousExecutable => {
+                    Bound::Ambiguous
+                }
+                Err(_) => Bound::Unusable,
+            },
+        )
+        .collect();
+    decide_bound(answers, saved)
+}
+
+/// The melonDS Play uses now. Production only (tests never read the
+/// player's choices, so their builds do not call it).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn melonds_play_copy_now() -> PlayCopy<MelonDsProfile> {
+    let saved = SavedChoice::current("melonds");
+    match melonds_play_roots() {
+        Some(roots) => melonds_play_copy(&roots, &saved),
+        None => decide(Vec::new(), 0, &saved),
+    }
 }
 
 /// The PCSX2 Play uses now. Production only.

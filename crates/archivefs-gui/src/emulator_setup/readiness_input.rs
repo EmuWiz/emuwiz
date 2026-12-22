@@ -1772,9 +1772,7 @@ impl ReadinessSources<'_> {
                 }
             }));
         }
-        if let Ok(roots) =
-            archivefs_core::patch_manager::MelonDsProfileDiscoveryRoots::from_environment()
-        {
+        if let Some(roots) = crate::emulator_setup::play_copy::melonds_play_roots() {
             let discovery = archivefs_core::patch_manager::discover_melonds_profiles(&roots);
             standalone_profiles.extend(discovery.profiles.iter().map(|profile| {
                 archivefs_core::launch::StandaloneProfileInput {
@@ -2041,19 +2039,18 @@ impl ReadinessSources<'_> {
                 _ => None,
             }),
         });
-        let melonds_context =
-            archivefs_core::patch_manager::MelonDsProfileDiscoveryRoots::from_environment()
-                .ok()
-                .map(|roots| launch_readiness_page::MelonDsLaunchContext {
-                    discovery: archivefs_core::patch_manager::discover_melonds_profiles(&roots),
-                    roots,
-                    verified_game_key: verified_facts.iter().find_map(|fact| match fact {
-                        archivefs_core::launch::VerifiedIdentityFact::NintendoDsGameKey(key) => {
-                            Some(key.clone())
-                        }
-                        _ => None,
-                    }),
-                });
+        let melonds_context = crate::emulator_setup::play_copy::melonds_play_roots().map(|roots| {
+            launch_readiness_page::MelonDsLaunchContext {
+                discovery: archivefs_core::patch_manager::discover_melonds_profiles(&roots),
+                roots,
+                verified_game_key: verified_facts.iter().find_map(|fact| match fact {
+                    archivefs_core::launch::VerifiedIdentityFact::NintendoDsGameKey(key) => {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                }),
+            }
+        });
         let xenia_context =
             game_identity_report.map(|report| launch_readiness_page::XeniaLaunchContext {
                 discovery: xenia_discovery,

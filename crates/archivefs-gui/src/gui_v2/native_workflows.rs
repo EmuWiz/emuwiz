@@ -4911,6 +4911,9 @@ impl NativeWorkflows {
             A::OpenApplyHistory => {
                 return Some(Route::Section(super::routes::Section::History));
             }
+            A::OpenEmulatorSetup => {
+                return Some(Route::Section(super::routes::Section::Emulators));
+            }
             A::MatchCandidates => self.app.start_cheat_candidate_match(context.clone()),
             A::SelectCandidate(path) => self.app.apply_cheat_candidate_choice(&path),
             A::ClearCandidateChoice => {
