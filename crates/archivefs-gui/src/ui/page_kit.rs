@@ -116,7 +116,22 @@ pub(crate) fn hero_banner(
     subtitle: &str,
     picture: Option<egui::TextureId>,
 ) {
+    hero_banner_art(ui, title, subtitle, picture, None);
+}
+
+/// [`hero_banner`] with a page picture: a painted scene (one file per page,
+/// left ~45% left quiet for the words) right-aligned over at least 55% of the
+/// banner and faded into the panel. `None` (still decoding, or no picture)
+/// keeps the drawn scene, so the banner is never empty.
+pub(crate) fn hero_banner_art(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    picture: Option<egui::TextureId>,
+    art: Option<&egui::TextureHandle>,
+) {
     let background = ui.painter().add(egui::Shape::Noop);
+    let art_slot = ui.painter().add(egui::Shape::Noop);
     // A short window keeps its room for the page below.
     let short = ui.ctx().screen_rect().height() < 900.0;
     let inner = egui::Frame::new()
@@ -157,10 +172,42 @@ pub(crate) fn hero_banner(
             egui::StrokeKind::Inside,
         ),
     );
-    // The scene takes what the words leave free on the right. It starts
-    // past the words, so nothing is covered.
+    if let Some(texture) = art {
+        let size = texture.size_vec2();
+        let natural = rect.height() * size.x / size.y;
+        let shown = natural.max(rect.width() * 0.55).min(rect.width());
+        let image =
+            egui::Rect::from_min_max(egui::pos2(rect.right() - shown, rect.top()), rect.max);
+        let full = shown.max(natural);
+        let uv = egui::Rect::from_min_max(
+            egui::pos2(1.0 - shown / full, 0.0),
+            egui::pos2(1.0, (rect.height() / (full * size.y / size.x)).min(1.0)),
+        );
+        let corners = egui::CornerRadius {
+            nw: 0,
+            sw: 0,
+            ..egui::CornerRadius::same(14)
+        };
+        let painter = ui.painter().clone();
+        let picture = egui::epaint::RectShape::filled(image, corners, egui::Color32::WHITE)
+            .with_texture(texture.id(), uv);
+        painter.set(art_slot, picture);
+        // Soften the picture's left edge into the panel.
+        let fade = egui::Rect::from_min_max(
+            image.min,
+            egui::pos2(image.left() + image.width() * 0.25, image.bottom()),
+        );
+        let base = blue::CARD_SURFACE_TOP;
+        paint_gradient(
+            ui.painter(),
+            fade,
+            &[base, base.gamma_multiply(0.5), egui::Color32::TRANSPARENT],
+        );
+    }
+    // The drawn scene takes what the words leave free on the right when
+    // there is no picture. It starts past the words, so nothing is covered.
     let words_end = rect.left() + 640.0;
-    if rect.right() - words_end > 180.0 {
+    if art.is_none() && rect.right() - words_end > 180.0 {
         let area = egui::Rect::from_min_max(egui::pos2(words_end, rect.top() + 1.0), rect.max);
         let mut scene = ui.new_child(egui::UiBuilder::new().max_rect(area));
         scene.set_clip_rect(ui.clip_rect());
@@ -561,5 +608,36 @@ mod tests {
     fn type_scale_is_ordered_and_targets_are_large() {
         const { assert!(H1 > H2 && H2 > H3 && H3 > BODY && BODY > SMALL) };
         const { assert!(TARGET >= 44.0 && BODY >= 18.0) };
+    }
+}
+
+#[cfg(test)]
+mod hero_tests {
+    use super::*;
+
+    fn banner_height(art: bool) -> f32 {
+        let ctx = egui::Context::default();
+        let mut height = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let before = ui.min_rect().height();
+                    if art {
+                        hero_banner_art(ui, "Save Centre", "Your saves in one place.", None, None);
+                    } else {
+                        hero_banner(ui, "Save Centre", "Your saves in one place.", None);
+                    }
+                    height = ui.min_rect().height() - before;
+                });
+            });
+        }
+        height
+    }
+
+    /// Without a picture the banner is today's banner, the same size.
+    #[test]
+    fn no_picture_gives_the_same_banner_as_before() {
+        assert_eq!(banner_height(true), banner_height(false));
+        assert!(banner_height(false) > 40.0);
     }
 }

@@ -4,6 +4,9 @@
 //! neutral records into a compact, beginner-friendly view. Restore/export
 //! actions use the established PS2 Save Vault embedded in this Blue page.
 
+/// EmuWiz's own picture for the Save Centre (scripts/art/hero_save_centre.py).
+const HERO: &[u8] = include_bytes!("../../assets/hero_save_centre.jpg");
+
 use super::{
     App,
     imagery::{EmptyArt, empty_state},
@@ -543,7 +546,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else {
             "Your game saves, memory cards and savestates in one place. Inspection never changes them."
         };
-        crate::ui::page_kit::hero_banner(ui, title, subtitle, None);
+        // The Save Centre's own picture (decoded once, off the drawing thread);
+        // until it is ready, or if it cannot be read, the drawn banner shows.
+        let art = (!app.saves_states.vault_open && selected_game.is_none())
+            .then(|| super::home_blue::front::bundled_art(ui.ctx(), "save-centre-hero", HERO))
+            .flatten();
+        crate::ui::page_kit::hero_banner_art(ui, title, subtitle, None, art.as_ref());
         if !app.saves_states.vault_open {
             let label = if has_inventory {
                 "Refresh save locations"

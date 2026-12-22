@@ -173,10 +173,19 @@ def card_neutral(img):
     contacts(img, 340, 684, 724, 860, 3)
 
 
+def card_empty(img):
+    pts = cut_card(250, 120, 774, 904, 150)
+    body(img, shape_mask(pts), (92, 96, 112), (60, 64, 82), (130, 136, 156), (90, 100, 130))
+    rr(img, (322, 250, 702, 520), 22, (70, 74, 94))
+    rr(img, (362, 330, 662, 350), 10, (96, 100, 122))
+    rr(img, (362, 380, 582, 400), 10, (96, 100, 122))
+    contacts(img, 340, 684, 724, 860, 3, (140, 130, 100))
+
+
 KINDS = {
     "ps1": card_ps1, "ps2": card_ps2, "vmu": card_vmu, "gamecube": card_gamecube,
     "n64pak": card_n64, "saturn": card_saturn, "xbox": card_xbox,
-    "handheld": card_handheld, "neutral": card_neutral,
+    "handheld": card_handheld, "neutral": card_neutral, "empty": card_empty,
 }
 
 
