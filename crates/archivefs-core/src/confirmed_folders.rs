@@ -331,18 +331,15 @@ fn apply_rules_with(
     for rule in &active {
         let mut to_confirm = Vec::new();
         for game in database.games_in_folder(&rule.folder)? {
-            if nearest(rules, &game.path).is_none_or(|nearest| nearest.folder != rule.folder) {
-                continue;
+            // The same decision the preview counted.
+            match fate(&game, rules, &rule.folder, &rule.platform) {
+                Fate::NotCovered => {}
+                Fate::OwnFolder => applied.own_folder.push(game.path),
+                Fate::LeftOut => applied.left_out.push(game.path),
+                // Kept and Already are decided again by the write itself, so a
+                // change made since the read is still respected.
+                Fate::Change { .. } | Fate::Already | Fate::Kept => to_confirm.push(game),
             }
-            if in_own_folder(&game, &rule.folder, &rule.platform) {
-                applied.own_folder.push(game.path);
-                continue;
-            }
-            if !format_fits(game.direct, &game.path, &rule.platform) {
-                applied.left_out.push(game.path);
-                continue;
-            }
-            to_confirm.push(game);
         }
         // Written a batch at a time: one commit per game would take minutes
         // on a large folder and keep every other screen from reading the
@@ -690,33 +687,61 @@ pub fn preview_with(
     // on another system; and folder-guessed games of another system.
     let candidates: Vec<(PathBuf, String)> = found.keys().cloned().collect();
     for (folder, platform) in candidates {
-        let mut conflicts = 0;
-        let mut mixed = 0;
-        let mut replaced = 0;
+        // The rules as they would be once this folder is confirmed: a game
+        // under a nearer confirmed folder is that folder's, not this one's.
+        let mut after = rules.clone();
+        if !after
+            .iter()
+            .any(|rule| rule.folder == folder && rule.platform == platform)
+        {
+            after.push(Rule {
+                folder: folder.clone(),
+                platform: platform.clone(),
+                binding: None,
+                confirmed_at_unix: 0,
+            });
+        }
+        let mut count = Candidate {
+            games: 0,
+            left_out: 0,
+            conflicts: 0,
+            mixed: 0,
+            replaced: 0,
+            ..found[&(folder.clone(), platform.clone())].clone()
+        };
         for game in all_games
             .iter()
             .filter(|game| game.path != folder && game.path.starts_with(&folder))
         {
-            let Some((other, source)) = &game.current else {
-                continue;
-            };
-            if other == &platform {
-                continue;
-            }
-            if crate::database::confirmed_folders::own_content_beats_folder(source) {
-                conflicts += 1;
-                continue;
-            }
-            match (from_folder(source), in_own_folder(game, &folder, &platform)) {
-                (true, true) => {}
-                (true, false) => mixed += 1,
-                (false, _) => replaced += 1,
+            // The one decision confirming makes for this game.
+            match fate(game, &after, &folder, &platform) {
+                Fate::NotCovered | Fate::Already => {}
+                Fate::OwnFolder => {}
+                Fate::LeftOut => count.left_out += 1,
+                Fate::Kept => count.conflicts += 1,
+                Fate::Change { guess } => {
+                    count.games += 1;
+                    if guess {
+                        count.replaced += 1;
+                    }
+                    // A game whose folder names another system, outside any
+                    // folder of its own: the folder is mixed.
+                    if game
+                        .current
+                        .as_ref()
+                        .is_some_and(|(other, source)| other != &platform && from_folder(source))
+                    {
+                        count.mixed += 1;
+                    }
+                }
             }
         }
         if let Some(candidate) = found.get_mut(&(folder, platform)) {
-            candidate.conflicts = conflicts;
-            candidate.mixed = mixed;
-            candidate.replaced = replaced;
+            candidate.games = count.games;
+            candidate.left_out = count.left_out;
+            candidate.conflicts = count.conflicts;
+            candidate.mixed = count.mixed;
+            candidate.replaced = count.replaced;
             candidate.reach = reach(prober, &candidate.folder);
         }
     }
@@ -843,6 +868,58 @@ pub fn review_samples(
         }
     }
     Ok(samples)
+}
+
+/// What confirming `folder` as `platform` does to one game. The preview and
+/// the confirmation both decide with this, so what the page says will happen
+/// is what happens. `rules` are the rules in force once the folder is
+/// confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// A nearer confirmed folder owns the game.
+    NotCovered,
+    /// A folder further in is named for the game's own system: left alone.
+    OwnFolder,
+    /// The file's format is not one this system uses.
+    LeftOut,
+    /// Becomes this system; `guess`: its system was only a path guess or
+    /// another folder's confirmation.
+    Change { guess: bool },
+    /// Already this system by this confirmation or by its own content.
+    Already,
+    /// Stays: its own content, a catalogue match or the person's choice.
+    Kept,
+}
+
+fn fate(game: &FolderGame, rules: &[Rule], folder: &Path, platform: &str) -> Fate {
+    if nearest(rules, &game.path).is_none_or(|nearest| nearest.folder != folder) {
+        return Fate::NotCovered;
+    }
+    if in_own_folder(game, folder, platform) {
+        return Fate::OwnFolder;
+    }
+    if !format_fits(game.direct, &game.path, platform) {
+        return Fate::LeftOut;
+    }
+    let Some((current, source)) = &game.current else {
+        return Fate::Change { guess: false };
+    };
+    if source == crate::database::MANUAL_PLATFORM_SOURCE {
+        return Fate::Kept;
+    }
+    if source == CONFIRMED_FOLDER_SOURCE && current == platform {
+        return Fate::Already;
+    }
+    if crate::database::confirmed_folders::own_content_beats_folder(source) {
+        return if current == platform {
+            Fate::Already
+        } else {
+            Fate::Kept
+        };
+    }
+    Fate::Change {
+        guess: !from_folder(source),
+    }
 }
 
 /// Whether a system came from a folder: its name, a person's own name for

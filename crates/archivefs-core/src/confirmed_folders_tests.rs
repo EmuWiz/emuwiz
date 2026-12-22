@@ -680,3 +680,41 @@ fn confirming_a_parent_never_overwrites_a_subfolder_confirmed_separately_either_
         assert_eq!(lib.current(sub_game), None);
     }
 }
+
+#[test]
+fn the_preview_totals_equal_what_the_confirmation_does_nested_folders_included() {
+    use crate::database::CONFIRMED_FOLDER_SOURCE;
+    let mut lib = Lib::new();
+    // A folder with games of every kind: its own system from the folder name,
+    // no system, the same system from a path guess, another system from a
+    // path guess, another folder's confirmation, a file of another format.
+    lib.game("C64/Named.tap", Some((C64, "folder_alias")));
+    lib.game("C64/None.tap", None);
+    lib.game("C64/SameGuess.tap", Some((C64, "heuristic-path-detector")));
+    lib.game(
+        "C64/OtherGuess.tap",
+        Some(("ZX Spectrum", "heuristic-path-detector")),
+    );
+    lib.game("C64/Elsewhere.tap", Some((C128, CONFIRMED_FOLDER_SOURCE)));
+    lib.game("C64/Wrong.adf", None);
+    // A subfolder already confirmed as another system: its games are not
+    // this folder's, so the preview must not count them.
+    lib.game("C64/C128/Inner.d71", Some((C128, CONFIRMED_FOLDER_SOURCE)));
+    lib.game("C64/C128/InnerGuess.d71", Some((C128, "heuristic-path-detector")));
+    let outer = lib.root.join("C64");
+    let inner = outer.join("C128");
+    confirm(&mut lib.db, &lib.store, &[(inner, C128.into())]).unwrap();
+
+    let shown = preview(&lib.db, &lib.store).unwrap();
+    let c64 = shown
+        .iter()
+        .find(|c| c.folder == outer && c.platform == C64)
+        .unwrap_or_else(|| panic!("{shown:#?}"))
+        .clone();
+
+    let done = confirm(&mut lib.db, &lib.store, &[(outer, C64.into())]).unwrap();
+    assert_eq!(c64.games, done.confirmed, "{c64:#?}\n{done:#?}");
+    assert!(c64.replaced <= c64.games);
+    assert_eq!(c64.left_out, done.left_out.len());
+    assert_eq!(c64.conflicts, done.conflicts.len() + done.own_choice);
+}
