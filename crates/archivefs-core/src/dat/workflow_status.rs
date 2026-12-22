@@ -19,6 +19,9 @@ pub struct StatusFacts {
     /// `None` until counted: a zero is never shown for "not counted yet".
     pub catalogues: Option<CatalogueOverview>,
     pub games: Option<GameCounts>,
+    /// Counting them failed, so "counting" would be wrong as well.
+    pub catalogues_unreadable: bool,
+    pub games_unreadable: bool,
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
     pub unfinished_imports: Vec<ImportAttempt>,
     /// The catalogues EmuWiz downloads itself.
@@ -223,6 +226,8 @@ pub struct Need {
 /// What a button does. Its label says that, not where it leads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
+    /// Reads the catalogue list and the library once more.
+    ReadAgain,
     ImportPack {
         source: PathBuf,
         label: &'static str,
@@ -245,6 +250,7 @@ pub enum Step {
 impl Step {
     pub fn label(&self) -> String {
         match self {
+            Self::ReadAgain => "Read them again".into(),
             Self::ImportPack { label, .. } => (*label).into(),
             Self::CheckForUpdates => "Check for updates".into(),
             Self::DownloadUpdates { count } => {
@@ -282,6 +288,8 @@ pub struct WorkflowStatus {
     pub hold: Option<HoldReason>,
     pub catalogues: Option<CatalogueOverview>,
     pub games: Option<GameCounts>,
+    pub catalogues_unreadable: bool,
+    pub games_unreadable: bool,
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
     pub downloads: Downloads,
     /// What is needed first, then the offers.
@@ -329,6 +337,8 @@ impl WorkflowStatus {
             hold: facts.hold,
             catalogues: facts.catalogues,
             games: facts.games,
+            catalogues_unreadable: facts.catalogues_unreadable,
+            games_unreadable: facts.games_unreadable,
             systems_without_catalogue: facts.systems_without_catalogue,
             downloads: facts.downloads,
             needs,
@@ -352,6 +362,9 @@ impl WorkflowStatus {
     /// Catalogues and games, each counted and named on a line of its own.
     pub fn count_lines(&self) -> [String; 2] {
         let catalogues = match &self.catalogues {
+            None if self.catalogues_unreadable => {
+                "Catalogues: your catalogue list could not be read.".into()
+            }
             None => "Catalogues: counting\u{2026}".into(),
             Some(c) => format!(
                 "Catalogues: {} in your list, {} switched on. {} in use for {}, {} without a system.",
@@ -363,6 +376,7 @@ impl WorkflowStatus {
             ),
         };
         let games = match &self.games {
+            None if self.games_unreadable => "Games: your library could not be read.".into(),
             None => "Games: counting\u{2026}".into(),
             Some(g) => format!(
                 "Games: {} in your library. {} verified, {} checked without a match, {} still to check, {} waiting, {} to choose for.",
@@ -387,6 +401,19 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             needed,
         });
     };
+    let unreadable = match (facts.catalogues_unreadable, facts.games_unreadable) {
+        (true, true) => Some("Your catalogue list and your library"),
+        (true, false) => Some("Your catalogue list"),
+        (false, true) => Some("Your library"),
+        (false, false) => None,
+    };
+    if let Some(what) = unreadable {
+        add(
+            true,
+            format!("{what} could not be read. Nothing was changed."),
+            Step::ReadAgain,
+        );
+    }
     for one in &facts.unfinished_imports {
         let name = one.source.file_name().map_or_else(
             || one.source.to_string_lossy(),
@@ -570,6 +597,19 @@ mod tests {
         assert_eq!(status.headline, "Everything is ready.");
         assert_eq!(status.next_step(), None, "no button stands out");
         assert_eq!(status.why_paused(), None);
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_not_said_to_be_counting() {
+        let status = WorkflowStatus::new(StatusFacts {
+            catalogues_unreadable: true,
+            ..Default::default()
+        });
+        assert_eq!(status.overall, Overall::NeedsYou);
+        assert_eq!(status.next_step(), Some(&Step::ReadAgain));
+        let [catalogues, games] = status.count_lines();
+        assert!(catalogues.contains("could not be read"), "{catalogues}");
+        assert!(games.contains("counting"), "{games}");
     }
 
     #[test]
