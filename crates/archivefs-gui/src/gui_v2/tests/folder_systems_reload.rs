@@ -30,3 +30,20 @@ fn a_library_change_during_a_folder_read_is_read_again_when_it_ends() {
     app.finish_folder_systems(Ok(nothing_found()));
     assert!(app.folder_systems.loaded);
 }
+
+#[test]
+fn a_refused_library_load_keeps_the_reload_request_and_the_next_one_runs_once() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // Another load is running: the request (a scan finished) is kept.
+    app.load_job = Some(7);
+    assert!(!app.library_reload_due(true));
+    assert!(app.library_reload_wanted, "the request must not be used up");
+    assert!(!app.library_reload_due(false), "still refused while it runs");
+    assert!(app.library_reload_wanted);
+    // The next possible moment: it runs, exactly once.
+    app.load_job = None;
+    assert!(app.library_reload_due(false));
+    assert!(!app.library_reload_due(false), "one reload per request");
+    assert!(!app.library_reload_wanted);
+}
