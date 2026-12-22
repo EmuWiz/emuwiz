@@ -1006,6 +1006,7 @@ impl ArchiveFsApp {
     /// is only trusted when its exact path matches the focused archive. This
     /// keeps launch planning on the core identity bridge while making it
     /// available without opening Cheats & Mods first.
+    #[allow(dead_code)] // the Fresh form: kept for a caller that must read the files itself
     pub(crate) fn build_launch_readiness_input(
         &self,
         live: Option<&LoadedData>,
