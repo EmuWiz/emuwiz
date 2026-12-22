@@ -59,9 +59,12 @@ const MAX_SAVE_BYTES: u64 = 256 * 1024 * 1024;
 const DEBUGGER: &str = "gdb.sock";
 /// The longest a socket path may be (`sockaddr_un`).
 pub const SOCKET_PATH_MAX: usize = 107;
+/// After this long without a game, the player is told RPCS3 may be asking
+/// a question in its window.
+const QUESTION_AFTER: Duration = Duration::from_secs(30);
 /// The longest RPCS3 may take over one answer, in either direction. A look,
 /// change or read is several answers; none waits longer than this for one.
-pub const ANSWER: Duration = Duration::from_millis(1500);
+const ANSWER: Duration = Duration::from_millis(1500);
 /// RPCS3 creates its heap about a minute after boot (measured); a session
 /// is ready only once it exists.
 const HEAP: std::ops::Range<u64> = 0x3000_0000..0x5000_0000;
@@ -163,6 +166,8 @@ pub struct Rpcs3Emulator {
     pub output: Output,
     /// The connection, made once and kept while the game starts.
     pending: Option<Rpcs3Backend<UnixStream>>,
+    /// When the first "still starting" answer was given.
+    waiting_since: Option<Instant>,
     notes: Vec<String>,
 }
 
@@ -174,6 +179,7 @@ impl Rpcs3Emulator {
             title_id: title_id.to_string(),
             output,
             pending: None,
+            waiting_since: None,
             notes: vec![FRAME_NOTE.to_string(), NO_KEEPING.to_string()],
         }
     }
@@ -457,7 +463,19 @@ impl StandaloneEmulator for Rpcs3Emulator {
         let backend = self.pending.as_mut().ok_or("no connection")?;
         backend.probe().map_err(|e| e.to_string())?;
         if !backend.regions().iter().any(|r| HEAP.contains(&r.start)) {
-            return Err("the game is still starting".into());
+            // RPCS3 can hold a question in its own window (such as the notice
+            // about an unofficial Flatpak build): after a while, say so.
+            let waited = self
+                .waiting_since
+                .get_or_insert_with(Instant::now)
+                .elapsed();
+            return Err(if waited >= QUESTION_AFTER {
+                "the game is still starting. RPCS3 may be showing a question in its window: \
+                 answer it there"
+                    .into()
+            } else {
+                "the game is still starting".into()
+            });
         }
         let backend = self.pending.take().ok_or("no connection")?;
         Ok(Rpcs3Work::new(
