@@ -87,6 +87,7 @@ pub(crate) struct CheatWorkflowState {
     pub(crate) whdload_editor: WhdloadTrainerEditorState,
     /// The chosen cheats going into the game's own RetroArch cheat file.
     pub(crate) add_to_retroarch: super::add_to_retroarch::AddToRetroArch,
+    pub(crate) retroarch_cheats: super::add_to_retroarch::GameCheats,
     /// ADF preview state is separate from WHDLoad launch options.
     pub(crate) adf_trainer: crate::cheats_mods::adf_trainer::AdfTrainerState,
     /// The explicitly selected profile. Preselected only when exactly

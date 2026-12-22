@@ -310,3 +310,21 @@ fn a_catalogue_goes_into_the_file_the_chosen_core_reads() {
     bench.undo(written[0].run_id.as_deref().unwrap());
     assert_eq!(bench.names(), ["Mine", "Memory"]);
 }
+
+#[test]
+fn a_cheat_is_switched_in_the_players_own_file_and_undone_after_play() {
+    let bench = bench(Some(OWN));
+    let shown = cheats_of(&bench.place).unwrap();
+    let names: Vec<_> = shown.iter().map(|(_, cheat)| named(cheat)).collect();
+    assert_eq!(names, ["Mine (on)", "Memory (off)"]);
+    let switch =
+        |shown: &Numbered, on| switch(&bench.place, shown, 0, on, &bench.data, &|_| Ok(()));
+    let run = switch(&shown, false).unwrap();
+    assert_eq!(bench.now(), OWN.replace("enable = true", "enable = false"));
+    // The page still shows it as on.
+    assert!(switch(&shown, true).unwrap_err().contains("has changed"));
+    bench.play();
+    bench.undo(&run);
+    let back: Vec<_> = cheats_of(&bench.place).unwrap();
+    assert_eq!(named(&back[0].1), "Mine (on)");
+}

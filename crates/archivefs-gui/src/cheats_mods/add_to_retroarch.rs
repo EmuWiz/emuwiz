@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use archivefs_core::cheat_finder::cht_add::{self, AddPlan};
+use archivefs_core::cheat_finder::cht_add::{self, AddPlan, ChtPlace, Numbered};
 use archivefs_core::cheat_finder::native_undo;
 use archivefs_core::patch_manager::{CheatDestinationRequest, ChtInstallEntry};
 use eframe::egui;
@@ -72,12 +72,184 @@ enum Step {
 pub(crate) struct AddToRetroArch {
     step: Step,
     target: Option<Target>,
-    #[cfg(test)]
+    /// Set only by tests, which never touch the person's own.
     pub(crate) test_place: Option<Place>,
 }
 
 fn stopped() -> String {
     "It stopped unexpectedly. Check History before trying again.".into()
+}
+
+/// Runs `work` off the UI thread.
+fn off_thread<T: Send + 'static>(
+    given: Option<Place>,
+    ctx: &egui::Context,
+    work: impl FnOnce(&Place) -> Result<T, String> + Send + 'static,
+) -> Answer<T> {
+    let (sender, receiver) = channel();
+    let repaint = ctx.clone();
+    std::thread::spawn(move || {
+        #[cfg(not(test))]
+        let given = given.or_else(real_place);
+        let done = given
+            .ok_or_else(|| "EmuWiz's data folder could not be found.".to_string())
+            .and_then(|place| work(&place));
+        let _ = sender.send(done);
+        repaint.request_repaint();
+    });
+    receiver
+}
+
+/// `None` while the worker is still busy.
+fn answer<T>(from: &Answer<T>) -> Option<Result<T, String>> {
+    match from.try_recv() {
+        Ok(said) => Some(said),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err(stopped())),
+    }
+}
+
+/// The file `target`'s core reads; the core is asked for its folder's name.
+fn place_of(target: &Target, place: &Place) -> Result<ChtPlace, String> {
+    let core = target.core_file.as_deref().ok_or(
+        "The RetroArch core that plays this game was not found, so EmuWiz cannot tell which \
+         cheat folder it reads. Nothing was changed.",
+    )?;
+    cht_add::place_for(&target.request, &(place.own_name)(core)?)
+}
+
+/// The cheats RetroArch has for a game now, each with a switch.
+#[derive(Default)]
+pub(crate) struct GameCheats {
+    target: Option<Target>,
+    working: Option<Answer<Listed>>,
+    shown: Option<Result<Listed, String>>,
+    /// Set only by tests, which never touch the person's own.
+    pub(crate) test_place: Option<Place>,
+}
+
+struct Listed {
+    place: ChtPlace,
+    cheats: Numbered,
+    /// What the last switch did, or why it did not.
+    said: Option<Result<String, String>>,
+}
+
+impl GameCheats {
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce(&Place) -> Result<Listed, String> + Send + 'static,
+    ) {
+        self.working = Some(off_thread(self.test_place.clone(), ctx, work));
+    }
+
+    pub(crate) fn look(&mut self, ctx: &egui::Context, target: Target) {
+        let to = target.clone();
+        self.target = Some(target);
+        self.shown = None;
+        self.start(ctx, move |here| {
+            let place = place_of(&to, here)?;
+            Ok(Listed {
+                cheats: cht_add::cheats_of(&place)?,
+                place,
+                said: None,
+            })
+        });
+    }
+
+    fn switch(&mut self, ctx: &egui::Context, listed: Listed, index: u32, on: bool) {
+        self.start(ctx, move |here| {
+            let Listed { place, cheats, .. } = listed;
+            let said =
+                cht_add::switch(&place, &cheats, index, on, &here.data_dir, &here.idle).map(|_| {
+                    let word = if on { "on" } else { "off" };
+                    format!("Switched {word}. Undo is in History.")
+                });
+            Ok(Listed {
+                cheats: cht_add::cheats_of(&place)?,
+                place,
+                said: Some(said),
+            })
+        });
+    }
+
+    pub(crate) fn poll(&mut self) {
+        if let Some(said) = self.working.as_ref().and_then(answer) {
+            self.shown = Some(said);
+            self.working = None;
+        }
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.working.is_some()
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, target: Option<Target>) {
+        self.poll();
+        if !self.busy() && self.target != target {
+            self.shown = None;
+        }
+        let Some(target) = target else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let look = ui.add_enabled(
+            !self.busy(),
+            egui::Button::new("Show the cheats RetroArch has for this game"),
+        );
+        if look.clicked() {
+            self.look(&ctx, target);
+        }
+        if self.busy() {
+            ui.spinner();
+        }
+        let mut change = None;
+        match &self.shown {
+            None => {}
+            Some(Err(why)) => widgets::banner(
+                ui,
+                "The cheats could not be shown",
+                why,
+                widgets::StatusTone::Warning,
+            ),
+            Some(Ok(listed)) => widgets::card(ui, |ui| {
+                if listed.cheats.is_empty() {
+                    ui.label("RetroArch has no cheats for this game yet.");
+                }
+                for (index, cheat) in &listed.cheats {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let word = if cheat.enabled {
+                                "Switch off"
+                            } else {
+                                "Switch on"
+                            };
+                            if ui.button(word).clicked() {
+                                change = Some((*index, !cheat.enabled));
+                            }
+                            ui.label(cht_add::named(cheat));
+                        });
+                    });
+                }
+                match &listed.said {
+                    Some(Ok(said)) => {
+                        ui.label(said);
+                    }
+                    Some(Err(why)) => {
+                        widgets::banner(ui, "Not switched", why, widgets::StatusTone::Warning)
+                    }
+                    None => {}
+                }
+                ui.label(format!("File: {}", listed.place.path().display()));
+            }),
+        }
+        if let Some((index, on)) = change
+            && let Some(Ok(listed)) = self.shown.take()
+        {
+            self.switch(&ctx, listed, index, on);
+        }
+    }
 }
 
 impl AddToRetroArch {
@@ -86,23 +258,7 @@ impl AddToRetroArch {
         ctx: &egui::Context,
         work: impl FnOnce(&Place) -> Result<T, String> + Send + 'static,
     ) -> Answer<T> {
-        #[cfg(test)]
-        let place = {
-            let given = self.test_place.clone();
-            move || given
-        };
-        #[cfg(not(test))]
-        let place = real_place;
-        let (sender, receiver) = channel();
-        let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            let done = place()
-                .ok_or_else(|| "EmuWiz's data folder could not be found.".to_string())
-                .and_then(|place| work(&place));
-            let _ = sender.send(done);
-            repaint.request_repaint();
-        });
-        receiver
+        off_thread(self.test_place.clone(), ctx, work)
     }
 
     /// Reads the cheats and checks where they go. Writes nothing.
@@ -118,12 +274,7 @@ impl AddToRetroArch {
         let to = target.clone();
         self.step = Step::Checking(self.spawn(ctx, move |place| {
             let cheats = cheats()?;
-            let core = to.core_file.as_deref().ok_or(
-                "The RetroArch core that plays this game was not found, so EmuWiz cannot tell \
-                 which cheat folder it reads. Nothing was changed.",
-            )?;
-            let name = (place.own_name)(core)?;
-            let plan = cht_add::plan(&cheats, &cht_add::place_for(&to.request, &name)?)?;
+            let plan = cht_add::plan(&cheats, &place_of(&to, place)?)?;
             Ok(Checked {
                 plan,
                 by_itself: to.configuration.as_deref().and_then(|settings| {
@@ -140,13 +291,6 @@ impl AddToRetroArch {
 
     /// Takes in what the worker has said so far.
     pub(crate) fn poll(&mut self) {
-        fn answer<T>(from: &Answer<T>) -> Option<Result<T, String>> {
-            match from.try_recv() {
-                Ok(said) => Some(said),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(stopped())),
-            }
-        }
         self.step = match std::mem::take(&mut self.step) {
             Step::Checking(from) => match answer(&from) {
                 None => Step::Checking(from),
@@ -412,5 +556,71 @@ fn how_to_use(checked: &Checked) -> String {
             "{play} If a cheat does not start by itself, press F1, choose Quick Menu, then \
              Cheats, switch it on and choose Apply Changes."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_games_cheats_are_listed_and_switched_where_the_core_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let file = root.join("cheats/Real Core/Game.cht");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mine = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"AA\"\n\
+                    cheat0_enable = true\n";
+        std::fs::write(&file, mine).unwrap();
+        let target = Target {
+            request: CheatDestinationRequest {
+                profile_cheat_root: root.join("cheats"),
+                retroarch_core: None,
+                retroarch_core_required: false,
+                platform: None,
+                content_basename: Some("Game".into()),
+                playlist_name: None,
+                catalogue_name: "Game".into(),
+            },
+            core_file: Some("/cores/file_name_libretro.so".into()),
+            configuration: None,
+        };
+        let mut list = GameCheats {
+            test_place: Some(Place {
+                data_dir: root.join("data"),
+                own_name: |_| Ok("Real Core".into()),
+                idle: |_| Ok(()),
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let settle = |list: &mut GameCheats| {
+            for _ in 0..600 {
+                list.poll();
+                if !list.busy() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the worker did not finish");
+        };
+        list.look(&ctx, target);
+        settle(&mut list);
+        let Some(Ok(listed)) = list.shown.take() else {
+            panic!("not listed")
+        };
+        assert_eq!(cht_add::named(&listed.cheats[0].1), "Mine (on)");
+        let index = listed.cheats[0].0;
+        list.switch(&ctx, listed, index, false);
+        settle(&mut list);
+        let Some(Ok(listed)) = &list.shown else {
+            panic!("not switched")
+        };
+        assert!(matches!(&listed.said, Some(Ok(said)) if said.contains("Switched off")));
+        assert_eq!(cht_add::named(&listed.cheats[0].1), "Mine (off)");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            mine.replace("true", "false")
+        );
     }
 }

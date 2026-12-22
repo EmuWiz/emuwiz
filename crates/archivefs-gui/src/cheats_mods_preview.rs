@@ -1999,6 +1999,8 @@ pub(crate) fn show_cheats_mods_page(
                     if add.show(ui, false, None) {
                         action = Some(CheatWorkflowAction::ConfirmApply);
                     }
+                    let game = retroarch_target(workflow, profiles, &workflow.display_name);
+                    workflow.retroarch_cheats.show(ui, game);
                 } else {
                     action = show_shared_cheat_preview(ui, workflow, clipboard).or(action);
                 }

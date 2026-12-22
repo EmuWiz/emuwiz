@@ -27,6 +27,7 @@ fn cheat_workflow_in_flight(workflow: &CheatWorkflowState) -> bool {
         CheatTransactionState::Applying { .. } | CheatTransactionState::NativeApplying { .. }
     ) || matches!(workflow.duckstation.undo, NativeUndoState::Applying { .. })
         || workflow.add_to_retroarch.busy()
+        || workflow.retroarch_cheats.busy()
         || workflow.melonds.busy()
         || workflow.mgba.busy()
         || workflow.flycast.busy()
@@ -49,6 +50,7 @@ impl ArchiveFsApp {
             return None;
         }
         retained.add_to_retroarch.poll();
+        retained.retroarch_cheats.poll();
         retained.melonds.poll();
         retained.mgba.poll();
         retained.flycast.poll();

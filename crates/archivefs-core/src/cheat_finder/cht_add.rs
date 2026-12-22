@@ -228,7 +228,26 @@ pub fn apply(
     if plan.added.is_empty() {
         return Err("There is nothing to add, so nothing was changed.".into());
     }
-    let place = &plan.place;
+    write(
+        &plan.place,
+        &plan.text,
+        plan.previous_sha256.clone(),
+        plan.added.len(),
+        evidence,
+        data_dir,
+        idle,
+    )
+}
+
+fn write(
+    place: &ChtPlace,
+    text: &str,
+    previous_sha256: Option<String>,
+    cheats: usize,
+    evidence: &str,
+    data_dir: &Path,
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<String, String> {
     idle(&place.cheat_root)?;
     let now = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -237,12 +256,12 @@ pub fn apply(
     let staged = StagedCht {
         file_name: &place.file_name,
         destination: &place.path(),
-        text: &plan.text,
+        text,
         platform: None,
         emulator: "retroarch",
-        cheats: plan.added.len(),
-        change: match &plan.previous_sha256 {
-            Some(previous) => FileChange::Update(previous.clone()),
+        cheats,
+        change: match previous_sha256 {
+            Some(previous) => FileChange::Update(previous),
             None => FileChange::New,
         },
         game_sha256: None,
@@ -582,6 +601,48 @@ pub fn named(cheat: &ChtInstallEntry) -> String {
     format!("{} ({state})", cheat.description)
 }
 
+const CHANGED: &str =
+    "This game's cheat file has changed since it was shown. Look at it again, then choose.";
+
+/// Every cheat of a game's file, each with its number there.
+pub type Numbered = Vec<(u32, ChtInstallEntry)>;
+
+fn read_now(place: &ChtPlace) -> Result<(Numbered, Vec<u8>), String> {
+    let path = place.path();
+    if !path.exists() {
+        return Ok(Default::default());
+    }
+    let bytes = read_cht(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let read = read_certain(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
+    let cheats = read.entries.iter().map(|e| (e.index, to_add(e))).collect();
+    Ok((cheats, bytes))
+}
+
+/// The cheats RetroArch has for the game of `place`, on and off.
+pub fn cheats_of(place: &ChtPlace) -> Result<Numbered, String> {
+    read_now(place).map(|(cheats, _)| cheats)
+}
+
+/// Switches the cheat numbered `index` on or off, only while the file has what
+/// was `shown`, and returns the run its Undo needs.
+pub fn switch(
+    place: &ChtPlace,
+    shown: &Numbered,
+    index: u32,
+    on: bool,
+    data_dir: &Path,
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<String, String> {
+    let (now, bytes) = read_now(place)?;
+    if now != *shown {
+        return Err(CHANGED.into());
+    }
+    let text = super::native_undo::with_switch(&bytes, index, on)?;
+    let evidence = format!("switched {}", if on { "on" } else { "off" });
+    let previous = Some(sha_hex(&bytes));
+    write(place, &text, previous, 1, &evidence, data_dir, idle)
+}
+
 /// Adds `lost` to the file RetroArch reads, only while that file has what was
 /// shown beside it. Returns what was done and the run its Undo needs.
 pub fn bring_back(
@@ -589,20 +650,9 @@ pub fn bring_back(
     data_dir: &Path,
     idle: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(AddPlan, String), String> {
-    let path = lost.place.path();
-    let now = if path.exists() {
-        let bytes = read_cht(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        read_certain(&bytes)
-            .map_err(|why| format!("{}: {why}", path.display()))?
-            .entries
-    } else {
-        Vec::new()
-    };
-    if !now.iter().map(to_add).eq(lost.now.iter().cloned()) {
-        return Err(
-            "This game's cheat file has changed since it was shown. Look at it again, then choose."
-                .into(),
-        );
+    let (now, _) = read_now(&lost.place)?;
+    if !now.iter().map(|(_, cheat)| cheat).eq(&lost.now) {
+        return Err(CHANGED.into());
     }
     let ready = plan(&lost.cheats, &lost.place)?;
     let run = apply(&ready, "recovered cheats", data_dir, idle)?;

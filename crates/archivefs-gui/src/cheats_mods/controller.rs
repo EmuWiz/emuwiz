@@ -666,6 +666,7 @@ impl ArchiveFsApp {
             transaction_notice: None,
             whdload_editor: WhdloadTrainerEditorState::default(),
             add_to_retroarch: Default::default(),
+            retroarch_cheats: Default::default(),
             adf_trainer: Default::default(),
             selected_profile_id,
             selected_pcsx2_profile_id,
