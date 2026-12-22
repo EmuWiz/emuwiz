@@ -88,11 +88,11 @@ impl HackHashPageState {
         state
     }
 
-    fn choose_and_validate(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn choose_and_validate(&mut self, context: &egui::Context, clicked: bool) {
+        let Some(path) = crate::ui::picker::Dialog::new()
             .set_title("Choose the HackHash file you downloaded")
             .add_filter("HackHash export", &["json"])
-            .pick_file()
+            .pick_file_if(context, clicked)
         else {
             return;
         };
@@ -223,14 +223,16 @@ impl HackHashPageState {
         ));
     }
 
-    fn choose_patch(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn choose_patch(&mut self, context: &egui::Context, clicked: bool) {
+        let Some(path) = crate::ui::picker::Dialog::new()
+            // For the game shown, never one selected meanwhile.
+            .of(format!("{:?}", self.selected_base_hashes))
             .set_title("Choose local HackHash patch")
             .add_filter(
                 "Patch",
                 &["ips", "bps", "ups", "xdelta", "vcdiff", "ppf", "aps"],
             )
-            .pick_file()
+            .pick_file_if(context, clicked)
         else {
             return;
         };
@@ -284,10 +286,14 @@ impl HackHashPageState {
         self.pending_patch = None;
     }
 
-    fn choose_output(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn choose_output(&mut self, context: &egui::Context, clicked: bool) {
+        let Some(path) = crate::ui::picker::Dialog::new()
+            .of(format!(
+                "{:?} {:?}",
+                self.selected_base_hashes, self.selected_patch
+            ))
             .set_title("Choose HackHash patched-ROM destination")
-            .save_file()
+            .save_file_if(context, clicked)
         else {
             return;
         };
@@ -463,13 +469,11 @@ impl HackHashPageState {
             );
         }
         ui.horizontal_wrapped(|ui| {
-            if ui
+            let clicked = ui
                 .button("Add HackHash list…")
                 .on_hover_text("Pick the HackHash file you downloaded. EmuWiz checks it and shows what it contains first.")
-                .clicked()
-            {
-                self.choose_and_validate();
-            }
+                .clicked();
+            self.choose_and_validate(ui.ctx(), clicked);
             // Web-address features only appear once an address is set under
             // Advanced details, so the normal path never asks for a URL.
             let has_address = !self.remote_url.trim().is_empty();
@@ -569,9 +573,8 @@ impl HackHashPageState {
             Self::show_identity_result(ui, &result);
             ui.separator();
             ui.strong("Hack readiness");
-            if ui.button("Choose local patch").clicked() {
-                self.choose_patch();
-            }
+            let clicked = ui.button("Choose local patch").clicked();
+            self.choose_patch(ui.ctx(), clicked);
             if let Some(path) = &self.selected_patch {
                 ui.label(format!("Patch: {}", path.display()));
             } else {
@@ -638,9 +641,8 @@ impl HackHashPageState {
             }
             ui.separator();
             ui.strong("Safe patch apply");
-            if ui.button("Choose output destination").clicked() {
-                self.choose_output();
-            }
+            let clicked = ui.button("Choose output destination").clicked();
+            self.choose_output(ui.ctx(), clicked);
             if let Some(output) = &self.selected_output {
                 ui.label(format!("Output destination: {}", output.display()));
             }
@@ -752,9 +754,8 @@ impl HackHashPageState {
         ui.label("HackHash");
         ui.label("No locally inspected output hashes are available for this ROM.");
         ui.label("Inspect hashes explicitly to compare patched output evidence.");
-        if ui.button("Choose local patch").clicked() {
-            self.choose_patch();
-        }
+        let clicked = ui.button("Choose local patch").clicked();
+        self.choose_patch(ui.ctx(), clicked);
         ui.label("HackHash is external community evidence and never native Verified identity.");
     }
 

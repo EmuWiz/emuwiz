@@ -1756,7 +1756,9 @@ fn short_words(summary: &GameReadinessSummary) -> Option<&'static str> {
                 .iter()
                 .all(|finding| finding.title == diagnosis::NO_EMULATOR) =>
         {
-            Some("Already have one? Choose it in Emulator Setup.")
+            Some(
+                "Set up emulator shows what plays this game and how to get it. Already have one? Choose it there.",
+            )
         }
         (ReadinessPresentationState::NeedsEmulator, Some(ReadinessAction::ChooseEmulator)) => {
             Some("More than one emulator can run this. Pick the one you like.")

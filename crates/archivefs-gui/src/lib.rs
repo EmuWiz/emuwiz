@@ -77,20 +77,21 @@ use archivefs_core::patch_manager::{
     BsFreeWiiMatch, BsFreeWiiSearchOutcome, BsFreeWiiSearchStatus, CheatCandidate,
     CheatCandidateArchive, CheatCandidateClassification, CheatCandidateList, CheatCandidateOptions,
     CheatCatalogueStatus, CheatDestinationRequest, CheatInstallPlanError,
-    CheatInstallPreviewRequest, CheatJourneyGameIdentity, CheatJourneyIdentityEvidence,
-    CheatJourneyIdentityEvidenceKind, CheatJourneyIdentityState, CheatProviderSourceState,
-    CheatSelection, CheatSourceCancellation, CheatSourceError, CheatSourceExclusionKind,
-    CheatSourceFetchOptions, CheatSourceFetchResult, CheatSourceFetchStatus, CheatSourceFreshness,
-    CheatSourceList, CheatSourceListEntry, CheatSourceProgress, CheatSourceProgressPhase,
-    CheatSourceProgressReporter, DesktopBrowserLauncher, DeviceFormatCompatibility,
-    DolphinCandidate, DolphinCatalogue, DolphinCatalogueError, DolphinCatalogueErrorKind,
-    DolphinCatalogueFetchOptions, DolphinCatalogueFetchResult, DolphinCatalogueLoad,
-    DolphinDedupFinding, DolphinGameIniInventory, DolphinGeckoLookupResult,
-    DolphinInstallPlanError, DolphinInstallPreviewRequest, DolphinInstallationType,
-    DolphinMatchState, DolphinProfile, DolphinProfileDiscovery, DolphinProfileDiscoveryRoots,
-    DolphinProfileScope, DolphinProviderCodeSelection, DolphinSettingsDirectoryState,
-    EmulatorProfileCandidate, EmulatorProfileSelectReason, EmulatorProfileSelection,
-    FlycastProfileDiscovery, FlycastProfileDiscoveryRoots, GAMEHACKING_BROWSER_IMPORT_BLOCKED_BODY,
+    CheatInstallPlanErrorKind, CheatInstallPreviewRequest, CheatJourneyGameIdentity,
+    CheatJourneyIdentityEvidence, CheatJourneyIdentityEvidenceKind, CheatJourneyIdentityState,
+    CheatProviderSourceState, CheatSelection, CheatSourceCancellation, CheatSourceError,
+    CheatSourceExclusionKind, CheatSourceFetchOptions, CheatSourceFetchResult,
+    CheatSourceFetchStatus, CheatSourceFreshness, CheatSourceList, CheatSourceListEntry,
+    CheatSourceProgress, CheatSourceProgressPhase, CheatSourceProgressReporter,
+    DesktopBrowserLauncher, DeviceFormatCompatibility, DolphinCandidate, DolphinCatalogue,
+    DolphinCatalogueError, DolphinCatalogueErrorKind, DolphinCatalogueFetchOptions,
+    DolphinCatalogueFetchResult, DolphinCatalogueLoad, DolphinDedupFinding,
+    DolphinGameIniInventory, DolphinGeckoLookupResult, DolphinInstallPlanError,
+    DolphinInstallPreviewRequest, DolphinInstallationType, DolphinMatchState, DolphinProfile,
+    DolphinProfileDiscovery, DolphinProfileDiscoveryRoots, DolphinProfileScope,
+    DolphinProviderCodeSelection, DolphinSettingsDirectoryState, EmulatorProfileCandidate,
+    EmulatorProfileSelectReason, EmulatorProfileSelection, FlycastProfileDiscovery,
+    FlycastProfileDiscoveryRoots, GAMEHACKING_BROWSER_IMPORT_BLOCKED_BODY,
     GAMEHACKING_BROWSER_IMPORT_BLOCKED_TITLE, GAMEHACKING_PROVIDER_CHALLENGE_MESSAGE,
     GameCubeCheatSelection, GameCubeCodeFormat, GameCubeGameHackingInstallPreviewRequest,
     GameCubeGameIdentity, GameCubeInstallPlanError, GameCubeInstallPlanErrorKind,
@@ -134,13 +135,14 @@ use archivefs_core::patch_manager::{
     default_shared_backup_root, default_shared_history_root, discover_dolphin_profiles,
     discover_pcsx2_profiles, discover_retroarch_cheat_setup_profiles_with_core_directory_override,
     discover_shared_apply_history, discover_xenia_profiles, download_bsfree_database,
-    execute_shared_apply, execute_shared_rollback, fetch_dolphin_catalogue_with_transport,
-    fetch_dolphin_upstream_gecko, fetch_retroarch_cheat_source, fetch_xenia_provider_patches,
-    generate_shared_operation_id, import_gamehacking_browser_content, import_local_bsfree_database,
-    inspect_bsfree_source, inspect_dolphin_profile_with_activation,
-    inspect_pcsx2_profile_with_activation, inspect_retroarch_cheat_library_for_game,
-    list_retroarch_cheat_sources, load_candidate_document, load_cheat_catalogue_snapshot,
-    load_dolphin_catalogue, load_dolphin_catalogue_update_state, load_dolphin_destination,
+    execute_guarded_cheat_apply, execute_guarded_cheat_rollback, execute_shared_apply,
+    execute_shared_rollback, fetch_dolphin_catalogue_with_transport, fetch_dolphin_upstream_gecko,
+    fetch_retroarch_cheat_source, fetch_xenia_provider_patches, generate_shared_operation_id,
+    import_gamehacking_browser_content, import_local_bsfree_database, inspect_bsfree_source,
+    inspect_dolphin_profile_with_activation, inspect_pcsx2_profile_with_activation,
+    inspect_retroarch_cheat_library_for_game, list_retroarch_cheat_sources,
+    load_candidate_document, load_cheat_catalogue_snapshot, load_dolphin_catalogue,
+    load_dolphin_catalogue_update_state, load_dolphin_destination,
     load_remembered_emulator_profiles_default, load_xenia_destination, match_dolphin_inventory,
     match_pcsx2_inventory, match_strength_for_candidate, materialize_retroarch_shared_preview,
     open_gamehacking_url_in_browser, parse_dolphin_ini, plan_gamehacking_browser_import,
@@ -210,6 +212,7 @@ mod emulator_setup;
 use emulator_setup::*;
 mod emulator_install_choice;
 mod emulator_inventory_page;
+mod emulator_scheduler;
 mod emulator_setup_overrides;
 mod emulator_setup_page;
 mod gamer_platform_shelf;
@@ -553,6 +556,8 @@ pub fn run() -> eframe::Result<()> {
         "EmuWiz",
         options,
         Box::new(|creation_context| {
+            // The window thread: the running check refuses to run here.
+            archivefs_core::memory_card_inventory::restore_guard::mark_window_thread();
             Ok(Box::new(ArchiveFsApp::new(
                 creation_context.egui_ctx.clone(),
             )))

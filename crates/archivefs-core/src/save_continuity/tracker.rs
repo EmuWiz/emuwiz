@@ -807,6 +807,17 @@ impl LaunchTracker {
         self.journal.observe_running(session_id, &ProcFs)
     }
 
+    /// What the launch page knew as the launch ended (see
+    /// [`SessionJournal::record_emuwiz_marks`]). Call before
+    /// [`Self::finished`]. An error is about the record only.
+    pub fn note_emuwiz_marks(
+        &self,
+        session_id: &str,
+        marks: &super::session::EmuWizMarks,
+    ) -> Result<SessionRecord, ContinuityError> {
+        self.journal.record_emuwiz_marks(session_id, marks)
+    }
+
     /// The launch is over. `exit` is the started process's own exit, when a
     /// process was started at all; `failure` is the launcher's explanation
     /// when it could not start one.

@@ -738,11 +738,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut BezelPanelState) {
     {
         state.refresh_catalogue(ui.ctx());
     }
-    if ui
+    let pick_clicked = ui
         .add_enabled(!scanning, egui::Button::new("Add local bezel folder"))
-        .clicked()
-        && let Some(root) = rfd::FileDialog::new().pick_folder()
-    {
+        .clicked();
+    if let Some(root) = crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked) {
         state.add_root(ui.ctx(), root);
     }
     ui.collapsing("Local bezel folders", |ui| {

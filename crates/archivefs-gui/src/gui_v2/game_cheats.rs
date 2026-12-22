@@ -557,16 +557,18 @@ impl GameCheats {
             }
             ui.label("Restore from:");
             ui.add(egui::TextEdit::singleline(&mut self.restore_path).desired_width(220.0));
-            if ui.button("Choose…").clicked() {
-                let mut dialog =
-                    rfd::FileDialog::new().add_filter("EmuWiz cheat backup", &["json"]);
-                if let Some(dir) = open_store()
-                    .ok()
-                    .and_then(|(root, _)| cheat_store::default_export_dir(&root).ok())
+            let clicked = ui.button("Choose…").clicked();
+            let mut dialog =
+                crate::ui::picker::Dialog::new().add_filter("EmuWiz cheat backup", &["json"]);
+            {
+                if clicked
+                    && let Some(dir) = open_store()
+                        .ok()
+                        .and_then(|(root, _)| cheat_store::default_export_dir(&root).ok())
                 {
                     dialog = dialog.set_directory(dir);
                 }
-                if let Some(p) = dialog.pick_file() {
+                if let Some(p) = dialog.pick_file_if(ui.ctx(), clicked) {
                     self.restore_path = p.display().to_string();
                 }
             }

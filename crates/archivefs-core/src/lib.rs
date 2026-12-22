@@ -75,6 +75,7 @@ pub mod catalogue_health;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;
 pub mod cheat_finder;
+pub mod cheat_placement;
 pub mod collection_intelligence;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
@@ -85,6 +86,7 @@ mod database;
 pub mod diagnostics;
 pub mod dragon_coco_tape;
 pub mod emulator_archive_support;
+pub mod emulator_candidates;
 pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
@@ -92,6 +94,7 @@ pub mod emulator_install_choice;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
+pub mod emulator_maintenance;
 pub mod emulator_profile_resolver;
 pub mod emulator_recommendation;
 pub mod emulator_resolve;
@@ -225,8 +228,8 @@ pub use database::{
     DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
     DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
     DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, InterruptedWrite,
-    JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryDatState,
-    MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
+    JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryAbsence,
+    LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
     MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
     PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
     PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
@@ -244,7 +247,7 @@ pub use database::{
     apply_journal_recovery, changed_since_journal_recovery, check_database_health,
     default_database_path, diagnose_database, format_unix_timestamp_utc,
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
-    journal_recoveries, latest_schema_version, library_database_open_by,
+    journal_recoveries, latest_schema_version, library_absence, library_database_open_by,
     pending_index_only_upgrade, pending_schema_migration_versions,
     persisted_archive_has_unknown_platform, platform_source_vouches_for_disc_identity,
     platform_source_words, prepare_database_restore, prepare_journal_recovery,
@@ -275,7 +278,10 @@ pub use database::{
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
-pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
+pub use database::{
+    VerifiedLibraryBackup, create_verified_library_backup,
+    create_verified_library_backup_unless_stopped,
+};
 
 mod inspector;
 pub use inspector::{

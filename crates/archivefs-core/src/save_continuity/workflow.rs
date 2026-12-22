@@ -9,8 +9,8 @@ use super::status::{
     describe_preceding, describe_structure,
 };
 use super::store::{
-    CaptureBoundary, CaptureFile, CaptureReason, CaptureRequest, ContainedSave, Provenance,
-    SnapshotManifest, SnapshotStore,
+    CaptureBoundary, CaptureFile, CaptureReason, CaptureRequest, ContainedSave, CopySafety,
+    Provenance, SnapshotManifest, SnapshotStore,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -147,6 +147,8 @@ pub struct TimelineEntry {
     pub profile: String,
     pub source: PathBuf,
     pub boundary: CaptureBoundary,
+    /// What the copy can be relied on for (the label the player reads).
+    pub safety: CopySafety,
     /// True only for a snapshot taken at a verified safe point.
     pub verified_safe_point: bool,
     pub reason: CaptureReason,
@@ -241,8 +243,8 @@ pub fn timelines(store: &SnapshotStore) -> Vec<Timeline> {
                 profile: manifest.body.provenance.profile.clone(),
                 source: manifest.body.provenance.source_root.clone(),
                 boundary: manifest.body.boundary,
-                verified_safe_point: manifest.body.boundary
-                    == CaptureBoundary::EmulatorClosedObserved,
+                safety: manifest.body.copy_safety(),
+                verified_safe_point: manifest.body.copy_safety() == CopySafety::Verified,
                 reason: manifest.body.reason,
                 session_id: manifest.body.session_id.clone(),
                 total_bytes: manifest.total_bytes(),
@@ -365,8 +367,8 @@ pub fn warning_of(manifest: &SnapshotManifest) -> Option<String> {
     if let Some(preceding) = &manifest.body.preceding_session {
         parts.extend(preceding.warning());
     }
-    if manifest.body.boundary != CaptureBoundary::EmulatorClosedObserved {
-        parts.push(manifest.body.boundary.label().to_string());
+    if manifest.body.copy_safety() != CopySafety::Verified {
+        parts.push(manifest.body.copy_safety().label().to_string());
     }
     (!parts.is_empty()).then(|| parts.join(". "))
 }
@@ -375,7 +377,7 @@ pub fn warning_of(manifest: &SnapshotManifest) -> Option<String> {
 /// each, in that order. Never merged into one word.
 pub fn status_lines(manifest: &SnapshotManifest) -> Vec<String> {
     vec![
-        format!("Copy: {}", manifest.body.boundary.label()),
+        format!("Copy: {}", manifest.body.copy_safety().label()),
         describe_structure(manifest.body.structure.as_ref()),
         describe_integrity(manifest.body.game_integrity.as_ref()),
         describe_preceding(manifest.body.preceding_session.as_ref()),

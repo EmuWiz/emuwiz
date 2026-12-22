@@ -233,14 +233,9 @@ impl ArchiveFsApp {
         context: &egui::Context,
         action: Option<pcsx2_page::Pcsx2StatusAction>,
     ) {
-        if let Some(pcsx2_page::Pcsx2StatusAction::ChooseMemoryCard) = action {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose PS2 memory-card image to inspect")
-                .pick_file()
-            {
-                pcsx2_page::save_saved_ps2_card_path(&path);
-                self.start_pcsx2_manual_card_load(context.clone(), path);
-            }
+        if let Some(pcsx2_page::Pcsx2StatusAction::ChooseMemoryCard(path)) = action {
+            pcsx2_page::save_saved_ps2_card_path(&path);
+            self.start_pcsx2_manual_card_load(context.clone(), path);
         } else if let Some(pcsx2_page::Pcsx2StatusAction::UsePcsx2MemoryCard) = action {
             self.emulator_readiness.pcsx2_save_vault.source =
                 pcsx2_page::Pcsx2SaveCardSource::Pcsx2;

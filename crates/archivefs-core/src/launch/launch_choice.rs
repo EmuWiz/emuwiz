@@ -494,7 +494,9 @@ fn choose(plan: &mut LaunchPlan, index: usize) {
     }
 }
 
-fn hold_for_new_choice(plan: &mut LaunchPlan, detail: &str) {
+/// Every remaining option waits for the player to choose again: none is
+/// started in place of a choice that cannot be used.
+pub fn hold_for_new_choice(plan: &mut LaunchPlan, detail: &str) {
     for candidate in &mut plan.candidates {
         if candidate.readiness == LaunchReadiness::Blocked {
             continue;

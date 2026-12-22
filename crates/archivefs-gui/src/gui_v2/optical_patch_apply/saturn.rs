@@ -207,10 +207,11 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Patch file");
         changed |= ui.text_edit_singleline(&mut inputs.patch).changed();
-        if ui.button("Choose…").clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Patch", &["ips", "bps", "ups", "ppf"])
-                .pick_file()
+        let pick_clicked = ui.button("Choose…").clicked();
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .of(cue)
+            .add_filter("Patch", &["ips", "bps", "ups", "ppf"])
+            .pick_file_if(ui.ctx(), pick_clicked)
         {
             inputs.patch = path.display().to_string();
             changed = true;

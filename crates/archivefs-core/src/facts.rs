@@ -360,6 +360,48 @@ fn next_of(row: &Row) -> Vec<Next> {
 
 /// Facts about the person's own collection, each sourced to what EmuWiz
 /// itself counted.
+/// Words too common to say what a question is about.
+const FILLER: [&str; 24] = [
+    "the", "and", "that", "this", "with", "what", "when", "where", "which", "why", "how", "does",
+    "can", "for", "from", "have", "are", "you", "your", "not", "wont", "will", "game", "about",
+];
+
+fn keywords(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.len() > 2 && !FILLER.contains(&w.as_str()))
+        .collect()
+}
+
+/// The VERIFIED facts that best fit a question, as plain `text (source)`
+/// lines for a language model to answer from. Unverified and unknown facts are
+/// never returned, a fact for one game only appears for exactly that game, and
+/// a question that matches nothing returns nothing (the model then has to say
+/// it does not know). Pure and offline; counts about the person's collection
+/// are deliberately not included.
+pub fn grounding(ctx: &PageContext<'_>, question: &str, max: usize) -> Vec<String> {
+    let wanted = keywords(question);
+    if wanted.is_empty() || max == 0 {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, &Row)> = rows()
+        .iter()
+        .filter(|r| r.status == "verified" && applies(r, ctx))
+        .filter_map(|r| {
+            let have = keywords(&format!("{} {}", r.topic, r.text));
+            let hits = wanted.iter().filter(|w| have.contains(w)).count();
+            (hits > 0).then_some((hits, r))
+        })
+        .collect();
+    // Most matching words first; the id keeps equal scores in a fixed order.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    scored
+        .into_iter()
+        .take(max)
+        .map(|(_, r)| format!("{} ({})", r.text, r.source))
+        .collect()
+}
+
 pub fn about_collection(summary: &CollectionSummary) -> Vec<Fact> {
     let src = "your library, as EmuWiz currently sees it";
     let mut out = Vec::new();
@@ -679,6 +721,36 @@ mod tests {
         // A page button never carries a step.
         let page = answer("nes-core", &ctx(Some("nes")));
         assert!(page.next.iter().all(|n| n.op.is_none()));
+    }
+
+    #[test]
+    fn grounding_returns_only_verified_facts_that_fit_the_question() {
+        let none = ctx(None);
+        // Only verified, and only what the question is about.
+        let lines = grounding(&none, "Are cheats safe to use?", 4);
+        assert!(!lines.is_empty() && lines.len() <= 4);
+        assert!(lines.iter().all(|l| l.ends_with(')')));
+        let verified: Vec<String> = rows()
+            .iter()
+            .filter(|r| r.status == "verified")
+            .map(|r| format!("{} ({})", r.text, r.source))
+            .collect();
+        assert!(lines.iter().all(|l| verified.contains(l)));
+        // A question that matches nothing returns nothing, not a guess.
+        assert!(grounding(&none, "zxqv plorf", 4).is_empty());
+        assert!(grounding(&none, "", 4).is_empty());
+        assert!(grounding(&none, "cheats safe", 0).is_empty());
+        // Same question, same order.
+        assert_eq!(lines, grounding(&none, "Are cheats safe to use?", 4));
+    }
+
+    #[test]
+    fn grounding_keeps_a_games_own_facts_to_that_game() {
+        let q = "Where is the lives value stored?";
+        let other = grounding(&game("Super Mario Bros. 3 (USA)"), q, 6);
+        assert!(other.iter().all(|l| !l.contains("0x075A")));
+        let mario = grounding(&game("Super Mario Bros. (World)"), q, 6);
+        assert!(mario.iter().any(|l| l.contains("0x075A")), "{mario:?}");
     }
 
     #[test]

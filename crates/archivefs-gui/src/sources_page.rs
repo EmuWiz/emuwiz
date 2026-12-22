@@ -1709,19 +1709,17 @@ pub(super) fn show_sources_page_with_mount_root_and_role(
             .color(theme::muted(ui)),
         );
         ui.horizontal(|ui| {
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Choose folder",
                 widgets::ActionStyle::Secondary,
                 !mount_root_busy,
             )
-            .clicked()
-            {
-                let picked = rfd::FileDialog::new()
-                    .set_title("Choose Temporary Game Preparation Folder")
-                    .pick_folder();
-                stage_mount_root_pick(mount_root_draft, picked);
-            }
+            .clicked();
+            let picked = crate::ui::picker::Dialog::new()
+                .set_title("Choose Temporary Game Preparation Folder")
+                .pick_folder_if(ui.ctx(), clicked);
+            stage_mount_root_pick(mount_root_draft, picked);
             if mount_root_apply_available(mount_root_draft.as_deref(), mount_root_busy) {
                 if widgets::action_button(ui, "Apply folder", widgets::ActionStyle::Primary, true)
                     .clicked()
@@ -2125,17 +2123,17 @@ pub(super) fn show_bsfree_source_card(
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("Import local BSFree SQLite database");
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Choose database file…",
                 widgets::ActionStyle::Secondary,
                 !busy,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose BSFree SQLite database")
-                    .add_filter("SQLite database", &["db", "sqlite", "sqlite3"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .set_title("Choose BSFree SQLite database")
+                .add_filter("SQLite database", &["db", "sqlite", "sqlite3"])
+                .pick_file_if(ui.ctx(), pick_clicked)
             {
                 state.import_path = path.display().to_string();
             }
@@ -2682,6 +2680,14 @@ pub(super) fn show_bsfree_game_browser(
                             if let Some(note) = &cheat.note {
                                 ui.label(note);
                             }
+                            if ui.button("Copy code").clicked() {
+                                ui.ctx().copy_text(cheat.code.clone());
+                            }
+                            ui.label(format!(
+                                "Where it goes: your emulator's cheat list for this game, \
+                                 entered as a {} code. Not every emulator reads this format.",
+                                cheat.device.name
+                            ));
                             ui.collapsing("Raw code and provenance", |ui| {
                                 ui.monospace(&cheat.code);
                                 ui.label(format!(

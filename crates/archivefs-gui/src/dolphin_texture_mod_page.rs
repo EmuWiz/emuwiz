@@ -1026,10 +1026,10 @@ fn show_pack_builder_preview(
         });
         return;
     }
-    if save
-        && let Some(path) = rfd::FileDialog::new()
-            .add_filter("Dolphin texture-pack manifest", &["json"])
-            .save_file()
+    if let Some(path) = crate::ui::picker::Dialog::new()
+        .of(&source_root)
+        .add_filter("Dolphin texture-pack manifest", &["json"])
+        .save_file_if(ui.ctx(), save)
     {
         state.stage = Some(save_manifest_stage(
             &path,

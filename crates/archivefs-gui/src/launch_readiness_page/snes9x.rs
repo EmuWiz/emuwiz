@@ -580,10 +580,12 @@ fn show_export(
             }
         });
     };
-    let choose_and_run = |ui: &mut egui::Ui| {
-        let chosen = rfd::FileDialog::new()
+    let choose_and_run = |ui: &mut egui::Ui, clicked: bool| {
+        // Told apart by game, so a late answer never exports another one.
+        let chosen = crate::ui::picker::Dialog::new()
+            .of(rom)
             .set_title("Export the Snes9x saves to")
-            .pick_folder();
+            .pick_folder_if(ui.ctx(), clicked);
         if let Some(folder) = chosen {
             if let Some(dir) = config_dir.as_deref()
                 && let Err(why) = remember_folder(dir, "Snes9x", &folder)
@@ -630,9 +632,8 @@ fn show_export(
                     _ => run(ui, pending.folders.clone(), true, false),
                 }
             }
-            if ui.button("Export elsewhere…").clicked() {
-                choose_and_run(ui);
-            }
+            let clicked = ui.button("Export elsewhere…").clicked();
+            choose_and_run(ui, clicked);
             if ui.button("Cancel").clicked() {
                 cancel(ui);
             }
@@ -666,13 +667,11 @@ fn show_export(
                 }
             }
         }
-        if ui
+        let clicked = ui
             .button("Export to a folder…")
             .on_hover_text("Choose a folder; EmuWiz remembers it for the next export.")
-            .clicked()
-        {
-            choose_and_run(ui);
-        }
+            .clicked();
+        choose_and_run(ui, clicked);
         if let Some(executable) = &executable
             && ui
                 .button("Export to Snes9x's own save folder")
@@ -770,7 +769,6 @@ mod tests {
     use super::*;
     use archivefs_core::launch::{CandidatePreference, FirmwareReadiness, LaunchContentRef};
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture(
         code: i32,
@@ -785,8 +783,7 @@ mod tests {
         let homebrew = vec![0x5a_u8; 4096];
         std::fs::write(&game, homebrew).unwrap();
         let executable = dir.path().join("snes9x");
-        std::fs::write(&executable, format!("#!/bin/sh\nexit {code}\n")).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script_without_holding_it(&executable, &format!("#!/bin/sh\nexit {code}\n"));
         let roots = Snes9xProfileDiscoveryRoots {
             explicit_executables: vec![executable.clone()],
             path_override: None,
@@ -880,6 +877,29 @@ mod tests {
             "{state}"
         );
         assert!(!used_message("Game.003", None).contains("Undo"));
+    }
+
+    /// Writes an executable script through a short-lived `sh`, so this
+    /// process never holds the file open for writing. A child that another
+    /// test forks while a descriptor is open keeps a copy of it until it
+    /// execs, and starting the script meanwhile fails with "Text file busy".
+    fn write_script_without_holding_it(path: &Path, body: &str) {
+        use std::io::Write;
+        let mut writer = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 755 \"$1\"")
+            .arg("sh")
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
     }
 
     #[test]

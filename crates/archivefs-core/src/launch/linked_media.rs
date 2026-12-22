@@ -409,6 +409,9 @@ pub struct StagedLinkedMedia {
 pub struct RetireReport {
     pub removed: Vec<PathBuf>,
     pub kept: Vec<(PathBuf, String)>,
+    /// Layouts skipped because their lock stayed held: another launch has
+    /// them, or something still holds a copy of the lock.
+    pub busy: Vec<PathBuf>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -448,12 +451,25 @@ fn lock_layout(base: &Path, key: &str) -> Result<fs::File, String> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
         .map_err(|error| format!("{} could not be opened: {error}", path.display()))?;
-    // SAFETY: a valid, owned descriptor; result checked.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("this game is already starting or running through EmuWiz".into());
+    // A lock another launch really holds is refused after a short wait. The
+    // wait covers the moment after a launch let go: a child process that was
+    // forked just then (by any thread) still has a copy of the descriptor
+    // until it execs, and a flock lives as long as any copy does.
+    let deadline = std::time::Instant::now() + LOCK_PATIENCE;
+    loop {
+        // SAFETY: a valid, owned descriptor; result checked.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("this game is already starting or running through EmuWiz".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    Ok(file)
 }
+
+/// How long a busy layout lock is retried before it counts as really held.
+const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn read_manifest(dir: &Path, link: &Path) -> Result<Vec<ManagedEntry>, String> {
     let path = dir.join(MANIFEST);
@@ -774,6 +790,7 @@ pub fn retire_idle_linked_layouts(root: &Path) -> RetireReport {
             continue;
         }
         let Ok(_lock) = lock_layout(root, &key) else {
+            report.busy.push(dir);
             continue;
         };
         let manifest = dir.join(MANIFEST);

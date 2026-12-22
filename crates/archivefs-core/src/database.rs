@@ -32,6 +32,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use log::{info, warn};
@@ -316,6 +317,66 @@ pub fn default_database_path() -> Result<PathBuf> {
         return Ok(scoped.join("library.sqlite3"));
     }
     Ok(crate::app_dirs::data_dir()?.join("library.sqlite3"))
+}
+
+/// Why there is no library database file at `path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryAbsence {
+    /// The file is there.
+    Present,
+    /// Nothing suggests a library was ever made here: a profile that has not
+    /// scanned yet. A normal starting state, not a fault.
+    NeverCreated,
+    /// A library may have been here (a dangling link, a leftover or backup
+    /// beside it, or the folder cannot be read). Also the answer whenever
+    /// EmuWiz cannot tell: the person is warned, never invited to start over.
+    MayHaveExisted,
+}
+
+/// Tells a never-scanned profile from a library that has gone missing.
+/// Reads only the file's own folder; creates and changes nothing.
+#[must_use]
+pub fn library_absence(path: &Path) -> LibraryAbsence {
+    use std::io::ErrorKind;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // A link counts as present only if it leads to a file.
+            return if path.is_file() {
+                LibraryAbsence::Present
+            } else {
+                LibraryAbsence::MayHaveExisted
+            };
+        }
+        Ok(meta) if meta.is_file() => return LibraryAbsence::Present,
+        Ok(_) => return LibraryAbsence::MayHaveExisted,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => return LibraryAbsence::MayHaveExisted,
+    }
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return LibraryAbsence::MayHaveExisted;
+    };
+    let name = name.to_string_lossy();
+    match std::fs::read_dir(folder) {
+        // No data folder at all: nothing has ever been written.
+        Err(error) if error.kind() == ErrorKind::NotFound => LibraryAbsence::NeverCreated,
+        Err(_) => LibraryAbsence::MayHaveExisted,
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return LibraryAbsence::MayHaveExisted;
+                };
+                let entry_name = entry.file_name().to_string_lossy().into_owned();
+                // `library.sqlite3-wal`, `library.sqlite3.bak`, a backup
+                // folder named after it, and the like.
+                if entry_name.starts_with(name.as_ref())
+                    || (entry_name.contains("library") && entry_name.contains("backup"))
+                {
+                    return LibraryAbsence::MayHaveExisted;
+                }
+            }
+            LibraryAbsence::NeverCreated
+        }
+    }
 }
 
 /// The logic behind [`default_database_path`], taking the already-resolved
@@ -2583,6 +2644,19 @@ fn upgrade_library_database_with_migrations(
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
+    sha256_file_unless_stopped(path, &AtomicBool::new(false))
+}
+
+/// What a library backup that was asked to stop answers.
+fn backup_stopped() -> ArchiveFsError {
+    ArchiveFsError::Database(
+        "The library backup was stopped before it was complete, so it was removed. Nothing else \
+         was changed."
+            .into(),
+    )
+}
+
+fn sha256_file_unless_stopped(path: &Path, stop: &AtomicBool) -> Result<String> {
     let mut file = fs::File::open(path).map_err(|error| {
         ArchiveFsError::Database(format!("could not hash {}: {error}", path.display()))
     })?;
@@ -2594,6 +2668,9 @@ fn sha256_file(path: &Path) -> Result<String> {
         })?;
         if read == 0 {
             break;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err(backup_stopped());
         }
         digest.update(&buffer[..read]);
     }
@@ -2630,6 +2707,17 @@ pub fn create_verified_library_backup(
     path: impl AsRef<Path>,
     purpose: &str,
 ) -> Result<VerifiedLibraryBackup> {
+    create_verified_library_backup_unless_stopped(path, purpose, &AtomicBool::new(false))
+}
+
+/// [`create_verified_library_backup`] that gives up once `stop` is raised: the
+/// partial copy is removed and an error is returned, so it can never be taken
+/// for a backup.
+pub fn create_verified_library_backup_unless_stopped(
+    path: impl AsRef<Path>,
+    purpose: &str,
+    stop: &AtomicBool,
+) -> Result<VerifiedLibraryBackup> {
     let path = path.as_ref();
     if purpose.is_empty()
         || !purpose
@@ -2644,7 +2732,10 @@ pub fn create_verified_library_backup(
     let source = open_read_only_connection(path)?;
     identity.recheck(path)?;
     let schema = schema_version(&source)?;
-    verify_database_connection(&source, schema).map_err(|error| {
+    unless_interrupted(&source, stop, || {
+        verify_database_connection(&source, schema)
+    })?
+    .map_err(|error| {
         ArchiveFsError::Database(format!(
             "The library database did not pass SQLite's safety check, so no backup was made. \
              Nothing was changed: {error}"
@@ -2703,23 +2794,30 @@ pub fn create_verified_library_backup(
         let _ = fs::remove_file(&backup_path);
         ArchiveFsError::Database(message)
     };
-    if let Err(error) = source.backup(
-        MAIN_DB,
-        &backup_path,
-        None::<fn(rusqlite::backup::Progress)>,
-    ) {
-        return Err(give_up(format!(
-            "Could not make a backup of the library database. Nothing was changed: {error}"
-        )));
+    match copy_database_unless_stopped(&source, &backup_path, stop) {
+        Ok(true) => {}
+        Ok(false) => return Err(give_up(backup_stopped().to_string())),
+        Err(error) => {
+            return Err(give_up(format!(
+                "Could not make a backup of the library database. Nothing was changed: {error}"
+            )));
+        }
     }
     drop(source);
-    if let Err(error) = verify_database_backup(&backup_path, schema) {
+    let verified = open_read_only_connection(&backup_path).and_then(|copy| {
+        unless_interrupted(&copy, stop, || verify_database_connection(&copy, schema))?
+    });
+    if stop.load(Ordering::Relaxed) {
+        return Err(give_up(backup_stopped().to_string()));
+    }
+    if let Err(error) = verified {
         return Err(give_up(format!(
             "The library database backup did not verify, so it was removed. Nothing else was \
              changed: {error}"
         )));
     }
-    let sha256 = sha256_file(&backup_path).map_err(|error| give_up(error.to_string()))?;
+    let sha256 = sha256_file_unless_stopped(&backup_path, stop)
+        .map_err(|error| give_up(error.to_string()))?;
     let size_bytes = fs::metadata(&backup_path)
         .map(|m| m.len())
         .map_err(|error| give_up(error.to_string()))?;
@@ -2743,6 +2841,76 @@ pub fn create_verified_library_backup(
         schema,
         created_unix,
     })
+}
+
+/// Runs `work`, which queries `connection`, interrupting its statement once
+/// `stop` is raised: SQLite's safety check reads the whole library.
+/// `Err` means it was stopped, whatever `work` made of that.
+fn unless_interrupted<T>(
+    connection: &Connection,
+    stop: &AtomicBool,
+    work: impl FnOnce() -> T,
+) -> Result<T> {
+    struct Finished<'a>(&'a AtomicBool, std::thread::Thread);
+    impl Drop for Finished<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            self.1.unpark();
+        }
+    }
+    let interrupt = connection.get_interrupt_handle();
+    let finished = AtomicBool::new(false);
+    let answer = std::thread::scope(|scope| {
+        let finished = &finished;
+        let watcher = scope.spawn(move || {
+            while !finished.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Relaxed) {
+                    interrupt.interrupt();
+                }
+                std::thread::park_timeout(Duration::from_millis(50));
+            }
+        });
+        // Ends the watcher however `work` ends.
+        let _finished = Finished(finished, watcher.thread().clone());
+        work()
+    });
+    if stop.load(Ordering::Relaxed) {
+        return Err(backup_stopped());
+    }
+    Ok(answer)
+}
+
+/// SQLite's online backup, a few pages at a time, giving up between steps once
+/// `stop` is raised. `false` means it stopped and the copy is not complete.
+fn copy_database_unless_stopped(
+    source: &Connection,
+    to: &Path,
+    stop: &AtomicBool,
+) -> rusqlite::Result<bool> {
+    use rusqlite::backup::{Backup, StepResult};
+    let mut copy = Connection::open(to)?;
+    let backup = Backup::new(source, &mut copy)?;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        match backup.step(100)? {
+            StepResult::Done => return Ok(true),
+            StepResult::More => {}
+            // Refused exactly as `Connection::backup` refuses them.
+            busy => {
+                let code = if busy == StepResult::Busy {
+                    rusqlite::ffi::SQLITE_BUSY
+                } else {
+                    rusqlite::ffi::SQLITE_LOCKED
+                };
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(code),
+                    None,
+                ));
+            }
+        }
+    }
 }
 
 fn verify_database_backup(path: &Path, expected_version: i64) -> Result<()> {
@@ -26469,5 +26637,51 @@ mod busy_message_tests {
         let text = message(db_error("failed to read the applied migrations", error));
         assert!(text.contains("busy right now"), "{text}");
         writer.execute_batch("COMMIT").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod library_absence_tests {
+    use super::{LibraryAbsence, library_absence};
+
+    #[test]
+    fn a_profile_that_never_scanned_is_not_a_lost_library() {
+        let dir = tempfile::tempdir().unwrap();
+        // The data folder holds other files EmuWiz keeps, but no library.
+        std::fs::write(dir.path().join("undo-seals.sqlite3"), b"x").unwrap();
+        assert_eq!(
+            library_absence(&dir.path().join("library.sqlite3")),
+            LibraryAbsence::NeverCreated
+        );
+        // Not even the data folder yet.
+        assert_eq!(
+            library_absence(&dir.path().join("nowhere/library.sqlite3")),
+            LibraryAbsence::NeverCreated
+        );
+    }
+
+    #[test]
+    fn a_library_that_went_missing_is_still_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        // Leftovers beside it.
+        std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+        assert_eq!(library_absence(&path), LibraryAbsence::MayHaveExisted);
+        std::fs::remove_file(dir.path().join("library.sqlite3-wal")).unwrap();
+        // A backup folder named for the library.
+        std::fs::create_dir(dir.path().join("library-backups")).unwrap();
+        assert_eq!(library_absence(&path), LibraryAbsence::MayHaveExisted);
+        std::fs::remove_dir(dir.path().join("library-backups")).unwrap();
+        // A link to a drive that is not connected.
+        std::os::unix::fs::symlink(dir.path().join("unplugged/library.sqlite3"), &path).unwrap();
+        assert_eq!(library_absence(&path), LibraryAbsence::MayHaveExisted);
+    }
+
+    #[test]
+    fn a_library_that_is_there_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(library_absence(&path), LibraryAbsence::Present);
     }
 }

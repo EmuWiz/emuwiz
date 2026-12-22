@@ -75,7 +75,8 @@ pub(crate) fn build(view: &DatSourcesPageView) -> VerifyHealthView {
         coverage_loaded,
         no_intro: no_intro_health(
             view.no_intro_status.as_ref(),
-            view.no_intro_status_error.is_some(),
+            // Still being read counts as not known, never as "no pack".
+            view.no_intro_status_error.is_some() || view.no_intro_checking,
         ),
         romm: view.romm_summary,
     }
@@ -368,6 +369,11 @@ fn show_no_intro(ui: &mut egui::Ui, view: &DatSourcesPageView) {
                 "NO CURRENT PACK",
                 widgets::StatusTone::Info,
                 "Add a validated No-Intro pack to check cartridge coverage.",
+            ),
+            None if view.no_intro_checking => (
+                "CHECKING",
+                widgets::StatusTone::Info,
+                super::no_intro_check::CHECKING,
             ),
             None if view.no_intro_status_error.is_none() => (
                 "NO CURRENT PACK",

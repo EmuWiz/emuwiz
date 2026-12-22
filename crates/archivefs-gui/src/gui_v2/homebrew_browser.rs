@@ -993,15 +993,15 @@ fn other_sources(ui: &mut egui::Ui, state: &mut State) {
         .id_salt("homebrew_other_sources")
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui
+                let pick_clicked = ui
                     .add_enabled(
                         state.loading.is_none(),
                         egui::Button::new("Open a catalogue file…"),
                     )
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Catalogue", &["json"])
-                        .pick_file()
+                    .clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .add_filter("Catalogue", &["json"])
+                    .pick_file_if(ui.ctx(), pick_clicked)
                 {
                     state.load_local(path, ui.ctx());
                 }
