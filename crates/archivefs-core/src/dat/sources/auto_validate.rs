@@ -44,6 +44,19 @@ fn needs_check(entry: &super::DatSourceEntry) -> bool {
         && entry.path.exists()
         && (entry.health.current_header().is_none()
             || entry.health.is_stale_for(&entry.path, entry.kind))
+        || claims_valid_but_is_missing(entry)
+}
+
+/// A catalogue whose file or folder is gone but whose saved verdict still says
+/// it is valid. That verdict can no longer be true, so it is checked again
+/// (whether or not the source is switched on) and recorded as unreadable with
+/// the reason, instead of staying "valid" until someone presses Validate all.
+fn claims_valid_but_is_missing(entry: &super::DatSourceEntry) -> bool {
+    matches!(
+        entry.health.state(),
+        DatHealthState::Valid | DatHealthState::ValidWithWarnings
+    ) && std::fs::symlink_metadata(&entry.path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Validates every enabled, present file catalogue in the list at
@@ -135,6 +148,26 @@ mod tests {
     fn reload(config: &Path) -> DatSourceRegistry {
         let (config, _) = load_dat_sources_config_with_revision(config).unwrap();
         DatSourceRegistry::from_config(&config).0
+    }
+
+    #[test]
+    fn a_catalogue_whose_file_vanished_no_longer_claims_to_be_valid() {
+        let (dir, config) = setup(&[("a.dat", GOOD)]);
+        assert_eq!(run(&config).now_ready, 1);
+        assert_eq!(
+            reload(&config).entries()[0].health.state(),
+            DatHealthState::Valid
+        );
+        std::fs::remove_file(dir.path().join("a.dat")).unwrap();
+        let outcome = run(&config);
+        assert_eq!(outcome.failed.len(), 1, "{outcome:?}");
+        assert_ne!(
+            reload(&config).entries()[0].health.state(),
+            DatHealthState::Valid,
+            "a missing file must not keep a stale valid verdict"
+        );
+        // Checked once: the next pass has nothing left to do.
+        assert!(!run(&config).checked_any());
     }
 
     fn run(config: &Path) -> AutoValidation {

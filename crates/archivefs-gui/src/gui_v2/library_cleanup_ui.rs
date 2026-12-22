@@ -297,8 +297,15 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         {
                             next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::All)));
                         }
-                        if summary.relocated.clear > 0 && ui.button("Combine records only").clicked() {
+                        if summary.relocated.clear > 0
+                            && ui.button(format!("Combine {} content-checked matches", summary.relocated.clear)).clicked()
+                        {
                             next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::RelocatedClear)));
+                        }
+                        if summary.relocated.probable > 0
+                            && ui.button(format!("Review {} probable matches (not content-checked)", summary.relocated.probable)).clicked()
+                        {
+                            next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::RelocatedProbable)));
                         }
                         if ui.button("Close").clicked() {
                             close = true;
@@ -309,6 +316,9 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     ui.label(NEVER);
                     ui.add_space(6.0);
                     ui.strong("Review before anything changes");
+                    if plan.group == CleanupGroup::RelocatedProbable {
+                        ui.label("Probable matches: the file names, sizes and systems agree, but the contents were not checked. One backup is taken first, and History can undo this.");
+                    }
                     ui.label(format!(
                         "{} records will be removed and {} combined with their new location. {} stay as they are.",
                         plan.counts.remove, plan.counts.combine, plan.counts.keep
@@ -402,4 +412,43 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
         state.progress = None;
     }
     std::mem::take(&mut state.reload)
+}
+
+/// Earlier clean-ups, on the History page, each with its Undo.
+pub(super) fn history_section(ui: &mut egui::Ui) {
+    let Ok(database) = database_path() else {
+        return;
+    };
+    let runs = backend::combine_runs(&database);
+    if runs.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(format!("Library clean-ups ({})", runs.len()))
+        .default_open(true)
+        .show(ui, |ui| {
+            for run in runs {
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{}: {} moved games combined{}",
+                        run.created_at,
+                        run.records,
+                        if run.undone { " (undone)" } else { "" }
+                    ));
+                    if !run.undone && ui.button("Undo").clicked() {
+                        let ctx = ui.ctx().clone();
+                        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.job.is_none() {
+                            let receipt = CleanupReceipt {
+                                path: run.receipt.clone(),
+                                backup: run.backup.clone(),
+                                removed: 0,
+                                merged: run.records,
+                                stopped: None,
+                            };
+                            undo(&mut state, &ctx, receipt);
+                        }
+                    }
+                });
+            }
+        });
 }

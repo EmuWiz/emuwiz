@@ -904,22 +904,25 @@ pub(crate) fn verify_preserved(
     j: &TreeRestoreJournal,
     record: &SafetyRecord,
 ) -> Result<(), String> {
+    // `p` under the kept copy of `root`. A removed *file* is its own root:
+    // the rest is empty, and joining "" would add a trailing "/", which
+    // names no regular file (the kept file then always read as changed).
+    let under = |base: PathBuf, root: &Path, p: &Path| {
+        let rest = p.strip_prefix(root).unwrap();
+        if rest.as_os_str().is_empty() {
+            base.join(root)
+        } else {
+            base.join(root).join(rest)
+        }
+    };
     let source = |p: &Path| {
         if let Some(r) = record.removed.iter().find(|r| p.starts_with(r)) {
-            return j
-                .work_dir
-                .join("preserved/removed")
-                .join(r)
-                .join(p.strip_prefix(r).unwrap());
+            return under(j.work_dir.join("preserved/removed"), r, p);
         }
         if let Some(e) = j.entries.iter().find(|e| {
             e.action == EntryAction::ReplaceDirectoryWithFile && p.starts_with(&e.relative_path)
         }) {
-            return j
-                .work_dir
-                .join("preserved/dirs")
-                .join(&e.relative_path)
-                .join(p.strip_prefix(&e.relative_path).unwrap());
+            return under(j.work_dir.join("preserved/dirs"), &e.relative_path, p);
         }
         if j.displaced_files.iter().any(|f| f.relative_path == p) {
             return j.work_dir.join("preserved/displaced-files").join(p);

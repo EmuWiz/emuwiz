@@ -51,6 +51,7 @@ mod environment;
 mod equivalent_duplicates;
 mod error_summary;
 mod folder_check;
+mod frame_watch;
 mod game_cheats;
 mod game_dat_check;
 mod game_detail_blue;
@@ -177,12 +178,16 @@ mod rename_games;
 mod rename_scope;
 mod research_centre;
 mod rosetta_hub;
+mod setup_for_game;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
+mod card_art;
 mod card_picture;
 mod collections_page;
 mod computer_play;
 mod disc_play_settings;
+#[cfg(test)]
+mod folder_check_scope_tests;
 mod game_enhancements_card;
 #[cfg(test)]
 mod installed_game_guard_tests;
@@ -420,7 +425,6 @@ pub fn run() -> eframe::Result<()> {
             } else {
                 museum_explore::retire_left_over_sessions();
                 let mut app = App::new(context.egui_ctx.clone());
-                app.setup_portability.set_dialog_parent(context);
                 if big_picture {
                     app.enter_big_picture(&context.egui_ctx);
                 }
@@ -541,6 +545,7 @@ pub(super) struct App {
     artwork: Artwork,
     imagery: imagery::Imagery,
     load_job: Option<u64>,
+    frame_watch: Option<frame_watch::FrameWatch>,
     /// The `load_job` when it is a folder scan (a catalogue writer), so the
     /// native Sources page refuses its own writers meanwhile (Night Watch S06-04).
     scan_job: Option<u64>,
@@ -641,6 +646,8 @@ pub(super) struct App {
     duckstation_history: history_duckstation::State,
     /// Boxed: `App` values are large and some tests hold several on one stack.
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
+    /// Library title changes, listed on History with their own Undo.
+    title_history: Box<rename_by_rule::titles::TitleHistory>,
     /// Link repairs (Library files check → Repair links), with Undo.
     link_repair_history: Box<history_link_repair::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
@@ -750,6 +757,7 @@ impl App {
             artwork: Artwork::start(context),
             imagery: imagery::Imagery::default(),
             load_job: None,
+            frame_watch: None,
             scan_job: None,
             artwork_job: None,
             artwork_totals: activity::ArtworkTotals::default(),
@@ -831,6 +839,7 @@ impl App {
             database_recovery: Default::default(),
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
+            title_history: Default::default(),
             link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),
@@ -1390,6 +1399,7 @@ impl App {
         );
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
+        self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
@@ -1400,6 +1410,12 @@ impl App {
                 roots: Vec::new(),
                 snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
                 games: saves_states::name_candidates(&self.library.games),
+                titles: self
+                    .library
+                    .games
+                    .iter()
+                    .map(|game| (game.archive.id, game.title.clone()))
+                    .collect(),
                 generation,
             },
         ) {
@@ -1686,6 +1702,7 @@ impl App {
             beginner_hints_enabled: self.beginner_hints_enabled,
             amiga_display: self.amiga_display,
             auto_identify: self.auto_identify.enabled,
+            auto_identify_remote: self.auto_identify.include_remote,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
             document_reading: self.document_preferences.reading.clone(),
@@ -1704,6 +1721,7 @@ impl App {
         self.saves_states.cheat_tracking_dismissed = preferences.cheat_tracking_dismissed.clone();
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
+        self.auto_identify.include_remote = preferences.auto_identify_remote;
         self.amiga_display = preferences.amiga_display;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
@@ -2760,6 +2778,7 @@ impl App {
                                     adopted,
                                     state_names,
                                     name_matches,
+                                    suggestions,
                                     content_hints,
                                     modified,
                                     generation,
@@ -2772,6 +2791,7 @@ impl App {
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
+                                        self.saves_states.suggestions = suggestions;
                                         self.saves_states.content_hints = content_hints;
                                         self.saves_states.modified = modified;
                                         self.saves_states.row_games = self
@@ -3405,10 +3425,39 @@ impl eframe::App for App {
     /// Closing EmuWiz closes a running Cheat Finder session first.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::shutdown::window_closing();
+        // Ask the identification passes to stop at their next chunk (about a
+        // quarter of a megabyte) so they are not mid-read when the process
+        // ends. Asking is all this does: nothing waits for them here, and a
+        // set they give up saves nothing, so no half-written result remains.
+        self.auto_identify.stop_for_session();
+        self.saved_recheck.stop();
         self.mods.shutdown_finder();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        archivefs_core::identity_source::hashing::mark_interface_thread();
+        // A frame that stalls says where it was (never in tests).
+        if !cfg!(test) {
+            let action = ui.input(|input| {
+                if input.pointer.any_released() {
+                    Some("click")
+                } else if input.viewport().close_requested() {
+                    Some("close")
+                } else if input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+                {
+                    Some("key press")
+                } else {
+                    None
+                }
+            });
+            let section = self.router.current.section();
+            self.frame_watch
+                .get_or_insert_with(frame_watch::FrameWatch::of_this_thread)
+                .begin(|| format!("{section:?}"), action);
+        }
         self.mods.poll();
         copy_button::deliver_pending(ui.ctx());
         // Follow the running Flycast launch's listener (set when it starts,
@@ -3519,6 +3568,9 @@ impl eframe::App for App {
         self.simple.paint_focus_ring(ui.ctx());
         self.ask_wizzy(ui.ctx());
         self.finish_frame();
+        if let Some(watch) = &self.frame_watch {
+            watch.end();
+        }
     }
 }
 

@@ -2453,8 +2453,33 @@ mod first_matching {
             assert_eq!(ids(set), vec![1, 2, 3, 4, 5, 6]);
             assert!(matches!(
                 plan.waiting_games.get(&51),
-                Some((_, FirstMatchWait::NoCatalogue))
+                Some((_, FirstMatchWait::KindNotListed))
             ));
+        }
+
+        /// A record whose file a scan found gone from its place waits as
+        /// 'file not reachable', not as 'no catalogue available', even when its
+        /// kind is one no installed list covers: it is an old location, not a
+        /// game that needs a catalogue.
+        #[test]
+        fn a_moved_file_of_an_uncovered_kind_waits_as_unreachable_not_as_no_catalogue() {
+            let c = c64();
+            c.f.add(51, "install.hdf", Some(b"hard disk image"), Some(C64));
+            c.f.add(52, "moved.hdf", Some(b"hard disk image"), Some(C64));
+            c.f.mark_missing(52);
+            let plan = c.plan();
+            assert!(matches!(
+                plan.waiting_games.get(&51),
+                Some((_, FirstMatchWait::KindNotListed))
+            ));
+            assert!(
+                matches!(
+                    plan.waiting_games.get(&52),
+                    Some((_, FirstMatchWait::FileUnavailable))
+                ),
+                "{:?}",
+                plan.waiting_games.get(&52)
+            );
         }
 
         /// An X68000-shaped zip of `.dim` disk images, where the installed
@@ -2479,6 +2504,40 @@ mod first_matching {
             assert!(no_catalogue_lists_kind(&dim, &["tap".to_string()].into()));
             assert!(!no_catalogue_lists_kind(&tap, &["tap".to_string()].into()));
             assert!(!no_catalogue_lists_kind(&dim, &["dim".to_string()].into()));
+        }
+
+        /// Planning asks the same question of every zip each time it runs, so
+        /// the answer is kept while the file (recorded size and time) and the
+        /// lists' extensions stay the same: an unchanged zip is not opened
+        /// again, a changed file or a different list set is judged afresh, and
+        /// a zip that could not be opened is never remembered as "no list".
+        #[test]
+        fn the_no_list_covers_this_kind_answer_is_kept_for_an_unchanged_zip() {
+            use crate::dat::reaudit::no_catalogue_lists_kind_remembered as remembered;
+            use std::io::Write;
+            let c = c64();
+            let path = c.f.dir.path().join("remembered-kind.zip");
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            zip.start_file("disk.hdm", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"disk").unwrap();
+            zip.finish().unwrap();
+            let flux: std::collections::BTreeSet<String> =
+                ["hfe", "scp"].iter().map(|k| k.to_string()).collect();
+            let with_hdm: std::collections::BTreeSet<String> =
+                ["hdm"].iter().map(|k| k.to_string()).collect();
+            assert!(remembered(&path, Some(4), Some(7), &flux));
+            // The file is gone, yet the unchanged zip's answer is remembered.
+            std::fs::remove_file(&path).unwrap();
+            assert!(remembered(&path, Some(4), Some(7), &flux));
+            // A changed file (size or time) is judged afresh: unreadable here,
+            // so it is not refused, and that is not remembered either.
+            assert!(!remembered(&path, Some(5), Some(7), &flux));
+            assert!(!remembered(&path, Some(4), Some(8), &flux));
+            // A list set that now holds the kind is judged afresh as well.
+            assert!(!remembered(&path, Some(4), Some(7), &with_hdm));
+            // No recorded size and time: never remembered.
+            assert!(!remembered(&path, None, None, &flux));
         }
 
         /// The same exact file under names that mean different releases to a
@@ -2671,6 +2730,57 @@ mod first_matching {
             drop(conn);
             let plan = c.plan();
             assert_eq!(plan.not_listed, 0, "the record is for another system");
+        }
+
+        #[test]
+        fn a_not_listed_game_is_identified_after_a_catalogue_is_activated_or_replaced() {
+            let verified_5 = |c: &C64Library| {
+                c.identity_rows()
+                    .into_iter()
+                    .filter(|row| row.0 == 5 && row.2 == "verified_single_match")
+                    .map(|row| row.1)
+                    .collect::<Vec<_>>()
+            };
+            let run_all = |c: &C64Library| {
+                let plan = c.plan();
+                c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            };
+
+            // Activation: a new catalogue that lists the game joins the set.
+            let mut c = c64();
+            run_all(&c);
+            assert_eq!(c.plan().not_listed, 1, "game 5 is in no catalogue");
+            assert!(verified_5(&c).is_empty());
+            c.dats.push((
+                "c64-new-pack".into(),
+                "Commodore C64 - Games - Puzzle - [TAP]".into(),
+                vec![("Nobody Lists Me".into(), tape("Nobody lists me"))],
+            ));
+            c.write();
+            let plan = c.plan();
+            assert_eq!(
+                plan.not_listed, 0,
+                "the new set is not the one it was missing from"
+            );
+            assert!(ids(group(&plan, "catalogue-set:Commodore 64")).contains(&5));
+            run_all(&c);
+            assert_eq!(verified_5(&c), vec!["c64-new-pack".to_string()]);
+            assert!(
+                !c.not_listed_rows().iter().any(|row| row.0 == 5),
+                "the not-listed note goes once a catalogue lists it"
+            );
+
+            // Replacement: an existing catalogue is replaced by a release
+            // that now lists the game.
+            let mut c = c64();
+            run_all(&c);
+            assert!(verified_5(&c).is_empty());
+            c.dats[3]
+                .2
+                .push(("Nobody Lists Me".into(), tape("Nobody lists me")));
+            c.write();
+            run_all(&c);
+            assert_eq!(verified_5(&c), vec!["c64-sports".to_string()]);
         }
 
         #[test]

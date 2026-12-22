@@ -78,6 +78,10 @@ const ROWS: &[Row] = &[
         systems: &["Sharp X68000"],
     },
     Row {
+        platform: "Dragon / Tandy CoCo",
+        systems: &["Dragon Data Dragon"],
+    },
+    Row {
         platform: "Oric",
         systems: &["Tangerine Oric"],
     },

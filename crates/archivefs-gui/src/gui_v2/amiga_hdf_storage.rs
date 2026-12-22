@@ -87,10 +87,10 @@ impl AmigaHdfStorageState {
                 );
                 ui.horizontal_wrapped(|ui| {
                     refresh = ui.button("Check again").clicked();
-                    if ui.button("Choose folder…").clicked()
-                        && let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Folder for Amiga hard-disk game copies and saves")
-                            .pick_folder()
+                    let pick_clicked = ui.button("Choose folder…").clicked();
+                    if let Some(folder) = crate::ui::picker::Dialog::new()
+                        .set_title("Folder for Amiga hard-disk game copies and saves")
+                        .pick_folder_if(ui.ctx(), pick_clicked)
                     {
                         choose = Some(Some(folder));
                     }
@@ -174,10 +174,10 @@ impl AmigaHdfStorageState {
                     ui.label("The environment variable takes priority; unset it to use the folder chosen here.");
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Choose folder…").clicked()
-                        && let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Folder for Amiga hard-disk game copies and saves")
-                            .pick_folder()
+                    let pick_clicked = ui.button("Choose folder…").clicked();
+                    if let Some(folder) = crate::ui::picker::Dialog::new()
+                        .set_title("Folder for Amiga hard-disk game copies and saves")
+                        .pick_folder_if(ui.ctx(), pick_clicked)
                     {
                         choose = Some(Some(folder));
                     }

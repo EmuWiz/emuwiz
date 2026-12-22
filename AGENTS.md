@@ -45,6 +45,26 @@ exists or an automated test passes. A beginner should be able to play, organise,
 repair and manage games without a manual; an experienced user keeps full access to the engine.
 Apply this directly to existing and future work: it is not a separate project, audit or framework.
 
+## Product principle: EmuWiz adapts to the user's collection (owner 2026-12-17, permanent)
+
+"EmuWiz should manage my collection, not dictate how I manage it." Apply to every existing and future feature; this is a check, not a project.
+
+1. Support the user's existing folder layouts, naming, multiple drives, shares and archive mounts.
+2. Identify games from fingerprints, catalogue evidence, archive members, metadata, filenames and system together; never depend on rigid naming.
+3. Renaming is optional: artwork, verification, saves, cheats and launching must not require it.
+4. Reconcile moved games and directories instead of creating duplicates or losing records.
+5. Preserve artwork, favourites, collections, save associations, play history, verified identities, game settings and metadata across relocation and maintenance.
+6. Archived games behave like ordinary files as far as technically possible (launch, identify, artwork, saves, cheats, Museum).
+7. Reuse known emulators, DATs, providers and services; do not re-ask what EmuWiz already knows.
+8. When matching fails, offer likely candidates, alternatives or a manual pick; no dead ends.
+9. Search for Games and Clean Up Library cover everyday discovery, relocation, missing files and stale records.
+10. One integrated application: Library, Save Centre, Museum, Cheat Assistant, Graphics, Mods, DATs and Mr Wizzy share existing knowledge.
+11. Automate routine non-destructive work; confirm only consequential or destructive changes.
+12. Honest compatibility: never invent verification; keep confirmed, likely and unknown apart.
+13. Never require physical file changes to satisfy EmuWiz; keep existing protections, backups and Undo.
+
+Normal flow: add games, identify, find artwork, recommend an emulator, play, enhance, discover secrets.
+
 ## Worktree safety
 
 - Run `git status --short` before editing.

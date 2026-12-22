@@ -21,7 +21,9 @@ use std::path::Path;
 
 use super::catalogue_selection::CatalogueInventoryInputs;
 use super::configured_catalogues::{configured_catalogues, resolve_configured_catalogue};
-use super::reaudit::{FirstMatchScope, FirstMatchWait, old_location_rows, plan_first_matching_in};
+use super::reaudit::{
+    FirstMatchScope, FirstMatchWait, old_location_rows, plan_first_matching_in, unless_stopped,
+};
 use crate::Database;
 use crate::database::{SavedDatEvidenceRow, SavedDatEvidenceStatus};
 
@@ -63,6 +65,13 @@ pub struct Buckets {
     pub unsettled_reasons: BTreeMap<String, usize>,
     /// More than one catalogue entry fits; waits for a choice.
     pub needs_choice: usize,
+    /// No current result, and a scan found the file gone from this place
+    /// (`last_verified_missing_at`): an old location the file left, often with
+    /// the same game now verified at its new place. Not a game that still needs
+    /// checking, so it is never queued or counted as unchecked. Nothing is
+    /// deleted or merged; Clean Up Library can tidy such records. A game that
+    /// already has a result keeps it and is counted by that result.
+    pub file_moved: usize,
     /// An earlier result is no longer current (file or catalogue changed).
     pub needs_checking_again: usize,
     /// No result yet; accessible, with a catalogue that can check it now.
@@ -90,6 +99,7 @@ impl Buckets {
             + self.checked_no_match
             + self.checked_unsettled
             + self.needs_choice
+            + self.file_moved
             + self.needs_checking_again
             + self.ready_to_check
             + self.waiting_total()
@@ -143,6 +153,42 @@ pub fn collection_counts(
     database_path: &Path,
     inputs: CatalogueInventoryInputs<'_>,
 ) -> Result<CollectionCounts, String> {
+    counts_by_game(
+        database_path,
+        inputs,
+        &Default::default(),
+        &mut |_, _, _| {},
+    )
+}
+
+/// [`collection_counts`] that gives up (with
+/// [`PLANNING_STOPPED`](super::reaudit::PLANNING_STOPPED)) once `stop` is raised.
+pub fn collection_counts_unless_stopped(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<CollectionCounts, String> {
+    counts_by_game(database_path, inputs, stop, &mut |_, _, _| {})
+}
+
+/// [`collection_counts`], telling `each` where every record went: its record,
+/// its system, and the parts with only that game in them (`None` for a record
+/// that is history, not a current game).
+pub fn collection_counts_by_game(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
+) -> Result<CollectionCounts, String> {
+    counts_by_game(database_path, inputs, &Default::default(), each)
+}
+
+fn counts_by_game(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+    each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
+) -> Result<CollectionCounts, String> {
+    unless_stopped(Some(stop))?;
     let configured = configured_catalogues(inputs);
     let for_platform = |platform: &str| {
         super::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
@@ -154,7 +200,7 @@ pub fn collection_counts(
     let historical: HashSet<i64> = old_location_rows(&db, database_path, &archives)?;
     let mut rows_by_game: HashMap<i64, Vec<SavedDatEvidenceRow>> = HashMap::new();
     for row in db
-        .saved_dat_evidence_status(&configured)
+        .saved_dat_evidence_status_unless_stopped(&configured, Some(stop))
         .map_err(|e| e.to_string())?
     {
         rows_by_game.entry(row.archive_id).or_default().push(row);
@@ -175,6 +221,7 @@ pub fn collection_counts(
         &resolve,
         FirstMatchScope {
             archive_mounts: true,
+            stop: Some(stop),
             ..Default::default()
         },
     )?;
@@ -193,6 +240,8 @@ pub fn collection_counts(
     for archive in &archives {
         if historical.contains(&archive.id) {
             counts.historical_records += 1;
+            let system = platforms.get(&archive.id).map(String::as_str);
+            each(archive, system.unwrap_or("(no system)"), None);
             continue;
         }
         let system = platforms
@@ -209,6 +258,7 @@ pub fn collection_counts(
             ready: &ready,
             plan: &plan,
             arcade: arcade_sets.contains(&archive.id),
+            missing: archive.last_verified_missing_at.is_some(),
             reason: reasons.get(&archive.id).map(String::as_str),
             ext: archive
                 .absolute_path
@@ -217,6 +267,9 @@ pub fn collection_counts(
                 .unwrap_or_default(),
         };
         place(&mut counts.all, &facts);
+        let mut one = Buckets::default();
+        place(&mut one, &facts);
+        each(archive, &system, Some(&one));
         place(counts.by_system.entry(system).or_default(), &facts);
     }
     counts.extras =
@@ -230,6 +283,8 @@ struct Facts<'a> {
     ready: &'a HashSet<i64>,
     plan: &'a super::reaudit::FirstMatchPlan,
     arcade: bool,
+    /// A scan found the file gone from this place.
+    missing: bool,
     reason: Option<&'a str>,
     /// The game file's extension, lower case.
     ext: String,
@@ -311,6 +366,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         ready,
         plan,
         arcade,
+        missing,
         reason,
         ext,
     } = facts;
@@ -333,6 +389,10 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         buckets.needs_choice += 1;
     } else if current(&|v| v == "no_match") || plan.not_listed_games.contains(&id) {
         buckets.checked_no_match += 1;
+    } else if *missing {
+        // Its file is gone from this place and nothing current is saved for
+        // it: an old location, not a game waiting to be checked.
+        buckets.file_moved += 1;
     } else if rows.iter().any(|row| {
         matches!(
             row.status,
@@ -356,6 +416,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         let key = match wait {
             FirstMatchWait::SystemUnknown => WaitingFor::SystemKnown,
             FirstMatchWait::NoCatalogue
+            | FirstMatchWait::KindNotListed
             | FirstMatchWait::CatalogueUnusable(_)
             | FirstMatchWait::NeedsChoice { .. } => WaitingFor::Catalogue,
             FirstMatchWait::FileUnavailable => WaitingFor::FileAccess,

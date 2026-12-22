@@ -354,7 +354,17 @@ pub fn plan_reaudit(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
 ) -> Result<ReauditPlan, String> {
-    plan_reaudit_of(database_path, catalogues, false)
+    plan_reaudit_of(database_path, catalogues, false, None)
+}
+
+/// [`plan_reaudit`] that gives up (with [`PLANNING_STOPPED`]) once `stop` is
+/// raised.
+pub(super) fn plan_reaudit_unless_stopped(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<ReauditPlan, String> {
+    plan_reaudit_of(database_path, catalogues, false, Some(stop))
 }
 
 /// [`plan_reaudit`] with the games on network and archive-mounted storage.
@@ -364,19 +374,22 @@ pub fn plan_reaudit_with_remote(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
 ) -> Result<ReauditPlan, String> {
-    plan_reaudit_of(database_path, catalogues, true)
+    plan_reaudit_of(database_path, catalogues, true, None)
 }
 
 fn plan_reaudit_of(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     include_remote: bool,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ReauditPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let rows = db
-        .saved_dat_evidence_status(catalogues)
-        .map_err(|e| e.to_string())?;
-    Ok(plan_from_rows(rows, catalogues, include_remote))
+        .saved_dat_evidence_status_unless_stopped(catalogues, stop)
+        .map_err(|e| e.to_string());
+    // Being asked to stop is the answer, whatever the reader made of it.
+    unless_stopped(stop)?;
+    plan_from_rows(rows?, catalogues, include_remote, stop)
 }
 
 /// [`plan_reaudit`] for one library game: its own saved rows only.
@@ -389,7 +402,7 @@ pub fn plan_reaudit_for_game(
     let rows = db
         .saved_dat_evidence_status_for(catalogues, archive_id)
         .map_err(|e| e.to_string())?;
-    Ok(plan_from_rows(rows, catalogues, true))
+    plan_from_rows(rows, catalogues, true, None)
 }
 
 /// [`plan_reaudit_for_game`] for several library games, read once.
@@ -406,20 +419,22 @@ pub fn plan_reaudit_for_games(
                 .map_err(|e| e.to_string())?,
         );
     }
-    Ok(plan_from_rows(rows, catalogues, true))
+    plan_from_rows(rows, catalogues, true, None)
 }
 
 fn plan_from_rows(
     rows: Vec<crate::database::SavedDatEvidenceRow>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     include_remote: bool,
-) -> ReauditPlan {
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ReauditPlan, String> {
     let mut plan = ReauditPlan {
         saved_rows: rows.len(),
         ..Default::default()
     };
     let mut groups: BTreeMap<(String, String), Vec<ReauditItem>> = BTreeMap::new();
     for row in rows {
+        unless_stopped(stop)?;
         use SavedDatEvidenceStatus as S;
         let catalogue = catalogues.get(&row.dat_source_id);
         let block = match row.status {
@@ -493,7 +508,7 @@ fn plan_from_rows(
             pool: Vec::new(),
         })
         .collect();
-    plan
+    Ok(plan)
 }
 
 /// Why games with no saved DAT result are not matched for the first time now.
@@ -504,6 +519,10 @@ pub enum FirstMatchWait {
     SystemUnknown,
     /// No usable catalogue is installed for the system.
     NoCatalogue,
+    /// Catalogues are installed for the system, but none of them lists this
+    /// kind of file (a hard-disk or disk image where the lists hold flux
+    /// dumps only). The file is not read: it could only end undecided.
+    KindNotListed,
     /// More than one usable catalogue fits the system. The person chooses
     /// one (Check Games); none is ranked or picked here.
     NeedsChoice { catalogues: Vec<String> },
@@ -535,6 +554,22 @@ pub struct FirstMatchScope<'a> {
     /// Also plan games inside archive mounts (Ratarmount) that are backed by
     /// local archives. Real network storage and other FUSE mounts stay out.
     pub archive_mounts: bool,
+    /// Raised to give planning up (it then fails with [`PLANNING_STOPPED`]).
+    pub stop: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+/// What a planning call that was asked to stop answers. Nothing was saved.
+pub const PLANNING_STOPPED: &str = "stopped while getting ready; nothing was changed";
+
+/// Fails once `stop` is raised: planning a large library reads for minutes,
+/// and a person's Pause must not wait for it.
+pub(super) fn unless_stopped(stop: Option<&std::sync::atomic::AtomicBool>) -> Result<(), String> {
+    match stop {
+        Some(stop) if stop.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(PLANNING_STOPPED.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Games that wait for the same reason on the same system.
@@ -804,6 +839,7 @@ pub fn plan_first_matching_in(
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
     for archive in archives {
+        unless_stopped(scope.stop)?;
         let platform = archive
             .platform
             .as_deref()
@@ -837,6 +873,7 @@ pub fn plan_first_matching_in(
                 for_platform,
                 resolve,
                 &mut first.not_eligible,
+                scope.stop,
             )
         });
         let (source_id, catalogue_name, catalogue_sha, pool, kinds) = match catalogue {
@@ -874,19 +911,26 @@ pub fn plan_first_matching_in(
             first.already_checked += 1;
             continue;
         }
-        // Nothing is read when no installed catalogue of the system could
-        // match this kind of file (a hard-disk image or an Amiga archive when
-        // the lists hold floppy images only): it waits as 'no catalogue
-        // available', with the import action, instead of costing a read.
-        if no_catalogue_lists_kind(&archive.absolute_path, &kinds) {
-            wait((Some(platform.to_string()), FirstMatchWait::NoCatalogue));
-            continue;
-        }
+        // Before the kind check: a file that is gone from this place is an old
+        // location, not a game that needs a catalogue.
         // Disconnected storage, a deleted file, or a row the last scan found
         // missing: nothing can be read now.
         let on_disk = std::fs::symlink_metadata(&archive.absolute_path).ok();
         if archive.last_verified_missing_at.is_some() || on_disk.is_none() {
             wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
+            continue;
+        }
+        // Nothing is read when no installed catalogue of the system could
+        // match this kind of file (a hard-disk image or an Amiga archive when
+        // the lists hold floppy images only): it waits as 'no catalogue
+        // available', with the import action, instead of costing a read.
+        if no_catalogue_lists_kind_remembered(
+            &archive.absolute_path,
+            archive.size_bytes,
+            archive.modified_time_unix_seconds,
+            &kinds,
+        ) {
+            wait((Some(platform.to_string()), FirstMatchWait::KindNotListed));
             continue;
         }
         // Read against this very catalogue set before, listed in none, and
@@ -977,6 +1021,9 @@ pub fn plan_first_matching_in(
             games,
         })
         .collect();
+    // A stop while the last system's catalogues were read left a reason that
+    // is not true of them: no such plan is ever returned.
+    unless_stopped(scope.stop)?;
     Ok(first)
 }
 
@@ -1029,6 +1076,7 @@ fn catalogues_for(
     for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
     resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
     not_eligible: &mut Vec<(String, String, String)>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Choice, FirstMatchWait> {
     let unbindable = || {
         FirstMatchWait::CatalogueUnusable(
@@ -1071,6 +1119,10 @@ fn catalogues_for(
     }
     let mut pool = Vec::new();
     for candidate in candidates {
+        // The caller stops at the next game; no other catalogue is read.
+        if let Err(why) = unless_stopped(stop) {
+            return Err(FirstMatchWait::CatalogueUnusable(why));
+        }
         let configured = catalogues
             .values()
             .find(|c| c.reference == candidate.reference);
@@ -1790,43 +1842,101 @@ const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &[
 /// [`KINDS_NEEDING_THEIR_OWN_LIST`]); `kinds` are the extensions the lists
 /// hold. An empty set (a list read no entries) refuses nothing.
 pub(crate) fn no_catalogue_lists_kind(path: &Path, kinds: &BTreeSet<String>) -> bool {
-    let Some(ext) = path
+    kind_verdict(path, kinds).unwrap_or(false)
+}
+
+/// The judgement behind [`no_catalogue_lists_kind`]. `None` means it could
+/// not be made (the zip could not be opened or one of its member names could
+/// not be read): such a file is never refused here, and the answer is not
+/// worth remembering.
+fn kind_verdict(path: &Path, kinds: &BTreeSet<String>) -> Option<bool> {
+    let ext = path
         .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-    else {
-        return false;
-    };
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())?;
     if kinds.is_empty() {
-        return false;
+        return Some(false);
     }
     if ext == "zip" {
         // Only the directory at the end of the zip is read, not its members.
-        let Ok(file) = File::open(path) else {
-            return false;
-        };
-        let Ok(zip) = zip::ZipArchive::new(std::io::BufReader::new(file)) else {
-            return false;
-        };
+        let file = File::open(path).ok()?;
+        let zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
         let mut seen = false;
         for name in zip.file_names() {
             // A member name that cannot be read is not judged: read the file.
             let Ok(name) = name else {
-                return false;
+                return None;
             };
             let Some(member) = Path::new(&*name)
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
             else {
-                return false;
+                return Some(false);
             };
             if kinds.contains(&member) || !KINDS_NEEDING_THEIR_OWN_LIST.contains(&member.as_str()) {
-                return false;
+                return Some(false);
             }
             seen = true;
         }
-        return seen;
+        return Some(seen);
     }
-    KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str()) && !kinds.contains(&ext)
+    Some(KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str()) && !kinds.contains(&ext))
+}
+
+/// What one zip's judgement was for, so a later plan of an unchanged file
+/// against unchanged lists does not open it again: the path, its recorded
+/// size and modified time, and the extensions the lists hold.
+type KindMemoryKey = (PathBuf, u64, i64, String);
+
+/// Planning asks the same question of every zip of a system each time it
+/// runs (an X68000 library is some ten thousand zips on a busy drive). The
+/// answer only changes with the file or the lists, so it is remembered for
+/// the life of the process, keyed by all three. Only a judgement that was
+/// actually made is remembered, never a failure to open.
+fn kind_memory() -> &'static std::sync::Mutex<HashMap<KindMemoryKey, bool>> {
+    static MEMORY: std::sync::OnceLock<std::sync::Mutex<HashMap<KindMemoryKey, bool>>> =
+        std::sync::OnceLock::new();
+    MEMORY.get_or_init(Default::default)
+}
+
+/// Most zips remembered before the memory starts over.
+const KIND_MEMORY_LIMIT: usize = 200_000;
+
+/// [`no_catalogue_lists_kind`], remembering a zip's answer while its recorded
+/// size and modified time and the lists' extensions stay the same. A file
+/// without a recorded size and time is judged afresh every time.
+pub(crate) fn no_catalogue_lists_kind_remembered(
+    path: &Path,
+    size_bytes: Option<u64>,
+    modified_unix_seconds: Option<i64>,
+    kinds: &BTreeSet<String>,
+) -> bool {
+    let is_zip = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let (true, Some(size), Some(modified)) = (is_zip, size_bytes, modified_unix_seconds) else {
+        return no_catalogue_lists_kind(path, kinds);
+    };
+    let key: KindMemoryKey = (
+        path.to_path_buf(),
+        size,
+        modified,
+        kinds.iter().cloned().collect::<Vec<_>>().join("|"),
+    );
+    if let Some(known) = kind_memory()
+        .lock()
+        .ok()
+        .and_then(|memory| memory.get(&key).copied())
+    {
+        return known;
+    }
+    let verdict = kind_verdict(path, kinds);
+    if let (Some(answer), Ok(mut memory)) = (verdict, kind_memory().lock()) {
+        if memory.len() >= KIND_MEMORY_LIMIT {
+            memory.clear();
+        }
+        memory.insert(key, answer);
+    }
+    verdict.unwrap_or(false)
 }
 
 /// See [`PoolCatalogue::rank`].

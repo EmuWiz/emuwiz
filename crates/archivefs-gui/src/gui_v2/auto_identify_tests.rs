@@ -517,6 +517,25 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
 }
 
 #[test]
+fn the_collection_line_names_old_locations_whose_file_moved_and_points_to_clean_up() {
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    let counts = CollectionCounts {
+        archive_records: 10,
+        all: Buckets {
+            current_games: 10,
+            verified: 6,
+            file_moved: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let line = counts_text(&counts);
+    assert!(line.contains("4 old locations, file moved"), "{line}");
+    assert!(line.contains("Clean Up Library"), "{line}");
+    assert!(!line.contains("waiting"), "{line}");
+}
+
+#[test]
 fn an_extras_list_is_only_ever_used_after_the_persons_own_request() {
     let mut state = State::default();
     assert!(
@@ -532,4 +551,183 @@ fn an_extras_list_is_only_ever_used_after_the_persons_own_request() {
     // A refusal changes nothing it tracks.
     state.note_extras_answer("other", "NES", Err("Not saved".into()));
     assert!(state.extras_applied.is_empty());
+}
+
+/// The one category of a game that is counted alone in `b`, in the order the
+/// collection counts decide it (the first that applies).
+fn primary_category(b: &archivefs_core::dat::collection_counts::Buckets) -> &'static str {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    let waiting = |why| b.waiting.contains_key(&why);
+    let found: Vec<&'static str> = [
+        (b.arcade_sets_checked > 0, "arcade_audited"),
+        (b.verified_unconfirmed > 0, "verified_unconfirmed"),
+        (b.verified > 0 && b.verified_unconfirmed == 0, "verified"),
+        (b.needs_choice > 0, "needs_choice"),
+        (b.checked_no_match > 0, "not_listed"),
+        (b.file_moved > 0, "file_missing_or_moved"),
+        (b.needs_checking_again > 0, "recheck"),
+        (waiting(WaitingFor::FileAccess), "waiting_file_access"),
+        (waiting(WaitingFor::Catalogue), "no_catalogue"),
+        (b.checked_unsettled > 0, "unsettled"),
+        (b.ready_to_check > 0, "ready"),
+        (waiting(WaitingFor::SystemKnown), "waiting_system_unknown"),
+        (
+            waiting(WaitingFor::NetworkStorage),
+            "waiting_network_storage",
+        ),
+        (b.unplaced > 0, "unplaced"),
+    ]
+    .into_iter()
+    .filter_map(|(is, name)| is.then_some(name))
+    .collect();
+    assert_eq!(found.len(), 1, "exactly one category: {b:?}");
+    found[0]
+}
+
+/// Acceptance harness, never run by CI: puts every library record in exactly
+/// one category, and writes `id, system, category` to
+/// `EMUWIZ_ACCEPTANCE_OUT` and a table per system to the output. Fails when a
+/// row does not add up. Refuses unless `EMUWIZ_ACCEPTANCE_COUNTS=1` and the
+/// data, config and output paths are inside `EMUWIZ_ACCEPTANCE_SCRATCH` (a
+/// disposable copy). Opens the library read-only and reads no game content.
+#[test]
+#[ignore = "acceptance harness: run by hand against a disposable copy"]
+fn acceptance_identification_counts() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write as _;
+    if std::env::var("EMUWIZ_ACCEPTANCE_COUNTS").as_deref() != Ok("1") {
+        return;
+    }
+    let scratch = std::fs::canonicalize(std::env::var("EMUWIZ_ACCEPTANCE_SCRATCH").unwrap())
+        .expect("scratch folder");
+    for name in ["EMUWIZ_DATA_HOME", "EMUWIZ_CONFIG_HOME"] {
+        let path = std::fs::canonicalize(std::env::var(name).unwrap()).expect(name);
+        assert!(
+            path.starts_with(&scratch),
+            "{name} is outside the scratch copy"
+        );
+    }
+    let out = std::path::PathBuf::from(std::env::var("EMUWIZ_ACCEPTANCE_OUT").unwrap());
+    let out_folder = std::fs::canonicalize(out.parent().unwrap()).unwrap();
+    assert!(
+        out_folder.starts_with(&scratch),
+        "the output is outside the scratch copy"
+    );
+    let database = archivefs_core::default_database_path().unwrap();
+    assert!(
+        std::fs::canonicalize(&database)
+            .unwrap()
+            .starts_with(&scratch)
+    );
+    let configured: BTreeSet<i64> = archivefs_core::Database::open_read_only(&database)
+        .unwrap()
+        .list_source_folders()
+        .unwrap()
+        .into_iter()
+        .map(|source| source.id)
+        .collect();
+    let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot().unwrap();
+    let started = std::time::Instant::now();
+    let mut games: Vec<(i64, String, &'static str)> = Vec::new();
+    let counts = archivefs_core::dat::collection_counts::collection_counts_by_game(
+        &database,
+        snapshot.inputs(),
+        &mut |record, system, alone| {
+            let category = match alone {
+                Some(alone) => primary_category(alone),
+                None if configured.contains(&record.source_folder_id) => "excluded_old_location",
+                None => "excluded_removed_folder",
+            };
+            games.push((record.id, system.to_string(), category));
+        },
+    )
+    .unwrap();
+    println!("COUNTS_SECONDS\t{:.2}", started.elapsed().as_secs_f64());
+    assert!(counts.is_consistent());
+    assert_eq!(games.len(), counts.archive_records);
+    let ids: BTreeSet<i64> = games.iter().map(|game| game.0).collect();
+    assert_eq!(ids.len(), games.len(), "each record once");
+
+    let categories: BTreeSet<&str> = games.iter().map(|game| game.2).collect();
+    let mut table: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
+    for (_, system, category) in &games {
+        for row in ["ALL", system.as_str()] {
+            *table.entry(row).or_default().entry(category).or_insert(0) += 1;
+        }
+    }
+    let names: Vec<&str> = categories.iter().copied().collect();
+    println!("system\trecords\t{}", names.join("\t"));
+    for (system, row) in &table {
+        let cells: Vec<usize> = names
+            .iter()
+            .map(|c| row.get(c).copied().unwrap_or(0))
+            .collect();
+        // The library's own totals, not this list's: excluded records are the
+        // ones it does not count as current games.
+        let excluded: usize = row
+            .iter()
+            .filter(|(category, _)| category.starts_with("excluded_"))
+            .map(|(_, count)| count)
+            .sum();
+        let records: usize = cells.iter().sum();
+        let current = if *system == "ALL" {
+            assert_eq!(records, counts.archive_records, "every record is listed");
+            counts.all.current_games
+        } else {
+            counts.by_system.get(*system).map_or(0, |b| b.current_games)
+        };
+        assert_eq!(records - excluded, current, "{system} adds up");
+        assert_eq!(row.get("unplaced"), None, "{system} has unplaced games");
+        let cells: Vec<String> = cells.iter().map(usize::to_string).collect();
+        println!("{system}\t{records}\t{}", cells.join("\t"));
+    }
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&out).unwrap());
+    for (id, system, category) in &games {
+        writeln!(file, "{id}\t{system}\t{category}").unwrap();
+    }
+    file.flush().unwrap();
+}
+
+#[test]
+fn pause_says_pausing_until_the_pass_and_the_count_have_really_stopped() {
+    let mut state = State::default();
+    let now = Instant::now();
+    state.start_with(|cancel, _, _| {
+        while !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Cancelled),
+            ..AutoPassReport::default()
+        })
+    });
+    state.start_counts(|stop| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err("given up".into())
+    });
+    assert!(!state.pausing());
+    state.stop_for_session();
+    assert!(state.pausing());
+    assert!(state.status_line().starts_with("Pausing"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.pausing() {
+        assert!(Instant::now() < deadline, "Pause never took effect");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+        state.poll_counts();
+    }
+    assert!(state.status_line().starts_with("Paused."));
+    assert_eq!(
+        state.counts_line(),
+        None,
+        "giving up is not shown as an error"
+    );
+    assert!(
+        !state.counts_wanted(ready()),
+        "nothing is read while paused"
+    );
+    state.resume(now);
+    assert!(state.counts_wanted(ready()));
 }

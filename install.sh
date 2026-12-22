@@ -1103,6 +1103,13 @@ desktop_matches_ignoring_exec() {
                     *) break ;;
                 esac
                 ;;
+            Categories=Game\;Emulator\;)
+                # The one earlier wording of this installer's own entry: it also
+                # listed Emulator, which made XFCE show EmuWiz twice (Games and
+                # System). Recognise exactly that old line, and nothing else
+                # different, so an upgrade replaces the entry it wrote itself.
+                [ "$line_b" = "Categories=Game;" ] || [ "$line_b" = "$line_a" ] || break
+                ;;
             *)
                 [ "$line_a" = "$line_b" ] || break
                 ;;

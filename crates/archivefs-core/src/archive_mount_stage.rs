@@ -18,6 +18,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::archive_member::{CatalogueHint, ResolveRequest, list_members, resolve_member};
+use crate::archive_member_stage::{StageRequest, stage_member};
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::sevenz::SevenZArchiveSource;
 use crate::game_identity::{
@@ -42,8 +44,8 @@ const MAX_ZIPPED_TRACK_BYTES: u64 = 64 * 1024 * 1024;
 /// the search for Ratarmount are remembered.
 const RECHECK: Duration = Duration::from_secs(5);
 
-/// Whether `path` is an archive this route mounts for `platform_id`: a `.7z`
-/// on a cartridge system or the ZX Spectrum, or a `.zip` on a disc system that reads cue sheets.
+/// Whether `path` is an archive this route serves for `platform_id`: a `.7z`
+/// or `.rar` on a cartridge system or the ZX Spectrum, or a `.zip` on a disc system that reads cue sheets.
 /// A system that takes the archive itself (arcade sets, DOS) never matches.
 /// Judged by name only; [`mounted_member`] looks inside.
 pub fn is_archive_mount_request(path: &Path, platform_id: &str) -> bool {
@@ -55,7 +57,7 @@ pub fn is_archive_mount_request(path: &Path, platform_id: &str) -> bool {
         return false;
     }
     match extension.as_str() {
-        "7z" => {
+        "7z" | "rar" => {
             platform_id == ZX_PLATFORM || is_loose_cartridge_platform(staging_platform(platform_id))
         }
         "zip" => platform_lists_extension(platform_id, "cue"),
@@ -125,6 +127,26 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
             return Err("one of its disc tracks is too large to read smoothly from a ZIP".into());
         }
         (disc.cue_name().to_string(), disc.members[0].size_bytes)
+    } else if is_rar(path) {
+        let listing = list_members(path, &AtomicBool::new(false))
+            .map_err(|error| format!("the RAR archive could not be read: {error:?}"))?;
+        if listing.truncated {
+            return Err("the RAR archive holds too many files".into());
+        }
+        let games: Vec<_> = listing
+            .members
+            .iter()
+            .filter(|member| !member.is_dir && !member.is_link && !member.encrypted)
+            .filter(|member| is_game(Path::new(&member.name), platform_id))
+            .collect();
+        let [game] = games.as_slice() else {
+            return Err("it does not hold exactly one game file".into());
+        };
+        let size = game.size.unwrap_or(0);
+        if size == 0 || size > MAX_LOOSE_ROM_BYTES {
+            return Err("its game file is empty or too large".into());
+        }
+        (game.name.clone(), size)
     } else {
         let parent = path
             .parent()
@@ -136,7 +158,7 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
             ArchiveLimits::default(),
             &AtomicBool::new(false),
         )
-        .map_err(|error| format!("the 7z archive could not be read safely: {error:?}"))?;
+        .map_err(|error| crate::archive_member_stage::plain_7z_error(&error))?;
         let mut games = source
             .member_metadata()
             .filter(|(name, _)| is_game(Path::new(name), platform_id));
@@ -171,7 +193,11 @@ pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
     if !is_archive_mount_request(path, platform_id) {
         return None;
     }
-    if !ratarmount_installed() {
+    // A 7z or RAR game can be unpacked without Ratarmount; a disc cannot.
+    let unpackable = !path
+        .extension()
+        .is_some_and(|value| value.eq_ignore_ascii_case("zip"));
+    if !unpackable && !ratarmount_installed() {
         return Some(false);
     }
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
@@ -416,6 +442,11 @@ pub fn stage_archive_mount_for_launch(
     platform_id: &str,
     accept: impl FnOnce(&mut std::fs::File) -> bool,
 ) -> Result<StagedCartridge, StageZipError> {
+    if is_archive_mount_request(archive, platform_id)
+        && (is_rar(archive) || (!is_zip(archive) && !ratarmount_installed()))
+    {
+        return stage_unpacked(archive, platform_id, accept);
+    }
     stage_with(
         archive,
         platform_id,
@@ -423,6 +454,85 @@ pub fn stage_archive_mount_for_launch(
         &RatarmountBackend::new(ratarmount_program()),
         &mount_base(),
     )
+}
+
+fn is_rar(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|value| value.eq_ignore_ascii_case("rar"))
+}
+
+fn is_zip(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|value| value.eq_ignore_ascii_case("zip"))
+}
+
+/// The game unpacked by the staging engine into a private folder for one
+/// launch: the route for RAR, and for 7z where Ratarmount is not installed.
+fn stage_unpacked(
+    archive: &Path,
+    platform_id: &str,
+    accept: impl FnOnce(&mut std::fs::File) -> bool,
+) -> Result<StagedCartridge, StageZipError> {
+    let refuse = |message: &str| StageZipError::Refused(message.to_string());
+    let mut file =
+        open_read_only_regular(archive, &TrustedRoots::none()).map_err(StageZipError::Refused)?;
+    if !accept(&mut file) {
+        return Err(StageZipError::NotAccepted);
+    }
+    let (member, _) = mounted_member(archive, platform_id).map_err(StageZipError::Refused)?;
+    let name = member.to_str().ok_or_else(|| refuse("unsafe game name"))?;
+    let cancel = AtomicBool::new(false);
+    let listing = list_members(archive, &cancel)
+        .map_err(|error| StageZipError::Refused(format!("{error:?}")))?;
+    let hint = CatalogueHint {
+        member_name: Some(name.to_string()),
+        member_index: None,
+        crc32: None,
+        sha1: None,
+    };
+    let chosen = resolve_member(
+        &listing,
+        &ResolveRequest {
+            platform: platform_id,
+            title: None,
+            catalogue: Some(&hint),
+            archive_id: None,
+        },
+    )
+    .map_err(|_| refuse("the game file in the archive could not be chosen"))?;
+    if chosen.member.name != name {
+        return Err(refuse("the game file in the archive could not be chosen"));
+    }
+    let dir = crate::zip_cartridge_stage::private_folder().map_err(StageZipError::Refused)?;
+    let cache = dir.path().join("unpacking");
+    let staged = stage_member(
+        &StageRequest {
+            archive,
+            format: listing.format,
+            member: &chosen,
+            expected_sha1: None,
+            cache_dir: &cache,
+            max_member_bytes: MAX_LOOSE_ROM_BYTES,
+            max_cache_bytes: MAX_LOOSE_ROM_BYTES,
+        },
+        &cancel,
+        &mut |_, _| {},
+    )
+    .map_err(|error| StageZipError::Refused(error.explain()))?;
+    // Directly in the private folder, where every staged copy is looked for.
+    let target = dir.path().join(
+        staged
+            .path
+            .file_name()
+            .ok_or_else(|| refuse("unsafe game name"))?,
+    );
+    std::fs::rename(&staged.path, &target)
+        .and_then(|()| std::fs::remove_dir_all(&cache))
+        .map_err(|error| StageZipError::Refused(error.to_string()))?;
+    if !structure_ok(&target, platform_id) {
+        return Err(refuse("the game file inside is not a valid snapshot"));
+    }
+    Ok(StagedCartridge::copied(dir, target))
 }
 
 /// Mounts `archive` read-only for as long as the result is kept, for a file

@@ -18,6 +18,48 @@ pub(crate) enum MemberPlatformObservation {
     Incomplete(String),
 }
 
+/// The system a NES or SNES game is really for when its folder says the other
+/// one: every ROM at `path` (the file itself, or the members of a ZIP) has the
+/// other system's file type. `None` for any other folder, a mixture, or a ZIP
+/// that cannot be listed. Reads names only.
+pub(crate) fn rom_type_against_folder(path: &Path, folder_platform: &str) -> Option<&'static str> {
+    const NES: [&str; 3] = ["nes", "unf", "unh"];
+    const SNES: [&str; 2] = ["sfc", "smc"];
+    let (other, others, own): (&'static str, &[&str], &[&str]) = match folder_platform {
+        "SNES" => ("NES", &NES, &SNES),
+        "NES" => ("SNES", &SNES, &NES),
+        _ => return None,
+    };
+    let extension = |name: &str| {
+        Path::new(name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let name = path.file_name()?.to_str()?;
+    let found = if extension(name) == "zip" {
+        let file =
+            crate::safe_read::open_bounded_read(path, &crate::safe_read::TrustedRoots::none())
+                .ok()?
+                .into_file();
+        let archive = crate::zip_open::open_zip(file).ok()?;
+        if archive.len() > MAX_MEMBERS {
+            return None;
+        }
+        archive
+            .file_names()
+            .map(|name| name.map(|name| extension(&name)))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?
+    } else {
+        vec![extension(name)]
+    };
+    (found.iter().any(|e| others.contains(&e.as_str()))
+        && !found.iter().any(|e| own.contains(&e.as_str())))
+    .then_some(other)
+}
+
 pub(crate) fn observe_zip_platform(path: &Path) -> MemberPlatformObservation {
     observe_zip_platform_in_temp_dir(path, &std::env::temp_dir())
 }

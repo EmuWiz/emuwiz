@@ -22,6 +22,7 @@
 
 pub mod relocation;
 
+pub use crate::database::combine_records::{CombineRun, combine_runs};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -40,7 +41,10 @@ pub const fn cleanup_available() -> bool {
 /// Whether `group` can be applied today. The page shows an action only for
 /// groups that answer true; the others are summarised but not yet applicable.
 pub const fn group_available(group: CleanupGroup) -> bool {
-    matches!(group, CleanupGroup::RelocatedClear)
+    matches!(
+        group,
+        CleanupGroup::RelocatedClear | CleanupGroup::RelocatedProbable
+    )
 }
 
 /// How many example pairs a summary and a plan carry.
@@ -53,16 +57,20 @@ pub struct CombinePair {
     pub new_path: PathBuf,
     pub size_bytes: u64,
     pub modified_unix: i64,
-    /// Plain wording, for example "matched by file name, size and date, not
-    /// proven" or "same checksum".
+    /// Plain wording, for example "probable: ..., not content-checked" or
+    /// "same checksum".
     pub reason: String,
 }
 
 /// Games whose files are no longer where EmuWiz last saw them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelocatedSummary {
-    /// Exactly one twin, same platform, no contradicting checksum.
+    /// Content-checked: a stored checksum is the same on both records.
     pub clear: usize,
+    /// One twin by file name, size and system; not content-checked.
+    pub probable: usize,
+    /// Matches held back because the two records disagree.
+    pub conflicting: usize,
     /// Several possible twins: listed for separate review, never combined here.
     pub ambiguous: usize,
     /// A twin matched by file name and size only (the date differs).
@@ -100,6 +108,8 @@ pub enum CleanupGroup {
     MissingFiles,
     ObsoleteRecords,
     RelocatedClear,
+    /// Moved games matched without any content check.
+    RelocatedProbable,
     EmptyOrRemovedSources,
     /// Every resolvable group; never the unavailable ones, never ambiguous.
     All,
@@ -154,6 +164,7 @@ pub fn summarize_library_cleanup(
 
     let (rows, active, roots) = relocation::load_rows(db)?;
     let mut found = relocation::classify(&rows, &active);
+    drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
 
     // Storage that is not connected, not answering or not confirmed: its
@@ -175,6 +186,21 @@ pub fn summarize_library_cleanup(
             .iter()
             .all(|id| by_id.get(id).is_some_and(|row| !under_away(&row.path)))
     });
+    let (mut verified, mut probable, mut conflicting) = (0, 0, 0);
+    let mut kept = Vec::new();
+    for found_match in std::mem::take(&mut found.clear) {
+        if db.combine_conflicts(pair_of(&found_match))? {
+            conflicting += 1;
+        } else {
+            match found_match.basis {
+                relocation::Basis::SameChecksum => verified += 1,
+                _ => probable += 1,
+            }
+            kept.push(found_match);
+        }
+    }
+    found.clear = kept;
+
     let temporarily_unavailable: Vec<UnavailableGroup> = away
         .iter()
         .map(|finding| UnavailableGroup {
@@ -260,7 +286,9 @@ pub fn summarize_library_cleanup(
         missing_files: missing_ids.len(),
         obsolete_records,
         relocated: RelocatedSummary {
-            clear: found.clear.len(),
+            clear: verified,
+            probable,
+            conflicting,
             ambiguous: found.ambiguous.len(),
             name_size_only: found.name_size_only.len(),
             no_twin: found.no_twin.len(),
@@ -274,6 +302,45 @@ pub fn summarize_library_cleanup(
 
 /// The most folders whose existence one summary checks.
 const MAX_FOLDERS_CHECKED: usize = 2000;
+
+/// A removed folder is never scanned again, so its old record is offered only
+/// while that folder can be read, holds something, and the file is not in it.
+fn drop_unproven_removed(
+    found: &mut relocation::Relocation,
+    rows: &[relocation::Row],
+    active: &std::collections::HashSet<i64>,
+    roots: &std::collections::HashMap<i64, PathBuf>,
+    gate: &PathGate,
+) {
+    let by_id: std::collections::HashMap<i64, &relocation::Row> =
+        rows.iter().map(|row| (row.id, row)).collect();
+    found.clear.retain(|m| {
+        let Some(old) = by_id.get(&m.old) else {
+            return false;
+        };
+        if active.contains(&old.source_id) {
+            return true;
+        }
+        let Some(root) = roots.get(&old.source_id).cloned() else {
+            return false;
+        };
+        let (folder, path) = (root.clone(), old.path.clone());
+        gate.ask(&root, move || {
+            std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_some())
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        }) == Some(true)
+    });
+}
+
+fn pair_of(found: &relocation::Match) -> crate::database::combine_records::CombinePair {
+    crate::database::combine_records::CombinePair {
+        old: found.old,
+        twin: found.twin,
+        date_may_differ: found.basis == relocation::Basis::NameSizeSystem,
+    }
+}
 
 /// The pairs a group would combine, from a fresh classification, in a fixed
 /// order. Only pairs the classification calls clear are ever included.
@@ -292,8 +359,9 @@ fn pairs_for(
                 .into(),
         ));
     }
-    let (rows, active, _) = relocation::load_rows(db)?;
+    let (rows, active, roots) = relocation::load_rows(db)?;
     let mut found = relocation::classify(&rows, &active);
+    drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
     // A pair with either side on storage that is away is never offered.
@@ -309,14 +377,17 @@ fn pairs_for(
                 .is_some_and(|row| !away.iter().any(|folder| row.path.starts_with(folder)))
         })
     });
-    let mut pairs: Vec<Pair> = found
-        .clear
-        .iter()
-        .map(|m| Pair {
-            old: m.old,
-            twin: m.twin,
-        })
-        .collect();
+    let wanted_checked = group == CleanupGroup::RelocatedClear;
+    let mut kept = Vec::new();
+    for found_match in std::mem::take(&mut found.clear) {
+        if (found_match.basis == relocation::Basis::SameChecksum) == wanted_checked
+            && !db.combine_conflicts(pair_of(&found_match))?
+        {
+            kept.push(found_match);
+        }
+    }
+    found.clear = kept;
+    let mut pairs: Vec<Pair> = found.clear.iter().map(pair_of).collect();
     pairs.sort_by_key(|p| (p.old, p.twin));
     let sample = found
         .clear

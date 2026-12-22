@@ -29,6 +29,9 @@ use archivefs_core::standalone_patch::{StandalonePatchInspection, inspect_standa
 use eframe::egui;
 use std::path::PathBuf;
 
+/// A chosen patch, read and inspected, or why it could not be.
+type ReadPatch = Result<(PathBuf, HackHashObservedHashes, StandalonePatchInspection), String>;
+
 #[derive(Default)]
 pub(super) struct HackHashPageState {
     store: Option<HackHashStore>,
@@ -43,6 +46,8 @@ pub(super) struct HackHashPageState {
     selected_patch: Option<PathBuf>,
     selected_patch_hashes: Option<HackHashObservedHashes>,
     selected_patch_inspection: Option<StandalonePatchInspection>,
+    /// A chosen patch still being read in the background.
+    pending_patch: Option<std::sync::mpsc::Receiver<ReadPatch>>,
     selected_output: Option<PathBuf>,
     apply_plan: Option<HackHashPatchApplyPlan>,
     apply_result: Option<HackHashPatchApplyResult>,
@@ -83,11 +88,11 @@ impl HackHashPageState {
         state
     }
 
-    fn choose_and_validate(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn choose_and_validate(&mut self, context: &egui::Context, clicked: bool) {
+        let Some(path) = crate::ui::picker::Dialog::new()
             .set_title("Choose the HackHash file you downloaded")
             .add_filter("HackHash export", &["json"])
-            .pick_file()
+            .pick_file_if(context, clicked)
         else {
             return;
         };
@@ -218,45 +223,77 @@ impl HackHashPageState {
         ));
     }
 
-    fn choose_patch(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn choose_patch(&mut self, context: &egui::Context, clicked: bool) {
+        let Some(path) = crate::ui::picker::Dialog::new()
+            // For the game shown, never one selected meanwhile.
+            .of(format!("{:?}", self.selected_base_hashes))
             .set_title("Choose local HackHash patch")
             .add_filter(
                 "Patch",
                 &["ips", "bps", "ups", "xdelta", "vcdiff", "ppf", "aps"],
             )
-            .pick_file()
+            .pick_file_if(context, clicked)
         else {
             return;
         };
-        match inspect_standalone_patch(&path) {
-            Ok(inspection) => {
-                let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-                match hash_file(&path, &TrustedRoots::from_paths([parent]), None) {
-                    Ok(hashes) => {
-                        self.selected_patch = Some(path);
-                        self.selected_patch_hashes = Some(HackHashObservedHashes::new(
-                            Some(&hashes.sha1),
-                            Some(&hashes.md5),
-                            Some(&hashes.crc32),
-                        ));
-                        self.selected_patch_inspection = Some(inspection);
-                        self.apply_plan = None;
-                        self.apply_result = None;
-                        self.undo_status = None;
-                        self.error = None;
-                    }
-                    Err(error) => self.error = Some(format!("Patch hash: {error:?}")),
-                }
-            }
-            Err(error) => self.error = Some(format!("Patch inspection: {error}")),
-        }
+        // A patch can be large and on a slow or stalled drive: read it off
+        // the interface thread. A newer choice replaces this one.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.pending_patch = Some(receiver);
+        crate::gui_v2::backend::spawn_worker(move || {
+            let result = inspect_standalone_patch(&path)
+                .map_err(|error| format!("Patch inspection: {error}"))
+                .and_then(|inspection| {
+                    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                    hash_file(&path, &TrustedRoots::from_paths([parent]), None)
+                        .map(|hashes| {
+                            let observed = HackHashObservedHashes::new(
+                                Some(&hashes.sha1),
+                                Some(&hashes.md5),
+                                Some(&hashes.crc32),
+                            );
+                            (path.clone(), observed, inspection)
+                        })
+                        .map_err(|error| format!("Patch hash: {error:?}"))
+                });
+            let _ = sender.send(result);
+        });
     }
 
-    fn choose_output(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn poll_patch(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.pending_patch else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok((path, hashes, inspection))) => {
+                self.selected_patch = Some(path);
+                self.selected_patch_hashes = Some(hashes);
+                self.selected_patch_inspection = Some(inspection);
+                self.apply_plan = None;
+                self.apply_result = None;
+                self.undo_status = None;
+                self.error = None;
+            }
+            Ok(Err(error)) => self.error = Some(error),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.error = Some("The patch could not be read.".into());
+            }
+        }
+        self.pending_patch = None;
+    }
+
+    fn choose_output(&mut self, context: &egui::Context, clicked: bool) {
+        let Some(path) = crate::ui::picker::Dialog::new()
+            .of(format!(
+                "{:?} {:?}",
+                self.selected_base_hashes, self.selected_patch
+            ))
             .set_title("Choose HackHash patched-ROM destination")
-            .save_file()
+            .save_file_if(context, clicked)
         else {
             return;
         };
@@ -331,6 +368,7 @@ impl HackHashPageState {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+        self.poll_patch(ui.ctx());
         ui.heading("ROM hack identification (HackHash)");
         ui.label("Optional. HackHash is a community list of known ROM hacks that helps EmuWiz recognise hacked games. Your library, scanning and Play all work without it, so you can skip this.");
         ui.label("EmuWiz never uploads your games, file names or file fingerprints.");
@@ -431,13 +469,11 @@ impl HackHashPageState {
             );
         }
         ui.horizontal_wrapped(|ui| {
-            if ui
+            let clicked = ui
                 .button("Add HackHash list…")
                 .on_hover_text("Pick the HackHash file you downloaded. EmuWiz checks it and shows what it contains first.")
-                .clicked()
-            {
-                self.choose_and_validate();
-            }
+                .clicked();
+            self.choose_and_validate(ui.ctx(), clicked);
             // Web-address features only appear once an address is set under
             // Advanced details, so the normal path never asks for a URL.
             let has_address = !self.remote_url.trim().is_empty();
@@ -532,13 +568,13 @@ impl HackHashPageState {
     }
 
     pub(super) fn show_selected_rom_evidence(&mut self, ui: &mut egui::Ui) {
+        self.poll_patch(ui.ctx());
         if let Some(result) = self.selected_identity.clone() {
             Self::show_identity_result(ui, &result);
             ui.separator();
             ui.strong("Hack readiness");
-            if ui.button("Choose local patch").clicked() {
-                self.choose_patch();
-            }
+            let clicked = ui.button("Choose local patch").clicked();
+            self.choose_patch(ui.ctx(), clicked);
             if let Some(path) = &self.selected_patch {
                 ui.label(format!("Patch: {}", path.display()));
             } else {
@@ -605,9 +641,8 @@ impl HackHashPageState {
             }
             ui.separator();
             ui.strong("Safe patch apply");
-            if ui.button("Choose output destination").clicked() {
-                self.choose_output();
-            }
+            let clicked = ui.button("Choose output destination").clicked();
+            self.choose_output(ui.ctx(), clicked);
             if let Some(output) = &self.selected_output {
                 ui.label(format!("Output destination: {}", output.display()));
             }
@@ -719,9 +754,8 @@ impl HackHashPageState {
         ui.label("HackHash");
         ui.label("No locally inspected output hashes are available for this ROM.");
         ui.label("Inspect hashes explicitly to compare patched output evidence.");
-        if ui.button("Choose local patch").clicked() {
-            self.choose_patch();
-        }
+        let clicked = ui.button("Choose local patch").clicked();
+        self.choose_patch(ui.ctx(), clicked);
         ui.label("HackHash is external community evidence and never native Verified identity.");
     }
 

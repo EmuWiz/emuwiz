@@ -52,7 +52,8 @@ const ROLLBACK_CONFIRMATION_PREFIX: &str = "ROLL BACK ";
 
 impl EmulatorInventoryPageState {
     pub(crate) fn refresh(&mut self) {
-        let inventory = emulator_inventory::discover_installed_emulators();
+        let mut inventory = emulator_inventory::discover_installed_emulators();
+        archivefs_core::emulator_resolve::enrich_inventory(&mut inventory);
         let remembered = match discovery_roots() {
             Ok(roots) => roots,
             Err(e) => {
@@ -640,6 +641,8 @@ fn update_artifact(
         InventoryEmulator::DosBox => "dosbox",
         InventoryEmulator::Caprice32 => "caprice32",
         InventoryEmulator::Beebjit => "beebjit",
+        InventoryEmulator::Cemu => "cemu",
+        InventoryEmulator::Amiberry => "amiberry",
     };
     let spec = emulator_download_spec(id).ok_or_else(|| {
         "No official artifact resolver is configured for this emulator.".to_string()

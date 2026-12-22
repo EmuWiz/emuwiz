@@ -890,10 +890,13 @@ pub(crate) fn folder_picker(ui: &mut egui::Ui, label: &str, value: &mut String) 
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 96.0 - ui.spacing().item_spacing.x).max(1.0);
             ui.add_sized(egui::vec2(width, 30.0), egui::TextEdit::singleline(value));
-            if ui
+            let pick_clicked = ui
                 .add_sized(egui::vec2(96.0, 30.0), egui::Button::new("Browse…"))
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new().set_title(label).pick_folder()
+                .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of((ui.id(), label))
+                .set_title(label)
+                .pick_folder_if(ui.ctx(), pick_clicked)
             {
                 *value = path.display().to_string();
             }

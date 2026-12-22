@@ -866,27 +866,28 @@ impl UserCheatImportPageState {
             }
             ui.horizontal_wrapped(|ui| {
                 let can_start = self.task.is_none();
-                if widgets::action_button(
+                let pick_clicked = widgets::action_button(
                     ui,
                     "Add cheat file",
                     widgets::ActionStyle::Primary,
                     can_start,
                 )
-                .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Cheat files", &["cht", "pnach"])
-                        .pick_file()
+                .clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .add_filter("Cheat files", &["cht", "pnach"])
+                    .pick_file_if(ui.ctx(), pick_clicked)
                 {
                     self.start_scan(context, path, false, library.to_vec());
                 }
-                if widgets::action_button(
+                let pick_clicked = widgets::action_button(
                     ui,
                     "Add cheat folder",
                     widgets::ActionStyle::Secondary,
                     can_start,
                 )
-                .clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                .clicked();
+                if let Some(path) =
+                    crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
                 {
                     self.start_scan(context, path, true, library.to_vec());
                 }
@@ -1085,16 +1086,17 @@ impl UserCheatImportPageState {
             ui.label(
                 "Choose a local OnFrame file, review the exact change, then confirm the install.",
             );
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Choose OnFrame file…",
                 widgets::ActionStyle::Primary,
                 !session.source_candidates.discovering,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Dolphin OnFrame", &["ini"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of((&game_id, &profile_id))
+                .add_filter("Dolphin OnFrame", &["ini"])
+                .pick_file_if(ui.ctx(), pick_clicked)
             {
                 session.discover(path, platform.clone());
             }
@@ -1265,16 +1267,20 @@ impl UserCheatImportPageState {
                 return;
             };
             let can_start = matches!(self.local_dolphin_install, LocalDolphinInstallStage::Idle);
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Choose a Dolphin cheat file…",
                 widgets::ActionStyle::Primary,
                 can_start,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Dolphin GameSettings", &["ini"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of((
+                    &install_context.candidate.game_id,
+                    &install_context.profile_id,
+                ))
+                .add_filter("Dolphin GameSettings", &["ini"])
+                .pick_file_if(ui.ctx(), pick_clicked)
             {
                 self.start_local_dolphin_install(
                     path,
@@ -2675,18 +2681,23 @@ impl UserCheatImportPageState {
             let enabled = context.title_id.is_some()
                 && context.profile.is_some()
                 && matches!(self.local_xenia_install, LocalXeniaInstallStage::Idle);
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Choose a Xenia .patch.toml file…",
                 widgets::ActionStyle::Primary,
                 enabled,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Xenia patches", &["patch.toml"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of((
+                    &context.title_id,
+                    context.profile.as_ref().map(|p| format!("{p:?}")),
+                ))
+                .add_filter("Xenia patches", &["patch.toml"])
+                .pick_file_if(ui.ctx(), pick_clicked)
+                && enabled
+                && let Some(profile) = context.profile.clone()
             {
-                let profile = context.profile.clone().expect("enabled picker has profile");
                 self.start_local_xenia_install(path, context.title_id.clone(), profile);
             }
         });
@@ -2718,10 +2729,10 @@ impl UserCheatImportPageState {
                     ui.label(format!("Game: {title} ({game_id}) — {platform_name}"));
                     ui.label("Paste code text or read one local file. Conversion is preview-only; nothing is installed or saved.");
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Choose cheat file…").clicked()
-                            && let Some(path) = rfd::FileDialog::new()
+                        let pick_clicked = ui.button("Choose cheat file…").clicked();
+if let Some(path) = crate::ui::picker::Dialog::new()
                                 .add_filter("Cheat text", &["txt", "ini", "pnach"])
-                                .pick_file()
+                                .pick_file_if(ui.ctx(), pick_clicked)
                         {
                             match HostReadOnlyFilesystem.read_bounded(&path, MAX_CONVERSION_INPUT_BYTES) {
                                 BoundedReadResult::Ok(bytes) => match String::from_utf8(bytes) {

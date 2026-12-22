@@ -27,6 +27,9 @@ fn pack_with(fixture: &Fixture, systems: Vec<String>) -> (DatSourcesPageState, S
         root_path: root.clone(),
         imported_unix_seconds: 0,
         selections: Default::default(),
+        ticked_dats: Default::default(),
+        away_dats: Default::default(),
+        news: Vec::new(),
         dats,
     }];
     (page, "bulk-pack".to_string(), root)
@@ -166,6 +169,7 @@ fn zero_selected_disables_staging_without_an_error() {
 
     // Even if the action arrives anyway it is a quiet no-op, not a banner.
     page.apply(DatSourcesPageAction::ApplyTosecSelection { pack_id });
+    page.wait_tosec_job();
     assert!(page.tosec_action_error.is_none());
     assert!(page.tosec_managed_error.is_none());
     assert!(page.view().tosec_managed.staged_preview.is_none());

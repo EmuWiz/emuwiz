@@ -3547,3 +3547,21 @@ fn every_system_name_takes_the_article_it_is_spoken_with() {
     assert_eq!(with_article("SNES"), "a SNES");
     assert_eq!(with_article("MAME"), "a MAME");
 }
+
+/// A Dragon 32/64 collection folder (`dragon-32-slash-64`) names its system:
+/// its `.cas` files are no longer left with no known system.
+#[test]
+fn dragon_collection_folders_resolve_to_the_dragon_platform() {
+    for folder in [
+        "dragon-32-slash-64",
+        "Dragon 32",
+        "dragon64",
+        "Dragon 32-64 (TOSEC)",
+    ] {
+        assert_eq!(
+            detect::platform_for_folder_name(folder).map(|platform| platform.id),
+            Some("Dragon / Tandy CoCo"),
+            "{folder}"
+        );
+    }
+}

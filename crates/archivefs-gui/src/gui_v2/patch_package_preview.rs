@@ -67,12 +67,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     ui.label(LIMIT);
     ui.label("Limits: 512 entries, 512 MiB expanded bytes, 16 directory levels, 1 MiB metadata. Folder packages are not offered here.");
     ui.horizontal(|ui| {
-        if ui
+        let pick_clicked = ui
             .add_enabled(state.loading.is_none(), egui::Button::new("Choose ZIP…"))
-            .clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("ZIP package", &["zip"])
-                .pick_file()
+            .clicked();
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .add_filter("ZIP package", &["zip"])
+            .pick_file_if(ui.ctx(), pick_clicked)
         {
             state.start(path, ui.ctx());
         }

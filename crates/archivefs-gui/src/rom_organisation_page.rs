@@ -3259,16 +3259,16 @@ fn show_rom_organisation_page_with_options(
                             .and_then(|name| name.to_str())
                             .unwrap_or("chosen folder")
                     ));
-                    if widgets::action_button(
+                    let pick_clicked = widgets::action_button(
                         ui,
                         "Change folder…",
                         widgets::ActionStyle::Secondary,
                         true,
                     )
-                    .clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title("Choose Linked Library Folder")
-                            .pick_folder()
+                    .clicked();
+                    if let Some(path) = crate::ui::picker::Dialog::new()
+                        .set_title("Choose Linked Library Folder")
+                        .pick_folder_if(ui.ctx(), pick_clicked)
                     {
                         state.library_root_draft = path.display().to_string();
                         state.save_library_root();
@@ -3283,16 +3283,16 @@ fn show_rom_organisation_page_with_options(
                         })
                         .color(theme::muted(ui)),
                     );
-                    if widgets::action_button(
+                    let pick_clicked = widgets::action_button(
                         ui,
                         "Choose folder…",
                         widgets::ActionStyle::Primary,
                         true,
                     )
-                    .clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title("Choose Linked Library Folder")
-                            .pick_folder()
+                    .clicked();
+                    if let Some(path) = crate::ui::picker::Dialog::new()
+                        .set_title("Choose Linked Library Folder")
+                        .pick_folder_if(ui.ctx(), pick_clicked)
                     {
                         state.library_root_draft = path.display().to_string();
                         state.save_library_root();
@@ -3336,16 +3336,16 @@ fn show_rom_organisation_page_with_options(
                             .and_then(|name| name.to_str())
                             .unwrap_or("chosen folder")
                     ));
-                    if widgets::action_button(
+                    let pick_clicked = widgets::action_button(
                         ui,
                         "Change folder…",
                         widgets::ActionStyle::Secondary,
                         true,
                     )
-                    .clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title("Choose Game Library Folder")
-                            .pick_folder()
+                    .clicked();
+                    if let Some(path) = crate::ui::picker::Dialog::new()
+                        .set_title("Choose Game Library Folder")
+                        .pick_folder_if(ui.ctx(), pick_clicked)
                     {
                         state.master_root_draft = path.display().to_string();
                         state.save_master_root();
@@ -3356,16 +3356,16 @@ fn show_rom_organisation_page_with_options(
                         egui::RichText::new("No game library folder is configured yet.")
                             .color(theme::muted(ui)),
                     );
-                    if widgets::action_button(
+                    let pick_clicked = widgets::action_button(
                         ui,
                         "Choose folder…",
                         widgets::ActionStyle::Primary,
                         true,
                     )
-                    .clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title("Choose Game Library Folder")
-                            .pick_folder()
+                    .clicked();
+                    if let Some(path) = crate::ui::picker::Dialog::new()
+                        .set_title("Choose Game Library Folder")
+                        .pick_folder_if(ui.ctx(), pick_clicked)
                     {
                         state.master_root_draft = path.display().to_string();
                         state.save_master_root();

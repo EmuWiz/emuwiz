@@ -1452,12 +1452,14 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
             {
                 click(Action::SetFileText(f));
             }
-            if ui.add_enabled(free, egui::Button::new("Choose…")).clicked() {
-                let mut dialog = rfd::FileDialog::new().add_filter("EmuWiz cheats", &["json"]);
-                if let Some(dir) = export_folder() {
+            let clicked = ui.add_enabled(free, egui::Button::new("Choose…")).clicked();
+            {
+                let mut dialog =
+                    crate::ui::picker::Dialog::new().add_filter("EmuWiz cheats", &["json"]);
+                if clicked && let Some(dir) = export_folder() {
                     dialog = dialog.set_directory(dir);
                 }
-                if let Some(p) = dialog.save_file() {
+                if let Some(p) = dialog.save_file_if(ui.ctx(), clicked) {
                     click(Action::SetFileText(p.display().to_string()));
                 }
             }

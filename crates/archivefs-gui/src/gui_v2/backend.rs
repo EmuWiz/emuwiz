@@ -54,6 +54,11 @@ pub(super) struct Preferences {
         skip_serializing_if = "is_default_auto_identify"
     )]
     pub auto_identify: bool,
+    /// The person's standing opt-in to identify games on network storage
+    /// and on archive mounts backed by other mounts in the same background
+    /// pass. Off unless switched on; the default is not written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_identify_remote: bool,
     #[serde(default)]
     pub document_roots: Vec<PathBuf>,
     #[serde(default)]
@@ -122,6 +127,7 @@ impl Default for Preferences {
             beginner_hints_enabled: true,
             amiga_display: Default::default(),
             auto_identify: true,
+            auto_identify_remote: false,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),
             document_reading: BTreeMap::new(),
@@ -341,6 +347,8 @@ pub(super) enum Command {
         snes9x_keys: Vec<String>,
         /// The library's games, for states matched by file name.
         games: Vec<archivefs_core::save_library::state_names::Candidate>,
+        /// Each game's title, for saves whose name reads like a game's.
+        titles: Vec<(i64, String)>,
         generation: u64,
     },
     SaveSnapshotHistory {
@@ -482,6 +490,7 @@ pub(super) enum Payload {
         /// worker, and each listed state's file-name match.
         state_names: archivefs_core::save_library::state_names::Associations,
         name_matches: super::saves_states::NameMatches,
+        suggestions: super::saves_states::NameSuggestions,
         content_hints: super::save_content_hints::ContentHints,
         /// When each listed save last changed (seconds since the epoch), read
         /// by the worker: the Save Centre shows dates, and the page thread
@@ -1352,6 +1361,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             mut roots,
             snes9x_keys,
             games,
+            titles,
             generation,
         } => {
             #[allow(unused_mut)]
@@ -1390,11 +1400,14 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             let name_matches =
                 super::saves_states::name_matches(&inventory.records, &state_names, &games);
+            let suggestions =
+                super::saves_states::name_suggestions(&inventory.records, &games, &titles);
             let content_hints = super::save_content_hints::content_hints(&inventory.records);
             let modified = super::save_centre_rows::modified_times(&inventory.records);
             Ok(Payload::PersistentStateInventory {
                 state_names,
                 name_matches,
+                suggestions,
                 content_hints,
                 modified,
                 inventory,

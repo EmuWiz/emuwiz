@@ -5992,6 +5992,103 @@ fn chd_recovery_undo_after_restart_keeps_output_and_partial_source_state() {
     );
 }
 
+/// dev.10.2 ran `classify_recovery_cleanup` - which reads and hashes every game
+/// file a journal names - inside `view()`, i.e. once per frame on the window
+/// thread. With a few hundred renamed disc images that is seconds per frame on
+/// every page. The answer is now computed once per journal load, on a worker
+/// when the app asks for that, and reused by every later frame.
+#[test]
+fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame() {
+    let (_fixture, _roms, page) = page_with_apply_plan(0);
+    let mut page = page.with_background_recovery_checks();
+    let tx = archivefs_core::dat::rename_apply::RenameTransaction {
+        transaction_id: "interrupted-cache-test".to_string(),
+        plan_generation: 1,
+        classifier_version: Some(
+            archivefs_core::dat::classification::CLASSIFIER_VERSION.to_string(),
+        ),
+        created_at_unix: 1,
+        source_scan_root: "/tmp/roms".to_string(),
+        state: archivefs_core::dat::rename_apply::TransactionState::Applying,
+        entries: vec![archivefs_core::dat::rename_apply::TransactionEntry {
+            operation: Default::default(),
+            source_path: PathBuf::from("/tmp/roms/a.bin"),
+            destination_path: PathBuf::from("/tmp/roms/b.bin"),
+            original_basename: "a.bin".to_string(),
+            proposed_basename: "b.bin".to_string(),
+            identity: archivefs_core::dat::rename_apply::ObjectIdentity {
+                size_bytes: 1,
+                modified_unix: 1,
+                kind: archivefs_core::dat::rename_apply::ObjectKind::RegularFile,
+                #[cfg(unix)]
+                ino: 1,
+                #[cfg(unix)]
+                dev: 1,
+                freshness: None,
+            },
+            preflight_passed: false,
+            preflight_failures: Vec::new(),
+            state: archivefs_core::dat::rename_apply::EntryState::Planned,
+            failure_reason: None,
+            applied_at_unix: None,
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        }],
+        created_directories: Vec::new(),
+        recovery_resolution: None,
+        recovery_resolved_at_unix: None,
+        unknown: Default::default(),
+    };
+    archivefs_core::dat::rename_apply::write_journal(
+        Path::new(&page.view().rename_apply.journal_dir),
+        &tx,
+    )
+    .unwrap();
+    page.refresh_recovery();
+
+    // Looking never waits for the check: the row is there at once, and until
+    // the worker answers it reads as the conservative "uncertain".
+    assert_eq!(page.view().rename_apply.recovery.len(), 1);
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    while page
+        .recovery_cleanup
+        .shared
+        .lock()
+        .unwrap()
+        .completed
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the background check never finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        page.poll(),
+        "the page repaints once the worker has delivered its answer"
+    );
+    assert_eq!(
+        page.view().rename_apply.recovery[0].cleanup,
+        archivefs_core::dat::rename_apply::classify_recovery_cleanup(
+            &page.recovery_transactions[0]
+        ),
+        "the delivered answer is exactly the core classification"
+    );
+
+    // Every later frame reuses the one answer instead of classifying again.
+    let first = page.recovery_cleanup.results(&page.recovery_transactions);
+    let second = page.recovery_cleanup.results(&page.recovery_transactions);
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    // Re-reading the journals invalidates it, so the next look recomputes.
+    page.refresh_recovery();
+    {
+        let shared = page.recovery_cleanup.shared.lock().unwrap();
+        assert_ne!(shared.completed, Some(shared.epoch));
+    }
+}
+
 #[test]
 fn an_interrupted_transaction_is_offered_for_recovery_and_never_auto_resumes() {
     let (_fixture, _roms, mut page) = page_with_apply_plan(0);
@@ -6826,6 +6923,7 @@ fn a_partial_tosec_pack_inventory_is_refused_and_nothing_is_saved() {
     }
     let mut page = fixture.page();
     page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack });
+    page.wait_tosec_job();
 
     let view = page.view();
     assert!(
@@ -6852,6 +6950,7 @@ fn tosec_pack_inventory_starts_with_empty_selection_and_renders_bounded_groups()
     );
     let mut page = fixture.page();
     page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.wait_tosec_job();
 
     let view = page.view();
     assert_eq!(view.tosec_packs.len(), 1);
@@ -6885,6 +6984,9 @@ fn deferred_tosec_groups_cannot_be_enabled_even_through_a_direct_page_action() {
         root_path: pack_root,
         imported_unix_seconds: 0,
         selections: Default::default(),
+        ticked_dats: Default::default(),
+        away_dats: Default::default(),
+        news: Vec::new(),
         dats: vec![TosecPackDat {
             relative_path: PathBuf::from("TOSEC-ISO - PC.dat"),
             raw_catalogue_name: "TOSEC-ISO - PC".to_string(),
@@ -6933,6 +7035,9 @@ fn tosec_group_rendering_never_draws_more_than_two_hundred_rows() {
         root_path: pack_root,
         imported_unix_seconds: 0,
         selections: Default::default(),
+        ticked_dats: Default::default(),
+        away_dats: Default::default(),
+        news: Vec::new(),
         dats,
     }];
 
@@ -6961,6 +7066,7 @@ fn tosec_missing_pack_is_honest_after_restart_and_selection_is_explicit() {
     );
     let mut page = fixture.page();
     page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.wait_tosec_job();
     let group = page.view().tosec_packs[0].groups[0].key.clone();
     let pack_id = page.view().tosec_packs[0].pack_id.clone();
     page.apply(DatSourcesPageAction::SetTosecSelection {
@@ -6990,6 +7096,7 @@ fn tosec_selection_stages_then_activates_managed_content_without_source_dependen
     );
     let mut page = fixture.page();
     page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: pack.clone() });
+    page.wait_tosec_job();
     let view = page.view();
     let pack_id = view.tosec_packs[0].pack_id.clone();
     let key = view.tosec_packs[0].groups[0].key.clone();
@@ -6999,6 +7106,7 @@ fn tosec_selection_stages_then_activates_managed_content_without_source_dependen
         enabled: true,
     });
     page.apply(DatSourcesPageAction::ApplyTosecSelection { pack_id });
+    page.wait_tosec_job();
 
     assert!(page.view().tosec_managed.staged_preview.is_some());
     assert!(page.view().rows.is_empty());
@@ -7010,9 +7118,15 @@ fn tosec_selection_stages_then_activates_managed_content_without_source_dependen
         .unwrap()
         .release_identifier
         .clone();
+    let generation_before = page.identity_enrichment_generation();
     page.apply(DatSourcesPageAction::ActivateTosecSnapshot {
         pack_id: staged_pack_id,
     });
+    page.wait_tosec_job();
+    assert!(
+        page.identity_enrichment_generation() > generation_before,
+        "activating catalogues makes identification look again at unmatched games"
+    );
 
     assert_eq!(page.view().rows.len(), 1);
     let applied = page.tosec_last_apply.as_ref().unwrap();
@@ -9887,4 +10001,394 @@ fn folder_checks_skip_mounted_files_until_they_are_included_and_confirmed() {
     let view = page.view();
     assert_eq!(view.audit.as_ref().expect("both files").files_scanned, 2);
     assert_eq!(view.remote_offer, None);
+}
+
+/// The page looks at the journal folder cheaply and re-reads and re-parses the
+/// journals only when something in it changed - not on every frame.
+#[test]
+fn recovery_list_is_re_read_only_when_the_journal_folder_changes() {
+    let (_fixture, _roms, mut page) = page_with_apply_plan(0);
+    page.recovery_stamp_checked = None;
+    page.poll();
+    assert!(page.recovery_stamp.is_some());
+    let first = page.recovery_stamp;
+    // Unchanged folder: a stale in-memory list is NOT rebuilt by a poll.
+    page.recovery_transactions.clear();
+    page.recovery_stamp_checked = None;
+    page.poll();
+    assert_eq!(page.recovery_stamp, first);
+    assert!(page.recovery_transactions.is_empty());
+    // A journal appears: the next poll re-reads and lists it.
+    let tx = archivefs_core::dat::rename_apply::RenameTransaction {
+        transaction_id: "interrupted-stamp-test".to_string(),
+        plan_generation: 1,
+        classifier_version: Some(
+            archivefs_core::dat::classification::CLASSIFIER_VERSION.to_string(),
+        ),
+        created_at_unix: 1,
+        source_scan_root: "/tmp/roms".to_string(),
+        state: archivefs_core::dat::rename_apply::TransactionState::Applying,
+        entries: vec![archivefs_core::dat::rename_apply::TransactionEntry {
+            operation: Default::default(),
+            source_path: PathBuf::from("/tmp/roms/a.bin"),
+            destination_path: PathBuf::from("/tmp/roms/b.bin"),
+            original_basename: "a.bin".to_string(),
+            proposed_basename: "b.bin".to_string(),
+            identity: archivefs_core::dat::rename_apply::ObjectIdentity {
+                size_bytes: 1,
+                modified_unix: 1,
+                kind: archivefs_core::dat::rename_apply::ObjectKind::RegularFile,
+                #[cfg(unix)]
+                ino: 1,
+                #[cfg(unix)]
+                dev: 1,
+                freshness: None,
+            },
+            preflight_passed: false,
+            preflight_failures: Vec::new(),
+            state: archivefs_core::dat::rename_apply::EntryState::Planned,
+            failure_reason: None,
+            applied_at_unix: None,
+            rolled_back_at_unix: None,
+            unknown: Default::default(),
+        }],
+        created_directories: Vec::new(),
+        recovery_resolution: None,
+        recovery_resolved_at_unix: None,
+        unknown: Default::default(),
+    };
+    archivefs_core::dat::rename_apply::write_journal(
+        Path::new(&page.view().rename_apply.journal_dir),
+        &tx,
+    )
+    .unwrap();
+    page.recovery_stamp_checked = None;
+    page.poll();
+    assert_ne!(page.recovery_stamp, first);
+    assert!(
+        page.recovery_transactions
+            .iter()
+            .any(|t| t.transaction_id == "interrupted-stamp-test")
+    );
+}
+
+#[test]
+fn a_journalled_pack_update_can_still_be_undone_after_a_restart() {
+    let fixture = Fixture::new();
+    assert!(
+        !fixture.page().view().pack_undo_available,
+        "nothing to undo yet"
+    );
+    let copy = fixture.write("config/dat_sources.toml.before-pack-update-42", "");
+    archivefs_core::dat::tosec_release_pack::write_pack_update_journal(
+        &archivefs_core::dat::tosec_release_pack::PackUpdateJournal {
+            new_pack_id: "new".into(),
+            older_packs: Vec::new(),
+            registry_copy: copy,
+            created_unix_seconds: 42,
+        },
+    )
+    .unwrap();
+    // A fresh page is what EmuWiz builds after it restarts.
+    let reopened = fixture.page();
+    assert!(
+        reopened.view().pack_undo_available,
+        "the recovery record on disk offers Undo after a restart"
+    );
+}
+
+/// The owner's 888 ticked groups became 801 at startup: the list was saved
+/// when the same files were grouped under other names.
+#[test]
+fn ticked_tosec_groups_survive_the_startup_check_and_a_restart() {
+    use archivefs_core::dat::tosec_release_pack::{
+        PersistedTosecPack, TosecMediaType, background::check_registered_packs,
+        inventory_release_pack, load_tosec_packs, save_tosec_packs,
+    };
+    let fixture = Fixture::new();
+    let dat = b"<?xml version=\"1.0\"?><datafile><header><name>x</name></header></datafile>";
+    let folder = fixture.dir("pack/TOSEC/Acorn Archimedes");
+    for name in ["Games - [ADF]", "Compilations - Games - [ADF]"] {
+        let file = format!("Acorn Archimedes - {name} (TOSEC-v2025-01-01_CM).dat");
+        std::fs::write(folder.join(file), dat).unwrap();
+    }
+    let inventory = inventory_release_pack(&fixture.root.join("pack")).unwrap();
+    let mut dats = inventory.dats.clone();
+    for dat in &mut dats {
+        dat.media = TosecMediaType::Other;
+        if dat.raw_catalogue_name.contains("Compilations") {
+            dat.system = "Acorn Archimedes - Compilations".into();
+        }
+    }
+    let packs_path = fixture.page().tosec_packs_path.clone();
+    let saved = PersistedTosecPack {
+        pack_id: inventory.pack_id.clone(),
+        root_path: inventory.pack_root.clone(),
+        imported_unix_seconds: 1,
+        selections: dats.iter().map(|dat| dat.selection_key()).collect(),
+        ticked_dats: Default::default(),
+        away_dats: Default::default(),
+        news: Vec::new(),
+        dats,
+    };
+    assert_eq!(saved.selections.len(), 2);
+    save_tosec_packs(&packs_path, std::slice::from_ref(&saved)).unwrap();
+
+    // EmuWiz starts and its background check re-reads the pack's folder.
+    let mut page = fixture.page();
+    let stamps = fixture.root.join("stamps.json");
+    let report = check_registered_packs(&page.tosec_packs, &stamps, &BTreeSet::new());
+    assert_eq!(
+        page.apply_background_pack_refreshes(&report.refreshes),
+        Ok(1)
+    );
+
+    // The next start: both catalogues are still ticked, none is waiting.
+    let view = fixture.page().view();
+    assert_eq!(view.tosec_packs[0].selected_dat_count, 2);
+    assert!(view.tosec_packs[0].gone.is_empty());
+    assert!(
+        view.tosec_packs[0]
+            .groups
+            .iter()
+            .all(|g| g.left_off.is_empty())
+    );
+    let on_disk = load_tosec_packs(&packs_path).unwrap();
+    assert_eq!(on_disk[0].selected_dats().count(), 2);
+}
+
+/// An imported pack of three Archimedes catalogues and an older release of it
+/// that is already installed, with choices about each.
+fn page_with_an_older_release(fixture: &Fixture) -> (DatSourcesPageState, PathBuf) {
+    use archivefs_core::dat::tosec_release_pack::{inventory_release_pack, save_tosec_packs};
+    for (folder, names) in [
+        (
+            "old",
+            &["Games - [ADF]", "Demos - [ADF]", "Applications - [ADF]"][..],
+        ),
+        (
+            "new",
+            &[
+                "Games - [ADF]",
+                "Demos - [ADF]",
+                "Applications - [ADF]",
+                "Games - [DSK]",
+            ],
+        ),
+    ] {
+        for name in names {
+            fixture.write(
+                &format!("{folder}/Acorn Archimedes - {name} (TOSEC-v2025-01-01_CM).dat"),
+                &format!("{TOSEC_AMIGA_FLOPPY}<!-- {folder} {name} -->"),
+            );
+        }
+    }
+    let inventory = inventory_release_pack(&fixture.root.join("old")).unwrap();
+    let demos = inventory
+        .dats
+        .iter()
+        .find(|dat| dat.raw_catalogue_name.contains("Demos"))
+        .unwrap()
+        .selection_key();
+    let saved = PersistedTosecPack {
+        pack_id: inventory.pack_id.clone(),
+        root_path: inventory.pack_root.clone(),
+        imported_unix_seconds: 5,
+        selections: [demos].into(),
+        ticked_dats: Default::default(),
+        away_dats: Default::default(),
+        news: Vec::new(),
+        dats: inventory.dats,
+    };
+    // An even older release, with everything on: its choices are out of date.
+    let mut oldest = saved.clone();
+    oldest.pack_id = "a-much-older-release".into();
+    oldest.imported_unix_seconds = 1;
+    oldest.selections = saved.dats.iter().map(|dat| dat.selection_key()).collect();
+    for dat in &mut oldest.dats {
+        dat.content_sha256 = None;
+    }
+    save_tosec_packs(&fixture.page().tosec_packs_path, &[oldest, saved]).unwrap();
+    (fixture.page(), fixture.root.join("new"))
+}
+
+fn ticked_names(page: &DatSourcesPageState, folder: &str) -> Vec<String> {
+    let pack = page
+        .tosec_packs
+        .iter()
+        .find(|pack| pack.root_path.ends_with(folder))
+        .unwrap();
+    pack.selected_dats()
+        .map(|dat| dat.raw_catalogue_name.clone())
+        .collect()
+}
+
+#[test]
+fn importing_an_updated_pack_neither_loses_a_choice_nor_turns_one_on() {
+    use archivefs_core::dat::tosec_release_pack::inventory_release_pack;
+    let fixture = Fixture::new();
+    let (mut page, new) = page_with_an_older_release(&fixture);
+    // The one-step import, for someone who has Archimedes games: Games was
+    // left off before, so it is not suggested again.
+    let inventory = inventory_release_pack(&new).unwrap();
+    let registered = page.register_inventory(inventory).expect("an update");
+    let owned = ["Acorn Archimedes".to_string()].into();
+    page.finish_pack_import(registered, owned, &Default::default(), false);
+    let ticked = ticked_names(&page, "new");
+    assert_eq!(ticked.len(), 1, "{ticked:?}");
+    assert!(ticked[0].contains("Demos"));
+    let notes = page.take_activity_notes();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("choices were kept"));
+    assert_eq!(page.tosec_action_error, None);
+    let staged = page.view().tosec_managed.staged_preview.unwrap();
+    assert_eq!(staged.dat_count, 1, "what is ticked is staged");
+}
+
+#[test]
+fn choosing_an_updated_release_folder_keeps_choices_and_says_so() {
+    let fixture = Fixture::new();
+    let (mut page, new) = page_with_an_older_release(&fixture);
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root: new });
+    assert!(page.is_busy(), "read off the window thread");
+    page.wait_tosec_job();
+    let ticked = ticked_names(&page, "new");
+    assert!(
+        ticked.len() == 1 && ticked[0].contains("Demos"),
+        "{ticked:?}"
+    );
+    let notice = page.view().pack_notice.unwrap();
+    assert!(notice.contains("choices were kept"), "{notice}");
+    assert_eq!(page.take_activity_notes(), [notice]);
+    assert!(page.take_activity_notes().is_empty(), "said once");
+}
+
+#[test]
+fn refresh_names_a_missing_ticked_catalogue_and_disable_all_lets_it_go() {
+    let fixture = Fixture::new();
+    let (mut page, _) = page_with_an_older_release(&fixture);
+    page.tosec_packs
+        .retain(|pack| pack.root_path.ends_with("old"));
+    page.tosec_packs
+        .retain(|pack| pack.imported_unix_seconds == 5);
+    let pack_id = page.tosec_packs[0].pack_id.clone();
+    let demos = fixture
+        .root
+        .join("old/Acorn Archimedes - Demos - [ADF] (TOSEC-v2025-01-01_CM).dat");
+    let content = std::fs::read(&demos).unwrap();
+    std::fs::remove_file(&demos).unwrap();
+    page.apply(DatSourcesPageAction::RefreshCatalogues);
+    assert!(page.is_busy(), "read off the window thread");
+    page.wait_tosec_job();
+    let view = page.view();
+    assert!(view.tosec_packs[0].gone[0].contains("Demos"));
+    assert!(view.pack_notice.as_ref().unwrap().contains("Demos"));
+    assert!(page.take_activity_notes()[0].contains("Demos"));
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, "are not available"));
+
+    page.apply(DatSourcesPageAction::SetTosecSelectionMatching {
+        pack_id,
+        filter: String::new(),
+        enabled: false,
+    });
+    assert!(page.view().tosec_packs[0].gone.is_empty());
+    std::fs::write(&demos, content).unwrap();
+    page.apply(DatSourcesPageAction::RefreshCatalogues);
+    page.wait_tosec_job();
+    assert_eq!(page.view().tosec_packs[0].dat_count, 3);
+    assert_eq!(page.view().tosec_packs[0].selected_dat_count, 0);
+}
+
+#[test]
+fn undo_stays_available_when_the_pack_list_cannot_be_saved() {
+    let fixture = Fixture::new();
+    let copy = fixture.write("config/dat_sources.toml.before-pack-update-42", "");
+    archivefs_core::dat::tosec_release_pack::write_pack_update_journal(
+        &archivefs_core::dat::tosec_release_pack::PackUpdateJournal {
+            new_pack_id: "new".into(),
+            older_packs: Vec::new(),
+            registry_copy: copy,
+            created_unix_seconds: 42,
+        },
+    )
+    .unwrap();
+    let mut page = fixture.page();
+    // A folder where the file belongs: it cannot be replaced.
+    page.tosec_packs_path = fixture.dir("config/not-a-file");
+    fixture.write("config/not-a-file/inside", "x");
+    page.apply(DatSourcesPageAction::UndoTosecPackUpdate);
+    let error = page.tosec_action_error.clone().unwrap();
+    assert!(error.contains("Nothing was undone"), "{error}");
+    assert!(
+        fixture.page().view().pack_undo_available,
+        "can be tried again"
+    );
+}
+
+#[test]
+fn a_choice_changed_while_the_folders_are_read_is_kept_and_new_ticks_are_said() {
+    let fixture = Fixture::new();
+    let (mut page, _) = page_with_an_older_release(&fixture);
+    page.tosec_packs
+        .retain(|pack| pack.imported_unix_seconds == 5);
+    let pack_id = page.tosec_packs[0].pack_id.clone();
+    // A new catalogue in the ticked group (Demos) and one in no ticked group.
+    for name in ["Demos - Animations - [ADF]", "Magazines - [ADF]"] {
+        fixture.write(
+            &format!("old/Acorn Archimedes - {name} (TOSEC-v2025-01-01_CM).dat"),
+            &format!("{TOSEC_AMIGA_FLOPPY}<!-- new {name} -->"),
+        );
+    }
+    let key = |page: &DatSourcesPageState, name: &str| {
+        let mut dats = page.tosec_packs[0].dats.iter();
+        let dat = dats.find(|dat| dat.raw_catalogue_name.contains(name));
+        dat.unwrap().selection_key()
+    };
+    page.apply(DatSourcesPageAction::RefreshCatalogues);
+    // Meanwhile Applications goes on and Demos goes off.
+    for (name, enabled) in [("Applications", true), ("Demos", false)] {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack_id.clone(),
+            key: key(&page, name),
+            enabled,
+        });
+    }
+    page.wait_tosec_job();
+    assert_eq!(page.view().tosec_packs[0].dat_count, 5);
+    let ticked = ticked_names(&page, "old");
+    assert!(
+        ticked.len() == 1 && ticked[0].contains("Applications"),
+        "{ticked:?}"
+    );
+
+    // A later one joins the group that is on: said, on the page and after a
+    // restart, until the selection is added.
+
+    let more =
+        "old/Acorn Archimedes - Compilations - Applications - [ADF] (TOSEC-v2026-01-01_CM).dat";
+    fixture.write(more, &format!("{TOSEC_AMIGA_FLOPPY}<!-- more -->"));
+    page.apply(DatSourcesPageAction::RefreshCatalogues);
+    page.wait_tosec_job();
+    let view = fixture.page().view();
+    let news = view.tosec_packs[0].news.join(" ");
+    assert!(news.contains("1 new catalogue(s) are ticked"), "{news}");
+    assert!(news.contains("not in use yet"), "{news}");
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, "Since your last choices"));
+}
+
+#[test]
+fn a_pack_with_no_readable_catalogue_is_not_imported() {
+    let fixture = Fixture::new();
+    let (mut page, new) = page_with_an_older_release(&fixture);
+    let before = page.tosec_packs.len();
+    let mut inventory =
+        archivefs_core::dat::tosec_release_pack::inventory_release_pack(&new).unwrap();
+    let dats = inventory.dats.drain(..).map(|dat| dat.relative_path);
+    inventory.unreadable_dats = dats.collect();
+    assert!(page.register_inventory(inventory).is_none());
+    assert_eq!(page.tosec_packs.len(), before);
+    let error = page.tosec_action_error.unwrap();
+    assert!(error.contains("Nothing imported"), "{error}");
 }
