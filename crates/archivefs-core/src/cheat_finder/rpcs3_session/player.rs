@@ -323,8 +323,6 @@ pub fn start_for_player(
             exdata: exdata.is_dir().then_some(exdata),
             savedata: savedata.is_dir().then_some(savedata),
             update_installed: update_installed(&config, &title_id, &content),
-            gui_state: Some(config.join("GuiConfigs/persistent_settings.dat"))
-                .filter(|f| std::fs::symlink_metadata(f).is_ok_and(|m| m.is_file())),
         },
         &title_id,
         output,

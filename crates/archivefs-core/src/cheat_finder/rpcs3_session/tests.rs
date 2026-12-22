@@ -15,7 +15,6 @@ fn emulator(output: Output) -> Rpcs3Emulator {
             exdata: None,
             savedata: None,
             update_installed: false,
-            gui_state: None,
         },
         "NPEB00526",
         output,
