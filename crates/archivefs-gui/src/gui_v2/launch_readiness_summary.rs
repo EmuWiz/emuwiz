@@ -248,25 +248,33 @@ fn is_held(plan: &LaunchPlan) -> bool {
 /// blocked, carries no blocker at all (so no missing core or core tie), is
 /// not the held emulator, and that the shared launch-choice gate lets the
 /// player choose. `None` when there is none: the button is left out.
+/// `launchable` is the Launch page's "Use once" gate
+/// (`launch_readiness_page::launchable_once`): the first route that passes
+/// it is the one offered, never an earlier one that fails it.
 #[must_use]
-pub(crate) fn play_once_route(plan: &LaunchPlan) -> Option<&LaunchCandidate> {
+pub(crate) fn play_once_route<'plan>(
+    plan: &'plan LaunchPlan,
+    launchable: &dyn Fn(&LaunchCandidate) -> bool,
+) -> Option<&'plan LaunchCandidate> {
     use crate::emulator_setup::chosen_copy::stopped_by_chosen_copy;
     plan.candidates.iter().find(|candidate| {
         candidate.readiness != LaunchReadiness::Blocked
             && candidate.blockers.is_empty()
             && !stopped_by_chosen_copy(candidate)
             && archivefs_core::launch::launch_choice::is_choosable(plan, candidate)
+            && launchable(candidate)
     })
 }
 
 /// The one-time choice "Play once using …" makes: kept in memory for the
 /// next launch of this game only, never saved (no default, no installation
-/// choice, no remembered profile).
+/// choice, no remembered profile). `launchable` as in [`play_once_route`].
 #[must_use]
 pub(crate) fn play_once_choice(
     plan: &LaunchPlan,
+    launchable: &dyn Fn(&LaunchCandidate) -> bool,
 ) -> Option<archivefs_core::launch::launch_choice::LaunchOnceChoice> {
-    let candidate = play_once_route(plan)?;
+    let candidate = play_once_route(plan, launchable)?;
     Some(archivefs_core::launch::launch_choice::LaunchOnceChoice {
         platform_id: plan.platform_id.clone()?,
         game_key: plan.game_key.clone()?,
@@ -280,6 +288,16 @@ pub(crate) fn play_once_choice(
 /// the game plays or nothing was chosen.
 #[must_use]
 pub(crate) fn held_choice(plan: &LaunchPlan) -> Option<HeldChoice> {
+    held_choice_gated(plan, &|_| true)
+}
+
+/// [`held_choice`], with "Play once" offered only for a route `launchable`
+/// lets start once (see [`play_once_route`]).
+#[must_use]
+pub(crate) fn held_choice_gated(
+    plan: &LaunchPlan,
+    launchable: &dyn Fn(&LaunchCandidate) -> bool,
+) -> Option<HeldChoice> {
     use crate::emulator_setup::chosen_copy;
     let held = is_held(plan);
     let selected = selected_candidate(plan);
@@ -299,8 +317,8 @@ pub(crate) fn held_choice(plan: &LaunchPlan) -> Option<HeldChoice> {
                         .iter()
                         .all(|blocker| blocker.kind == LaunchBlockerKind::ProfileIneligible)))
     });
-    let play_once = play_once_route(plan)
-        .zip(play_once_choice(plan))
+    let play_once = play_once_route(plan, launchable)
+        .zip(play_once_choice(plan, launchable))
         .map(|(route, once)| {
             (
                 format!("Play once using {}", route_display_name(route)),
@@ -592,12 +610,9 @@ pub(crate) fn project_gated(
             summary.status,
             ReadinessPresentationState::Ready | ReadinessPresentationState::ReadyWithWarnings
         )
-        && let Some(mut held) = held_choice(plan)
+        && let Some(held) = held_choice_gated(plan, launchable)
     {
-        // "Play once" only where that route really starts this game once.
-        if !play_once_route(plan).is_some_and(launchable) {
-            held.play_once = None;
-        }
+        // ("Play once" only for a route that really starts this game once.)
         // Never switched away from by itself: the card says which emulator
         // the player chose and why it can't start this game. (A held saved
         // emulator default keeps its own headline and words.)
@@ -4289,6 +4304,54 @@ pub(crate) mod tests {
         assert_eq!(action, Some(ReadinessAction::SetUpEmulator), "{labels:?}");
     }
 
+    /// "Play once" offers the first route the "Use once" gate lets start,
+    /// never an earlier unblocked one that fails it (which would hide a
+    /// route that works).
+    #[test]
+    fn play_once_skips_a_route_the_use_once_gate_refuses() {
+        let mut input = held_duckstation(true);
+        let LaunchReadinessInput::Plan { plan, .. } = &mut input else {
+            unreachable!()
+        };
+        let mut second = plan.candidates[1].clone();
+        second.target = LaunchTarget::Standalone {
+            adapter_id: "pcsx2",
+            profile_id: "pcsx2:second".into(),
+            profile_path: None,
+        };
+        plan.candidates.push(second);
+        let gate = |candidate: &LaunchCandidate| {
+            matches!(
+                &candidate.target,
+                LaunchTarget::Standalone { profile_id, .. } if profile_id == "pcsx2:second"
+            )
+        };
+        let LaunchReadinessInput::Plan { plan, .. } = &input else {
+            unreachable!()
+        };
+        // The first unblocked route fails the gate, the second passes.
+        assert!(!gate(&plan.candidates[1]));
+        assert_eq!(
+            play_once_route(plan, &gate).map(|route| &route.target),
+            Some(&plan.candidates[2].target)
+        );
+        assert_eq!(
+            play_once_choice(plan, &gate).map(|once| once.option_id),
+            Some("standalone/pcsx2/pcsx2:second".to_owned())
+        );
+        let summary = project_gated(&input, ReadinessFreshness::Current, &gate);
+        assert_eq!(
+            summary.held_choice.expect("held").play_once,
+            Some((
+                "Play once using PCSX2".to_owned(),
+                "standalone/pcsx2/pcsx2:second".to_owned()
+            ))
+        );
+        // Nothing passes: no "Play once" at all.
+        let summary = project_gated(&input, ReadinessFreshness::Current, &|_| false);
+        assert_eq!(summary.held_choice.expect("held").play_once, None);
+    }
+
     /// A held saved emulator default (no chosen copy) gets the same Fix
     /// route, Emulator Setup for the emulator it names; where the saved
     /// choices can't be read, the plain line instead of a Fix.
@@ -4444,7 +4507,7 @@ pub(crate) mod tests {
         };
         assert!(selected_candidate(plan).is_none());
         // The one-time choice names the stand-in, for this game only.
-        let once = play_once_choice(plan).expect("one-time choice");
+        let once = play_once_choice(plan, &|_| true).expect("one-time choice");
         assert_eq!(once.option_id, "standalone/pcsx2/pcsx2:stand-in");
         assert_eq!(once.game_key, "SLUS-00000");
         // A Play once that could not start falls back to the Launch page,
