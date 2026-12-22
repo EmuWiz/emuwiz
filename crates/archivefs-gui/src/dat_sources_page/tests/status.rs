@@ -418,8 +418,17 @@ fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back(
         "new-pack/Altos - Systems (TOSEC-v2017-07-05_CM).dat",
         &unsigned,
     );
+    assert!(fixture.page().save_registry(registry, &[]));
     let mut page = fixture.page();
-    assert!(page.save_registry(registry, &[]));
+    let limits = page.limits;
+    archivefs_core::dat::sources::auto_validate::check_catalogues(
+        &fixture.config_path,
+        limits,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_, _, _| {},
+    )
+    .unwrap();
+    page.reload_setup();
     let before = std::fs::read(&fixture.config_path).unwrap();
 
     page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
@@ -497,9 +506,169 @@ fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back(
         "no file goes"
     );
 
+    wait_catalogue_check(&mut page);
     page.undo_tosec_pack_update();
     let after = std::fs::read(&fixture.config_path).unwrap();
     assert!(before == after, "Undo gives exactly the list from before");
+}
+
+/// Lets the page go on until the new catalogues were read.
+fn wait_catalogue_check(page: &mut DatSourcesPageState) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.catalogue_check.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the check never ended"
+        );
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The whole way, without a restart: a pack is taken into use, its catalogue
+/// gets its system, identification is told, and the game is verified. On the
+/// owner's list 2,789 new catalogues stayed without a system, so nothing was
+/// checked with them.
+#[test]
+fn a_pack_taken_into_use_verifies_a_game_without_a_restart() {
+    use archivefs_core::dat::auto_identify::{
+        AutoPassInputs, AutoPassLimits, FIRST_RUN_BACKUP_PURPOSE, run_background_pass,
+    };
+    use archivefs_core::dat::catalogue_selection::{
+        CatalogueInventoryInputs, resolve_catalogue_for_platform,
+    };
+    use archivefs_core::dat::configured_catalogues::{
+        configured_catalogues, resolve_configured_catalogue,
+    };
+    let fixture = Fixture::new();
+    let games = fixture.dir("collection");
+    let game = fixture.write("collection/Amiga/Synthetic (1990).adf", &"game".repeat(500));
+    let mounts = fixture.dir("mounts");
+    let config = fixture.write(
+        "config/config.toml",
+        &format!(
+            "source_folders = []\nmount_root = \"{}\"\n",
+            mounts.display()
+        ),
+    );
+    let database = fixture.root.join("config/library.sqlite3");
+    archivefs_core::add_source_folder_at(&config, &database, &games).unwrap();
+    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
+    let hashes = archivefs_core::identity_source::hashing::hash_file_reporting(
+        &game,
+        &TrustedRoots::none(),
+        None,
+        &|_| {},
+    )
+    .unwrap();
+    fixture.write(
+        "pack/TOSEC/Commodore Amiga - Games - [ADF] (TOSEC-v2021-01-09_CM).dat",
+        &format!(
+            "<?xml version=\"1.0\"?><datafile><header>\
+             <name>Commodore Amiga - Games - [ADF]</name>\
+             <description>Commodore Amiga - Games - [ADF] (TOSEC-v2021-01-09)</description>\
+             <category>TOSEC</category><version>2021-01-09</version><author>TOSEC</author>\
+             <homepage>TOSEC</homepage></header><game name=\"Synthetic (1990)\">\
+             <description>Synthetic (1990)</description>\
+             <rom name=\"Synthetic (1990).adf\" size=\"2000\" crc=\"{}\" sha1=\"{}\"/>\
+             </game></datafile>",
+            hashes.crc32, hashes.sha1
+        ),
+    );
+    fixture.write("config/auto_catalogues.json", "{\"enabled\": true}");
+
+    let mut page = fixture.page().with_database_path(Some(database.clone()));
+    let root = fixture.root.join("pack");
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = page.view().tosec_packs[0].clone();
+    page.apply(DatSourcesPageAction::SetTosecSelection {
+        pack_id: pack.pack_id.clone(),
+        key: pack.groups[0].key.clone(),
+        enabled: true,
+    });
+    let step = use_step(&page).expect("offered");
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+    let told = page.identity_enrichment_generation();
+    wait_catalogue_check(&mut page);
+
+    let entry = &page.saved.entries()[0];
+    assert_eq!(entry.platform.as_deref(), Some("Amiga"));
+    assert!(page.identity_enrichment_generation() > told);
+    // What identification does when it is told so.
+    let managed = Default::default();
+    let managed_root = fixture.dir("managed-dats");
+    let inputs = CatalogueInventoryInputs {
+        local_registry: &page.saved,
+        managed_sources: &managed,
+        managed_root: &managed_root,
+        limits: page.limits,
+    };
+    let configured = configured_catalogues(inputs);
+    let report = run_background_pass(
+        &database,
+        &AutoPassInputs {
+            configured: &configured,
+            for_platform: &|platform| resolve_catalogue_for_platform(platform, inputs),
+            resolve: &|id| resolve_configured_catalogue(id, inputs),
+            trusted: &TrustedRoots::none(),
+            gate: &|| Ok(()),
+            make_backup: &|path| {
+                archivefs_core::create_verified_library_backup(path, FIRST_RUN_BACKUP_PURPOSE)
+            },
+            busy: &|| false,
+            include_remote: false,
+        },
+        AutoPassLimits::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let first = report.first_match.expect("a game was checked");
+    assert_eq!(first.verified, 1, "verified without a restart: {first:?}");
+}
+
+/// Stopping the check loses nothing: it says what is still to be read, and
+/// the next check reads the rest. One that cannot be read holds up no other.
+#[test]
+fn a_stopped_check_of_new_catalogues_is_finished_by_the_next_one() {
+    use archivefs_core::dat::sources::auto_validate::check_catalogues;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = Fixture::new();
+    let mut registry = DatSourceRegistry::default();
+    for (id, text) in [
+        ("a", super::TOSEC_AMIGA_FLOPPY),
+        ("b", "not a catalogue"),
+        ("c", super::TOSEC_AMIGA_FLOPPY),
+    ] {
+        let file = fixture.write(&format!("{id}.dat"), text);
+        let entry = DatSourceEntry::new(id.into(), id.into(), file, DatSourceKind::File);
+        registry.add(entry).unwrap();
+    }
+    let mut page = fixture.page();
+    assert!(page.save_registry(registry, &[]));
+    let stop = AtomicBool::new(false);
+    let first = check_catalogues(&fixture.config_path, page.limits, &stop, &mut |_, _, _| {
+        stop.store(true, Ordering::Relaxed);
+    })
+    .unwrap();
+    assert_eq!((first.now_ready, first.failed.len()), (1, 0));
+
+    page.reload_setup();
+    page.start_catalogue_check();
+    assert!(page.background_activity().unwrap().cancel.is_some());
+    assert!(!page.is_busy(), "the page stays usable");
+    wait_catalogue_check(&mut page);
+    let ready = |id: &str| {
+        page.saved
+            .get(id)
+            .unwrap()
+            .health
+            .current_header()
+            .is_some()
+    };
+    assert!(ready("a") && ready("c") && !ready("b"));
 }
 
 #[test]

@@ -598,6 +598,9 @@ impl DatSourcesPageState {
                 self.identity_enrichment_generation += 1;
                 self.tosec_managed_staged = None;
                 self.tosec_managed_preview = None;
+                // A catalogue checks games only once its system is known, and
+                // that is read from it first.
+                self.start_catalogue_check();
                 self.update_all.pack_undo_available =
                     tosec::latest_pack_update_journal(&self.config_path).is_some();
                 let applied = self.tosec_last_apply.as_ref();

@@ -256,8 +256,15 @@ impl DatSourcesPageState {
                 })
             });
         }
-        if self.catalogue_check.is_some() {
-            return Some(work(WorkKind::CheckingCatalogues));
+        if let Some(check) = &self.catalogue_check {
+            let (done, total) = check.numbers();
+            return Some(Work {
+                done,
+                total: (total > 0).then_some(total),
+                can_cancel: true,
+                stopping: check.cancel.load(Ordering::Relaxed),
+                ..work(WorkKind::CheckingCatalogues)
+            });
         }
         self.background_activity().map(|activity| {
             work(WorkKind::Other {

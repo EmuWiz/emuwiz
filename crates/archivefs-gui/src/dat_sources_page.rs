@@ -43,7 +43,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Instant;
 
@@ -859,6 +859,25 @@ impl AuditProgressView {
 }
 
 /// Everything the page draws.
+/// A background check of new catalogues, and the systems set from it.
+struct CatalogueCheck {
+    finished: std::sync::mpsc::Receiver<(
+        archivefs_core::dat::sources::auto_validate::AutoValidation,
+        pack_autodetect::Reconciled,
+    )>,
+    /// How many were read, of how many.
+    numbers: Arc<(AtomicUsize, AtomicUsize)>,
+    cancel: Arc<AtomicBool>,
+    attempt: u8,
+}
+
+impl CatalogueCheck {
+    fn numbers(&self) -> (usize, usize) {
+        let (done, total) = &*self.numbers;
+        (done.load(Ordering::Relaxed), total.load(Ordering::Relaxed))
+    }
+}
+
 /// The recognition summary shown to a person.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RecognitionView {
@@ -3658,7 +3677,7 @@ pub(crate) struct DatSourcesPageState {
     saved: DatSourceRegistry,
     /// A background check of never-checked catalogues, started after a
     /// download, update or import finished. Sends once when it is done.
-    catalogue_check: Option<std::sync::mpsc::Receiver<()>>,
+    catalogue_check: Option<CatalogueCheck>,
     /// A catalogue the person just imported by hand, kept only while its
     /// check runs: when the check passes it is saved, so it is usable at
     /// once with no Save or Validate step.
@@ -4174,41 +4193,94 @@ impl DatSourcesPageState {
     /// list, and only for catalogues whose file exists. The pass saves under
     /// the list's revision check, so it never overwrites a newer change.
     pub(super) fn start_catalogue_check(&mut self) {
+        self.try_catalogue_check(1);
+    }
+
+    fn try_catalogue_check(&mut self, attempt: u8) {
         if self.catalogue_check.is_some() || self.load_error.is_some() {
             return;
         }
         let path = self.config_path.clone();
+        let database_path = self.database_path.clone();
+        let automatic = self.automatic_catalogues_path();
         let limits = self.limits;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        self.catalogue_check = Some(receiver);
+        let (sender, finished) = std::sync::mpsc::channel();
+        let numbers: Arc<(AtomicUsize, AtomicUsize)> = Default::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.catalogue_check = Some(CatalogueCheck {
+            finished,
+            numbers: numbers.clone(),
+            cancel: cancel.clone(),
+            attempt,
+        });
         std::thread::spawn(move || {
-            let cancel = AtomicBool::new(false);
-            let _ = archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
+            let checked = archivefs_core::dat::sources::auto_validate::check_catalogues(
                 &path,
                 limits,
                 &cancel,
-                &mut |_| {},
-            );
-            let _ = sender.send(());
+                &mut |_, done, total| {
+                    numbers.0.store(done, Ordering::Relaxed);
+                    numbers.1.store(total, Ordering::Relaxed);
+                },
+            )
+            .unwrap_or_default();
+            // Only what a catalogue says about itself makes its system
+            // certain, so the systems are set now and not before.
+            let reconciled = match automatic {
+                Some(automatic) if checked.checked_any() && !checked.not_saved => {
+                    pack_autodetect::reconcile_catalogues(
+                        &automatic,
+                        &path,
+                        database_path.as_deref(),
+                    )
+                }
+                _ => Default::default(),
+            };
+            let _ = sender.send((checked, reconciled));
         });
     }
 
-    /// When the check is done, takes up what it saved, unless the page has
-    /// unsaved edits of its own (those are never replaced).
+    /// When the check is done, takes up what it saved and lets identification
+    /// look again, unless the page has unsaved edits of its own (those are
+    /// never replaced).
     fn poll_catalogue_check(&mut self) -> bool {
-        let Some(receiver) = self.catalogue_check.as_ref() else {
+        // The answer waits while other work changes the list.
+        if self.is_busy() {
+            return false;
+        }
+        let Some(check) = self.catalogue_check.as_ref() else {
             return false;
         };
-        match receiver.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            _ => {
-                self.catalogue_check = None;
-                if !self.is_dirty() && !self.is_busy() {
-                    self.reload_setup();
-                }
-                true
+        let answer = check.finished.try_recv();
+        if matches!(answer, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            return false;
+        }
+        let (attempt, stopped) = (check.attempt, check.cancel.load(Ordering::Relaxed));
+        self.catalogue_check = None;
+        let (checked, reconciled) = answer.unwrap_or_default();
+        if checked.not_saved && !stopped && attempt < 3 {
+            // The list was changed meanwhile: once more, with the new one.
+            self.try_catalogue_check(attempt + 1);
+            return true;
+        }
+        if !self.is_dirty() && !self.take_reconciled(&reconciled) {
+            let signalled = self.identity_enrichment_generation;
+            self.reload_setup();
+            if checked.checked_any() && !checked.not_saved {
+                self.signal_identification_since(signalled);
             }
         }
+        true
+    }
+
+    /// Where the choices for automatic catalogues are kept. Page tests never
+    /// read the person's: theirs count only when a test wrote them.
+    fn automatic_catalogues_path(&self) -> Option<PathBuf> {
+        if cfg!(test) {
+            let path = self.config_path.with_file_name("auto_catalogues.json");
+            return path.exists().then_some(path);
+        }
+        archivefs_core::dat::auto_catalogues::default_state_path().ok()
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
@@ -4274,6 +4346,14 @@ impl DatSourcesPageState {
                 title: "Preparing TOSEC catalogues",
                 detail: job.detail.clone(),
                 cancel: job.cancel.clone(),
+            });
+        }
+        if let Some(check) = &self.catalogue_check {
+            let (done, total) = check.numbers();
+            return Some(DatBackgroundActivity {
+                title: "Reading new catalogues",
+                detail: format!("{done} of {total}"),
+                cancel: Some(check.cancel.clone()),
             });
         }
         if let Some(job) = &self.mame_replacement_job {
@@ -5234,6 +5314,8 @@ impl DatSourcesPageState {
                 {
                     cancel.store(true, Ordering::Relaxed);
                     self.note_cancel();
+                } else if let Some(check) = &self.catalogue_check {
+                    check.cancel.store(true, Ordering::Relaxed);
                 }
             }
             DatSourcesPageAction::Revert => {

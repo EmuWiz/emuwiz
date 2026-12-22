@@ -477,12 +477,25 @@ impl WorkflowStatus {
                 "Your catalogue list could not be read.".to_string()
             }
             None => "Counting your catalogues\u{2026}".into(),
-            Some(c) if c.in_use == 0 => "No catalogue checks your games yet.".into(),
-            Some(c) => format!(
-                "{} your games on {}.",
-                counted(c.in_use, "catalogue checks", "catalogues check"),
-                counted(c.systems.len(), "system", "systems"),
-            ),
+            Some(c) => {
+                let mut line = if c.in_use == 0 {
+                    "No catalogue checks your games yet.".to_string()
+                } else {
+                    format!(
+                        "{} your games on {}.",
+                        counted(c.in_use, "catalogue checks", "catalogues check"),
+                        counted(c.systems.len(), "system", "systems"),
+                    )
+                };
+                if c.new > 0 {
+                    line.push_str(&format!(
+                        " {} read first; until then no game is checked with {}.",
+                        counted(c.new, "new one must be", "new ones must be"),
+                        if c.new == 1 { "it" } else { "them" }
+                    ));
+                }
+                line
+            }
         };
         let games = match &self.games {
             None if self.games_unreadable => {
@@ -533,6 +546,7 @@ impl WorkflowStatus {
             && !self.games_updating
             && !self.games_wait_for_game
             && !self.games_last_known
+            && self.catalogues.as_ref().is_none_or(|c| c.new == 0)
             && change.to_recheck == 0;
         if !done {
             let still = match change.to_recheck {
@@ -554,8 +568,15 @@ impl WorkflowStatus {
                 number(n)
             ),
         };
+        let since_unknown = match change.since_unknown {
+            0 => String::new(),
+            n => format!(
+                " {} hold any more. EmuWiz had not counted your games before the change, so it can\u{2019}t say since when.",
+                counted(n, "saved result does not", "saved results do not")
+            ),
+        };
         Some(format!(
-            "Since the catalogues changed: {new} newly verified, {lost}.{away}"
+            "Since the catalogues changed: {new} newly verified, {lost}.{away}{since_unknown}"
         ))
     }
 
@@ -1161,6 +1182,18 @@ mod tests {
             line(&facts),
             "Since the catalogues changed: 120 games newly verified, none lost a verified result."
         );
+        facts.change.as_mut().unwrap().since_unknown = 286;
+        let said = line(&facts);
+        assert!(said.contains("none lost a verified result."), "{said}");
+        assert!(said.contains("286 saved results do not hold"), "{said}");
+        facts.catalogues.as_mut().unwrap().new = 5;
+        assert!(line(&facts).starts_with("So far"), "5 are not read yet");
+        let lines = WorkflowStatus::new(facts.clone()).count_lines();
+        assert!(
+            lines[0].contains("5 new ones must be read first"),
+            "{lines:?}"
+        );
+        facts.catalogues.as_mut().unwrap().new = 0;
         facts.change.as_mut().unwrap().lost = 3;
         assert!(line(&facts).contains("3 lost a verified result"));
         facts.change.as_mut().unwrap().to_recheck = 9;

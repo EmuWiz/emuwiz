@@ -90,6 +90,8 @@ impl DatSourcesPageState {
         }
         if cfg!(test)
             || self.identity_enrichment_generation == self.pack_reconcile_seen
+            // It sets the systems itself, once it knows them.
+            || self.catalogue_check.is_some()
             || self.is_busy()
             || self.is_dirty()
         {
