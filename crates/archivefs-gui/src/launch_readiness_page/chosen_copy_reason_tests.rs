@@ -66,7 +66,7 @@ fn not_eligible() -> Vec<LaunchBlocker> {
 }
 
 fn blocker_of(plan: &LaunchPlan) -> GamerBlocker {
-    gamer_blocker_for_plan_with(plan, true, true, None, &|| None)
+    gamer_blocker_for_plan_with(plan, true, true, None)
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn with_choice(
     plan: &LaunchPlan,
     choice: &archivefs_core::emulator_install_choice::Choice,
 ) -> GamerBlocker {
-    gamer_blocker_for_plan_with(plan, true, true, Some(choice), &|| None)
+    gamer_blocker_for_plan_with(plan, true, true, Some(choice))
 }
 
 fn flatpak_choice() -> archivefs_core::emulator_install_choice::Choice {
@@ -329,73 +329,138 @@ fn a_saved_choice_that_no_longer_exists_says_so_and_borrows_no_reason() {
     );
 }
 
+use crate::emulator_setup::chosen_copy;
+use archivefs_core::emulator_environment::retroarch::RetroArchEnvironmentReport;
 use archivefs_core::emulator_install_choice::ChosenCopyProblem;
+use archivefs_core::launch::{
+    CanonicalIdentityStatus, LaunchContentKind, ResolvedIdentity, StandaloneProfileInput,
+    build_launch_plan,
+};
 
-fn with_problem(
-    plan: &LaunchPlan,
-    choice: &archivefs_core::emulator_install_choice::Choice,
-    scans_complete: bool,
-    problem: Option<ChosenCopyProblem>,
-) -> GamerBlocker {
-    let problem = std::cell::RefCell::new(problem);
-    gamer_blocker_for_plan_with(plan, true, scans_complete, Some(choice), &move || {
-        problem.borrow_mut().take()
-    })
+/// The plan the app builds: ineligible PCSX2 profiles (all of them stopped by
+/// the chosen copy), Emulator Setup's own entry and sentence from the real
+/// `unusable`/`add_missing_entries`/`explain`.
+fn real_plan(
+    profile_ids: &[&str],
+    problem: ChosenCopyProblem,
+    chosen: Option<&str>,
+) -> (LaunchPlan, Vec<chosen_copy::Unusable>) {
+    let mut profiles: Vec<StandaloneProfileInput> = profile_ids
+        .iter()
+        .map(|id| StandaloneProfileInput {
+            adapter_id: "pcsx2",
+            profile_id: (*id).into(),
+            profile_path: None,
+            eligible: false,
+            firmware: FirmwareReadiness::Verified,
+        })
+        .collect();
+    let found = chosen_copy::unusable(
+        &profiles,
+        |id| (id == "pcsx2").then(|| problem.clone()),
+        |_| chosen.map(str::to_owned),
+        |_| Vec::new(),
+    );
+    chosen_copy::add_missing_entries(&mut profiles, &found);
+    let mut plan = build_launch_plan(
+        &CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+            platform_id: "PS2".into(),
+            game_key: "fixture".into(),
+        }),
+        &LaunchContentRef {
+            kind: Some(LaunchContentKind::OpticalDisc),
+            container: Some(LaunchContainerKind::PlainFile),
+            resolved_path: Some("/games/fixture.iso".into()),
+            requires_mount: false,
+            provenance: "test".into(),
+        },
+        &profiles,
+        &RetroArchEnvironmentReport {
+            format_version: 1,
+            profiles: Vec::new(),
+            diagnostics: Vec::new(),
+        },
+        &[],
+    );
+    chosen_copy::explain(&mut plan, &found, |_| true);
+    (plan, found)
 }
 
 #[test]
 fn while_the_search_is_running_a_missing_chosen_copy_is_not_decided() {
-    let plan = plan(vec![copy(
-        "pcsx2-native-1",
-        CandidatePreference::Undetermined,
-        FirmwareReadiness::Verified,
-        not_eligible(),
-    )]);
-    let blocker = with_problem(
-        &plan,
-        &flatpak_choice(),
-        false,
-        Some(ChosenCopyProblem::Gone),
+    let (plan, _) = real_plan(
+        &[],
+        ChosenCopyProblem::Gone,
+        Some("the Flatpak net.pcsx2.PCSX2"),
     );
+    let blocker = gamer_blocker_for_plan_with(&plan, true, false, Some(&flatpak_choice()));
     assert_eq!(blocker.kind, GamerBlockerKind::EmulatorNotChecked);
 }
 
 #[test]
-fn a_deleted_chosen_program_is_gone_even_while_another_program_profile_exists() {
-    let plan = plan(vec![copy(
-        "pcsx2-native-1",
-        CandidatePreference::Undetermined,
-        FirmwareReadiness::Verified,
-        not_eligible(),
-    )]);
-    let blocker = with_problem(
-        &plan,
-        &program_choice(),
-        true,
-        Some(ChosenCopyProblem::Gone),
+fn a_gone_flatpak_shows_the_plans_own_sentence_unchanged() {
+    let (plan, found) = real_plan(
+        &[],
+        ChosenCopyProblem::Gone,
+        Some("the Flatpak net.pcsx2.PCSX2"),
     );
+    let blocker = with_choice(&plan, &flatpak_choice());
+    assert_eq!(blocker.detail, found[0].sentence);
+    assert!(!blocker.detail.starts_with("PCSX2 ("), "{}", blocker.detail);
+}
+
+#[test]
+fn a_deleted_program_beside_another_program_profile_shows_the_plans_sentence() {
+    let (plan, found) = real_plan(
+        &["pcsx2-native-1"],
+        ChosenCopyProblem::Gone,
+        Some("/apps/PCSX2.AppImage"),
+    );
+    let blocker = with_choice(&plan, &program_choice());
+    assert_eq!(blocker.detail, found[0].sentence);
+}
+
+#[test]
+fn a_drive_that_is_away_shows_the_plans_sentence_not_gone() {
+    let (plan, found) = real_plan(
+        &["pcsx2-native-1"],
+        ChosenCopyProblem::PlaceUnavailable {
+            folder: "/mnt/apps".into(),
+        },
+        Some("/mnt/apps/PCSX2.AppImage"),
+    );
+    let blocker = with_choice(&plan, &program_choice());
+    assert_eq!(blocker.detail, found[0].sentence);
     assert!(
-        blocker.detail.contains("can't be found any more"),
+        !blocker.detail.contains("can't be found any more"),
         "{}",
         blocker.detail
     );
 }
 
 #[test]
-fn an_installed_flatpak_with_no_candidate_is_not_called_gone() {
-    // Installed, but no settings folder yet: no Flatpak candidate in the plan.
+fn another_copys_sentence_never_appears_for_the_chosen_one() {
+    // Two profiles, both stopped by the chosen copy: one sentence, the plan's.
+    let (plan, found) = real_plan(
+        &["pcsx2-native-1", "pcsx2-flatpak-user-1"],
+        ChosenCopyProblem::NotReady,
+        Some("/apps/PCSX2.AppImage"),
+    );
+    let blocker = with_choice(&plan, &program_choice());
+    assert_eq!(blocker.detail, found[0].sentence);
+}
+
+#[test]
+fn a_saved_choice_with_neither_an_entry_nor_a_profile_never_says_gone() {
+    // A usable native profile only; the saved choice is a Flatpak with no
+    // settings folder yet (so no candidate), and the plan has no entry.
     let plan = plan(vec![copy(
         "pcsx2-native-1",
-        CandidatePreference::Undetermined,
+        CandidatePreference::SoleEligible,
         FirmwareReadiness::Verified,
-        not_eligible(),
+        Vec::new(),
     )]);
-    let blocker = with_problem(
-        &plan,
-        &flatpak_choice(),
-        true,
-        Some(ChosenCopyProblem::NotReady),
-    );
+    let blocker = with_choice(&plan, &flatpak_choice());
     assert!(
         blocker.detail.contains("can't use PCSX2 (Flatpak) yet"),
         "{}",

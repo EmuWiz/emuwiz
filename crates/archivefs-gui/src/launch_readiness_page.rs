@@ -7257,19 +7257,23 @@ const PLANNER_GENERIC_NOT_ELIGIBLE: &str = "the discovered profile is not eligib
 /// The sentence for a chosen PCSX2 copy whose BIOS EmuWiz cannot verify.
 pub(crate) const PS2_BIOS_UNCONFIRMED: &str = "EmuWiz can't confirm your PS2 BIOS yet. Add your PS2 BIOS file, or get the PS2 BIOS catalogue, in PCSX2's setup.";
 
-/// The copy of PCSX2 the player's saved choice names, found among the plan's
-/// PCSX2 candidates. A saved Flatpak is the `pcsx2-flatpak-*` profiles; a
-/// saved program is every other profile.
+/// What the player's saved PCSX2 choice means for this plan. Reads no file:
+/// the plan already carries the truth worked out off the window thread
+/// (Emulator Setup's `chosen_copy::unusable` and `explain`).
 pub(crate) enum SavedCopy<'a> {
     /// No saved choice, or the plan has no PCSX2 route to apply one to.
     NoChoice,
+    /// The plan says the chosen copy can't be used, in its own sentence
+    /// (gone, drive away, not ready, choices unreadable...): shown unchanged.
+    Stopped { sentence: String },
     /// The chosen copy and the plan's candidates for it.
     Found {
         name: String,
         candidates: Vec<&'a LaunchCandidate>,
     },
-    /// A choice is saved but none of the plan's PCSX2 candidates is that copy.
-    Gone { name: String },
+    /// A choice is saved but neither a stopped entry nor a matching profile
+    /// is in the plan.
+    Unmatched { name: String },
 }
 
 pub(crate) fn saved_pcsx2_copy<'a>(
@@ -7296,6 +7300,29 @@ pub(crate) fn saved_pcsx2_copy<'a>(
     if pcsx2.is_empty() {
         return SavedCopy::NoChoice;
     }
+    // The plan's own answer first: a candidate the chosen copy stops, with
+    // the sentence Emulator Setup gave it.
+    if let Some(sentence) = pcsx2
+        .iter()
+        .filter(|candidate| crate::emulator_setup::chosen_copy::stopped_by_chosen_copy(candidate))
+        .find_map(|candidate| {
+            candidate
+                .blockers
+                .iter()
+                .find(|blocker| {
+                    blocker.kind == LaunchBlockerKind::ProfileIneligible
+                        && crate::emulator_setup::chosen_copy::is_chosen_copy_text(&blocker.detail)
+                })
+                .map(|blocker| blocker.detail.clone())
+        })
+    {
+        return SavedCopy::Stopped { sentence };
+    }
+    let is_entry = |candidate: &&LaunchCandidate| {
+        crate::emulator_setup::chosen_copy::stopped_by_chosen_copy(candidate)
+            && matches!(&candidate.target, LaunchTarget::Standalone { profile_id, .. }
+                if !profile_id.starts_with("pcsx2-"))
+    };
     let is_flatpak = |candidate: &&LaunchCandidate| {
         matches!(&candidate.target, LaunchTarget::Standalone { profile_id, .. }
             if profile_id.starts_with("pcsx2-flatpak"))
@@ -7316,12 +7343,12 @@ pub(crate) fn saved_pcsx2_copy<'a>(
             pcsx2
                 .iter()
                 .copied()
-                .filter(|candidate| !is_flatpak(candidate))
+                .filter(|candidate| !is_flatpak(candidate) && !is_entry(candidate))
                 .collect(),
         ),
     };
     if candidates.is_empty() {
-        SavedCopy::Gone { name }
+        SavedCopy::Unmatched { name }
     } else {
         SavedCopy::Found { name, candidates }
     }
@@ -7337,19 +7364,6 @@ pub(crate) fn saved_pcsx2_choice() -> Option<archivefs_core::emulator_install_ch
     #[cfg(not(test))]
     {
         archivefs_core::emulator_install_choice::get("pcsx2")
-    }
-}
-
-/// Why the saved PCSX2 choice leaves nothing to start, from core (the same
-/// answer Play's installation lookup uses). Tests never read it.
-fn saved_pcsx2_problem() -> Option<archivefs_core::emulator_install_choice::ChosenCopyProblem> {
-    #[cfg(test)]
-    {
-        None
-    }
-    #[cfg(not(test))]
-    {
-        archivefs_core::emulator_install_choice::chosen_copy_problem("pcsx2")
     }
 }
 
@@ -7412,7 +7426,6 @@ fn gamer_blocker_for_plan(
         retroarch_scanned,
         standalone_scans_complete,
         saved_pcsx2_choice().as_ref(),
-        &saved_pcsx2_problem,
     )
 }
 
@@ -7421,7 +7434,6 @@ fn gamer_blocker_for_plan_with(
     retroarch_scanned: bool,
     standalone_scans_complete: bool,
     saved_pcsx2: Option<&archivefs_core::emulator_install_choice::Choice>,
-    saved_problem: &dyn Fn() -> Option<archivefs_core::emulator_install_choice::ChosenCopyProblem>,
 ) -> GamerBlocker {
     let platform_has_standalone = plan
         .platform_id
@@ -7592,38 +7604,30 @@ fn gamer_blocker_for_plan_with(
         SavedCopy::Found { candidates, .. } => candidates.clone(),
         _ => chosen_candidates(plan),
     };
-    if let Some(name) = match &saved_copy {
-        SavedCopy::Found { name, .. } | SavedCopy::Gone { name } => Some(name),
-        SavedCopy::NoChoice => None,
-    } {
+    if !matches!(saved_copy, SavedCopy::NoChoice) && !standalone_scans_complete {
         // The search is still running: it decides nothing about the copy.
-        if !standalone_scans_complete {
-            return GamerBlocker::new(
-                GamerBlockerKind::EmulatorNotChecked,
-                "Emulator readiness has not been checked yet.",
-            );
-        }
-        // The truth about the copy comes from core, not from which profiles
-        // the plan happens to list.
-        if matches!(
-            saved_problem(),
-            Some(archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone)
-        ) {
+        return GamerBlocker::new(
+            GamerBlockerKind::EmulatorNotChecked,
+            "Emulator readiness has not been checked yet.",
+        );
+    }
+    match &saved_copy {
+        // The plan's own sentence for a chosen copy it can't use, unchanged.
+        SavedCopy::Stopped { sentence } => {
             return GamerBlocker::for_emulator(
                 GamerBlockerKind::EmulatorSetupIncomplete,
                 "PCSX2",
-                format!(
-                    "Your chosen {name} can't be found any more. Open Emulator Setup to choose another copy."
-                ),
+                sentence.clone(),
             );
         }
-        if matches!(saved_copy, SavedCopy::Gone { .. }) {
+        SavedCopy::Unmatched { name } => {
             return GamerBlocker::for_emulator(
                 GamerBlockerKind::EmulatorSetupIncomplete,
                 "PCSX2",
                 format!("EmuWiz can't use {name} yet. Open Emulator Setup to see why."),
             );
         }
+        SavedCopy::Found { .. } | SavedCopy::NoChoice => {}
     }
     // A chosen PCSX2 copy with nothing blocking it that still has no launch
     // request: its BIOS is there but EmuWiz cannot confirm it.
