@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn the_oldest_removal_is_named_before_it_goes() {
         let mut registry = DatSourceRegistry::new();
-        let mut remove = |registry: &mut DatSourceRegistry, n: usize| {
+        let remove = |registry: &mut DatSourceRegistry, n: usize| {
             let id = format!("dat-{n}");
             registry
                 .put_back(entry(&id, &format!("/gone/{id}")))
