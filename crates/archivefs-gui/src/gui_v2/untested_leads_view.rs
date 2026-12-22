@@ -21,6 +21,8 @@ use archivefs_core::patch_manager::{
 };
 use eframe::egui;
 
+mod index;
+
 use super::library::Game;
 use crate::ui::page_kit as kit;
 
@@ -82,7 +84,15 @@ pub(super) fn lead_details(lead: &Lead) -> String {
 
 /// Looks the game up in the catalogue folder `catalogue_root`. Read-only.
 pub(super) fn look_in(catalogue_root: &Path, archive: &CheatCandidateArchive) -> Lead {
-    let snapshot = snapshot_of(catalogue_root);
+    look_with(catalogue_root, None, archive)
+}
+
+fn look_with(
+    catalogue_root: &Path,
+    saved_in: Option<&Path>,
+    archive: &CheatCandidateArchive,
+) -> Lead {
+    let snapshot = snapshot_of(catalogue_root, saved_in);
     let list = build_cheat_candidates(&snapshot, archive, &CheatCandidateOptions::default());
     let mut sets = 0;
     let mut exact = false;
@@ -107,25 +117,54 @@ pub(super) fn look_in(catalogue_root: &Path, archive: &CheatCandidateArchive) ->
     }
 }
 
-/// The parsed catalogue, kept for as long as the list is the same. A list
-/// update is a new snapshot folder, so a different path loads afresh; every
-/// game page after the first reuses this instead of reading the whole list.
-fn snapshot_of(catalogue_root: &Path) -> Arc<CheatCatalogueSnapshot> {
+/// The small index of the list, kept for as long as the list is the same
+/// (a list update is a new snapshot folder). The first game page builds it
+/// (or loads the copy saved in the cache); every later page reuses it. The
+/// full list with all its code text is dropped as soon as it is reduced.
+/// Callers run on a worker thread, never the window thread; the lock is held
+/// while building so two pages never both read the whole list.
+fn snapshot_of(catalogue_root: &Path, saved_in: Option<&Path>) -> Arc<CheatCatalogueSnapshot> {
     static KEPT: Mutex<Option<(PathBuf, Arc<CheatCatalogueSnapshot>)>> = Mutex::new(None);
-    // Held while loading so two game pages never both read the whole list.
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((root, snapshot)) = kept.as_ref()
         && root == catalogue_root
     {
         return snapshot.clone();
     }
-    let snapshot = Arc::new(load_cheat_catalogue_snapshot(
-        &HostReadOnlyFilesystem,
-        "trusted-catalogue",
-        catalogue_root,
-    ));
+    let file = saved_in.map(|dir| dir.join(index_file_name(catalogue_root)));
+    let snapshot = file
+        .as_deref()
+        .and_then(|f| index::load(f, catalogue_root))
+        .unwrap_or_else(|| {
+            let full = load_cheat_catalogue_snapshot(
+                &HostReadOnlyFilesystem,
+                "trusted-catalogue",
+                catalogue_root,
+            );
+            let small = index::slim(full);
+            if let Some(f) = file.as_deref() {
+                index::save(f, catalogue_root, &small);
+            }
+            small
+        });
+    let snapshot = Arc::new(snapshot);
     *kept = Some((catalogue_root.to_path_buf(), snapshot.clone()));
     snapshot
+}
+
+/// One saved index per snapshot folder: the folder's own name, made safe.
+fn index_file_name(catalogue_root: &Path) -> String {
+    let text = catalogue_root.to_string_lossy();
+    let safe: String = text
+        .chars()
+        .rev()
+        .take(80)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("{safe}.json")
 }
 
 /// Finds the installed catalogue under `cache_root` and looks the game up.
@@ -143,7 +182,8 @@ pub(super) fn look(cache_root: &Path, archive: &CheatCandidateArchive) -> Lead {
         if path.lossy {
             return Lead::Unreadable;
         }
-        return look_in(Path::new(&path.display), archive);
+        let saved_in = cache_root.join("leads-index");
+        return look_with(Path::new(&path.display), Some(&saved_in), archive);
     }
     Lead::NoList
 }

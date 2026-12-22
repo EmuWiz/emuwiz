@@ -134,10 +134,107 @@ fn a_list_that_hit_its_limit_says_at_least() {
 fn the_list_is_read_once_while_it_is_the_same() {
     let root = Root::new();
     let catalogue = catalogue(&root);
-    let first = snapshot_of(&catalogue);
-    let again = snapshot_of(&catalogue);
+    let first = snapshot_of(&catalogue, None);
+    let again = snapshot_of(&catalogue, None);
     assert!(
         Arc::ptr_eq(&first, &again),
         "the same list is not read again"
     );
+}
+
+#[test]
+fn the_small_index_answers_exactly_like_the_full_list() {
+    let root = Root::new();
+    let mut names = Vec::new();
+    for base in [
+        "Chrono Trigger",
+        "Super Mario World",
+        "Legend of Zelda, The - A Link to the Past",
+        "Donkey Kong Country 2 - Diddy's Kong Quest",
+        "Final Fantasy III",
+        "Earthworm Jim",
+    ] {
+        for form in [
+            "(USA)",
+            "(Europe)",
+            "(Japan)",
+            "(USA) (Rev 1)",
+            "(USA) (Rev A)",
+            "(Europe) (En,Fr,De)",
+            "(USA) (Beta)",
+            "(USA) (Rumbles)",
+            "(Unl)",
+        ] {
+            names.push(format!("{base} {form}"));
+        }
+    }
+    for name in &names {
+        root.write(&format!("catalogue/{SNES}/{name}.cht"));
+    }
+    root.write("catalogue/Sega - Mega Drive - Genesis/Earthworm Jim (USA).cht");
+    let catalogue = root.0.join("catalogue");
+    let full =
+        load_cheat_catalogue_snapshot(&HostReadOnlyFilesystem, "trusted-catalogue", &catalogue);
+    let small = index::slim(full.clone());
+    // And the copy saved in the cache and read back at the next start.
+    let file = root.0.join("saved/index.json");
+    index::save(&file, &catalogue, &small);
+    let back = index::load(&file, &catalogue).expect("saved index reads back");
+    assert!(index::load(&file, &root.0.join("another-snapshot")).is_none());
+    let mut asked = vec![
+        "Chrono Trigger (USA)",
+        "Chrono Trigger (Europe)",
+        "Chrono Trigger",
+        "Legend of Zelda, The - A Link to the Past (USA)",
+        "The Legend of Zelda - A Link to the Past (USA)",
+        "Super Mario World (USA) (Rev 1)",
+        "Super Mario World (Japan)",
+        "Final Fantasy III (USA)",
+        "Donkey Kong Country 2 - Diddy's Kong Quest (Europe)",
+        "Earthworm Jim (USA)",
+        "Not A Game (USA)",
+    ];
+    asked.extend(names.iter().map(String::as_str));
+    for system in [SNES, "Sega - Mega Drive - Genesis", "Sony - PlayStation"] {
+        for name in &asked {
+            for limit in [0usize, 3] {
+                let options = CheatCandidateOptions {
+                    limit,
+                    ..Default::default()
+                };
+                let want = build_cheat_candidates(&full, &archive(name, system), &options);
+                for other in [&small, &back] {
+                    let got = build_cheat_candidates(other, &archive(name, system), &options);
+                    assert_eq!(
+                        format!("{:?}", want.candidates),
+                        format!("{:?}", got.candidates),
+                        "{name} / {system}"
+                    );
+                    assert_eq!(
+                        (want.total_matched, want.truncated),
+                        (got.total_matched, got.truncated)
+                    );
+                }
+            }
+        }
+    }
+    assert!(small.games.iter().all(|g| g.cheats.is_empty()));
+    assert!(full.games.iter().any(|g| !g.cheats.is_empty()));
+}
+
+#[test]
+fn a_saved_index_is_used_and_a_damaged_one_is_rebuilt() {
+    let root = Root::new();
+    let catalogue = catalogue(&root);
+    let saved = root.0.join("saved");
+    let want = look_with(
+        &catalogue,
+        Some(&saved),
+        &archive("Super Mario World (USA)", SNES),
+    );
+    assert!(matches!(want, Lead::Found { sets: 1, .. }), "{want:?}");
+    let file = saved.join(index_file_name(&catalogue));
+    assert!(file.is_file(), "the index is saved next to the cache");
+    fs::write(&file, b"damaged").unwrap();
+    assert!(index::load(&file, &catalogue).is_none());
 }
