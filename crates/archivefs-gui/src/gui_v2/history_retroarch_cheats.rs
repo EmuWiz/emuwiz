@@ -149,9 +149,7 @@ impl State {
         std::thread::spawn(move || {
             let said = match source() {
                 None => Err("EmuWiz's data folder was not found".to_string()),
-                Some(s) => s
-                    .target_root
-                    .and_then(|root| native_undo::undo(&s.data_dir, &run_id, &root, &s.idle)),
+                Some(s) => native_undo::undo(&s.data_dir, &run_id, &s.idle),
             };
             let _ = sender.send(said);
             context.request_repaint();

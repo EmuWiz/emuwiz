@@ -61,7 +61,7 @@ impl Bench {
         let (records, _) = native_undo::records(&self.data);
         let record = records.iter().find(|r| r.run_id == run).unwrap();
         assert_eq!(record.state, UndoState::Available, "{record:?}");
-        native_undo::undo(&self.data, run, &self.place.cheat_root, &|_| Ok(())).unwrap();
+        native_undo::undo(&self.data, run, &|_| Ok(())).unwrap();
     }
     /// As RetroArch leaves the file when the game closes.
     fn play(&self) {

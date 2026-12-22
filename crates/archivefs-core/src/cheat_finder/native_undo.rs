@@ -644,18 +644,16 @@ fn refusal(sides: Option<Sides>, reason: &str) -> Vec<String> {
 }
 
 /// Undoes one record through the existing rollback: a dry run first, then
-/// the same run for real. `target_root` is RetroArch's cheat folder as found
-/// now; a record for another folder is refused. Every check is the
+/// the same run for real. It acts in the folder its own record names, never one
+/// looked up now: the player may have another RetroArch selected since. Every check is the
 /// engine's, made again on the file as it is at that moment. `idle` says
 /// whether RetroArch is closed ([`super::running_guard::retroarch_idle`]);
 /// it is asked first, again right before the change, and after it.
 pub fn undo(
     data_dir: &Path,
     run_id: &str,
-    target_root: &Path,
     idle: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<String, String> {
-    idle(target_root)?;
     let (all, _) = records(data_dir);
     let mut found = all.into_iter().filter(|r| r.run_id == run_id);
     let record = match (found.next(), found.next()) {
@@ -669,18 +667,13 @@ pub fn undo(
             record.why.join(" ")
         });
     }
-    if record.root != target_root {
-        return Err(format!(
-            "this change was made in {}, but RetroArch's cheat folder is now {}",
-            record.root.display(),
-            target_root.display()
-        ));
-    }
+    let target_root = record.root.as_path();
+    idle(target_root)?;
     let now = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     if record.only_added {
-        return undo_added(data_dir, &record, target_root, now, idle);
+        return undo_added(data_dir, &record, now, idle);
     }
     let run = |dry_run: bool| {
         execute_cheat_rollback_run(
@@ -760,10 +753,10 @@ pub fn undo(
 fn undo_added(
     data_dir: &Path,
     record: &CheatFileRecord,
-    target_root: &Path,
     now: std::time::Duration,
     idle: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<String, String> {
+    let target_root = record.root.as_path();
     let name = |path: Option<&Path>| Some(path?.file_name()?.to_str()?.to_string());
     let (Some(folder), Some(file_name), Some(taken), Some(current)) = (
         name(record.destination.parent()),

@@ -71,7 +71,8 @@ impl Page {
                 test_source: Some(Source {
                     applies_on_load: None,
                     data_dir: dir.join("data"),
-                    target_root: Ok(dir.join("cheats")),
+                    // Undo must not need RetroArch's folder of today.
+                    target_root: Err("another RetroArch is selected".into()),
                     idle,
                 }),
                 ..State::default()

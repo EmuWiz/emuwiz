@@ -104,17 +104,14 @@ impl CodeApply {
     fn spawn<T: Send + 'static>(
         &self,
         ctx: &egui::Context,
-        work: impl FnOnce(&Source, &Path) -> Result<T, String> + Send + 'static,
+        work: impl FnOnce(&Source) -> Result<T, String> + Send + 'static,
     ) -> Answer<T> {
         let (sender, receiver) = channel();
         let (source, repaint) = (self.source(), ctx.clone());
         std::thread::spawn(move || {
             let done = source()
                 .ok_or_else(|| "EmuWiz's data folder could not be found.".to_string())
-                .and_then(|source| {
-                    let root = source.target_root.clone()?;
-                    work(&source, &root)
-                });
+                .and_then(|source| work(&source));
             let _ = sender.send(done);
             repaint.request_repaint();
         });
@@ -234,7 +231,8 @@ impl CodeApply {
         }
         self.entry = entry.id.clone();
         self.file = file.clone();
-        self.step = Step::Checking(self.spawn(ctx, move |source, root| {
+        self.step = Step::Checking(self.spawn(ctx, move |source| {
+            let root = source.target_root.as_deref().map_err(String::clone)?;
             let opened = open_game(&entry, &file)?;
             let files = (opened.path(), opened.played_as());
             code_export::plan(&entry, files, &plays_in(), enable, root)
@@ -244,7 +242,7 @@ impl CodeApply {
 
     fn write(&mut self, ctx: &egui::Context, plan: Box<CodePlan>) {
         let checked = plan.clone();
-        let answer = self.spawn(ctx, move |source, _| {
+        let answer = self.spawn(ctx, move |source| {
             let work = match checked.now {
                 Now::Already { .. } => code_export::switch,
                 _ => code_export::apply,
@@ -257,8 +255,8 @@ impl CodeApply {
     }
 
     fn undo(&mut self, ctx: &egui::Context, run: String) {
-        self.step = Step::Undoing(self.spawn(ctx, move |source, root| {
-            native_undo::undo(&source.data_dir, &run, root, &source.idle)
+        self.step = Step::Undoing(self.spawn(ctx, move |source| {
+            native_undo::undo(&source.data_dir, &run, &source.idle)
         }));
     }
 }

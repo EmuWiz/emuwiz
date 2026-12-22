@@ -5405,7 +5405,7 @@ mod tests {
             .find(|r| r.update)
             .map(|r| r.run_id.clone())
             .unwrap();
-        super::super::native_undo::undo(&data, &run, &root, &|_| Ok(())).unwrap();
+        super::super::native_undo::undo(&data, &run, &|_| Ok(())).unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), own);
         *RA_TARGET.lock().unwrap() = None;
     }

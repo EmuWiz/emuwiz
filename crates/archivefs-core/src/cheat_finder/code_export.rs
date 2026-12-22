@@ -505,7 +505,7 @@ mod tests {
     }
 
     fn undo(b: &Bench, run: &str) -> Result<String, String> {
-        native_undo::undo(&b.data, run, &b.root, &|_| Ok(()))
+        native_undo::undo(&b.data, run, &|_| Ok(()))
     }
 
     #[test]
