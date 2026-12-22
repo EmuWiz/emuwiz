@@ -141,9 +141,7 @@ fn load() -> Result<View, String> {
             .into_iter()
             .filter(|u| u.ini != ini)
             .collect(),
-        program: (found.installation_type != Pcsx2InstallationType::FlatpakUser
-            && found.installation_type != Pcsx2InstallationType::FlatpakSystem)
-            .then(|| found.executable.clone()),
+        program: program_of(&found),
         ini,
         text,
         status,
@@ -346,7 +344,7 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     if view.can_undo {
         ui.add_space(4.0);
         if ui
-            .add_enabled(!state.busy(), egui::Button::new("Undo controller setup"))
+            .add_enabled(!state.working, egui::Button::new("Undo controller setup"))
             .clicked()
         {
             state.working = true;
@@ -354,15 +352,28 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             let dir = view.dir.clone();
             let program = view.program.clone();
             spawn(state, ui.ctx(), move || {
-                Message::Done(same_copy(&dir).and_then(|()| run_undo(&ini, program.as_deref())))
+                Message::Done(
+                    same_copy(&dir, program.as_deref())
+                        .and_then(|()| run_undo(&ini, program.as_deref())),
+                )
             });
         }
+    }
+    if view.can_undo || !view.other_undo.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("Undo takes back the newest change first.")
+                    .small()
+                    .weak(),
+            )
+            .wrap(),
+        );
     }
     for earlier in &view.other_undo {
         ui.add_space(4.0);
         if ui
             .add_enabled(
-                !state.busy(),
+                !state.working,
                 egui::Button::new("Undo on the PCSX2 you used before"),
             )
             .on_hover_text(earlier.ini.display().to_string())
@@ -482,7 +493,7 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                 .wrap(),
             );
             if ui
-                .add_enabled(!state.busy(), egui::Button::new("Apply to all PS2 games"))
+                .add_enabled(!state.working, egui::Button::new("Apply to all PS2 games"))
                 .clicked()
             {
                 state.working = true;
@@ -497,19 +508,35 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     }
 }
 
+/// The copy's own program for the running check (none for a Flatpak, whose
+/// program is only the `flatpak` launcher).
+fn program_of(
+    found: &archivefs_core::apollo::pcsx2::installation::PlayInstallation,
+) -> Option<PathBuf> {
+    (found.installation_type != Pcsx2InstallationType::FlatpakUser
+        && found.installation_type != Pcsx2InstallationType::FlatpakSystem)
+        .then(|| found.executable.clone())
+}
+
 /// The PCSX2 Play starts must still be the copy the panel showed: the player
 /// may have chosen another one in Emulator Setup since. Looked up again on the
 /// worker, right before anything is written.
-fn same_copy(shown: &std::path::Path) -> Result<(), String> {
-    same_copy_as(shown, ps2_style::installation())
+fn same_copy(
+    shown: &std::path::Path,
+    shown_program: Option<&std::path::Path>,
+) -> Result<(), String> {
+    same_copy_as(shown, shown_program, ps2_style::installation())
 }
 
+/// Same settings folder and same program: the running check must look at the
+/// copy whose file is about to change.
 fn same_copy_as(
     shown: &std::path::Path,
+    shown_program: Option<&std::path::Path>,
     now: Result<archivefs_core::apollo::pcsx2::installation::PlayInstallation, String>,
 ) -> Result<(), String> {
     let now = now?;
-    if now.config_dir == shown {
+    if now.config_dir == shown && program_of(&now).as_deref() == shown_program {
         Ok(())
     } else {
         Err("You chose a different PCSX2 in Emulator Setup. EmuWiz has reloaded this page; check it and try again.".into())
@@ -522,12 +549,12 @@ fn run_apply(
     program: Option<&std::path::Path>,
     changes: &[Change],
 ) -> Result<String, String> {
-    same_copy(dir)?;
+    same_copy(dir, program)?;
     let report = controller::apply_with_program(&stores()?, ini, program, changes, &|| {
         pcsx2_run_state(program)
     })?;
     Ok(format!(
-        "Done: {} setting(s) added. A backup is kept, and you can Undo.",
+        "Done: {} setting(s) changed or added. A backup is kept, and you can Undo.",
         report.written
     ))
 }
@@ -680,7 +707,7 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                         .wrap(),
                     );
                     if ui
-                        .add_enabled(!state.busy(), egui::Button::new("Also work while streaming"))
+                        .add_enabled(!state.working, egui::Button::new("Also work while streaming"))
                         .clicked()
                     {
                         state.working = true;
@@ -725,11 +752,16 @@ mod tests {
     #[test]
     fn a_write_is_refused_when_the_chosen_copy_changed() {
         let shown = std::path::Path::new("/cfg/old");
-        assert!(same_copy_as(shown, Ok(installation("/cfg/old"))).is_ok());
-        let e = same_copy_as(shown, Ok(installation("/cfg/new"))).unwrap_err();
+        let prog = Some(std::path::Path::new("/apps/pcsx2"));
+        assert!(same_copy_as(shown, prog, Ok(installation("/cfg/old"))).is_ok());
+        let e = same_copy_as(shown, prog, Ok(installation("/cfg/new"))).unwrap_err();
         assert!(e.contains("different PCSX2"), "{e}");
+        // Same settings folder, other program: the running check would look at the wrong one.
+        let other = Some(std::path::Path::new("/apps/other/pcsx2"));
+        assert!(same_copy_as(shown, other, Ok(installation("/cfg/old"))).is_err());
         let e = same_copy_as(
             shown,
+            prog,
             Err("Choose which PCSX2 to use in Emulator Setup.".into()),
         )
         .unwrap_err();

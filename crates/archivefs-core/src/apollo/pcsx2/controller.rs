@@ -767,11 +767,8 @@ pub fn apply_with_program(
         at_unix: now(),
     });
     let excess = journal.entries.len().saturating_sub(MAX_JOURNAL_ENTRIES);
-    for dropped in journal.entries.drain(..excess) {
-        if dropped.backup.starts_with(&stores.backups) {
-            let _ = fs::remove_file(&dropped.backup);
-        }
-    }
+    // Their backups go only after the write has succeeded.
+    let dropped: Vec<PathBuf> = journal.entries.drain(..excess).map(|e| e.backup).collect();
     save_journal(&jpath, &journal)?;
     // Ask again just before the write, then read the file again: PCSX2 may
     // have started and saved in between.
@@ -793,6 +790,11 @@ pub fn apply_with_program(
         return Err(format!(
             "EmuWiz couldn't write PCSX2's settings file, so nothing was changed ({e})."
         ));
+    }
+    for old in dropped {
+        if old.starts_with(&stores.backups) {
+            let _ = fs::remove_file(old);
+        }
     }
     Ok(ApplyReport {
         written: changes.len(),
