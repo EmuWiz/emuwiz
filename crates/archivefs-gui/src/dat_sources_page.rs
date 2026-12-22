@@ -5773,7 +5773,7 @@ impl DatSourcesPageState {
         saved_entry.health = health.clone();
         match self.save_checked(&next_saved) {
             Ok(()) => {
-                self.saved = next_saved;
+                self.take_saved(next_saved);
                 if let Some(draft_entry) = self.draft.get_mut(id) {
                     draft_entry.path = candidate.path;
                     draft_entry.health = health;
@@ -5951,11 +5951,12 @@ impl DatSourcesPageState {
                         left_off.push(id);
                     }
                 }
+                let signalled = self.identity_enrichment_generation;
                 self.save();
                 self.remember_left_off_pack_catalogues(&left_off);
                 // A new catalogue set: let identification look again at games
                 // that were in no catalogue (see finish_tosec_activation).
-                self.identity_enrichment_generation += 1;
+                self.signal_identification_since(signalled);
                 // New catalogues are checked straight away, the checks are
                 // saved, and the systems that are certain are then set by
                 // the reconcile (see `finish_pack_checks`). Reads DAT files
@@ -7172,7 +7173,7 @@ impl DatSourcesPageState {
             let name = entry.display_name.clone();
             self.save_checked(&next)
                 .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
-            self.saved = next;
+            self.take_saved(next);
             if let Some(draft) = self.draft.get_mut(id) {
                 draft.set_platform_by_person(None);
             }
@@ -7187,7 +7188,7 @@ impl DatSourcesPageState {
         let name = entry.display_name.clone();
         self.save_checked(&next)
             .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
-        self.saved = next;
+        self.take_saved(next);
         if let Some(draft) = self.draft.get_mut(id) {
             draft.set_platform_by_person(Some(platform.to_string()));
         }
@@ -7217,17 +7218,14 @@ impl DatSourcesPageState {
             })
             .collect::<Vec<_>>();
         let draft = self.draft.clone();
-        let in_use_changed = !stale_sources.is_empty()
-            || catalogues_in_use(&self.saved) != catalogues_in_use(&draft);
+        let signalled = self.identity_enrichment_generation;
         match self.save_checked(&draft) {
             Ok(()) => {
-                self.saved = self.draft.clone();
+                self.take_saved(draft);
                 self.save_state = DatSaveState::Saved;
-                if in_use_changed {
-                    // Identification looks again now, not only after the next
-                    // start: a list imported, replaced, switched on or given
-                    // its system may name games no other list does.
-                    self.identity_enrichment_generation += 1;
+                if !stale_sources.is_empty() {
+                    // The same list with new contents.
+                    self.signal_identification_since(signalled);
                 }
                 if let Some(database_path) = self.database_path.clone()
                     && !stale_sources.is_empty()
@@ -7249,6 +7247,26 @@ impl DatSourcesPageState {
                 }
             }
             Err(error) => self.save_state = DatSaveState::Failed(error),
+        }
+    }
+
+    /// The catalogue list now on disk. When other lists are in use than
+    /// before (one imported, replaced, removed, switched on or off, or given
+    /// or losing its system), identification looks again now, not only after
+    /// the next start.
+    fn take_saved(&mut self, registry: DatSourceRegistry) {
+        let changed = catalogues_in_use(&self.saved) != catalogues_in_use(&registry);
+        self.saved = registry;
+        if changed {
+            self.identity_enrichment_generation += 1;
+        }
+    }
+
+    /// Asks identification to look again, once, whether or not the save made
+    /// since `before` already did.
+    fn signal_identification_since(&mut self, before: u64) {
+        if self.identity_enrichment_generation == before {
+            self.identity_enrichment_generation += 1;
         }
     }
 
@@ -7280,7 +7298,7 @@ impl DatSourcesPageState {
         match load_dat_sources_config_with_revision(&self.config_path) {
             Ok((config, revision)) => {
                 let (registry, problems) = DatSourceRegistry::from_config(&config);
-                self.saved = registry.clone();
+                self.take_saved(registry.clone());
                 self.saved_revision = Some(revision);
                 self.draft = registry;
                 self.load_problems = problems;
@@ -7352,7 +7370,7 @@ impl DatSourcesPageState {
                 draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }
-        self.saved = applied.registry;
+        self.take_saved(applied.registry);
         let count = applied.applied.len();
         Ok(format!(
             "Set the system for {count} catalogue{}. Nothing else was changed, and no game was read or checked.",
@@ -7410,7 +7428,7 @@ impl DatSourcesPageState {
                 draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }
-        self.saved = undone.registry;
+        self.take_saved(undone.registry);
         let count = undone.cleared.len();
         let mut message = format!(
             "Undone: {count} catalogue{} no longer {} a system set.",

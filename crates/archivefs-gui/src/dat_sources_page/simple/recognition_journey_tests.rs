@@ -324,6 +324,26 @@ fn a_replaced_catalogue_no_longer_backs_its_automatically_set_system() {
 }
 
 #[test]
+fn applying_systems_and_undoing_them_each_ask_identification_once() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path(), CATALOGUES);
+    let mut state = page(dir.path());
+    state.apply(DatSourcesPageAction::ValidateAll);
+    finish(&mut state);
+    let preview = state.view().recognition.safe.clone();
+    assert!(!preview.is_empty());
+
+    let start = state.identity_enrichment_generation();
+    state.apply(DatSourcesPageAction::ApplyRecognisedSystems { preview });
+    assert_eq!(state.identity_enrichment_generation(), start + 1);
+    state.apply(DatSourcesPageAction::UndoRecognisedSystems);
+    assert_eq!(state.identity_enrichment_generation(), start + 2);
+    // Nothing is left to undo, so nothing is asked for.
+    state.apply(DatSourcesPageAction::UndoRecognisedSystems);
+    assert_eq!(state.identity_enrichment_generation(), start + 2);
+}
+
+#[test]
 fn undo_still_works_after_reloading_a_setup_changed_elsewhere() {
     let dir = tempfile::tempdir().unwrap();
     let config = setup(dir.path(), CATALOGUES);

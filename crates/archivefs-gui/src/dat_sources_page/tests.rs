@@ -1124,40 +1124,68 @@ fn a_dat_imported_by_hand_is_checked_and_saved_with_no_further_step() {
 }
 
 /// The after-run of dev.10.4 imported a list and nothing looked at the games
-/// again until EmuWiz was restarted: only pack imports asked for it.
+/// again until EmuWiz was restarted: only pack imports asked for it. Each
+/// saved change now asks exactly once, and an unchanged save never does.
 #[test]
-fn saving_a_changed_set_of_lists_asks_identification_to_look_again() {
+fn every_saved_change_of_lists_asks_identification_to_look_again_once() {
     let fixture = Fixture::new();
     let dat = fixture.write("no-intro.dat", LOGIQX);
     let mut page = fixture.page();
+    let id = "no-intro".to_string();
+    let mut seen = page.identity_enrichment_generation();
+    let mut signals = |page: &DatSourcesPageState| {
+        let now = page.identity_enrichment_generation();
+        now - std::mem::replace(&mut seen, now)
+    };
 
-    let before = page.identity_enrichment_generation();
     page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat });
     run_to_completion(&mut page);
-    let imported = page.identity_enrichment_generation();
-    assert!(imported > before, "an imported list is used at once");
+    assert_eq!(signals(&page), 1, "imported");
 
-    // Saving with nothing changed asks for nothing.
     page.apply(DatSourcesPageAction::Save);
-    assert_eq!(page.identity_enrichment_generation(), imported);
+    assert_eq!(signals(&page), 0, "saved with nothing changed");
+    page.apply(DatSourcesPageAction::ReloadSetup);
+    assert_eq!(signals(&page), 0, "read again with nothing changed");
 
-    let id = "no-intro".to_string();
     page.apply(DatSourcesPageAction::SetPlatform {
         id: id.clone(),
         platform: Some("Game Boy".to_string()),
     });
-    assert_eq!(
-        page.identity_enrichment_generation(),
-        imported,
-        "an unsaved edit is not in use yet"
-    );
+    assert_eq!(signals(&page), 0, "an unsaved edit is not in use yet");
     page.apply(DatSourcesPageAction::Save);
-    let assigned = page.identity_enrichment_generation();
-    assert!(assigned > imported, "a system given to a list counts");
+    assert_eq!(signals(&page), 1, "given its system");
 
-    page.apply(DatSourcesPageAction::SetEnabled { id, enabled: false });
+    for (enabled, what) in [(false, "switched off"), (true, "switched on")] {
+        page.apply(DatSourcesPageAction::SetEnabled {
+            id: id.clone(),
+            enabled,
+        });
+        page.apply(DatSourcesPageAction::Save);
+        assert_eq!(signals(&page), 1, "{what}");
+    }
+
+    page.apply(DatSourcesPageAction::SetPlatform {
+        id: id.clone(),
+        platform: None,
+    });
     page.apply(DatSourcesPageAction::Save);
-    assert!(page.identity_enrichment_generation() > assigned);
+    assert_eq!(signals(&page), 1, "its system taken away");
+
+    // The one-press assignment, its Undo, and an Undo with nothing to undo.
+    let assign = |platform: &str| DatSourcesPageAction::AssignPlatformNow {
+        id: id.clone(),
+        platform: platform.to_string(),
+    };
+    page.apply(assign("Game Boy"));
+    assert_eq!(signals(&page), 1, "assigned in one press");
+    page.apply(assign(""));
+    assert_eq!(signals(&page), 1, "that assignment undone");
+    page.apply(assign(""));
+    assert_eq!(signals(&page), 0, "nothing left to undo");
+
+    page.apply(DatSourcesPageAction::Remove { id: id.clone() });
+    page.apply(DatSourcesPageAction::Save);
+    assert_eq!(signals(&page), 1, "removed");
 }
 
 #[test]

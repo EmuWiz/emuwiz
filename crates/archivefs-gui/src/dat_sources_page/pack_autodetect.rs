@@ -108,8 +108,9 @@ impl DatSourcesPageState {
         if self.is_dirty() || self.is_busy() {
             return false;
         }
+        let signalled = self.identity_enrichment_generation;
         self.reload_setup();
-        self.identity_enrichment_generation += 1;
+        self.signal_identification_since(signalled);
         self.update_all.pack_notice = Some(notice);
         true
     }
@@ -128,8 +129,9 @@ impl DatSourcesPageState {
             }
         }
         if checked.to_config() == self.draft.to_config() {
+            let signalled = self.identity_enrichment_generation;
             self.save();
-            self.identity_enrichment_generation += 1;
+            self.signal_identification_since(signalled);
         }
     }
 
