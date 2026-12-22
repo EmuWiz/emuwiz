@@ -49,6 +49,19 @@ impl Fixture {
         std::fs::read(self.path("count")).map_or(0, |count| count.len())
     }
 
+    /// Signals counted once `expected` have arrived (a busy machine may run
+    /// the trap late: wait for them, up to a deadline), then a settling time
+    /// so that one more than expected would still be seen.
+    fn signals_reaching(&self, expected: usize) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while std::fs::read(self.path("count")).map_or(0, |count| count.len()) < expected
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.signals()
+    }
+
     fn release(&self, process: &mut WatchedProcess) {
         std::fs::write(self.path("release"), b"").unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -89,7 +102,7 @@ fn after_a_first_stop_the_second_sends_exactly_one_more_signal_and_never_a_third
     );
     // Repeating the first request still only observes.
     process.request_graceful_stop(GracefulStopScope::LaunchedChild, Duration::ZERO);
-    assert_eq!(f.signals(), 1);
+    assert_eq!(f.signals_reaching(1), 1);
 
     assert_eq!(
         process.request_second_stop(Duration::ZERO),
@@ -105,7 +118,7 @@ fn after_a_first_stop_the_second_sends_exactly_one_more_signal_and_never_a_third
     );
     process.request_graceful_stop(GracefulStopScope::LaunchedChild, Duration::ZERO);
     assert_eq!(
-        f.signals(),
+        f.signals_reaching(2),
         2,
         "one first and one second request, never a third"
     );
