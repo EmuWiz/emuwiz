@@ -163,7 +163,8 @@ fn pcsx2_with_words(
     if let Some(selection) = selection
         && !matches!(result, Pcsx2BiosVerificationOutcome::Verified(_) if !selection.fallback)
     {
-        ev.push(note(selection.explain()));
+        ev.push(note(selection.summary()));
+        ev.push(note(format!("Details: {}", selection.explain())));
     }
     project(
         ctx,

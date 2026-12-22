@@ -202,22 +202,67 @@ fn plausible_filename_with_wrong_hash_is_unknown_not_verified() {
 // --- 7: symlink BIOS -> blocked -----------------------------------------------------------------
 
 #[test]
-fn symlink_bios_is_unsafe() {
-    let root = fixture_root("symlink");
-    let bios_root = root.join("bios");
-    let real = write_bios(&bios_root, "real.bin", BIOS_BYTES);
-    let link = bios_root.join("scph-70012.bin");
-    symlink(&real, &link).unwrap();
+fn a_link_to_a_verified_plain_file_in_the_parent_folder_is_verified() {
+    // The owner's real layout: the BIOS folder holds relative links to files
+    // kept one folder up.
+    let root = fixture_root("symlink-parent");
+    let bios_root = root.join("bios/ps2");
+    fs::create_dir_all(&bios_root).unwrap();
+    let real = write_bios(&root.join("bios"), "real.bin", BIOS_BYTES);
+    assert!(real.exists());
+    symlink("../real.bin", bios_root.join("scph-70012.bin")).unwrap();
     let evidence = vec![record_for("fixture", BIOS_BYTES)];
     let outcome = resolve_pcsx2_bios(
         &bios_root,
         &configured_global_config("scph-70012.bin"),
         &evidence,
     );
-    assert!(matches!(
-        outcome,
-        Pcsx2BiosVerificationOutcome::Unsafe { .. }
-    ));
+    let Pcsx2BiosVerificationOutcome::Verified(v) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(v.path, bios_root.join("scph-70012.bin"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_link_to_unknown_content_is_not_in_the_catalogue() {
+    let root = fixture_root("symlink-unknown");
+    let bios_root = root.join("bios/ps2");
+    fs::create_dir_all(&bios_root).unwrap();
+    write_bios(&root.join("bios"), "real.bin", BIOS_BYTES);
+    symlink("../real.bin", bios_root.join("a.bin")).unwrap();
+    let outcome = resolve_pcsx2_bios(&bios_root, &configured_global_config("a.bin"), &[]);
+    assert!(
+        matches!(outcome, Pcsx2BiosVerificationOutcome::Unknown { .. }),
+        "{outcome:?}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dangling_looping_folder_and_pipe_links_are_refused_without_blocking() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = fixture_root("symlink-refused");
+    let bios_root = root.join("bios");
+    fs::create_dir_all(&bios_root).unwrap();
+    symlink("../nowhere.bin", bios_root.join("dangling.bin")).unwrap();
+    symlink("loop-b.bin", bios_root.join("loop-a.bin")).unwrap();
+    symlink("loop-a.bin", bios_root.join("loop-b.bin")).unwrap();
+    fs::create_dir_all(root.join("a-folder")).unwrap();
+    symlink("../a-folder", bios_root.join("folder.bin")).unwrap();
+    let fifo = root.join("a-pipe");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    symlink("../a-pipe", bios_root.join("pipe.bin")).unwrap();
+    let started = std::time::Instant::now();
+    for name in ["dangling.bin", "loop-a.bin", "folder.bin", "pipe.bin"] {
+        let outcome = resolve_pcsx2_bios(&bios_root, &configured_global_config(name), &[]);
+        assert!(
+            matches!(outcome, Pcsx2BiosVerificationOutcome::Unsafe { .. }),
+            "{name}: {outcome:?}"
+        );
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -819,19 +864,23 @@ fn a_missing_configured_file_with_several_candidates_is_not_ready() {
 }
 
 #[test]
-fn a_missing_configured_file_never_verifies_a_link() {
+fn a_missing_configured_file_counts_links_the_way_pcsx2_lists_them() {
+    // PCSX2 lists files with `stat`, so a link to a BIOS-sized file is a
+    // candidate; a dangling link is not.
     let root = fixture_root("fallback-link");
     let bytes = big_bios(7);
     let real = write_bios(&root.join("store"), "real.bin", &bytes);
     fs::create_dir_all(root.join("bios")).unwrap();
     symlink(&real, root.join("bios/link.bin")).unwrap();
+    symlink("../gone.bin", root.join("bios/dangling.bin")).unwrap();
     write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
     let evidence = vec![record_for("real", &bytes)];
     let selection = answer(&profile_at(&root), &evidence);
-    assert!(!matches!(
-        selection.outcome,
-        Pcsx2BiosVerificationOutcome::Verified(_)
-    ));
+    assert!(
+        matches!(selection.outcome, Pcsx2BiosVerificationOutcome::Verified(_)),
+        "{selection:?}"
+    );
+    assert!(selection.fallback);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -900,4 +949,23 @@ fn a_bios_folder_that_does_not_answer_gives_up_instead_of_waiting() {
         selection.outcome,
         Pcsx2BiosVerificationOutcome::Unreadable { .. }
     ));
+}
+
+#[test]
+fn a_sandbox_is_given_the_bios_folder_and_the_folders_its_links_lead_to() {
+    let root = fixture_root("grants");
+    let profile_root = root.join("cfg");
+    let folder = root.join("bios/ps2");
+    fs::create_dir_all(&folder).unwrap();
+    write_bios(&root.join("bios"), "real.bin", BIOS_BYTES);
+    symlink("../real.bin", folder.join("a.bin")).unwrap();
+    write_ini(
+        &profile_root,
+        &format!("[Folders]\nBios = {}\n", folder.display()),
+    );
+    let grants = pcsx2_bios_read_grants(&profile_at(&profile_root));
+    let want = |p: &std::path::Path| fs::canonicalize(p).unwrap();
+    assert!(grants.contains(&want(&folder)), "{grants:?}");
+    assert!(grants.contains(&want(&root.join("bios"))), "{grants:?}");
+    fs::remove_dir_all(root).unwrap();
 }

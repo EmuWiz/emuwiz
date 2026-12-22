@@ -900,8 +900,8 @@ pub use pcsx2::{
 pub use pcsx2_firmware::{
     Pcsx2BiosFinding, Pcsx2BiosSelection, Pcsx2BiosVerificationOutcome,
     Pcsx2GameInspectionWithFirmware, Pcsx2VerifiedBios, inspect_pcsx2_game_with_firmware_evidence,
-    pcsx2_profile_bios_inputs, pcsx2_profile_bios_selection, pcsx2_profile_bios_verification,
-    resolve_pcsx2_bios, select_pcsx2_bios,
+    pcsx2_bios_read_grants, pcsx2_profile_bios_inputs, pcsx2_profile_bios_selection,
+    pcsx2_profile_bios_verification, resolve_pcsx2_bios, select_pcsx2_bios,
 };
 pub use pcsx2_identity::{
     Pcsx2GameIdentity, Pcsx2IdentityState, Pcsx2ProfileChoiceError, confirmed_pcsx2_profile,

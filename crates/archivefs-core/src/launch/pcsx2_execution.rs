@@ -57,7 +57,7 @@ use crate::launch::integration::{
     DiscoveredStandaloneProfile, LaunchPlanResults, build_launch_plan_from_results,
 };
 use crate::launch::pcsx2_command::{
-    PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2Command, build_pcsx2_command_plan, direct_ps2_extension,
+    PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2Command, direct_ps2_extension,
 };
 use crate::launch::planning::{
     CanonicalIdentityStatus, LaunchContainerKind, LaunchContentKind, LaunchContentRef, LaunchTarget,
@@ -421,11 +421,13 @@ pub fn preflight_pcsx2_launch(
     }
 
     // --- 9: rebuild the command plan ---
-    let command_plan = build_pcsx2_command_plan(
+    let bios_grants = crate::launch::pcsx2_command::pcsx2_bios_grants_for(&binding_result, profile);
+    let command_plan = crate::launch::pcsx2_command::build_pcsx2_command_plan_with_grants(
         &identity_status,
         Some(&verified_serial),
         candidate,
         &binding_result,
+        &bios_grants,
     );
     if !command_plan.blockers.is_empty() {
         return Err(preflight_error(

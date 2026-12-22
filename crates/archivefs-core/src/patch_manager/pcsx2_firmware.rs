@@ -37,7 +37,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::dat::firmware_evidence::{
-    ComputedFirmwareDigests, FirmwareIdentityRecord, hash_firmware_file, matching_firmware_records,
+    ComputedFirmwareDigests, FirmwareIdentityRecord, hash_open_firmware_file,
+    matching_firmware_records,
 };
 
 use super::pcsx2_local::{
@@ -124,14 +125,21 @@ impl Pcsx2BiosVerificationOutcome {
     }
 }
 
-/// Verifies exactly one selected local BIOS path against `evidence`. Never
-/// follows a symlink, never reads a non-regular file, never reports
-/// `Verified` on a partial match.
+/// Verifies exactly one selected local BIOS path against `evidence`.
+///
+/// A link is followed, because PCSX2 follows it too (a BIOS folder made of
+/// links to files kept one folder up is an ordinary setup). It is opened ONCE,
+/// without ever blocking (a pipe or device opens at once and is refused), the
+/// kind and size are read from that open handle, and the digests are computed
+/// from the same handle, so nothing swapped at the path afterwards can be
+/// hashed instead. A dangling link, a link loop, a folder, a device and a pipe
+/// are refused as `Unsafe`. Only an exact catalogue match is `Verified`.
 fn verify_one_bios_path(
     path: &Path,
     evidence: &[FirmwareIdentityRecord],
 ) -> Pcsx2BiosVerificationOutcome {
-    let metadata = match fs::symlink_metadata(path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let named = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Pcsx2BiosVerificationOutcome::Missing;
@@ -142,20 +150,47 @@ fn verify_one_bios_path(
             };
         }
     };
-    if metadata.file_type().is_symlink() {
+    let is_link = named.file_type().is_symlink();
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if is_link => {
+            return Pcsx2BiosVerificationOutcome::Unsafe {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "BIOS path is a link that does not lead to a readable file ({error})"
+                ),
+            };
+        }
+        Err(error) => {
+            return Pcsx2BiosVerificationOutcome::Unreadable {
+                detail: error.to_string(),
+            };
+        }
+    };
+    let opened = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return Pcsx2BiosVerificationOutcome::Unreadable {
+                detail: error.to_string(),
+            };
+        }
+    };
+    if !opened.is_file() {
         return Pcsx2BiosVerificationOutcome::Unsafe {
             path: path.to_path_buf(),
-            detail: "BIOS path is a symlink".to_string(),
-        };
-    }
-    if !metadata.is_file() {
-        return Pcsx2BiosVerificationOutcome::Unsafe {
-            path: path.to_path_buf(),
-            detail: "BIOS path is not a regular file".to_string(),
+            detail: if is_link {
+                "BIOS path is a link that does not lead to a regular file".to_string()
+            } else {
+                "BIOS path is not a regular file".to_string()
+            },
         };
     }
     let digests: ComputedFirmwareDigests =
-        match hash_firmware_file(path, MAX_BIOS_HASH_BYTES, HASH_CHUNK_BYTES) {
+        match hash_open_firmware_file(file, MAX_BIOS_HASH_BYTES, HASH_CHUNK_BYTES) {
             Ok(digests) => digests,
             Err(detail) => return Pcsx2BiosVerificationOutcome::Unreadable { detail },
         };
@@ -174,7 +209,7 @@ fn verify_one_bios_path(
     }
 }
 
-/// Every regular, non-symlinked, `.bin`-named entry directly inside
+/// Every `.bin`-named entry that is, or links to, a regular file directly inside
 /// `bios_root` (bounded, sorted for determinism) - candidates only, never a
 /// selection.
 fn discover_bios_candidates(bios_root: &Path) -> Vec<PathBuf> {
@@ -189,10 +224,7 @@ fn discover_bios_candidates(bios_root: &Path) -> Vec<PathBuf> {
                 .and_then(|extension| extension.to_str())
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("bin"))
         })
-        .filter(|path| {
-            fs::symlink_metadata(path)
-                .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-        })
+        .filter(|path| fs::metadata(path).is_ok_and(|metadata| metadata.is_file()))
         .take(MAX_BIOS_CANDIDATES)
         .collect();
     candidates.sort();
@@ -402,7 +434,38 @@ impl Pcsx2BiosSelection {
         }
     }
 
-    /// Plain words: which file PCSX2 is set to, where EmuWiz looked, what was
+    /// One sentence for a page: what is wrong and what to do.
+    pub fn summary(&self) -> String {
+        match self.finding() {
+            Pcsx2BiosFinding::Verified | Pcsx2BiosFinding::VerifiedThroughFallback => {
+                "The PS2 BIOS is ready.".to_string()
+            }
+            Pcsx2BiosFinding::Pcsx2PicksAnother => match &self.configured_name {
+                Some(name) if self.fallback => format!(
+                    "PCSX2 is set to the BIOS \"{name}\", which is not in its BIOS folder; choose a BIOS in PCSX2's setup."
+                ),
+                _ => "PCSX2 has several BIOS files to pick from; choose one in PCSX2's setup."
+                    .to_string(),
+            },
+            Pcsx2BiosFinding::Missing => {
+                "No PS2 BIOS was found in PCSX2's BIOS folder; choose one in PCSX2's setup."
+                    .to_string()
+            }
+            Pcsx2BiosFinding::NotInCatalogue => {
+                "The PS2 BIOS PCSX2 uses is not in the catalogue, so it is not verified."
+                    .to_string()
+            }
+            Pcsx2BiosFinding::LinkOrNotAFile => {
+                "The PS2 BIOS PCSX2 is set to is a link that does not lead to a regular file."
+                    .to_string()
+            }
+            Pcsx2BiosFinding::Unreadable => {
+                "PCSX2's BIOS folder could not be read just now.".to_string()
+            }
+        }
+    }
+
+    /// The details under the summary: which file PCSX2 is set to, where EmuWiz looked, what was
     /// found, and what the player can do. Never changes any setting.
     pub fn explain(&self) -> String {
         let folder = tidy(&self.folder);
@@ -590,6 +653,46 @@ pub fn pcsx2_profile_bios_selection(
     let global_config =
         inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
     select_pcsx2_bios(profile, &global_config, None, firmware_evidence)
+}
+
+/// The folders a sandboxed PCSX2 must be able to READ for the BIOS EmuWiz
+/// called ready: the BIOS folder itself, and the folder each link in it
+/// leads to (a folder of links to files kept one folder up is useless to a
+/// sandbox that sees only the links). Read-only grants; looked up through
+/// [`PathGate`], so storage that does not answer gives just the folder.
+pub fn pcsx2_bios_read_grants(profile: &Pcsx2Profile) -> Vec<PathBuf> {
+    let global_config =
+        inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
+    let folder = pcsx2_bios_folder(&profile.configuration_path, &global_config);
+    let look = folder.clone();
+    let targets = PathGate::new()
+        .ask(&folder, move || {
+            let mut parents: Vec<PathBuf> = Vec::new();
+            if let Ok(entries) = fs::read_dir(&look) {
+                for entry in entries.flatten().take(MAX_FALLBACK_ENTRIES) {
+                    let path = entry.path();
+                    if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                        continue;
+                    }
+                    if let Some(parent) = fs::canonicalize(&path)
+                        .ok()
+                        .and_then(|real| real.parent().map(Path::to_path_buf))
+                        && !parents.contains(&parent)
+                    {
+                        parents.push(parent);
+                    }
+                }
+            }
+            parents
+        })
+        .unwrap_or_default();
+    let mut grants = vec![fs::canonicalize(&folder).unwrap_or(folder)];
+    for parent in targets {
+        if !grants.contains(&parent) {
+            grants.push(parent);
+        }
+    }
+    grants
 }
 
 /// The files [`pcsx2_profile_bios_verification`] reads its answer from: the

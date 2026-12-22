@@ -134,6 +134,37 @@ pub fn build_pcsx2_command_plan(
     candidate: &LaunchCandidate,
     binding: &Result<Pcsx2NativeLaunchBinding, Pcsx2LaunchBlocker>,
 ) -> Pcsx2CommandPlan {
+    build_pcsx2_command_plan_with_grants(identity, verified_ps2_serial, candidate, binding, &[])
+}
+
+/// The read-only folders a sandboxed (Flatpak) PCSX2 needs for its BIOS, or
+/// nothing when the binding is not a Flatpak one (those need no grants).
+pub fn pcsx2_bios_grants_for(
+    binding: &Result<Pcsx2NativeLaunchBinding, Pcsx2LaunchBlocker>,
+    profile: &crate::patch_manager::Pcsx2Profile,
+) -> Vec<PathBuf> {
+    match binding {
+        Ok(binding)
+            if matches!(
+                binding.user_directory_mode,
+                Pcsx2UserDirectoryMode::FlatpakSandbox
+            ) =>
+        {
+            crate::patch_manager::pcsx2_bios_read_grants(profile)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// [`build_pcsx2_command_plan`] plus read-only folders the sandbox must see
+/// for the BIOS (see [`pcsx2_bios_grants_for`]).
+pub fn build_pcsx2_command_plan_with_grants(
+    identity: &CanonicalIdentityStatus,
+    verified_ps2_serial: Option<&str>,
+    candidate: &LaunchCandidate,
+    binding: &Result<Pcsx2NativeLaunchBinding, Pcsx2LaunchBlocker>,
+    bios_grants: &[PathBuf],
+) -> Pcsx2CommandPlan {
     let mut blockers = Vec::new();
 
     let resolved = match identity {
@@ -261,6 +292,9 @@ pub fn build_pcsx2_command_plan(
     arguments.push(content_path.clone().into_os_string());
     let mut visibility = crate::launch::installation::VisibilityPlan::new();
     visibility.content(&content_path);
+    for folder in bios_grants {
+        visibility.read_only(folder, "PCSX2 BIOS (read-only)");
+    }
     let arguments = match binding.installation.wrap_arguments(&visibility, arguments) {
         Ok(arguments) => arguments,
         Err(error) => {
