@@ -24,8 +24,7 @@ const MAX_DEVICE: u32 = 7;
 
 #[derive(Debug, Clone)]
 struct View {
-    executable: PathBuf,
-    data_dir: PathBuf,
+    label: String,
     ini: PathBuf,
     text: Option<String>,
     status: PadStatus,
@@ -64,7 +63,8 @@ fn stores() -> Result<Pcsx2Stores, String> {
 }
 
 fn load() -> Result<View, String> {
-    let (executable, data_dir) = ps2_style::installation()?;
+    let found = ps2_style::installation()?;
+    let data_dir = found.config_dir.clone();
     let modern = data_dir.join("inis/PCSX2.ini");
     let ini = if modern.is_file() {
         modern
@@ -75,8 +75,7 @@ fn load() -> Result<View, String> {
     let status = controller::analyze(text.as_deref())?;
     Ok(View {
         can_undo: controller::can_undo(&stores()?, &ini),
-        executable,
-        data_dir,
+        label: found.label(),
         ini,
         text,
         status,
@@ -126,21 +125,6 @@ fn poll(state: &mut ControllerState) {
             state.view = Some(Err("The check did not finish.".into()));
         }
         Err(TryRecvError::Empty) => {}
-    }
-}
-
-fn installation_name(view: &View) -> String {
-    let exe = view.executable.to_string_lossy();
-    if view
-        .data_dir
-        .to_string_lossy()
-        .contains(".var/app/net.pcsx2.PCSX2")
-    {
-        "PCSX2 (Flatpak)".into()
-    } else if view.data_dir.join("portable.ini").is_file() {
-        format!("portable PCSX2 in {}", view.data_dir.display())
-    } else {
-        format!("PCSX2 at {exe}")
     }
 }
 
@@ -211,7 +195,7 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         egui::Label::new(
             egui::RichText::new(format!(
                 "These are {}'s controller settings for player 1. They are shared by every PlayStation 2 game on it.",
-                installation_name(view)
+                view.label
             ))
             .weak(),
         )

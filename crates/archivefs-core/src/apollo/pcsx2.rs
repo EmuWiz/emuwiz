@@ -798,6 +798,28 @@ pub fn can_undo(stores: &Pcsx2Stores, game_ini: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The settings file Undo should act on for this game: the one in the
+/// journal, which may be in a different PCSX2 than today's lookup finds (a
+/// change made before the installation answer was unified). `None` when the
+/// journal holds nothing for this game.
+pub fn undo_target(stores: &Pcsx2Stores, game_ini: &Path) -> Option<PathBuf> {
+    let journal = load_journal(&stores.journal).ok()?;
+    let name = game_ini.file_name()?;
+    journal
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e.ini_path == game_ini)
+        .or_else(|| {
+            journal
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.ini_path.file_name() == Some(name))
+        })
+        .map(|e| e.ini_path.clone())
+}
+
 /// Undoes the latest Apply for this game, key by key.
 pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<UndoReport>, String> {
     let mut journal = load_journal(&stores.journal)?;
@@ -837,6 +859,7 @@ pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<UndoReport>,
 }
 
 pub mod controller;
+pub mod installation;
 pub mod patches;
 
 #[cfg(test)]

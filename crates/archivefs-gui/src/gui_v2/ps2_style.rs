@@ -61,37 +61,18 @@ fn stores() -> Result<Pcsx2Stores, String> {
     })
 }
 
-/// The PCSX2 program EmuWiz uses and its settings folder, without looking at
-/// any game: the override from Emulator Setup, else `~/.local/bin/pcsx2-qt`.
-pub(super) fn installation() -> Result<(PathBuf, PathBuf), String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME is not set")?;
-    let override_file = archivefs_core::app_dirs::config_path("pcsx2_executable_override.txt")
-        .map_err(|e| e.to_string())?;
-    let executable = std::fs::read_to_string(&override_file)
-        .ok()
-        .and_then(|t| t.lines().next().map(|l| PathBuf::from(l.trim())))
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let p = home.join(".local/bin/pcsx2-qt");
-            p.is_file().then_some(p)
-        })
-        .ok_or("EmuWiz does not know which PCSX2 to use yet. Set it up in Emulator Setup.")?;
-    // Same environment rules as the rest of the PCSX2 pages (custom XDG_CONFIG_HOME).
-    let xdg_config_home =
-        archivefs_core::patch_manager::Pcsx2ProfileDiscoveryRoots::from_environment()
-            .map(|roots| roots.xdg_config_home)
-            .unwrap_or_else(|_| home.join(".config"));
-    let data_dir = pcsx2::data_dir_for(&executable, &home, &xdg_config_home)
-        .ok_or("PCSX2's settings folder could not be found.")?;
-    Ok((executable, data_dir))
+/// The PCSX2 Play starts, from the same profile discovery and launch binding
+/// Play uses and the player's saved choice. When more than one could start
+/// and the choice does not settle it, this is an error and no panel applies.
+pub(super) fn installation() -> Result<pcsx2::installation::PlayInstallation, String> {
+    pcsx2::installation::play_installation()
 }
 
 /// The PCSX2 Play uses (the person's chosen program, never switched), the
 /// game's verified identity, and the sizing facts. Reads one game file.
 pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
-    let (executable, data_dir) = installation()?;
+    let found = installation()?;
+    let (executable, data_dir) = (found.executable, found.config_dir);
     let report = inspect_game_identity(path, Some("ps2"));
     let identity = Pcsx2GameIdentity::from_report(title, &report);
     let (Pcsx2IdentityState::Verified, Some(serial), Some(crc)) =
@@ -317,13 +298,15 @@ pub(super) fn show(
         }
         if ui
             .add_enabled(
-                pcsx2::can_undo(&stores, &setup.game_ini),
+                pcsx2::undo_target(&stores, &setup.game_ini).is_some(),
                 egui::Button::new("Undo last change"),
             )
             .on_hover_text("Puts back what these settings were before Apply. Anything you changed yourself since stays as you set it.")
             .clicked()
         {
-            state.message = Some(match pcsx2::undo(&stores, &setup.game_ini) {
+            let undo_ini = pcsx2::undo_target(&stores, &setup.game_ini)
+                .unwrap_or_else(|| setup.game_ini.clone());
+            state.message = Some(match pcsx2::undo(&stores, &undo_ini) {
                 Ok(Some(r)) if r.kept_as_you_set.is_empty() => (
                     StatusTone::Success,
                     format!("Undone: {} setting(s) put back.", r.restored),
