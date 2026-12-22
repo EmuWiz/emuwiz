@@ -670,7 +670,13 @@ fn the_pack_in_use_is_read_beside_the_window_and_none_is_offered_meanwhile() {
 fn what_the_next_start_reads_gets_its_system_too() {
     let fixture = Fixture::new();
     let mut registry = DatSourceRegistry::default();
-    let file = fixture.write("a.dat", super::TOSEC_AMIGA_FLOPPY);
+    // Only a header with TOSEC's homepage makes the system certain.
+    let signed = super::TOSEC_AMIGA_FLOPPY.replace(
+        "<author>TOSEC</author>",
+        "<author>TOSEC</author><homepage>TOSEC</homepage>",
+    );
+    let signed = signed.replace("Amiga - Games - Floppy", "Commodore Amiga - Games - [ADF]");
+    let file = fixture.write("a.dat", &signed);
     let entry = DatSourceEntry::new("a".into(), "a".into(), file, DatSourceKind::File);
     registry.add(entry).unwrap();
     assert!(fixture.page().save_registry(registry, &[]));
@@ -709,6 +715,7 @@ fn a_check_asked_for_during_another_one_follows_it() {
     add(&mut registry, "download");
     let mut page = fixture.page();
     assert!(page.save_registry(registry, &[]));
+    page.reload_setup();
     page.start_catalogue_check();
     // It saves what it read before the pack comes to the list.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -721,6 +728,7 @@ fn a_check_asked_for_during_another_one_follows_it() {
     let mut registry = page.saved.clone();
     add(&mut registry, "pack");
     assert!(page.save_registry(registry, &[]));
+    page.reload_setup();
     page.start_catalogue_check();
     wait_catalogue_check(&mut page);
     let pack = page.saved.get("pack").unwrap();
