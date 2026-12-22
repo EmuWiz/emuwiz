@@ -338,13 +338,11 @@ impl DatSourceHealth {
     /// `size:seconds:nanoseconds` of the observation this record was made
     /// with, or `None` when the file was not observed.
     pub fn observation(&self) -> Option<String> {
-        let size = self.observed_size_bytes?;
-        let modified = self.observed_modified_unix_seconds?;
-        Some(format!(
-            "{size}:{modified}:{}",
-            self.observed_modified_subsec_nanos
-                .map_or_else(|| "-".to_string(), |nanos| nanos.to_string())
-        ))
+        observation_of(
+            self.observed_size_bytes,
+            self.observed_modified_unix_seconds,
+            self.observed_modified_subsec_nanos,
+        )
     }
 
     /// The header this record's own validation read, if it is still the one
@@ -653,10 +651,37 @@ impl UnresolvedDatSetting {
     }
 }
 
+/// `size:seconds:nanoseconds`, or `None` when the file was not observed.
+fn observation_of(size: Option<u64>, seconds: Option<i64>, nanos: Option<u32>) -> Option<String> {
+    let (size, seconds) = (size?, seconds?);
+    let nanos = nanos.map_or_else(|| "-".to_string(), |nanos| nanos.to_string());
+    Some(format!("{size}:{seconds}:{nanos}"))
+}
+
+/// Names one state of a list. Every change gives a new one; a copy keeps it,
+/// as it holds the same.
+#[derive(Debug, Clone, Copy)]
+struct Revision(u64);
+
+impl Default for Revision {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Lists are compared by what they hold.
+impl PartialEq for Revision {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// The registered DAT sources, the DAT matching policy, and everything in the
 /// file this build kept but did not interpret.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DatSourceRegistry {
+    revision: Revision,
     entries: Vec<DatSourceEntry>,
     /// The DAT matching policy, carried through load/edit/save like any other
     /// user preference. `Default` means the safe defaults apply.
@@ -680,6 +705,7 @@ impl DatSourceRegistry {
     /// first present but unreachable.
     pub fn from_config(config: &DatSourcesConfig) -> (Self, Vec<String>) {
         let mut registry = Self {
+            revision: Revision::default(),
             entries: Vec::new(),
             policy: config.policy.clone().unwrap_or_default(),
             removed: config
@@ -747,6 +773,15 @@ impl DatSourceRegistry {
         }
     }
 
+    /// The same number means the same contents; a change gives a new number.
+    pub fn revision(&self) -> u64 {
+        self.revision.0
+    }
+
+    fn changed(&mut self) {
+        self.revision = Revision::default();
+    }
+
     /// The DAT matching policy.
     pub fn policy(&self) -> &DatPolicyConfig {
         &self.policy
@@ -754,6 +789,7 @@ impl DatSourceRegistry {
 
     /// The DAT matching policy, for editing a draft registry.
     pub fn policy_mut(&mut self) -> &mut DatPolicyConfig {
+        self.changed();
         &mut self.policy
     }
 
@@ -819,6 +855,7 @@ impl DatSourceRegistry {
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut DatSourceEntry> {
+        self.changed();
         self.entries.iter_mut().find(|entry| entry.id == id)
     }
 
@@ -831,6 +868,7 @@ impl DatSourceRegistry {
         self.check_new(&entry)?;
         validate_dat_path(&entry.path, entry.kind)
             .map_err(|refusal| DatRegistryError::Path { refusal })?;
+        self.changed();
         self.entries.push(entry);
         Ok(())
     }
@@ -840,6 +878,7 @@ impl DatSourceRegistry {
     /// it was added, and comes back as it was.
     pub fn put_back(&mut self, entry: DatSourceEntry) -> Result<(), DatRegistryError> {
         self.check_new(&entry)?;
+        self.changed();
         self.entries.push(entry);
         Ok(())
     }
@@ -877,6 +916,7 @@ impl DatSourceRegistry {
     /// it was.
     pub fn remove(&mut self, id: &str) -> Option<DatSourceEntry> {
         let index = self.entries.iter().position(|entry| entry.id == id)?;
+        self.changed();
         Some(self.entries.remove(index))
     }
 
