@@ -39,7 +39,7 @@ struct Observed {
     checked_at: Instant,
     /// Whether the copy Play starts is the saved choice, from the same
     /// worker as the check (never per frame).
-    shown: Option<super::game_detail_facts::ShownCopy>,
+    shown: Option<crate::gui_v2::game_detail_facts::ShownCopy>,
 }
 struct Job {
     key: String,
@@ -58,7 +58,7 @@ pub(super) struct State {
     /// time: EmuWiz only redraws when something happens, so a pause is not
     /// a gap.
     last_pass: Option<u64>,
-    pub(super) shown: Option<super::game_detail_facts::ShownCopy>,
+    pub(super) shown: Option<crate::gui_v2::game_detail_facts::ShownCopy>,
     /// The game `shown` was drawn for.
     shown_game: Option<i64>,
 }
@@ -303,7 +303,7 @@ impl NativeWorkflows {
     pub(in crate::gui_v2) fn shown_copy_for(
         &self,
         game_id: i64,
-    ) -> Option<super::game_detail_facts::ShownCopy> {
+    ) -> Option<crate::gui_v2::game_detail_facts::ShownCopy> {
         self.firmware_guidance
             .shown
             .filter(|_| self.firmware_guidance.shown_game == Some(game_id))
@@ -395,14 +395,14 @@ impl NativeWorkflows {
 }
 /// Whether the copy Play starts for `candidate` is the player's saved choice
 /// for that emulator. Blocking file work: worker only.
-fn shown_copy(candidate: &LaunchCandidate) -> Option<super::game_detail_facts::ShownCopy> {
+fn shown_copy(candidate: &LaunchCandidate) -> Option<crate::gui_v2::game_detail_facts::ShownCopy> {
     let LaunchTarget::Standalone { profile_id, .. } = &candidate.target else {
         return None;
     };
     let id = crate::emulator_setup::chosen_copy::choice_id_for("", profile_id)?;
     let saved = archivefs_core::emulator_install_choice::get(id)?;
     let play = archivefs_core::launch::play_installation::installation_for_play(candidate);
-    super::game_detail_facts::compare_with_saved(&saved, &play)
+    crate::gui_v2::game_detail_facts::compare_with_saved(&saved, &play)
 }
 fn inventory_note(
     inventory: Option<&archivefs_core::bios_projection::BiosMasterInventory>,
