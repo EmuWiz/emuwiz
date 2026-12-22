@@ -322,11 +322,14 @@ pub(crate) fn display_name_of(adapter_id: &str) -> Option<&'static str> {
 /// emulator's entry.
 #[must_use]
 pub(crate) fn plays_instead_sentence(route: &str, display_name: &str, detail: &str) -> String {
-    let reason = if detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE) {
-        "it isn't used for these games yet"
-    } else {
-        detail.trim().trim_end_matches('.')
-    };
+    if detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE) {
+        // A chosen copy that is there but that Play doesn't use for these
+        // games is not "not ready": nothing is wrong with it.
+        return format!(
+            "{route} plays this game; EmuWiz doesn't use your chosen {display_name} for it yet."
+        );
+    }
+    let reason = detail.trim().trim_end_matches('.');
     format!("{route} plays this game; your chosen {display_name} isn't ready: {reason}.")
 }
 
@@ -1593,7 +1596,7 @@ mod tests {
             .expect("the game's card names the chosen Flycast");
         assert_eq!(
             aside.line,
-            "RetroArch plays this game; your chosen Flycast isn't ready: it isn't used for these games yet."
+            "RetroArch plays this game; EmuWiz doesn't use your chosen Flycast for it yet."
         );
         assert!(
             aside.fixes.iter().any(|(fix, _)| *fix
