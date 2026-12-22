@@ -1193,8 +1193,8 @@ fn a_default_saved_with_the_old_id_still_starts_the_chosen_copy() {
 
 /// A PCSX2 default saved by dev.10.4 for an AppImage with a marker beside
 /// it (then typed portable, `pcsx2-portable-<hash of its folder>`) still
-/// names the ordinary profile that AppImage uses now; one for another
-/// folder, or with no such AppImage, does not.
+/// names the ordinary profile that AppImage uses now, but only while that
+/// AppImage is the program chosen in Emulator Setup.
 #[test]
 fn a_pcsx2_default_saved_for_a_portable_typed_appimage_still_names_its_copy() {
     use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
@@ -1218,19 +1218,19 @@ fn a_pcsx2_default_saved_for_a_portable_typed_appimage_still_names_its_copy() {
     let elsewhere = folder.path().join("Elsewhere/PCSX2");
 
     // The helper itself: only the AppImage's own folder, only AppImages.
-    let programs = [appimage.clone()];
     assert!(crate::patch_manager::pcsx2_old_portable_id_names(
         &old_id(&beside),
-        &programs
+        &appimage
     ));
     assert!(!crate::patch_manager::pcsx2_old_portable_id_names(
         &old_id(&elsewhere),
-        &programs
+        &appimage
     ));
     let native = beside.join("pcsx2-qt");
+    std::fs::write(&native, b"x").unwrap();
     assert!(!crate::patch_manager::pcsx2_old_portable_id_names(
         &old_id(&beside),
-        &[native]
+        &native
     ));
 
     // Through the saved default, with the AppImage chosen in Emulator Setup.
@@ -1255,5 +1255,18 @@ fn a_pcsx2_default_saved_for_a_portable_typed_appimage_still_names_its_copy() {
         profile_path: None,
     };
     assert!(!option_id_matches(&flatpak, &saved(&old_id(&beside))));
+    // Another program chosen, or none: the old default is not taken over,
+    // although the AppImage it named is still there. The player is asked.
+    let another = elsewhere.join("PCSX2.AppImage");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(&another, b"x").unwrap();
+    for other in [Some(another), Some(native), None] {
+        let chosen = other.clone().map(|path| Choice::Path { path });
+        set_in_memory_for_test("PCSX2", chosen);
+        assert!(
+            !option_id_matches(&now, &saved(&old_id(&beside))),
+            "{other:?}"
+        );
+    }
     set_in_memory_for_test("PCSX2", None);
 }

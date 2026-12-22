@@ -252,13 +252,14 @@ pub fn option_id_matches(target: &LaunchTarget, option_id: &str) -> bool {
                     })
         }
         "pcsx2" => {
-            // Only an old portable id costs the (local, bounded) look.
+            // Only for the program chosen in Emulator Setup, and without
+            // reading the disk: this runs while a page is drawn. With nothing
+            // chosen the player is asked once.
             profile_id.starts_with("pcsx2-native-")
                 && saved.starts_with("pcsx2-portable-")
-                && crate::patch_manager::pcsx2_old_portable_id_names(
-                    saved,
-                    &crate::patch_manager::pcsx2_appimages_now(),
-                )
+                && crate::emulator_install_choice::chosen_program("PCSX2").is_some_and(|chosen| {
+                    crate::patch_manager::pcsx2_old_portable_id_names(saved, &chosen)
+                })
         }
         _ => false,
     }

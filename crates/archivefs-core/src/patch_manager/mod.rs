@@ -931,8 +931,7 @@ pub use pcsx2_local::{
     Pcsx2SerialMapping, Pcsx2Settings, Pcsx2TextureInventory, Pcsx2UserDirectoryMode,
     discover_pcsx2_profiles, inspect_pcsx2_game, inspect_pcsx2_profile,
     inspect_pcsx2_profile_with_activation, match_pcsx2_inventory, parse_pcsx2_version,
-    pcsx2_appimages_now, pcsx2_old_portable_id_names, resolve_pcsx2_memcard_slots,
-    resolve_pcsx2_native_launch_binding,
+    pcsx2_old_portable_id_names, resolve_pcsx2_memcard_slots, resolve_pcsx2_native_launch_binding,
 };
 pub use pcsx2_pnach::{
     MAX_MANAGED_PNACH_BLOCKS, MAX_MANAGED_PNACH_BYTES, ManagedPnachCheat, PnachDocument,
