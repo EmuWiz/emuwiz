@@ -37,7 +37,7 @@ const CLASSIC_RECORD_BYTES: usize = 28;
 /// 28-byte records. Reported by name, never read.
 pub fn looks_like_classic_binary(bytes: &[u8]) -> bool {
     !bytes.is_empty()
-        && bytes.len() % CLASSIC_RECORD_BYTES == 0
+        && bytes.len().is_multiple_of(CLASSIC_RECORD_BYTES)
         && !bytes.starts_with(&[0xFF, 0xFE])
         && !bytes.starts_with(&[0xFE, 0xFF])
         && bytes.contains(&0)
