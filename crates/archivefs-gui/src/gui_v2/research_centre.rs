@@ -179,6 +179,16 @@ impl Rosetta {
     }
 }
 
+/// What a person reads when the research tools are missing: what is needed
+/// and where to set it, with the folder path left to the technical details.
+fn bridge_problem_text(message: &str) -> &'static str {
+    if message.contains("no ROSETTA research tools found") {
+        "The research tools need the ROSETTA folder, and none is set up yet. Choose it under Settings, AI Providers."
+    } else {
+        "The research tools cannot be used right now. Check the ROSETTA folder under Settings, AI Providers."
+    }
+}
+
 fn wrapped(ui: &mut egui::Ui, text: impl Into<String>, size: f32) {
     ui.add(egui::Label::new(egui::RichText::new(text.into()).size(size)).wrap());
 }
@@ -191,16 +201,10 @@ impl App {
         let mut open_setup = false;
         if let Err(message) = self.rosetta.bridge.clone() {
             kit::card_frame(ui, |ui| {
-                wrapped(
-                    ui,
-                    format!("The research tools cannot be used. {message}"),
-                    kit::BODY,
-                );
-                wrapped(
-                    ui,
-                    "Set the ROSETTA folder under Settings, AI Providers.",
-                    kit::BODY,
-                );
+                wrapped(ui, bridge_problem_text(&message), kit::BODY);
+                crate::ui::components::technical_details(ui, "research_bridge_detail", |ui| {
+                    ui.label(&message);
+                });
                 super::ai_providers::helper_update_row(ui, &mut self.rosetta);
                 if kit::primary_button(ui, "Open AI Providers").clicked() {
                     open_setup = true;
@@ -843,5 +847,19 @@ impl App {
                 kit::SMALL,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bridge_text_tests {
+    use super::bridge_problem_text;
+
+    #[test]
+    fn a_missing_folder_is_said_in_plain_words_without_the_path() {
+        let text = bridge_problem_text(
+            "no ROSETTA research tools found in /x/y (expected tools/rosetta_bridge.py)",
+        );
+        assert!(text.contains("ROSETTA folder") && !text.contains('/'));
+        assert!(!bridge_problem_text("something else").contains('/'));
     }
 }
