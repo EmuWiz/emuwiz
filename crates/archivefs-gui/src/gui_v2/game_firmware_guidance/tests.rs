@@ -461,18 +461,47 @@ fn a_game_that_needs_no_bios_shows_no_panel() {
     assert!(text_rect(&out, "Check again").is_none());
 }
 
-#[test]
-fn coming_back_to_the_page_refreshes_in_the_background_and_keeps_the_answer() {
-    let f = Fixture::new();
-    let readiness = inspection::inspect(f.request.clone()).unwrap();
-    let mut s = State {
+fn answered_state(f: &Fixture) -> State {
+    State {
         key: format!("{:?}", f.request),
-        result: Some(readiness),
+        result: Some(inspection::inspect(f.request.clone()).unwrap()),
         completed: Some(Instant::now()),
-        last_shown: Some(Instant::now() - Duration::from_secs(30)),
         ..Default::default()
-    };
+    }
+}
+
+#[test]
+fn sitting_still_then_moving_the_mouse_is_not_coming_back() {
+    let f = Fixture::new();
+    let mut s = answered_state(&f);
     let ctx = egui::Context::default();
+    frame(&mut s, &ctx, &f.request, vec![]);
+    // A long pause on the page: nothing is drawn, then the mouse moves.
+    std::thread::sleep(Duration::from_millis(3500));
+    frame(
+        &mut s,
+        &ctx,
+        &f.request,
+        vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))],
+    );
+    assert!(s.job.is_none(), "no new check after a pause");
+    assert!(s.result.is_some());
+}
+
+#[test]
+fn another_page_in_between_gives_one_new_check_and_keeps_the_answer() {
+    let f = Fixture::new();
+    let mut s = answered_state(&f);
+    let ctx = egui::Context::default();
+    frame(&mut s, &ctx, &f.request, vec![]);
+    // Two passes on another page: the panel is not drawn.
+    for _ in 0..2 {
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("another page");
+            });
+        });
+    }
     let out = frame(&mut s, &ctx, &f.request, vec![]);
     assert!(s.job.is_some(), "a refresh should have started");
     assert!(s.result.is_some(), "the old answer stays on screen");

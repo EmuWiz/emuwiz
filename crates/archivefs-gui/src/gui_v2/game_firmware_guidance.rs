@@ -9,8 +9,6 @@ use archivefs_core::{
     patch_manager::*,
 };
 use std::time::{Duration, Instant};
-/// How long the panel may go undrawn before coming back counts as returning.
-const RETURN_GAP: Duration = Duration::from_secs(3);
 #[path = "game_firmware_inspection.rs"]
 mod inspection;
 #[derive(Clone, Debug)]
@@ -54,9 +52,12 @@ pub(super) struct State {
     result: Option<GameFirmwareReadiness>,
     completed: Option<Instant>,
     error: Option<String>,
-    /// When this panel was last drawn: a gap means the player left the page
-    /// and has come back, so the answer is refreshed (and kept meanwhile).
-    last_shown: Option<Instant>,
+    /// The drawing pass in which this panel was last drawn. A gap of more
+    /// than one pass means it was off screen (another page): coming back
+    /// refreshes the answer, keeping the old one meanwhile. Passes, not clock
+    /// time: EmuWiz only redraws when something happens, so a pause is not
+    /// a gap.
+    last_pass: Option<u64>,
     pub(super) shown: Option<super::game_detail_facts::ShownCopy>,
     /// The game `shown` was drawn for.
     shown_game: Option<i64>,
@@ -156,10 +157,13 @@ impl State {
         {
             self.start(ui.ctx().clone(), request.clone(), false);
         }
-        // Back on the page after a while (a BIOS may have been added meanwhile):
+        // Back on the page after another page (a BIOS may have been added meanwhile):
         // refresh the answer in the background and keep the old one shown.
-        let returned = self.last_shown.is_some_and(|at| at.elapsed() > RETURN_GAP);
-        self.last_shown = Some(Instant::now());
+        let pass = ui.ctx().cumulative_pass_nr();
+        let returned = self
+            .last_pass
+            .is_some_and(|last| pass.saturating_sub(last) > 1);
+        self.last_pass = Some(pass);
         if let Some(request) = &request
             && returned
             && unavailable.is_none()
