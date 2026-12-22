@@ -33,8 +33,8 @@ pub(super) const FIRST_DELAY: Duration = Duration::from_secs(20);
 /// A first count that has looked at nothing new for this long (its storage does
 /// not answer, say) does not hold the first pass back any more.
 pub(super) const COUNT_STANDS_STILL: Duration = Duration::from_secs(120);
-/// Counts the first pass waits for: the first, and one more when the library
-/// was read again meanwhile and the first plan does not hold.
+/// Counts the first pass waits for: at most two per start, whatever the reason
+/// the first one's plan does not hold (the library was read again, a Pause).
 const PLANNING_COUNTS: u8 = 2;
 /// How often the window looks again by itself while a pass runs or waits.
 pub(super) const WHILE_RUNNING: Duration = Duration::from_millis(500);

@@ -1039,6 +1039,83 @@ fn a_reload_during_the_first_count_makes_the_pass_wait_for_the_next_one() {
     assert!(state.tick(due + FIRST_DELAY, ready()));
 }
 
+/// Begins the count that is due; it ends when it is paused or released. Says
+/// whether it makes a plan.
+fn begin_count(state: &mut State, now: Instant) -> (mpsc::Sender<()>, bool) {
+    let hand_over = state.count_due(now, ready()).expect("a count is due");
+    let (release, held) = mpsc::channel::<()>();
+    let plans = hand_over.is_some();
+    state.start_counts(move |stop| {
+        while held.try_recv() == Err(mpsc::TryRecvError::Empty) {
+            if stop.load(Ordering::Relaxed) {
+                return Err("given up".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some((plans, generation)) = hand_over {
+            plans
+                .lock()
+                .unwrap()
+                .offer(Some(PlannedGames::default()), generation);
+        }
+        Ok(CollectionCounts::default())
+    });
+    (release, plans)
+}
+
+fn until_count_ended(state: &mut State) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never ended");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+}
+
+/// Every Pause gives the count up. The pass waits for the one that follows the
+/// first Resume, and for none after that.
+#[test]
+fn paused_and_resumed_twice_the_pass_no_longer_waits_for_a_count() {
+    let mut state = State::default();
+    let now = Instant::now();
+    for _ in 0..2 {
+        let (_release, plans) = begin_count(&mut state, now);
+        assert!(plans);
+        assert!(!state.tick(now + FIRST_DELAY, ready()));
+        state.stop_for_session();
+        until_count_ended(&mut state);
+        assert!(!state.tick(now + FIRST_DELAY, ready()), "paused");
+        state.resume(now);
+    }
+    let (_release, plans) = begin_count(&mut state, now);
+    assert!(!plans);
+    assert!(state.tick(now + FIRST_DELAY, ready()));
+}
+
+/// Switching network storage on and off again leaves the games as they were,
+/// but the plan was dropped: the pass uses that of the next count.
+#[test]
+fn network_storage_on_and_off_during_the_first_count_uses_the_next_plan() {
+    let mut state = State::default();
+    let now = Instant::now();
+    let (release, plans) = begin_count(&mut state, now);
+    assert!(plans);
+    state.set_include_remote(true, now);
+    state.set_include_remote(false, now);
+    assert!(!state.tick(now, ready()), "the count goes on");
+    release.send(()).unwrap();
+    until_count_ended(&mut state);
+    assert!(state.plans.lock().unwrap().counted.is_none(), "too old");
+
+    let (release, plans) = begin_count(&mut state, now);
+    assert!(plans);
+    assert!(!state.tick(now, ready()));
+    release.send(()).unwrap();
+    until_count_ended(&mut state);
+    assert!(state.plans.lock().unwrap().counted.is_some());
+    assert!(state.tick(now, ready()));
+}
+
 /// The plan of the second count does reach the pass when nothing else is read
 /// again, and the pass does not run beside that count.
 #[test]
