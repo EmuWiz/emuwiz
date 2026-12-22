@@ -455,3 +455,72 @@ fn a_folder_is_found_in_this_process_own_mounts() {
     let ours = mounts(Path::new("/proc/self")).unwrap();
     assert!(place.seen_at(&ours).contains(&p));
 }
+
+#[test]
+fn a_sweep_counts_only_folders_that_are_really_gone() {
+    let (_t, p) = parent();
+    let (name, _) = left_behind(&p);
+    let all = |_: &Path| true;
+    // Reading only: nothing is removed, nothing offered is reported.
+    let looked = sweep_among(&p, &none, &all, false).unwrap();
+    assert_eq!((looked.cleared, looked.still_here.len()), (0, 0));
+    assert!(p.join(&name).exists());
+    // Removing: gone, and counted.
+    let swept = sweep_among(&p, &none, &all, true).unwrap();
+    assert_eq!((swept.cleared, swept.still_here.len()), (1, 0));
+    assert!(!p.join(&name).exists());
+    // A folder the picker does not want is never touched.
+    let (other, _) = left_behind(&p);
+    let swept = sweep_among(&p, &none, &|_: &Path| false, true).unwrap();
+    assert_eq!((swept.cleared, swept.still_here.len()), (0, 0));
+    assert!(p.join(&other).exists());
+}
+
+#[test]
+fn a_sweep_reports_a_locked_session_a_recent_folder_and_an_uncheckable_process() {
+    let (_t, p) = parent();
+    let all = |_: &Path| true;
+    // A running session holds its lock.
+    let live = ScratchFolder::create(&p).unwrap();
+    age(live.folder());
+    let swept = sweep_among(&p, &none, &all, true).unwrap();
+    assert_eq!(swept.cleared, 0);
+    assert!(
+        swept.still_here[0]
+            .reason
+            .contains("running Cheat Finder session")
+    );
+    drop(live);
+    // Recently changed.
+    let recent = sweep_among(&p, &none, &all, true).unwrap();
+    assert_eq!(recent.cleared, 0);
+    assert!(recent.still_here[0].reason.contains("may still be in use"));
+    // A process that cannot be checked keeps an old folder, and says so.
+    let (name, _) = left_behind(&p);
+    let bin = tempfile::tempdir().unwrap();
+    let sleep = unreadable_sleep(bin.path());
+    let mut child = None;
+    for _ in 0..50 {
+        match std::process::Command::new(&sleep).arg("30").spawn() {
+            Ok(c) => {
+                child = Some(Sleeper(c));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    let child = child.unwrap();
+    wait_for_sleep(child.pid());
+    let pid = child.pid();
+    let swept = sweep_among(&p, &|q| q == pid, &all, true).unwrap();
+    let here = swept.still_here.iter().find(|h| h.name == name).unwrap();
+    assert!(
+        here.uncheckable && here.reason.contains("cannot be checked"),
+        "{here:?}"
+    );
+    assert_eq!(swept.cleared, 0);
+    assert!(p.join(&name).exists());
+}

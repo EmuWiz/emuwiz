@@ -137,6 +137,78 @@ fn is_token(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A leftover folder that is still here after a sweep, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StillHere {
+    pub name: String,
+    pub path: PathBuf,
+    pub reason: String,
+    /// Kept only because some process could not be checked.
+    pub uncheckable: bool,
+}
+
+/// What a sweep did: how many folders are really gone, and which are still
+/// here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sweep {
+    pub cleared: usize,
+    pub still_here: Vec<StillHere>,
+}
+
+/// Looks at the leftover folders `wanted` picks and, with `remove`, removes
+/// those that pass every check of this module (never relaxed). Only a folder
+/// that is really gone (`Discard::Removed`) counts as cleared; every other
+/// wanted folder is reported with its reason. Without `remove`, only the
+/// folders that would be kept are reported (the others are cleared at the
+/// next start).
+pub fn sweep(parent: &Path, wanted: &dyn Fn(&Path) -> bool, remove: bool) -> Result<Sweep, String> {
+    sweep_among(parent, &every_process, wanted, remove)
+}
+
+fn sweep_among(
+    parent: &Path,
+    among: Among,
+    wanted: &dyn Fn(&Path) -> bool,
+    remove: bool,
+) -> Result<Sweep, String> {
+    let listing = list_among(parent, among)?;
+    let mut out = Sweep::default();
+    for found in &listing.leftovers {
+        if !wanted(&found.folder) || !remove {
+            continue;
+        }
+        match remove_among(parent, &found.name, &found.token, among) {
+            Ok(Discard::Removed { .. }) => out.cleared += 1,
+            Ok(Discard::Kept { reason, .. } | Discard::PartlyRemoved { reason, .. }) => {
+                out.still_here.push(StillHere {
+                    name: found.name.clone(),
+                    path: found.folder.clone(),
+                    reason,
+                    uncheckable: false,
+                });
+            }
+            Err(reason) => out.still_here.push(StillHere {
+                name: found.name.clone(),
+                path: found.folder.clone(),
+                reason,
+                uncheckable: false,
+            }),
+        }
+    }
+    for kept in &listing.kept {
+        let path = parent.join(&kept.name);
+        if wanted(&path) {
+            out.still_here.push(StillHere {
+                name: kept.name.clone(),
+                path,
+                reason: kept.reason.clone(),
+                uncheckable: kept.uncheckable,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Lists the session folders under `parent`. A missing parent lists
 /// nothing.
 pub fn list_leftovers(parent: &Path) -> Result<Listing, String> {

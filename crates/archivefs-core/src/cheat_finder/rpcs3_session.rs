@@ -513,13 +513,16 @@ impl StandaloneEmulator for Rpcs3Emulator {
             let told = |e: std::io::Error| format!("RPCS3's debugger: {e}");
             stream.set_read_timeout(Some(ANSWER)).map_err(told)?;
             stream.set_write_timeout(Some(ANSWER)).map_err(told)?;
-            let gdb = GdbRemote::connect(stream).map_err(|e| {
-                format!(
-                    "RPCS3 did not answer ({e}). If EmuWiz stopped unexpectedly just before, \
-                     RPCS3 may be holding the game stopped: stop the game in RPCS3 and start it \
-                     again"
-                )
-            })?;
+            let gdb = match GdbRemote::connect(stream) {
+                Ok(gdb) => gdb,
+                Err(e) => {
+                    return Err(self.waiting_words(&format!(
+                        "RPCS3 has not answered yet ({e}). If EmuWiz stopped unexpectedly just \
+                         before, RPCS3 may be holding the game stopped: stop the game in RPCS3 \
+                         and start it again"
+                    )));
+                }
+            };
             let mut backend = Rpcs3Backend::new(gdb, &self.title_id);
             // Connecting stopped the game: let it run while it starts.
             backend.resume().map_err(|e| e.to_string())?;

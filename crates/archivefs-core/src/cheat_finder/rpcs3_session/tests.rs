@@ -242,3 +242,21 @@ fn the_wait_says_what_it_waits_for_the_question_hint_from_the_first_try_and_the_
     assert_eq!(silent.failure_note(), None);
     std::fs::remove_dir_all(&scratch).unwrap();
 }
+
+#[test]
+fn a_socket_that_exists_but_never_answers_still_says_the_licence_and_the_hint() {
+    let scratch = tree("silent-socket");
+    // RPCS3's debugger socket is there, but nothing answers on it.
+    let listener = std::os::unix::net::UnixListener::bind(scratch.join(DEBUGGER)).unwrap();
+    let mut e = emulator(Output::AsPlayed);
+    e.no_licence = true;
+    e.waiting_since = Some(Instant::now() - QUESTION_AFTER - Duration::from_secs(1));
+    let said = e.connect(&scratch, Instant::now()).err().unwrap();
+    assert!(said.contains("has not answered yet"), "{said}");
+    assert!(
+        said.contains(NO_LICENCE) && said.contains(QUESTION_HINT),
+        "{said}"
+    );
+    drop(listener);
+    std::fs::remove_dir_all(&scratch).unwrap();
+}

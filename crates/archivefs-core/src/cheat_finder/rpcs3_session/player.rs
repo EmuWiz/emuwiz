@@ -129,34 +129,56 @@ fn update_installed(config: &Path, title_id: &str, content: &Path) -> bool {
         && std::fs::symlink_metadata(installed.join("PARAM.SFO")).is_ok_and(|m| m.is_file())
 }
 
+/// Whether a session folder holds RPCS3's profile (so it is a PS3 session's).
+fn holds_rpcs3_profile(folder: &Path) -> bool {
+    std::fs::symlink_metadata(folder.join(format!("scratch/home/.var/app/{APP_ID}")))
+        .is_ok_and(|m| m.is_dir())
+}
+
+/// Words for PS3 session folders still here after a crash: where, why, and
+/// how the player can look at or remove them.
+pub fn leftover_words(still_here: &[super::super::leftovers::StillHere]) -> Option<String> {
+    let lines: Vec<String> = still_here
+        .iter()
+        .map(|h| {
+            let why = if h.uncheckable {
+                "EmuWiz can't check that nothing uses it".to_string()
+            } else {
+                h.reason.clone()
+            };
+            format!(
+                "A folder from an earlier PS3 session is still here, because {why}: {}. It holds a copy of this game's licence and save. To look at it or remove it yourself: emuwiz-cli cheat-finder leftovers (it lists the folder; then leftovers --remove {} --token <token>).",
+                h.path.display(),
+                h.name
+            )
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// What the player is told before a start: PS3 session folders that a
+/// crash left and that EmuWiz will not clear by itself. Read only.
+pub fn leftover_warning(parent: &Path) -> Option<String> {
+    let swept = super::super::leftovers::sweep(parent, &holds_rpcs3_profile, false).ok()?;
+    leftover_words(&swept.still_here)
+}
+
 /// Clears this finder's own PS3 session folders that an earlier crash left
-/// behind, under its own session root only, by the same checks as the
-/// `leftovers` command (own marker, no link, no living process using it,
-/// nothing recently changed, no unkept saves). When in doubt a folder stays,
-/// and that is said.
+/// behind, by the checks of the `leftovers` command (never relaxed: a folder
+/// is kept while a process EmuWiz cannot inspect might use it). Says how many
+/// are really gone and which are still here, and why.
 pub fn clear_own_leftovers(parent: &Path) -> Option<String> {
-    let listing = super::super::leftovers::list_leftovers(parent).ok()?;
-    let own = format!("scratch/home/.var/app/{APP_ID}");
-    let (mut removed, mut kept) = (0usize, 0usize);
-    for found in &listing.leftovers {
-        if !std::fs::symlink_metadata(found.folder.join(&own)).is_ok_and(|m| m.is_dir()) {
-            continue;
-        }
-        match super::super::leftovers::remove_leftover(parent, &found.name, &found.token) {
-            Ok(_) => removed += 1,
-            Err(_) => kept += 1,
-        }
+    let swept = super::super::leftovers::sweep(parent, &holds_rpcs3_profile, true).ok()?;
+    let mut lines = Vec::new();
+    if swept.cleared > 0 {
+        lines.push(format!(
+            "EmuWiz cleared {} folder{} an earlier session left behind.",
+            swept.cleared,
+            if swept.cleared == 1 { "" } else { "s" }
+        ));
     }
-    match (removed, kept) {
-        (0, 0) => None,
-        (n, 0) => Some(format!(
-            "EmuWiz cleared {n} folder{} an earlier session left behind.",
-            if n == 1 { "" } else { "s" }
-        )),
-        (n, k) => Some(format!(
-            "EmuWiz cleared {n} and left {k} folder(s) an earlier session left behind: it could not be sure nothing uses them."
-        )),
-    }
+    lines.extend(leftover_words(&swept.still_here));
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Said before a start with a window, and while it waits. Measured once, on
@@ -173,6 +195,8 @@ pub struct Look {
     pub title_id: String,
     /// The player has saves of this game that a session can start from.
     pub has_saves: bool,
+    /// PS3 session folders a crash left that EmuWiz will not clear itself.
+    pub leftover: Option<String>,
 }
 
 /// Why Cheat Finder cannot use the RPCS3 the player chose for Play, if it
@@ -293,6 +317,9 @@ pub fn look(content: &Path) -> Result<Look, String> {
         update_installed: update_installed(&config, &title_id, &program),
         title_id,
         has_saves,
+        leftover: super::super::finder::default_scratch_parent()
+            .ok()
+            .and_then(|parent| leftover_warning(&parent)),
     })
 }
 
@@ -377,7 +404,11 @@ pub fn start_for_player(
         &title_id,
         output,
     );
-    if let Some(note) = clear_own_leftovers(&parent) {
+    // The clearing can take a moment: the page says so.
+    super::super::standalone::note_start(Some("Clearing an earlier session…"));
+    let cleared = clear_own_leftovers(&parent);
+    super::super::standalone::note_start(None);
+    if let Some(note) = cleared {
         emulator.add_note(note);
     }
     let has_saves = emulator.save_choices().contains(&SaveChoice::PlayersCopies);

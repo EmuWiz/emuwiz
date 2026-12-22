@@ -618,6 +618,9 @@ pub fn run(args: Vec<String>) -> Outcome {
             if look.update_installed {
                 say(rpcs3_session::UPDATE_NOTE);
             }
+            if let Some(left) = &look.leftover {
+                say(left);
+            }
             if look.long_start && !standalone.test_silent {
                 say(rpcs3_session::player::FIRST_START_NOTE);
             }

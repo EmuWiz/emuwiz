@@ -61,6 +61,18 @@ pub fn cancel_start() {
     START_CANCEL.store(true, Ordering::SeqCst);
 }
 
+/// Says what a start is busy with before it waits for the emulator (`None`
+/// clears it).
+pub fn note_start(text: Option<&str>) {
+    set_start_status(
+        &START_STATUS,
+        text.map(|text| StartStatus {
+            text: text.to_string(),
+            waited: Duration::ZERO,
+        }),
+    );
+}
+
 /// Forgets an earlier Stop. Called just before a new session's lane is made.
 pub fn clear_cancel() {
     START_CANCEL.store(false, Ordering::SeqCst);

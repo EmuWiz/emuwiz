@@ -59,6 +59,8 @@ pub(in crate::gui_v2) struct Ps3Standalone {
     pub update_installed: bool,
     /// A start with a window takes several minutes.
     pub long_start: bool,
+    /// PS3 session folders a crash left that EmuWiz will not clear itself.
+    pub leftover: Option<String>,
     /// Why a session cannot start, when it cannot.
     pub problem: Option<String>,
     /// The look is still being made: it reads the game's drive, so it never
@@ -135,6 +137,7 @@ impl Ps3Standalone {
                 has_saves: look.has_saves,
                 update_installed: look.update_installed,
                 long_start: look.long_start,
+                leftover: look.leftover.clone(),
                 problem: None,
                 looking: None,
             },
@@ -144,6 +147,7 @@ impl Ps3Standalone {
                 has_saves: false,
                 update_installed: false,
                 long_start: false,
+                leftover: None,
                 problem: Some(why),
                 looking: None,
             },
@@ -190,6 +194,7 @@ mod tests {
             title_id: "NPEB00526".into(),
             update_installed: false,
             long_start: false,
+            leftover: None,
             has_saves,
         })
     }
@@ -213,6 +218,7 @@ mod tests {
             title_id: "NPEB00526".into(),
             update_installed: true,
             long_start: false,
+            leftover: None,
             has_saves: false,
         });
         assert!(Ps3Standalone::from_look("/g".into(), look).update_installed);

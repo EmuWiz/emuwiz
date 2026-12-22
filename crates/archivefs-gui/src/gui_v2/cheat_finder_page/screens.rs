@@ -769,6 +769,9 @@ fn ps3_before(
         ui.label(archivefs_core::cheat_finder::rpcs3_session::player::FIRST_START_NOTE);
     }
     ui.label(archivefs_core::cheat_finder::rpcs3_session::OFFLINE_NOTE);
+    if let Some(left) = &ps3.leftover {
+        ui.colored_label(egui::Color32::YELLOW, left);
+    }
     ui.strong(super::ps3::SESSION_ONLY);
     ui.weak(
         "Values you find can be changed while the game runs, and are checked and read back. \
