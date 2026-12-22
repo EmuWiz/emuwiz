@@ -465,12 +465,15 @@ pub(crate) fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscov
 /// xemu's inputs exactly as Play builds them: the program chosen in Emulator
 /// Setup, the EmuWiz-managed AppImages and the xemu Play remembers. Pages
 /// that show xemu's drives use this, so they mark the copy Play starts.
+// Test builds never read real drives (no test reads the owner's files).
+#[cfg_attr(test, allow(dead_code))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct XemuPlayInputs {
     pub(crate) chosen: Option<PathBuf>,
     pub(crate) remembered: Option<String>,
 }
 
+#[cfg_attr(test, allow(dead_code))]
 impl XemuPlayInputs {
     /// From the same files Play's readiness reads. Worker only.
     pub(crate) fn load() -> Self {
