@@ -39,6 +39,8 @@ pub const FREE_SPACE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 /// hold a file of this name, so the record can never replace one.
 pub const RECOVERY_RECEIPT_NAME: &str = "EMUWIZ-RECOVERY.json";
 /// Default ceiling for everything the store holds.
+/// The pause before the extra read on storage without a kernel watch.
+const UNWATCHED_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 pub const DEFAULT_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// How it was established that the save was not being written while it was
@@ -54,6 +56,42 @@ pub enum CaptureBoundary {
     StableReadOnly,
     /// Arrived from another device, already a snapshot there.
     Imported,
+}
+
+/// The check line a capture records when the kernel watched every file for
+/// the whole copy (a lease). Its presence in a record is how a verified copy
+/// is told from one whose closure rests on the process scan alone; records
+/// keep their format, so every EmuWiz version can still read them.
+pub const KERNEL_WATCH_CHECK: &str = "the kernel confirmed no program had a save file open at the start, and none opened one for writing during the copy";
+
+/// What a snapshot's copy can be relied on for, as the player is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopySafety {
+    /// Emulator closed before and after, and the kernel watched every file
+    /// for the whole copy: one whole version of the save.
+    Verified,
+    /// Emulator closed before and after, but this storage (network, FUSE,
+    /// overlay, ZFS and the like) gives no kernel watch: another program
+    /// rewriting the save in pieces could, rarely, leave it incomplete.
+    ClosedNotWatched,
+    /// The emulator's state was not confirmed.
+    Unconfirmed,
+    /// Arrived from another device.
+    Imported,
+}
+
+impl CopySafety {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Taken with the emulator closed",
+            Self::ClosedNotWatched => {
+                "Taken with the emulator closed, on storage where EmuWiz cannot confirm that no other program was writing: very likely complete, but not guaranteed"
+            }
+            Self::Unconfirmed => CaptureBoundary::StableReadOnly.label(),
+            Self::Imported => CaptureBoundary::Imported.label(),
+        }
+    }
 }
 
 impl CaptureBoundary {
@@ -147,6 +185,36 @@ impl SnapshotBody {
     /// no structural problem was found. This is about the copy only. It is
     /// true or false whatever is known about how the emulator last ended.
     pub fn safe_copy(&self) -> bool {
+        self.copy_safety() == CopySafety::Verified
+            && !matches!(self.structure, Some(StructureCheck::Problems { .. }))
+    }
+
+    /// Whether the kernel watched every file for the whole copy, as the
+    /// record says (see [`KERNEL_WATCH_CHECK`]). Records from before leases
+    /// were used, or from storage without them, say no.
+    pub fn kernel_watched(&self) -> bool {
+        self.checks.iter().any(|check| check == KERNEL_WATCH_CHECK)
+    }
+
+    /// What this copy can be relied on for. A copy taken with the emulator
+    /// closed counts as verified only with the kernel watch; the stored
+    /// boundary is never rewritten (a record's id is the hash of its body).
+    pub fn copy_safety(&self) -> CopySafety {
+        match self.boundary {
+            CaptureBoundary::EmulatorClosedObserved if self.kernel_watched() => {
+                CopySafety::Verified
+            }
+            CaptureBoundary::EmulatorClosedObserved => CopySafety::ClosedNotWatched,
+            CaptureBoundary::StableReadOnly => CopySafety::Unconfirmed,
+            CaptureBoundary::Imported => CopySafety::Imported,
+        }
+    }
+
+    /// Taken with the emulator observed closed, with or without the kernel
+    /// watch, and no structural problem: what [`Self::safe_copy`] meant
+    /// before the kernel watch was required. Only ever used to keep a copy
+    /// (retention protection), never to prefer one or to drop another.
+    pub fn closed_copy(&self) -> bool {
         self.boundary == CaptureBoundary::EmulatorClosedObserved
             && !matches!(self.structure, Some(StructureCheck::Problems { .. }))
     }
@@ -1008,7 +1076,26 @@ impl SnapshotStore {
         let kernel_watched = guards.iter().all(|guard| guard.kernel_watched());
         drop(guards);
 
-        let boundary = if before == InUse::NotDetected && after == InUse::NotDetected {
+        let closed = before == InUse::NotDetected && after == InUse::NotDetected;
+        // Without the kernel watch, one more read after a short pause: a
+        // file that changed meanwhile is kept, but never as taken with the
+        // emulator closed. It lowers the risk; it does not earn "verified".
+        let settled = kernel_watched || !closed || {
+            std::thread::sleep(UNWATCHED_SETTLE);
+            reads.iter().all(|(file, read)| {
+                open_no_follow(&file.source)
+                    .and_then(|(mut handle, _)| {
+                        let mut bytes = Vec::with_capacity(read.bytes.len());
+                        (&mut handle)
+                            .take(MAX_FILE_BYTES + 1)
+                            .read_to_end(&mut bytes)
+                            .map_err(|error| io("cannot read", &file.source, error))?;
+                        Ok(bytes)
+                    })
+                    .is_ok_and(|bytes| bytes == read.bytes)
+            })
+        };
+        let boundary = if closed && settled {
             CaptureBoundary::EmulatorClosedObserved
         } else {
             CaptureBoundary::StableReadOnly
@@ -1043,6 +1130,8 @@ impl SnapshotStore {
             // the same, what is known about them is not.
             if same(&newest.body.files, &files)
                 && newest.body.boundary == boundary
+                && newest.body.kernel_watched()
+                    == (boundary == CaptureBoundary::EmulatorClosedObserved && kernel_watched)
                 && newest.body.preceding_session.as_ref() == Some(&request.preceding_session)
                 && self.verify(&newest.snapshot_id)?.intact()
             {
@@ -1071,10 +1160,13 @@ impl SnapshotStore {
                     "no {emulator} process (native, Flatpak, AppImage or launcher) was found before or after the copy"
                 ));
                 checks.push(if kernel_watched {
-                    "the kernel confirmed no program had a save file open at the start, and none opened one for writing during the copy".to_string()
+                    KERNEL_WATCH_CHECK.to_string()
                 } else {
                     "every running process could be inspected and none had a save file open".to_string()
                 });
+                if !kernel_watched {
+                    checks.push("no kernel watch on this storage: each file was read again after a short pause and matched, which makes a mid-write copy unlikely but does not rule it out".to_string());
+                }
             }
             _ => checks.push(format!(
                 "UNVERIFIED: it could not be established that {emulator} was closed; this copy may have been taken mid-write"
@@ -1266,7 +1358,7 @@ impl SnapshotStore {
             notes: vec![
                 "The original save is not touched.".to_string(),
                 "To use the recovered save, close the emulator and copy it into place yourself; EmuWiz does not replace a live save.".to_string(),
-                manifest.body.boundary.label().to_string(),
+                manifest.body.copy_safety().label().to_string(),
                 super::status::describe_structure(manifest.body.structure.as_ref()),
                 super::status::describe_integrity(manifest.body.game_integrity.as_ref()),
                 super::status::describe_preceding(manifest.body.preceding_session.as_ref()),
@@ -1419,8 +1511,14 @@ impl SnapshotStore {
             //     cannot push the last unsuspected one out);
             //  3. the newest safe copy after a session known to have ended
             //     normally.
+            //  4. the newest copy taken with the emulator closed, with or
+            //     without the kernel watch (storage without leases), so no
+            //     copy loses the protection it had before the watch was
+            //     required. An unwatched copy never takes protection away
+            //     from a verified one: 1 to 3 still pick verified copies.
             let protected: BTreeSet<usize> = [
                 snapshots.iter().rposition(|m| m.body.safe_copy()),
+                snapshots.iter().rposition(|m| m.body.closed_copy()),
                 snapshots
                     .iter()
                     .rposition(|m| m.body.safe_copy() && !m.body.after_observed_abnormal_end()),

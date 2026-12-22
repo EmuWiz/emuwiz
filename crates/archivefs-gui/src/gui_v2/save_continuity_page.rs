@@ -376,6 +376,14 @@ fn snapshot_card(ui: &mut egui::Ui, entry: &TimelineEntry) {
         )));
         if entry.verified_safe_point {
             widgets::status_badge(ui, "Copied at a verified safe point", StatusTone::Success);
+        } else if entry.safety
+            == archivefs_core::save_continuity::store::CopySafety::ClosedNotWatched
+        {
+            widgets::status_badge(
+                ui,
+                "Copied with the emulator closed: very likely complete",
+                StatusTone::Pending,
+            );
         } else {
             widgets::status_badge(
                 ui,
@@ -681,6 +689,7 @@ mod tests {
             profile: "flatpak".into(),
             source: PathBuf::from("/saves/card.ps2"),
             boundary: CaptureBoundary::StableReadOnly,
+            safety: archivefs_core::save_continuity::store::CopySafety::Unconfirmed,
             verified_safe_point: false,
             reason: CaptureReason::Manual,
             session_id: None,

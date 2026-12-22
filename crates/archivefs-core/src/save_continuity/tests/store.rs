@@ -374,7 +374,8 @@ fn a_writer_that_appears_during_the_copy_means_nothing_is_kept() {
 #[test]
 fn a_file_being_rewritten_is_never_kept_torn_at_a_verified_safe_point() {
     use super::super::discover::ProcessObserver;
-    let bench = Bench::new();
+    // The kernel lease is what this test is about: never without one.
+    let bench = Bench::leasable();
     let size = 2 * 1024 * 1024;
     let (all_a, all_b) = (vec![0xAAu8; size], vec![0xBBu8; size]);
     let path = bench.file("card.ps2", &all_a);
@@ -408,8 +409,9 @@ fn a_file_being_rewritten_is_never_kept_torn_at_a_verified_safe_point() {
                 kept += 1;
                 let manifest = outcome.manifest();
                 assert_eq!(
-                    manifest.body.boundary,
-                    CaptureBoundary::EmulatorClosedObserved
+                    manifest.body.copy_safety(),
+                    super::super::store::CopySafety::Verified,
+                    "kept under a kernel lease"
                 );
                 let bytes = bench
                     .store
@@ -822,4 +824,113 @@ fn a_planted_link_at_a_state_file_work_name_is_not_followed() {
         .map(|e| e.file_name())
         .collect();
     assert_eq!(leftovers.len(), 2, "{leftovers:?}");
+}
+
+/// Without a kernel watch (network, FUSE, overlay, ZFS storage) a copy
+/// taken with the emulator closed is still taken and restorable, but it is
+/// never called verified, never preferred, and never the reason another is
+/// dropped. Runs on any filesystem; fails on the code before this rule.
+#[test]
+fn without_a_kernel_watch_a_closed_copy_is_kept_but_never_called_verified() {
+    use super::super::store::CopySafety;
+    use super::Unwatched;
+    let bench = Bench::new();
+    let path = bench.file("card.ps2", b"progress");
+    let kept = bench
+        .store
+        .capture(&request("dev", &[&path], 1), &Unwatched(InUse::NotDetected))
+        .unwrap();
+    let body = &kept.manifest().body;
+    assert_eq!(body.boundary, CaptureBoundary::EmulatorClosedObserved);
+    assert_eq!(body.copy_safety(), CopySafety::ClosedNotWatched);
+    assert!(
+        !body.safe_copy(),
+        "an unwatched copy is not a verified safe point"
+    );
+    assert!(!body.kernel_watched());
+    assert!(
+        CopySafety::ClosedNotWatched
+            .label()
+            .contains("not guaranteed")
+    );
+    assert!(
+        body.checks
+            .iter()
+            .any(|c| c.contains("read again after a short pause")),
+        "{:?}",
+        body.checks
+    );
+    // The same storage with the kernel watch: verified.
+    fs::write(&path, b"more progress").unwrap();
+    let watched = bench
+        .store
+        .capture(&request("dev", &[&path], 2), &CLOSED)
+        .unwrap();
+    assert_eq!(watched.manifest().body.copy_safety(), CopySafety::Verified);
+}
+
+/// Records written before this rule keep their bytes and their id; one whose
+/// checks show no kernel watch reads as the weaker kind, one that shows the
+/// watch stays verified.
+#[test]
+fn older_records_are_read_by_what_they_recorded_and_never_rewritten() {
+    use super::super::store::{CopySafety, KERNEL_WATCH_CHECK};
+    let bench = Bench::new();
+    let path = bench.file("a.srm", b"x");
+    let kept = bench
+        .store
+        .capture(&request("dev", &[&path], 1), &CLOSED)
+        .unwrap();
+    let mut body = kept.manifest().body.clone();
+    body.checks.retain(|check| check != KERNEL_WATCH_CHECK);
+    body.checks
+        .push("every running process could be inspected and none had a save file open".into());
+    assert_eq!(body.copy_safety(), CopySafety::ClosedNotWatched);
+    body.checks.push(KERNEL_WATCH_CHECK.into());
+    assert_eq!(body.copy_safety(), CopySafety::Verified);
+}
+
+/// A file that changes during the pause after an unwatched copy is kept,
+/// but as not confirmed, never as taken with the emulator closed.
+#[test]
+fn an_unwatched_file_that_changes_during_the_pause_is_kept_as_unconfirmed() {
+    use super::super::store::{CopyGuard, CopySafety};
+    struct ChangesLater<'a> {
+        path: &'a Path,
+        asked: std::cell::Cell<u32>,
+    }
+    impl CopyGuard for ChangesLater<'_> {
+        fn state(&self) -> InUse {
+            self.asked.set(self.asked.get() + 1);
+            if self.asked.get() == 2 {
+                // Asked at the end of the copy: the file changes during the
+                // pause that follows.
+                let path = self.path.to_path_buf();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    fs::write(path, b"changed later").unwrap();
+                });
+            }
+            InUse::NotDetected
+        }
+    }
+    struct Observer;
+    impl InUseObserver for Observer {
+        fn observe(&self, _: &str, _: &Path) -> InUse {
+            InUse::NotDetected
+        }
+        fn guard<'a>(&'a self, _: &'a str, path: &'a Path) -> Box<dyn CopyGuard + 'a> {
+            Box::new(ChangesLater {
+                path,
+                asked: std::cell::Cell::new(0),
+            })
+        }
+    }
+    let bench = Bench::new();
+    let path = bench.file("a.srm", b"first");
+    let kept = bench
+        .store
+        .capture(&request("dev", &[&path], 1), &Observer)
+        .unwrap();
+    assert_eq!(kept.manifest().body.copy_safety(), CopySafety::Unconfirmed);
 }
