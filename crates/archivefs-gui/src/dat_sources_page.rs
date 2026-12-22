@@ -14109,6 +14109,9 @@ fn show_needs_system_line(
     let all = count(&|row| ui_state.needs_a_system(row));
     ui.horizontal_wrapped(|ui| {
         ui.strong(match all {
+            _ if view.load_error.is_some() => {
+                "Your catalogue list could not be read. Nothing was changed.".to_string()
+            }
             0 if ui_state.needs_system.is_none() => {
                 "EmuWiz is still counting which catalogues need a system.".to_string()
             }
@@ -14144,6 +14147,26 @@ fn show_needs_system_line(
         if save.inner {
             return Some(DatSourcesPageAction::Save);
         }
+        if let DatSaveState::Failed(error) = &view.save_state {
+            ui.colored_label(
+                widgets::StatusTone::Warning.color(ui),
+                format!("Not saved: {error}."),
+            );
+            let again = ui.horizontal_wrapped(|ui| {
+                ui.label("Try Save again in a moment. If the list was changed elsewhere, read it again and make your changes once more.");
+                ui.button("Read the list again, without these changes")
+                    .clicked()
+            });
+            if again.inner {
+                return Some(DatSourcesPageAction::ReloadSetup);
+            }
+        }
+    }
+    // Taken back, or refused: there is nothing to undo any more.
+    if view.rows.iter().any(|row| {
+        row.platform_id.is_none() && ui_state.system_chosen_for.as_ref() == Some(&row.id)
+    }) {
+        ui_state.system_chosen_for = None;
     }
     let chosen = view.rows.iter().find(|row| {
         row.platform_id.is_some() && ui_state.system_chosen_for.as_ref() == Some(&row.id)
@@ -14177,7 +14200,6 @@ fn show_needs_system_line(
         ui.button("Undo").clicked()
     });
     undo.inner.then(|| {
-        ui_state.system_chosen_for = None;
         // No system: only this choice is taken back, saved at once if it was
         // saved. Other changes stay as they are.
         DatSourcesPageAction::AssignPlatformNow {

@@ -1346,6 +1346,104 @@ fn a_system_chosen_for_one_of_two_catalogues_with_the_same_name_says_which() {
     assert!(!rendered_text_contains(&output, &row(&ids[1])));
 }
 
+/// A page with saved catalogues that have no system, by the names of their
+/// files.
+fn page_without_systems(fixture: &Fixture, names: &[&str]) -> DatSourcesPageState {
+    let mut page = fixture.page();
+    for name in names {
+        let path = fixture.write(name, LOGIQX);
+        page.apply(DatSourcesPageAction::AddFile { path });
+    }
+    page.apply(DatSourcesPageAction::Save);
+    assert!(!page.is_dirty(), "{:?}", page.save_state);
+    page
+}
+
+fn choose(id: &str, platform: &str) -> DatSourcesPageAction {
+    DatSourcesPageAction::SetPlatform {
+        id: id.into(),
+        platform: Some(platform.into()),
+    }
+}
+
+/// No system: takes back the one that was chosen here.
+fn take_back(id: &str) -> DatSourcesPageAction {
+    DatSourcesPageAction::AssignPlatformNow {
+        id: id.into(),
+        platform: String::new(),
+    }
+}
+
+#[test]
+fn a_system_chosen_and_then_saved_is_taken_back_as_if_never_chosen() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat"]);
+    page.apply(choose("one", "Game Boy"));
+    page.apply(DatSourcesPageAction::Save);
+    page.apply(take_back("one"));
+    assert!(!page.is_dirty());
+    let saved = fixture.page().saved.get("one").unwrap().clone();
+    assert_eq!(saved.platform, None);
+    assert!(!saved.automatic_system_declined);
+}
+
+/// Another program or a check wrote the file: nothing is overwritten, the
+/// refusal is said where the button was, and the button stays.
+#[test]
+fn a_refused_save_or_undo_says_so_beside_its_button() {
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat"]);
+    page.apply(DatSourcesPageAction::AssignPlatformNow {
+        id: "one".into(),
+        platform: "Game Boy".into(),
+    });
+    let mut ui = DatSourcesPageUi {
+        local_source_status: LocalDatStatusFilter::NeedsSystem,
+        needs_system: Some([("two".into(), vec!["Game Boy".into()])].into()),
+        system_chosen_for: Some("one".into()),
+        ..DatSourcesPageUi::default()
+    };
+    let mut other = fixture.page();
+    other.apply(DatSourcesPageAction::SetEnabled {
+        id: "two".into(),
+        enabled: false,
+    });
+    other.apply(DatSourcesPageAction::Save);
+    let on_disk = std::fs::read(&fixture.config_path).unwrap();
+
+    page.apply(take_back("one"));
+    let output = render(&page.view(), &mut ui);
+    assert!(rendered_text_contains(&output, "changed somewhere else"));
+    assert!(rendered_text_contains(&output, "is now used for"));
+    assert_eq!(ui.system_chosen_for.as_deref(), Some("one"), "Undo stays");
+
+    page.apply(choose("two", "Game Boy"));
+    page.apply(DatSourcesPageAction::Remove { id: "one".into() });
+    page.apply(DatSourcesPageAction::Save);
+    let output = render(&page.view(), &mut ui);
+    assert!(rendered_text_contains(&output, "Not saved: "));
+    assert!(rendered_text_contains(&output, "Read the list again"));
+    assert_eq!(std::fs::read(&fixture.config_path).unwrap(), on_disk);
+}
+
+#[test]
+fn a_catalogue_list_that_cannot_be_read_is_not_being_counted() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.config_path.parent().unwrap()).unwrap();
+    std::fs::write(&fixture.config_path, "not a list").unwrap();
+    let page = fixture.page();
+    assert!(page.view().load_error.is_some());
+    let mut ui = DatSourcesPageUi {
+        local_source_status: LocalDatStatusFilter::NeedsSystem,
+        go_to_local_source: true,
+        ..DatSourcesPageUi::default()
+    };
+    let output = render(&page.view(), &mut ui);
+    assert!(!rendered_text_contains(&output, "still counting"));
+    let said = "Your catalogue list could not be read. Nothing was changed.";
+    assert!(rendered_text_contains(&output, said));
+}
+
 #[test]
 fn a_cleared_or_removed_list_can_be_put_back_on_the_page() {
     let fixture = Fixture::new();
