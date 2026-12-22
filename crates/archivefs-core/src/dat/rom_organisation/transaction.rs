@@ -1206,6 +1206,13 @@ pub struct OrganisationRollbackOutcome {
     pub directories_remaining: Vec<std::path::PathBuf>,
     /// Hidden link tombstones retired after a complete Undo, and any kept.
     pub tombstones: super::tombstones::TombstoneCleanup,
+    /// Games left as they are because of RetroArch (O8), one reason each; a
+    /// later Undo still covers them.
+    pub kept_for_retroarch: Vec<String>,
+    /// The destinations of the entries kept that way.
+    pub kept_paths: std::collections::BTreeSet<std::path::PathBuf>,
+    /// RetroArch was open and EmuWiz could not tell which game it had.
+    pub retroarch_notice: Option<&'static str>,
 }
 
 /// Rolls back an organisation transaction: the entry moves via the shared
@@ -1233,6 +1240,26 @@ pub fn rollback_organisation_transaction(
     if let Some(reason) = undo_refused_now(transaction, journal_dir) {
         return Err(reason);
     }
+    // O8: never while RetroArch may write saves this Undo takes back; a game
+    // it has loaded, or with progress made since, stays as it is.
+    let first_save = super::game_rename::first_save_on_undo(
+        transaction,
+        &super::game_rename::live_save_locations(),
+    )?;
+    let applied = transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == crate::dat::rename_apply::model::EntryState::Applied);
+    if !first_save.keep.is_empty()
+        && applied
+            .clone()
+            .all(|entry| first_save.keep.contains(&entry.destination_path))
+    {
+        return Err(format!(
+            "{} Nothing was undone.",
+            first_save.reasons.join(" ")
+        ));
+    }
     let disc_checks =
         crate::database::organisation_paths::current_disc_set_checks(transaction, true);
     // Undo puts a prepared copy's link (and remembered launch choice) back
@@ -1249,7 +1276,16 @@ pub fn rollback_organisation_transaction(
                 )
             }),
     );
-    let rollback = rollback_transaction(transaction, journal_dir, cancel)?;
+    let rollback = if first_save.keep.is_empty() {
+        rollback_transaction(transaction, journal_dir, cancel)?
+    } else {
+        crate::dat::rename_apply::rollback::rollback_transaction_keeping(
+            transaction,
+            journal_dir,
+            cancel,
+            &first_save.keep,
+        )?
+    };
     crate::recovery::moves::after(prepared, |old, new| {
         transaction.entries.iter().any(|entry| {
             entry.state == crate::dat::rename_apply::model::EntryState::RolledBack
@@ -1307,6 +1343,9 @@ pub fn rollback_organisation_transaction(
         directories_removed,
         directories_remaining,
         tombstones,
+        kept_for_retroarch: first_save.reasons,
+        kept_paths: first_save.keep,
+        retroarch_notice: first_save.notice,
     })
 }
 

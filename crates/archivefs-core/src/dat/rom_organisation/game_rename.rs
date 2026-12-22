@@ -520,6 +520,118 @@ pub(crate) fn first_save_check(
     }
 }
 
+/// What an Undo of a rename or move must leave alone because of RetroArch
+/// (O8), and what it should say.
+#[derive(Debug, Default)]
+pub(crate) struct UndoFirstSave {
+    /// Destinations of the entries to leave as they are (whole disc sets).
+    pub keep: std::collections::BTreeSet<PathBuf>,
+    /// Why, one sentence per game kept.
+    pub reasons: Vec<String>,
+    /// RetroArch was open and EmuWiz cannot tell which game it has.
+    pub notice: Option<&'static str>,
+}
+
+/// Undo notice (O8): RetroArch is open, and EmuWiz cannot tell which game.
+pub const FIRST_SAVE_UNDO_MAYBE: &str = "RetroArch was open. If you were playing one of these games, quit it in RetroArch, then check that its save has the game's old name.";
+
+/// O8 for an Undo of a rename or move: an Undo that takes saves back is
+/// refused while RetroArch runs (`Err`, nothing undone). A game without
+/// saves in it is kept as it is, with the reason, when RetroArch has it
+/// loaded or when saved progress was made under its new name since (Undo
+/// would leave that behind); the rest of the Undo goes ahead, and a later
+/// Undo still covers what was kept.
+pub(crate) fn first_save_on_undo(
+    transaction: &crate::dat::rename_apply::RenameTransaction,
+    locations: &RetroArchSaveLocations,
+) -> Result<UndoFirstSave, String> {
+    use crate::dat::rename_apply::model::{EntryState, TransactionOperation};
+    use crate::database::organisation_paths::{SAVE_KEY, disc_set_of};
+    let applied: Vec<_> = transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.state == EntryState::Applied
+                && matches!(entry.operation, TransactionOperation::RenameMove)
+        })
+        .collect();
+    let mut out = UndoFirstSave::default();
+    if applied
+        .iter()
+        .any(|entry| entry.unknown.contains_key(SAVE_KEY))
+    {
+        if locations.retroarch_running {
+            return Err("RetroArch is running and may be writing these saves, so Undo would not put them back safely. Close RetroArch, then press Undo again. Nothing was undone.".into());
+        }
+        return Ok(out);
+    }
+    let known: Vec<&Path> = transaction
+        .entries
+        .iter()
+        .flat_map(|entry| {
+            [
+                entry.source_path.as_path(),
+                entry.destination_path.as_path(),
+            ]
+        })
+        .collect();
+    let mut index = SaveSearchIndex::default();
+    for entry in &applied {
+        let (now, before) = (
+            entry.destination_path.as_path(),
+            entry.source_path.as_path(),
+        );
+        // A save that could not be searched for is not guessed at here: the
+        // rename itself already refused such settings.
+        let since = find_retroarch_saves_with(now, locations, &mut index)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|save| !known.contains(&save.as_path()));
+        let reason = match (since, first_save_check(now, before, locations)) {
+            (Some(save), _) => Some(format!(
+                "{} is saved progress made since the change, so {} keeps its new name or place (Undo would leave the save behind).",
+                save.display(),
+                file_name_of(now)
+            )),
+            (None, Err(_)) => Some(format!(
+                "RetroArch has {} open, so it keeps its new name or place (a save it writes when you quit would be left behind). Quit the game in RetroArch, then press Undo again.",
+                file_name_of(now)
+            )),
+            (None, Ok(notice)) => {
+                out.notice = out.notice.or(notice.map(|_| FIRST_SAVE_UNDO_MAYBE));
+                None
+            }
+        };
+        let Some(reason) = reason else { continue };
+        out.reasons.push(reason);
+        match disc_set_of(entry) {
+            Some(lead) => out.keep.extend(
+                applied
+                    .iter()
+                    .filter(|other| disc_set_of(other).as_deref() == Some(lead.as_str()))
+                    .map(|other| other.destination_path.clone()),
+            ),
+            None => {
+                out.keep.insert(entry.destination_path.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Where RetroArch keeps saves and what it has open, read now (unit tests
+/// never read this machine's RetroArch).
+pub(crate) fn live_save_locations() -> RetroArchSaveLocations {
+    #[cfg(test)]
+    return TEST_LIVE_LOCATIONS.with(|l| l.borrow().clone());
+    #[cfg(not(test))]
+    RetroArchSaveLocations::discover()
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static TEST_LIVE_LOCATIONS: std::cell::RefCell<RetroArchSaveLocations> =
+    std::cell::RefCell::new(RetroArchSaveLocations::default()));
+
 /// Turns what the person typed into the full new file name. The file keeps its
 /// own extension: typing it is optional, typing a different one is refused,
 /// because the extension decides which emulator can open the game.
@@ -1348,13 +1460,36 @@ pub fn undo_rename_by_id(
     super::playlist_follow::mark_follow_pending(journal_dir, &opened.transaction_id);
     let done = super::rollback_organisation_transaction(&mut opened, journal_dir, cancel, &root)
         .map_err(|error| error.to_string())?;
+    let notice = done
+        .retroarch_notice
+        .map(|notice| format!(" {notice}"))
+        .unwrap_or_default();
     if done.rollback.result == crate::dat::rename_apply::RollbackResult::FullyRolledBack {
-        Ok(if folder_put_back {
-            "Undone: every name, save and sheet is back as it was, the game's old folder was put back and the renamed folder it left empty was removed."
-        } else {
-            "Undone: every name, save and sheet is back as it was."
-        }
-        .into())
+        Ok(format!(
+            "{}{notice}",
+            if folder_put_back {
+                "Undone: every name, save and sheet is back as it was, the game's old folder was put back and the renamed folder it left empty was removed."
+            } else {
+                "Undone: every name, save and sheet is back as it was."
+            }
+        ))
+    } else if !done.kept_for_retroarch.is_empty()
+        && opened.entries.iter().all(|entry| match entry.state {
+            crate::dat::rename_apply::model::EntryState::Applied => {
+                done.kept_paths.contains(&entry.destination_path)
+            }
+            crate::dat::rename_apply::model::EntryState::RollbackFailed
+            | crate::dat::rename_apply::model::EntryState::RollingBack
+            | crate::dat::rename_apply::model::EntryState::Applying => false,
+            _ => true,
+        })
+    {
+        // Only what RetroArch held back is left: say why, and that Undo
+        // still covers it.
+        Err(format!(
+            "Undone, except: {} Press Undo again for the rest once that is dealt with.{notice}",
+            done.kept_for_retroarch.join(" ")
+        ))
     } else {
         Err(files_left_renamed_message(&opened))
     }

@@ -3639,3 +3639,86 @@ fn a_first_save_lands_beside_the_game_unless_the_profile_has_a_save_folder() {
         assert_eq!(found.first_save_beside, beside, "{cfg:?} folder {make}");
     }
 }
+
+/// O8 (reviewer C, rename Undo): an Undo that takes saves back waits for
+/// RetroArch to close; a game without saves that RetroArch has loaded, or
+/// with progress made under its new name since, keeps its new name and the
+/// Undo says why; once that is dealt with, Undo puts it back.
+#[test]
+fn rename_undo_never_leaves_a_first_save_under_the_new_name() {
+    use super::game_rename::TEST_LIVE_LOCATIONS;
+    let set = |locations: RetroArchSaveLocations| {
+        TEST_LIVE_LOCATIONS.with(|l| *l.borrow_mut() = locations)
+    };
+    let undo = |lib: &Lib, id: &str| {
+        super::game_rename::undo_rename_by_id(&lib.journal(), id, &no_cancel())
+    };
+
+    // With a save: refused while RetroArch runs, nothing undone.
+    let lib = Lib::new("Zelda.nes", Some("nes"));
+    let nes = lib.root.join("nes");
+    std::fs::write(nes.join("Zelda.srm"), b"save").unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &none()).unwrap();
+    let applied =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let id = applied.transaction.transaction_id.clone();
+    set(RetroArchSaveLocations {
+        retroarch_running: true,
+        ..Default::default()
+    });
+    let why = undo(&lib, &id).unwrap_err();
+    set(Default::default());
+    assert!(
+        why.contains("RetroArch is running") && why.contains("Nothing was undone"),
+        "{why}"
+    );
+    assert!(nes.join("Zelda (USA).nes").exists() && nes.join("Zelda (USA).srm").exists());
+    undo(&lib, &id).unwrap();
+    assert!(lib.game.exists() && nes.join("Zelda.srm").exists());
+
+    // No save, loaded in RetroArch: kept renamed, with the reason.
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let nes = lib.root.join("nes");
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let applied =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let id = applied.transaction.transaction_id.clone();
+    let renamed = nes.join("Quest (USA).nes");
+    set(RetroArchSaveLocations {
+        retroarch_running: true,
+        retroarch_open: vec![renamed.clone()],
+        ..Default::default()
+    });
+    let why = undo(&lib, &id).unwrap_err();
+    set(Default::default());
+    assert!(why.contains("RetroArch has Quest (USA).nes open"), "{why}");
+    assert!(renamed.exists() && !lib.game.exists(), "nothing undone");
+
+    // Progress made under the new name since: kept, naming the save.
+    std::fs::write(nes.join("Quest (USA).srm"), b"first save").unwrap();
+    let why = undo(&lib, &id).unwrap_err();
+    assert!(
+        why.contains("Quest (USA).srm") && why.contains("made since"),
+        "{why}"
+    );
+    assert!(renamed.exists());
+    assert_eq!(
+        std::fs::read(nes.join("Quest (USA).srm")).unwrap(),
+        b"first save"
+    );
+
+    // RetroArch open with another game: undone, with the notice.
+    std::fs::remove_file(nes.join("Quest (USA).srm")).unwrap();
+    set(RetroArchSaveLocations {
+        retroarch_running: true,
+        retroarch_open: vec![lib.temp.path().join("Other.nes")],
+        ..Default::default()
+    });
+    let said = undo(&lib, &id).unwrap();
+    set(Default::default());
+    assert!(
+        said.contains(super::game_rename::FIRST_SAVE_UNDO_MAYBE),
+        "{said}"
+    );
+    assert!(lib.game.exists() && !renamed.exists());
+}

@@ -1270,6 +1270,16 @@ impl RomOrganisationPageState {
             return;
         }
         transaction.entries.extend(saves.entries);
+        // O8: a game RetroArch loads during a long run, with no save yet, is
+        // held back with the reason; the rest carry on.
+        let _first_save = bulk_guard::mode_changes_real_files(self.mode).then(|| {
+            archivefs_core::dat::rename_apply::executor::HoldBack::enter(
+                bulk_guard::first_save_gate(
+                    save_locations.clone(),
+                    saves.approved.iter().cloned().collect(),
+                ),
+            )
+        });
         approved.extend(saves.approved);
         let journal = self.applied_journal.clone();
         std::fs::create_dir_all(&journal).ok();

@@ -1463,3 +1463,142 @@ fn bulk_rename_holds_back_only_the_game_retroarch_has_loaded() {
     assert!(rows["Quest.nes"].1.contains("RetroArch has this game open"));
     assert_eq!(rows["Other.nes"].0, OrganisationStatus::Suggested);
 }
+
+/// O8 (ORACLE): a game RetroArch loads during a long Bulk Rename, with no
+/// save yet, is held back with the reason when its turn comes; the rest are
+/// renamed. What RetroArch has open is read again only after the interval
+/// (one scan for the run, never one per game).
+#[test]
+fn a_game_loaded_during_a_bulk_rename_is_held_back_and_the_rest_carry_on() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let mut lib = Lib::new();
+    let first = lib.game("nes", "First.nes", "nes");
+    let loaded = lib.game("nes", "Quest.nes", "nes");
+    let mut plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&first, "First (USA).nes"), (&loaded, "Quest (USA).nes")],
+    );
+    guard_bulk_rename_plan(&lib.db, &mut plan, &no_saves());
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let approved = approved_suggested(&plan);
+    assert_eq!(approved.len(), 2, "nothing was open at the preview");
+    let mut transaction =
+        build_organisation_transaction(&plan, &approved, plan.generation).unwrap();
+
+    // The scan, counted: RetroArch now has Quest loaded.
+    let scans = Rc::new(Cell::new(0));
+    let counted = scans.clone();
+    let now_open = loaded.clone();
+    let mut gate = super::rename_guard::first_save_gate_with(
+        no_saves(),
+        BTreeSet::new(),
+        std::time::Duration::ZERO,
+        Box::new(move || {
+            counted.set(counted.get() + 1);
+            (true, vec![now_open.clone()])
+        }),
+    );
+    // Within the interval the earlier answer is reused: no scan.
+    let mut idle = super::rename_guard::first_save_gate_with(
+        no_saves(),
+        BTreeSet::new(),
+        std::time::Duration::from_secs(3600),
+        Box::new(|| panic!("scanned inside the interval")),
+    );
+    for entry in &transaction.entries {
+        assert_eq!(idle(entry), None);
+    }
+    // Clone-free hand-over to the executor through the hold-back hook.
+    let _hold =
+        crate::dat::rename_apply::executor::HoldBack::enter(Box::new(move |entry| gate(entry)));
+    std::fs::create_dir_all(lib.journal()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let outcome = apply_organisation_transaction(
+        &mut transaction,
+        &approved,
+        plan.generation,
+        crate::safe_read::TrustedRoots::from_paths(vec![lib.root.clone()]),
+        &lib.journal(),
+        &cancel,
+        OrganisationMode::RenameInPlace,
+        &lib.root,
+        &lib.db,
+    )
+    .unwrap();
+    assert!(lib.root.join("nes").join("First (USA).nes").exists() && !first.exists());
+    assert!(loaded.exists(), "the loaded game is not renamed");
+    assert!(!lib.root.join("nes").join("Quest (USA).nes").exists());
+    let held = outcome
+        .transaction
+        .entries
+        .iter()
+        .find(|entry| entry.source_path == loaded)
+        .unwrap();
+    assert_eq!(
+        held.state,
+        crate::dat::rename_apply::model::EntryState::Skipped
+    );
+    assert!(
+        held.failure_reason
+            .as_deref()
+            .is_some_and(|why| why.contains("RetroArch has this game open")),
+        "{held:?}"
+    );
+    assert!(scans.get() >= 1);
+}
+
+/// O8 (reviewer C): during a long Bulk Rename, what RetroArch has open is
+/// read again at most every interval (one scan, not one per game), and a game
+/// it loads meanwhile, with no save yet, is held back alone.
+#[test]
+fn the_bulk_rename_gate_rereads_retroarch_at_most_every_interval() {
+    use crate::dat::rename_apply::model::TransactionEntry;
+    let mut lib = Lib::new();
+    let quest = lib.game("nes", "Quest.nes", "nes");
+    let other = lib.game("nes", "Other.nes", "nes");
+    let plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&quest, "Quest (USA).nes"), (&other, "Other (USA).nes")],
+    );
+    let entry = |source: &Path| -> TransactionEntry {
+        let row = plan
+            .entries
+            .iter()
+            .find(|e| e.source_path == source)
+            .unwrap();
+        crate::dat::rom_organisation::game_rename::save_entry(
+            &row.source_path,
+            &crate::dat::rom_organisation::game_rename::SaveRename {
+                source: row.source_path.clone(),
+                destination: row.destination_path.clone(),
+                identity: crate::dat::rename_apply::identity::capture_identity(&row.source_path)
+                    .unwrap(),
+            },
+        )
+    };
+    let scans = std::rc::Rc::new(std::cell::Cell::new(0));
+    let loaded = std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+    let (count, open) = (scans.clone(), loaded.clone());
+    let mut gate = super::rename_guard::first_save_gate_with(
+        RetroArchSaveLocations::default(),
+        BTreeSet::new(),
+        std::time::Duration::from_millis(200),
+        Box::new(move || {
+            count.set(count.get() + 1);
+            (true, open.borrow().clone())
+        }),
+    );
+    // RetroArch was not running when the run started.
+    for _ in 0..50 {
+        assert_eq!(gate(&entry(&quest)), None);
+    }
+    assert_eq!(scans.get(), 0, "no scan before the interval");
+    // The player loads Quest; within one interval it is held back alone.
+    loaded.borrow_mut().push(quest.clone());
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let why = gate(&entry(&quest)).expect("held back after the next read");
+    assert!(why.contains("RetroArch has this game open"), "{why}");
+    assert_eq!(gate(&entry(&other)), None);
+    assert_eq!(scans.get(), 1, "one scan for the whole interval");
+}

@@ -587,3 +587,68 @@ pub fn refuse_split_disc_sets(
     }
     Ok(())
 }
+
+/// How long one read of what RetroArch has open serves a Bulk Rename run.
+pub const RETROARCH_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// O8 during a long Bulk Rename: the gate for
+/// [`HoldBack`](crate::dat::rename_apply::executor::HoldBack). A game file
+/// that RetroArch has loaded and that has no RetroArch save is held back with
+/// the reason; the rest carry on. What RetroArch has open is read again at
+/// most every [`RETROARCH_RECHECK`] (one process scan, never one per game).
+/// Saves renamed in the same run (`save_sources`) and games with saves are
+/// never held back alone: a game and its saves move together.
+pub fn first_save_gate(
+    locations: RetroArchSaveLocations,
+    save_sources: BTreeSet<String>,
+) -> Box<dyn FnMut(&crate::dat::rename_apply::model::TransactionEntry) -> Option<String>> {
+    first_save_gate_with(
+        locations,
+        save_sources,
+        RETROARCH_RECHECK,
+        Box::new(|| {
+            let running = crate::retroarch_playlist_relink::retroarch_is_running();
+            let open = if running {
+                crate::retroarch_playlist_relink::retroarch_open_paths().1
+            } else {
+                Vec::new()
+            };
+            (running, open)
+        }),
+    )
+}
+
+/// [`first_save_gate`] with its scan and interval given (tests).
+pub fn first_save_gate_with(
+    mut locations: RetroArchSaveLocations,
+    save_sources: BTreeSet<String>,
+    interval: std::time::Duration,
+    mut scan: Box<dyn FnMut() -> (bool, Vec<PathBuf>)>,
+) -> Box<dyn FnMut(&crate::dat::rename_apply::model::TransactionEntry) -> Option<String>> {
+    let mut read_at = std::time::Instant::now();
+    Box::new(move |entry| {
+        if read_at.elapsed() >= interval {
+            (locations.retroarch_running, locations.retroarch_open) = scan();
+            read_at = std::time::Instant::now();
+        }
+        if save_sources.contains(entry.source_path.to_string_lossy().as_ref()) {
+            return None;
+        }
+        let source = entry.source_path.as_path();
+        if locations.retroarch_has(&[source])
+            != crate::retroarch_playlist_relink::RetroArchHas::Loaded
+        {
+            return None;
+        }
+        // Loaded: only a game with no save yet is held back (its saves, if
+        // any, are in this run and move with it).
+        match super::game_rename::find_retroarch_saves(source, &locations) {
+            Ok(saves) if saves.is_empty() => {
+                super::game_rename::first_save_check(source, &entry.destination_path, &locations)
+                    .err()
+            }
+            Ok(_) => None,
+            Err(reason) => Some(reason),
+        }
+    })
+}
