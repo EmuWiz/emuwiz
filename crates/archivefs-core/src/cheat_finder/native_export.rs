@@ -1372,6 +1372,7 @@ pub(super) fn write_staged(
 ) -> Result<(), String> {
     use super::cheat_store;
     let update = matches!(staged.change, FileChange::Update(_));
+    cheat_store::data_folder(data_dir)?;
     let kept = cheat_store::default_export_dir(&data_dir.join("cheat-workshop"))?.join("retroarch");
     cheat_store::real_dir(&kept)?;
     let stem = staged.file_name.trim_end_matches(".cht");

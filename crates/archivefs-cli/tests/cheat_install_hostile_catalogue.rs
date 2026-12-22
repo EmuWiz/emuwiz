@@ -1,4 +1,5 @@
-//! Target path: crates/archivefs-cli/tests/retroarch_cheat_install_hostile_catalogue.rs
+//! The file is not named `retroarch_...`: the check for a running RetroArch
+//! goes by program name and would take this test program for one.
 //!
 //! Executed in CI and locally (Hard Job #3 Part 2). The same scenarios were
 //! executed against the baseline CLI binary (09bb453) during Night Watch with
