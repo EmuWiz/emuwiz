@@ -23,6 +23,8 @@ pub(super) fn is_long(list: &DatSourceRegistry) -> bool {
 }
 
 const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// Work on the list tells of a change many times a second.
+const AFTER_A_CHANGE: Duration = Duration::from_secs(1);
 
 type Look = Option<Bounded<FileFacts>>;
 type Looks = HashMap<PathBuf, Look>;
@@ -50,11 +52,14 @@ impl FileLooks {
         self.changes
     }
 
+    /// A look is under way or about to be, for something that is shown: it has
+    /// to be drawn again then.
     pub(super) fn is_looking(&self) -> bool {
-        self.looking.is_some()
+        self.looking.is_some() || self.again && self.read.get()
     }
 
-    /// Something of the files is shown, so they are looked at now and then.
+    /// Something of the files is shown. Only then are they looked at more than
+    /// once.
     pub(super) fn is_read(&self) {
         self.read.set(true);
     }
@@ -71,22 +76,21 @@ impl FileLooks {
     }
 
     /// Takes up what was seen, of the list and of the files in `also`, and
-    /// looks again when it is time. Returns whether a look is under way, so the
-    /// page has to be drawn again for it.
+    /// looks again when it is time.
     pub(super) fn poll(
         &mut self,
         storage: &StorageWatch,
         list: &DatSourceRegistry,
         also: Vec<PathBuf>,
         changed: bool,
-    ) -> bool {
+    ) {
         if !is_long(list) {
-            return false;
+            return;
         }
         self.again |= changed;
         if let Some((begun, looking)) = &self.looking {
             match looking.try_recv() {
-                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Empty) => return,
                 Ok(held) => {
                     if held != self.held
                         || list
@@ -104,12 +108,16 @@ impl FileLooks {
             self.looking = None;
             self.at = Some(Instant::now());
         }
-        let due = self.again
-            || self.at.is_none()
-            || self.read.get() && self.at.is_some_and(|at| at.elapsed() >= LOOK_EVERY)
+        let since = self.at.map(|at| at.elapsed());
+        let wait = if self.again {
+            AFTER_A_CHANGE
+        } else {
+            LOOK_EVERY
+        };
+        let due = since.is_none_or(|since| self.read.get() && since >= wait)
             || self.asked_for != Some(list.revision()) && !self.knows_all(list);
         if !due {
-            return false;
+            return;
         }
         self.again = false;
         self.read.set(false);
@@ -132,14 +140,8 @@ impl FileLooks {
                 let _ = answer.send(looks);
             });
         match started {
-            Ok(_) => {
-                self.looking = Some((begun, looking));
-                true
-            }
-            Err(_) => {
-                self.at = Some(Instant::now());
-                false
-            }
+            Ok(_) => self.looking = Some((begun, looking)),
+            Err(_) => self.at = Some(Instant::now()),
         }
     }
 
@@ -212,13 +214,14 @@ mod tests {
             "nothing is looked at by the window itself"
         );
         let settle = |looks: &mut FileLooks, list: &DatSourceRegistry, changed: bool| {
-            assert!(
-                looks.poll(&storage, list, Vec::new(), changed),
-                "a look was started"
-            );
-            while looks.poll(&storage, list, Vec::new(), false) {
+            let last = looks.at;
+            looks.is_read();
+            looks.poll(&storage, list, Vec::new(), changed);
+            while looks.is_looking() {
                 std::thread::sleep(Duration::from_millis(5));
+                looks.poll(&storage, list, Vec::new(), false);
             }
+            assert!(looks.at != last, "nobody looked");
         };
         settle(&mut looks, &list, false);
         assert_eq!(looks.changes(), 1);
@@ -240,16 +243,18 @@ mod tests {
         assert_eq!(looks.look(&storage, &list, &checked), None);
         let changes = looks.changes();
         while looks.held_since <= checked.health.last_validated_unix_seconds.unwrap() {
-            std::thread::sleep(Duration::from_millis(100));
             settle(&mut looks, &list, true);
         }
         assert!(looks.changes() > changes, "shown, though the same was seen");
         assert_eq!(looks.look(&storage, &list, &checked), Some(Bounded::Absent));
 
-        // Files nobody is told about are left alone.
+        // While nothing shows them they are left alone, whatever happens.
         looks.at = Instant::now().checked_sub(LOOK_EVERY);
-        assert!(!looks.poll(&storage, &list, Vec::new(), false));
+        looks.poll(&storage, &list, Vec::new(), false);
+        looks.poll(&storage, &list, Vec::new(), true);
+        assert!(!looks.is_looking());
         looks.is_read();
-        assert!(looks.poll(&storage, &list, Vec::new(), false));
+        looks.poll(&storage, &list, Vec::new(), false);
+        assert!(looks.is_looking());
     }
 }
