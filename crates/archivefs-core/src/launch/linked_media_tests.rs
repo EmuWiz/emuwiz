@@ -808,3 +808,42 @@ fn a_launch_that_stopped_partway_does_not_block_the_game_for_good() {
     // The real file is untouched.
     assert!(f.p("store/Partway (Track 1).bin").is_file());
 }
+
+/// One process entry that never answers (a file whose read blocks) must not
+/// hold the clean-up: after the limit the layout counts as in use, which is
+/// the safe side.
+#[test]
+fn a_process_entry_that_never_answers_ends_the_scan_at_the_limit_as_in_use() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let dir = f.p("managed/0123456789abcdef");
+    fs::create_dir_all(&dir).unwrap();
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let proc_root = f.p("proc-stuck");
+    fake_proc(&proc_root, euid, 1_000_000, &[(400, b"x", None, 2_000_000)]);
+    // The command line is a pipe nobody writes to: reading it blocks.
+    let cmdline = proc_root.join("400/cmdline");
+    fs::remove_file(&cmdline).unwrap();
+    let c_path = std::ffi::CString::new(cmdline.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path and a plain mode.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let probes = vec![LayoutProbe::of(&dir)];
+    let started = Instant::now();
+    let used = layouts_in_use_within(
+        proc_root,
+        probes,
+        std::process::id(),
+        euid,
+        Duration::from_millis(300),
+    );
+    assert_eq!(used, vec![true]);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    // Let the abandoned reader go.
+    drop(fs::OpenOptions::new().write(true).open(&cmdline));
+}

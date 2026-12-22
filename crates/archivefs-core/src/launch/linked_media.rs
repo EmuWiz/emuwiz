@@ -880,7 +880,36 @@ fn layouts_in_use(dirs: &[&Path]) -> Vec<bool> {
     // SAFETY: a plain system call without arguments.
     let euid = unsafe { libc::geteuid() };
     let probes: Vec<LayoutProbe> = dirs.iter().map(|dir| LayoutProbe::of(dir)).collect();
-    layouts_in_use_in(&proc_root(), &probes, std::process::id(), euid)
+    layouts_in_use_within(proc_root(), probes, std::process::id(), euid, SCAN_LIMIT)
+}
+
+/// How long the look at the processes may take. One stuck entry (a program
+/// hung inside the kernel, a dead mount) would otherwise keep every game that
+/// reaches the clean-up at "already starting or running" until EmuWiz closes.
+const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`layouts_in_use_in`] on its own thread, given up on after `limit`: not
+/// finished in time counts as in use, like anything else that cannot be told.
+fn layouts_in_use_within(
+    proc_root: PathBuf,
+    probes: Vec<LayoutProbe>,
+    own_pid: u32,
+    euid: u32,
+    limit: std::time::Duration,
+) -> Vec<bool> {
+    let count = probes.len();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("linked-layout-scan".into())
+        .spawn(move || {
+            let _ = sender.send(layouts_in_use_in(&proc_root, &probes, own_pid, euid));
+        });
+    if spawned.is_err() {
+        return vec![true; count];
+    }
+    receiver
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| vec![true; count])
 }
 
 /// What the scan needs to know about one layout.
