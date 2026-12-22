@@ -92,11 +92,15 @@ pub const PAD_KEYS: &[PadKey] = &[
 /// `Unknown` (never treated as stopped). CHRONOS owns the per-emulator call.
 pub use crate::emulator_update::QuiescenceEvidence as RunState;
 
-/// PLACEHOLDER until CHRONOS's per-emulator function for PCSX2 is on main: it
-/// always answers `Unknown`, so Apply and Undo refuse. Replace only the body
-/// with a call to the shared function; do not add another check.
-pub fn pcsx2_run_state() -> RunState {
-    RunState::Unknown
+/// The shared "is PCSX2 running" check (CHRONOS's `emulator_running_now`).
+/// `Unknown` is never treated as closed. Call it off the window thread (the
+/// shared check refuses there, as `Unknown`) and again right before writing;
+/// `apply` and `undo` already ask at the start and just before the write.
+/// `program` is the chosen copy's program path when it is a plain program
+/// (not a Flatpak launcher).
+pub fn pcsx2_run_state(program: Option<&Path>) -> RunState {
+    crate::memory_card_inventory::restore_guard::emulator_running_now("pcsx2", program, &|_| false)
+        .into()
 }
 
 fn require_closed(state: RunState) -> Result<(), String> {

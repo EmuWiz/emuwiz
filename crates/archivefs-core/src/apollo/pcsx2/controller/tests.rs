@@ -206,11 +206,6 @@ fn running_or_unknown_refuses_apply_and_undo_and_writes_nothing() {
 }
 
 #[test]
-fn the_placeholder_run_state_is_unknown_never_closed() {
-    assert_eq!(pcsx2_run_state(), RunState::Unknown);
-}
-
-#[test]
 fn apply_refuses_when_a_key_changed_since_the_preview() {
     let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
     let f = fx(&original);

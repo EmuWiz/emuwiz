@@ -15,6 +15,7 @@ use archivefs_core::apollo::pcsx2::Pcsx2Stores;
 use archivefs_core::apollo::pcsx2::controller::{
     self, Change, ListedPad, Mode, PadStatus, PadVerdict, pcsx2_run_state,
 };
+use archivefs_core::patch_manager::Pcsx2InstallationType;
 use eframe::egui;
 
 use super::ps2_style;
@@ -26,6 +27,8 @@ const MAX_DEVICE: u32 = 7;
 struct View {
     label: String,
     ini: PathBuf,
+    /// The chosen copy's program when it is a plain program (not a Flatpak).
+    program: Option<PathBuf>,
     text: Option<String>,
     status: PadStatus,
     can_undo: bool,
@@ -97,6 +100,9 @@ fn load() -> Result<View, String> {
         pads: controller::listed_pads(),
         can_undo: controller::can_undo(&stores()?, &ini),
         label: found.label(),
+        program: (found.installation_type != Pcsx2InstallationType::FlatpakUser
+            && found.installation_type != Pcsx2InstallationType::FlatpakSystem)
+            .then(|| found.executable.clone()),
         ini,
         text,
         status,
@@ -292,7 +298,10 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         {
             state.working = true;
             let ini = view.ini.clone();
-            spawn(state, ui.ctx(), move || Message::Done(run_undo(&ini)));
+            let program = view.program.clone();
+            spawn(state, ui.ctx(), move || {
+                Message::Done(run_undo(&ini, program.as_deref()))
+            });
         }
     }
     ui.add(
@@ -402,24 +411,29 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             {
                 state.working = true;
                 let ini = view.ini.clone();
+                let program = view.program.clone();
                 spawn(state, ui.ctx(), move || {
-                    Message::Done(run_apply(&ini, &changes))
+                    Message::Done(run_apply(&ini, program.as_deref(), &changes))
                 });
             }
         }
     }
 }
 
-fn run_apply(ini: &std::path::Path, changes: &[Change]) -> Result<String, String> {
-    let report = controller::apply(&stores()?, ini, changes, &pcsx2_run_state)?;
+fn run_apply(
+    ini: &std::path::Path,
+    program: Option<&std::path::Path>,
+    changes: &[Change],
+) -> Result<String, String> {
+    let report = controller::apply(&stores()?, ini, changes, &|| pcsx2_run_state(program))?;
     Ok(format!(
         "Done: {} setting(s) added. A backup is kept, and you can Undo.",
         report.written
     ))
 }
 
-fn run_undo(ini: &std::path::Path) -> Result<String, String> {
-    match controller::undo(&stores()?, ini, &pcsx2_run_state)? {
+fn run_undo(ini: &std::path::Path, program: Option<&std::path::Path>) -> Result<String, String> {
+    match controller::undo(&stores()?, ini, &|| pcsx2_run_state(program))? {
         None => Ok("Nothing to undo.".into()),
         Some(r) if r.restored_exactly => {
             Ok("Undone: PCSX2's settings are exactly as they were.".into())
@@ -553,8 +567,9 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                     {
                         state.working = true;
                         let ini = view.ini.clone();
+                        let program = view.program.clone();
                         spawn(state, ui.ctx(), move || {
-                            Message::Done(run_apply(&ini, &changes))
+                            Message::Done(run_apply(&ini, program.as_deref(), &changes))
                         });
                     }
                 }
