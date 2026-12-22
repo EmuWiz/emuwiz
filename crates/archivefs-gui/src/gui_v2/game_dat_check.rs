@@ -7,6 +7,7 @@
 //! separately labelled action.
 use super::library::Game;
 use crate::dat_catalogue_picker::CatalogueInventorySnapshot;
+use archivefs_core::dat::catalogue_recognition::{CatalogueRecognition, same_platform};
 use archivefs_core::dat::catalogue_selection::{
     CatalogueAvailability, CatalogueRef, EvidenceValue, InstalledCatalogueSummary,
     list_installed_catalogues, resolve_catalogue,
@@ -15,6 +16,8 @@ use archivefs_core::dat::library_verification::{
     VerificationPreview, VerificationTotals, preview_game_verification,
 };
 use archivefs_core::dat::sources::audit_run::DatAuditProgress;
+use archivefs_core::dat::sources::recognition::{RecognitionState, recognition_state};
+use archivefs_core::dat::sources::{DatSourceEntry, DatSourceRegistry};
 use archivefs_core::safe_read::TrustedRoots;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +26,14 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[cfg(test)]
 mod tests;
+
+/// What the worker found out before a catalogue is chosen.
+type Loaded = (
+    Inputs,
+    Vec<InstalledCatalogueSummary>,
+    Vec<HeaderMatch>,
+    Option<Unused>,
+);
 
 /// Everything a check reads from outside the page, loaded once per check.
 #[derive(Clone)]
@@ -90,7 +101,7 @@ pub(super) enum Stage {
 }
 
 enum Message {
-    Catalogues(Result<(Inputs, Vec<InstalledCatalogueSummary>, Vec<HeaderMatch>), String>),
+    Catalogues(Result<Loaded, String>),
     Preview(Result<Box<VerificationPreview>, String>),
     Progress(String),
     Done(Result<(VerificationTotals, Option<&'static str>), String>),
@@ -105,8 +116,8 @@ pub(super) struct State {
     /// Ready local catalogues whose header names this system among others.
     /// They are offered only for explicit confirmation, never preselected.
     pub suggested: Vec<InstalledCatalogueSummary>,
-    /// A catalogue of this system that is switched off, by name.
-    pub switched_off: Option<String>,
+    /// This system's own list, when it is installed but not used for it.
+    pub unused: Option<Unused>,
     /// The last "use for this system" save, as the existing setup reported it.
     pub assignment: Option<Result<String, String>>,
     /// `(local source id, system, catalogue name)` for the check now running:
@@ -205,29 +216,50 @@ pub(super) fn suggested_catalogues(
         .collect()
 }
 
-/// The first catalogue saved for this system, or whose header names it, that
-/// is switched off. Getting that list again would change nothing.
-fn switched_off_catalogue(
-    rows: &[InstalledCatalogueSummary],
-    matches: &[HeaderMatch],
-    platform: &str,
-) -> Option<String> {
+/// A game list of the wanted system that is installed, but not used for it.
+/// Getting such a list again would change nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Unused {
+    SwitchedOff { name: String },
+    OtherSystem { name: String, system: String },
+}
+
+/// Looks for one by the header of every catalogue, also of those that are
+/// switched off. Only a list whose file is there, unchanged since its header
+/// was read, counts. Looks at the files' size and time: for a worker.
+fn unused_catalogue(registry: &DatSourceRegistry, platform: &str) -> Option<Unused> {
     let platform = archivefs_core::canonical_platform_for_alias(platform)?;
-    let is_this =
-        |system: &str| archivefs_core::canonical_platform_for_alias(system) == Some(platform);
-    rows.iter()
-        .find(|row| {
-            !row.enabled
-                && match row.platform.confirmed() {
-                    Some(system) => is_this(system),
-                    None => local_source_id(row).is_some_and(|id| {
-                        matches
-                            .iter()
-                            .any(|(source, system)| source == id && is_this(system))
-                    }),
-                }
-        })
-        .map(|row| row.display_name.clone())
+    let unused = |entry: &DatSourceEntry| {
+        let RecognitionState::Recognised(list) = recognition_state(entry) else {
+            return None;
+        };
+        let named = list
+            .safe_platform()
+            .is_some_and(|own| same_platform(own, platform));
+        let name = entry.display_name.clone();
+        match entry.platform.as_deref() {
+            Some(system)
+                if !archivefs_core::canonical_platform_for_alias(system)
+                    .is_some_and(|set| same_platform(set, platform)) =>
+            {
+                named.then(|| Unused::OtherSystem {
+                    name,
+                    system: system.to_string(),
+                })
+            }
+            _ if entry.enabled => None,
+            set => {
+                let chosen = set.is_some()
+                    && list.allows_choice(platform)
+                    && !matches!(list, CatalogueRecognition::Extras { .. });
+                (named || chosen).then_some(Unused::SwitchedOff { name })
+            }
+        }
+    };
+    let mut found: Vec<Unused> = registry.entries().iter().filter_map(unused).collect();
+    // Switching one on is the smaller step.
+    found.sort_by_key(|unused| matches!(unused, Unused::OtherSystem { .. }));
+    found.into_iter().next()
 }
 
 /// The existing post-verification rule (Check My Games): only a local
@@ -337,6 +369,7 @@ impl State {
         if self.target.as_ref() == Some(&target) || matches!(self.stage, Stage::Running(_)) {
             return;
         }
+        let platform = target.platform.clone();
         *self = Self {
             target: Some(target),
             saved: self.saved,
@@ -348,7 +381,8 @@ impl State {
             let result = load().map(|inputs| {
                 let rows = list_installed_catalogues(inputs.inventory.inputs());
                 let matches = header_matches(&inputs);
-                (inputs, rows, matches)
+                let unused = unused_catalogue(&inputs.inventory.local_registry, &platform);
+                (inputs, rows, matches, unused)
             });
             let _ = sender.send(Message::Catalogues(result));
         });
@@ -558,13 +592,13 @@ impl State {
                 Message::Catalogues(result) => {
                     self.receiver = None;
                     match result {
-                        Ok((inputs, rows, matches)) => {
+                        Ok((inputs, rows, matches, unused)) => {
                             let platform = self
                                 .target
                                 .as_ref()
                                 .map(|t| t.platform.clone())
                                 .unwrap_or_default();
-                            self.switched_off = switched_off_catalogue(&rows, &matches, &platform);
+                            self.unused = unused;
                             self.suggested = suggested_catalogues(&rows, &matches, &platform);
                             self.catalogues = ready_catalogues(rows, &platform);
                             // Preselect only one unambiguous eligible choice.

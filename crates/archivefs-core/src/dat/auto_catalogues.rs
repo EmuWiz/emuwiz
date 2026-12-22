@@ -271,6 +271,8 @@ pub struct RunReport {
     /// (label, why) for lists looked at and left out.
     pub declined: Vec<(String, String)>,
     pub problems: Vec<String>,
+    /// Asked-for lists that were downloaded before, but whose file is gone.
+    pub gone: Vec<String>,
     /// Earlier additions that are not in the catalogue list (see [`unlisted`]).
     pub unlisted: Unlisted,
 }
@@ -637,6 +639,8 @@ fn run_lists(
         if let Some(before) = state.added.iter().find(|a| a.list_key == key) {
             if asked && before.dat_path.is_file() {
                 report.added.push(before.clone());
+            } else if asked {
+                report.gone.push(system.label().to_string());
             }
             continue;
         }

@@ -113,6 +113,17 @@ type Listed = (&'static str, &'static str, Option<&'static str>, bool);
 /// Presses "Check this game now" with these catalogues installed, and returns
 /// the page's text once that check has ended.
 fn checked_with(platform: &str, lists: &[Listed]) -> String {
+    let (context, mut app) = page(platform, false);
+    let before = shown(&context, &mut app);
+    assert!(before.contains(CHECK_NOW), "{before}");
+    check(&context, &mut app, lists);
+    shown(&context, &mut app)
+}
+
+/// A catalogue whose file is deleted after EmuWiz read it.
+const DELETED: &str = "deleted.dat";
+
+fn check(context: &egui::Context, app: &mut App, lists: &[Listed]) {
     use crate::dat_catalogue_picker::CatalogueInventorySnapshot;
     use crate::gui_v2::game_dat_check::Inputs;
     use archivefs_core::dat::sources::{
@@ -151,6 +162,9 @@ fn checked_with(platform: &str, lists: &[Listed]) -> String {
             .0
             .to_health(&entry.path, entry.kind);
         entry.enabled = *enabled;
+        if *file == DELETED {
+            std::fs::remove_file(&entry.path).unwrap();
+        }
         registry.add(entry).unwrap();
     }
     let inputs = Inputs {
@@ -162,9 +176,6 @@ fn checked_with(platform: &str, lists: &[Listed]) -> String {
         },
         trusted: archivefs_core::safe_read::TrustedRoots::none(),
     };
-    let (context, mut app) = page(platform, false);
-    let before = shown(&context, &mut app);
-    assert!(before.contains(CHECK_NOW), "{before}");
     let target = Target::of(&app.library.games[0]);
     assert!(
         app.game_dat_check
@@ -176,8 +187,7 @@ fn checked_with(platform: &str, lists: &[Listed]) -> String {
         app.game_dat_check.poll();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    app.poll_get_catalogue(&context);
-    shown(&context, &mut app)
+    app.poll_get_catalogue(context);
 }
 
 const GAME_BOY: Listed = ("my-list.dat", "My list", Some("Game Boy"), true);
@@ -211,19 +221,91 @@ fn a_check_that_finds_no_catalogue_for_the_system_offers_to_get_one() {
     }
 }
 
-/// The person switched this system's list off: getting it again would change
-/// nothing, so the page says so and opens the list instead.
+/// The header of the list EmuWiz downloads.
+const X68000_GAMES: &str = "Sharp - X68000";
+
+/// This system's own list is installed but not used: getting it again would
+/// change nothing, so the page says why and opens the list instead.
 #[test]
-fn a_check_whose_only_catalogue_is_switched_off_says_so() {
-    let header = "Sharp X68000 - Games - [DIM]";
-    for system in [Some(DOWNLOADED), None] {
-        let own = ("own.dat", header, system, false);
+fn a_check_whose_only_catalogue_is_not_used_says_why() {
+    for (system, enabled, why) in [
+        (Some(DOWNLOADED), false, "is switched off"),
+        (None, false, "is switched off"),
+        (Some("Commodore 64"), true, "it is set to Commodore 64"),
+        (Some("Commodore 64"), false, "it is set to Commodore 64"),
+    ] {
+        let own = ("own.dat", X68000_GAMES, system, enabled);
         let strings = checked_with(DOWNLOADED, &[C64, own]);
-        assert!(strings.contains(&switched_off_note("own.dat")), "{strings}");
+        assert!(strings.contains("“own.dat” covers this"), "{strings}");
+        assert!(strings.contains(why), "{system:?} {enabled}: {strings}");
         assert!(strings.contains(OPEN_CATALOGUES), "{strings}");
         assert!(strings.contains(CHECK_NOW), "{strings}");
         assert!(!strings.contains(&get_label(DOWNLOADED)), "{strings}");
     }
+}
+
+/// Switching these on would not help, so they don't stand in the way.
+#[test]
+fn a_list_that_holds_no_games_or_is_gone_does_not_hide_the_download() {
+    let applications = "Sharp X68000 - Applications - [DIM]";
+    for list in [
+        ("own.dat", applications, None, false),
+        ("own.dat", applications, Some(DOWNLOADED), false),
+        (DELETED, X68000_GAMES, None, false),
+        (DELETED, X68000_GAMES, Some(DOWNLOADED), false),
+    ] {
+        let strings = checked_with(DOWNLOADED, &[C64, list]);
+        assert!(strings.contains(NOT_COVERED), "{list:?}: {strings}");
+        assert!(
+            strings.contains(&get_label(DOWNLOADED)),
+            "{list:?}: {strings}"
+        );
+    }
+}
+
+/// "Get" found the list in the catalogue list already and the check still
+/// cannot use it: the page does not offer the same step again.
+#[test]
+fn getting_a_list_that_is_already_there_does_not_go_round_in_a_circle() {
+    let (context, mut app) = page(DOWNLOADED, false);
+    app.review.get_catalogue.in_list_before = Some(1);
+    check(&context, &mut app, &[C64]);
+    let strings = shown(&context, &mut app);
+    assert!(strings.contains(CANNOT_BE_USED), "{strings}");
+    assert!(strings.contains(OPEN_CATALOGUES), "{strings}");
+    assert!(!strings.contains(&get_label(DOWNLOADED)), "{strings}");
+}
+
+#[test]
+fn a_downloaded_file_that_is_gone_is_said_with_the_import_beside_it() {
+    let (context, mut app) = page(DOWNLOADED, true);
+    let report = archivefs_core::dat::auto_catalogues::RunReport {
+        gone: vec!["Sharp - X68000".into()],
+        ..Default::default()
+    };
+    app.start_get_catalogue(1, move || Ok(report));
+    let start = std::time::Instant::now();
+    while app.review.get_catalogue.fetching.is_some() {
+        assert!(start.elapsed().as_secs() < 30);
+        app.poll_get_catalogue(&context);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let strings = shown(&context, &mut app);
+    assert!(strings.contains("no longer on this computer"), "{strings}");
+    assert!(strings.contains(&import_label(DOWNLOADED)), "{strings}");
+}
+
+/// The answer was about the system the game had then.
+#[test]
+fn moving_the_game_to_another_system_clears_what_was_said() {
+    let (context, mut app) = page(DOWNLOADED, false);
+    check(&context, &mut app, &[C64]);
+    assert!(shown(&context, &mut app).contains(NOT_COVERED));
+    Arc::make_mut(&mut app.library).games[0].platform = "SNES".into();
+    let strings = shown(&context, &mut app);
+    assert!(!strings.contains(NOT_COVERED), "{strings}");
+    assert!(strings.contains(CHECK_NOW), "{strings}");
+    assert!(!strings.contains(&import_label("SNES")), "{strings}");
 }
 
 /// The catalogue arrives while another game is being checked.
@@ -231,7 +313,7 @@ fn a_check_whose_only_catalogue_is_switched_off_says_so() {
 fn a_check_that_has_to_wait_for_another_says_so() {
     let (context, mut app) = page("SNES", false);
     app.game_dat_check.stage = Stage::Running("Reading".into());
-    app.catalogue_entered(1, Ok(()));
+    app.catalogue_entered(1, Ok(InList::New));
     let strings = shown(&context, &mut app);
     assert!(strings.contains(OTHER_CHECK_RUNS), "{strings}");
 }

@@ -6,6 +6,7 @@
 //! are never touched. A changed catalogue reloads the library, so automatic
 //! identification checks again against it (and takes its verified library
 //! backup first, as always).
+use super::identity_review_page::get_catalogue::InList;
 use archivefs_core::dat::auto_catalogues::{self, AutoAdded, AutoState, Entered, Wish};
 use archivefs_core::dat::sources::ListChange;
 use archivefs_core::dat::updates::{ManagedDatSourceId, ManagedDatUpdateOutcome};
@@ -78,7 +79,7 @@ struct StepNews {
     note: Option<(&'static str, String)>,
     change: Option<ListChange>,
     /// Whether the list a game's page asked for is there now, or why not.
-    for_game: Option<(i64, Result<(), String>)>,
+    for_game: Option<(i64, Result<InList, String>)>,
     /// The catalogue whose system was filled in.
     used_for: Option<String>,
 }
@@ -106,9 +107,10 @@ impl Step {
                             Entered::Refused(reason) | Entered::Failed(reason) => {
                                 Err(reason.clone())
                             }
-                            _ => Ok(()),
+                            Entered::Added(_) => Ok(InList::New),
+                            Entered::Settled(_) => Ok(InList::Before),
                         };
-                        if !matches!(for_game, Some((_, Ok(())))) {
+                        if !matches!(for_game, Some((_, Ok(_)))) {
                             for_game = Some((id, result));
                         }
                     }

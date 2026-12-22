@@ -445,6 +445,19 @@ fn a_list_the_person_asks_for_is_added_whatever_the_automatic_setting_says() {
     assert!(!state.added[0].undone);
 }
 
+/// The person deleted the downloaded file: the button says so instead of
+/// ending without a word.
+#[test]
+fn asking_for_a_list_whose_file_is_gone_says_so() {
+    let setup = Setup::new();
+    let fake = Fake::default();
+    let added = setup.ask(&["dim"], &fake).added.remove(0);
+    std::fs::remove_file(&added.dat_path).unwrap();
+    let report = setup.ask(&["dim"], &fake);
+    assert!(report.added.is_empty());
+    assert_eq!(report.gone, [added.label]);
+}
+
 #[test]
 fn asking_for_a_list_that_does_not_fit_says_why_and_adds_nothing() {
     let setup = Setup::new();

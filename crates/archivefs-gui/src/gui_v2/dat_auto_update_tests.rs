@@ -682,3 +682,17 @@ fn a_catalogue_asked_for_on_a_games_page_reaches_the_list_or_says_why_not() {
         assert_eq!(note.contains("not as EmuWiz saved it"), damaged, "{note}");
     }
 }
+
+/// A page hears whether the list it asked for is new, so that a list that was
+/// there before is not offered again and again.
+#[test]
+fn a_games_page_hears_whether_its_list_was_there_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let (files, added) = downloaded_list(directory.path(), Some(false));
+    for expected in [InList::New, InList::Before] {
+        let heard = std::cell::RefCell::new(Vec::new());
+        Step::Enter(vec![added.clone()], Why::ForGame(7))
+            .run(&files, |news| heard.borrow_mut().extend(news.for_game));
+        assert_eq!(heard.into_inner(), [(7, Ok(expected))]);
+    }
+}

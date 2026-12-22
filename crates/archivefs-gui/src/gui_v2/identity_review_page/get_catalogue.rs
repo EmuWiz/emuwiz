@@ -6,7 +6,7 @@
 use super::super::{
     App,
     dat_auto_update::{CatalogueRun, WAITS_FOR_PAGE, production_catalogues},
-    game_dat_check::{self, Finding, Stage, Target},
+    game_dat_check::{self, Finding, Stage, Target, Unused},
     identity_review::{Review, ReviewState},
     library::Game,
 };
@@ -22,16 +22,41 @@ pub(in crate::gui_v2) struct State {
     /// Downloaded for this game, and on its way into the catalogue list.
     entering: Option<i64>,
     /// What the last step for this game said when it could not finish.
-    note: Option<(i64, String)>,
+    note: Option<Said<String>>,
     /// The game whose check found no ready catalogue for its system. Before
     /// that a list of any other system can make this one look prepared.
-    uncovered: Option<Uncovered>,
+    uncovered: Option<Said<Uncovered>>,
+    /// The game whose list turned out to be in the catalogue list already.
+    in_list_before: Option<i64>,
 }
 
-struct Uncovered {
+/// Something said about a game as the system it had then: once it is moved to
+/// another system, that no longer holds.
+struct Said<T> {
     game: i64,
-    /// The system's own catalogue is there, but switched off.
-    switched_off: bool,
+    platform: String,
+    what: T,
+}
+
+impl<T> Said<T> {
+    fn holds_for(&self, target: &Target) -> bool {
+        self.game == target.archive_id && self.platform == target.platform
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Uncovered {
+    /// There is no list of this system: one can be got.
+    NoList,
+    /// There is one that is not used; that is changed in DAT Catalogues.
+    ListNotUsed,
+}
+
+/// Whether a list that was asked for is new in the catalogue list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::gui_v2) enum InList {
+    New,
+    Before,
 }
 
 pub(in crate::gui_v2) fn get_label(platform: &str) -> String {
@@ -48,10 +73,17 @@ const OPEN_CATALOGUES: &str = "Open DAT Catalogues";
 
 const NOT_COVERED: &str = "No catalogue that is ready covers this system, so nothing was checked.";
 
-fn switched_off_note(name: &str) -> String {
-    format!(
-        "“{name}” covers this system but is switched off, so nothing was checked. Switch it on in DAT Catalogues to use it."
-    )
+const CANNOT_BE_USED: &str = "The catalogue for this system is already in your list, but it cannot be used as it is, so nothing was checked. Look at it in DAT Catalogues.";
+
+fn unused_note(unused: &Unused) -> String {
+    match unused {
+        Unused::SwitchedOff { name } => format!(
+            "“{name}” covers this system but is switched off, so nothing was checked. Switch it on in DAT Catalogues to use it."
+        ),
+        Unused::OtherSystem { name, system } => format!(
+            "“{name}” covers this system and is already installed, but it is set to {system}, so nothing was checked. Change its system in DAT Catalogues to use it."
+        ),
+    }
 }
 
 const OTHER_CHECK_RUNS: &str =
@@ -82,8 +114,15 @@ fn downloadable(platform: &str) -> Option<&'static str> {
         .map(|(list, _)| list.folder.provider())
 }
 
-/// Why nothing was added, in one sentence.
+/// Why nothing was added.
 fn failure(run: &CatalogueRun) -> String {
+    if let Ok(report) = run
+        && let Some(label) = report.gone.first()
+    {
+        return format!(
+            "EmuWiz downloaded the {label} catalogue before, but that file is no longer on this computer. Import the catalogue yourself instead."
+        );
+    }
     let why = match run {
         Err(error) => error.clone(),
         Ok(report) => match (report.declined.first(), report.problems.first()) {
@@ -106,8 +145,8 @@ impl State {
     }
 
     pub(in crate::gui_v2) fn said(&self, id: i64) -> Option<&str> {
-        let (game, note) = self.note.as_ref()?;
-        (*game == id).then_some(note.as_str())
+        let note = self.note.as_ref()?;
+        (note.game == id).then_some(note.what.as_str())
     }
 }
 
@@ -135,8 +174,9 @@ impl App {
         let Some(platform) = archivefs_core::canonical_platform_for_alias(&game.platform) else {
             return;
         };
+        let target = Target::of(game);
         let uncovered = match &self.review.get_catalogue.uncovered {
-            Some(found) if found.game == id => Some(found.switched_off),
+            Some(found) if found.holds_for(&target) => Some(found.what),
             _ => None,
         };
         ui.add_space(8.0);
@@ -163,10 +203,10 @@ impl App {
             });
             return;
         }
-        if let Some((noted, note)) = &self.review.get_catalogue.note
-            && *noted == id
+        if let Some(note) = &self.review.get_catalogue.note
+            && note.holds_for(&target)
         {
-            ui.colored_label(crate::ui::theme::WARNING, note);
+            ui.colored_label(crate::ui::theme::WARNING, &note.what);
         }
         // One step at a time: another game's download or check ends first.
         let free = self.review.get_catalogue.fetching.is_none()
@@ -181,7 +221,7 @@ impl App {
             )
             .clicked()
         };
-        if uncovered == Some(true) {
+        if uncovered == Some(Uncovered::ListNotUsed) {
             if bright(ui, OPEN_CATALOGUES.into()) {
                 self.open_identification_data(id, &game.platform);
             }
@@ -214,7 +254,7 @@ impl App {
                 ui.hyperlink_to("Open the provider's download page", link);
             }
         }
-        // A catalogue may have been added or switched on since.
+        // A catalogue may have been added or changed since.
         if uncovered.is_some() && ui.add_enabled(free, egui::Button::new(CHECK_NOW)).clicked() {
             self.start_check_here(game);
         }
@@ -226,12 +266,10 @@ impl App {
         run: impl FnOnce() -> CatalogueRun + Send + 'static,
     ) {
         let (sender, receiver) = mpsc::channel();
-        self.review.get_catalogue = State {
-            fetching: Some((id, receiver)),
-            entering: None,
-            note: None,
-            uncovered: self.review.get_catalogue.uncovered.take(),
-        };
+        let state = &mut self.review.get_catalogue;
+        state.fetching = Some((id, receiver));
+        state.entering = None;
+        state.note = None;
         super::super::backend::spawn_worker(move || {
             let _ = sender.send(run());
         });
@@ -240,26 +278,42 @@ impl App {
     fn start_check_here(&mut self, game: &Game) {
         self.review.get_catalogue.note = None;
         self.review.get_catalogue.uncovered = None;
+        self.review.get_catalogue.in_list_before = None;
         let started = self
             .game_dat_check
             .check_by_itself(Target::of(game), game_dat_check::load_inputs);
         if !started {
-            let note = OTHER_CHECK_RUNS.to_string();
-            self.review.get_catalogue.note = Some((game.archive.id, note));
+            self.say_about(game.archive.id, OTHER_CHECK_RUNS.into());
         }
+    }
+
+    fn say_about(&mut self, id: i64, what: String) {
+        let platform = self
+            .library
+            .game(id)
+            .map(|game| Target::of(game).platform)
+            .unwrap_or_default();
+        self.review.get_catalogue.note = Some(Said {
+            game: id,
+            platform,
+            what,
+        });
     }
 
     /// The list this game's page asked for is in the catalogue list, or not:
     /// then the check it was asked for follows.
-    pub(in crate::gui_v2) fn catalogue_entered(&mut self, id: i64, result: Result<(), String>) {
+    pub(in crate::gui_v2) fn catalogue_entered(&mut self, id: i64, result: Result<InList, String>) {
         self.review.get_catalogue.entering = None;
         match result {
-            Ok(()) => {
+            Ok(added) => {
                 if let Some(game) = self.library.game(id).cloned() {
                     self.start_check_here(&game);
+                    if added == InList::Before {
+                        self.review.get_catalogue.in_list_before = Some(id);
+                    }
                 }
             }
-            Err(why) => self.review.get_catalogue.note = Some((id, not_added(&why))),
+            Err(why) => self.say_about(id, not_added(&why)),
         }
     }
 
@@ -283,7 +337,7 @@ impl App {
                     self.enter_catalogues_for_game(id, report.added);
                     context.request_repaint();
                 }
-                run => self.review.get_catalogue.note = Some((id, failure(&run))),
+                run => self.say_about(id, failure(&run)),
             }
         }
         let Some(id) = self.game_dat_check.take_ended_by_itself() else {
@@ -292,26 +346,40 @@ impl App {
             }
             return;
         };
-        let switched_off = self.game_dat_check.switched_off.as_deref();
-        if matches!(self.game_dat_check.stage, Stage::Choose) {
-            self.review.get_catalogue.uncovered = Some(Uncovered {
-                game: id,
-                switched_off: switched_off.is_some(),
-            });
-        }
+        let system = self
+            .game_dat_check
+            .target
+            .as_ref()
+            .map(|target| target.platform.clone())
+            .unwrap_or_default();
+        let about = |what: String| Said {
+            game: id,
+            platform: system.clone(),
+            what,
+        };
+        let state = &mut self.review.get_catalogue;
+        let was_in_list = state.in_list_before.take_if(|game| *game == id).is_some();
         let said = match &self.game_dat_check.stage {
-            Stage::Failed(error) => Some((id, error.clone())),
-            Stage::Choose => Some((
-                id,
-                switched_off.map_or_else(|| NOT_COVERED.into(), switched_off_note),
-            )),
-            Stage::Finished(finished) => unsaved_answer(finished).map(|answer| (id, answer)),
+            Stage::Failed(error) => Some(about(error.clone())),
+            Stage::Choose => {
+                let (what, text) = match &self.game_dat_check.unused {
+                    Some(unused) => (Uncovered::ListNotUsed, unused_note(unused)),
+                    None if was_in_list => (Uncovered::ListNotUsed, CANNOT_BE_USED.into()),
+                    None => (Uncovered::NoList, NOT_COVERED.into()),
+                };
+                state.uncovered = Some(Said {
+                    game: id,
+                    platform: system.clone(),
+                    what,
+                });
+                Some(about(text))
+            }
+            Stage::Finished(finished) => unsaved_answer(finished).map(about),
             _ => None,
         };
-        let note = &mut self.review.get_catalogue.note;
         // What was said about another game stays until that game is checked.
-        if said.is_some() || matches!(note, Some((noted, _)) if *noted == id) {
-            *note = said;
+        if said.is_some() || matches!(&state.note, Some(note) if note.game == id) {
+            state.note = said;
         }
         // The person asked for this system's catalogue and it proved itself
         // on this game: a worker saves the system its header names, as EmuWiz's
