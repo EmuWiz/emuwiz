@@ -4085,7 +4085,11 @@ impl App {
             super::setup_for_game::emulator_panel(ui, game, &rows)
         });
         // The shared page owns wheel input and keyboard focus reveal.
-        workflows.show_setup(ui, environment.as_ref());
+        // A program chosen since the last setup check is checked again on
+        // the check's worker; the card shows "Checking…" until then.
+        if workflows.show_setup(ui, environment.as_ref()) {
+            self.refresh_environment(ui.ctx());
+        }
         self.setup_panel_action(ui.ctx(), panel);
     }
 
