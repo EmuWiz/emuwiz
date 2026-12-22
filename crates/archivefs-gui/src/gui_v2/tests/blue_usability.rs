@@ -517,6 +517,23 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     );
     assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
 
+    // A wrong choice is taken back where it was made.
+    assert!(
+        seen(
+            &output,
+            "\u{201c}Catalogue 1\u{201d} is now used for Sega Dreamcast."
+        )
+        .is_some(),
+        "{texts:#?}"
+    );
+    press(&context, &mut app, "Undo");
+    while asked(&app).len() != 3 {
+        assert!(std::time::Instant::now() < deadline, "{:?}", asked(&app));
+        frame(&context, &mut app, DAT_WINDOW);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(listed(&settled(&context, &mut app)), three);
+
     press(&context, &mut app, "Show all");
     let output = settled(&context, &mut app);
     assert_eq!(listed(&output), Vec::<String>::new());

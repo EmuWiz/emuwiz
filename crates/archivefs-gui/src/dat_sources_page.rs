@@ -10391,6 +10391,8 @@ pub(crate) struct DatSourcesPageUi {
     /// The catalogues the status asks a system for, by id, with the systems
     /// their headers name.
     pub(crate) needs_system: BTreeMap<String, Vec<String>>,
+    /// The catalogue a system was last chosen for in that list.
+    pub(crate) system_chosen_for: Option<String>,
     /// Which source's detail disclosure is open.
     pub(crate) open_inspect: Option<String>,
     /// Which source's platform picker is open.
@@ -10871,8 +10873,11 @@ pub(crate) fn show_dat_sources_page(
         ))
         .show(ui, |ui| {
     let needs_system = ui_state.local_source_status == LocalDatStatusFilter::NeedsSystem;
-    if needs_system {
-        show_needs_system_line(ui, view, ui_state);
+    if needs_system
+        && let Some(undo) = show_needs_system_line(ui, view, ui_state)
+        && action.is_none()
+    {
+        action = Some(undo);
     }
     ui.label(egui::RichText::new("User-added DAT files and folders. These stay local-only and are never updateable.").color(theme::muted(ui)).small());
     ui.horizontal(|ui| {
@@ -10985,6 +10990,10 @@ pub(crate) fn show_dat_sources_page(
                                 && let Some(row_action) = show_source_row(ui, row, view, ui_state)
                             {
                                 action = Some(if needs_system {
+                                    if matches!(row_action, DatSourcesPageAction::SetPlatform { .. })
+                                    {
+                                        ui_state.system_chosen_for = Some(row.id.clone());
+                                    }
                                     save_chosen_system_now(view, row, row_action)
                                 } else {
                                     row_action
@@ -11000,6 +11009,7 @@ pub(crate) fn show_dat_sources_page(
                             id: row.id.clone(),
                             platform: Some(platform),
                         };
+                        ui_state.system_chosen_for = Some(row.id.clone());
                         action = Some(save_chosen_system_now(view, row, chosen));
                     }
                 });
@@ -14034,12 +14044,12 @@ fn save_chosen_system_now(
 }
 
 /// Which catalogues the list shows after "Choose the system", what the last
-/// choice did, and the way back to all of them.
+/// choice did with its Undo, and the way back to all of them.
 fn show_needs_system_line(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
     ui_state: &mut DatSourcesPageUi,
-) {
+) -> Option<DatSourcesPageAction> {
     let shown = view.rows.iter().filter(|row| ui_state.lists(row)).count();
     ui.horizontal_wrapped(|ui| {
         ui.strong(match shown {
@@ -14056,18 +14066,47 @@ fn show_needs_system_line(
             ui_state.show_all_local_dat_sources = true;
         }
     });
-    match &view.platform_assignment {
-        Some(Ok(saved)) => {
-            ui.label(saved);
-        }
-        Some(Err(error)) => {
-            ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
-        }
-        None => {}
+    if let Some(Err(error)) = &view.platform_assignment {
+        ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
     }
     if view.dirty {
         ui.label("Other changes wait for Save, so a system chosen here is saved with them.");
     }
+    let chosen = view.rows.iter().find(|row| {
+        row.platform_id.is_some() && ui_state.system_chosen_for.as_ref() == Some(&row.id)
+    });
+    let Some(row) = chosen else {
+        if let Some(Ok(saved)) = &view.platform_assignment {
+            ui.label(saved);
+        }
+        return None;
+    };
+    let undo = ui.horizontal_wrapped(|ui| {
+        ui.label(format!(
+            "\u{201c}{}\u{201d} {} for {}.",
+            row.display_name,
+            if row.use_unsaved {
+                "is used after Save"
+            } else {
+                "is now used"
+            },
+            row.platform_display.as_deref().unwrap_or("its system"),
+        ));
+        ui.button("Undo").clicked()
+    });
+    undo.inner.then(|| {
+        ui_state.system_chosen_for = None;
+        let id = row.id.clone();
+        if view.dirty {
+            DatSourcesPageAction::SetPlatform { id, platform: None }
+        } else {
+            // No system: the choice is taken back, saved at once as well.
+            DatSourcesPageAction::AssignPlatformNow {
+                id,
+                platform: String::new(),
+            }
+        }
+    })
 }
 
 /// One button for each system the catalogue's header names.
