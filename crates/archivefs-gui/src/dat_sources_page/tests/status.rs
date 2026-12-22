@@ -957,7 +957,7 @@ fn a_switched_off_catalogue_is_switched_on_and_an_unsaved_edit_stays() {
         registry.add(entry).unwrap();
     }
     archivefs_core::dat::sources::config::save_dat_sources_config_to(
-        &root.join("dat_sources.toml"),
+        root.join("dat_sources.toml"),
         &registry.to_config(),
     )
     .unwrap();
