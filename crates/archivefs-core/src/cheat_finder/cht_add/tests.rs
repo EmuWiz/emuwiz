@@ -147,7 +147,7 @@ fn cheats_an_earlier_version_replaced_come_back_beside_the_new_ones() {
         profile_cheat_root: bench.place.cheat_root.clone(),
         retroarch_core: Some("Core".into()),
         retroarch_core_required: true,
-        platform: None,
+        platform: Some("NES".into()),
         content_basename: Some("Game".into()),
         playlist_name: None,
         catalogue_name: "Game".into(),
@@ -156,7 +156,7 @@ fn cheats_an_earlier_version_replaced_come_back_beside_the_new_ones() {
     let staged = stage_generated_cheat_file(&staging, "Game", &[cheat("New", "9999")], &[]);
     let report = build_cheat_install_preview(&CheatInstallPreviewRequest {
         selected_archive: bench.root.join("Game.zip"),
-        platform: None,
+        platform: Some("NES".into()),
         verified_identity: "game".into(),
         destination,
         profile_cheat_root: bench.place.cheat_root.clone(),
