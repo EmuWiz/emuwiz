@@ -44,14 +44,14 @@ fn refusal(reason: impl Into<String>) -> StartFailure {
 
 /// How long a session may take to reach a game in play with its heap.
 pub const START_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
-/// The first start with a window, before EmuWiz keeps shaders for the game:
-/// RPCS3 compiles about 6,650 shader variants first (measured: more than
-/// four minutes on a fast machine).
+/// A start with a window: RPCS3 compiles the game's graphics first (about
+/// 6,650 shader variants for the one game measured, which took 3 to 4
+/// minutes on a fast machine). The wait is long; Stop ends it at once.
 pub const FIRST_WINDOW_START_WAIT: std::time::Duration = std::time::Duration::from_secs(1200);
 
 /// How long a start may take.
-pub fn start_wait(silent: bool, shaders_kept: bool) -> std::time::Duration {
-    if silent || shaders_kept {
+pub fn start_wait(silent: bool) -> std::time::Duration {
+    if silent {
         START_WAIT
     } else {
         FIRST_WINDOW_START_WAIT
@@ -129,28 +129,17 @@ fn update_installed(config: &Path, title_id: &str, content: &Path) -> bool {
         && std::fs::symlink_metadata(installed.join("PARAM.SFO")).is_ok_and(|m| m.is_file())
 }
 
-/// EmuWiz's own folder of kept shader copies.
-fn shader_store() -> Option<PathBuf> {
-    crate::app_dirs::data_path("rpcs3-shaders").ok()
-}
-
-/// Whether EmuWiz has kept shaders for this game: without them the first
-/// start with a window takes several minutes.
-pub fn has_kept_shaders(title_id: &str) -> bool {
-    shader_store().is_some_and(|s| s.join(title_id).is_dir())
-}
-
-/// Said before a first start with a window.
-pub const FIRST_START_NOTE: &str = "The first start with a window can take several minutes while RPCS3 prepares the game's graphics.";
+/// Said before a start with a window, and while it waits. Measured once, on
+/// one game; EmuWiz does not promise a time.
+pub const FIRST_START_NOTE: &str = "Starting with a window takes several minutes: RPCS3 prepares the game's graphics first (3 to 4 minutes for the one game measured, longer for some). You can stop at any time.";
 
 /// What a look at the player's RPCS3 found for one game (read only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
     /// An update of this game is installed; a session runs without it.
     pub update_installed: bool,
-    /// EmuWiz keeps no shaders for this game yet: a first start with a
-    /// window takes several minutes.
-    pub first_window_start: bool,
+    /// A start with a window takes several minutes.
+    pub long_start: bool,
     pub title_id: String,
     /// The player has saves of this game that a session can start from.
     pub has_saves: bool,
@@ -270,7 +259,7 @@ pub fn look(content: &Path) -> Result<Look, String> {
             .any(|e| e.file_name().to_string_lossy().starts_with(&title_id))
     });
     Ok(Look {
-        first_window_start: !has_kept_shaders(&title_id),
+        long_start: true,
         update_installed: update_installed(&config, &title_id, &program),
         title_id,
         has_saves,
@@ -358,11 +347,9 @@ pub fn start_for_player(
         &title_id,
         output,
     );
-    let mut emulator = emulator;
-    emulator.shader_store = shader_store();
     let has_saves = emulator.save_choices().contains(&SaveChoice::PlayersCopies);
     let waits = Waits {
-        connect: start_wait(output == Output::Silent, has_kept_shaders(&title_id)),
+        connect: start_wait(output == Output::Silent),
         ..Waits::default()
     };
     StandaloneRun::start(
@@ -390,10 +377,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_first_start_with_a_window_may_take_much_longer() {
-        assert_eq!(start_wait(true, false), START_WAIT);
-        assert_eq!(start_wait(false, true), START_WAIT);
-        assert_eq!(start_wait(false, false), FIRST_WINDOW_START_WAIT);
+    fn a_start_with_a_window_may_take_much_longer() {
+        assert_eq!(start_wait(true), START_WAIT);
+        assert_eq!(start_wait(false), FIRST_WINDOW_START_WAIT);
         assert!(FIRST_WINDOW_START_WAIT > START_WAIT);
     }
 

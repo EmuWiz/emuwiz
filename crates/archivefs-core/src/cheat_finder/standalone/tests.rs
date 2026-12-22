@@ -59,6 +59,8 @@ struct Script {
     ready_file: &'static str,
     /// The backend marks its own closing in scratch (`closed`).
     marks_closing: bool,
+    /// After a "not yet", the emulator says it can never be ready.
+    gives_up: bool,
     /// A proof script and the answer it must give.
     preflight: Option<(&'static str, &'static str)>,
 }
@@ -71,6 +73,7 @@ impl Script {
             polite: false,
             ready_file: "ready",
             marks_closing: false,
+            gives_up: false,
             preflight: None,
         }
     }
@@ -118,6 +121,11 @@ impl StandaloneEmulator for Script {
         } else {
             Err("no ready file yet".into())
         }
+    }
+
+    fn gave_up(&self) -> Option<String> {
+        self.gives_up
+            .then(|| "it gave an answer out of step".to_string())
     }
 
     fn progress(&mut self, scratch: &Path) -> Vec<Progress> {
@@ -526,4 +534,91 @@ fn the_after_exit_step_learns_whether_the_program_ended_by_itself_whatever_its_e
         assert_eq!(closed.notes, [format!("ended={ended}")], "{script}");
         assert_eq!(closed.quit_cleanly, clean, "{script}");
     }
+}
+
+fn controlled(
+    tmp: &Path,
+    emulator: Script,
+    cancel: &std::sync::atomic::AtomicBool,
+    status: &std::sync::Mutex<Option<StartStatus>>,
+    connect: Duration,
+) -> Result<StandaloneSession<Script>, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let environment = Environment {
+        path: "/usr/bin:/bin".into(),
+        ..Environment::default()
+    };
+    StandaloneSession::start_controlled(
+        emulator,
+        tmp,
+        Path::new("/game.iso"),
+        SaveChoice::Fresh,
+        &environment,
+        Waits { connect, ..waits() },
+        &StartControl { cancel, status },
+    )
+}
+
+#[test]
+fn stop_during_a_start_that_never_becomes_ready_ends_it_at_once_and_clears_the_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let status = std::sync::Mutex::new(None);
+    let mut never = Script::new(NEVER_LEAVES);
+    never.ready_file = "never";
+    let began = Instant::now();
+    let said = std::thread::scope(|scope| {
+        let stopper = scope.spawn(|| {
+            // The hint reaches the page's slot during the wait.
+            let waited = Instant::now();
+            while status.lock().unwrap().is_none() && waited.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let seen = status.lock().unwrap().clone();
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            seen
+        });
+        // A deadline of 5 minutes: only Stop can end it in time.
+        let result = controlled(
+            tmp.path(),
+            never,
+            &cancel,
+            &status,
+            Duration::from_secs(300),
+        );
+        (result.err(), stopper.join().unwrap())
+    });
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(said.0.as_deref(), Some("The start was stopped."));
+    assert_eq!(said.1.unwrap().text, "no ready file yet");
+    assert!(empty(tmp.path()), "the session's folder is cleared");
+    assert!(status.lock().unwrap().is_none(), "nothing is left waiting");
+}
+
+#[test]
+fn an_emulator_that_gave_up_ends_the_start_at_once_with_its_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let status = std::sync::Mutex::new(None);
+    let mut broken = Script::new(NEVER_LEAVES);
+    broken.ready_file = "never";
+    broken.gives_up = true;
+    let began = Instant::now();
+    let said = controlled(
+        tmp.path(),
+        broken,
+        &cancel,
+        &status,
+        Duration::from_secs(300),
+    )
+    .err()
+    .unwrap();
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert!(said.contains("gave an answer out of step"), "{said}");
+    assert!(empty(tmp.path()));
 }

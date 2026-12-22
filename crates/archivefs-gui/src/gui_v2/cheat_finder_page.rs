@@ -904,6 +904,10 @@ impl FinderPage {
         if self.running() {
             self.waiting = true;
             self.closing = true;
+            // A start that is still waiting for the emulator ends now.
+            if self.screen == Screen::Starting {
+                archivefs_core::cheat_finder::standalone::cancel_start();
+            }
         }
     }
 

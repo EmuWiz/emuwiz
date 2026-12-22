@@ -57,6 +57,13 @@ pub const FRAME_NOTE: &str = "RPCS3 does not report frames and cannot step one f
                               so searches compare the game between one stop and the next";
 
 /// A running RPCS3, reached over its GDB server.
+impl<S: Read + Write> Rpcs3Backend<S> {
+    /// The debugger gave an answer out of step: nothing more can be trusted.
+    pub fn out_of_step(&self) -> bool {
+        self.gdb.is_out_of_step()
+    }
+}
+
 pub struct Rpcs3Backend<S: Read + Write> {
     gdb: GdbRemote<S>,
     /// The title id of the game the session started (for example

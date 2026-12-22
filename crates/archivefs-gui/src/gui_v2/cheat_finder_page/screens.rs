@@ -410,12 +410,25 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(if page.ps3.is_some() {
-                    "Starting the game in RPCS3. This takes up to a minute: the search can \
-                     begin once the game is running and its memory is in place."
+                    "Starting the game in RPCS3. This takes several minutes with a window: the \
+                     search can begin once the game is running and its memory is in place."
                 } else {
                     "Starting the game and checking that frames can be counted…"
                 });
             });
+            if page.ps3.is_some() {
+                ui.label(archivefs_core::cheat_finder::rpcs3_session::OFFLINE_NOTE);
+                // What the start is waiting for, with the time so far.
+                if let Some(status) = archivefs_core::cheat_finder::standalone::start_status() {
+                    ui.label(format!(
+                        "{} ({} s so far)",
+                        status.text,
+                        status.waited.as_secs()
+                    ));
+                }
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
             stop_link(ui, page, &mut click);
         }
         Screen::Setup => setup(ui, page, &mut click),
@@ -752,9 +765,10 @@ fn ps3_before(
     if ps3.update_installed {
         ui.label(archivefs_core::cheat_finder::rpcs3_session::UPDATE_NOTE);
     }
-    if ps3.first_window_start {
+    if ps3.long_start {
         ui.label(archivefs_core::cheat_finder::rpcs3_session::player::FIRST_START_NOTE);
     }
+    ui.label(archivefs_core::cheat_finder::rpcs3_session::OFFLINE_NOTE);
     ui.strong(super::ps3::SESSION_ONLY);
     ui.weak(
         "Values you find can be changed while the game runs, and are checked and read back. \

@@ -385,6 +385,8 @@ fn say(text: &str) {
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_stop_signal(sig: libc::c_int) {
+    // A start that is still waiting for the emulator ends now (an atomic store).
+    archivefs_core::cheat_finder::standalone::cancel_start();
     let _ = STOP_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
 }
 
@@ -616,23 +618,46 @@ pub fn run(args: Vec<String>) -> Outcome {
             if look.update_installed {
                 say(rpcs3_session::UPDATE_NOTE);
             }
-            if look.first_window_start && !standalone.test_silent {
+            if look.long_start && !standalone.test_silent {
                 say(rpcs3_session::player::FIRST_START_NOTE);
             }
         }
-        say("Starting RPCS3 with the game. This takes up to a minute.");
+        say(rpcs3_session::OFFLINE_NOTE);
+        say("Starting RPCS3 with the game.");
         say("Values found in PS3 games only last for this session.");
-        let run = rpcs3_session::player::start_for_player(
-            content,
-            parent,
-            &rpcs3_session::player::Rpcs3Start {
-                blind,
-                fresh: standalone.fresh,
-                test_graphics: standalone.test_display,
-                test_silent: standalone.test_silent,
-                title_id: None,
-            },
-        );
+        // While the start waits: what it waits for, said as it changes.
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let run = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut last = String::new();
+                while !started.load(Ordering::SeqCst) {
+                    if let Some(status) = archivefs_core::cheat_finder::standalone::start_status()
+                        && status.text != last
+                    {
+                        say(&format!(
+                            "{} ({} s so far)",
+                            status.text,
+                            status.waited.as_secs()
+                        ));
+                        last = status.text;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
+            let run = rpcs3_session::player::start_for_player(
+                content,
+                parent,
+                &rpcs3_session::player::Rpcs3Start {
+                    blind,
+                    fresh: standalone.fresh,
+                    test_graphics: standalone.test_display,
+                    test_silent: standalone.test_silent,
+                    title_id: None,
+                },
+            );
+            started.store(true, Ordering::SeqCst);
+            run
+        });
         return match run {
             Ok(mut run) => {
                 for note in run.session().emulator().notes().to_vec() {

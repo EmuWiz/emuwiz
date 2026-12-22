@@ -192,67 +192,25 @@ fn the_welcome_window_is_switched_off_in_the_sessions_own_profile_only() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-fn session_with_cache(name: &str, store: &Path) -> (Rpcs3Emulator, PathBuf) {
-    let scratch = tree(name);
-    let cache = shader_cache(&scratch);
-    std::fs::create_dir_all(cache.join("shaders")).unwrap();
-    std::fs::write(cache.join("shaders/a.bin"), b"compiled").unwrap();
-    let mut emulator = emulator(Output::AsPlayed);
-    emulator.shader_store = Some(store.to_path_buf());
-    (emulator, scratch)
-}
-
 #[test]
-fn shaders_are_taken_from_the_flatpaks_cache_path_once_rpcs3_has_ended() {
-    let store = tree("store-ok");
-    let (mut emulator, scratch) = session_with_cache("cache-ok", &store);
-    assert_eq!(emulator.after_exit(&scratch, true), Vec::<String>::new());
-    assert_eq!(
-        std::fs::read(store.join("NPEB00526/shaders/a.bin")).unwrap(),
-        b"compiled"
-    );
-    // A made-up path anywhere else is not looked at.
-    assert!(shader_cache(&scratch).ends_with("home/.var/app/net.rpcs3.RPCS3/cache/rpcs3/cache"));
-    std::fs::remove_dir_all(&scratch).unwrap();
-    std::fs::remove_dir_all(&store).unwrap();
-}
-
-#[test]
-fn shaders_are_not_kept_when_rpcs3_did_not_end_and_it_says_so() {
-    let store = tree("store-no");
-    let (mut emulator, scratch) = session_with_cache("cache-no", &store);
-    let said = emulator.after_exit(&scratch, false);
-    assert!(said[0].contains("did not end by itself"), "{said:?}");
-    assert!(!store.join("NPEB00526").exists());
-    std::fs::remove_dir_all(&scratch).unwrap();
-    std::fs::remove_dir_all(&store).unwrap();
-}
-
-#[test]
-fn a_missing_cache_and_a_failed_copy_are_both_said_in_words() {
-    let store = tree("store-fail");
-    let scratch = tree("cache-none");
-    let mut emulator = emulator(Output::AsPlayed);
-    emulator.shader_store = Some(store.clone());
-    let said = emulator.after_exit(&scratch, true);
-    assert!(said[0].contains("found no graphics shaders"), "{said:?}");
-    // The store's place is a file: the copy fails and the reason is told.
-    let (mut broken, scratch2) = session_with_cache("cache-fail", &store.join("blocked"));
-    std::fs::write(store.join("blocked"), b"a file").unwrap();
-    let said = broken.after_exit(&scratch2, true);
-    assert!(said[0].contains("could not be kept"), "{said:?}");
-    for d in [&scratch, &scratch2, &store] {
-        std::fs::remove_dir_all(d).unwrap();
-    }
-}
-
-#[test]
-fn a_session_without_a_window_keeps_nothing_and_says_nothing() {
-    let store = tree("store-silent");
-    let scratch = tree("cache-silent");
-    let mut emulator = emulator(Output::Silent);
-    emulator.shader_store = Some(store.clone());
-    assert!(emulator.after_exit(&scratch, true).is_empty());
-    std::fs::remove_dir_all(&scratch).unwrap();
-    std::fs::remove_dir_all(&store).unwrap();
+fn only_this_games_licences_are_copied_and_none_found_is_said() {
+    let root = tree("licences");
+    let exdata = root.join("exdata");
+    std::fs::create_dir_all(&exdata).unwrap();
+    std::fs::write(exdata.join("EP0001-NPEB00526_00-AAAA.rap"), b"mine").unwrap();
+    std::fs::write(exdata.join("EP0002-NPEH00050_00-BBBB.rap"), b"other").unwrap();
+    let mut e = emulator(Output::Silent);
+    e.files.exdata = Some(exdata.clone());
+    let into = root.join("session/exdata");
+    std::fs::create_dir_all(&into).unwrap();
+    assert_eq!(e.bring_licences(&into).unwrap(), 1);
+    assert!(into.join("EP0001-NPEB00526_00-AAAA.rap").exists());
+    assert!(!into.join("EP0002-NPEH00050_00-BBBB.rap").exists());
+    // None for this game: nothing copied, and the count says so.
+    std::fs::remove_file(exdata.join("EP0001-NPEB00526_00-AAAA.rap")).unwrap();
+    let empty_into = root.join("session/exdata2");
+    std::fs::create_dir_all(&empty_into).unwrap();
+    assert_eq!(e.bring_licences(&empty_into).unwrap(), 0);
+    assert!(NO_LICENCE.contains("no licence file for this game"));
+    std::fs::remove_dir_all(&root).unwrap();
 }

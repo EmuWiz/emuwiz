@@ -23,6 +23,8 @@ use std::fs::File;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use archivefs_memscan::MemoryBackend;
@@ -41,6 +43,41 @@ pub const QUIT_WAIT: Duration = Duration::from_secs(5);
 /// How long a told-to-stop child may take before it is killed.
 pub const TERM_WAIT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(50);
+
+/// Set by Stop, closing the app and Ctrl+C while a start is going on: the
+/// start then ends at once and clears its folder. One session starts at a time.
+static START_CANCEL: AtomicBool = AtomicBool::new(false);
+static START_STATUS: Mutex<Option<StartStatus>> = Mutex::new(None);
+
+/// What a start that has not finished is waiting for, and for how long.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartStatus {
+    pub text: String,
+    pub waited: Duration,
+}
+
+/// Asks the start that is going on to end now. Safe in a signal handler.
+pub fn cancel_start() {
+    START_CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// The start's latest "not yet", for the page and the command line.
+pub fn start_status() -> Option<StartStatus> {
+    START_STATUS.lock().ok().and_then(|s| s.clone())
+}
+
+fn set_start_status(slot: &Mutex<Option<StartStatus>>, status: Option<StartStatus>) {
+    if let Ok(mut slot) = slot.lock() {
+        *slot = status;
+    }
+}
+
+/// Where a start listens for Stop and says what it waits for. The program's
+/// own start uses the two statics above; tests use their own.
+pub(crate) struct StartControl<'a> {
+    pub cancel: &'a AtomicBool,
+    pub status: &'a Mutex<Option<StartStatus>>,
+}
 
 /// How to start the emulator. Built by [`StandaloneEmulator::prepare`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +283,12 @@ pub trait StandaloneEmulator {
     /// succeeds or `deadline` passes. Must verify the running game before
     /// returning a backend. An `Err` means "not ready yet".
     fn connect(&mut self, scratch: &Path, deadline: Instant) -> Result<Self::Backend, String>;
+
+    /// After a failed `connect`: the emulator can never become ready, so the
+    /// start ends now, with this reason, instead of at the deadline.
+    fn gave_up(&self) -> Option<String> {
+        None
+    }
 
     /// The saves this session played on, each with the player's original
     /// it was copied from: what "keep the progress made in this session"
@@ -555,12 +598,36 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
     /// `content` and connects. On any failure the child is stopped and the
     /// scratch folder discarded before the error is returned.
     pub fn start(
+        emulator: E,
+        parent: &Path,
+        content: &Path,
+        saves: SaveChoice,
+        environment: &Environment,
+        waits: Waits,
+    ) -> Result<Self, String> {
+        let control = StartControl {
+            cancel: &START_CANCEL,
+            status: &START_STATUS,
+        };
+        Self::start_controlled(
+            emulator,
+            parent,
+            content,
+            saves,
+            environment,
+            waits,
+            &control,
+        )
+    }
+
+    pub(crate) fn start_controlled(
         mut emulator: E,
         parent: &Path,
         content: &Path,
         saves: SaveChoice,
         environment: &Environment,
         waits: Waits,
+        control: &StartControl<'_>,
     ) -> Result<Self, String> {
         let scratch = ScratchFolder::create(parent)?;
         let root = scratch.scratch();
@@ -624,28 +691,61 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
                 );
             }
         };
-        let deadline = Instant::now() + waits.connect;
+        let began = Instant::now();
+        let deadline = began + waits.connect;
+        let ended = |scratch: ScratchFolder, child: OwnChild, why: String| {
+            drop(child);
+            set_start_status(control.status, None);
+            control.cancel.store(false, Ordering::SeqCst);
+            scratch.discard();
+            Err(why)
+        };
         let backend = loop {
+            if control.cancel.load(Ordering::SeqCst) {
+                return ended(scratch, child, "The start was stopped.".into());
+            }
             if let Ok(Some(status)) = child.child.try_wait() {
                 let said = last_output(&root);
-                return fail(
+                return ended(
                     scratch,
+                    child,
                     format!("the emulator closed by itself ({status}).{said}"),
                 );
             }
             match emulator.connect(&root, deadline) {
                 Ok(backend) => break backend,
                 Err(why) if Instant::now() >= deadline => {
-                    drop(child);
                     let said = last_output(&root);
-                    return fail(
+                    return ended(
                         scratch,
+                        child,
                         format!("the emulator did not become ready: {why}.{said}"),
                     );
                 }
-                Err(_) => std::thread::sleep(POLL * 4),
+                Err(why) => {
+                    if let Some(reason) = emulator.gave_up() {
+                        let said = last_output(&root);
+                        return ended(scratch, child, format!("{reason} ({why}).{said}"));
+                    }
+                    set_start_status(
+                        control.status,
+                        Some(StartStatus {
+                            text: why,
+                            waited: began.elapsed(),
+                        }),
+                    );
+                    // In short steps, so Stop is heard within a moment.
+                    for _ in 0..4 {
+                        if control.cancel.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(POLL);
+                    }
+                }
             }
         };
+        set_start_status(control.status, None);
+        control.cancel.store(false, Ordering::SeqCst);
         Ok(Self {
             emulator,
             backend,

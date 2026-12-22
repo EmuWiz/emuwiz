@@ -156,6 +156,8 @@ impl ModsPageState {
     /// Returns the line it logged (`None` when there was no session).
     pub(super) fn shutdown_finder(&mut self) -> Option<String> {
         let finder = self.finder.take()?;
+        // A start that is still waiting for the emulator ends now.
+        archivefs_core::cheat_finder::standalone::cancel_start();
         if finder.ended() {
             let text = "cheat finder: its session had already closed before EmuWiz exited";
             log::info!("{text}");

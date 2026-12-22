@@ -61,6 +61,10 @@ const DEBUGGER: &str = "gdb.sock";
 pub const SOCKET_PATH_MAX: usize = 107;
 /// After this long without a game (with a window), the player is told RPCS3
 /// may be asking a question in its window. EmuWiz cannot see that window.
+/// Said when no licence file for the game is in the player's RPCS3.
+const NO_LICENCE: &str = "EmuWiz found no licence file for this game in your RPCS3. A downloaded game cannot start without one; a game from a disc does not need it.";
+/// Every session is offline: the emulator is started without network access.
+pub const OFFLINE_NOTE: &str = "This session is offline.";
 const QUESTION_AFTER: Duration = Duration::from_secs(10);
 /// The longest RPCS3 may take over one answer, in either direction. A look,
 /// change or read is several answers; none waits longer than this for one.
@@ -166,9 +170,6 @@ pub struct Rpcs3Emulator {
     pub output: Output,
     /// The connection, made once and kept while the game starts.
     pending: Option<Rpcs3Backend<UnixStream>>,
-    /// EmuWiz's own folder of kept shader copies, one folder per game. `None`:
-    /// shaders are not kept. Never the player's own RPCS3 cache.
-    pub shader_store: Option<PathBuf>,
     /// When the first "still starting" answer was given.
     waiting_since: Option<Instant>,
     notes: Vec<String>,
@@ -182,7 +183,6 @@ impl Rpcs3Emulator {
             title_id: title_id.to_string(),
             output,
             pending: None,
-            shader_store: None,
             waiting_since: None,
             notes: vec![FRAME_NOTE.to_string(), NO_KEEPING.to_string()],
         }
@@ -285,50 +285,7 @@ fn write_gui_settings(config: &Path) -> Result<(), String> {
     .map_err(|e| format!("{}: {e}", gui.display()))
 }
 
-/// Where RPCS3 keeps its compiled shaders inside the session.
-fn shader_cache(scratch: &Path) -> PathBuf {
-    scratch
-        .join("home/.var/app")
-        .join(APP_ID)
-        .join("cache/rpcs3/cache")
-}
-
 impl Rpcs3Emulator {
-    /// EmuWiz's kept shaders for this game, for a session with a window.
-    fn shader_dir(&self) -> Option<PathBuf> {
-        if self.output == Output::Silent || !plain_title(&self.title_id) {
-            return None;
-        }
-        self.shader_store.as_ref().map(|s| s.join(&self.title_id))
-    }
-
-    /// Takes the session's compiled shaders into EmuWiz's own copy, once
-    /// RPCS3 has really ended on its own. Says in words why it did not.
-    fn keep_shaders(&self, scratch: &Path, ended: bool) -> Vec<String> {
-        let Some(store) = self.shader_dir() else {
-            return Vec::new();
-        };
-        let cache = shader_cache(scratch);
-        if std::fs::symlink_metadata(&cache).is_err() {
-            return vec![format!(
-                "EmuWiz found no graphics shaders to keep ({} does not exist).",
-                cache.display()
-            )];
-        }
-        if !ended {
-            return vec![
-                "RPCS3's graphics shaders were not kept: RPCS3 did not end by itself, so its files may be incomplete."
-                    .into(),
-            ];
-        }
-        match shaders::keep_from(&cache, &store) {
-            Ok(()) => Vec::new(),
-            Err(why) => vec![format!(
-                "RPCS3's graphics shaders could not be kept: {why}."
-            )],
-        }
-    }
-
     /// The folder RPCS3 reads its settings from, inside scratch.
     fn config_dir(&self, app: &FlatpakApp, scratch: &Path) -> PathBuf {
         app.app_data(scratch).join("config").join("rpcs3")
@@ -396,18 +353,21 @@ impl Rpcs3Emulator {
 
     /// The small licence files the player's RPCS3 holds, copied into the
     /// session's own profile.
-    fn bring_licences(&self, into: &Path) -> Result<(), String> {
+    fn bring_licences(&self, into: &Path) -> Result<usize, String> {
         let Some(exdata) = &self.files.exdata else {
-            return Ok(());
+            return Ok(0);
         };
         let Ok(entries) = std::fs::read_dir(exdata) else {
-            return Ok(());
+            return Ok(0);
         };
         let mut copied = 0usize;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(text) = name.to_str() else { continue };
-            if !text.ends_with(".rap") || text.contains(['/', '\\']) {
+            if !text.ends_with(".rap")
+                || text.contains(['/', '\\'])
+                || !text.contains(self.title_id.as_str())
+            {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
@@ -422,7 +382,7 @@ impl Rpcs3Emulator {
             super::standalone::bring_copy(&entry.path(), into, text)?;
             copied += 1;
         }
-        Ok(())
+        Ok(copied)
     }
 }
 
@@ -486,7 +446,9 @@ impl StandaloneEmulator for Rpcs3Emulator {
             .recursive(true)
             .create(&exdata)
             .map_err(|e| format!("{}: {e}", exdata.display()))?;
-        self.bring_licences(&exdata)?;
+        if self.bring_licences(&exdata)? == 0 {
+            self.notes.push(NO_LICENCE.to_string());
+        }
         if saves == SaveChoice::PlayersCopies {
             self.bring_saves(&config.join("dev_hdd0/home/00000001/savedata"))?;
         } else {
@@ -496,13 +458,6 @@ impl StandaloneEmulator for Rpcs3Emulator {
             self.notes.push(UPDATE_NOTE.to_string());
         }
         write_gui_settings(&config)?;
-        if let Some(store) = self.shader_dir() {
-            // A failed copy only means the shaders are compiled again.
-            if shaders::bring_in(&store, &shader_cache(scratch)).unwrap_or(false) {
-                self.notes
-                    .push("RPCS3's graphics shaders from an earlier session are reused.".into());
-            }
-        }
         let settings = self.settings(&socket)?;
         std::fs::write(config.join("config.yml"), settings)
             .map_err(|e| format!("{}: {e}", config.join("config.yml").display()))?;
@@ -541,13 +496,16 @@ impl StandaloneEmulator for Rpcs3Emulator {
                 .waiting_since
                 .get_or_insert_with(Instant::now)
                 .elapsed();
-            return Err(if waited >= QUESTION_AFTER {
-                "the game is still starting. RPCS3 may be showing a question in its window: \
-                 answer it there"
-                    .into()
-            } else {
-                "the game is still starting".into()
-            });
+            return Err(
+                if waited >= QUESTION_AFTER && self.output != Output::Silent {
+                    "the game is still starting. RPCS3 may be asking a question in its window (for \
+                 example about an unofficial Flatpak build): answer it there, it is yours to \
+                 answer"
+                        .into()
+                } else {
+                    "the game is still starting".into()
+                },
+            );
         }
         let backend = self.pending.take().ok_or("no connection")?;
         Ok(Rpcs3Work::new(
@@ -563,8 +521,13 @@ impl StandaloneEmulator for Rpcs3Emulator {
         Ok(())
     }
 
-    fn after_exit(&mut self, scratch: &Path, ended: bool) -> Vec<String> {
-        self.keep_shaders(scratch, ended)
+    /// Once the debugger has given an answer out of step, RPCS3 cannot be
+    /// used any more: waiting longer only wastes the player's time.
+    fn gave_up(&self) -> Option<String> {
+        self.pending.as_ref().filter(|b| b.out_of_step()).map(|_| {
+            "RPCS3's debugger gave an answer EmuWiz cannot trust, so this session cannot go on"
+                .to_string()
+        })
     }
 
     fn quits_when_asked_to_terminate(&self) -> Option<&'static str> {
@@ -572,6 +535,5 @@ impl StandaloneEmulator for Rpcs3Emulator {
     }
 }
 
-pub mod shaders;
 #[cfg(test)]
 mod tests;
