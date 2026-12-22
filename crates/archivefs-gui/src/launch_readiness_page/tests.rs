@@ -3681,7 +3681,7 @@ fn pcsx2_binding_and_bios_readiness_drift_have_honest_gamer_facing_messages() {
 
 // --- multi-disc: Preview and Launch use the same decision ---------------------
 
-mod multidisc {
+pub(crate) mod multidisc {
     use super::*;
     use crate::multidisc_launch_view::tests::{temp_root, verified_set};
     use archivefs_core::emulator_environment::retroarch::{
@@ -3690,7 +3690,7 @@ mod multidisc {
     };
     use archivefs_core::emulator_environment::{EncodedPath, FsProbe};
 
-    pub(super) fn environment(extensions: &[&str]) -> RetroArchEnvironmentReport {
+    pub(crate) fn environment(extensions: &[&str]) -> RetroArchEnvironmentReport {
         RetroArchEnvironmentReport {
             format_version: 1,
             profiles: vec![RetroArchProfile {

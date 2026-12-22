@@ -101,7 +101,7 @@ fn cheats_mods_page_routes_retroarch_to_shared_preview_without_stale_wording() {
         "Available cheats",
         source_name.as_str(),
         "Ready",
-        "Shared preview",
+        "Add to your RetroArch cheats",
         // "Controlled apply available after eligible preview" now lives
         // behind the collapsed "Workflow diagnostics" section - covered
         // separately by `cheats_mods_page_renders_the_new_hierarchy_headings`.

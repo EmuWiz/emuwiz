@@ -985,3 +985,98 @@ fn refused_revalidation_leaves_an_applying_transaction_alone() {
         Some(crate::cheats_mods::ARCADE_TARGET_CHANGED)
     );
 }
+
+/// A PlayStation game whose RetroArch has one core and this cheat folder.
+fn app_with_core_and_cheats(cheats: &std::path::Path) -> ArchiveFsApp {
+    let mut app = app_with_game("/roms/ff7.chd", "PSX");
+    let mut profile = crate::tests::cheat_profile("native-user", true);
+    profile.cheat_destination_root = Some(EncodedPath::from_path(cheats));
+    let mut discovery = crate::tests::cheat_discovery(vec![profile]);
+    discovery.environment = crate::launch_readiness_page::tests::multidisc::environment(&["chd"]);
+    app.emulator_readiness.retroarch_profiles = RetroArchProfilesState::Ready(discovery);
+    app
+}
+
+/// Cheats & Mods, from the chosen cheats to the file: the player's own cheat
+/// stays and the folder is the one the core names, not the core's file name.
+#[test]
+fn cheats_and_mods_adds_to_the_players_own_retroarch_cheats() {
+    let dir = tempfile::tempdir().unwrap();
+    let cheats = dir.path().join("cheats");
+    let file = cheats.join("Beetle PSX HW/ff7.cht");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mine = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"CC\"\n\
+                cheat0_enable = true\n";
+    std::fs::write(&file, mine).unwrap();
+    let mut app = app_with_core_and_cheats(&cheats);
+    app.cheat_emulator_selections.insert(
+        PathBuf::from("/roms/ff7.chd"),
+        CheatRouteTarget::retroarch(Some("mednafen_psx_hw")),
+    );
+    assert!(app.prepare_cheats_mods_workspace(PathBuf::from("/roms/ff7.chd")));
+    crate::tests::workflow_at_cheat_selection_stage(&mut app);
+    let workflow = app.cheat_workflow.as_mut().unwrap();
+    workflow.selected_profile_id = Some("native-user".into());
+    workflow.add_to_retroarch.test_place = Some(crate::cheats_mods::add_to_retroarch::Place {
+        data_dir: dir.path().join("data"),
+        own_name: |core| {
+            assert!(core.ends_with("mednafen_psx_hw_libretro.so"));
+            Ok("Beetle PSX HW".into())
+        },
+        idle: |_| Ok(()),
+    });
+    let ctx = egui::Context::default();
+    app.start_generated_cheat_preview(ctx.clone());
+    let add = &mut app.cheat_workflow.as_mut().unwrap().add_to_retroarch;
+    add.settle();
+    assert!(add.is_ready(), "{:?}", add.said());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+    app.start_cheat_apply(ctx);
+    let add = &mut app.cheat_workflow.as_mut().unwrap().add_to_retroarch;
+    add.settle();
+    assert!(add.is_added(), "{:?}", add.said());
+    let both = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        both.contains("\"Mine\"") && both.contains("\"AA\"") && !both.contains("\"BB\""),
+        "{both}"
+    );
+    assert!(!cheats.join("mednafen_psx_hw").exists());
+}
+
+/// Opened before RetroArch was looked at, the page had no cores to offer and
+/// stayed that way after the scan had found them.
+#[test]
+fn the_page_offers_the_cores_once_retroarch_has_been_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = PathBuf::from("/roms/ff7.chd");
+    let mut app = app_with_core_and_cheats(dir.path());
+    let found = std::mem::replace(
+        &mut app.emulator_readiness.retroarch_profiles,
+        RetroArchProfilesState::NotScanned,
+    );
+    app.cheat_emulator_selections
+        .insert(path.clone(), CheatRouteTarget::retroarch(None));
+    assert!(app.prepare_cheats_mods_workspace(path));
+    assert_eq!(routed_target(&app), Some(CheatRouteTarget::retroarch(None)));
+    let RetroArchProfilesState::Ready(mut discovery) = found else {
+        unreachable!()
+    };
+    let cores = &mut discovery.environment.profiles[0].cores;
+    let mut other = cores[0].clone();
+    other.core_stem = "pcsx_rearmed".into();
+    cores.push(other);
+    app.emulator_readiness.retroarch_profiles = RetroArchProfilesState::Ready(discovery);
+    let ctx = egui::Context::default();
+    let refreshed = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.refresh_cheat_workflow_after_target_change(&ctx)
+    });
+    assert!(refreshed);
+    let workflow = app.cheat_workflow.as_ref().unwrap();
+    let offered = &workflow.routing.decision.route().unwrap().alternatives;
+    assert!(
+        offered.contains(&CheatRouteTarget::retroarch(Some("pcsx_rearmed"))),
+        "{offered:?}"
+    );
+    assert!(!app.refresh_cheat_workflow_after_target_change(&ctx));
+}

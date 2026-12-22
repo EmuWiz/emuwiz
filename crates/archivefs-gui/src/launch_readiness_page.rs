@@ -8831,7 +8831,7 @@ fn linked_or_plain_content_identity(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Game Details uses the exact same candidates and discovery as Launch. No
 /// additional resolver or readiness mutation is involved.

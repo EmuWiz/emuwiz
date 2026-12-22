@@ -292,14 +292,32 @@ pub fn core_own_name(
     // Packages link one core file to another; the probe takes no links.
     let real = std::fs::canonicalize(core_file)
         .map_err(|e| format!("RetroArch's {shown} could not be read: {e}"))?;
-    crate::launch::libretro_probe::probe_core_library_name(&real, probe)
+    // Asked once for each core file as it is on disk; a failure is asked again.
+    type Asked = std::collections::HashMap<(PathBuf, u64, i64, i64, u64), String>;
+    static ASKED: std::sync::LazyLock<std::sync::Mutex<Asked>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = std::fs::metadata(&real).ok().map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        (real.clone(), m.ino(), m.ctime(), m.ctime_nsec(), m.len())
+    });
+    let known = key
+        .as_ref()
+        .and_then(|key| ASKED.lock().ok()?.get(key).cloned());
+    if let Some(name) = known {
+        return Ok(name);
+    }
+    let name = crate::launch::libretro_probe::probe_core_library_name(&real, probe)
         .map(|found| found.library_name)
         .map_err(|e| {
             format!(
                 "EmuWiz could not ask RetroArch's {shown} which cheat folder it uses, so nothing \
                  was changed ({e:?})."
             )
-        })
+        })?;
+    if let (Some(key), Ok(mut asked)) = (key, ASKED.lock()) {
+        asked.insert(key, name.clone());
+    }
+    Ok(name)
 }
 
 /// Refuses a core that does not read `folder`.

@@ -3709,10 +3709,11 @@ fn shared_preview_only_renders_for_the_retroarch_adapter_and_after_profile_selec
             );
         });
     });
-    assert!(rendered_text_contains(&output, "Shared preview"));
+    let heading = "Add to your RetroArch cheats";
+    assert!(rendered_text_contains(&output, heading));
     let profile_step_position =
         find_exact_text_center(&output, "Stage 1 · Archive and RetroArch profile");
-    let preview_position = find_exact_text_center(&output, "Shared preview");
+    let preview_position = find_exact_text_center(&output, heading);
     if let (Some(profile_pos), Some(preview_pos)) = (profile_step_position, preview_position) {
         assert!(
             profile_pos.y < preview_pos.y,
@@ -3749,7 +3750,8 @@ fn shared_preview_only_renders_for_the_retroarch_adapter_and_after_profile_selec
             });
         });
         assert!(
-            !rendered_text_contains(&output, "Shared preview"),
+            !rendered_text_contains(&output, "Shared preview")
+                && !rendered_text_contains(&output, heading),
             "{adapter:?} has no shared preview pipeline and must not render its section"
         );
         assert!(

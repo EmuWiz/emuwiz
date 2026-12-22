@@ -359,7 +359,7 @@ impl AddToRetroArch {
         }
     }
 
-    #[cfg(test)]
+    /// Written, with its Undo still shown.
     pub(crate) fn is_added(&self) -> bool {
         matches!(self.step, Step::Added(..))
     }

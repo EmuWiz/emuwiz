@@ -1519,10 +1519,7 @@ impl UserCheatImportPageState {
     }
 
     /// The install action for exactly one matched RetroArch `.cht`
-    /// candidate. Everything downstream of the click - discovery, matching,
-    /// preview, apply, and undo - is the same, unmodified `cheat_journey`
-    /// pipeline the trusted-catalogue flow already uses; this only supplies
-    /// the one file the user picked and the already-bound game identity.
+    /// candidate: the same add, preview and Undo the trusted catalogue uses.
     fn show_install_action(
         &mut self,
         ui: &mut egui::Ui,
@@ -1530,7 +1527,7 @@ impl UserCheatImportPageState {
         local_install_context: Option<&LocalCheatInstallContext>,
     ) {
         let Some(install_context) = local_install_context else {
-            ui.label("Select a game in Cheats & Mods to install this file.");
+            ui.label(no_target_text(candidate.match_state, "a game"));
             return;
         };
         let Some(destination) = install_context.destination.as_ref() else {
@@ -1625,7 +1622,7 @@ impl UserCheatImportPageState {
         local_pcsx2_install_context: Option<&LocalPcsx2InstallContext>,
     ) {
         let Some(install_context) = local_pcsx2_install_context else {
-            ui.label("Select a PCSX2 game in Cheats & Mods to install this file.");
+            ui.label(no_target_text(candidate.match_state, "a PCSX2 game"));
             return;
         };
         let Some(profile) = install_context.profile.as_ref() else {
@@ -3405,6 +3402,19 @@ fn format_diagnostic(diagnostic: &UserCheatDiagnostic) -> String {
     format!("{}: {}", diagnostic.path.display(), diagnostic.message)
 }
 
+/// Why a file has no install button: no game chosen, or not surely its game.
+fn no_target_text(state: UserCheatMatchState, game: &str) -> String {
+    match state {
+        UserCheatMatchState::Exact | UserCheatMatchState::Strong => {
+            format!("Select {game} in Cheats & Mods to install this file.")
+        }
+        _ => "EmuWiz is not sure enough which game this file is for, so it cannot add it from \
+              here. If you know it is right, give the file exactly the game's name, put it in a \
+              folder named after its system (for example GameGear), and add it again."
+            .to_string(),
+    }
+}
+
 fn local_apply_failure_message(result: &SharedApplyResult) -> String {
     let mut message = format!("Apply did not fully succeed: {:?}", result.journal.status);
     crate::shared_apply_warnings::append(&mut message, result);
@@ -4085,6 +4095,16 @@ mod tests {
         );
         assert!(match_explanation(UserCheatMatchState::Unsupported).contains("not supported"));
         assert!(match_explanation(UserCheatMatchState::NoMatch).contains("No matching game"));
+    }
+
+    #[test]
+    fn an_unsure_match_does_not_ask_for_a_game_that_is_selected() {
+        let unsure = no_target_text(UserCheatMatchState::Possible, "a game");
+        assert!(
+            unsure.contains("not sure enough") && !unsure.contains("Select"),
+            "{unsure}"
+        );
+        assert!(no_target_text(UserCheatMatchState::Strong, "a game").starts_with("Select a game"));
     }
 
     #[test]

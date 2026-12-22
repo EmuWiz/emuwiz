@@ -1988,6 +1988,17 @@ pub(crate) fn show_cheats_mods_page(
                 }
                 ui.add_space(theme::SECTION_GAP);
                 if workflow.source_mode == CheatSourceMode::ArchiveFsTrustedCatalogue {
+                    widgets::section_header(
+                        ui,
+                        "Add to your RetroArch cheats",
+                        Some("The cheats you already have are kept."),
+                    );
+                    if workflow.add_to_retroarch.is_idle() {
+                        ui.label(
+                            "Choose a cheat file and the cheats you want above. You see the \
+                             change before anything is written.",
+                        );
+                    }
                     let target = workflow.candidate_selection.as_ref().and_then(|selection| {
                         retroarch_target(workflow, profiles, &selection.candidate.display_name)
                     });

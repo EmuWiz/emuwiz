@@ -123,6 +123,18 @@ fn a_cheat_for_one_core_is_refused_when_its_file_is_really_another() {
         "{why}"
     );
     assert!(core_own_name(&dir.path().join("gone.so"), &ask).is_err());
+    // An answer is remembered for the file it came from, not for its name.
+    struct Never;
+    impl ProbeLauncher for Never {
+        fn child(&self) -> io::Result<(PathBuf, Vec<String>, Vec<(String, String)>)> {
+            Err(io::Error::other("not to be asked again"))
+        }
+    }
+    assert_eq!(core_own_name(&linked, &Never).unwrap(), "Mesen");
+    fs::remove_file(&mesen).unwrap();
+    compile(dir.path(), "mesen_libretro.so", &core_source("Other"), &[]);
+    assert!(core_own_name(&linked, &Never).is_err());
+    assert_eq!(core_own_name(&linked, &ask).unwrap(), "Other");
 }
 
 #[test]
