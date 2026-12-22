@@ -211,7 +211,7 @@ fn review(
     if inspection.patch_sha256 != binding.patch_sha256 {
         return Err(refuse("patch changed during review"));
     }
-    // Canonical source size/checksum and format constraints; no patch execution.
+    // Canonical source size/checksum and format constraints.
     let patch_plan = build_standalone_patch_apply_plan_within(
         &inspection,
         component,
@@ -221,6 +221,17 @@ fn review(
         MAX_COMPONENT_BYTES,
     )
     .map_err(refuse)?;
+    // Told here, before anything is copied: a refusal later would leave a
+    // whole disc copy behind. The disc and the patch are checked to be these
+    // same ones again before the copy is patched. A patch that cannot be
+    // applied is refused there, as before.
+    if prepare_standalone_patch_output_within(&patch_plan, MAX_COMPONENT_BYTES)
+        .is_ok_and(|output| Content::bytes(&output.bytes) == *content)
+    {
+        return Err(refuse(
+            "This patch changes nothing; the disc may already be patched",
+        ));
+    }
     original.verify(&source, MAX_SOURCE_BYTES)?;
     let cue = manifest
         .source_descriptor
@@ -273,11 +284,6 @@ impl SaturnPatchPlan {
             return Err(refuse("patched component length changes optical layout"));
         }
         let content = Content::bytes(&output.bytes);
-        if content == *self.original.file(&self.target)? {
-            return Err(refuse(
-                "This patch changes nothing; the disc may already be patched",
-            ));
-        }
         fs::write(staging.join(&self.target), output.bytes)?;
         fs::rename(staging.join(&self.cue), staging.join(&self.output_cue))?;
         Ok(content)

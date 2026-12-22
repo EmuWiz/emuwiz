@@ -86,6 +86,7 @@ mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
 mod library_platforms;
 pub mod library_titles;
+mod new_folder;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
@@ -110,6 +111,7 @@ pub use installed_games::{
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
 pub use nested_scan::{NestedMountOutcome, NestedMountState};
+pub use new_folder::list_new_folder_at;
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
 pub use cue_revalidation::{CueDiscCatalogue, CueDiscRevalidation};

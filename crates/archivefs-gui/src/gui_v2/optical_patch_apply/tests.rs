@@ -862,10 +862,52 @@ fn put_copy(f: &Saturn, folder: &Path) -> PathBuf {
     copy
 }
 
-/// A copy put inside a game folder uses that game folder, also when that
-/// folder is a link: adding it again would list every game in it twice.
+/// A copy put inside a game folder is listed at once, so it can be opened and
+/// played, without adding that folder again: every game in it would be listed
+/// twice.
 #[test]
-fn a_folder_inside_a_game_folder_is_not_added_again() {
+fn a_copy_inside_a_game_folder_is_listed_without_adding_the_folder_again() {
+    let f = saturn();
+    let root = fs::canonicalize(f.temp.path()).unwrap();
+    let games = root.join("games");
+    fs::create_dir_all(games.join("Saturn")).unwrap();
+    fs::rename(&f.folder, games.join("Saturn/Game")).unwrap();
+    let f = Saturn {
+        folder: games.join("Saturn/Game"),
+        ..f
+    };
+    let (config, database) = library_of(&root.join("profile"), &[&games]);
+    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
+    let before = listed(&database);
+    assert_eq!(before.len(), 1);
+
+    let copy = put_copy(&f, &games.join("Saturn"));
+    assert_eq!(
+        place::update_library_at(&config, &database, &copy),
+        LibraryUpdate::Read
+    );
+    assert_eq!(game_folders(&config), [games.clone()]);
+    let now = listed(&database);
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert!(now.contains(&before[0]));
+    assert!(now.iter().any(|row| row.starts_with(&copy)));
+
+    // The next search finds the same games, once each.
+    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
+    assert_eq!(listed(&database), now);
+
+    // Undo: the row stays until that search, and the page says so.
+    fs::rename(&copy, root.join("kept")).unwrap();
+    assert_eq!(
+        place::update_library_at(&config, &database, &copy),
+        LibraryUpdate::Later
+    );
+    assert_eq!(game_folders(&config), [games]);
+}
+
+/// The same when the game folder is written as a link to it.
+#[test]
+fn a_game_folder_written_as_a_link_is_not_added_again() {
     let f = saturn();
     let root = fs::canonicalize(f.temp.path()).unwrap();
     let games = root.join("games");
@@ -873,24 +915,10 @@ fn a_folder_inside_a_game_folder_is_not_added_again() {
     let link = root.join("link");
     std::os::unix::fs::symlink(&games, &link).unwrap();
     let (config, database) = library_of(&root.join("profile"), &[&games]);
-    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
-    let before = listed(&database);
-    assert!(!before.is_empty());
-
-    assert_eq!(
-        place::update_library_at(&config, &database, &copy),
-        LibraryUpdate::Later
-    );
-    assert_eq!(game_folders(&config), [games.clone()]);
-    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
-    assert_eq!(listed(&database), before, "one row per game");
-
-    // The same when the game folder is written as a link to it.
+    let text = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace(games.to_str().unwrap(), link.to_str().unwrap()),
+        text.replace(games.to_str().unwrap(), link.to_str().unwrap()),
     )
     .unwrap();
     assert_eq!(game_folders(&config), [link.clone()]);
@@ -899,6 +927,31 @@ fn a_folder_inside_a_game_folder_is_not_added_again() {
         LibraryUpdate::Later
     );
     assert_eq!(game_folders(&config), [link]);
+}
+
+/// A switched-off game folder keeps its games listed: a folder inside it, or
+/// exactly it, is not added either, and the page says when the copy shows up.
+#[test]
+fn a_folder_in_a_switched_off_game_folder_is_not_added() {
+    let f = saturn();
+    let root = fs::canonicalize(f.temp.path()).unwrap();
+    let games = root.join("games");
+    let copy = put_copy(&f, &games.join("Saturn"));
+    let (config, database) = library_of(&root.join("profile"), &[&games]);
+    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
+    let before = listed(&database);
+    assert_eq!(before.len(), 1);
+    archivefs_core::set_source_folder_enabled_at(&config, &database, &games, false).unwrap();
+
+    let exact = put_copy(&f, &games);
+    for copy in [&copy, &exact] {
+        let update = place::update_library_at(&config, &database, copy);
+        assert_eq!(update, LibraryUpdate::SwitchedOff(games.clone()));
+        let said = library_note(Action::Publish, Some(&update)).unwrap();
+        assert!(said.contains("switched on"), "{said}");
+    }
+    assert_eq!(game_folders(&config), [games]);
+    assert_eq!(listed(&database), before, "one row per game");
 }
 
 /// "games2" is not inside "games", and only the system's folder is added, not
@@ -930,6 +983,21 @@ fn only_a_folder_new_to_the_library_is_added() {
     );
 }
 
+/// Undo of a copy the library never listed adds no game folder.
+#[test]
+fn undo_never_adds_a_game_folder() {
+    let f = saturn();
+    let root = fs::canonicalize(f.temp.path()).unwrap();
+    let games = root.join("games");
+    fs::create_dir_all(&games).unwrap();
+    fs::create_dir_all(root.join("other/Saturn")).unwrap();
+    let (config, database) = library_of(&root.join("profile"), &[&games]);
+    let gone = root.join("other/Saturn/Game - patched");
+    let update = place::update_library_at(&config, &database, &gone);
+    assert_eq!(library_note(Action::Undo, Some(&update)), None);
+    assert_eq!(game_folders(&config), [games]);
+}
+
 /// After EmuWiz was closed, copies in a folder chosen earlier are still found.
 #[test]
 fn a_folder_chosen_earlier_is_searched_after_a_restart() {
@@ -942,8 +1010,21 @@ fn a_folder_chosen_earlier_is_searched_after_a_restart() {
     };
     place.chosen = Some(chosen.clone());
     assert_eq!(place.prepare().unwrap(), chosen.join("Saturn"));
+    // A damaged, cut-off line hides neither what is before nor after it.
+    let file = archivefs_core::app_dirs::data_dir()
+        .unwrap()
+        .join("derived-patches/chosen-folders.txt");
+    let mut bytes = fs::read(&file).unwrap();
+    bytes.extend(b"\xff\xfe cut off");
+    fs::write(&file, bytes).unwrap();
+    let second = chosen.join("second");
+    place.chosen = Some(second.clone());
+    assert_eq!(place.prepare().unwrap(), second.join("Saturn"));
+    assert!(place.searched().contains(&chosen.join("Saturn")));
+    place.chosen = Some(chosen.clone());
     place.prepare().unwrap();
     place.chosen = None;
+    assert!(place.searched().contains(&second.join("Saturn")));
     let searched = place.searched();
     let found = searched.iter().filter(|at| **at == chosen.join("Saturn"));
     assert_eq!(found.count(), 1, "{searched:?}");

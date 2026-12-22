@@ -360,8 +360,15 @@ fn settle(
 
 fn not_added(folder: &Path) -> String {
     format!(
-        "The copy does not show up in your library: {} holds one of your game folders, and \
-         adding it would list those games twice. Choose another folder for the next copy.",
+        "The copy will not show up in your library: {} holds one of your game folders, and \
+         adding it would list those games twice. Choose another folder to see it there.",
+        folder.display()
+    )
+}
+
+fn switched_off(folder: &Path) -> String {
+    format!(
+        "The copy shows up in your library once the game folder {} is switched on.",
         folder.display()
     )
 }
@@ -377,8 +384,10 @@ fn library_note(action: Action, update: Option<&LibraryUpdate>) -> Option<String
         (LibraryUpdate::Later, Action::Publish) => {
             Some("The library lists it after your next Search for Games.".into())
         }
-        (LibraryUpdate::NotAdded(_), Action::Undo) => None,
+        // Never listed, so nothing is left behind.
+        (LibraryUpdate::NotAdded(_) | LibraryUpdate::SwitchedOff(_), Action::Undo) => None,
         (LibraryUpdate::NotAdded(folder), Action::Publish) => Some(not_added(folder)),
+        (LibraryUpdate::SwitchedOff(folder), Action::Publish) => Some(switched_off(folder)),
     }
 }
 
@@ -723,8 +732,9 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
             let mut result = apply(&reviewed);
             let made = result.as_ref().ok().map(|done| done.destination.as_path());
             let (found, update) = settle(&ctx, &place, made);
-            if let (Ok(done), Some(LibraryUpdate::NotAdded(folder))) = (&mut result, &update) {
-                let said = not_added(folder);
+            if let (Ok(done), Some(said)) =
+                (&mut result, library_note(Action::Publish, update.as_ref()))
+            {
                 done.note = Some(match done.note.take() {
                     Some(note) => format!("{note} {said}"),
                     None => said,

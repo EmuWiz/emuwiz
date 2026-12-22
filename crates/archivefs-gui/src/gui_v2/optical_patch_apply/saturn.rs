@@ -327,7 +327,10 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
         let (cue, patch, place) = (cue.to_owned(), PathBuf::from(patch), place.clone());
         let files = vec![cue.clone(), patch.clone()];
         start_review(&shared, ui.ctx(), files, move |cancel| {
-            review(&cue, &patch, disc, &place.prepare()?, cancel)
+            let home = place.prepare()?;
+            let mut reviewed = review(&cue, &patch, disc, &home, cancel)?;
+            reviewed.lines.extend(place.preview_note(&home));
+            Ok(reviewed)
         });
     }
     show_workflow(

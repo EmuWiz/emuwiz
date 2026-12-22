@@ -199,13 +199,14 @@ fn a_patch_that_changes_nothing_makes_no_copy() {
         patch_bytes("ips", &source, 30000, source[30000]),
     )
     .unwrap();
-    let plan = review_saturn_patch(
+    let error = review_saturn_patch(
         &initial.patch,
         &destination,
         &binding(&initial.manifest, &initial.patch),
     )
-    .unwrap();
-    let error = plan.prepare().err().unwrap().to_string();
+    .err()
+    .unwrap()
+    .to_string();
     assert!(error.contains("This patch changes nothing"), "{error}");
     assert!(!destination.exists());
     assert!(nothing_staged_beside(&destination));

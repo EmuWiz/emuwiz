@@ -271,12 +271,11 @@ if let Some(path) = crate::ui::picker::Dialog::new().of((descriptor, &inputs.ins
                 let place = place.clone();
                 let files = vec![descriptor.to_owned(), PathBuf::from(&replacement)];
                 start_review(&shared, ui.ctx(), files, move |_| {
-                    review(
-                        &source,
-                        &inside,
-                        &PathBuf::from(replacement),
-                        &place.prepare()?,
-                    )
+                    let home = place.prepare()?;
+                    let mut reviewed =
+                        review(&source, &inside, &PathBuf::from(replacement), &home)?;
+                    reviewed.lines.extend(place.preview_note(&home));
+                    Ok(reviewed)
                 });
             }
             drop(inputs);

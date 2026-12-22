@@ -2,6 +2,7 @@
 //! folders are only read. That folder (or another the person chose) is an
 //! ordinary game folder, so a finished copy appears in the library.
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use archivefs_core::source_availability::SourceProber;
@@ -125,6 +126,17 @@ impl Place {
             })
     }
 
+    /// For the Preview: why a copy in `home` will not show up in the library
+    /// by itself, if so. Changes nothing. Call on a worker.
+    pub(super) fn preview_note(&self, home: &Path) -> Option<String> {
+        self.system?;
+        match relation(&archivefs_core::default_config_path().ok()?, home)? {
+            Relation::Around(folder) => Some(super::not_added(&folder)),
+            Relation::SwitchedOff(folder) => Some(super::switched_off(&folder)),
+            Relation::Own(_) | Relation::Inside | Relation::New(_) => None,
+        }
+    }
+
     /// Every folder that may hold a copy of this disc: the one in use,
     /// EmuWiz's own, those chosen before, the game folders, and beside the
     /// game. One whose drive doesn't answer is left out. Call on a worker.
@@ -149,9 +161,9 @@ impl Place {
     }
 
     /// Brings the library up to date after `destination` appeared or went,
-    /// when that is quick: EmuWiz's own folder, or a folder new to the
-    /// library. A folder already inside a game folder is never added again:
-    /// its games would be listed twice. Call on a worker.
+    /// when that is quick. A folder already inside a game folder is never
+    /// added again (its games would be listed twice): only the new copy in it
+    /// is listed. Call on a worker.
     pub(super) fn update_library(&self, destination: &Path) -> LibraryUpdate {
         let (true, Ok(config), Ok(database)) = (
             self.system.is_some(),
@@ -173,6 +185,23 @@ pub(super) enum LibraryUpdate {
     Later,
     /// This folder holds one of the game folders, so it was not added.
     NotAdded(PathBuf),
+    /// The copy is in this game folder, which is switched off.
+    SwitchedOff(PathBuf),
+}
+
+/// How a folder for copies relates to the game folders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Relation {
+    /// EmuWiz's own folder, already a game folder: small enough to search.
+    Own(PathBuf),
+    /// Inside a game folder that is switched on.
+    Inside,
+    /// Inside (or exactly) this game folder, which is switched off.
+    SwitchedOff(PathBuf),
+    /// This folder is no game folder but holds one.
+    Around(PathBuf),
+    /// This folder is new to the library.
+    New(PathBuf),
 }
 
 /// `path` with every link resolved, unless its drive doesn't answer.
@@ -185,31 +214,68 @@ fn real(prober: &SourceProber, path: &Path) -> Option<PathBuf> {
         .flatten()
 }
 
-pub(super) fn update_library_at(
-    config: &Path,
-    database: &Path,
-    destination: &Path,
-) -> LibraryUpdate {
-    let (Some(home), Ok(sources)) = (
-        destination.parent(),
-        archivefs_core::load_source_folder_configs_from(config),
-    ) else {
-        return LibraryUpdate::Later;
+/// Changes nothing. Switched-off game folders count too: their games stay
+/// listed, so adding a folder inside one would list those games twice.
+pub(super) fn relation(config: &Path, home: &Path) -> Option<Relation> {
+    let sources = if config.exists() {
+        archivefs_core::load_source_folder_configs_from(config).ok()?
+    } else {
+        Vec::new()
     };
     let prober = SourceProber::live();
     // Each game folder as it is written and as it really is.
-    let sources: Vec<(PathBuf, Option<PathBuf>)> = sources
+    let sources: Vec<_> = sources
         .into_iter()
-        .filter(|source| source.enabled)
         .map(|source| {
             let real = real(&prober, &source.path);
-            (source.path, real)
+            (source, real)
         })
         .collect();
     let own = own_root()
         .ok()
         .and_then(|root| std::fs::canonicalize(root).ok())
         .filter(|root| home.starts_with(root));
+    // The innermost game folder around it decides, as in a search.
+    let around = sources
+        .iter()
+        .filter_map(|(source, real)| {
+            [Some(&source.path), real.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|folder| home.starts_with(folder))
+                .map(|folder| folder.components().count())
+                .max()
+                .map(|depth| (depth, source, real))
+        })
+        .max_by_key(|(depth, ..)| *depth);
+    if let Some((_, source, real)) = around {
+        return Some(if !source.enabled {
+            Relation::SwitchedOff(source.path.clone())
+        } else if own.is_some() && *real == own {
+            Relation::Own(source.path.clone())
+        } else {
+            Relation::Inside
+        });
+    }
+    let new = own.as_deref().unwrap_or(home);
+    let holds_one = sources.iter().any(|(source, real)| {
+        source.path.starts_with(new) || real.as_ref().is_some_and(|real| real.starts_with(new))
+    });
+    Some(if holds_one {
+        Relation::Around(new.to_owned())
+    } else {
+        Relation::New(new.to_owned())
+    })
+}
+
+pub(super) fn update_library_at(
+    config: &Path,
+    database: &Path,
+    destination: &Path,
+) -> LibraryUpdate {
+    let Some(relation) = destination.parent().and_then(|home| relation(config, home)) else {
+        return LibraryUpdate::Later;
+    };
     let scan = |folder: &Path| match archivefs_core::scan_source_folder_at(
         config,
         database,
@@ -219,31 +285,26 @@ pub(super) fn update_library_at(
         Ok(_) => LibraryUpdate::Read,
         Err(_) => LibraryUpdate::Later,
     };
-    if let Some((path, _)) = sources
-        .iter()
-        .find(|(_, real)| real.is_some() && *real == own)
-    {
-        return scan(path);
-    }
-    let either = |source: &(PathBuf, Option<PathBuf>), test: &dyn Fn(&Path) -> bool| {
-        test(&source.0) || source.1.as_deref().is_some_and(test)
-    };
-    if sources
-        .iter()
-        .any(|source| either(source, &|folder| home.starts_with(folder)))
-    {
-        return LibraryUpdate::Later;
-    }
-    let new = own.as_deref().unwrap_or(home);
-    if sources
-        .iter()
-        .any(|source| either(source, &|folder| folder.starts_with(new)))
-    {
-        return LibraryUpdate::NotAdded(new.to_owned());
-    }
-    match archivefs_core::add_source_folder_at(config, database, new) {
-        Ok(added) => scan(&added.path),
-        Err(_) => LibraryUpdate::Later,
+    match relation {
+        Relation::Own(folder) => scan(&folder),
+        // Only the copy's own folder is read, and only once it is there: the
+        // game folder around it may be large.
+        Relation::Inside => {
+            match archivefs_core::list_new_folder_at(config, database, destination) {
+                Ok(_) => LibraryUpdate::Read,
+                Err(_) => LibraryUpdate::Later,
+            }
+        }
+        Relation::SwitchedOff(folder) => LibraryUpdate::SwitchedOff(folder),
+        Relation::Around(folder) => LibraryUpdate::NotAdded(folder),
+        // Undo never adds a game folder: there is no copy to list.
+        Relation::New(folder) if !destination.is_dir() => LibraryUpdate::NotAdded(folder),
+        Relation::New(folder) => {
+            match archivefs_core::add_source_folder_at(config, database, &folder) {
+                Ok(added) => scan(&added.path),
+                Err(_) => LibraryUpdate::Later,
+            }
+        }
     }
 }
 
@@ -258,35 +319,44 @@ fn remembered_file() -> Result<PathBuf, String> {
 const MAX_REMEMBERED: usize = 64;
 
 fn remembered() -> Vec<PathBuf> {
-    let text = remembered_file()
+    let bytes = remembered_file()
         .ok()
-        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|file| std::fs::read(file).ok())
         .unwrap_or_default();
-    text.lines()
+    // Line by line, so a damaged line never hides the others.
+    bytes
+        .split(|byte| *byte == b'\n')
         .rev()
-        .filter(|line| !line.is_empty())
+        .map(|line| PathBuf::from(std::ffi::OsStr::from_bytes(line)))
+        .filter(|path| path.is_absolute())
         .take(MAX_REMEMBERED)
-        .map(PathBuf::from)
         .collect()
 }
 
 fn remember(folder: &Path) -> std::io::Result<()> {
     use std::io::Write;
-    let refuse = |why: &str| std::io::Error::other(why.to_owned());
-    let line = folder
-        .to_str()
-        .filter(|text| !text.contains(['\n', '\r']))
-        .ok_or_else(|| refuse("its name has characters EmuWiz cannot save"))?;
+    let name = folder.as_os_str().as_bytes();
+    if name.contains(&b'\n') {
+        return Err(std::io::Error::other("its name contains a line break"));
+    }
     if remembered().iter().any(|known| known == folder) {
         return Ok(());
     }
-    let file = remembered_file().map_err(|error| refuse(&error))?;
+    let file = remembered_file().map_err(std::io::Error::other)?;
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // A line cut off earlier must not swallow this one.
+    let cut_off = std::fs::read(&file).is_ok_and(|old| old.last().is_some_and(|b| *b != b'\n'));
+    let mut line = Vec::new();
+    if cut_off {
+        line.push(b'\n');
+    }
+    line.extend_from_slice(name);
+    line.push(b'\n');
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(file)?
-        .write_all(format!("{line}\n").as_bytes())
+        .write_all(&line)
 }
