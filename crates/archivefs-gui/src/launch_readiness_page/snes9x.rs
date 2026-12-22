@@ -3,8 +3,8 @@ use super::*;
 use archivefs_core::launch::process_spawn::{CapturedFileIdentity, WatchedProcess};
 use archivefs_core::launch::snes9x_saves::{
     BesideItem, BesideKind, BesideNotes, Snes9xSaveRoots, StandaloneFolders, beside_game_items,
-    beside_game_notes, export_save, export_saves_to, keep_emuwiz_item, standalone_save_folders,
-    use_beside_item,
+    beside_game_notes, export_save, export_saves_to_stoppable, keep_emuwiz_item,
+    standalone_save_folders, use_beside_item,
 };
 use archivefs_core::launch::standalone_save_export::{
     ExportDone, ExportStopped, remember_folder, remembered_folder,
@@ -13,6 +13,8 @@ use archivefs_core::launch::{Snes9xLaunchRequest, preflight_snes9x_launch, spawn
 use archivefs_core::patch_manager::{
     Snes9xProfileDiscoveryRoots, discover_snes9x_profiles, resolve_snes9x_native_launch_binding,
 };
+mod export_job;
+use export_job::Outcome;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
@@ -316,7 +318,7 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
     };
     let note = |ui: &mut egui::Ui, result: Result<String, String>| {
         ui.ctx()
-            .data_mut(|data| data.insert_temp(egui::Id::new(("snes9x-save-note", rom)), result));
+            .data_mut(|data| data.insert_temp(export_job::note_id(rom), result));
     };
     let facts = save_facts_now(ui.ctx(), rom, key);
     if !facts.items.is_empty() && request.keeps_private_saves() {
@@ -352,7 +354,7 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
     show_export(ui, request, rom, key, &note);
     let shown: Option<Result<String, String>> = ui
         .ctx()
-        .data(|data| data.get_temp(egui::Id::new(("snes9x-save-note", rom))));
+        .data(|data| data.get_temp(export_job::note_id(rom)));
     match shown {
         Some(Ok(text)) => {
             ui.small(text);
@@ -507,6 +509,34 @@ struct PendingExport {
     allow_game_folder: bool,
 }
 
+/// The export itself, for a worker thread: the same protected export as
+/// ever, stopping between files when `cancelled` says so.
+fn export_outcome(
+    rom: &Path,
+    key: &str,
+    folders: StandaloneFolders,
+    allow: bool,
+    replace: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Outcome {
+    let result = Snes9xSaveRoots::from_environment()
+        .map_err(ExportStopped::Refused)
+        .and_then(|roots| {
+            export_saves_to_stoppable(rom, key, &roots, &folders, allow, replace, cancelled)
+        });
+    match result {
+        Ok(done) => Outcome::Said(Ok(written(&done))),
+        Err(stopped @ (ExportStopped::Exists(_) | ExportStopped::GameFolder(_))) => {
+            Outcome::Ask(PendingExport {
+                folders,
+                stopped,
+                allow_game_folder: allow,
+            })
+        }
+        Err(ExportStopped::Refused(why)) => Outcome::Said(Err(why)),
+    }
+}
+
 fn same_folder(folder: &Path) -> StandaloneFolders {
     StandaloneFolders {
         battery: folder.to_path_buf(),
@@ -540,7 +570,7 @@ fn show_export(
     key: &str,
     note: &dyn Fn(&mut egui::Ui, Result<String, String>),
 ) {
-    let pending_id = egui::Id::new(("snes9x-export-pending", rom));
+    let pending_id = export_job::pending_id(rom);
     let config_dir = archivefs_core::app_dirs::config_dir().ok();
     let remembered = config_dir
         .as_deref()
@@ -551,33 +581,12 @@ fn show_export(
         }
         _ => None,
     };
+    // The work runs on its own thread (export_job); its answer, or the
+    // question it stopped at, is waiting in the app's memory when it is done.
     let run = |ui: &mut egui::Ui, folders: StandaloneFolders, allow: bool, replace: bool| {
-        let result = Snes9xSaveRoots::from_environment()
-            .map_err(ExportStopped::Refused)
-            .and_then(|roots| export_saves_to(rom, key, &roots, &folders, allow, replace));
-        let pending = match result {
-            Ok(done) => {
-                note(ui, Ok(written(&done)));
-                None
-            }
-            Err(stopped @ (ExportStopped::Exists(_) | ExportStopped::GameFolder(_))) => {
-                Some(PendingExport {
-                    folders,
-                    stopped,
-                    allow_game_folder: allow,
-                })
-            }
-            Err(ExportStopped::Refused(why)) => {
-                note(ui, Err(why));
-                None
-            }
-        };
-        ui.ctx().data_mut(|data| {
-            if let Some(pending) = pending {
-                data.insert_temp(pending_id, pending);
-            } else {
-                data.remove::<PendingExport>(pending_id);
-            }
+        let (rom, key) = (rom.to_path_buf(), key.to_string());
+        export_job::start(ui.ctx(), &rom.clone(), move |cancelled| {
+            export_outcome(&rom, &key, folders, allow, replace, cancelled)
         });
     };
     let choose_and_run = |ui: &mut egui::Ui, clicked: bool| {
@@ -600,6 +609,22 @@ fn show_export(
             .data_mut(|data| data.remove::<PendingExport>(pending_id));
     };
 
+    if let Some(job) = export_job::running(ui.ctx(), rom) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(if job.stopping() {
+                "Stopping the export after the file it is on…"
+            } else {
+                "Exporting the saves… the window stays usable; you can leave this page."
+            });
+            if !job.stopping() && ui.button("Cancel").clicked() {
+                job.ask_to_stop();
+            }
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+        return;
+    }
     let pending: Option<PendingExport> = ui.ctx().data(|data| data.get_temp(pending_id));
     if let Some(pending) = pending {
         let (question, go) = match &pending.stopped {
@@ -653,17 +678,18 @@ fn show_export(
             match &remembered {
                 Some(folder) => run(ui, same_folder(folder), false, false),
                 None => {
-                    let result = Snes9xSaveRoots::from_environment().and_then(|roots| {
-                        let folder = archivefs_core::save_library::preserve::default_export_root()
-                            .map_err(|error| error.to_string())?;
-                        export_save(rom, key, &roots, &folder)
-                    });
-                    note(
-                        ui,
-                        result.map(|path| {
+                    let (rom, key) = (rom.to_path_buf(), key.to_string());
+                    export_job::start(ui.ctx(), &rom.clone(), move |_| {
+                        let result = Snes9xSaveRoots::from_environment().and_then(|roots| {
+                            let folder =
+                                archivefs_core::save_library::preserve::default_export_root()
+                                    .map_err(|error| error.to_string())?;
+                            export_save(&rom, &key, &roots, &folder)
+                        });
+                        Outcome::Said(result.map(|path| {
                             format!("Exported to {}, named as Snes9x expects.", path.display())
-                        }),
-                    );
+                        }))
+                    });
                 }
             }
         }
@@ -678,16 +704,20 @@ fn show_export(
                 .on_hover_text("Where Snes9x started on its own looks for this game's save and states, from its own settings. That is often the game's own folder, which EmuWiz asks about first.")
                 .clicked()
         {
-            match Snes9xSaveRoots::from_environment()
-                .ok()
-                .and_then(|roots| standalone_save_folders(executable, rom, &roots))
-            {
-                Some(folders) => run(ui, folders, false, false),
-                None => note(
-                    ui,
-                    Err("Snes9x's own save folder could not be worked out.".into()),
-                ),
-            }
+            // Working out where Snes9x looks reads its settings file: also off
+            // the interface thread.
+            let (rom, key, executable) = (rom.to_path_buf(), key.to_string(), executable.clone());
+            export_job::start(ui.ctx(), &rom.clone(), move |cancelled| {
+                match Snes9xSaveRoots::from_environment()
+                    .ok()
+                    .and_then(|roots| standalone_save_folders(&executable, &rom, &roots))
+                {
+                    Some(folders) => export_outcome(&rom, &key, folders, false, false, cancelled),
+                    None => Outcome::Said(Err(
+                        "Snes9x's own save folder could not be worked out.".into(),
+                    )),
+                }
+            });
         }
         let open = remembered.clone().or_else(|| {
             archivefs_core::save_library::preserve::default_export_root().ok()

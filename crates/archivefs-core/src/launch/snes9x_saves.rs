@@ -1722,6 +1722,32 @@ pub fn export_saves_to(
     )
 }
 
+/// [`export_saves_to`] that can be stopped between files: `cancelled` is asked
+/// before each one. For a worker thread; see [`export_saves_to_cancellable`].
+pub fn export_saves_to_stoppable(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    folders: &StandaloneFolders,
+    allow_game_folder: bool,
+    replace: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<
+    Vec<super::standalone_save_export::ExportDone>,
+    super::standalone_save_export::ExportStopped,
+> {
+    export_saves_to_cancellable(
+        rom,
+        game_key,
+        roots,
+        folders,
+        allow_game_folder,
+        replace,
+        &default_closure_observer(),
+        cancelled,
+    )
+}
+
 /// Snes9x proved closed for a file about to be replaced, held (CHRONOS's
 /// kernel lease and process scan) until the replacement is done.
 struct Snes9xClosed<'o> {
@@ -1764,6 +1790,37 @@ pub(crate) fn export_saves_to_with(
     allow_game_folder: bool,
     replace: bool,
     observer: &dyn QuiescenceProvider,
+) -> Result<
+    Vec<super::standalone_save_export::ExportDone>,
+    super::standalone_save_export::ExportStopped,
+> {
+    export_saves_to_cancellable(
+        rom,
+        game_key,
+        roots,
+        folders,
+        allow_game_folder,
+        replace,
+        observer,
+        &|| false,
+    )
+}
+
+/// [`export_saves_to_with`] that stops between two files once `cancelled`
+/// says so. Each file is placed whole or not at all (written beside the
+/// target, read back, then renamed), so a stop leaves every file either
+/// complete or untouched, never half-written; the files done before the stop
+/// stay, and the stop is reported as a refusal naming how many were done.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_saves_to_cancellable(
+    rom: &Path,
+    game_key: &str,
+    roots: &Snes9xSaveRoots,
+    folders: &StandaloneFolders,
+    allow_game_folder: bool,
+    replace: bool,
+    observer: &dyn QuiescenceProvider,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<
     Vec<super::standalone_save_export::ExportDone>,
     super::standalone_save_export::ExportStopped,
@@ -1818,6 +1875,13 @@ pub(crate) fn export_saves_to_with(
     }
     let mut done = Vec::new();
     for (name, folder) in &files {
+        if cancelled() {
+            return Err(ExportStopped::Refused(format!(
+                "Stopped as you asked: {} of {} files were exported, each one complete. Nothing was replaced without a backup.",
+                done.len(),
+                files.len()
+            )));
+        }
         let (source, folder, name, replace) = request(name, folder, replace);
         done.push(export_save_to(&SaveExport {
             source: &source,

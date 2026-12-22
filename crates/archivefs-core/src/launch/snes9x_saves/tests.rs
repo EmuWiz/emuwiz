@@ -1875,3 +1875,71 @@ fn on_a_drive_emuwiz_cannot_watch_a_save_choice_keeps_no_checked_copy() {
     assert!(!crate::save_snapshots::checked_copy_root_beside(&snapshots).exists());
     assert_eq!(fs::read(&inside).unwrap(), b"v1");
 }
+
+#[test]
+fn a_stopped_export_leaves_every_file_whole_or_untouched() {
+    use crate::launch::standalone_save_export::ExportStopped;
+    use std::cell::Cell;
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    fs::write(inside.with_extension("002"), gz_state()).unwrap();
+    let chosen = f.root.join("chosen");
+    let folders = StandaloneFolders {
+        battery: chosen.join("sram"),
+        states: chosen.join("states"),
+    };
+    // Stop before the second file.
+    let asked = Cell::new(0);
+    let stopped = export_saves_to_cancellable(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &folders,
+        false,
+        false,
+        &closed(&f),
+        &|| {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        },
+    );
+    let Err(ExportStopped::Refused(why)) = stopped else {
+        panic!("a stop is reported as a refusal: {stopped:?}");
+    };
+    assert!(why.contains("1 of 2 files"), "{why}");
+    assert_eq!(
+        fs::read(chosen.join("sram/Game (USA).srm")).unwrap(),
+        fs::read(&inside).unwrap(),
+        "the file done before the stop is complete"
+    );
+    assert!(!chosen.join("states/Game (USA).002").exists());
+    for dir in [chosen.join("sram"), chosen.join("states")] {
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers
+                .iter()
+                .all(|n| !n.to_string_lossy().contains("tmp")),
+            "no half-written file is left: {leftovers:?}"
+        );
+    }
+    // A stop before anything is written writes nothing.
+    let other = f.root.join("other");
+    let folders = StandaloneFolders {
+        battery: other.join("sram"),
+        states: other.join("states"),
+    };
+    let stopped = export_saves_to_cancellable(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &folders,
+        false,
+        false,
+        &closed(&f),
+        &|| true,
+    );
+    assert!(matches!(stopped, Err(ExportStopped::Refused(_))));
+    assert!(!other.join("sram/Game (USA).srm").exists());
+}
