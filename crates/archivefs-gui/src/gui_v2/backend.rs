@@ -359,6 +359,13 @@ pub(super) enum Command {
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
         generation: u64,
     },
+    /// What an Undo of a rename or move would do with saves made since
+    /// (read-only, for its preview). Off the queue: it reads RetroArch's
+    /// settings, the process list and the library.
+    UndoSaveOutlook {
+        id: String,
+        transaction: Box<archivefs_core::dat::rename_apply::RenameTransaction>,
+    },
     /// The drive check of battery saves listed only by their file name. Runs
     /// on its own thread: a drive that never answers holds up nothing else.
     UntiedSaveCheck {
@@ -537,6 +544,10 @@ pub(super) enum Payload {
             archivefs_core::save_storage_guard::LocalCopy,
             archivefs_core::save_storage_guard::CopyStopped,
         >,
+    },
+    UndoSaveOutlook {
+        id: String,
+        result: Result<archivefs_core::dat::rom_organisation::game_rename::UndoSaveOutlook, String>,
     },
     UntiedSaveCheck {
         checked: std::collections::BTreeMap<
@@ -746,6 +757,7 @@ impl Backend {
                         | Command::LooseChecksums { .. }
                         | Command::SaveLocalCopy { .. }
                         | Command::UntiedSaveCheck { .. }
+                        | Command::UndoSaveOutlook { .. }
                         | Command::CreateSaveSnapshot {
                             off_queue: true,
                             ..
@@ -1546,6 +1558,12 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             Ok(Payload::SaveLocalCopy { result, original })
         }
+        Command::UndoSaveOutlook { id, transaction } => Ok(Payload::UndoSaveOutlook {
+            id,
+            result: archivefs_core::dat::rom_organisation::game_rename::undo_save_outlook(
+                &transaction,
+            ),
+        }),
         Command::UntiedSaveCheck { saves, key } => Ok(Payload::UntiedSaveCheck {
             checked: super::save_snapshots::untied_storage(
                 &saves,

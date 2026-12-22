@@ -1258,10 +1258,16 @@ pub fn rollback_organisation_transaction(
             .clone()
             .all(|entry| first_save.keep.contains(&entry.destination_path))
     {
-        return Err(format!(
-            "{} Nothing was undone.",
-            first_save.reasons.join(" ")
-        ));
+        // The calm "older save in the way" hold says itself that nothing
+        // changed, and keeps its full path last for the window's Details.
+        let reasons = first_save.reasons.join(" ");
+        return Err(
+            if reasons.starts_with(super::game_rename::UNDO_SAVE_IN_THE_WAY) {
+                reasons
+            } else {
+                format!("{reasons} Nothing was undone.")
+            },
+        );
     }
     let disc_checks =
         crate::database::organisation_paths::current_disc_set_checks(transaction, true);

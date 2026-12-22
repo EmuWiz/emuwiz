@@ -540,6 +540,8 @@ pub(crate) struct UndoFirstSave {
     /// certainly the game's: journalled entries (already `Applied`, from the
     /// old name to the new) that the Undo reverses with the game.
     pub carry: Vec<crate::dat::rename_apply::model::TransactionEntry>,
+    /// Older saves where a held-back game's newer save would go back.
+    pub in_the_way: Vec<PathBuf>,
 }
 
 /// Undo notice (O8): RetroArch is open, and EmuWiz cannot tell which game.
@@ -547,6 +549,63 @@ pub const FIRST_SAVE_UNDO_MAYBE: &str = "RetroArch was open. If you were playing
 
 /// Marks a save entry that an Undo added to carry a newer save back.
 pub(crate) const CARRIED_ON_UNDO: &str = "carried_on_undo";
+
+/// Whether `entry` is a save made since a rename that its Undo carried back.
+pub fn is_carried_on_undo(entry: &crate::dat::rename_apply::model::TransactionEntry) -> bool {
+    entry
+        .unknown
+        .get(SAVE_ENTRY_KEY)
+        .and_then(|value| value.get(CARRIED_ON_UNDO))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Heading of an Undo held back because an older save is where the game's
+/// newer save would go back. Calm: nothing is wrong and nothing changed.
+pub const UNDO_SAVE_IN_THE_WAY: &str = "Not undone yet: an older save is in the way.";
+
+/// What an Undo of `transaction` would do with saves made since, read now
+/// and read-only (for the preview; the Undo checks again when it runs).
+#[derive(Debug, Default, Clone)]
+pub struct UndoSaveOutlook {
+    /// Per game (its old file name): how many newer saves come back with it.
+    pub carried: Vec<(String, usize)>,
+    /// Games that stay as they are, one plain sentence each.
+    pub held: Vec<String>,
+    /// Older saves in the way (one per held game where that is the reason).
+    pub in_the_way: Vec<PathBuf>,
+    /// RetroArch is open and EmuWiz cannot tell which game.
+    pub notice: Option<&'static str>,
+}
+
+/// [`UndoSaveOutlook`] for `transaction`. `Err` when Undo would be refused
+/// outright (RetroArch running while saves would go back). Reads RetroArch's
+/// settings, the process list and the library: run it off the window thread.
+pub fn undo_save_outlook(
+    transaction: &crate::dat::rename_apply::RenameTransaction,
+) -> Result<UndoSaveOutlook, String> {
+    let found = first_save_on_undo(transaction, &live_save_locations())?;
+    let mut carried: Vec<(String, usize)> = Vec::new();
+    for save in &found.carry {
+        let game = save
+            .unknown
+            .get(SAVE_ENTRY_KEY)
+            .and_then(|value| value.get("game"))
+            .and_then(serde_json::Value::as_str)
+            .map(|game| file_name_of(Path::new(game)))
+            .unwrap_or_default();
+        match carried.iter_mut().find(|(name, _)| *name == game) {
+            Some((_, count)) => *count += 1,
+            None => carried.push((game, 1)),
+        }
+    }
+    Ok(UndoSaveOutlook {
+        carried,
+        held: found.reasons,
+        in_the_way: found.in_the_way,
+        notice: found.notice,
+    })
+}
 
 /// O8 and the owner's Undo rule (2026-12-22) for an Undo of a rename or
 /// move: an Undo that takes saves back is refused while RetroArch runs
@@ -633,7 +692,14 @@ pub(crate) fn first_save_on_undo(
                     out.carry.extend(entries);
                     None
                 }
-                Err(why) => Some(why),
+                Err(why) => {
+                    if why.starts_with(UNDO_SAVE_IN_THE_WAY)
+                        && let Some(path) = in_the_way_path(&why)
+                    {
+                        out.in_the_way.push(path);
+                    }
+                    Some(why)
+                }
             }
         };
         let Some(reason) = reason else { continue };
@@ -651,6 +717,26 @@ pub(crate) fn first_save_on_undo(
         }
     }
     Ok(out)
+}
+
+/// The held-back sentence for an older save in the way: short (file
+/// names), calm, with the next step. The full path follows a marker line
+/// so the window can show it under Details.
+fn in_the_way(older: &Path, game: &str, newer: &str) -> String {
+    format!(
+        "{UNDO_SAVE_IN_THE_WAY} {} is already where {game}'s newer save ({newer}) would go back, so {game} stays as it is for now and nothing was changed. Move or rename {}, then press Try Undo again.{IN_THE_WAY_MARK}{}",
+        file_name_of(older),
+        file_name_of(older),
+        older.display()
+    )
+}
+
+/// Separates the plain sentence from the full path of the save in the way.
+pub const IN_THE_WAY_MARK: &str = "\nIn the way: ";
+
+fn in_the_way_path(why: &str) -> Option<PathBuf> {
+    why.split_once(IN_THE_WAY_MARK)
+        .map(|(_, path)| PathBuf::from(path))
 }
 
 /// The journal entries that carry `saves` (made since under the game's new
@@ -723,10 +809,7 @@ fn carry_newer_saves(
             continue;
         }
         if std::fs::symlink_metadata(&target).is_ok() {
-            return Err(kept(format!(
-                "{} already exists, and an existing save is never overwritten.",
-                target.display()
-            )));
+            return Err(in_the_way(&target, &file_name_of(now), &file_name_of(save)));
         }
         let metadata = std::fs::symlink_metadata(save).map_err(|error| unreadable(save, error))?;
         if !metadata.is_file() {
@@ -2255,6 +2338,9 @@ pub struct RenameCounts {
     pub sheets: usize,
     /// Game folders renamed with their games.
     pub folders: usize,
+    /// Saves made since the rename that its Undo brought back with the game
+    /// (owner 2026-12-22): not counted in `saves`, which the rename took.
+    pub carried_on_undo: usize,
 }
 
 impl RenameCounts {
@@ -2269,6 +2355,10 @@ pub fn rename_counts(transaction: &RenameTransaction) -> RenameCounts {
     use crate::database::organisation_paths::disc_set_of;
     let mut counts = RenameCounts::default();
     for entry in &transaction.entries {
+        if is_carried_on_undo(entry) {
+            counts.carried_on_undo += 1;
+            continue;
+        }
         if entry.unknown.contains_key(SAVE_ENTRY_KEY) {
             counts.saves += 1;
         } else if disc_set_of(entry)

@@ -3739,8 +3739,29 @@ fn rename_undo_brings_a_newer_save_back_with_the_game() {
     for part in parts {
         std::fs::write(nes.join(format!("Quest (USA).{part}")), part.as_bytes()).unwrap();
     }
+    let tx = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap(),
+    )
+    .unwrap();
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert_eq!(outlook.carried, vec![("Quest.nes".to_string(), 4)]);
+    assert!(outlook.held.is_empty() && outlook.in_the_way.is_empty());
+    assert!(
+        nes.join("Quest (USA).srm").exists(),
+        "the outlook moved nothing"
+    );
     let said = undo(&lib, &id).unwrap();
     assert!(said.starts_with("Undone"), "{said}");
+    // History counts what the rename took, apart from what Undo carried.
+    let done = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap(),
+    )
+    .unwrap();
+    let counts = super::game_rename::rename_counts(&done);
+    assert_eq!(
+        (counts.games, counts.saves, counts.carried_on_undo),
+        (1, 0, 4)
+    );
     assert!(lib.game.exists() && !nes.join("Quest (USA).nes").exists());
     for part in parts {
         assert_eq!(
@@ -3761,10 +3782,29 @@ fn rename_undo_brings_a_newer_save_back_with_the_game() {
     std::fs::write(nes.join("Quest.srm"), b"older").unwrap();
     let why = undo(&lib, &id).unwrap_err();
     assert!(
-        why.contains("never overwritten") && why.contains("History"),
+        why.starts_with(super::game_rename::UNDO_SAVE_IN_THE_WAY)
+            && why.contains("Quest.srm is already where Quest (USA).nes's newer save")
+            && why.contains("nothing was changed")
+            && why.contains("Try Undo again"),
         "{why}"
     );
-    assert!(!why.starts_with("Undone"), "{why}");
+    assert!(
+        why.ends_with(&format!(
+            "{}{}",
+            super::game_rename::IN_THE_WAY_MARK,
+            nes.join("Quest.srm").display()
+        )),
+        "{why}"
+    );
+    // The preview says the same before anything is pressed, read-only.
+    let tx = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap(),
+    )
+    .unwrap();
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert!(outlook.carried.is_empty(), "{outlook:?}");
+    assert_eq!(outlook.in_the_way, vec![nes.join("Quest.srm")]);
+    assert_eq!(std::fs::read(nes.join("Quest.srm")).unwrap(), b"older");
     assert!(nes.join("Quest (USA).nes").exists() && !lib.game.exists());
     assert_eq!(std::fs::read(nes.join("Quest.srm")).unwrap(), b"older");
     assert_eq!(

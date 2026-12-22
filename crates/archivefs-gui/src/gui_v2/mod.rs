@@ -1610,6 +1610,35 @@ impl App {
             self.saves_states.snapshots.untied.job = None;
         }
     }
+    /// Starts reading, off the window thread, what each requested Undo
+    /// would do with saves made since (the History preview shows it).
+    fn start_undo_save_outlooks(&mut self) {
+        for txn in std::mem::take(&mut self.history_view.outlook_requests) {
+            let Some(entry) = self
+                .history_view
+                .entries
+                .iter()
+                .find(|entry| entry.transaction_id == txn)
+            else {
+                continue;
+            };
+            let transaction = Box::new(entry.transaction.clone());
+            let id = self.activity.queue(
+                "Checking saves made since this change",
+                Route::Section(Section::History),
+                false,
+            );
+            if !self.send(
+                id,
+                Command::UndoSaveOutlook {
+                    id: txn.clone(),
+                    transaction,
+                },
+            ) {
+                self.history_view.save_outlooks.remove(&txn);
+            }
+        }
+    }
     fn settle_save_step(&mut self, id: u64, message: String, ok: bool) {
         if ok {
             self.activity.finish(id, message, None);
@@ -2393,6 +2422,13 @@ impl App {
                     {
                         "Undo paused because your library was busy loading and could not note every change yet. Your game files are safe and nothing is lost. Open History, choose Open Undo in Rename Games on this entry, then press Undo this rename to finish it."
                     }
+                    CanonicalOrganisationJobKind::Rollback
+                        if error.starts_with(
+                            archivefs_core::dat::rom_organisation::game_rename::UNDO_SAVE_IN_THE_WAY,
+                        ) =>
+                    {
+                        archivefs_core::dat::rom_organisation::game_rename::UNDO_SAVE_IN_THE_WAY
+                    }
                     CanonicalOrganisationJobKind::Rollback => {
                         "Undo could not finish safely. The operation needs review."
                     }
@@ -3087,6 +3123,10 @@ impl App {
                                         single_file_restore::receive(self, id, *outcome);
                                     self.settle_save_step(id, message, ok);
                                 }
+                                Payload::UndoSaveOutlook { id: txn, result } => {
+                                    self.history_view.save_outlooks.insert(txn, Some(result));
+                                    self.activity.finish(id, "Checked".into(), None);
+                                }
                                 Payload::UntiedSaveCheck { checked, key } => {
                                     save_snapshots::untied_received(self, id, key, checked);
                                     self.activity.finish(id, "Checked".into(), None);
@@ -3777,6 +3817,7 @@ impl eframe::App for App {
         // read and its slot emptied.
         self.poll_finder_and_report();
         self.poll_library_repair();
+        self.start_undo_save_outlooks();
         if let Some(found) = self.kept_cheat_files.poll() {
             add_to_notice(&mut self.notice, found);
         }

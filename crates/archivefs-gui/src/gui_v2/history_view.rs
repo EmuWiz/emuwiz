@@ -1313,6 +1313,16 @@ pub(super) struct HistoryViewState {
     built_library: Option<LibrarySnapshot>,
     /// Safety previews the person asked for, by transaction id.
     pub previews: BTreeMap<String, UndoPreview>,
+    /// What an Undo would do with saves made since, by transaction id:
+    /// `None` while it is being read off the window thread (owner
+    /// 2026-12-22: the preview names the saves that come along, or the save
+    /// in the way, before anything is pressed).
+    pub save_outlooks: BTreeMap<
+        String,
+        Option<Result<archivefs_core::dat::rom_organisation::game_rename::UndoSaveOutlook, String>>,
+    >,
+    /// Transaction ids whose save outlook to start reading (sent by the app).
+    pub outlook_requests: Vec<String>,
     pub confirm_undo: Option<String>,
     /// For the export being confirmed: what Undo would do with ES-DE's game
     /// list, read once when the confirmation opens.
@@ -1990,6 +2000,10 @@ impl super::App {
                     let preview = check_undo_safety(entry);
                     view.previews.insert(id.clone(), preview);
                     view.confirm_undo = None;
+                    if entry.source == Source::CanonicalOrganisation {
+                        view.save_outlooks.insert(id.clone(), None);
+                        view.outlook_requests.push(id.clone());
+                    }
                 }
                 if let Some(id) = undo_request {
                     let mame = &mut self.organisation.mame_reconstruction;
@@ -2638,7 +2652,24 @@ fn show_row(
                 ui.label(format!("Where: {target}"));
             }
             if let Some(at) = entry.undone_when {
-                ui.label(format!("Undone {}", format_time(at)));
+                let carried = entry
+                    .transaction
+                    .entries
+                    .iter()
+                    .filter(|item| {
+                        archivefs_core::dat::rom_organisation::game_rename::is_carried_on_undo(item)
+                    })
+                    .count();
+                ui.label(if carried == 0 {
+                    format!("Undone {}", format_time(at))
+                } else {
+                    format!(
+                        "Undone {}; {} made since {} brought back with the game",
+                        format_time(at),
+                        plural(carried, "save", "saves"),
+                        if carried == 1 { "was" } else { "were" }
+                    )
+                });
             }
 
             // The receipt describes the original operation. A refused Undo can
@@ -2654,10 +2685,22 @@ fn show_row(
                     .and_then(|id| activity.jobs.get(id))
                 && !stale_failed_attempt(job, entry)
             {
-                ui.strong(format!("Latest Undo attempt · {}", job.status_label()));
-                ui.label(&job.summary);
-                if !job.technical.is_empty() {
-                    ui.label(&job.technical);
+                if let Some((short, path)) = job.technical.split_once(IN_THE_WAY_MARK)
+                    && short.starts_with(UNDO_SAVE_IN_THE_WAY)
+                {
+                    ui.strong(UNDO_SAVE_IN_THE_WAY);
+                    ui.label(short.trim_start_matches(UNDO_SAVE_IN_THE_WAY).trim());
+                    let older = std::path::Path::new(path);
+                    open_folder_of(ui, older);
+                    ui.collapsing("Details", |ui| {
+                        ui.label(format!("In the way: {}", older.display()));
+                    });
+                } else {
+                    ui.strong(format!("Latest Undo attempt · {}", job.status_label()));
+                    ui.label(&job.summary);
+                    if !job.technical.is_empty() {
+                        ui.label(&job.technical);
+                    }
                 }
             }
 
@@ -2673,7 +2716,16 @@ fn show_row(
                     );
                 }
                 (status @ UndoStatus::Available, _) => {
-                    ui.strong(status.label());
+                    let held_by_save = view
+                        .undo_attempts
+                        .get(&entry.transaction_id)
+                        .and_then(|id| activity.jobs.get(id))
+                        .is_some_and(|job| job.technical.starts_with(UNDO_SAVE_IN_THE_WAY));
+                    ui.strong(if held_by_save {
+                        "Try Undo again"
+                    } else {
+                        status.label()
+                    });
                     if let Outcome::PartlyUndone { kept, .. } = entry.outcome {
                         ui.label(format!(
                             "{} kept by the last Undo: a game list still used {}, or could not be checked. Undo again checks afresh and removes whatever no list needs. A list that stays damaged keeps its links until it is repaired or removed.",
@@ -2741,6 +2793,7 @@ fn show_row(
                     ui,
                     entry,
                     preview,
+                    view.save_outlooks.get(&entry.transaction_id),
                     undo_busy,
                     requests.go,
                     requests.select_organisation,
@@ -3011,10 +3064,56 @@ fn organisation_note(entry: &HistoryEntry) -> Option<&'static str> {
     )
 }
 
+use archivefs_core::dat::rom_organisation::game_rename::{
+    IN_THE_WAY_MARK, UNDO_SAVE_IN_THE_WAY, UndoSaveOutlook,
+};
+
+/// The preview's plain lines for an Undo of a rename or move: each game that
+/// gets its old name back (with the newer saves that come along), and each
+/// game left alone, with the save in the way named by its file name.
+pub(super) fn undo_outlook_lines(found: &UndoSaveOutlook, will_change: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (game, saves) in &found.carried {
+        lines.push(format!(
+            "{game} gets its old name back, and {} {} with it.",
+            plural(*saves, "newer save", "newer saves"),
+            if *saves == 1 { "comes" } else { "come" }
+        ));
+    }
+    if found.carried.is_empty() && found.held.is_empty() {
+        lines.extend(will_change.iter().map(|line| format!("Undo would: {line}")));
+    }
+    for held in &found.held {
+        lines.push(short_held(held).to_string());
+    }
+    lines.extend(found.notice.map(str::to_string));
+    lines
+}
+
+/// A held-back sentence without the full path the core appends for Details.
+pub(super) fn short_held(held: &str) -> &str {
+    held.split_once(IN_THE_WAY_MARK)
+        .map_or(held, |(short, _)| short)
+}
+
+/// An "Open folder" button for the folder holding `file`.
+fn open_folder_of(ui: &mut egui::Ui, file: &std::path::Path) {
+    if let Some(folder) = file.parent()
+        && ui
+            .button("Open folder")
+            .on_hover_text(folder.display().to_string())
+            .clicked()
+    {
+        let _ = crate::open_folder_in_file_manager(folder);
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // each is one of the preview's own outputs
 fn show_preview(
     ui: &mut egui::Ui,
     entry: &HistoryEntry,
     preview: &UndoPreview,
+    outlook: Option<&Option<Result<UndoSaveOutlook, String>>>,
     undo_busy: bool,
     go: &mut Option<Route>,
     select_organisation: &mut Option<String>,
@@ -3022,18 +3121,48 @@ fn show_preview(
 ) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.strong("Undo preview - nothing has been changed");
-        ui.label(format!("Original operation: {}", preview.operation));
         if let Some(target) = &preview.target {
             ui.label(format!("Affected: {target}"));
         }
-        for line in &preview.will_change {
-            if entry.source == Source::PbpExport {
-                ui.label(format!("Recovery note: {line}"));
-            } else {
-                ui.label(format!("Undo would: {line}"));
+        match outlook {
+            // What really happens to saves made since, read off the window
+            // thread when the preview was asked for (owner 2026-12-22).
+            Some(Some(Ok(found))) => {
+                for line in undo_outlook_lines(found, &preview.will_change) {
+                    ui.label(line);
+                }
+                for older in &found.in_the_way {
+                    open_folder_of(ui, older);
+                }
+            }
+            Some(Some(Err(refused))) => {
+                ui.label(format!("Undo would not run now: {refused}"));
+            }
+            Some(None) => {
+                for line in &preview.will_change {
+                    ui.label(format!("Undo would: {line}"));
+                }
+                ui.weak("Checking for saves made since this change…");
+            }
+            None => {
+                for line in &preview.will_change {
+                    if entry.source == Source::PbpExport {
+                        ui.label(format!("Recovery note: {line}"));
+                    } else {
+                        ui.label(format!("Undo would: {line}"));
+                    }
+                }
             }
         }
-        ui.label(format!("Uses: {}", preview.receipt));
+        ui.collapsing("Details", |ui| {
+            ui.label(format!("Original operation: {}", preview.operation));
+            ui.label(format!("Uses: {}", preview.receipt));
+            if let Some(Some(Ok(found))) = outlook {
+                for older in &found.in_the_way {
+                    ui.label(format!("In the way: {}", older.display()));
+                }
+            }
+        });
         if preview.safe() && entry.source == Source::PbpExport {
             ui.label(format!("Recorded evidence: {} looked unchanged. This page does not offer PBP Undo.", plural(preview.checked, "item", "items")));
         } else if preview.safe() {
