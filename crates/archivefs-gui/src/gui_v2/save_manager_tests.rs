@@ -1713,3 +1713,92 @@ fn waiting_cheat_finder_saves_are_kept_from_the_save_manager_and_newer_saves_sta
     assert!(good && said.contains("freed"), "{said}");
     assert!(!free.exists());
 }
+
+/// "Where are my saves?" from the page's held lists: no answer before the
+/// page has looked (the asker says "open Saves first", never "no saves"),
+/// then the game's places, confirmed, without reading anything again.
+#[test]
+fn where_are_saves_answers_only_from_what_the_page_has_looked_at() {
+    let mut scene = scene();
+    scene
+        .state
+        .set_library(vec![psx(5, "Star Racer (Europe)", "/games/Star.chd")]);
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    scene.state.library_known = true;
+    draw(&mut scene, 1300.0);
+    wait(&mut scene.state, &ctx);
+    let answer = scene
+        .state
+        .where_are_saves(5, &[])
+        .expect("held once the page has looked and matched");
+    assert!(answer.exists, "{answer:?}");
+    assert_eq!(
+        answer.certainty,
+        archivefs_core::save_library::by_game::Certainty::Confirmed
+    );
+    assert!(!answer.spots.is_empty());
+    // A game the page does not look after (not PS1 or PS2, here not in the
+    // library at all) is "not covered", never "no saves".
+    let other = scene.state.where_are_saves(999, &[]).unwrap();
+    assert!(!other.covered && !other.exists && other.spots.is_empty());
+    assert!(answer.covered);
+    // A look that is running, or was stopped, gives no answer at all: the
+    // page was told to stop waiting, not that there are no saves.
+    scene.state.refresh(&ctx);
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
+    scene.state.stop_waiting();
+    assert!(scene.state.job.is_none());
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
+}
+
+/// Drawing the page marks it started, and a first look that fails finishes
+/// nothing: once matching has settled there is still no answer, because
+/// nothing was looked at.
+#[test]
+fn where_are_saves_has_no_answer_before_a_look_has_finished() {
+    let mut scene = scene();
+    scene
+        .state
+        .set_library(vec![psx(5, "Star Racer (Europe)", "/games/Star.chd")]);
+    scene.state.library_known = true;
+    scene.state.started = true;
+    scene.state.finish(Outcome::Failed(
+        "the save folders could not be found".into(),
+    ));
+    let ctx = scene.ctx.clone();
+    wait(&mut scene.state, &ctx);
+    assert!(
+        !scene.state.matching() && scene.state.job.is_none(),
+        "matching has settled, so only the failed look can hold the answer back"
+    );
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
+}
+
+/// A look that fails after a good one withdraws the answer: the saves may
+/// have changed and were not looked at again.
+#[test]
+fn a_failed_look_after_a_good_one_gives_no_answer() {
+    let mut scene = scene();
+    scene
+        .state
+        .set_library(vec![psx(5, "Star Racer (Europe)", "/games/Star.chd")]);
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    scene.state.library_known = true;
+    draw(&mut scene, 1300.0);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.where_are_saves(5, &[]).is_some());
+    scene.state.refresh(&ctx);
+    scene.state.job = None;
+    scene.state.finish(Outcome::Failed(
+        "the save folders could not be found".into(),
+    ));
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
+}
