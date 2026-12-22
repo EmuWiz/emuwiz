@@ -171,6 +171,13 @@ impl State {
         self.title_ids.get(&key).cloned().map(TitleReadState::Done)
     }
 
+    /// How long until `key`'s running read is shown as not answering.
+    pub(super) fn title_read_time_left(&self, key: TitleKey) -> Option<std::time::Duration> {
+        self.title_reads
+            .get(&key)
+            .map(|read| TITLE_READ_PATIENCE.saturating_sub(read.started.elapsed()))
+    }
+
     /// Try again: forget this game's failed, unanswered or waiting read.
     /// An unanswered read's thread still counts until it ends.
     pub(super) fn retry_title_read(&mut self, key: TitleKey) {
@@ -765,10 +772,14 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
                 }
                 Some(TitleReadState::Reading) => {
                     ui.weak("Reading this game's title ID from the disc…");
+                    // An idle window still turns to "not answering" on time.
+                    if let Some(left) = state.title_read_time_left(key) {
+                        ui.ctx().request_repaint_after(left);
+                    }
                     None
                 }
                 Some(TitleReadState::WaitingForOtherReads) => {
-                    ui.label(format!("EmuWiz is still waiting for other discs that have not answered (it reads at most {TITLE_READ_LIMIT} at once), so it has not read this game's title ID yet. Nothing was changed. Check that those drives are connected, then try again."));
+                    ui.label(format!("EmuWiz is still waiting for discs that have not answered (it reads at most {TITLE_READ_LIMIT} at once), so it has not read this game's title ID yet. Nothing was changed. Check that your game drives are connected, then try again."));
                     retry = ui.button("Try again").clicked();
                     None
                 }
