@@ -1,12 +1,12 @@
-//! Old catalogue entries that were taken off the list, on History: Preview
+//! Catalogues that were taken off the list, on History: Preview
 //! undo -> Undo now -> what it did.
 //!
 //! Presentation only. The record is in the catalogue list's own file, written
 //! with the removal (`dat::sources::removed`). Undo puts the entries back
-//! switched off and leaves every catalogue added since as it is. No catalogue
+//! as they were and leaves every catalogue added since as it is. No catalogue
 //! file is touched either way.
 
-use archivefs_core::dat::sources::removed::Removal;
+use archivefs_core::dat::sources::removed::{REMOVALS_KEPT, Removal};
 use eframe::egui::{self, RichText};
 
 pub(super) const HEADING: &str = "Catalogues you took off the list";
@@ -20,9 +20,9 @@ pub(super) struct State {
 
 fn entries(count: usize) -> String {
     if count == 1 {
-        "1 old entry".into()
+        "1 catalogue".into()
     } else {
-        format!("{count} old entries")
+        format!("{count} catalogues")
     }
 }
 
@@ -58,8 +58,13 @@ pub(super) fn rows(
                 return;
             }
             ui.strong("Undo preview - nothing has been changed");
+            let state_then = match one.switched_on {
+                0 => "switched off as before".to_string(),
+                on if on == one.names.len() => "switched on as before".into(),
+                on => format!("{on} of them switched on, as before"),
+            };
             ui.label(format!(
-                "Undo would: put {} back in the list, switched off. Catalogues you added since stay as they are.",
+                "Undo would: put {} back in the list, {state_then}. Catalogues you added since stay as they are.",
                 entries(one.names.len())
             ));
             for name in one.names.iter().take(NAMED) {
@@ -109,6 +114,12 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
     if let Some(said) = page.status_said() {
         ui.label(said);
     }
+    if let Some(oldest) = page.removal_that_must_go() {
+        ui.label(format!(
+            "The last {REMOVALS_KEPT} are kept. The next one you make replaces the oldest, from {}.",
+            oldest.folder.display()
+        ));
+    }
     if let Some(batch) = rows(
         ui,
         &mut app.review.removed_catalogues,
@@ -130,6 +141,7 @@ mod tests {
             unix_seconds: 1_700_000_000,
             folder: "/mnt/Pack".into(),
             names: vec!["Acorn Atom".into()],
+            switched_on: 0,
             in_list_again: vec!["Acorn BBC".into()],
         };
         let mut state = State::default();
@@ -144,12 +156,12 @@ mod tests {
             output
         };
         let seen = crate::gui_v2::tests::text(&draw(&mut state)).join("\n");
-        assert!(seen.contains("Took 2 old entries off"), "{seen}");
+        assert!(seen.contains("Took 2 catalogues off"), "{seen}");
         assert!(seen.contains("Preview undo"), "{seen}");
         assert!(!seen.contains("Undo now"), "{seen}");
         state.preview = Some("one".into());
         let seen = crate::gui_v2::tests::text(&draw(&mut state)).join("\n");
-        assert!(seen.contains("switched off"), "{seen}");
+        assert!(seen.contains("switched off as before"), "{seen}");
         assert!(seen.contains("Acorn Atom"), "{seen}");
         assert!(seen.contains("Undo now"), "{seen}");
     }

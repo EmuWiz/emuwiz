@@ -217,3 +217,42 @@ fn a_folder_chosen_again_brings_its_old_entries_back_into_use() {
     assert_eq!(atom.path, root.join("moved/Atom.dat"));
     assert_eq!(old_entries(&page), None);
 }
+
+#[test]
+fn a_catalogue_removed_by_hand_can_be_put_back_after_a_restart_too() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let file = root.join("gb.dat");
+    std::fs::write(&file, "<datafile/>").unwrap();
+    let mut registry = DatSourceRegistry::default();
+    let entry = DatSourceEntry::new("gb".into(), "GB".into(), file, DatSourceKind::File);
+    registry.add(entry.clone()).unwrap();
+    archivefs_core::dat::sources::config::save_dat_sources_config_to(
+        root.join("dat_sources.toml"),
+        &registry.to_config(),
+    )
+    .unwrap();
+    let remove = || DatSourcesPageAction::Remove { id: "gb".into() };
+
+    // Put back at once: nothing is left to undo.
+    let mut page = open(&root);
+    page.apply(remove());
+    let next = page.draft.clone();
+    assert!(page.save_registry(next, &[]));
+    assert_eq!(page.removals().len(), 1);
+    page.apply(DatSourcesPageAction::PutBackCatalogues);
+    assert!(page.saved.get("gb").is_some());
+    assert!(page.removals().is_empty());
+    assert!(!page.is_dirty());
+
+    page.apply(remove());
+    let next = page.draft.clone();
+    assert!(page.save_registry(next, &[]));
+    let mut page = open(&root);
+    assert!(page.saved.is_empty());
+    let removals = page.removals();
+    assert_eq!((removals[0].names.len(), removals[0].switched_on), (1, 1));
+    page.undo_removal(&removals[0].batch);
+    let back = page.saved.get("gb").unwrap();
+    assert_eq!((&back.path, back.enabled), (&entry.path, true));
+}

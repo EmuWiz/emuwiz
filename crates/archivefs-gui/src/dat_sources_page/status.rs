@@ -2,7 +2,7 @@
 //! show: the catalogues counted, the work under way, and what its buttons do.
 use super::*;
 use archivefs_core::dat::catalogue_overview::{CatalogueOverview, catalogue_overview, found_again};
-use archivefs_core::dat::sources::removed::Removal;
+use archivefs_core::dat::sources::removed::{REMOVALS_KEPT, Removal};
 use archivefs_core::dat::sources::validation::validate_dat_path;
 use archivefs_core::dat::updates::AUTOMATIC_UPDATE_INTERVAL_SECONDS;
 use archivefs_core::dat::workflow_status::{
@@ -36,6 +36,22 @@ fn is_there(path: &Path) -> bool {
     matches!(
         StorageWatch::shared().stat_waiting(path, true),
         Bounded::Answered(_)
+    )
+}
+
+/// The name of a new removal, and when it is.
+fn new_removal() -> (String, u64) {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (since.as_nanos().to_string(), since.as_secs())
+}
+
+fn undo_dropped(one: &Removal) -> String {
+    format!(
+        "History keeps the last {REMOVALS_KEPT} removals. The Undo of the oldest one ({}, from {}) made room for this one.",
+        format_unix_timestamp(one.unix_seconds),
+        one.folder.display()
     )
 }
 
@@ -235,21 +251,53 @@ impl DatSourcesPageState {
             })
             .map(|entry| entry.id.clone())
             .collect();
-        let since = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let batch = since.as_nanos().to_string();
+        let (batch, now) = new_removal();
         let mut saved = self.saved.clone();
         let mut draft = self.draft.clone();
-        saved.remove_recorded(&ids, &batch, since.as_secs(), folder);
-        draft.remove_recorded(&ids, &batch, since.as_secs(), folder);
-        self.status_counts.said = None;
+        let dropped = saved.removal_that_must_go();
+        saved.remove_recorded(&ids, &batch, now, folder);
+        draft.remove_recorded(&ids, &batch, now, folder);
+        self.status_counts.said = dropped.map(|one| undo_dropped(&one));
+        self.status_counts.just_removed = Some(batch);
         if self.save_registry(saved, &[]) {
             self.draft = draft;
-            self.status_counts.just_removed = Some(batch);
         } else {
+            self.status_counts.just_removed = None;
             self.status_counts.said = Some("The list could not be saved. Nothing changed.".into());
         }
+    }
+
+    /// Takes one catalogue off the list as it is edited; saved with the other
+    /// edits, together with its way back.
+    pub(super) fn remove_by_hand(&mut self, id: &str) -> bool {
+        let Some(entry) = self.draft.get(id) else {
+            return false;
+        };
+        let folder = entry.path.parent().unwrap_or(&entry.path).to_path_buf();
+        let (batch, now) = new_removal();
+        // One that was never saved leaves nothing to put back.
+        if self.saved.get(id).is_none() {
+            return self.draft.remove(id).is_some();
+        }
+        if let Some(dropped) = self.draft.removal_that_must_go() {
+            self.status_counts.said = Some(undo_dropped(&dropped));
+        }
+        self.draft
+            .remove_recorded(&[id.to_string()], &batch, now, &folder)
+            > 0
+    }
+
+    /// The old entries taken off just now, whose Undo the status offers.
+    pub(super) fn just_took_off(&self, id: &str) -> bool {
+        self.status_counts
+            .just_removed
+            .as_ref()
+            .is_some_and(|batch| self.saved.removal_took(batch, id))
+    }
+
+    /// The removal whose Undo goes when another one is made, if any.
+    pub(crate) fn removal_that_must_go(&self) -> Option<Removal> {
+        self.saved.removal_that_must_go()
     }
 
     /// Entries taken off the list that can still be put back, for History.
@@ -266,7 +314,7 @@ impl DatSourcesPageState {
         (!removal.names.is_empty()).then(|| (batch.clone(), removal.names.len()))
     }
 
-    /// Puts a removal back, switched off; what was added since stays.
+    /// Puts a removal back as it was; what was added since stays.
     pub(crate) fn undo_removal(&mut self, batch: &str) {
         if self.is_busy() {
             self.status_counts.said =
@@ -275,13 +323,19 @@ impl DatSourcesPageState {
         }
         let mut saved = self.saved.clone();
         let mut draft = self.draft.clone();
+        // A list whose file is unchanged keeps its results as they are.
+        let unchanged: Vec<String> = saved
+            .removed_entries(batch)
+            .filter(|entry| put_back::same_file(entry))
+            .map(|entry| entry.id.clone())
+            .collect();
         let back = saved.undo_removal(batch);
         draft.undo_removal(batch);
         self.status_counts.said = Some(if back == 0 {
             "Nothing was put back: they are in your list again.".into()
-        } else if self.save_registry(saved, &[]) {
+        } else if self.save_registry(saved, &unchanged) {
             self.draft = draft;
-            format!("{back} put back in your list, switched off.")
+            format!("{back} put back in your list as before.")
         } else {
             "The list could not be saved. Nothing changed.".into()
         });

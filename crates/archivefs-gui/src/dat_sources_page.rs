@@ -5029,7 +5029,7 @@ impl DatSourcesPageState {
                 self.abandon_job_for(&id);
                 // Registry only. The DAT file, the folder, and everything in it
                 // are untouched - see `DatSourceRegistry::remove`.
-                if self.draft.remove(&id).is_some() {
+                if self.remove_by_hand(&id) {
                     self.validations.remove(&id);
                     self.diagnostic_groups.remove(&id);
                     if self

@@ -30,7 +30,7 @@ fn is_no_intro_pack_list(entry: &DatSourceEntry) -> bool {
 }
 
 /// Whether the file is readable and still the one its last check saw.
-fn same_file(entry: &DatSourceEntry) -> bool {
+pub(super) fn same_file(entry: &DatSourceEntry) -> bool {
     entry.health.observed_size_bytes.is_some()
         && std::fs::File::open(&entry.path).is_ok()
         && !entry.health.is_stale_for(&entry.path, entry.kind)
@@ -38,9 +38,11 @@ fn same_file(entry: &DatSourceEntry) -> bool {
 
 fn restore(registry: &mut DatSourceRegistry, before: &DatSourceEntry) -> Result<(), String> {
     let Some(entry) = registry.get_mut(&before.id) else {
-        return registry
+        registry
             .put_back(before.clone())
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())?;
+        registry.forget_removed(before);
+        return Ok(());
     };
     entry.display_name = before.display_name.clone();
     entry.platform = before.platform.clone();
@@ -78,8 +80,8 @@ impl DatSourcesPageState {
             .entries()
             .iter()
             .filter(|entry| !(pack_swapped && is_no_intro_pack_list(entry)))
-            // These have a lasting Undo of their own.
-            .filter(|entry| !self.saved.is_recorded_removal(entry))
+            // The status offers the Undo of these itself.
+            .filter(|entry| !self.just_took_off(&entry.id))
             .filter_map(|entry| {
                 let after = state_of(&self.saved, &entry.id);
                 let kept = after.as_ref().is_some_and(|(platform, path, _)| {

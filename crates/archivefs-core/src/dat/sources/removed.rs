@@ -4,10 +4,14 @@
 //! the removal, as the receipts of recognised systems are: there is never a
 //! removal without its record, nor a record of one that did not happen. Only
 //! the list changes; no catalogue file is touched either way.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::config::{DatSourceConfigEntry, RemovedSourceConfigEntry};
 use super::{DatSourceEntry, DatSourceRegistry};
+
+/// How many removals are kept. Before the oldest one that can still be undone
+/// has to go, [`DatSourceRegistry::removal_that_must_go`] names it.
+pub const REMOVALS_KEPT: usize = 50;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct RemovedSource {
@@ -46,6 +50,8 @@ pub struct Removal {
     pub folder: PathBuf,
     /// What Undo would put back.
     pub names: Vec<String>,
+    /// Of those, how many were switched on.
+    pub switched_on: usize,
     /// Not put back: a catalogue with the same path is in the list again.
     pub in_list_again: Vec<String>,
 }
@@ -58,8 +64,12 @@ impl DatSourceRegistry {
         ids: &[String],
         batch: &str,
         unix_seconds: u64,
-        folder: &std::path::Path,
+        folder: &Path,
     ) -> usize {
+        if !ids.iter().any(|id| self.get(id).is_some()) {
+            return 0;
+        }
+        self.make_room();
         let before = self.removed.len();
         for id in ids {
             if let Some(entry) = self.remove(id) {
@@ -74,11 +84,53 @@ impl DatSourceRegistry {
         self.removed.len() - before
     }
 
-    /// Whether this entry was taken off the list and can be put back.
-    pub fn is_recorded_removal(&self, entry: &DatSourceEntry) -> bool {
+    /// The oldest removal, when the next one takes its place although it can
+    /// still be undone. The person is told before or as it goes.
+    pub fn removal_that_must_go(&self) -> Option<Removal> {
+        let mut removals = self.removals();
+        (removals.len() >= REMOVALS_KEPT && removals.iter().all(|one| !one.names.is_empty()))
+            .then(|| removals.pop())
+            .flatten()
+    }
+
+    /// Makes room for one more: what has nothing left to undo goes first.
+    fn make_room(&mut self) {
+        loop {
+            let removals = self.removals();
+            if removals.len() < REMOVALS_KEPT {
+                return;
+            }
+            let Some(gone) = removals
+                .iter()
+                .rev()
+                .find(|one| one.names.is_empty())
+                .or(removals.last())
+            else {
+                return;
+            };
+            self.removed.retain(|one| one.batch != gone.batch);
+        }
+    }
+
+    /// Whether this removal took this entry.
+    pub fn removal_took(&self, batch: &str, id: &str) -> bool {
         self.removed
             .iter()
-            .any(|one| one.entry.id == entry.id && one.entry.path == entry.path)
+            .any(|one| one.batch == batch && one.entry.id == id)
+    }
+
+    /// The entries a removal would put back, as they were.
+    pub fn removed_entries(&self, batch: &str) -> impl Iterator<Item = &DatSourceEntry> {
+        self.removed
+            .iter()
+            .filter(move |one| one.batch == batch)
+            .map(|one| &one.entry)
+    }
+
+    /// The entry was put back another way: nothing is left to undo for it.
+    pub fn forget_removed(&mut self, entry: &DatSourceEntry) {
+        self.removed
+            .retain(|one| one.entry.id != entry.id || one.entry.path != entry.path);
     }
 
     /// The removals that are recorded, the newest first.
@@ -93,6 +145,7 @@ impl DatSourceRegistry {
                         unix_seconds: one.unix_seconds,
                         folder: one.folder.clone(),
                         names: Vec::new(),
+                        switched_on: 0,
                         in_list_again: Vec::new(),
                     });
                     removals.len() - 1
@@ -103,6 +156,7 @@ impl DatSourceRegistry {
             if again {
                 removals[at].in_list_again.insert(0, name);
             } else {
+                removals[at].switched_on += usize::from(one.entry.enabled);
                 removals[at].names.insert(0, name);
             }
         }
@@ -110,7 +164,7 @@ impl DatSourceRegistry {
         removals
     }
 
-    /// Puts one removal back, switched off. What was added since stays as it
+    /// Puts one removal back as it was, on or off. What was added since stays as it
     /// is: an entry whose path is in the list again is not put back and stays
     /// recorded, and one whose ID was given away gets a new one. Returns how
     /// many came back.
@@ -118,7 +172,6 @@ impl DatSourceRegistry {
         let mut back = 0;
         for one in std::mem::take(&mut self.removed) {
             let mut entry = one.entry.clone();
-            entry.enabled = false;
             if self.get(&entry.id).is_some() {
                 entry.id = self.suggest_id(&entry.path);
             }
@@ -201,5 +254,38 @@ mod tests {
         // Only what is still out of the list stays recorded.
         assert!(registry.removals()[0].names.is_empty());
         assert_eq!(registry.undo_removal("one"), 0);
+    }
+
+    #[test]
+    fn the_oldest_removal_is_named_before_it_goes() {
+        let mut registry = DatSourceRegistry::new();
+        let mut remove = |registry: &mut DatSourceRegistry, n: usize| {
+            let id = format!("dat-{n}");
+            registry
+                .put_back(entry(&id, &format!("/gone/{id}")))
+                .unwrap();
+            registry.remove_recorded(&[id], &n.to_string(), n as u64, Path::new("/gone"));
+        };
+        for n in 0..REMOVALS_KEPT {
+            assert_eq!(registry.removal_that_must_go(), None);
+            remove(&mut registry, n);
+        }
+        assert_eq!(registry.removal_that_must_go().unwrap().batch, "0");
+        remove(&mut registry, REMOVALS_KEPT);
+        assert_eq!(registry.removals().len(), REMOVALS_KEPT);
+        assert!(!registry.removal_took("0", "dat-0"));
+
+        // One with nothing left to undo goes before any that can be undone.
+        registry.put_back(entry("again", "/gone/dat-7")).unwrap();
+        assert_eq!(registry.removal_that_must_go(), None);
+        remove(&mut registry, REMOVALS_KEPT + 1);
+        assert!(!registry.removal_took("7", "dat-7"));
+        assert!(registry.removal_took("1", "dat-1"));
+        // Taking off nothing pushes nothing out.
+        assert_eq!(
+            registry.remove_recorded(&["none".into()], "x", 99, Path::new("/")),
+            0
+        );
+        assert_eq!(registry.removals().len(), REMOVALS_KEPT);
     }
 }
