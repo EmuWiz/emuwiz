@@ -283,7 +283,10 @@ fn a_list_waits_for_unsaved_changes_on_the_page_and_does_not_save_them() {
     );
     assert!(!files.list.exists(), "neither change was saved");
     on_page(&mut app, DatSourcesPageAction::Save);
-    assert!(settle(&mut app, &context), "identification looks again");
+    let told = page(&mut app).identity_enrichment_generation();
+    settle(&mut app, &context);
+    let now = page(&mut app).identity_enrichment_generation();
+    assert_eq!(now, told + 1, "identification looks again");
     assert!(in_the_saved_list(&files, &added));
     let mut mine = added.clone();
     mine.dat_path = own;
@@ -336,7 +339,7 @@ fn undo_works_for_a_list_the_open_page_has_not_heard_of() {
     let (mut app, files, added, mine) = with_open_page(&context, directory.path());
     let path = mine.dat_path.clone();
     page(&mut app).apply(DatSourcesPageAction::AddFile { path });
-    let entered = auto_catalogues::enter_in_list(&files.journal, &files.list, &added, false);
+    let entered = auto_catalogues::enter_in_list(&files.journal, &files.list, &added, Wish::Nobody);
     let Entered::Added(entered) = entered else {
         panic!("{entered:?}");
     };
@@ -360,6 +363,152 @@ fn undo_works_for_a_list_the_open_page_has_not_heard_of() {
     page(&mut app).apply(DatSourcesPageAction::Save);
     assert!(in_the_saved_list(&files, &mine));
     assert!(!in_the_saved_list(&files, &added));
+}
+
+/// However many lists a run adds, the library is read again once: a large one
+/// takes long. With the page open the page asks for it, otherwise the run.
+#[test]
+fn many_added_lists_ask_for_one_library_reload() {
+    for open in [true, false] {
+        let context = eframe::egui::Context::default();
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, files, added, _) = with_open_page(&context, directory.path());
+        if !open {
+            app.native_workflows = None;
+        }
+        let mut lists = vec![added.clone()];
+        for number in 2..5 {
+            let mut other = added.clone();
+            other.list_key = format!("{} {number}", added.list_key);
+            let folder = directory.path().join(format!("store{number}/objects"));
+            std::fs::create_dir_all(&folder).unwrap();
+            other.dat_path = folder.join(added.dat_path.file_name().unwrap());
+            std::fs::copy(&added.dat_path, &other.dat_path).unwrap();
+            lists.push(other);
+        }
+        AutoState::update(&files.journal, |state| state.added = lists.clone()).unwrap();
+        let told = open.then(|| page(&mut app).identity_enrichment_generation());
+        let (sender, receiver) = mpsc::channel();
+        let report = auto_catalogues::RunReport {
+            unlisted: auto_catalogues::Unlisted {
+                lost: lists.split_off(2),
+                ..Default::default()
+            },
+            added: lists.clone(),
+            ..Default::default()
+        };
+        let lost = report.unlisted.lost.clone();
+        sender.send(Ok(report)).unwrap();
+        app.dat_auto_update.catalogues = Some(receiver);
+        let start = std::time::Instant::now();
+        let mut reloads = 0;
+        loop {
+            reloads += u64::from(app.poll_dat_auto_update(&context));
+            let state = &app.dat_auto_update;
+            if state.step.is_none() && state.steps.is_empty() {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for list in lists.iter().chain(&lost) {
+            assert!(in_the_saved_list(&files, list), "{}", list.list_key);
+        }
+        if let Some(told) = told {
+            assert_eq!(reloads, 0, "the page asks");
+            reloads = page(&mut app).identity_enrichment_generation() - told;
+        }
+        assert_eq!(reloads, 1, "page open: {open}");
+    }
+}
+
+/// The DATs page is opened after the list was saved and before the run says
+/// so: the page sees no change, so the run asks for the reload itself.
+#[test]
+fn a_page_opened_halfway_does_not_lose_the_library_reload() {
+    let context = eframe::egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, files, added, _) = with_open_page(&context, directory.path());
+    app.native_workflows = None;
+    let (sender, receiver) = mpsc::channel();
+    let report = auto_catalogues::RunReport {
+        added: vec![added.clone()],
+        ..Default::default()
+    };
+    sender.send(Ok(report)).unwrap();
+    app.dat_auto_update.catalogues = Some(receiver);
+    assert!(!app.poll_dat_auto_update(&context), "the worker has begun");
+    let start = std::time::Instant::now();
+    while !in_the_saved_list(&files, &added) {
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut workflows = Box::new(super::super::native_workflows::NativeWorkflows::new(
+        context.clone(),
+    ));
+    workflows.app.load_dat_sources_page(files.list.clone());
+    app.native_workflows = Some(workflows);
+    assert!(page(&mut app).knows(&added.dat_path));
+    let told = page(&mut app).identity_enrichment_generation();
+    let by_run = settle(&mut app, &context);
+    let by_page = page(&mut app).identity_enrichment_generation() - told;
+    assert_eq!(u64::from(by_run) + by_page, 1);
+}
+
+/// A catalogue that verified a game is kept for the system its header names:
+/// saved by a worker, as EmuWiz's finding, with the page open or not.
+#[test]
+fn a_catalogue_that_verified_a_game_is_kept_for_its_system() {
+    use archivefs_core::dat::sources::{
+        DatSourceEntry, DatSourceKind, DatSourceRegistry, PlatformProvenance,
+        load_dat_sources_config_from, save_dat_sources_config_to, validation::validate_dat_source,
+    };
+    for open in [true, false] {
+        let context = eframe::egui::Context::default();
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, files, ..) = with_open_page(&context, directory.path());
+        let dat = directory.path().join("gbc.dat");
+        std::fs::write(
+            &dat,
+            "<?xml version=\"1.0\"?><datafile><header><name>Nintendo - Game Boy Color</name>\
+             <version>1</version><author>No-Intro</author></header><game name=\"One\">\
+             <rom name=\"One.gbc\" size=\"4\" crc=\"0c7e7fd8\" \
+             sha1=\"a94a8fe5ccb19ba61c4c0873d391e987982fbbd3\"/></game></datafile>",
+        )
+        .unwrap();
+        let mut entry =
+            DatSourceEntry::new("gbc".into(), "GBC list".into(), dat, DatSourceKind::File);
+        let (report, _) = validate_dat_source(&entry, Default::default());
+        entry.health = report.to_health(&entry.path, entry.kind);
+        let mut registry = DatSourceRegistry::new();
+        registry.add(entry).unwrap();
+        save_dat_sources_config_to(&files.list, &registry.to_config()).unwrap();
+        app.native_workflows = None;
+        if open {
+            let mut workflows = Box::new(super::super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ));
+            workflows.app.load_dat_sources_page(files.list.clone());
+            app.native_workflows = Some(workflows);
+        }
+        let told = open.then(|| page(&mut app).identity_enrichment_generation());
+        app.use_catalogue_for("gbc".into(), "Game Boy Color".into(), "GBC list".into());
+        let mut reloads = u64::from(settle(&mut app, &context));
+        if let Some(told) = told {
+            reloads += page(&mut app).identity_enrichment_generation() - told;
+            assert!(!page(&mut app).is_dirty(), "the page knows it as saved");
+        }
+        assert_eq!(reloads, 1, "page open: {open}");
+        let saved = load_dat_sources_config_from(&files.list).unwrap();
+        let (saved, _) = DatSourceRegistry::from_config(&saved);
+        let entry = saved.get("gbc").unwrap();
+        assert_eq!(entry.platform.as_deref(), Some("Game Boy Color"));
+        assert_eq!(
+            entry.platform_provenance(),
+            PlatformProvenance::AppliedFromRecognition
+        );
+        assert!(activity_says(&app, "GBC list is used for Game Boy Color"));
+    }
 }
 
 /// An edit made on the page while the worker adds a list: both are kept.
@@ -498,5 +647,52 @@ fn an_old_record_is_asked_about_in_activity_and_the_answer_is_kept() {
         assert_eq!(in_the_saved_list(&files, &added), add);
         let later = auto_catalogues::unlisted(&files.journal, &files.list).unwrap();
         assert_eq!(later, Default::default(), "not asked again");
+    }
+}
+
+/// The button on a game's page: its download joins the catalogue list, and
+/// the page hears when it could not.
+#[test]
+fn a_catalogue_asked_for_on_a_games_page_reaches_the_list_or_says_why_not() {
+    for damaged in [false, true] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        let directory = tempfile::tempdir().unwrap();
+        let (files, added) = downloaded_list(directory.path(), Some(false));
+        app.dat_auto_update.files = Some(files.clone());
+        if damaged {
+            std::fs::write(&added.dat_path, "something else").unwrap();
+        }
+        let report = auto_catalogues::RunReport {
+            added: vec![added.clone()],
+            ..Default::default()
+        };
+        // A game the library no longer has, so no check follows.
+        let game = 999_999;
+        app.start_get_catalogue(game, move || Ok(report));
+        let start = std::time::Instant::now();
+        while app.review.get_catalogue.working() {
+            assert!(start.elapsed().as_secs() < 30);
+            app.poll_get_catalogue(&context);
+            app.poll_dat_auto_update(&context);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(in_the_saved_list(&files, &added), !damaged);
+        let note = app.review.get_catalogue.said(game).unwrap_or_default();
+        assert_eq!(note.contains("not as EmuWiz saved it"), damaged, "{note}");
+    }
+}
+
+/// A page hears whether the list it asked for is new, so that a list that was
+/// there before is not offered again and again.
+#[test]
+fn a_games_page_hears_whether_its_list_was_there_before() {
+    let directory = tempfile::tempdir().unwrap();
+    let (files, added) = downloaded_list(directory.path(), Some(false));
+    for expected in [InList::New, InList::Before] {
+        let heard = std::cell::RefCell::new(Vec::new());
+        Step::Enter(vec![added.clone()], Why::ForGame(7))
+            .run(&files, |news| heard.borrow_mut().extend(news.for_game));
+        assert_eq!(heard.into_inner(), [(7, Ok(expected))]);
     }
 }
