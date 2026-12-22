@@ -46,22 +46,20 @@ impl SetupPortabilityState {
                     self.start(ui.ctx(), || collect_setup_default().map(Outcome::Collected));
                 }
                 let clicked = ui.button("Preview setup file…").clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .set_title("Preview EmuWiz setup — no changes applied")
+                    .add_filter("EmuWiz setup", &["json"])
+                    .pick_file_if(ui.ctx(), clicked)
                 {
-                    if let Some(path) = crate::ui::picker::Dialog::new()
-                        .set_title("Preview EmuWiz setup — no changes applied")
-                        .add_filter("EmuWiz setup", &["json"])
-                        .pick_file_if(ui.ctx(), clicked)
-                    {
-                        self.export = None;
-                        self.imported = None;
-                        self.preview = None;
-                        self.remaps.clear();
-                        self.start(ui.ctx(), move || {
-                            let manifest = read_setup_manifest(&path)?;
-                            let preview = preview_setup_import(&manifest, &SetupPathRemaps::new())?;
-                            Ok(Outcome::Imported(manifest, preview))
-                        });
-                    }
+                    self.export = None;
+                    self.imported = None;
+                    self.preview = None;
+                    self.remaps.clear();
+                    self.start(ui.ctx(), move || {
+                        let manifest = read_setup_manifest(&path)?;
+                        let preview = preview_setup_import(&manifest, &SetupPathRemaps::new())?;
+                        Ok(Outcome::Imported(manifest, preview))
+                    });
                 }
             });
         });
@@ -108,18 +106,17 @@ impl SetupPortabilityState {
             let clicked = ui
                 .add_enabled(!busy, egui::Button::new("Save setup file…"))
                 .clicked();
-            if !busy {
-                if let Some(path) = crate::ui::picker::Dialog::new()
+            if !busy
+                && let Some(path) = crate::ui::picker::Dialog::new()
                     .set_title("Export EmuWiz setup")
                     .add_filter("EmuWiz setup", &["json"])
                     .set_file_name("emuwiz-setup.json")
                     .save_file_if(ui.ctx(), clicked)
-                {
-                    let manifest = manifest.clone();
-                    self.start(ui.ctx(), move || {
-                        export_setup_new(&path, &manifest).map(|_| Outcome::Exported(path))
-                    });
-                }
+            {
+                let manifest = manifest.clone();
+                self.start(ui.ctx(), move || {
+                    export_setup_new(&path, &manifest).map(|_| Outcome::Exported(path))
+                });
             }
         }
         let mut remap = None;
