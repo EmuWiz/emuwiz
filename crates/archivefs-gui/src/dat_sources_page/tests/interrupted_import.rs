@@ -32,12 +32,18 @@ fn download(root: &Path) -> DetectedPack {
         }
         writer.finish().unwrap();
     }
+    // Size and time as they are, as the look at Downloads reads them.
+    let meta = path.metadata().unwrap();
+    let modified = meta.modified().unwrap();
     DetectedPack {
-        size_bytes: path.metadata().unwrap().len(),
+        size_bytes: meta.len(),
         path,
         kind: DetectedPackKind::Tosec,
         dat_count: 3,
-        modified_unix_seconds: 7,
+        modified_unix_seconds: modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
     }
 }
 
@@ -69,21 +75,10 @@ fn only_unfinished(page: &DatSourcesPageState) -> ImportAttempt {
 fn other_endings(page: &mut DatSourcesPageState, root: &Path) {
     let zip = root.join("pack.zip");
     let good = std::fs::read(&zip).unwrap();
-    let key = |mut pack: DetectedPack| {
-        let meta = pack.path.metadata().unwrap();
-        pack.size_bytes = meta.len();
-        pack.modified_unix_seconds = meta
-            .modified()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        pack
-    };
 
     // Damaged: said once, and left alone until the file changes.
     std::fs::write(&zip, "this is no ZIP file").unwrap();
-    let damaged = key(download(root));
+    let damaged = download(root);
     page.act_on_detected_packs(vec![damaged.clone()]);
     page.wait_tosec_job();
     let one = only_unfinished(page);
@@ -95,7 +90,7 @@ fn other_endings(page: &mut DatSourcesPageState, root: &Path) {
 
     // The file is a good one now, and something outside it stops the import.
     std::fs::write(&zip, &good).unwrap();
-    let pack = key(download(root));
+    let pack = download(root);
     let packs_path = page.tosec_packs_path.clone();
     let ends = |page: &mut DatSourcesPageState, result| {
         attempts::begin(&packs_path, &zip, true, false).unwrap();
@@ -181,6 +176,7 @@ fn step() {
             }
         }
         "start again" => {
+            assert_eq!(attempts::file_key(&pack.path), Some(pack.seen_key()));
             start(&mut page, &pack);
             assert_eq!(
                 page.tosec_packs.len(),
