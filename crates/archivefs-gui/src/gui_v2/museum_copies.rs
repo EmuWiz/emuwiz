@@ -14,9 +14,17 @@ use archivefs_core::patch_manager::{
 
 use super::library::Game;
 
-/// Programs whose games are discs or folders. The library rarely has their
-/// checksum, so Explore works it out first and refuses any other version.
-const CHECKED_FIRST: [&str; 4] = ["pcsx_rearmed_libretro", "pcsx2", "scummvm", EXPLORE_MAME];
+/// Programs whose games are discs or folders, of which the library rarely has
+/// the checksum, and the NES cores, whose list counts some games without the
+/// file's header. Explore works it out first and refuses any other version.
+const CHECKED_FIRST: [&str; 6] = [
+    "pcsx_rearmed_libretro",
+    "pcsx2",
+    "scummvm",
+    EXPLORE_MAME,
+    "fceumm_libretro",
+    "mesen_libretro",
+];
 
 /// How far one copy gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +440,21 @@ mod tests {
         let mut other = library("MegaDrive", &["Zed (USA)"]);
         identify(&mut other.games[0], &"f".repeat(40));
         assert!(offered(&list, &other).unwrap_err().contains("checksum"));
+    }
+
+    #[test]
+    fn a_nes_game_with_another_checksum_is_checked_first() {
+        let list = list("Nintendo - Nintendo Entertainment System", "mesen_libretro");
+        let mut games = library("NES", &["Zed (USA)"]);
+        identify(&mut games.games[0], &"f".repeat(40));
+        assert_eq!(offered(&list, &games), Ok((vec!["0".into()], true)));
+        let mut other = library("NES", &["Zed (Europe)"]);
+        identify(&mut other.games[0], &"f".repeat(40));
+        assert!(
+            offered(&list, &other)
+                .unwrap_err()
+                .contains("another region")
+        );
     }
 
     #[test]
