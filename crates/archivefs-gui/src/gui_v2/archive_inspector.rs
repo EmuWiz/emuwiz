@@ -13,7 +13,7 @@ use archivefs_core::dat::archive::{
     limits::ArchiveLimits,
     rar::{RarError, RarProvider},
     sevenz::SevenZArchiveSource,
-    zip_preflight::{ZipPreflightError, preflight_zip},
+    zip_preflight::{ZipPreflightError, preflight_zip, reads_to_its_end},
 };
 use archivefs_core::dat::library_identity_summary::{
     DatAuditCompleteness, DatProvenanceFreshness, DatVerificationState, DiscFileState,
@@ -458,7 +458,9 @@ fn inspect_zip_physical(path: &Path) -> Result<InspectorReport, Failure> {
         preflight_zip(&mut file, size, &limits, &AtomicBool::new(false)).map_err(|error| {
             let technical = format!("physical ZIP listing refused: {error:?}");
             match error {
-                ZipPreflightError::Corrupt(_) => Failure {
+                // A failed read also arrives here: damaged only when the whole
+                // file can still be read.
+                ZipPreflightError::Corrupt(_) if reads_to_its_end(&mut file, size) => Failure {
                     message: DAMAGED_ZIP.into(),
                     technical,
                 },
@@ -893,6 +895,21 @@ fn show_report(ui: &mut egui::Ui, inspection: &ArchiveInspection) {
 mod tests {
     use super::*;
     use archivefs_core::dat::library_identity_summary::ArchiveMemberProvenance;
+
+    #[test]
+    fn a_cut_off_zip_is_damaged_and_an_unreachable_one_is_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Game.zip");
+        std::fs::write(&path, [b"PK\x03\x04".as_slice(), &[1; 4096]].concat()).unwrap();
+        let cut = inspect_zip_physical(&path).unwrap_err();
+        assert_eq!(cut.message, DAMAGED_ZIP);
+        let gone = inspect_zip_physical(&temp.path().join("Gone.zip")).unwrap_err();
+        assert!(
+            gone.message.contains("drive is connected"),
+            "{}",
+            gone.message
+        );
+    }
 
     fn zip_report(names: &[&str], shown: usize) -> InspectorReport {
         InspectorReport {

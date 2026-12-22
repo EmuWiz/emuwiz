@@ -6,8 +6,9 @@
 //! prefix, so a folder left behind by a crash is listed as an unfinished copy.
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::zip::{ZipExtractError, extract_zip_members_to};
-use crate::dat::archive::zip_preflight::{ZipPreflightError, preflight_zip};
+use crate::dat::archive::zip_preflight::{ZipPreflightError, preflight_zip, reads_to_its_end};
 use crate::optical_patch_tree::{Content, file_content, refuse, require_free_space};
+use crate::patch_output_recovery::tree::staging_in;
 use crate::safe_read::TrustedRoots;
 use crate::saturn_patch_apply::{MAX_COMPONENT_BYTES, MAX_SOURCE_BYTES};
 use std::fs::{self, File};
@@ -30,7 +31,14 @@ impl UnpackedSaturnZip {
         let parent = zip
             .parent()
             .ok_or_else(|| refuse("the ZIP has no folder"))?;
-        let content = file_content(zip, MAX_SOURCE_BYTES)?;
+        let content = file_content(zip, MAX_SOURCE_BYTES).map_err(|error| {
+            if error.raw_os_error().is_some() {
+                refuse(UNREADABLE)
+            } else {
+                error
+            }
+        })?;
+        let explain = |error| explain(error, zip, content.size);
         let limits = ArchiveLimits {
             max_member_logical_bytes: MAX_COMPONENT_BYTES,
             max_archive_logical_bytes: MAX_SOURCE_BYTES,
@@ -47,9 +55,7 @@ impl UnpackedSaturnZip {
         });
         // The working folder and the patched copy exist at the same time.
         require_free_space(work_parent, unpacked.saturating_mul(2))?;
-        let work = tempfile::Builder::new()
-            .prefix(".emuwiz-patch-tree-")
-            .tempdir_in(work_parent)?;
+        let work = staging_in(work_parent)?;
         let members = extract_zip_members_to(
             zip,
             &TrustedRoots::from_paths([parent.to_owned()]),
@@ -98,8 +104,19 @@ impl UnpackedSaturnZip {
     }
 }
 
-fn explain(error: ZipExtractError) -> io::Error {
+const UNREADABLE: &str =
+    "This ZIP could not be read. Check that its drive is connected, then try again";
+
+/// Plain words for the person. A ZIP is called damaged only when the whole
+/// file can still be read.
+fn explain(error: ZipExtractError, zip: &Path, size: u64) -> io::Error {
+    let readable = || File::open(zip).is_ok_and(|mut file| reads_to_its_end(&mut file, size));
     match error {
+        ZipExtractError::Corrupt(_) | ZipExtractError::Preflight(ZipPreflightError::Corrupt(_))
+            if !readable() =>
+        {
+            refuse(UNREADABLE)
+        }
         ZipExtractError::Corrupt(_) | ZipExtractError::Preflight(ZipPreflightError::Corrupt(_)) => {
             refuse("This ZIP is damaged or incomplete")
         }
@@ -114,7 +131,7 @@ fn explain(error: ZipExtractError) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Read, Seek, Write};
 
     fn zip(path: &Path, members: &[(&str, &[u8])]) {
         let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
@@ -161,6 +178,55 @@ mod tests {
         let escape = UnpackedSaturnZip::unpack(&path, temp.path()).unwrap_err();
         assert!(escape.to_string().contains("not safe"), "{escape}");
         assert!(!temp.path().parent().unwrap().join("game.cue").exists());
+        // It promises 100 bytes and unpacks 4096: stopped at what it promised.
+        zip(&path, &[("game.cue", b"cue"), ("game.bin", &[7; 4096])]);
+        let mut lying = fs::read(&path).unwrap();
+        let real = 4096u32.to_le_bytes();
+        let sizes: Vec<_> = (0..lying.len() - 4)
+            .filter(|&at| lying[at..at + 4] == real)
+            .collect();
+        assert_eq!(sizes.len(), 2, "local and central header");
+        for at in sizes {
+            lying[at..at + 4].copy_from_slice(&100u32.to_le_bytes());
+        }
+        fs::write(&path, lying).unwrap();
+        let lie = UnpackedSaturnZip::unpack(&path, temp.path()).unwrap_err();
+        assert!(lie.to_string().contains("member size"), "{lie}");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    /// A drive that goes away part-way: reads start failing.
+    struct Lost(std::io::Cursor<Vec<u8>>);
+    impl io::Read for Lost {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.0.position() >= 16 {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            let room = buffer.len().min(16);
+            self.0.read(&mut buffer[..room])
+        }
+    }
+    impl io::Seek for Lost {
+        fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_zip_that_cannot_be_read_is_not_called_damaged() {
+        let temp = tempfile::tempdir().unwrap();
+        let gone = UnpackedSaturnZip::unpack(&temp.path().join("Gone.zip"), temp.path());
+        assert_eq!(gone.unwrap_err().to_string(), UNREADABLE);
+        // Gone after it was first read.
+        let late = explain(
+            ZipExtractError::Corrupt("read".into()),
+            &temp.path().join("Gone.zip"),
+            64,
+        );
+        assert_eq!(late.to_string(), UNREADABLE);
+        let bytes = std::io::Cursor::new(vec![0; 64]);
+        assert!(reads_to_its_end(&mut bytes.clone(), 64));
+        assert!(!reads_to_its_end(&mut bytes.clone(), 65));
+        assert!(!reads_to_its_end(&mut Lost(bytes), 64));
     }
 }

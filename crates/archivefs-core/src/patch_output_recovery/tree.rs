@@ -26,10 +26,28 @@ use crate::dat::rename_apply::noclobber::rename_noreplace;
 /// their destination under this name with their journal.
 const STAGING_PREFIX: &str = ".emuwiz-patch-tree-";
 
-/// Whether a file or folder name is a kept, unpublished patched copy or its
-/// journal: never a game for a library scan.
-pub fn is_kept_copy_name(name: &str) -> bool {
-    name.starts_with(STAGING_PREFIX)
+/// Random letters and digits after the prefix.
+const STAGING_RANDOM: usize = 6;
+
+/// A new, uniquely named staging folder inside `parent`.
+pub(crate) fn staging_in(parent: &Path) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .rand_bytes(STAGING_RANDOM)
+        .tempdir_in(parent)
+}
+
+/// Whether `path` is a staging folder this module named: never a game for a
+/// library scan. Only a real folder with the exact generated name counts, so
+/// a folder of the player's own is not hidden by a similar one.
+pub fn is_kept_copy(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(STAGING_PREFIX))
+        .is_some_and(|random| {
+            random.len() == STAGING_RANDOM && random.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 const MAX_ENTRIES: usize = 16_384;
@@ -319,10 +337,7 @@ where
     plan.revalidate()?;
     absent(&plan.destination)?;
     let parent = plan.destination.parent().unwrap();
-    let staging = tempfile::Builder::new()
-        .prefix(STAGING_PREFIX)
-        .tempdir_in(parent)?
-        .keep();
+    let staging = staging_in(parent)?.keep();
     let owned = directory(&staging)?;
     let result = (|| {
         produce(&staging)?;
@@ -419,7 +434,7 @@ fn load(path: &Path) -> io::Result<(File, Receipt)> {
         || !receipt
             .staging
             .file_name()
-            .is_some_and(|s| is_kept_copy_name(&s.to_string_lossy()))
+            .is_some_and(|s| s.to_string_lossy().starts_with(STAGING_PREFIX))
         || receipt.plan.destination == receipt.staging
         || receipt.plan.destination == path
     {

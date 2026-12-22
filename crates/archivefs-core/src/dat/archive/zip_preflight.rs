@@ -434,6 +434,14 @@ fn read_exact_at<R: Read + Seek>(
         .map_err(|error| corrupt(&format!("truncated ZIP metadata: {error}")))
 }
 
+/// Whether all `len` bytes can be read now. A `Corrupt` answer also covers a
+/// failed read, so this is asked before calling a file damaged: a drive that
+/// went away is not a damaged ZIP. Reads the whole file; call on a worker.
+pub fn reads_to_its_end<R: Read + Seek>(reader: &mut R, len: u64) -> bool {
+    reader.seek(SeekFrom::Start(0)).is_ok()
+        && std::io::copy(reader, &mut std::io::sink()).is_ok_and(|read| read == len)
+}
+
 fn corrupt(detail: &str) -> ZipPreflightError {
     ZipPreflightError::Corrupt(detail.to_string())
 }

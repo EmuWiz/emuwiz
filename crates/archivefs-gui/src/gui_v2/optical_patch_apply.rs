@@ -136,14 +136,14 @@ fn apply(reviewed: &Reviewed) -> Result<Applied, String> {
     })
 }
 
-/// The first free "<name>.patched" folder in `home`.
+/// The first free "<name> - patched" folder in `home`.
 fn free_destination(home: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, String> {
     let name = name.to_string_lossy();
     for n in 1..=9 {
         let candidate = home.join(if n == 1 {
-            format!("{name}.patched")
+            format!("{name} - patched")
         } else {
-            format!("{name}.patched-{n}")
+            format!("{name} - patched {n}")
         });
         if std::fs::symlink_metadata(&candidate).is_err() {
             return Ok(candidate);

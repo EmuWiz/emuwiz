@@ -513,12 +513,15 @@ fn journal_whose_destination_is_or_contains_an_input_is_refused() {
 #[test]
 fn a_copy_taken_out_by_undo_is_not_a_game_for_the_scan() {
     let temp = tempfile::tempdir().unwrap();
-    let kept = temp.path().join(".emuwiz-patch-tree-abc");
-    fs::create_dir(&kept).unwrap();
-    fs::write(kept.join("Kept.sfc"), b"kept").unwrap();
+    let kept = staging_in(temp.path()).unwrap();
+    fs::write(kept.path().join("Kept.sfc"), b"kept").unwrap();
+    let own = temp.path().join(".emuwiz-patch-tree-my games");
+    fs::create_dir(&own).unwrap();
+    fs::write(own.join("Own.sfc"), b"own").unwrap();
     fs::write(temp.path().join("Game.sfc"), b"game").unwrap();
     let found = crate::ingestion::discovery::discover_source(temp.path());
     let found = format!("{found:?}");
     assert!(found.contains("Game.sfc"), "{found}");
+    assert!(found.contains("Own.sfc"), "{found}");
     assert!(!found.contains("Kept.sfc"), "{found}");
 }

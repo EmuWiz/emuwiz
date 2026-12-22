@@ -40,6 +40,7 @@ pub(super) fn show(ui: &mut egui::Ui, place: &Place) -> bool {
     match place.folder() {
         Ok(folder) => {
             ui.label(format!("The patched copy goes to: {}", folder.display()));
+            ui.label("EmuWiz adds this folder to your game folders, so the copy shows up in your library.");
         }
         Err(error) => {
             ui.colored_label(ui.visuals().warn_fg_color, error);

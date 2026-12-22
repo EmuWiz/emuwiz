@@ -105,7 +105,7 @@ fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
     let patch_before = fs::read(&f.patch).unwrap();
     let reviewed = saturn::review(&f.cue, &f.patch, Some(1), &f.home()).unwrap();
     let library = f.temp.path().join("library");
-    assert_eq!(reviewed.destination, library.join("Game (Japan).patched"));
+    assert_eq!(reviewed.destination, library.join("Game (Japan) - patched"));
     // Preview writes nothing at all.
     assert!(!reviewed.destination.exists());
     assert!(records(&library, &f.folder).found.is_empty());
@@ -184,7 +184,8 @@ fn other_games_journal(library: &Path) -> PathBuf {
     let other = library.join("Other Game");
     fs::create_dir(&other).unwrap();
     fs::write(other.join("disc.bin"), b"another game").unwrap();
-    let plan = tree::TreePatchPlan::review(&[other], &library.join("Other Game.patched")).unwrap();
+    let plan =
+        tree::TreePatchPlan::review(&[other], &library.join("Other Game - patched")).unwrap();
     tree::prepare(
         &plan,
         |staging| fs::write(staging.join("disc.bin"), b"another game, patched"),
@@ -281,13 +282,16 @@ fn saturn_review_refuses_wrong_disc_shared_folder_ssp_and_stale_preview() {
 fn an_existing_patched_folder_is_never_reused_or_replaced() {
     let f = saturn();
     let library = f.temp.path().join("library");
-    fs::create_dir(library.join("Game (Japan).patched")).unwrap();
-    fs::write(library.join("Game (Japan).patched/keep.txt"), b"mine").unwrap();
+    fs::create_dir(library.join("Game (Japan) - patched")).unwrap();
+    fs::write(library.join("Game (Japan) - patched/keep.txt"), b"mine").unwrap();
     let reviewed = saturn::review(&f.cue, &f.patch, Some(1), &f.home()).unwrap();
-    assert_eq!(reviewed.destination, library.join("Game (Japan).patched-2"));
+    assert_eq!(
+        reviewed.destination,
+        library.join("Game (Japan) - patched 2")
+    );
     apply(&reviewed).unwrap();
     assert_eq!(
-        fs::read(library.join("Game (Japan).patched/keep.txt")).unwrap(),
+        fs::read(library.join("Game (Japan) - patched/keep.txt")).unwrap(),
         b"mine"
     );
 }
@@ -418,7 +422,7 @@ fn gdi_file_replacement_makes_a_new_copy_and_undo_leaves_the_original_alone() {
         &f.temp.path().join("library"),
     )
     .unwrap();
-    assert_eq!(reviewed.destination, library.join("Disc.patched"));
+    assert_eq!(reviewed.destination, library.join("Disc - patched"));
     assert!(!reviewed.destination.exists());
 
     let applied = apply(&reviewed).unwrap();
@@ -511,7 +515,7 @@ fn workflow_panel_needs_a_preview_and_an_explicit_confirmation() {
     assert!(preview.contains("Original modified: NO"));
     assert!(preview.contains("Create patched copy"));
     assert!(!shared.lock().unwrap().confirmed);
-    assert!(!library.join("Game (Japan).patched").exists());
+    assert!(!library.join("Game (Japan) - patched").exists());
     // Changing an input throws the Preview away.
     shared.lock().unwrap().clear_review();
     assert!(!render(&shared).contains("Create patched copy"));
@@ -570,7 +574,7 @@ fn a_preview_that_lands_after_an_input_change_is_dropped() {
     assert!(panel.contains("Patch declared for disc 1"));
     assert!(panel.contains("Create patched copy"));
     assert!(!shared.lock().unwrap().confirmed);
-    assert!(!library.join("Game (Japan).patched").exists());
+    assert!(!library.join("Game (Japan) - patched").exists());
 }
 
 #[test]
@@ -729,7 +733,7 @@ fn a_zipped_saturn_game_gets_a_patched_copy_with_undo_and_no_leftovers() {
     assert!(work.is_dir());
     assert_eq!(
         reviewed.destination,
-        library.join("Zipped Game (v1.0) (Japan).patched")
+        library.join("Zipped Game (v1.0) (Japan) - patched")
     );
     // The working folder of the check on screen is not called abandoned.
     let shared = Shared::default();

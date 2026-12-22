@@ -604,9 +604,7 @@ fn walk_source(
                 entry.map_err(|error| DiscoveryError::Io(format!("{}: {error}", dir.display())))?;
             let path = entry.path();
             if crate::dat::rename_apply::is_private_recovery_path(&path)
-                || path.file_name().is_some_and(|name| {
-                    crate::patch_output_recovery::tree::is_kept_copy_name(&name.to_string_lossy())
-                })
+                || crate::patch_output_recovery::tree::is_kept_copy(&path)
             {
                 continue;
             }
