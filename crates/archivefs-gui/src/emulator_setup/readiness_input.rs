@@ -3659,14 +3659,14 @@ mod xemu_choice_tests {
         set_in_memory_for_test("xemu", Some(Choice::Path { path: gone.clone() }));
         let mut gone_roots = roots.clone();
         gone_roots.explicit_executables = vec![gone.clone()];
-        let (offered, default) = eligible(&gone_roots, Some(&gone));
+        let (offered, default) = eligible(&gone_roots, Some(gone.as_path()));
         assert!(offered.is_empty(), "{offered:?}");
         assert_eq!(default, None);
 
         set_in_memory_for_test("xemu", Some(Choice::Path { path: kvm.clone() }));
         let mut kvm_roots = roots.clone();
         kvm_roots.explicit_executables = vec![kvm.clone()];
-        let (offered, default) = eligible(&kvm_roots, Some(&kvm));
+        let (offered, default) = eligible(&kvm_roots, Some(kvm.as_path()));
         set_in_memory_for_test("xemu", None);
         assert_eq!(offered.len(), 1, "{offered:?}");
         assert!(
