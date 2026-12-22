@@ -18,6 +18,7 @@ use archivefs_core::patch_manager::{
     build_cheat_candidates, default_cheat_source_cache_root, inspect_retroarch_cheat_source,
     load_cheat_catalogue_snapshot, trusted_retroarch_cheat_sources,
 };
+use eframe::egui;
 
 use super::library::Game;
 
