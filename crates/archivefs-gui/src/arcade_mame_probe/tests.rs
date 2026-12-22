@@ -880,3 +880,37 @@ fn an_unfinished_check_leaves_the_set_state_not_known_never_incomplete() {
     let real = settle(&good, &dir, &[]);
     assert_eq!(real.resolution.as_ref().unwrap().state, SetState::Complete);
 }
+
+#[test]
+fn a_second_lookup_joins_the_running_check_and_closing_stops_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let calls = root.path().join("calls");
+    let slow = root.path().join("slow");
+    write_script(
+        &slow,
+        &format!("#!/bin/sh\necho x >> {}\nsleep 20\n", calls.display()),
+    );
+    // The first lookup starts the check; the second (Play pressed again) finds
+    // it running and does not start another.
+    assert!(matches!(
+        lookup_with(&slow, &dir, &[], &[]),
+        Some(Lookup::Checking)
+    ));
+    assert!(matches!(
+        lookup_with(&slow, &dir, &[], &[]),
+        Some(Lookup::Checking)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !calls.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let started = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert_eq!(started.lines().count(), 1, "a second check was started");
+    // Closing EmuWiz stops it, and leaves no answer behind.
+    cancel_all();
+    let state = manager().state.lock().unwrap();
+    let id: Id = (slow.clone(), dir.clone(), Vec::new());
+    assert!(!state.inflight.contains_key(&id), "check still running");
+    assert!(!state.done.contains_key(&id) && !state.failed.contains_key(&id));
+}

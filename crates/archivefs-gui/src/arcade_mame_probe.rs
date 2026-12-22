@@ -802,6 +802,26 @@ pub(crate) fn invalidate_path(set_dir: &Path) {
     }
 }
 
+/// Closing EmuWiz: stops every running MAME check and gives each a moment
+/// (its process group is killed within ~10 ms of the flag) so none is left
+/// behind. A cancelled check leaves no trace in the caches.
+pub(crate) fn cancel_all() {
+    if let Ok(state) = manager().state.lock() {
+        for flight in state.inflight.values() {
+            flight.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline
+        && manager()
+            .state
+            .lock()
+            .is_ok_and(|state| !state.inflight.is_empty())
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Stops foreground probes for any folder other than `keep`.
 pub(crate) fn cancel_foreground_except(keep: Option<&Path>) {
     if let Ok(state) = manager().state.lock() {

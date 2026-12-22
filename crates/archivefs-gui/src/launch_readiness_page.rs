@@ -1546,6 +1546,20 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
             GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
         });
     }
+    // The builder's own reason, for the standalone emulators whose builder
+    // says why it declined (the card must never guess "held back by a
+    // warning" when the real reason is something else, such as no
+    // catalogue-verified identity).
+    if requests.is_empty()
+        && let mut preferred_candidates = plan.candidates.iter().filter(preferred)
+        && let (Some(only), None) = (preferred_candidates.next(), preferred_candidates.next())
+        && let Some(reason) = declined_by_builder(plan, only)
+    {
+        return GamerPlayAction::BlockedTyped(GamerBlocker::new(
+            GamerBlockerKind::NoSafeEmulator,
+            reason,
+        ));
+    }
     if requests.len() == 1 {
         return GamerPlayAction::Launch(Box::new(
             requests.into_iter().next().expect("one request"),
@@ -6919,6 +6933,17 @@ fn typed_launch_request(
         melonds,
     )
     .map(TypedLaunchRequest::Standalone)
+}
+
+/// Why the request builder of this candidate's emulator declined it, for
+/// the builders that say (Hatari, RMG, Stella, Snes9x, Mesen).
+fn declined_by_builder(plan: &LaunchPlan, candidate: &LaunchCandidate) -> Option<String> {
+    hatari::offer_for(plan, candidate)
+        .and_then(Result::err)
+        .or_else(|| rmg::offer_for(plan, candidate).and_then(Result::err))
+        .or_else(|| stella::offer_for(plan, candidate).and_then(Result::err))
+        .or_else(|| snes9x::offer_for(plan, candidate).and_then(Result::err))
+        .or_else(|| mesen::offer_for(plan, candidate).and_then(Result::err))
 }
 
 fn candidate_emulator_name(candidate: &LaunchCandidate) -> Option<&'static str> {

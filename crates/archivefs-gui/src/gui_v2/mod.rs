@@ -3431,6 +3431,8 @@ impl eframe::App for App {
         // set they give up saves nothing, so no half-written result remains.
         self.auto_identify.stop_for_session();
         self.saved_recheck.stop();
+        // A running MAME check ends with the window, never left behind.
+        crate::arcade_mame_probe::cancel_all();
         self.mods.shutdown_finder();
     }
 
