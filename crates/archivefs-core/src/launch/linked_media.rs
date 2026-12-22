@@ -983,6 +983,7 @@ fn layouts_use(dirs: &[&Path]) -> Vec<Use> {
 /// reaches the clean-up at "already starting or running" until EmuWiz closes.
 const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+#[cfg(test)]
 /// [`layouts_in_use_in`] on its own thread, given up on after `limit`: not
 /// finished in time counts as in use, like anything else that cannot be told.
 ///
@@ -1168,6 +1169,7 @@ fn started_before(
     Some(started + std::time::Duration::from_secs(1) < created)
 }
 
+#[cfg(test)]
 /// [`layouts_in_use`] over the given process folder (tests give a made-up one).
 fn layouts_in_use_in(
     proc_root: &Path,
