@@ -166,6 +166,7 @@ fn blurb(entry: &KnownDiscovery) -> String {
 
 /// One of the entry's screenshots, whole, on black. Read only once it is in
 /// view, so a long list does not read every picture at the start.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn picture(
     ui: &mut egui::Ui,
     thumbs: &mut Thumbs,
