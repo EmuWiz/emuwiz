@@ -332,35 +332,6 @@ mod tests {
         (dir, roots, plan, candidate)
     }
 
-    /// A request that was empty a moment ago and is accepted now (the file's
-    /// answer arrived in between) is "checking", not "no safe emulator".
-    #[test]
-    fn a_game_the_builder_accepts_is_reported_as_accepted() {
-        let _worker = crate::storage_gate::as_worker();
-        let (_dir, _roots, plan, candidate) = fixture(0);
-        assert!(super::super::accepted_by_builder(&plan, &candidate));
-        assert_eq!(super::super::declined_by_builder(&plan, &candidate), None);
-    }
-
-    /// The card says the builder's own reason (not a guess) for Hatari, RMG,
-    /// Stella, Snes9x and Mesen alike: all five go through one function.
-    #[test]
-    fn the_play_card_gives_the_builders_own_reason_for_a_declined_stella_game() {
-        let _worker = crate::storage_gate::as_worker();
-        let (dir, _roots, plan, mut candidate) = fixture(0);
-        let odd = dir.path().join("homebrew.zzz");
-        std::fs::write(&odd, vec![0x5a_u8; 4096]).unwrap();
-        candidate.content.resolved_path = Some(odd);
-        let reason = offer_for(&plan, &candidate)
-            .expect("a Stella candidate")
-            .err()
-            .expect("an unsupported file is declined");
-        assert_eq!(
-            super::super::declined_by_builder(&plan, &candidate),
-            Some(reason)
-        );
-    }
-
     #[test]
     fn selected_atari2600_starts_and_reports_exit_without_touching_the_game() {
         // Reads the row's link answer as a background worker does.
@@ -494,15 +465,8 @@ mod tests {
     }
 
     fn blue_request(plan: &LaunchPlan) -> Request {
-        let action = blue_play(plan);
-        let GamerPlayAction::Launch(request) = action else {
-            let why = match &action {
-                GamerPlayAction::BlockedTyped(blocker) => {
-                    format!("{:?}: {}", blocker.kind, blocker.detail)
-                }
-                _ => "not blocked, and not a launch".into(),
-            };
-            panic!("Blue Play must offer the Stella launch: {why}")
+        let GamerPlayAction::Launch(request) = blue_play(plan) else {
+            panic!("Blue Play must offer the Stella launch")
         };
         let TypedLaunchRequest::Standalone(StandaloneLaunchRequest::Stella(request)) = *request
         else {
