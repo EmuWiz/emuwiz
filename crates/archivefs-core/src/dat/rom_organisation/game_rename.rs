@@ -438,48 +438,54 @@ fn first_save_lands_beside(
 ) -> bool {
     use crate::emulator_environment::FsProbe;
     use crate::emulator_environment::retroarch::{ConfigReadOutcome, SaveDirectoryStatus};
-    report.profiles.is_empty()
-        || report.profiles.iter().any(|profile| {
-            let file = &profile.config_file;
-            if file.probe == FsProbe::Missing {
-                return true;
-            }
-            if !matches!(file.read, ConfigReadOutcome::Parsed { complete: true, .. })
-                || file.path.lossy
-            {
-                return true;
-            }
-            let in_content_dir = match std::fs::read(&file.path.display) {
-                Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => String::from_utf8_lossy(&bytes)
-                    .lines()
-                    .filter_map(|line| line.split_once('='))
-                    .rfind(|(name, _)| name.trim() == "savefiles_in_content_dir")
-                    .is_some_and(|(_, value)| value.trim().trim_matches('"') == "true"),
-                _ => true,
-            };
-            if in_content_dir {
-                return true;
-            }
-            let mut set_here = false;
-            for finding in profile
-                .save_directories
-                .iter()
-                .filter(|finding| finding.config_key == "savefile_directory")
-            {
-                match (&finding.directory, finding.status) {
-                    (
-                        Some(directory),
-                        SaveDirectoryStatus::Usable | SaveDirectoryStatus::NotWritable,
-                    ) if !directory.lossy => {
-                        if finding.core_name.is_none() {
-                            set_here = true;
-                        }
+    report.profiles.iter().all(|profile| {
+        profile.config_file.probe == FsProbe::Missing
+            && profile.config_directory.probe == FsProbe::Missing
+    }) || report.profiles.iter().any(|profile| {
+        let file = &profile.config_file;
+        // A place discovery looks at where RetroArch has never been:
+        // nothing of it decides anything.
+        if file.probe == FsProbe::Missing && profile.config_directory.probe == FsProbe::Missing {
+            return false;
+        }
+        if file.probe == FsProbe::Missing {
+            return true;
+        }
+        if !matches!(file.read, ConfigReadOutcome::Parsed { complete: true, .. }) || file.path.lossy
+        {
+            return true;
+        }
+        let in_content_dir = match std::fs::read(&file.path.display) {
+            Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .rfind(|(name, _)| name.trim() == "savefiles_in_content_dir")
+                .is_some_and(|(_, value)| value.trim().trim_matches('"') == "true"),
+            _ => true,
+        };
+        if in_content_dir {
+            return true;
+        }
+        let mut set_here = false;
+        for finding in profile
+            .save_directories
+            .iter()
+            .filter(|finding| finding.config_key == "savefile_directory")
+        {
+            match (&finding.directory, finding.status) {
+                (
+                    Some(directory),
+                    SaveDirectoryStatus::Usable | SaveDirectoryStatus::NotWritable,
+                ) if !directory.lossy => {
+                    if finding.core_name.is_none() {
+                        set_here = true;
                     }
-                    _ => return true,
                 }
+                _ => return true,
             }
-            !set_here
-        })
+        }
+        !set_here
+    })
 }
 
 /// Rename refusal (O8): RetroArch names saves after the game file, so a

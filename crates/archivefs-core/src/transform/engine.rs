@@ -1457,6 +1457,12 @@ impl Run<'_, '_, '_> {
                 }
             }
         }
+        // An interrupted Undo resumed later: a save made at the new place
+        // meanwhile would be left behind (O8), as at its start. Checked
+        // before the catalogue's write lock is taken.
+        if !compensating && !towards_destination && matches!(p.kind, PlanKind::Undo { .. }) {
+            super::plan::no_progress_made_since_move(p).map_err(StepError::Refused)?;
+        }
         // Read in full before the catalogue's write lock is taken.
         let landed = self.landed(member, towards_destination);
         let mut mv = self.catalogue(member, towards_destination)?;
@@ -1473,11 +1479,6 @@ impl Run<'_, '_, '_> {
             && p.strategy == Strategy::CopyVerifyRetire
         {
             super::plan::no_new_saved_progress(p).map_err(StepError::Refused)?;
-        }
-        // An interrupted Undo resumed later: a save made at the new place
-        // meanwhile would be left behind (O8), as at its start.
-        if !compensating && !towards_destination && matches!(p.kind, PlanKind::Undo { .. }) {
-            super::plan::no_progress_made_since_move(p).map_err(StepError::Refused)?;
         }
         // Re-prove the content the row is about to name, and that the
         // original is unmodified (I6), immediately before the swap.

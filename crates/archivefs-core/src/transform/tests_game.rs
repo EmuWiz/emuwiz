@@ -2108,7 +2108,8 @@ fn undo_that_takes_saves_back_waits_for_retroarch_to_close() {
 
     let set = Set::new(false);
     std::fs::remove_file(&set.files[3]).unwrap();
-    let (plan, digest) = set.plan();
+    let p = set.preview(std::slice::from_ref(&set.cue));
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
     assert_eq!(
         apply(&set.fx.ctx(), &plan, &digest).unwrap(),
         TxnState::Complete
@@ -2132,7 +2133,8 @@ fn undo_that_takes_saves_back_waits_for_retroarch_to_close() {
 fn a_resumed_undo_looks_again_for_a_save_made_meanwhile() {
     let set = Set::new(false);
     std::fs::remove_file(&set.files[3]).unwrap();
-    let (plan, digest) = set.plan();
+    let p = set.preview(std::slice::from_ref(&set.cue));
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
     assert_eq!(
         apply(&set.fx.ctx(), &plan, &digest).unwrap(),
         TxnState::Complete
