@@ -264,7 +264,7 @@ impl DatSourceConfigEntry {
         }
     }
 
-    pub(super) fn from_entry(entry: &DatSourceEntry) -> Self {
+    pub(crate) fn from_entry(entry: &DatSourceEntry) -> Self {
         Self {
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
