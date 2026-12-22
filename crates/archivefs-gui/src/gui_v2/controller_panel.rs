@@ -421,6 +421,35 @@ fn keyboard_note(status: &PadStatus) -> Option<&'static str> {
         .then_some("Your keyboard buttons are kept too.")
 }
 
+/// "N of M buttons are mapped" while some have no binding; once every button
+/// has one, say how many still use only the keyboard instead.
+fn partial_headline(status: &PadStatus) -> String {
+    let total = status.total_essential();
+    let mapped = status.mapped_essential();
+    if mapped < total {
+        return format!("{mapped} of {total} buttons are mapped.");
+    }
+    let keyboard_only = status
+        .rows
+        .iter()
+        .filter(|r| r.essential)
+        .filter(|r| {
+            !r.bindings
+                .iter()
+                .any(|b| !b.starts_with("Keyboard/") && !b.starts_with("Pointer-"))
+        })
+        .count();
+    format!(
+        "{} of {total} buttons use a game controller; {} only the keyboard.",
+        total - keyboard_only,
+        if keyboard_only == 1 {
+            "1 still uses".to_string()
+        } else {
+            format!("{keyboard_only} still use")
+        }
+    )
+}
+
 fn headline(status: &PadStatus) -> (String, Chip) {
     let devices = |d: &[u32]| {
         d.iter()
@@ -441,14 +470,7 @@ fn headline(status: &PadStatus) -> (String, Chip) {
             "No controller is set up for player 1.".into(),
             Chip::Attention,
         ),
-        PadVerdict::Partial => (
-            format!(
-                "{} of {} buttons are mapped.",
-                status.mapped_essential(),
-                status.total_essential()
-            ),
-            Chip::Attention,
-        ),
+        PadVerdict::Partial => (partial_headline(status), Chip::Attention),
     }
 }
 
@@ -1378,6 +1400,27 @@ mod tests {
         let missing = status(PadVerdict::Partial, false);
         assert_eq!(chip_label(&missing), "Needs setup");
         assert_eq!(keyboard_note(&missing), None);
+    }
+
+    #[test]
+    fn a_fully_bound_pad_with_keyboard_only_buttons_says_so_instead_of_all_mapped() {
+        let row = |label: &'static str, binding: &str| controller::PadRow {
+            key: label,
+            label,
+            essential: true,
+            bindings: vec![binding.into()],
+        };
+        let status = PadStatus {
+            pad_type: None,
+            rows: vec![row("Cross", "SDL-0/A"), row("Start", "Keyboard/Enter")],
+            verdict: PadVerdict::Partial,
+            devices: vec![0],
+            keyboard_kept: false,
+        };
+        assert_eq!(
+            partial_headline(&status),
+            "1 of 2 buttons use a game controller; 1 still uses only the keyboard."
+        );
     }
 
     #[test]
