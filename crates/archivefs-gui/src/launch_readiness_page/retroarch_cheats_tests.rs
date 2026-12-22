@@ -1210,3 +1210,28 @@ fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_pl
         .is_none()
     );
 }
+
+#[test]
+fn a_game_in_a_zip_says_before_play_that_its_cheats_are_not_started_yet() {
+    use super::installed_cheats::{CardButton, card_words, state};
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let game = root.join("Game.zip");
+    fs::write(&game, b"zip bytes").unwrap();
+    let file = root.join("Game.cht");
+    fs::write(
+        &file,
+        "cheats = 1\ncheat0_desc = \"Infinite Lives\"\ncheat0_code = \"AAAA\"\ncheat0_enable = true\n",
+    )
+    .unwrap();
+    // Cheats & Mods wrote the file for this game.
+    archivefs_core::patch_manager::record_tie(&root.join("data"), &game, &file).unwrap();
+    let found = state(&game, &root.join("data"));
+    let (words, button) = card_words(&found).expect("the card says something");
+    assert!(
+        words.contains("1 cheat (Infinite Lives) are saved"),
+        "{words}"
+    );
+    assert!(words.contains("ZIP"), "{words}");
+    assert_eq!(button, CardButton::None);
+}

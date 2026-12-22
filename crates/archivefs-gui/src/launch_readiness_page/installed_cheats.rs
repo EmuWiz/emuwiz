@@ -52,12 +52,23 @@ fn is_archive(game: &Path) -> bool {
     })
 }
 
+/// Why Play does not start the cheats of a game inside a ZIP, 7z, RAR or CHD.
+pub(crate) const ARCHIVE_WHY: &str =
+    "a game inside a ZIP, 7z, RAR or CHD is not started with these cheats yet";
+
 /// Never on the window's thread.
 pub(crate) fn state(game: &Path, data_dir: &Path) -> InstalledState {
-    let written = if is_archive(game) {
-        WrittenCht::None
-    } else {
-        written_cht_for_game(game, data_dir)
+    let found = written_cht_for_game(game, data_dir);
+    // A game inside an archive is played through its own staged route, which
+    // does not start cheats from here yet: say so beside the cheats that are on.
+    let written = match found {
+        WrittenCht::Ours(file) | WrittenCht::Ask(file) if is_archive(game) => {
+            WrittenCht::Unusable {
+                file,
+                why: ARCHIVE_WHY.into(),
+            }
+        }
+        other => other,
     };
     let file = match &written {
         WrittenCht::Ours(file) | WrittenCht::Ask(file) | WrittenCht::Unusable { file, .. } => {
