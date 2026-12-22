@@ -299,10 +299,14 @@ impl DatSourcesPageState {
         if found.is_empty() {
             return false;
         }
-        let Ok(state_path) = auto_catalogues::default_state_path() else {
+        let Some(state_path) = self.downloads_state_path() else {
             return false;
         };
-        let Ok(state) = AutoState::load(&state_path) else {
+        // It may have been switched off since the look began.
+        let Some(state) = AutoState::load(&state_path)
+            .ok()
+            .filter(|state| state.enabled)
+        else {
             return false;
         };
         let mut seen_now = Vec::new();
@@ -361,12 +365,21 @@ impl DatSourcesPageState {
         self.remember_downloads(done.into_iter().collect());
     }
 
+    /// Where it is kept which downloads were dealt with.
+    fn downloads_state_path(&self) -> Option<PathBuf> {
+        self.automatic_catalogues_path()
+            .or_else(|| auto_catalogues::default_state_path().ok())
+    }
+
     /// `false`: that could not be saved, and the page says so.
     pub(super) fn remember_downloads(&mut self, keys: Vec<String>) -> bool {
         if keys.is_empty() {
             return true;
         }
-        let saved = auto_catalogues::default_state_path().and_then(|path| {
+        let path = self
+            .downloads_state_path()
+            .map_or_else(auto_catalogues::default_state_path, Ok);
+        let saved = path.and_then(|path| {
             AutoState::update(&path, |fresh| {
                 for list in [&mut fresh.packs_seen, &mut fresh.packs_settled] {
                     list.extend(keys.iter().cloned());
@@ -458,14 +471,17 @@ pub(super) fn reconcile_catalogues(
     database_path: Option<&Path>,
 ) -> Reconciled {
     let switched_on = reactivate_for_library(state_path, registry_path, database_path);
-    let automatic = AutoState::load(state_path).is_ok_and(|state| state.enabled);
-    let systems_set = if automatic && registry_path.exists() {
+    let automatic = || AutoState::load(state_path).is_ok_and(|state| state.enabled);
+    let systems_set = if automatic() && registry_path.exists() {
         // A refusal (the list changed meanwhile) changes nothing; the next
         // reconcile looks again.
-        archivefs_core::dat::sources::recognition::apply_automatic_matches(registry_path)
-            .ok()
-            .flatten()
-            .map_or(0, |applied| applied.applied.len())
+        archivefs_core::dat::sources::recognition::apply_automatic_matches(
+            registry_path,
+            &automatic,
+        )
+        .ok()
+        .flatten()
+        .map_or(0, |applied| applied.applied.len())
     } else {
         0
     };

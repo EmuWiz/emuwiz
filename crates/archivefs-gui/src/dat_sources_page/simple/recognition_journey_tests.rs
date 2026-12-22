@@ -920,6 +920,99 @@ fn turning_automatic_catalogues_on_sets_the_certain_systems_now_and_off_undoes_n
     assert_eq!(std::fs::read(&config).unwrap(), before);
 }
 
+/// A No-Intro pack in Downloads, as the look finds it.
+fn found_pack(root: &Path) -> archivefs_core::dat::pack_detect::DetectedPack {
+    archivefs_core::dat::pack_detect::DetectedPack {
+        path: root.join("Downloads/No-Intro Love Pack.zip"),
+        kind: archivefs_core::dat::pack_detect::DetectedPackKind::NoIntro,
+        dat_count: 200,
+        dat_names: Default::default(),
+        size_bytes: 5_000_000,
+        modified_unix_seconds: 1,
+    }
+}
+
+#[test]
+fn what_a_look_finds_after_the_switch_went_off_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, automatic, mut state) = read_with_automatic_off(dir.path());
+    let context = egui::Context::default();
+    let before = std::fs::read(&config).unwrap();
+    state.auto_card.turn(&automatic, true, &context);
+    let turned = state.auto_card.take_turned().unwrap();
+    state.automatic_catalogues_turned(turned);
+    // The look runs, and its answer comes after the switch went off.
+    state.pack_look_wanted = None;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    state.pack_detect = Some(receiver);
+    state.poll();
+    state.auto_card.turn(&automatic, false, &context);
+    state.poll();
+    let found = vec![found_pack(dir.path())];
+    sender.send((None, found, Default::default())).unwrap();
+    look(&mut state);
+    assert!(state.no_intro_selected_pack.is_none());
+    assert!(!state.is_busy());
+    assert_eq!(state.auto_card.message(), None);
+    // The worker's own last step looks at the switch, too.
+    let set =
+        crate::dat_sources_page::pack_autodetect::reconcile_catalogues(&automatic, &config, None);
+    assert_eq!(set, Default::default());
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}
+
+#[test]
+fn turning_automatic_catalogues_on_never_changes_a_system_a_person_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, automatic, mut state) = read_with_automatic_off(dir.path());
+    // Another one than its header names.
+    state.apply(DatSourcesPageAction::AssignPlatformNow {
+        id: "src-165".into(),
+        platform: "Virtual Boy".into(),
+    });
+    let chosen = std::fs::read(&config).unwrap();
+    state
+        .auto_card
+        .turn(&automatic, true, &egui::Context::default());
+    look(&mut state);
+    assert_eq!(
+        saved_platforms(&config)[0].1.as_deref(),
+        Some("Virtual Boy")
+    );
+    assert_eq!(std::fs::read(&config).unwrap(), chosen);
+}
+
+#[test]
+fn a_restart_keeps_the_switch_and_what_it_did_and_does_nothing_twice() {
+    use archivefs_core::dat::auto_catalogues::AutoState;
+    let dir = tempfile::tempdir().unwrap();
+    let (config, automatic, mut state) = read_with_automatic_off(dir.path());
+    let context = egui::Context::default();
+    state.auto_card.turn(&automatic, true, &context);
+    look(&mut state);
+    assert!(state.act_on_detected_packs(vec![found_pack(dir.path())]));
+    assert!(state.no_intro_selected_pack.is_some());
+    let list = std::fs::read(&config).unwrap();
+    let switch = std::fs::read(&automatic).unwrap();
+    assert!(AutoState::load(&automatic).unwrap().enabled);
+    drop(state);
+
+    let mut state = page(dir.path());
+    assert_eq!(
+        state.draft.get("src-165").unwrap().platform.as_deref(),
+        Some("Game Boy Color")
+    );
+    // What a start does with the switch on: the same look, with the same pack
+    // still in Downloads.
+    state.pack_look_wanted = Some(context);
+    look(&mut state);
+    assert!(!state.act_on_detected_packs(vec![found_pack(dir.path())]));
+    assert!(state.no_intro_selected_pack.is_none());
+    assert_eq!(state.view().pack_notice, None);
+    assert_eq!(std::fs::read(&config).unwrap(), list);
+    assert_eq!(std::fs::read(&automatic).unwrap(), switch);
+}
+
 /// The page never says that everything is ready while games wait for a
 /// catalogue that only lacks its system.
 #[test]
