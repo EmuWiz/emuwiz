@@ -5643,7 +5643,7 @@ fn detect_direct_image_header_platform(path: &Path) -> (Option<&'static str>, Ve
     (platform, report.inspection_problems)
 }
 
-const XBOX_PLATFORM: &str = "Xbox";
+pub(crate) const XBOX_PLATFORM: &str = "Xbox";
 
 /// Whether an `.iso`/`.xiso` is worth one look for an Original Xbox
 /// `default.xbe`: its system is unknown, or "Xbox" only from its folder or

@@ -8604,17 +8604,21 @@ impl Database {
         Ok(missing.len() as i64)
     }
 
-    /// Reads the confirmed Xbox discs the quick path found unread. Each is
-    /// checked again first (its assignment may have changed in this scan).
-    /// Cancel stops further reads at once; a disc not read keeps no report,
-    /// so the next scan takes it. After a few read errors (storage that
-    /// dropped out) the rest wait for the next scan rather than each asking
-    /// a dead drive. Each scan starts at a different place in the list, so
-    /// discs that never read cannot keep the ones behind them waiting.
-    fn read_confirmed_xbox_discs(
+    /// Reads, after a source is persisted, the confirmed Xbox discs not yet
+    /// read and the discs that may be Xbox (a look for `default.xbe`). Each
+    /// is checked again first (its assignment may have changed in this
+    /// scan); a disc of another system, or one the player or a catalogue
+    /// placed, is never opened for a look. Cancel stops further reads at
+    /// once; a disc not read keeps no report, so the next scan takes it.
+    /// After a few read errors (storage that dropped out) the rest wait for
+    /// the next scan rather than each asking a dead drive, and at most
+    /// [`XBE_LOOKS_PER_SCAN`] looks are made per source per scan. Each scan
+    /// starts at a different place in the list, so discs that never read
+    /// cannot keep the ones behind them waiting.
+    fn read_xbox_discs(
         &mut self,
         folder: &RegisteredSourceFolder,
-        to_read: &[(&Archive, i64)],
+        to_read: &[(&Archive, i64, XboxDisc)],
         scan_run_id: i64,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
@@ -8622,35 +8626,48 @@ impl Database {
             return Ok(());
         }
         let start = usize::try_from(scan_run_id.rem_euclid(to_read.len() as i64)).unwrap_or(0);
-        let (mut read_errors, mut deferred) = (0usize, 0usize);
-        for (archive, archive_id) in to_read[start..].iter().chain(&to_read[..start]) {
+        let (mut read_errors, mut deferred, mut looks) = (0usize, 0usize, 0usize);
+        for (archive, archive_id, want) in to_read[start..].iter().chain(&to_read[..start]) {
+            let look = *want == XboxDisc::Look;
             if cancel.load(std::sync::atomic::Ordering::Relaxed)
                 || read_errors >= DISC_READ_ERRORS_PER_SCAN
+                || (look && looks >= XBE_LOOKS_PER_SCAN)
             {
                 deferred += 1;
                 continue;
             }
-            crate::exit_hold::progress();
             let assignment = self.current_platform_assignment(*archive_id)?;
-            if is_vouched_xbox(assignment.as_ref())
-                && record_confirmed_xbox_disc(
+            let read = if look {
+                if !may_be_xbox_by_assignment(assignment.as_ref()) {
+                    continue;
+                }
+                looks += 1;
+                crate::exit_hold::progress();
+                look_for_default_xbe(self, folder, archive, *archive_id)?
+            } else if is_vouched_xbox(assignment.as_ref()) {
+                crate::exit_hold::progress();
+                record_confirmed_xbox_disc(
                     self,
                     folder,
                     archive,
                     *archive_id,
                     assignment.as_ref().map(|(platform, _)| platform.as_str()),
-                )? == DiscRead::ReadError
-            {
+                )?
+            } else {
+                continue;
+            };
+            if read == DiscRead::ReadError {
                 read_errors += 1;
             }
             crate::exit_hold::progress();
         }
         if deferred > 0 || read_errors > 0 {
             info!(
-                "unchanged reconciliation source={} confirmed_xbox_discs_deferred={} read_errors={}",
+                "xbox discs source={} deferred={} read_errors={} default_xbe_looks={}",
                 folder.path.display(),
                 deferred,
-                read_errors
+                read_errors,
+                looks
             );
         }
         Ok(())
@@ -8691,7 +8708,7 @@ impl Database {
         // Rows never read whose system was vouched as Xbox after the last
         // full scan (the player confirmed it): read here, one disc at a time.
         let mut unread_xbox = HashSet::<i64>::new();
-        let mut to_read: Vec<(&Archive, i64)> = Vec::new();
+        let mut to_read: Vec<(&Archive, i64, XboxDisc)> = Vec::new();
         let rows = statement
             .query_map(params![source_folder_id], |row| {
                 let path: Vec<u8> = row.get(1)?;
@@ -8762,10 +8779,12 @@ impl Database {
             // here, after every row is reconciled; every other row stays
             // untouched.
             if archive.kind == ArchiveKind::DirectGameImage && unread_xbox.contains(archive_id) {
-                to_read.push((archive, *archive_id));
+                to_read.push((archive, *archive_id, XboxDisc::Confirmed));
+            } else if may_look_for_default_xbe(archive) {
+                to_read.push((archive, *archive_id, XboxDisc::Look));
             }
         }
-        self.read_confirmed_xbox_discs(folder, &to_read, scan_run_id, cancel)?;
+        self.read_xbox_discs(folder, &to_read, scan_run_id, cancel)?;
 
         // A source can contain catalogue rows no longer present in the
         // walk. Preserve the existing missing-file semantics, including the
@@ -12566,6 +12585,7 @@ fn scan_and_persist_folders_transaction(
                         persist_complete,
                         withheld_missing_kinds,
                         &settled_areas,
+                        control.cancel,
                     )
                 }),
             Ok(()) => persist_one_folder(
@@ -12576,6 +12596,7 @@ fn scan_and_persist_folders_transaction(
                 persist_complete,
                 withheld_missing_kinds,
                 &settled_areas,
+                control.cancel,
             ),
         };
         let persisted = persisted.and_then(|result| {
@@ -12927,9 +12948,11 @@ fn persist_one_folder(
     complete: bool,
     withheld_missing_kinds: &[&str],
     areas: &nested_scan::SettledAreas,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ScanRunCounts> {
     let mut counts = ScanRunCounts::default();
     let mut seen_archive_ids = Vec::with_capacity(archives.len());
+    let mut xbox_discs: Vec<(&Archive, i64, XboxDisc)> = Vec::new();
 
     let identity = crate::catalogue_health::source_root_identity(&folder.path);
     for archive in archives {
@@ -13057,9 +13080,13 @@ fn persist_one_folder(
             } else {
                 // Never replay evidence after an effective platform change.
                 database.persist_identity_report(outcome.archive_id, archive, None)?;
+                if may_look_for_default_xbe(archive) {
+                    xbox_discs.push((archive, outcome.archive_id, XboxDisc::Look));
+                }
             }
         }
     }
+    database.read_xbox_discs(folder, &xbox_discs, scan_run_id, cancel)?;
 
     if complete {
         counts.archives_missing = database.mark_unseen_archives_missing(
@@ -13103,6 +13130,97 @@ enum DiscRead {
 thread_local! {
     /// Confirmed Xbox discs the quick path tried to read on this thread.
     static CONFIRMED_XBOX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Looks for `default.xbe` made on this thread.
+    static DEFAULT_XBE_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What a scan reads on a disc after its source is persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XboxDisc {
+    /// A disc the player or a catalogue confirmed as Xbox, not yet read.
+    Confirmed,
+    /// A disc whose system is unknown or Xbox only by its folder: does it
+    /// hold an Original Xbox `default.xbe`?
+    Look,
+}
+
+/// `default.xbe` looks per source per scan; the rest follow in later scans.
+const XBE_LOOKS_PER_SCAN: usize = 25;
+
+/// Discs looked at in this session that hold no valid `default.xbe`, with
+/// their size and time when looked at: never looked at again until they
+/// change. Kept in memory only (no schema change); never an identity.
+static NO_DEFAULT_XBE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<PathBuf, (Option<u64>, Option<std::time::SystemTime>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn file_facts(archive: &Archive) -> (Option<u64>, Option<std::time::SystemTime>) {
+    (archive.identity.size_bytes, archive.identity.modified_time)
+}
+
+/// Whether a disc should get a `default.xbe` look: an `.iso`/`.xiso` whose
+/// system is unknown or Xbox by its folder, not looked at unchanged before.
+fn may_look_for_default_xbe(archive: &Archive) -> bool {
+    archive.kind == ArchiveKind::DirectGameImage
+        && crate::may_be_xbox_disc(&archive.path, &archive.identity)
+        && NO_DEFAULT_XBE
+            .lock()
+            .map(|looked| looked.get(&archive.path) != Some(&file_facts(archive)))
+            .unwrap_or(true)
+}
+
+/// No current platform, or "Xbox" only inferred (folder, name): a system
+/// the player set or a catalogue verified is never overridden.
+fn may_be_xbox_by_assignment(assignment: Option<&(String, String)>) -> bool {
+    match assignment {
+        None => true,
+        Some((platform, source)) => {
+            platform == crate::XBOX_PLATFORM
+                && PlatformProvenanceClass::of(source) == PlatformProvenanceClass::Inferred
+        }
+    }
+}
+
+/// Looks for an Original Xbox `default.xbe` on one disc. Found: the disc is
+/// Xbox from its own header (scan cache, platform and title ID recorded, so
+/// the next scan keeps it). Not found: noted for this session, nothing
+/// recorded. Unreadable: nothing noted, the next scan tries again.
+fn look_for_default_xbe(
+    database: &mut Database,
+    folder: &RegisteredSourceFolder,
+    archive: &Archive,
+    archive_id: i64,
+) -> Result<DiscRead> {
+    #[cfg(test)]
+    DEFAULT_XBE_LOOKS.with(|looks| looks.set(looks.get() + 1));
+    let trusted = crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
+    let title = crate::safe_read::open_bounded_read(&archive.path, &trusted)
+        .ok()
+        .and_then(|file| {
+            crate::xbox_boot_evidence::xbox_title_id_in_disc_image(&mut file.into_file())
+        });
+    if title.is_none() {
+        if disc_read_failed(&archive.path, &trusted) {
+            return Ok(DiscRead::ReadError);
+        }
+        if let Ok(mut looked) = NO_DEFAULT_XBE.lock() {
+            looked.insert(archive.path.clone(), file_facts(archive));
+        }
+        return Ok(DiscRead::Recorded);
+    }
+    let mut xbox = archive.clone();
+    xbox.identity.platform = Some(crate::XBOX_PLATFORM.into());
+    xbox.identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+    database.persist_scan_fingerprint(folder.id, &folder.path, &xbox)?;
+    assign_platform_for_scanned_archive(database, folder, &xbox, archive_id, true)?;
+    record_disc_identity(
+        database,
+        folder,
+        &xbox,
+        archive_id,
+        Some(crate::XBOX_PLATFORM),
+    )?;
+    Ok(DiscRead::Recorded)
 }
 
 /// Reads one confirmed Xbox disc on the quick path. A report is kept unless
@@ -17379,6 +17497,10 @@ mod tests {
     /// keeps a report saying so without failing the scan.
     /// A synthetic Xbox disc whose default.xbe carries title ID 4D530058.
     fn synthetic_xbox_disc() -> Vec<u8> {
+        synthetic_xbox_disc_titled(0x4D53_0058)
+    }
+
+    fn synthetic_xbox_disc_titled(title_id: u32) -> Vec<u8> {
         use crate::executable_signatures::XBE_CERTIFICATE_READ_BYTES;
         let base = 0x10000_u32;
         let certificate = 0x200_usize;
@@ -17386,8 +17508,137 @@ mod tests {
         xbe[0..4].copy_from_slice(b"XBEH");
         xbe[0x104..0x108].copy_from_slice(&base.to_le_bytes());
         xbe[0x118..0x11C].copy_from_slice(&(base + certificate as u32).to_le_bytes());
-        xbe[certificate + 8..certificate + 12].copy_from_slice(&0x4D53_0058_u32.to_le_bytes());
+        xbe[certificate + 8..certificate + 12].copy_from_slice(&title_id.to_le_bytes());
         crate::xdvdfs_traversal::test_support::synthetic_single_root_file_image("DEFAULT.XBE", &xbe)
+    }
+
+    fn default_xbe_looks() -> usize {
+        super::DEFAULT_XBE_LOOKS.with(|looks| looks.replace(0))
+    }
+
+    fn platform_of(database: &Database, path: &str) -> (Option<String>, Option<String>) {
+        let archive = find_archive(&database.load_archives().unwrap(), path).clone();
+        (archive.platform, archive.platform_source)
+    }
+
+    /// A disc whose system nothing names is Xbox by its own `default.xbe`.
+    #[test]
+    fn an_unknown_disc_is_recognised_from_its_default_xbe() {
+        let root = temp_dir("xbe-unknown-disc");
+        let (source, mount) = (root.join("source"), root.join("mount"));
+        write_archive_file(&source, "misc/Some Game (USA).iso", &synthetic_xbox_disc());
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        assert_eq!(
+            platform_of(&database, "misc/Some Game (USA).iso"),
+            (Some("Xbox".into()), Some("header_identity".into()))
+        );
+        assert_eq!(
+            recorded_title(&database, "misc/Some Game (USA).iso").as_deref(),
+            Some("4D530058")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A disc already in the library from before (folder guess, no report)
+    /// is recognised by the next scan even when nothing changed, and is not
+    /// looked at again after that.
+    #[test]
+    fn a_disc_scanned_before_is_recognised_on_an_unchanged_rescan() {
+        let root = temp_dir("xbe-existing-disc");
+        let (source, mount) = (root.join("source"), root.join("mount"));
+        let name = "xbox/Some Game (USA).iso";
+        let path = write_archive_file(&source, name, &synthetic_xbox_disc_titled(0));
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        assert_eq!(
+            platform_of(&database, name).1.as_deref(),
+            Some("folder_alias")
+        );
+        // The library as an earlier EmuWiz left it: the same size and time,
+        // never looked at in this session.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, synthetic_xbox_disc()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        super::NO_DEFAULT_XBE.lock().unwrap().remove(&path);
+        scan_and_persist(&mut database, &config, "rescan").unwrap();
+        assert_eq!(
+            platform_of(&database, name),
+            (Some("Xbox".into()), Some("header_identity".into()))
+        );
+        assert_eq!(recorded_title(&database, name).as_deref(), Some("4D530058"));
+        default_xbe_looks();
+        scan_and_persist(&mut database, &config, "third-scan").unwrap();
+        assert_eq!(
+            default_xbe_looks(),
+            0,
+            "recognised once, not looked at again"
+        );
+        assert_eq!(
+            platform_of(&database, name).1.as_deref(),
+            Some("header_identity")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// No title ID in the certificate, an Xbox 360 disc (default.xex) and a
+    /// disc that is no Xbox disc at all stay as the folder says; a valid
+    /// Xbox disc in another system's folder is never opened for a look; a
+    /// second scan looks at none of them again.
+    #[test]
+    fn only_a_valid_original_xbox_default_xbe_is_recognised() {
+        let root = temp_dir("xbe-not-recognised");
+        let (source, mount) = (root.join("source"), root.join("mount"));
+        let guessed = [
+            ("xbox/No Title (USA).iso", synthetic_xbox_disc_titled(0)),
+            (
+                "xbox/Xbox 360 Game (USA).iso",
+                crate::xdvdfs_traversal::test_support::synthetic_single_root_file_image(
+                    "DEFAULT.XEX",
+                    b"XEX2",
+                ),
+            ),
+            ("xbox/PS2 Game (USA).iso", vec![0x11; 64 * 1024]),
+        ];
+        for (name, bytes) in &guessed {
+            write_archive_file(&source, name, bytes);
+        }
+        let ps2 = write_archive_file(&source, "ps2/Elsewhere (USA).iso", &synthetic_xbox_disc());
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        default_xbe_looks();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        assert_eq!(
+            default_xbe_looks(),
+            guessed.len(),
+            "only the Xbox folder's discs"
+        );
+        for (name, _) in &guessed {
+            assert_eq!(
+                platform_of(&database, name),
+                (Some("Xbox".into()), Some("folder_alias".into())),
+                "{name}"
+            );
+            assert_eq!(recorded_title(&database, name), None, "{name}");
+        }
+        assert_eq!(
+            platform_of(&database, "ps2/Elsewhere (USA).iso")
+                .0
+                .as_deref(),
+            Some("PS2")
+        );
+        let ps2_watch = OpenWatch::new(&ps2);
+        scan_and_persist(&mut database, &config, "rescan").unwrap();
+        assert_eq!(default_xbe_looks(), 0, "nothing is looked at twice");
+        assert!(!ps2_watch.opened());
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn recorded_title(database: &Database, path: &str) -> Option<String> {
@@ -17439,13 +17690,17 @@ mod tests {
     fn cancel_leaves_a_confirmed_xbox_disc_for_the_next_scan() {
         let root = temp_dir("xbox-confirmed-cancel");
         let (source, mount) = (root.join("source"), root.join("mount"));
-        let game = write_archive_file(&source, "xbox/Some Game (USA).iso", &synthetic_xbox_disc());
+        let game = write_archive_file(
+            &source,
+            "gamecube/Some Game (USA).iso",
+            &synthetic_xbox_disc(),
+        );
         let config = config_for(&source, &mount);
         let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
         scan_and_persist(&mut database, &config, "initial-scan").unwrap();
         let id = find_archive(
             &database.load_archives().unwrap(),
-            "xbox/Some Game (USA).iso",
+            "gamecube/Some Game (USA).iso",
         )
         .id;
         database.set_manual_platform(id, "Xbox").unwrap();
@@ -17462,7 +17717,7 @@ mod tests {
         assert!(
             find_archive(
                 &database.load_archives().unwrap(),
-                "xbox/Some Game (USA).iso"
+                "gamecube/Some Game (USA).iso"
             )
             .identity_report
             .is_none(),
@@ -17471,7 +17726,7 @@ mod tests {
 
         scan_and_persist(&mut database, &config, "next-scan").unwrap();
         assert_eq!(
-            recorded_title(&database, "xbox/Some Game (USA).iso").as_deref(),
+            recorded_title(&database, "gamecube/Some Game (USA).iso").as_deref(),
             Some("4D530058")
         );
         let _ = fs::remove_dir_all(&root);
@@ -17485,7 +17740,7 @@ mod tests {
         let root = temp_dir("xbox-confirmed-read-error");
         let (source, mount) = (root.join("source"), root.join("mount"));
         let names: Vec<String> = (1..=5)
-            .map(|n| format!("xbox/Game {n} (USA).iso"))
+            .map(|n| format!("gamecube/Game {n} (USA).iso"))
             .collect();
         for name in &names {
             write_archive_file(&source, name, &synthetic_xbox_disc());
@@ -17499,7 +17754,7 @@ mod tests {
         }
 
         // The folder is gone by the time the discs are read.
-        let (here, away) = (source.join("xbox"), source.join("xbox-away"));
+        let (here, away) = (source.join("gamecube"), source.join("xbox-away"));
         let (from, to) = (here.clone(), away.clone());
         confirmed_reads();
         scan_with(&mut database, &config, false, move || {
@@ -17568,14 +17823,14 @@ mod tests {
     fn discs_that_never_read_do_not_starve_the_ones_behind_them() {
         let root = temp_dir("xbox-confirmed-rotation");
         let (source, mount) = (root.join("source"), root.join("mount"));
-        let broken = ["xbox/A1.iso", "xbox/A2.iso", "xbox/A3.iso"];
-        for name in broken.iter().chain(&["xbox/Z Healthy.iso"]) {
+        let broken = ["gamecube/A1.iso", "gamecube/A2.iso", "gamecube/A3.iso"];
+        for name in broken.iter().chain(&["gamecube/Z Healthy.iso"]) {
             write_archive_file(&source, name, &synthetic_xbox_disc());
         }
         let config = config_for(&source, &mount);
         let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
         scan_and_persist(&mut database, &config, "initial-scan").unwrap();
-        for name in broken.iter().chain(&["xbox/Z Healthy.iso"]) {
+        for name in broken.iter().chain(&["gamecube/Z Healthy.iso"]) {
             let id = find_archive(&database.load_archives().unwrap(), name).id;
             database.set_manual_platform(id, "Xbox").unwrap();
         }
@@ -17599,7 +17854,7 @@ mod tests {
                     "{name} could not be read and keeps no report"
                 );
             }
-            if recorded_title(&database, "xbox/Z Healthy.iso").is_some() {
+            if recorded_title(&database, "gamecube/Z Healthy.iso").is_some() {
                 recorded = true;
                 break;
             }
@@ -17648,8 +17903,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A disc in an Xbox folder is Xbox by its own `default.xbe`, read on
+    /// the first scan; one the folder only guesses (no valid `default.xbe`)
+    /// is read for its identity once the player confirms it; a PS2 disc
+    /// beside them is not read again, and nothing is read a third time.
     #[test]
-    fn a_scan_records_an_xbox_title_id_only_for_a_vouched_system() {
+    fn a_scan_records_an_xbox_title_id_from_the_disc_or_once_confirmed() {
         use crate::executable_signatures::XBE_CERTIFICATE_READ_BYTES;
         let base = 0x10000_u32;
         let certificate = 0x200_usize;
@@ -17688,40 +17947,39 @@ mod tests {
                 .map(str::to_string)
         };
         let archive = lookup(&database, "xbox/Some Game (USA).iso");
+        assert_eq!(archive.platform.as_deref(), Some("Xbox"));
         assert_eq!(
-            archive.platform.as_deref(),
-            Some("Xbox"),
-            "the folder suggests Xbox"
+            archive.platform_source.as_deref(),
+            Some("header_identity"),
+            "recognised from the disc's own default.xbe"
+        );
+        assert_eq!(title(&archive).as_deref(), Some("4D530058"));
+        let guessed = lookup(&database, "xbox/Broken (USA).iso");
+        assert!(
+            !PlatformProvenanceClass::of(guessed.platform_source.as_deref().unwrap())
+                .vouches_for_disc_identity(),
+            "no valid default.xbe: the folder only guesses"
         );
         assert!(
-            !PlatformProvenanceClass::of(archive.platform_source.as_deref().unwrap())
-                .vouches_for_disc_identity(),
-            "sanity: the system was guessed from the folder name"
-        );
-        assert_eq!(
-            title(&archive),
-            None,
-            "a guessed system must not vouch for an Xbox identity"
+            guessed.identity_report.is_none(),
+            "a guess vouches for no identity"
         );
 
-        // The player confirms both discs; nothing on disk changes.
-        database.set_manual_platform(archive.id, "Xbox").unwrap();
-        let broken_id = lookup(&database, "xbox/Broken (USA).iso").id;
-        database.set_manual_platform(broken_id, "Xbox").unwrap();
-        let (game_read, ps2_read) = (OpenWatch::new(&game), OpenWatch::new(&ps2));
+        // The player confirms the guessed disc; nothing on disk changes.
+        database.set_manual_platform(guessed.id, "Xbox").unwrap();
+        let (game_read, broken_read, ps2_read) = (
+            OpenWatch::new(&game),
+            OpenWatch::new(&broken),
+            OpenWatch::new(&ps2),
+        );
         scan_and_persist(&mut database, &config, "rescan").unwrap();
         assert!(
-            game_read.opened(),
+            broken_read.opened(),
             "the confirmed disc is read by the next scan"
         );
         assert!(
-            !ps2_read.opened(),
-            "the PS2 disc beside it is not read again"
-        );
-        assert_eq!(
-            title(&lookup(&database, "xbox/Some Game (USA).iso")).as_deref(),
-            Some("4D530058"),
-            "a confirmed Xbox disc has its title ID recorded"
+            !game_read.opened() && !ps2_read.opened(),
+            "the disc already read and the PS2 disc beside it are not read again"
         );
         let unreadable = lookup(&database, "xbox/Broken (USA).iso");
         assert!(

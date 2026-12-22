@@ -166,6 +166,42 @@ pub fn check_xbe_magic(header: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A disc's own `default.xbe` names its title; a zero title ID, an
+    /// Xbox 360 `default.xex` or no XDVDFS volume name none.
+    #[test]
+    fn a_title_id_comes_only_from_a_valid_default_xbe() {
+        use crate::xdvdfs_traversal::test_support::synthetic_single_root_file_image;
+        let disc = |title: u32| {
+            let (base, certificate) = (0x10000_u32, 0x200_usize);
+            let mut xbe = vec![0_u8; certificate + XBE_CERTIFICATE_READ_BYTES];
+            xbe[0..4].copy_from_slice(b"XBEH");
+            xbe[0x104..0x108].copy_from_slice(&base.to_le_bytes());
+            xbe[0x118..0x11C].copy_from_slice(&(base + certificate as u32).to_le_bytes());
+            xbe[certificate + 8..certificate + 12].copy_from_slice(&title.to_le_bytes());
+            synthetic_single_root_file_image("DEFAULT.XBE", &xbe)
+        };
+        let title = |bytes: Vec<u8>| {
+            let dir = std::env::temp_dir().join(format!(
+                "xbe-title-{}-{}",
+                std::process::id(),
+                bytes.len() ^ bytes.iter().map(|b| *b as usize).sum::<usize>()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("disc.iso");
+            std::fs::write(&path, bytes).unwrap();
+            let found = xbox_title_id_in_disc_image(&mut std::fs::File::open(&path).unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
+            found
+        };
+        assert_eq!(title(disc(0x4D53_0058)).as_deref(), Some("4D530058"));
+        assert_eq!(title(disc(0)), None);
+        assert_eq!(
+            title(synthetic_single_root_file_image("DEFAULT.XEX", b"XEX2")),
+            None
+        );
+        assert_eq!(title(vec![0x11; 64 * 1024]), None);
+    }
+
     use super::*;
 
     #[test]
