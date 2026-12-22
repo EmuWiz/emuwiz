@@ -213,19 +213,7 @@ pub struct Pcsx2ProfileDiscoveryRoots {
 /// `~/.config/PCSX2` or the Flatpak's.
 #[must_use]
 pub fn pcsx2_portable_roots(found: &[PathBuf], chosen: &[PathBuf]) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = found
-        .iter()
-        .chain(chosen)
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"))
-                && portable_marker_beside(&KNOWN_PCSX2, path).is_some()
-        })
-        .filter_map(|path| path.parent().map(Path::to_path_buf))
-        .collect();
-    roots.sort();
-    roots.dedup();
-    roots
+    crate::launch::installation_known::portable_roots(&KNOWN_PCSX2, found, chosen)
 }
 
 impl Pcsx2ProfileDiscoveryRoots {

@@ -338,6 +338,29 @@ pub fn flatpak_binary(roots: &KnownInstallRoots) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
+/// The folders portable copies of `def` keep their data in: the folder of
+/// each AppImage in `found` (found at a known place) or `chosen` (the
+/// program chosen in Emulator Setup, wherever it is) with a portable marker
+/// beside it. The rule that types such an AppImage portable, so a chosen
+/// portable copy always has its own settings folder, never the ordinary
+/// one or the Flatpak's.
+#[must_use]
+pub fn portable_roots(def: &KnownEmulator, found: &[PathBuf], chosen: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = found
+        .iter()
+        .chain(chosen)
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"))
+                && portable_marker_beside(def, path).is_some()
+        })
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 /// A portable-mode marker file beside `executable`, if the emulator has one.
 #[must_use]
 pub fn portable_marker_beside(def: &KnownEmulator, executable: &Path) -> Option<PathBuf> {

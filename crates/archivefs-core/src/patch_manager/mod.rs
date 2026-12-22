@@ -632,9 +632,9 @@ pub use duckstation_local::{
     DuckStationProfile, DuckStationProfileDiscovery, DuckStationProfileDiscoveryRoots,
     DuckStationSaveStateInventory, DuckStationSerialMapping, DuckStationSettings,
     DuckStationTextureInventory, DuckStationUserDirectoryMode, DuckStationWarning,
-    DuckStationWarningKind, discover_duckstation_profiles, inspect_duckstation_game,
-    inspect_duckstation_playlist, normalize_duckstation_ps1_serial, parse_duckstation_version,
-    resolve_duckstation_native_launch_binding,
+    DuckStationWarningKind, discover_duckstation_profiles, duckstation_portable_roots,
+    inspect_duckstation_game, inspect_duckstation_playlist, normalize_duckstation_ps1_serial,
+    parse_duckstation_version, resolve_duckstation_native_launch_binding,
 };
 pub use duckstation_native::{
     DuckStationBatchConflict, DuckStationDiscTopology, DuckStationFolders,
