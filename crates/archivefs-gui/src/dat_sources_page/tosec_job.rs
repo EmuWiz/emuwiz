@@ -385,10 +385,10 @@ impl DatSourcesPageState {
                     // The older pack records only hold inventory choices; they
                     // go when every one of their registrations was replaced.
                     if replaced.kept == 0 {
-                        let mut next = self.tosec_packs.clone();
+                        let mut next = self.tosec_packs.to_vec();
                         next.retain(|pack| !done.older_packs.contains(&pack.pack_id));
                         if tosec::save_tosec_packs(&self.tosec_packs_path, &next).is_ok() {
-                            self.tosec_packs = next;
+                            self.tosec_packs = next.into();
                         }
                     }
                     let backup = replaced
@@ -426,7 +426,7 @@ impl DatSourcesPageState {
         };
         // The older pack records come back first: if they cannot be saved, the
         // recovery record is still unused and Undo can be tried again.
-        let before = self.tosec_packs.clone();
+        let before = self.tosec_packs.to_vec();
         let mut next = before.clone();
         for pack in &journal.older_packs {
             if !next.iter().any(|existing| existing.pack_id == pack.pack_id) {
@@ -441,7 +441,7 @@ impl DatSourcesPageState {
         }
         match tosec::undo_pack_update(&self.config_path, &journal_path, unix_now()) {
             Ok(undo) => {
-                self.tosec_packs = next;
+                self.tosec_packs = next.into();
                 self.reload_setup();
                 self.identity_enrichment_generation += 1;
                 self.update_all.pack_undo_available =
@@ -454,7 +454,7 @@ impl DatSourcesPageState {
             Err(error) => {
                 if tosec::save_tosec_packs(&self.tosec_packs_path, &before).is_err() {
                     // The older records stay listed; they switch nothing on.
-                    self.tosec_packs = next;
+                    self.tosec_packs = next.into();
                 }
                 self.tosec_action_error = Some(error.to_string());
             }
@@ -531,14 +531,14 @@ impl DatSourcesPageState {
                         });
                         // The person has now seen and used what the last re-read said.
                         let pack_id = &candidate.snapshot.pack_id;
-                        let mut next = self.tosec_packs.clone();
+                        let mut next = self.tosec_packs.to_vec();
                         let pack = next.iter_mut().find(|pack| pack.pack_id == *pack_id);
                         if !from_import
                             && let Some(pack) = pack.filter(|pack| !pack.news.is_empty())
                         {
                             pack.news.clear();
                             if tosec::save_tosec_packs(&self.tosec_packs_path, &next).is_ok() {
-                                self.tosec_packs = next;
+                                self.tosec_packs = next.into();
                             }
                         }
                         self.tosec_managed_staged = Some(candidate);
