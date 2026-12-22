@@ -943,7 +943,7 @@ mod tests {
             assert!(!flatpak_installed(app_id, &roots));
             assert!(removed.is_empty(), "{id}: {removed:?}");
             assert_eq!(removed_problem, ChosenCopyProblem::Gone, "{id}");
-            assert_eq!(native_chosen, [native.clone()], "{id}");
+            assert_eq!(native_chosen, std::slice::from_ref(&native), "{id}");
             assert!(
                 !flatpak_allowed,
                 "{id}: the Flatpak replaced the native choice"
