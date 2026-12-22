@@ -55,8 +55,40 @@ pub(super) struct State {
     pub picked: std::collections::HashMap<(PathBuf, Option<String>), String>,
     /// Folders the person said "Not now" to, until the page is opened again.
     pub postponed: BTreeSet<PathBuf>,
-    /// The games the last per-kind choice set, for Undo.
-    pub last_kind: Option<(Vec<PathBuf>, String)>,
+    /// Systems the person chose for games, grouped by folder and system.
+    /// Read from the saved choices, so Undo is there on every visit.
+    pub choices: Vec<ChoiceGroup>,
+}
+
+/// Games in one folder the person gave one system: one line, one Undo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceGroup {
+    pub folder: PathBuf,
+    pub platform: String,
+    pub paths: Vec<PathBuf>,
+}
+
+/// The person's saved system choices, grouped by folder and system.
+fn choice_groups(database_path: &Path) -> Vec<ChoiceGroup> {
+    let store = archivefs_core::manual_platform_choices::store_path(database_path);
+    let mut groups: std::collections::BTreeMap<(PathBuf, String), Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
+    for choice in archivefs_core::manual_platform_choices::load(&store).choices {
+        let path = PathBuf::from(&choice.path_hint);
+        let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        groups
+            .entry((folder, choice.platform))
+            .or_default()
+            .push(path);
+    }
+    groups
+        .into_iter()
+        .map(|((folder, platform), paths)| ChoiceGroup {
+            folder,
+            platform,
+            paths,
+        })
+        .collect()
 }
 
 /// What the background job does.
@@ -86,6 +118,7 @@ pub(super) struct FolderSystems {
     /// activity, although the page is read again to show what was done.
     pub stopped_part_way: Option<String>,
     pub unsystemed: Unsystemed,
+    pub choices: Vec<ChoiceGroup>,
 }
 
 /// Runs `action` against the library at `database_path`.
@@ -116,6 +149,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             review: None,
             stopped_part_way: None,
             unsystemed: Unsystemed::default(),
+            choices: Vec::new(),
         });
     }
     let note = match action {
@@ -252,6 +286,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         review,
         stopped_part_way,
         unsystemed,
+        choices: choice_groups(database_path),
     })
 }
 
@@ -374,13 +409,6 @@ impl App {
             FolderAction::ChooseKind(..) => "Setting a system for some games",
             FolderAction::ClearKind(_) => "Taking back a system choice",
         };
-        match &action {
-            FolderAction::ChooseKind(paths, platform) => {
-                self.folder_systems.last_kind = Some((paths.clone(), platform.clone()));
-            }
-            FolderAction::ClearKind(_) => self.folder_systems.last_kind = None,
-            _ => {}
-        }
         let job =
             self.activity
                 .queue_with(label, Route::FolderSystems, CancelPolicy::NotCancellable);
@@ -412,6 +440,7 @@ impl App {
                 state.candidates = found.candidates;
                 state.reasons = found.reasons.into_iter().collect();
                 state.unsystemed = found.unsystemed;
+                state.choices = found.choices;
                 if found.review.is_some() {
                     state.review = found.review;
                 }
@@ -989,6 +1018,34 @@ fn review_samples_ui(ui: &mut egui::Ui, samples: &folders::ReviewSamples) {
     }
 }
 
+/// The systems the person chose for games, each with an Undo that stays
+/// until it is used (the choices are saved, not remembered by the page).
+fn choices_section(ui: &mut egui::Ui, state: &State, busy: bool) -> Option<FolderAction> {
+    if state.choices.is_empty() {
+        return None;
+    }
+    let mut action = None;
+    page_kit::section_title(ui, "Systems you chose for games");
+    ui.label("These are your own choices, not identification. Undo takes one back; your game files are never changed.");
+    for group in &state.choices {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{} game{} in {} set to {}.",
+                group.paths.len(),
+                plural(group.paths.len()),
+                folder_name(&group.folder),
+                archivefs_core::platform::display_name_for(&group.platform)
+            ))
+            .on_hover_text(group.folder.display().to_string());
+            if ui.add_enabled(!busy, egui::Button::new("Undo")).clicked() {
+                action = Some(FolderAction::ClearKind(group.paths.clone()));
+            }
+        });
+    }
+    ui.add_space(8.0);
+    action
+}
+
 /// Games that have no system yet: each folder asks "Which system is this?".
 /// Nothing is applied until the person presses the button for it; "Not now"
 /// only hides the folder until the page is opened again.
@@ -1002,23 +1059,14 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
         .cloned()
         .collect();
     let postponed = state.unsystemed.folders.len() - folders_found.len();
+    if let Some(undo) = choices_section(ui, state, busy) {
+        action = Some(undo);
+    }
     if folders_found.is_empty() && postponed == 0 {
-        return None;
+        return action;
     }
     page_kit::section_title(ui, "Games with no system yet");
     ui.label(UNSYSTEMED_INTRO);
-    if let Some((paths, _)) = state.last_kind.clone() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("You set a system for some games.");
-            if ui
-                .add_enabled(!busy, egui::Button::new("Undo"))
-                .on_hover_text("Takes the choice back. Your game files were not changed.")
-                .clicked()
-            {
-                action = Some(FolderAction::ClearKind(paths));
-            }
-        });
-    }
     if postponed > 0 {
         ui.horizontal_wrapped(|ui| {
             ui.weak(format!(
@@ -1249,10 +1297,13 @@ mod tests {
             done.unsystemed.folders[0].games, 1,
             "only the .adf still waits"
         );
+        assert_eq!(done.choices.len(), 1, "the choice is listed, so Undo stays");
+        assert_eq!(done.choices[0].paths.len(), 1);
 
         // Undo puts it back, and nothing was written to a game file.
         let undone = run(&database, &FolderAction::ClearKind(d64.paths.clone())).unwrap();
         assert_eq!(undone.unsystemed.folders[0].games, 2);
+        assert!(undone.choices.is_empty());
         for path in paths {
             assert!(path.exists());
         }
