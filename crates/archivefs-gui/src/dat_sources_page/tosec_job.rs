@@ -13,6 +13,9 @@ pub(super) struct Prepared {
     extracted: Option<PathBuf>,
     inventory: tosec::TosecPackInventory,
     owned: BTreeSet<String>,
+    owned_formats: super::update_all::OwnedFormats,
+    /// Tick what suits the library and stage it, or leave that to the person.
+    one_step: bool,
 }
 
 type Staged = Result<(TosecManagedCandidate, tosec::TosecSnapshotPreview), String>;
@@ -36,6 +39,7 @@ type NoIntroStagedParts = Result<
 
 pub(super) enum TosecJobResult {
     Prepared(Result<Prepared, String>),
+    Refreshed(super::update_all::RefreshedPacks),
     Activated(Box<Result<Activated, String>>),
     NoIntroInspected(Box<Result<NoIntroPackInspection, String>>),
     NoIntroStaged(Box<NoIntroStagedParts>),
@@ -57,6 +61,7 @@ fn prepare_pack(
     source: PathBuf,
     unpack_into: Option<PathBuf>,
     database_path: Option<PathBuf>,
+    one_step: bool,
 ) -> Result<Prepared, String> {
     let (root, extracted) = match unpack_into {
         Some(parent) => {
@@ -77,10 +82,13 @@ fn prepare_pack(
         Err(error) => return fail(error.to_string(), &extracted),
     };
     let owned = super::update_all::owned_platforms(database_path.as_deref());
+    let owned_formats = super::update_all::owned_formats(database_path.as_deref(), &owned);
     Ok(Prepared {
         extracted,
         inventory,
         owned,
+        owned_formats,
+        one_step,
     })
 }
 
@@ -88,6 +96,15 @@ impl DatSourcesPageState {
     /// Starts a one-step pack import (a ZIP or an extracted folder) off the
     /// window thread.
     pub(super) fn start_pack_import(&mut self, source: PathBuf) {
+        self.start_pack_read(source, true);
+    }
+
+    /// Imports an extracted release folder without ticking anything new.
+    pub(super) fn start_pack_folder_import(&mut self, root: PathBuf) {
+        self.start_pack_read(root, false);
+    }
+
+    fn start_pack_read(&mut self, source: PathBuf, one_step: bool) {
         self.tosec_action_error = None;
         if self.tosec_load_error.is_some() {
             self.tosec_action_error = Some(
@@ -125,6 +142,7 @@ impl DatSourcesPageState {
                     source,
                     parent,
                     database_path,
+                    one_step,
                 )));
             });
         if spawned.is_err() {
@@ -173,7 +191,7 @@ impl DatSourcesPageState {
         else {
             return;
         };
-        if pack.selections.is_empty() {
+        if pack.selected_dats().next().is_none() {
             return;
         }
         let store = match self.tosec_managed_store() {
@@ -188,6 +206,7 @@ impl DatSourcesPageState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
+        let config_path = self.config_path.clone();
         let (sender, messages) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("tosec-pack-stage".to_string())
@@ -196,15 +215,11 @@ impl DatSourcesPageState {
                     if !skip_verify {
                         tosec::verify_persisted_pack_is_complete(&pack)?;
                     }
-                    let inventory = tosec::TosecPackInventory {
-                        pack_root: pack.root_path.clone(),
-                        pack_id: pack.pack_id.clone(),
-                        dats: pack.dats.clone(),
-                        skipped: Vec::new(),
-                        scan_complete: true,
-                    };
-                    let candidate = store
-                        .stage_release_pack(&inventory, &pack.selections, now)
+                    let mut candidate = store
+                        .stage_saved_pack(&pack, now)
+                        .map_err(|error| error.to_string())?;
+                    candidate
+                        .look_up_catalogues_in_use(&config_path)
                         .map_err(|error| error.to_string())?;
                     let preview = store
                         .preview_activation(&candidate)
@@ -314,7 +329,7 @@ impl DatSourcesPageState {
                         .map(|duration| duration.as_secs())
                         .unwrap_or(0);
                     let outcome = store
-                        .register_active_snapshot_to_registry(&config_path, now)
+                        .register_active_snapshot_keeping(&config_path, now, &candidate.unusable)
                         .map_err(|error| error.to_string())?;
                     let replaced = if older_packs.is_empty() {
                         None
@@ -345,9 +360,28 @@ impl DatSourcesPageState {
         match result {
             Ok(done) => {
                 self.reload_registry_after_tosec_activation(done.outcome, &done.pack_id);
+                // The catalogue set changed: the library reloads and the
+                // automatic identification looks again at games no catalogue
+                // listed before (its not-listed notes are keyed to the set).
+                self.identity_enrichment_generation += 1;
                 self.tosec_managed_staged = None;
                 self.tosec_managed_preview = None;
                 if let Some(replaced) = done.replaced.filter(|r| r.replaced > 0) {
+                    if let Some(copy) = replaced.backup.clone() {
+                        let journal = tosec::PackUpdateJournal {
+                            new_pack_id: done.pack_id.clone(),
+                            older_packs: self
+                                .tosec_packs
+                                .iter()
+                                .filter(|pack| done.older_packs.contains(&pack.pack_id))
+                                .cloned()
+                                .collect(),
+                            registry_copy: copy,
+                            created_unix_seconds: unix_now(),
+                        };
+                        self.update_all.pack_undo_available =
+                            tosec::write_pack_update_journal(&journal).is_ok();
+                    }
                     // The older pack records only hold inventory choices; they
                     // go when every one of their registrations was replaced.
                     if replaced.kept == 0 {
@@ -381,6 +415,53 @@ impl DatSourcesPageState {
         self.refresh_tosec_managed_view();
     }
 
+    /// Undoes the last replace-in-place update: the replaced catalogue entries
+    /// come back with their choices, the new release's entries go, the older
+    /// pack records are restored, and identification looks again.
+    pub(super) fn undo_tosec_pack_update(&mut self) {
+        let Some((journal_path, journal)) = tosec::latest_pack_update_journal(&self.config_path)
+        else {
+            self.update_all.pack_undo_available = false;
+            return;
+        };
+        // The older pack records come back first: if they cannot be saved, the
+        // recovery record is still unused and Undo can be tried again.
+        let before = self.tosec_packs.clone();
+        let mut next = before.clone();
+        for pack in &journal.older_packs {
+            if !next.iter().any(|existing| existing.pack_id == pack.pack_id) {
+                next.push(pack.clone());
+            }
+        }
+        if let Err(error) = tosec::save_tosec_packs(&self.tosec_packs_path, &next) {
+            self.tosec_action_error = Some(format!(
+                "Nothing was undone: the pack list could not be saved ({error}). You can try again."
+            ));
+            return;
+        }
+        match tosec::undo_pack_update(&self.config_path, &journal_path, unix_now()) {
+            Ok(undo) => {
+                self.tosec_packs = next;
+                self.reload_setup();
+                self.identity_enrichment_generation += 1;
+                self.update_all.pack_undo_available =
+                    tosec::latest_pack_update_journal(&self.config_path).is_some();
+                self.update_all.pack_notice = Some(format!(
+                    "Update undone: {} catalogues were put back and {} from the new release were removed. A copy of the list before this undo was kept next to it.",
+                    undo.restored_entries, undo.removed_entries
+                ));
+            }
+            Err(error) => {
+                if tosec::save_tosec_packs(&self.tosec_packs_path, &before).is_err() {
+                    // The older records stay listed; they switch nothing on.
+                    self.tosec_packs = next;
+                }
+                self.tosec_action_error = Some(error.to_string());
+            }
+        }
+        self.refresh_tosec_managed_view();
+    }
+
     pub(super) fn poll_tosec_job(&mut self) -> bool {
         let Some(job) = self.tosec_job.as_ref() else {
             return false;
@@ -409,18 +490,22 @@ impl DatSourcesPageState {
             },
             TosecJobResult::NoIntroStaged(result) => self.finish_no_intro_stage(*result),
             TosecJobResult::NoIntroActivated(result) => self.finish_no_intro_activation(*result),
+            TosecJobResult::Refreshed(done) => self.finish_tosec_refresh(done),
             TosecJobResult::Prepared(Err(error)) => self.tosec_action_error = Some(error),
             TosecJobResult::Prepared(Ok(prepared)) => {
-                let before: BTreeSet<String> =
-                    self.tosec_packs.iter().map(|p| p.pack_id.clone()).collect();
-                self.register_inventory(prepared.inventory);
-                let new_id = self
-                    .tosec_packs
-                    .iter()
-                    .map(|p| p.pack_id.clone())
-                    .find(|id| !before.contains(id));
-                match new_id {
-                    Some(pack_id) => self.finish_pack_import(pack_id, prepared.owned, true),
+                match self.register_inventory(prepared.inventory) {
+                    Some(registered) if prepared.one_step => self.finish_pack_import(
+                        registered,
+                        prepared.owned,
+                        &prepared.owned_formats,
+                        true,
+                    ),
+                    Some(registered) => {
+                        if let Some(note) = registered.update_note {
+                            self.update_all.pack_notice = Some(note.clone());
+                            self.update_all.activity_notes.push(note);
+                        }
+                    }
                     None => {
                         if let Some(folder) = prepared.extracted {
                             let _ = std::fs::remove_dir_all(folder);
@@ -442,7 +527,20 @@ impl DatSourcesPageState {
                             total_snapshot_bytes: preview.total_snapshot_bytes,
                             differs_from_active: preview.differs_from_active,
                             revision_comparison: preview.revision_comparison,
+                            unusable: candidate.unusable_text(),
                         });
+                        // The person has now seen and used what the last re-read said.
+                        let pack_id = &candidate.snapshot.pack_id;
+                        let mut next = self.tosec_packs.clone();
+                        let pack = next.iter_mut().find(|pack| pack.pack_id == *pack_id);
+                        if !from_import
+                            && let Some(pack) = pack.filter(|pack| !pack.news.is_empty())
+                        {
+                            pack.news.clear();
+                            if tosec::save_tosec_packs(&self.tosec_packs_path, &next).is_ok() {
+                                self.tosec_packs = next;
+                            }
+                        }
                         self.tosec_managed_staged = Some(candidate);
                         if from_import && let Some(notice) = self.update_all.pack_notice.as_mut() {
                             notice.push_str(" They are staged and ready to activate.");
@@ -467,4 +565,10 @@ impl DatSourcesPageState {
             }
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }

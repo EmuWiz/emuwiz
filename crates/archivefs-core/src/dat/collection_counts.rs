@@ -21,7 +21,9 @@ use std::path::Path;
 
 use super::catalogue_selection::CatalogueInventoryInputs;
 use super::configured_catalogues::{configured_catalogues, resolve_configured_catalogue};
-use super::reaudit::{FirstMatchScope, FirstMatchWait, old_location_rows, plan_first_matching_in};
+use super::reaudit::{
+    FirstMatchScope, FirstMatchWait, old_location_rows, plan_first_matching_in, unless_stopped,
+};
 use crate::Database;
 use crate::database::{SavedDatEvidenceRow, SavedDatEvidenceStatus};
 
@@ -151,6 +153,42 @@ pub fn collection_counts(
     database_path: &Path,
     inputs: CatalogueInventoryInputs<'_>,
 ) -> Result<CollectionCounts, String> {
+    counts_by_game(
+        database_path,
+        inputs,
+        &Default::default(),
+        &mut |_, _, _| {},
+    )
+}
+
+/// [`collection_counts`] that gives up (with
+/// [`PLANNING_STOPPED`](super::reaudit::PLANNING_STOPPED)) once `stop` is raised.
+pub fn collection_counts_unless_stopped(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<CollectionCounts, String> {
+    counts_by_game(database_path, inputs, stop, &mut |_, _, _| {})
+}
+
+/// [`collection_counts`], telling `each` where every record went: its record,
+/// its system, and the parts with only that game in them (`None` for a record
+/// that is history, not a current game).
+pub fn collection_counts_by_game(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
+) -> Result<CollectionCounts, String> {
+    counts_by_game(database_path, inputs, &Default::default(), each)
+}
+
+fn counts_by_game(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+    each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
+) -> Result<CollectionCounts, String> {
+    unless_stopped(Some(stop))?;
     let configured = configured_catalogues(inputs);
     let for_platform = |platform: &str| {
         super::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
@@ -162,7 +200,7 @@ pub fn collection_counts(
     let historical: HashSet<i64> = old_location_rows(&db, database_path, &archives)?;
     let mut rows_by_game: HashMap<i64, Vec<SavedDatEvidenceRow>> = HashMap::new();
     for row in db
-        .saved_dat_evidence_status(&configured)
+        .saved_dat_evidence_status_unless_stopped(&configured, Some(stop))
         .map_err(|e| e.to_string())?
     {
         rows_by_game.entry(row.archive_id).or_default().push(row);
@@ -183,6 +221,7 @@ pub fn collection_counts(
         &resolve,
         FirstMatchScope {
             archive_mounts: true,
+            stop: Some(stop),
             ..Default::default()
         },
     )?;
@@ -201,6 +240,8 @@ pub fn collection_counts(
     for archive in &archives {
         if historical.contains(&archive.id) {
             counts.historical_records += 1;
+            let system = platforms.get(&archive.id).map(String::as_str);
+            each(archive, system.unwrap_or("(no system)"), None);
             continue;
         }
         let system = platforms
@@ -226,6 +267,9 @@ pub fn collection_counts(
                 .unwrap_or_default(),
         };
         place(&mut counts.all, &facts);
+        let mut one = Buckets::default();
+        place(&mut one, &facts);
+        each(archive, &system, Some(&one));
         place(counts.by_system.entry(system).or_default(), &facts);
     }
     counts.extras =

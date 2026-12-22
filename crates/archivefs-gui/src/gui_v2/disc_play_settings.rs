@@ -121,10 +121,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             None => "Kept copies go to EmuWiz's cache folder.".to_string(),
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Choose folder…").clicked()
-                && let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Folder for unpacked disc copies")
-                    .pick_folder()
+            let pick_clicked = ui.button("Choose folder…").clicked();
+            if let Some(folder) = crate::ui::picker::Dialog::new()
+                .set_title("Folder for unpacked disc copies")
+                .pick_folder_if(ui.ctx(), pick_clicked)
             {
                 settings.keep_folder = Some(folder);
             }

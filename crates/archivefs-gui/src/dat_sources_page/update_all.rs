@@ -33,8 +33,9 @@ pub(crate) struct CoverageRow {
 pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
-    /// Set by a pack import that recognised an updated release; folded into the notice.
-    pub(super) pack_update_note: Option<String>,
+    pub(super) pack_undo_available: bool,
+    /// What imports and refreshes did to the person's choices, for Activity.
+    pub(super) activity_notes: Vec<String>,
     pub(super) coverage: Vec<CoverageRow>,
     /// The recommended-catalogues preview is showing, waiting for a Confirm.
     pub(super) confirm_recommended: bool,
@@ -425,81 +426,32 @@ impl DatSourcesPageState {
     }
 
     /// "Refresh catalogues": re-reads every imported pack's folder so the
-    /// counts and DAT lists match what is really there. Selections are kept.
+    /// counts and DAT lists match what is really there. Choices are kept. The
+    /// reading and hashing run on the catalogue worker.
     pub(super) fn refresh_tosec_packs(&mut self) {
         if self.is_busy() || self.tosec_load_error.is_some() {
             return;
         }
         self.tosec_action_error = None;
+        let packs = self.tosec_packs.clone();
+        let database_path = self.database_path.clone();
+        self.start_tosec_worker(
+            "Reading your catalogue packs' folders. The window stays usable.",
+            move || {
+                tosec_job::TosecJobResult::Refreshed(refresh_packs(
+                    &packs,
+                    database_path.as_deref(),
+                ))
+            },
+        );
+    }
+
+    pub(super) fn finish_tosec_refresh(&mut self, done: RefreshedPacks) {
         let mut next = self.tosec_packs.clone();
-        let (mut lines, mut changed) = (Vec::new(), false);
-        let owned: BTreeSet<String> = self
-            .database_path
-            .as_deref()
-            .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
-            .and_then(|db| db.library_platform_counts().ok())
-            .map(|counts| counts.into_keys().collect())
-            .unwrap_or_default();
-        for pack in next.iter_mut() {
-            if pack.availability() != PackAvailability::Available {
-                lines.push(format!(
-                    "{}: the folder is missing; nothing changed.",
-                    pack.pack_id
-                ));
-                continue;
-            }
-            match archivefs_core::dat::tosec_release_pack::suggest::refresh_pack(pack) {
-                Ok(done) => {
-                    lines.push(format!(
-                        "{}: {} catalogues found (was {}).{}",
-                        pack.pack_id,
-                        done.after,
-                        done.before,
-                        if done.dropped_groups > 0 {
-                            format!(
-                                " {} ticked group(s) no longer exist and were unticked.",
-                                done.dropped_groups
-                            )
-                        } else {
-                            String::new()
-                        }
-                    ));
-                    // What the re-read folder holds for the systems in the
-                    // library that the saved list did not: shown with what
-                    // each catalogue can verify. Nothing is ticked or added.
-                    let offers = archivefs_core::dat::tosec_release_pack::suggest::new_offers(
-                        pack,
-                        &done.pack.dats,
-                        &owned,
-                    );
-                    if !offers.is_empty() {
-                        lines.push(format!("New for your library in {}:", pack.pack_id));
-                        for offer in offers.iter().take(8) {
-                            let coverage =
-                                archivefs_core::dat::tosec_release_pack::suggest::catalogue_coverage(
-                                    &pack.root_path.join(&offer.relative_path),
-                                );
-                            lines.push(format!(
-                                "{}.",
-                                archivefs_core::dat::tosec_release_pack::suggest::offer_summary(
-                                    offer,
-                                    coverage.as_ref()
-                                )
-                            ));
-                        }
-                        if offers.len() > 8 {
-                            lines.push(format!("(and {} more.)", offers.len() - 8));
-                        }
-                    }
-                    if done.pack != *pack {
-                        *pack = done.pack;
-                        changed = true;
-                    }
-                }
-                Err(error) => lines.push(format!("{}: {error}", pack.pack_id)),
-            }
+        for refresh in &done.refreshes {
+            next.iter_mut().any(|pack| refresh.apply_to(pack));
         }
-        if changed {
+        if next != self.tosec_packs {
             match archivefs_core::dat::tosec_release_pack::save_tosec_packs(
                 &self.tosec_packs_path,
                 &next,
@@ -511,12 +463,14 @@ impl DatSourcesPageState {
                 }
             }
         }
-        self.update_all.pack_notice = Some(if lines.is_empty() {
+        let notes = done.refreshes.iter().flat_map(|done| done.ticks.notes());
+        self.update_all.activity_notes.extend(notes);
+        self.update_all.pack_notice = Some(if done.lines.is_empty() {
             "No catalogue packs to refresh.".to_string()
         } else {
             format!(
                 "{} Press Add selected catalogues to use any new ones.",
-                lines.join(" ")
+                done.lines.join(" ")
             )
         });
     }
@@ -544,14 +498,15 @@ impl DatSourcesPageState {
             }
             None => source,
         };
-        let before: BTreeSet<String> = self.tosec_packs.iter().map(|p| p.pack_id.clone()).collect();
-        self.import_tosec_pack(root);
-        let Some(pack_id) = self
-            .tosec_packs
-            .iter()
-            .map(|p| p.pack_id.clone())
-            .find(|id| !before.contains(id))
-        else {
+        if self.tosec_load_error.is_some() {
+            if let Some(folder) = extracted {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+            return;
+        }
+        let inventory =
+            archivefs_core::dat::tosec_release_pack::inventory_release_pack(&root).unwrap();
+        let Some(registered) = self.register_inventory(inventory) else {
             // Nothing was imported: remove the folder this step just unpacked
             // so a retry is not refused as "already imported".
             if let Some(folder) = extracted {
@@ -560,7 +515,8 @@ impl DatSourcesPageState {
             return;
         };
         let owned = owned_platforms(self.database_path.as_deref());
-        self.finish_pack_import(pack_id, owned, false);
+        let formats = owned_formats(self.database_path.as_deref(), &owned);
+        self.finish_pack_import(registered, owned, &formats, false);
     }
 
     /// Everything after a pack is registered: tick the groups suggested for
@@ -568,19 +524,35 @@ impl DatSourcesPageState {
     /// window stays responsive; the synchronous form is for tests only.
     pub(super) fn finish_pack_import(
         &mut self,
-        pack_id: String,
+        registered: RegisteredPack,
         owned: BTreeSet<String>,
+        owned_formats: &OwnedFormats,
         stage_in_background: bool,
     ) {
+        let RegisteredPack {
+            pack_id,
+            decided,
+            update_note,
+        } = registered;
         let mut next = self.tosec_packs.clone();
         let Some(pack) = next.iter_mut().find(|p| p.pack_id == pack_id) else {
             return;
         };
-        let suggested =
-            archivefs_core::dat::tosec_release_pack::suggest::suggest_selection(&pack.dats, &owned);
+        let (mut suggested, mut left_out) =
+            archivefs_core::dat::tosec_release_pack::suggest::suggest_selection_for_formats(
+                &pack.dats,
+                &owned,
+                &|platform| owned_formats.get(platform).cloned().unwrap_or_default(),
+            );
+        // An update never overrides a choice: only groups made up entirely of
+        // catalogues the person has not seen before are suggested.
+        suggested.retain(|key| !decided.contains(key));
+        left_out.retain(|key| !decided.contains(key));
         let total = pack.dats.len();
+        let ticked = pack.selected_dats().count();
         let systems: BTreeSet<String> = suggested.iter().map(|k| k.system.clone()).collect();
         pack.selections.extend(suggested.iter().cloned());
+        let anything_on = pack.selected_dats().next().is_some();
         if archivefs_core::dat::tosec_release_pack::save_tosec_packs(&self.tosec_packs_path, &next)
             .is_err()
         {
@@ -588,8 +560,9 @@ impl DatSourcesPageState {
         }
         self.tosec_packs = next;
         let dirty = self.is_dirty();
-        let update_note = self.update_all.pack_update_note.take();
-        self.update_all.pack_notice = Some(if suggested.is_empty() {
+        self.update_all.pack_notice = Some(if suggested.is_empty() && !decided.is_empty() {
+            format!("Imported {total} TOSEC catalogues; {ticked} are ticked, as before.")
+        } else if suggested.is_empty() {
             format!(
                 "Imported {total} TOSEC catalogues. None match the systems in your library, so none are ticked; tick any you want below."
             )
@@ -600,12 +573,22 @@ impl DatSourcesPageState {
                 systems.into_iter().collect::<Vec<_>>().join(", ")
             )
         });
+        if !left_out.is_empty()
+            && let Some(notice) = self.update_all.pack_notice.as_mut()
+        {
+            let labels: Vec<String> = left_out.iter().map(|key| key.label()).collect();
+            notice.push_str(&format!(
+                " Not ticked because none of your files for that system are in its formats: {}.",
+                labels.join(", ")
+            ));
+        }
         if let (Some(note), Some(notice)) = (update_note, self.update_all.pack_notice.as_mut()) {
             notice.insert_str(0, &format!("{note} "));
+            self.update_all.activity_notes.push(note);
         }
-        if !suggested.is_empty() && stage_in_background {
+        if anything_on && stage_in_background {
             self.start_tosec_stage(&pack_id, true, true);
-        } else if !suggested.is_empty() {
+        } else if anything_on {
             self.stage_tosec_selection(&pack_id);
             // Say honestly whether staging happened.
             let staged = !dirty && self.tosec_action_error.is_none();
@@ -660,6 +643,69 @@ impl DatSourcesPageState {
             self.save_managed_sources(next);
         }
     }
+}
+
+/// What re-reading the imported packs found, for the window to adopt.
+pub(super) struct RefreshedPacks {
+    refreshes: Vec<archivefs_core::dat::tosec_release_pack::suggest::PackRefresh>,
+    lines: Vec<String>,
+}
+
+fn refresh_packs(packs: &[PersistedTosecPack], database_path: Option<&Path>) -> RefreshedPacks {
+    use archivefs_core::dat::tosec_release_pack::suggest;
+    let owned = owned_platforms(database_path);
+    let mut found = RefreshedPacks {
+        refreshes: Vec::new(),
+        lines: Vec::new(),
+    };
+    let lines = &mut found.lines;
+    for pack in packs {
+        if pack.availability() != PackAvailability::Available {
+            lines.push(format!(
+                "{}: the folder is missing; nothing changed.",
+                pack.pack_id
+            ));
+            continue;
+        }
+        let done = match suggest::refresh_pack(pack) {
+            Ok(done) => done,
+            Err(error) => {
+                lines.push(format!("{}: {error}", pack.pack_id));
+                continue;
+            }
+        };
+        let mut notes = done.ticks.notes();
+        if !done.unreadable.is_empty() {
+            notes.push(suggest::unreadable_text(&done.unreadable));
+        }
+        let notes: String = notes.iter().map(|note| format!(" {note}.")).collect();
+        lines.push(format!(
+            "{}: {} catalogues found (was {}).{notes}",
+            pack.pack_id, done.after, done.before
+        ));
+        // What the re-read folder holds for the systems in the library that
+        // the saved list did not: shown with what each catalogue can verify.
+        // Nothing is ticked or added.
+        let offers = suggest::new_offers(pack, &done.pack.dats, &owned);
+        if !offers.is_empty() {
+            lines.push(format!("New for your library in {}:", pack.pack_id));
+            for offer in offers.iter().take(8) {
+                let coverage =
+                    suggest::catalogue_coverage(&pack.root_path.join(&offer.relative_path));
+                lines.push(format!(
+                    "{}.",
+                    suggest::offer_summary(offer, coverage.as_ref())
+                ));
+            }
+            if offers.len() > 8 {
+                lines.push(format!("(and {} more.)", offers.len() - 8));
+            }
+        }
+        if done.pack != *pack {
+            found.refreshes.push(done);
+        }
+    }
+    found
 }
 
 /// An alternative for Redump systems, offered as a guided download only:
@@ -775,20 +821,15 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         }
         ui.horizontal_wrapped(|ui| {
             let can_import = !view.background_busy && view.tosec_load_error.is_none();
-            if widgets::action_button(ui, "Import TOSEC pack (ZIP)…", widgets::ActionStyle::Secondary, can_import)
+            let clicked = widgets::action_button(ui, "Import TOSEC pack (ZIP)…", widgets::ActionStyle::Secondary, can_import)
                 .on_hover_text("Choose the TOSEC release ZIP you downloaded. EmuWiz unpacks only its DAT files and ticks the catalogues for the systems you own.")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose the TOSEC release pack ZIP")
-                    .add_filter("ZIP", &["zip"])
-                    .pick_file()
+                .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose the TOSEC release pack ZIP").add_filter("ZIP", &["zip"]).pick_file_if(ui.ctx(), clicked)
             {
                 action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
             }
-            if widgets::action_button(ui, "Import TOSEC pack (folder)…", widgets::ActionStyle::Secondary, can_import).clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose an extracted TOSEC release pack")
-                    .pick_folder()
+            let clicked = widgets::action_button(ui, "Import TOSEC pack (folder)…", widgets::ActionStyle::Secondary, can_import).clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose an extracted TOSEC release pack").pick_folder_if(ui.ctx(), clicked)
             {
                 action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
             }
@@ -852,6 +893,18 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         }
         if let Some(notice) = &view.pack_notice {
             ui.label(notice);
+        }
+        if view.pack_undo_available
+            && widgets::action_button(
+                ui,
+                "Undo the last catalogue update",
+                widgets::ActionStyle::Secondary,
+                !view.background_busy,
+            )
+            .on_hover_text("Puts back the catalogues the last update replaced, with their on/off, priority and system choices. Catalogues you added since are kept.")
+            .clicked()
+        {
+            action = Some(DatSourcesPageAction::UndoTosecPackUpdate);
         }
         show_validation_summary(ui, view);
         show_coverage(ui, view);
@@ -956,6 +1009,34 @@ fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
 mod tests;
 
 /// The platforms the person's library holds games for (read-only query).
+/// The lower-case formats of the person's files, by canonical platform.
+pub(super) type OwnedFormats = std::collections::BTreeMap<String, BTreeSet<String>>;
+
+/// The formats of the person's files for each owned platform, keyed by its
+/// canonical id (the existing format-aware acquisition rule,
+/// [`archivefs_core::dat::auto_catalogues::owned_formats`]). Reads the
+/// library index only, never a game file's content. Empty without a library.
+pub(super) fn owned_formats(
+    database_path: Option<&Path>,
+    owned: &BTreeSet<String>,
+) -> OwnedFormats {
+    let mut formats = OwnedFormats::new();
+    let Some(db) =
+        database_path.and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+    else {
+        return formats;
+    };
+    for platform in owned {
+        let canonical = archivefs_core::canonical_platform_for_alias(platform)
+            .unwrap_or(platform)
+            .to_string();
+        formats.entry(canonical).or_default().extend(
+            archivefs_core::dat::auto_catalogues::owned_formats(&db, platform),
+        );
+    }
+    formats
+}
+
 pub(super) fn owned_platforms(database_path: Option<&Path>) -> BTreeSet<String> {
     database_path
         .and_then(|path| archivefs_core::Database::open_read_only(path).ok())

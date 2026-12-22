@@ -116,6 +116,49 @@ impl AutoState {
         crate::atomic_write_text(path, &text)
     }
 
+    /// Changes the saved state under an exclusive lock: reads the file as it is
+    /// now, lets `change` edit it and writes it back, so two writers (the
+    /// settings card, the catalogue workers, an AUTODAT run) never overwrite
+    /// each other's fields. Waits a short, bounded time for the lock.
+    pub fn update<R>(path: &Path, change: impl FnOnce(&mut Self) -> R) -> Result<R> {
+        let mut lock_name = path.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = std::path::PathBuf::from(lock_name);
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| ArchiveFsError::io(parent.to_path_buf(), e))?;
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| ArchiveFsError::io(lock_path.clone(), e))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(ArchiveFsError::Config(
+                        "the automatic catalogue settings are busy; try again".into(),
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(ArchiveFsError::io(lock_path.clone(), e));
+                }
+            }
+        }
+        let mut state = Self::load(path)?;
+        let result = change(&mut state);
+        state.save(path)?;
+        Ok(result)
+    }
+
     /// The journal's undo: the list is unregistered by the caller; here it is
     /// only recorded, so it is never added again by itself.
     pub fn mark_undone(&mut self, list_key: &str) -> bool {
@@ -336,7 +379,12 @@ pub fn run(
         report.added.push(added);
     }
     if (!report.added.is_empty() || !report.declined.is_empty())
-        && let Err(error) = state.save(state_path)
+        && let Err(error) = AutoState::update(state_path, |fresh| {
+            // Only the fields this run owns; the opt-out and the pack notes
+            // another writer saved meanwhile stay as they are.
+            fresh.added = state.added.clone();
+            fresh.declined = state.declined.clone();
+        })
     {
         report
             .problems
@@ -358,7 +406,7 @@ fn format_list(formats: &BTreeSet<String>) -> String {
 /// verification result stay. The caller also removes its entry from the
 /// catalogue list.
 pub fn undo(state_path: &Path, registry_path: &Path, list_key: &str) -> Result<AutoAdded> {
-    let mut state = AutoState::load(state_path)?;
+    let state = AutoState::load(state_path)?;
     let added = state
         .added
         .iter()
@@ -370,8 +418,7 @@ pub fn undo(state_path: &Path, registry_path: &Path, list_key: &str) -> Result<A
     if registry.remove(&added.source_id) {
         registry.save_if_current(registry_path, &before)?;
     }
-    state.mark_undone(list_key);
-    state.save(state_path)?;
+    AutoState::update(state_path, |fresh| fresh.mark_undone(list_key))?;
     Ok(added)
 }
 

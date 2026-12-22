@@ -102,15 +102,15 @@ impl ZipConverterPageState {
         self.job.is_some()
     }
 
-    fn choose_source(&mut self) {
+    fn choose_source(&mut self, context: &egui::Context, clicked: bool) {
         if self.busy() {
             return;
         }
         let path = match self.mode {
-            ZipMode::Compress => rfd::FileDialog::new().pick_file(),
-            ZipMode::Extract => rfd::FileDialog::new()
+            ZipMode::Compress => crate::ui::picker::Dialog::new().pick_file_if(context, clicked),
+            ZipMode::Extract => crate::ui::picker::Dialog::new()
                 .add_filter("ZIP archive", &["zip"])
-                .pick_file(),
+                .pick_file_if(context, clicked),
         };
         if let Some(path) = path {
             self.source = path.display().to_string();
@@ -119,12 +119,12 @@ impl ZipConverterPageState {
         }
     }
 
-    fn choose_folder_source(&mut self) {
+    fn choose_folder_source(&mut self, context: &egui::Context, clicked: bool) {
         if self.busy() {
             return;
         }
         if self.mode == ZipMode::Compress
-            && let Some(path) = rfd::FileDialog::new().pick_folder()
+            && let Some(path) = crate::ui::picker::Dialog::new().pick_folder_if(context, clicked)
         {
             self.source = path.display().to_string();
             self.invalidate_if_changed();
@@ -132,15 +132,15 @@ impl ZipConverterPageState {
         }
     }
 
-    fn choose_destination(&mut self) {
+    fn choose_destination(&mut self, context: &egui::Context, clicked: bool) {
         if self.busy() {
             return;
         }
         let path = match self.mode {
-            ZipMode::Compress => rfd::FileDialog::new()
+            ZipMode::Compress => crate::ui::picker::Dialog::new()
                 .add_filter("ZIP archive", &["zip"])
-                .save_file(),
-            ZipMode::Extract => rfd::FileDialog::new().save_file(),
+                .save_file_if(context, clicked),
+            ZipMode::Extract => crate::ui::picker::Dialog::new().save_file_if(context, clicked),
         };
         if let Some(path) = path {
             self.destination = path.display().to_string();
@@ -405,11 +405,11 @@ fn show_inputs(ui: &mut egui::Ui, state: &mut ZipConverterPageState) {
         {
             state.clear_review("source field changed");
         }
-        if ui.button("Choose file").clicked() {
-            state.choose_source();
-        }
-        if state.mode == ZipMode::Compress && ui.button("Choose folder").clicked() {
-            state.choose_folder_source();
+        let clicked = ui.button("Choose file").clicked();
+        state.choose_source(ui.ctx(), clicked);
+        if state.mode == ZipMode::Compress {
+            let clicked = ui.button("Choose folder").clicked();
+            state.choose_folder_source(ui.ctx(), clicked);
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -427,9 +427,8 @@ fn show_inputs(ui: &mut egui::Ui, state: &mut ZipConverterPageState) {
         {
             state.clear_review("destination field changed");
         }
-        if ui.button("Choose destination").clicked() {
-            state.choose_destination();
-        }
+        let clicked = ui.button("Choose destination").clicked();
+        state.choose_destination(ui.ctx(), clicked);
     });
 }
 
@@ -1008,8 +1007,8 @@ mod tests {
         state.destination = root.path().join("other.zip").display().to_string();
         state.preview();
         assert!(state.preview.is_none() && state.reviewed_inputs.is_none());
-        state.choose_source();
-        state.choose_destination();
+        state.choose_source(&context, true);
+        state.choose_destination(&context, true);
         assert!(frame(&context, &mut state).contains("Cancel"));
         probe.released.store(true, Ordering::SeqCst);
         settle(&mut state, &context);

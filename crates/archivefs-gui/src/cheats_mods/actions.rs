@@ -132,7 +132,7 @@ pub(crate) enum CheatWorkflowAction {
     CloseBrowserImport,
     OpenGameHackingPageInBrowser,
     CopyGameHackingPageUrl,
-    ImportBrowserSavedFile,
+    ImportBrowserSavedFile(std::path::PathBuf),
     ToggleBrowserImportPaste(bool),
     ImportBrowserPastedText,
     ImportBrowserClipboard,

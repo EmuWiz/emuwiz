@@ -395,16 +395,16 @@ fn show_cheatbase_page_impl(
                 {
                     action = Some(CheatBasePageAction::Download);
                 }
-                if widgets::action_button(
+                let pick_clicked = widgets::action_button(
                     ui,
                     "Import local database",
                     widgets::ActionStyle::Secondary,
                     enabled,
                 )
-                .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("SQLite database", &["sqlite", "sqlite3", "db"])
-                        .pick_file()
+                .clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .add_filter("SQLite database", &["sqlite", "sqlite3", "db"])
+                    .pick_file_if(ui.ctx(), pick_clicked)
                 {
                     action = Some(CheatBasePageAction::Import(path));
                 }

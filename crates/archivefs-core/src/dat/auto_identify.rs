@@ -32,7 +32,7 @@ use super::catalogue_selection::{CatalogueResolveError, ResolvedCatalogue};
 use super::configured_catalogues::ConfiguredCatalogue;
 use super::reaudit::{
     FirstMatchPlan, FirstMatchScope, ReauditBlock, ReauditLimits, ReauditPlan, ReauditProgress,
-    ReauditReport, background_yield_requested, plan_first_matching_in, plan_reaudit,
+    ReauditReport, background_yield_requested, plan_first_matching_in, plan_reaudit_unless_stopped,
     run_reaudit_in_background,
 };
 use crate::safe_read::TrustedRoots;
@@ -236,8 +236,12 @@ impl AutoPassPlans {
     }
 }
 
-fn plan_run(database_path: &Path, inputs: &AutoPassInputs<'_>) -> Result<AutoPassPlans, String> {
-    let mut recheck = plan_reaudit(database_path, inputs.configured)?;
+fn plan_run(
+    database_path: &Path,
+    inputs: &AutoPassInputs<'_>,
+    cancel: &AtomicBool,
+) -> Result<AutoPassPlans, String> {
+    let mut recheck = plan_reaudit_unless_stopped(database_path, inputs.configured, cancel)?;
     let (settled, later) = recheck.for_automatic_run(database_path, inputs.configured)?;
     let mut first = plan_first_matching_in(
         database_path,
@@ -247,6 +251,7 @@ fn plan_run(database_path: &Path, inputs: &AutoPassInputs<'_>) -> Result<AutoPas
         FirstMatchScope {
             archive_mounts: true,
             include_remote: inputs.include_remote,
+            stop: Some(cancel),
             ..Default::default()
         },
     )?;
@@ -293,7 +298,16 @@ pub fn run_background_pass_reusing(
     }
     let all = match plans.take() {
         Some(kept) => kept,
-        None => plan_run(database_path, inputs)?,
+        None => match plan_run(database_path, inputs, cancel) {
+            Ok(planned) => planned,
+            // Paused while getting ready: nothing was read or saved, and the
+            // next pass plans afresh.
+            Err(_) if cancel.load(Ordering::Relaxed) => {
+                report.held = Some(AutoPassHeld::Cancelled);
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        },
     };
     report.settled_before = all.settled_before;
     report.retry_later = all.retry_later;
@@ -311,7 +325,12 @@ pub fn run_background_pass_reusing(
         Err(why) => {
             // Nothing was read: the plans still hold.
             *plans = Some(all);
-            report.held = Some(why);
+            report.held = Some(if cancel.load(Ordering::Relaxed) {
+                // Stopped during the copy, which is removed and not recorded.
+                AutoPassHeld::Cancelled
+            } else {
+                why
+            });
             return Ok(report);
         }
     }

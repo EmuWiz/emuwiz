@@ -1297,3 +1297,615 @@ fn an_emulator_without_a_flatpak_is_not_matched_by_an_unrelated_flatpak_run() {
         );
     }
 }
+
+// ------------------------------------------------- emulator-only running check
+
+fn emulator_state(root: &Path, emulator: &str, ignore: &dyn Fn(u32) -> bool) -> EmulatorQuiescence {
+    ProcScanQuiescence::with_root(root.to_path_buf())
+        .report_emulator(emulator, ignore)
+        .state
+}
+
+/// All three answers, with no file anywhere: a running emulator by name, by
+/// Flatpak launch and by app scope is Running; only other programs is Closed.
+#[test]
+fn emulator_only_check_answers_running_and_closed_without_a_file() {
+    let quiet = fake_proc(&[("4100", "bash", "/bin/bash", None)]);
+    assert_eq!(
+        emulator_state(quiet.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+    assert_eq!(
+        emulator_state(quiet.path(), "pcsx2", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+
+    let named = fake_proc(&[
+        ("4100", "bash", "/bin/bash", None),
+        (
+            "4200",
+            "retroarch",
+            "/usr/bin/retroarch -L core.so game.cue",
+            None,
+        ),
+    ]);
+    assert_eq!(
+        emulator_state(named.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Running
+    );
+    // Another emulator's process says nothing about this one.
+    assert_eq!(
+        emulator_state(named.path(), "pcsx2", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+
+    let flatpak = fake_proc(&[(
+        "4300",
+        "bwrap",
+        "/usr/bin/bwrap --args 40 net.pcsx2.PCSX2",
+        None,
+    )]);
+    assert_eq!(
+        emulator_state(flatpak.path(), "pcsx2", &|_| false),
+        EmulatorQuiescence::Running
+    );
+
+    let scoped = fake_proc(&[("4400", "main", "/app/bin/main", None)]);
+    fs::write(
+        scoped.path().join("4400/cgroup"),
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.libretro.RetroArch-1234.scope\n",
+    )
+    .unwrap();
+    assert_eq!(
+        emulator_state(scoped.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Running
+    );
+}
+
+/// A process whose name, command line or cgroup cannot be read could be the
+/// emulator: Unknown, never Closed. Unreadable descriptors alone (root's
+/// processes, whose names are readable) do not make it Unknown. Neither does
+/// a file: there is none to look at. An emulator with no identity here, or
+/// an unreadable process list, is Unknown.
+#[test]
+fn emulator_only_check_is_unknown_only_when_identity_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let unreadable =
+        |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable_after =
+        |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    // A test run as root reads everything; the refusals cannot be shown then.
+    let probe = tempfile::NamedTempFile::new().unwrap();
+    unreadable(probe.path());
+    if fs::read(probe.path()).is_ok() {
+        return;
+    }
+
+    let root_owned = fake_proc(&[("4500", "systemd", "/sbin/init", None)]);
+    unreadable(&root_owned.path().join("4500/fd"));
+    assert_eq!(
+        emulator_state(root_owned.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+    readable_after(&root_owned.path().join("4500/fd"));
+
+    for leaf in ["comm", "cmdline", "cgroup"] {
+        let proc = fake_proc(&[("4600", "worker", "/usr/bin/worker", None)]);
+        unreadable(&proc.path().join("4600").join(leaf));
+        assert_eq!(
+            emulator_state(proc.path(), "retroarch", &|_| false),
+            EmulatorQuiescence::Unknown,
+            "{leaf} unreadable"
+        );
+        // Unknown never lets a write through.
+        assert_ne!(
+            crate::emulator_update::QuiescenceEvidence::from(emulator_state(
+                proc.path(),
+                "retroarch",
+                &|_| false
+            )),
+            crate::emulator_update::QuiescenceEvidence::Stopped
+        );
+    }
+
+    let quiet = fake_proc(&[("4700", "bash", "/bin/bash", None)]);
+    assert_eq!(
+        emulator_state(quiet.path(), "no-such-emulator", &|_| false),
+        EmulatorQuiescence::Unknown
+    );
+    assert_eq!(
+        emulator_state(&quiet.path().join("missing"), "retroarch", &|_| false),
+        EmulatorQuiescence::Unknown
+    );
+}
+
+/// A RetroArch the caller proved its own (Cheat Finder's session) does not
+/// count; any other RetroArch still does. The conversion keeps the meaning.
+#[test]
+fn emulator_only_check_drops_only_the_processes_the_caller_proved_its_own() {
+    use crate::emulator_update::QuiescenceEvidence;
+    let own = fake_proc(&[(
+        "4800",
+        "retroarch",
+        "/usr/bin/retroarch --appendconfig session.cfg",
+        None,
+    )]);
+    assert_eq!(
+        emulator_state(own.path(), "retroarch", &|pid| pid == 4800),
+        EmulatorQuiescence::Closed
+    );
+    let both = fake_proc(&[
+        (
+            "4800",
+            "retroarch",
+            "/usr/bin/retroarch --appendconfig session.cfg",
+            None,
+        ),
+        ("4900", "retroarch", "/usr/bin/retroarch", None),
+    ]);
+    assert_eq!(
+        emulator_state(both.path(), "retroarch", &|pid| pid == 4800),
+        EmulatorQuiescence::Running
+    );
+
+    assert_eq!(
+        QuiescenceEvidence::from(EmulatorQuiescence::Closed),
+        QuiescenceEvidence::Stopped
+    );
+    assert_eq!(
+        QuiescenceEvidence::from(EmulatorQuiescence::Running),
+        QuiescenceEvidence::Running
+    );
+    assert_eq!(
+        QuiescenceEvidence::from(EmulatorQuiescence::CardInUse),
+        QuiescenceEvidence::Running
+    );
+    assert_eq!(
+        QuiescenceEvidence::from(EmulatorQuiescence::Unknown),
+        QuiescenceEvidence::Unknown
+    );
+}
+
+/// A process listed and then gone before it could be read (it exited during
+/// the scan) is not there: Closed, not Unknown, so a busy machine does not
+/// refuse at random. Simulated by a listing entry that no longer resolves.
+#[test]
+fn emulator_only_check_counts_a_process_that_exits_during_the_scan_as_gone() {
+    let proc = fake_proc(&[("5000", "bash", "/bin/bash", None)]);
+    std::os::unix::fs::symlink(proc.path().join("gone-5001"), proc.path().join("5001")).unwrap();
+    assert_eq!(
+        emulator_state(proc.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+}
+
+/// Running names the program and process; Unknown says what could not be
+/// read; Closed says nothing. A word in an editor's command line is not
+/// the emulator.
+#[test]
+fn emulator_only_check_explains_running_and_unknown_in_plain_words() {
+    let editor = fake_proc(&[("5100", "vim", "/usr/bin/vim retroarch.cfg", None)]);
+    let check = ProcScanQuiescence::with_root(editor.path().to_path_buf())
+        .running_check("retroarch", &|_| false);
+    assert_eq!(check.state, EmulatorQuiescence::Closed);
+    assert_eq!(check.message, None);
+
+    let running = fake_proc(&[("5200", "retroarch", "/usr/bin/retroarch", None)]);
+    let check = ProcScanQuiescence::with_root(running.path().to_path_buf())
+        .running_check("RetroArch", &|_| false);
+    assert_eq!(check.state, EmulatorQuiescence::Running);
+    let message = check.message.unwrap();
+    assert!(
+        message.contains("RetroArch is running")
+            && message.contains("5200")
+            && message.contains("Close it and try again"),
+        "{message}"
+    );
+
+    let check = ProcScanQuiescence::with_root(running.path().to_path_buf())
+        .running_check("no-such-emulator", &|_| false);
+    assert_eq!(check.state, EmulatorQuiescence::Unknown);
+    assert!(
+        check
+            .message
+            .unwrap()
+            .contains("does not know how to recognise")
+    );
+
+    let check = ProcScanQuiescence::with_root(running.path().join("missing"))
+        .running_check("retroarch", &|_| false);
+    assert_eq!(check.state, EmulatorQuiescence::Unknown);
+    assert!(check.message.unwrap().contains("list of running programs"));
+
+    use std::os::unix::fs::PermissionsExt;
+    let hidden = fake_proc(&[("5300", "worker", "/usr/bin/worker", None)]);
+    let cmdline = hidden.path().join("5300/cmdline");
+    fs::set_permissions(&cmdline, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&cmdline).is_err() {
+        let check = ProcScanQuiescence::with_root(hidden.path().to_path_buf())
+            .running_check("retroarch", &|_| false);
+        assert_eq!(check.state, EmulatorQuiescence::Unknown);
+        let message = check.message.clone().unwrap();
+        assert!(
+            message.contains("could not see which program process 5300 is")
+                && message.contains("Try again"),
+            "{message}"
+        );
+        assert_ne!(
+            crate::emulator_update::QuiescenceEvidence::from(check),
+            crate::emulator_update::QuiescenceEvidence::Stopped
+        );
+    }
+}
+
+/// A fake process with its program file (`exe`) set: a link to `exe`, or,
+/// for `None`, a file that is not a link, which reads like another user's
+/// hidden program file.
+fn with_program(root: &Path, pid: &str, exe: Option<&str>) {
+    let link = root.join(pid).join("exe");
+    match exe {
+        Some(target) => std::os::unix::fs::symlink(target, link).unwrap(),
+        None => fs::write(link, b"").unwrap(),
+    }
+}
+
+fn check(root: &Path, emulator: &str) -> RunningCheck {
+    ProcScanQuiescence::with_root(root.to_path_buf()).running_check(emulator, &|_| false)
+}
+
+/// Every way the reviewer named of running an emulator, through the
+/// running check itself: a replaced program ("(deleted)"), a name the
+/// kernel shortened, an AppImage, a script wrapper, a hidden program file
+/// (PCSX2, which has no markers), each VICE machine, and xemu-kvm.
+#[test]
+fn the_running_check_recognises_every_way_an_emulator_is_run() {
+    let running = |root: &Path, emulator: &str| {
+        let answer = check(root, emulator);
+        assert_eq!(
+            answer.state,
+            EmulatorQuiescence::Running,
+            "{emulator}: {answer:?}"
+        );
+    };
+    let closed = |root: &Path, emulator: &str| {
+        let answer = check(root, emulator);
+        assert_eq!(
+            answer.state,
+            EmulatorQuiescence::Closed,
+            "{emulator}: {answer:?}"
+        );
+    };
+
+    // Updated while running: the kernel shows "<path> (deleted)".
+    let deleted = fake_proc(&[("6100", "AppRun", "./AppRun", None)]);
+    with_program(
+        deleted.path(),
+        "6100",
+        Some("/home/u/Apps/RetroArch-1.19.1-x86_64.AppImage (deleted)"),
+    );
+    running(deleted.path(), "retroarch");
+
+    // A name the kernel cut to 15 characters.
+    let short = fake_proc(&[("6200", "duckstation-qt-", "x", None)]);
+    running(short.path(), "duckstation");
+
+    // An AppImage: the process is AppRun, its program is inside the mount.
+    let appimage = fake_proc(&[("6300", "AppRun", "/tmp/.mount_xemuQx/AppRun", None)]);
+    with_program(
+        appimage.path(),
+        "6300",
+        Some("/tmp/.mount_xemuQx/usr/bin/xemu"),
+    );
+    running(appimage.path(), "xemu");
+
+    // A script that starts the emulator.
+    let script = fake_proc(&[(
+        "6400",
+        "bash",
+        "/bin/bash /home/u/bin/retroarch --verbose",
+        None,
+    )]);
+    with_program(script.path(), "6400", Some("/usr/bin/bash"));
+    running(script.path(), "retroarch");
+
+    // A hidden program file: the emulator's name among the arguments counts
+    // (PCSX2 has no markers); the same process with a readable program file
+    // is the launcher it says it is.
+    let hidden = fake_proc(&[(
+        "6500",
+        "python3",
+        "/usr/bin/python3 /opt/launch.py --run pcsx2-qt",
+        None,
+    )]);
+    with_program(hidden.path(), "6500", None);
+    running(hidden.path(), "pcsx2");
+    let shown = fake_proc(&[(
+        "6501",
+        "python3",
+        "/usr/bin/python3 /opt/launch.py --run pcsx2-qt",
+        None,
+    )]);
+    with_program(shown.path(), "6501", Some("/usr/bin/python3"));
+    closed(shown.path(), "pcsx2");
+    // Other users' processes all hide their program file: that alone is not
+    // a reason to answer Unknown.
+    let root_owned = fake_proc(&[("6502", "sshd", "/usr/sbin/sshd -D", None)]);
+    with_program(root_owned.path(), "6502", None);
+    closed(root_owned.path(), "pcsx2");
+
+    // Each VICE machine is VICE.
+    for program in [
+        "x64", "x64sc", "xscpu64", "x64dtv", "x128", "xvic", "xplus4", "xpet", "xcbm2", "xcbm5x0",
+        "vsid",
+    ] {
+        let vice = fake_proc(&[("6600", program, &format!("/usr/bin/{program}"), None)]);
+        running(vice.path(), "vice");
+    }
+
+    // xemu-kvm, the owner's xemu, and the Flatpak.
+    let kvm = fake_proc(&[("6700", "xemu-kvm", "/home/u/Applications/xemu-kvm", None)]);
+    running(kvm.path(), "xemu");
+    let flatpak = fake_proc(&[("6701", "bwrap", "bwrap --args 40 app.xemu.xemu", None)]);
+    running(flatpak.path(), "xemu");
+    // Cemu and melonDS are known too, so their panels are not always Unknown.
+    let cemu = fake_proc(&[("6702", "Cemu", "/usr/bin/Cemu", None)]);
+    running(cemu.path(), "cemu");
+    let melonds = fake_proc(&[("6703", "melonDS", "/usr/bin/melonDS", None)]);
+    running(melonds.path(), "melonds");
+    let quiet = fake_proc(&[("6704", "bash", "/bin/bash", None)]);
+    for emulator in [
+        "xemu", "cemu", "melonds", "mame", "stella", "hatari", "azahar", "scummvm",
+    ] {
+        closed(quiet.path(), emulator);
+    }
+}
+
+/// A renamed program (an AppImage saved under any name) is found only
+/// through the chosen installation's program path, which callers pass.
+#[test]
+fn the_running_check_finds_a_renamed_program_through_its_path() {
+    let renamed = fake_proc(&[("6800", "AppRun", "/home/u/Apps/my-ps2.AppImage", None)]);
+    with_program(renamed.path(), "6800", Some("/home/u/Apps/my-ps2.AppImage"));
+    assert_eq!(
+        check(renamed.path(), "pcsx2").state,
+        EmulatorQuiescence::Closed
+    );
+    let with_path = ProcScanQuiescence::with_root(renamed.path().to_path_buf())
+        .with_executables([PathBuf::from("/home/u/Apps/my-ps2.AppImage")])
+        .running_check("pcsx2", &|_| false);
+    assert_eq!(with_path.state, EmulatorQuiescence::Running);
+}
+
+/// The PlayStation-cores exception is never the running check's answer:
+/// RetroArch with only another machine's core loaded still counts.
+#[test]
+fn the_running_check_always_asks_about_retroarch_as_a_whole() {
+    let snes = fake_proc(&[(
+        "6900",
+        "retroarch",
+        "/usr/bin/retroarch -L /usr/lib/libretro/snes9x_libretro.so game.sfc",
+        None,
+    )]);
+    with_program(snes.path(), "6900", Some("/usr/bin/retroarch"));
+    assert_eq!(
+        check(snes.path(), RETROARCH_FOR_PLAYSTATION_CARDS).state,
+        EmulatorQuiescence::Running
+    );
+}
+
+/// No message on screen names system internals, and every one says what to
+/// do next.
+#[test]
+fn the_running_check_says_what_to_do() {
+    let running = fake_proc(&[("7000", "pcsx2-qt", "/usr/bin/pcsx2-qt", None)]);
+    let unknown_emulator = check(running.path(), "no-such-emulator");
+    let no_list = check(&running.path().join("missing"), "pcsx2");
+    for answer in [check(running.path(), "pcsx2"), unknown_emulator, no_list] {
+        let message = answer.message.unwrap();
+        assert!(!message.contains("cgroup"), "{message}");
+        assert!(
+            message.contains("try again")
+                || message.contains("Try again")
+                || message.contains("report"),
+            "{message}"
+        );
+    }
+}
+
+/// The window thread is refused (a panic in a debug build, `Unknown` in a
+/// release), and a scan that does not answer in time is `Unknown`.
+#[test]
+fn the_running_check_never_runs_on_the_window_thread_or_without_a_time_limit() {
+    let quiet = fake_proc(&[("7100", "bash", "/bin/bash", None)]);
+    let root = quiet.path().to_path_buf();
+    let outcome = std::thread::spawn(move || {
+        super::mark_window_thread();
+        check(&root, "pcsx2")
+    })
+    .join();
+    match outcome {
+        Err(_) => assert!(cfg!(debug_assertions)),
+        Ok(answer) => assert_eq!(answer.state, EmulatorQuiescence::Unknown),
+    }
+}
+
+/// A read that never returns (a command line that is really stuck, here a
+/// pipe nobody writes to) ends the check as `Unknown` within its limit;
+/// while that scan is stuck no second one starts, and once it ends the
+/// check answers normally again.
+#[test]
+fn a_stuck_read_answers_unknown_in_time_and_scans_never_pile_up() {
+    let stuck = fake_proc(&[("7200", "worker", "/usr/bin/worker", None)]);
+    let cmdline = stuck.path().join("7200/cmdline");
+    fs::remove_file(&cmdline).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&cmdline)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let scanner = ProcScanQuiescence::with_root(stuck.path().to_path_buf());
+    let started = std::time::Instant::now();
+    let answer =
+        scanner.running_check_within("pcsx2", &|_| false, std::time::Duration::from_millis(500));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert_eq!(answer.state, EmulatorQuiescence::Unknown);
+    assert!(answer.message.unwrap().contains("took too long"));
+    // Still stuck: no second scan, and the answer says why.
+    let again = scanner.running_check("pcsx2", &|_| false);
+    assert_eq!(again.state, EmulatorQuiescence::Unknown);
+    assert!(again.message.unwrap().contains("still waiting"));
+    // Unstick it (a writer closes the pipe), and the next check answers.
+    // The stuck scan holds the pipe open; the path becomes an ordinary
+    // file for the next scan, then the writer closes and the stuck read
+    // ends.
+    let writer = fs::OpenOptions::new().write(true).open(&cmdline).unwrap();
+    fs::remove_file(&cmdline).unwrap();
+    fs::write(&cmdline, "/usr/bin/worker").unwrap();
+    drop(writer);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let answer = scanner.running_check("pcsx2", &|_| false);
+        if answer.state == EmulatorQuiescence::Closed {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{answer:?}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Stricter matching, in both directions for each case: the emulator is
+/// still found, and the look-alike is not.
+#[test]
+fn look_alikes_are_not_the_emulator_and_the_emulator_still_is() {
+    let state =
+        |entries: &[(&str, &str, &str, Option<&Path>)], hidden: Option<&str>, emulator: &str| {
+            let root = fake_proc(entries);
+            if let Some(pid) = hidden {
+                with_program(root.path(), pid, None);
+            }
+            check(root.path(), emulator).state
+        };
+    use EmulatorQuiescence::{Closed, Running};
+    // Markers are whole words: a hidden program whose argument is a picture
+    // size or a word containing the marker is not VICE or Stella.
+    let x128 = [("7300", "x128", "/usr/bin/x128", None)];
+    assert_eq!(state(&x128, None, "vice"), Running);
+    let picture = [(
+        "7301",
+        "convert",
+        "/usr/bin/convert -resize 1024x1280 a.png",
+        None,
+    )];
+    assert_eq!(state(&picture, Some("7301"), "vice"), Closed);
+    let hidden_vice = [("7302", "sh", "/bin/sh /opt/vice/x128", None)];
+    assert_eq!(state(&hidden_vice, Some("7302"), "vice"), Running);
+    let stella = [("7303", "stella", "/usr/bin/stella", None)];
+    assert_eq!(state(&stella, None, "stella"), Running);
+    let sky = [("7304", "python3", "/usr/bin/python3 constellation.py", None)];
+    assert_eq!(state(&sky, Some("7304"), "stella"), Closed);
+
+    // RetroArch's Flatpak given a folder named mame is not MAME; MAME's own
+    // Flatpak still is.
+    let retroarch = [(
+        "7310",
+        "flatpak",
+        "/usr/bin/flatpak run --filesystem=/roms/mame org.libretro.RetroArch",
+        None,
+    )];
+    assert_eq!(state(&retroarch, None, "mame"), Closed);
+    assert_eq!(state(&retroarch, None, "retroarch"), Running);
+    let mame = [(
+        "7311",
+        "flatpak",
+        "/usr/bin/flatpak run org.mamedev.MAME",
+        None,
+    )];
+    assert_eq!(state(&mame, None, "mame"), Running);
+
+    // A backup script named after RetroArch is not RetroArch; a wrapper
+    // named exactly like it still is.
+    let backup = [(
+        "7320",
+        "bash",
+        "/bin/bash /home/u/retroarch-backup.sh",
+        None,
+    )];
+    assert_eq!(state(&backup, None, "retroarch"), Closed);
+    let wrapper = [("7321", "bash", "/bin/bash /home/u/bin/retroarch", None)];
+    assert_eq!(state(&wrapper, None, "retroarch"), Running);
+
+    // Updating the emulator's Flatpak is not running it; running it is.
+    let update = [(
+        "7330",
+        "flatpak",
+        "/usr/bin/flatpak update net.pcsx2.PCSX2",
+        None,
+    )];
+    assert_eq!(state(&update, None, "pcsx2"), Closed);
+    let run = [(
+        "7331",
+        "flatpak",
+        "/usr/bin/flatpak run net.pcsx2.PCSX2",
+        None,
+    )];
+    assert_eq!(state(&run, None, "pcsx2"), Running);
+
+    // A Flatpak scope still names its app, Hatari's id as Flathub spells it.
+    let scoped = fake_proc(&[("7340", "main", "/app/bin/main", None)]);
+    fs::write(
+        scoped.path().join("7340/cgroup"),
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.tuxfamily.Hatari-99.scope\n",
+    )
+    .unwrap();
+    assert_eq!(check(scoped.path(), "hatari").state, Running);
+}
+
+/// Two checks back to back (as a caller checks again just before writing):
+/// the second never finds the first one's slot still taken.
+#[test]
+fn two_checks_back_to_back_both_answer() {
+    let quiet = fake_proc(&[("7400", "bash", "/bin/bash", None)]);
+    let scanner = ProcScanQuiescence::with_root(quiet.path().to_path_buf());
+    for _ in 0..50 {
+        assert_eq!(
+            scanner.running_check("pcsx2", &|_| false).state,
+            EmulatorQuiescence::Closed
+        );
+        assert_eq!(
+            scanner.running_check("pcsx2", &|_| false).state,
+            EmulatorQuiescence::Closed
+        );
+    }
+}
+
+/// A marker after a `-` or `_` still names the emulator (a GNOME app scope,
+/// an AppImage mount folder), and a marker inside another word still does
+/// not.
+#[test]
+fn markers_after_a_separator_still_count() {
+    use EmulatorQuiescence::{Closed, Running};
+    let scoped = fake_proc(&[("7500", "main", "/opt/main", None)]);
+    fs::write(
+        scoped.path().join("7500/cgroup"),
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-retroarch-123.scope\n",
+    )
+    .unwrap();
+    with_program(scoped.path(), "7500", None);
+    assert_eq!(check(scoped.path(), "retroarch").state, Running);
+
+    let mounted = fake_proc(&[("7501", "AppRun", "/tmp/.mount_rpcs3Ab12Cd/AppRun", None)]);
+    with_program(mounted.path(), "7501", None);
+    assert_eq!(check(mounted.path(), "rpcs3").state, Running);
+
+    let picture = fake_proc(&[(
+        "7502",
+        "convert",
+        "/usr/bin/convert 1024x1280 out_x1280.png",
+        None,
+    )]);
+    with_program(picture.path(), "7502", None);
+    assert_eq!(check(picture.path(), "vice").state, Closed);
+    let sky = fake_proc(&[("7503", "python3", "/usr/bin/python3 constellation.py", None)]);
+    with_program(sky.path(), "7503", None);
+    assert_eq!(check(sky.path(), "stella").state, Closed);
+}

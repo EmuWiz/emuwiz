@@ -234,8 +234,8 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, descriptor: &Path) {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Replacement file");
                 changed |= ui.text_edit_singleline(&mut inputs.replacement).changed();
-                if ui.button("Choose…").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                let pick_clicked = ui.button("Choose…").clicked();
+if let Some(path) = crate::ui::picker::Dialog::new().of((descriptor, &inputs.inside)).pick_file_if(ui.ctx(), pick_clicked)
                 {
                     inputs.replacement = path.display().to_string();
                     changed = true;

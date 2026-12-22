@@ -299,14 +299,14 @@ pub(crate) fn show(
             state.clear_source();
         }
         ui.horizontal(|ui| {
-            if ui.button("Choose trainer file…").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Amiga ADF trainer JSON", &["json"])
-                    .pick_file()
-                {
-                    state.source = path.to_string_lossy().into_owned();
-                    state.clear_source();
-                }
+            let pick_clicked = ui.button("Choose trainer file…").clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of(game)
+                .add_filter("Amiga ADF trainer JSON", &["json"])
+                .pick_file_if(ui.ctx(), pick_clicked)
+            {
+                state.source = path.to_string_lossy().into_owned();
+                state.clear_source();
             }
             if ui
                 .add_enabled(

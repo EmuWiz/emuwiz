@@ -1163,19 +1163,19 @@ impl App {
     fn game_folder_picker(&mut self, ui: &mut egui::Ui, checking: bool) {
         let state = &mut self.folder_check;
         ui.horizontal_wrapped(|ui| {
-            if ui
+            let pick_clicked = ui
                 .add_enabled(!checking && !state.organise.busy(), egui::Button::new("Add a game folder..."))
                 .on_hover_text("For a game stored as a folder (for example a PS3 disc folder): choose its system and EmuWiz moves the whole folder into that system's folder after the preview.")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new().set_title("Choose one game's folder").pick_folder()
+                .clicked();
+if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose one game's folder").pick_folder_if(ui.ctx(), pick_clicked)
             {
                 state.pick = Some((path, String::new()));
             }
-            if ui
+            let pick_clicked = ui
                 .add_enabled(!checking && !state.organise.busy(), egui::Button::new("Add a disc set or file..."))
                 .on_hover_text("For a .cue, .gdi or .m3u (its tracks and discs move with it) or any single game file the library has not identified: choose its system and it joins the preview.")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new().set_title("Choose a disc set (.cue, .gdi, .m3u) or a game file").pick_file()
+                .clicked();
+if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose a disc set (.cue, .gdi, .m3u) or a game file").pick_file_if(ui.ctx(), pick_clicked)
             {
                 state.pick = Some((path, String::new()));
             }

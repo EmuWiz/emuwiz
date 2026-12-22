@@ -830,16 +830,16 @@ fn copies(ui: &mut egui::Ui, creator: &mut Creator) {
         creator.copies_changed();
     }
     ui.horizontal_wrapped(|ui| {
-        if action_button(
+        let pick_clicked = action_button(
             ui,
             "Add copies of the save…",
             ActionStyle::Secondary,
             creator.reading.is_none(),
         )
-        .clicked()
-            && let Some(paths) = rfd::FileDialog::new()
-                .set_title("Choose copies of one save, oldest first")
-                .pick_files()
+        .clicked();
+        if let Some(paths) = crate::ui::picker::Dialog::new()
+            .set_title("Choose copies of one save, oldest first")
+            .pick_files_if(ui.ctx(), pick_clicked)
         {
             creator.message = None;
             creator.add_copies(paths, ui.ctx().clone());

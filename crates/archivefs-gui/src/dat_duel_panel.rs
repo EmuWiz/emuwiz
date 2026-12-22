@@ -527,13 +527,14 @@ impl DatDuelPanel {
         for (side, name) in ["DAT A", "DAT B"].into_iter().enumerate() {
             ui.horizontal(|ui| {
                 let label = format!("Choose {name}…");
-                if ui
+                let pick_clicked = ui
                     .add_enabled(!self.is_busy(), egui::Button::new(label))
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_title(format!("Choose {name} to compare"))
-                        .add_filter("DAT catalogues", &["dat", "xml"])
-                        .pick_file()
+                    .clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .of(side)
+                    .set_title(format!("Choose {name} to compare"))
+                    .add_filter("DAT catalogues", &["dat", "xml"])
+                    .pick_file_if(ui.ctx(), pick_clicked)
                 {
                     chosen = Some((side, path));
                 }
