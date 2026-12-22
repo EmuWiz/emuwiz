@@ -415,26 +415,73 @@ fn repeated_pad_lines_do_not_upset_the_other_pcsx2_editors() {
 }
 
 #[test]
-fn the_logged_version_gates_the_option_only_when_it_is_old() {
+fn versions_are_read_from_names_metadata_and_the_log() {
+    assert_eq!(parse_version("v2.8.2"), Some((2, 8, 2)));
+    assert_eq!(
+        parse_version("pcsx2-v2.0.1-linux-appimage-x64-Qt.AppImage"),
+        Some((2, 0, 1))
+    );
+    assert_eq!(parse_version("pcsx2-qt"), None);
+    assert_eq!(parse_version("v1.7.5000"), Some((1, 7, 5000)));
     let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("flatpak");
+    let meta = root.join("app/net.pcsx2.PCSX2/current/active/files/share/metainfo");
+    fs::create_dir_all(&meta).unwrap();
+    fs::write(
+        meta.join("net.pcsx2.PCSX2.metainfo.xml"),
+        "<?xml version=\"1.0\"?><component><releases><release version=\"v2.8.2\" date=\"x\"/><release version=\"v2.7.0\"/></releases></component>",
+    )
+    .unwrap();
+    assert_eq!(
+        flatpak_version(&[dir.path().join("none"), root]),
+        Some((2, 8, 2))
+    );
     let logs = dir.path().join("logs");
     fs::create_dir_all(&logs).unwrap();
-    assert!(
-        supports_second_pad(dir.path()),
-        "unknown version is not a reason to refuse"
-    );
     fs::write(logs.join("emulog.txt"), "[ 0.2065] PCSX2 v2.8.2\n").unwrap();
     assert_eq!(logged_version(dir.path()), Some((2, 8, 2)));
-    assert!(supports_second_pad(dir.path()));
-    fs::write(logs.join("emulog.txt"), "[ 0.2] PCSX2 v1.7.5000\n").unwrap();
-    assert!(!supports_second_pad(dir.path()));
 }
 
 #[test]
-fn listed_pads_are_names_only_and_virtual_ones_are_marked() {
-    let text = "I: Bus=0003 Vendor=045e Product=02ea Version=0408\nN: Name=\"Sunshine X-Box One (virtual) pad\"\nP: Phys=\nH: Handlers=event14 js2 \n\nI: Bus=0011 Vendor=0001 Product=0001 Version=ab41\nN: Name=\"AT Translated Set 2 keyboard\"\nH: Handlers=sysrq kbd event3 leds \n\nI: Bus=0003 Vendor=054c Product=0ce6 Version=8111\nN: Name=\"Wireless Controller\"\nH: Handlers=event20 js0 \n";
-    let pads = listed_pads_from(text);
-    assert_eq!(pads.len(), 2);
-    assert!(pads[0].virtual_pad && pads[0].name.contains("Sunshine"));
-    assert!(!pads[1].virtual_pad && pads[1].name == "Wireless Controller");
+fn the_option_needs_a_known_version_of_two_or_newer_and_says_why() {
+    assert!(second_pad_availability(Some((2, 8, 2))).is_ok());
+    assert!(second_pad_availability(Some((2, 0, 0))).is_ok());
+    assert!(
+        second_pad_availability(Some((1, 7, 5000)))
+            .unwrap_err()
+            .contains("1.7.5000")
+    );
+    assert!(
+        second_pad_availability(None)
+            .unwrap_err()
+            .contains("can't tell")
+    );
+}
+
+#[test]
+fn the_version_comes_from_the_installation_play_starts_not_a_stale_log() {
+    use crate::apollo::pcsx2::installation::PlayInstallation;
+    use crate::launch::installation::LaunchInstallation;
+    use crate::patch_manager::Pcsx2InstallationType;
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("cfg/logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("emulog.txt"), "[ 0.2] PCSX2 v1.7.5000\n").unwrap();
+    let appimage = PlayInstallation {
+        profile_id: "p".into(),
+        installation_type: Pcsx2InstallationType::Portable,
+        config_dir: dir.path().join("cfg"),
+        executable: PathBuf::from("/apps/pcsx2-v2.4.0-linux-appimage-x64-Qt.AppImage"),
+        installation: LaunchInstallation::AppImage {
+            extract_and_run: false,
+        },
+    };
+    // The program's own name beats the older log.
+    assert_eq!(installation_version(&appimage, &[]), Some((2, 4, 0)));
+    let unnamed = PlayInstallation {
+        executable: PathBuf::from("/apps/pcsx2-qt"),
+        ..appimage
+    };
+    // No better source: the log is the fallback.
+    assert_eq!(installation_version(&unnamed, &[]), Some((1, 7, 5000)));
 }

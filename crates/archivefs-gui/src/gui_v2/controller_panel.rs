@@ -29,7 +29,8 @@ struct View {
     text: Option<String>,
     status: PadStatus,
     can_undo: bool,
-    supports_second: bool,
+    /// `Err` is the one line saying why the streaming option is hidden.
+    second_pad: Result<(), String>,
     pads: Vec<ListedPad>,
 }
 
@@ -66,6 +67,17 @@ fn stores() -> Result<Pcsx2Stores, String> {
     })
 }
 
+fn flatpak_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(dir) = std::env::var_os("FLATPAK_USER_DIR") {
+        roots.push(PathBuf::from(dir));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join(".local/share/flatpak"));
+    }
+    roots.push(PathBuf::from("/var/lib/flatpak"));
+    roots
+}
+
 fn load() -> Result<View, String> {
     let found = ps2_style::installation()?;
     let data_dir = found.config_dir.clone();
@@ -78,7 +90,10 @@ fn load() -> Result<View, String> {
     let text = std::fs::read_to_string(&ini).ok();
     let status = controller::analyze(text.as_deref())?;
     Ok(View {
-        supports_second: controller::supports_second_pad(&data_dir),
+        second_pad: controller::second_pad_availability(controller::installation_version(
+            &found,
+            &flatpak_roots(),
+        )),
         pads: controller::listed_pads(),
         can_undo: controller::can_undo(&stores()?, &ini),
         label: found.label(),
@@ -424,7 +439,12 @@ fn run_undo(ini: &std::path::Path) -> Result<String, String> {
 /// "Also work while streaming": the same layout for a second controller
 /// number, added as extra lines. Available even when the pad is already set up.
 fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
-    if !view.supports_second || view.status.pad_type.as_deref() != Some("DualShock2") {
+    if view.status.pad_type.as_deref() != Some("DualShock2") {
+        return;
+    }
+    if let Err(why) = &view.second_pad {
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(egui::RichText::new(why).small().weak()).wrap());
         return;
     }
     ui.add_space(6.0);

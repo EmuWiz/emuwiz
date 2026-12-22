@@ -457,26 +457,85 @@ pub fn listed_pads() -> Vec<ListedPad> {
         .unwrap_or_default()
 }
 
-/// The PCSX2 version its own log last recorded ("PCSX2 v2.8.2"), if any.
-pub fn logged_version(config_dir: &Path) -> Option<(u32, u32, u32)> {
-    let text = read_text(&config_dir.join("logs/emulog.txt")).ok()?;
-    let line = text.lines().take(40).find(|l| l.contains("PCSX2 v"))?;
-    let v = line.split("PCSX2 v").nth(1)?;
-    let mut parts = v
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|p| !p.is_empty())
-        .map(|p| p.parse::<u32>().ok());
-    Some((
-        parts.next()??,
-        parts.next().flatten().unwrap_or(0),
-        parts.next().flatten().unwrap_or(0),
-    ))
+pub type Version = (u32, u32, u32);
+
+/// `v2.8.2` / `pcsx2-v2.8.2-linux.AppImage` -> (2, 8, 2): the first run of
+/// digits with at least one dot.
+pub fn parse_version(text: &str) -> Option<Version> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let parts: Vec<Option<u32>> = text[start..i]
+                .trim_end_matches('.')
+                .split('.')
+                .map(|p| p.parse().ok())
+                .collect();
+            if parts.len() >= 2 {
+                return Some((
+                    parts[0]?,
+                    parts[1]?,
+                    parts.get(2).copied().flatten().unwrap_or(0),
+                ));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
-/// Several lines for one button, and the numbering this relies on, exist from
-/// PCSX2 2.0. An unknown version is not a reason to refuse.
-pub fn supports_second_pad(config_dir: &Path) -> bool {
-    logged_version(config_dir).is_none_or(|(major, _, _)| major >= 2)
+/// The PCSX2 version its own log last recorded ("PCSX2 v2.8.2"), if any.
+/// A log can be older than the program now installed.
+pub fn logged_version(config_dir: &Path) -> Option<Version> {
+    let text = read_text(&config_dir.join("logs/emulog.txt")).ok()?;
+    let line = text.lines().take(40).find(|l| l.contains("PCSX2 v"))?;
+    parse_version(line.split("PCSX2 v").nth(1)?)
+}
+
+/// The version in a Flatpak's own metadata, under any of `flatpak_roots`.
+pub fn flatpak_version(flatpak_roots: &[PathBuf]) -> Option<Version> {
+    flatpak_roots.iter().find_map(|root| {
+        let xml = read_text(&root.join(
+            "app/net.pcsx2.PCSX2/current/active/files/share/metainfo/net.pcsx2.PCSX2.metainfo.xml",
+        ))
+        .ok()?;
+        let release = xml.split("<release ").nth(1)?;
+        parse_version(release.split("version=\"").nth(1)?)
+    })
+}
+
+/// The version of the installation Play starts: Flatpak metadata, else the
+/// program's file name, else (an older, weaker source) the log in its own
+/// settings folder.
+pub fn installation_version(
+    installation: &super::installation::PlayInstallation,
+    flatpak_roots: &[PathBuf],
+) -> Option<Version> {
+    use crate::launch::installation::LaunchInstallation;
+    match &installation.installation {
+        LaunchInstallation::Flatpak { .. } => flatpak_version(flatpak_roots),
+        _ => installation
+            .executable
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_version),
+    }
+    .or_else(|| logged_version(&installation.config_dir))
+}
+
+/// "Also work while streaming" needs PCSX2 2.0 or newer: one line why not.
+pub fn second_pad_availability(version: Option<Version>) -> Result<(), String> {
+    match version {
+        None => Err("EmuWiz can't tell which PCSX2 version this is, and \"Also work while streaming\" needs PCSX2 2.0 or newer.".into()),
+        Some((major, minor, patch)) if major < 2 => Err(format!(
+            "\"Also work while streaming\" needs PCSX2 2.0 or newer; this is {major}.{minor}.{patch}."
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 // -------------------------------------------------------------- journal
