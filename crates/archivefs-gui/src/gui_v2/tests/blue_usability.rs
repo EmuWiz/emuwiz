@@ -394,7 +394,14 @@ fn press(context: &egui::Context, app: &mut App, label: &str) {
     loop {
         let output = frame(context, app, DAT_WINDOW);
         if let Some(bounds) = seen(&output, label) {
-            return click(context, app, DAT_WINDOW, bounds.center());
+            // Where it comes to rest: a page that still rolls moves it away
+            // from under the pointer.
+            let next = frame(context, app, DAT_WINDOW);
+            if seen(&next, label) == Some(bounds) {
+                return click(context, app, DAT_WINDOW, bounds.center());
+            }
+            assert!(std::time::Instant::now() < deadline, "{label} never rests");
+            continue;
         }
         assert!(
             std::time::Instant::now() < deadline,
