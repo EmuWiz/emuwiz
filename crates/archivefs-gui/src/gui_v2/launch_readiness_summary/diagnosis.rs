@@ -437,8 +437,8 @@ const AMIBERRY_OWN_REASON: Wording = Wording {
 
 const WHDLOAD_HELPER_MISSING: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
-    title: "An Amiga helper program is missing",
-    why: "WHDLoad games are started by a small Amiga program that the emulator has to have. Your game file was found and is unchanged.",
+    title: "An Amiga file this game needs is missing",
+    why: "WHDLoad games need a small Amiga program and an Amiga Kickstart that the emulator has to have. Your game file was found and is unchanged.",
     fix: Some(ReadinessAction::RecheckReadiness),
 };
 

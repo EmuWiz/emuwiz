@@ -281,6 +281,9 @@ mod tests {
         assert_eq!(plan.summary.blocked, 1);
     }
 
+    /// Gives 512 KiB of 0x4E bytes the CRC32 of the A1200's Kickstart 3.1.
+    const A1200_CHECKSUM_END: [u8; 4] = [0xc5, 0x3f, 0xbf, 0x66];
+
     /// Missing: no Play. Not checked: Play, but not "ready". There: ready.
     #[test]
     fn amiberry_is_only_ready_once_whdload_is_where_it_expects_it() {
@@ -289,7 +292,18 @@ mod tests {
         let boot = root.path().join("WHDBoot");
         std::fs::create_dir(&boot).unwrap();
         let settings = root.path().join("amiberry.conf");
-        std::fs::write(&settings, format!("whdboot_path={}/", boot.display())).unwrap();
+        let roms = root.path().join("ROMs");
+        std::fs::create_dir(&roms).unwrap();
+        // As Amiberry writes it: no line names a Kickstart.
+        std::fs::write(
+            &settings,
+            format!(
+                "whdboot_path={}/\nrom_path={}/\n",
+                boot.display(),
+                roms.display()
+            ),
+        )
+        .unwrap();
         let mut request = super::super::amiga_retry_tests::request();
         request.identity = archivefs_core::launch::CanonicalIdentityStatus::Resolved(
             archivefs_core::launch::ResolvedIdentity {
@@ -328,7 +342,7 @@ mod tests {
         request.profile.configuration = Some(settings.clone());
         request.profile.eligible = true;
         request.profile.kickstart =
-            archivefs_core::patch_manager::AmigaKickstartState::PresentUnverified;
+            archivefs_core::patch_manager::AmigaKickstartState::NotConfigured;
         request.profile.verified_identity = "game".into();
         let seen = |request: &WHDLoadLaunchInput| {
             let context = AmigaWHDLoadLaunchContext {
@@ -392,8 +406,18 @@ mod tests {
         assert_eq!(candidate.blockers.len(), 1, "{:?}", candidate.blockers);
         assert!(candidate.blockers[0].detail.contains("WHDLoad"));
 
-        // "Check again" builds the same request anew and now finds it.
+        // "Check again" builds the same request anew and now finds it, but
+        // no Kickstart in Amiberry's ROM folder.
         std::fs::write(boot.join("WHDLoad"), b"made up").unwrap();
+        let (candidate, play) = seen(&request);
+        assert_eq!(candidate.readiness, LaunchReadiness::Blocked);
+        assert!(!play);
+        assert!(candidate.blockers[0].detail.contains("Kickstart 3.1"));
+
+        // Made-up bytes with the checksum Amiberry knows that Kickstart by.
+        let mut rom = vec![0x4e_u8; 512 * 1024 - 4];
+        rom.extend(A1200_CHECKSUM_END);
+        std::fs::write(roms.join("mine.rom"), rom).unwrap();
         let (candidate, play) = seen(&request);
         assert_eq!(candidate.readiness, LaunchReadiness::Ready);
         assert_eq!(readiness_label_and_tone(&candidate).0, "Ready");

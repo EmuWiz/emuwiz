@@ -29,9 +29,6 @@ const FETCHED_TABLES: &[&str] = &[
     "kick40068.a4000.rtb",
 ];
 
-const GET_THEM: &str = "In Amiberry, open Paths and press \"Update WHDBooter files\". Then press \
-     Check again here.";
-
 /// What EmuWiz found out. `Missing` and `NotChecked` carry the sentence for
 /// the player; only `Present` is "ready".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,27 +75,44 @@ pub fn check_amiberry_helpers(settings: &Path, slave: &ParsedWHDLoadSlave) -> He
             Look::Unknown(why) => unknown = unknown.or(Some(why)),
         }
     }
+    let mut said = Vec::new();
     if !missing.is_empty() {
-        let own = if fetched {
-            ""
-        } else {
-            " That button does not bring the .RTB file; you have to add it yourself, to the \
-             folder save-data/Kickstarts below it."
-        };
-        return HelperCheck::Missing(format!(
-            "Amiberry does not have {}. {GET_THEM}{own} EmuWiz looked in {}.",
+        said.push(format!(
+            "Amiberry does not have {}. In Amiberry, open Paths and press \"Update WHDBooter \
+             files\". EmuWiz looked in {}.",
             missing.join(" and "),
             folder.display()
         ));
+        if !fetched {
+            said.push(
+                "That button does not bring the .RTB file; you have to add it yourself, to the \
+                 folder save-data/Kickstarts below it."
+                    .into(),
+            );
+        }
+    }
+    match super::amiberry_kickstarts::look(settings.roms.as_deref(), &folder, slave) {
+        super::amiberry_kickstarts::Kickstarts::There => {}
+        super::amiberry_kickstarts::Kickstarts::Missing(sentence) => said.push(sentence),
+        super::amiberry_kickstarts::Kickstarts::Unknown(sentence) => {
+            unknown = unknown.or(Some(sentence));
+        }
+    }
+    if !said.is_empty() {
+        said.push("Then press Check again here.".into());
+        return HelperCheck::Missing(said.join(" "));
     }
     if let Some(why) = unknown {
-        return not_checked(&why);
+        return HelperCheck::NotChecked(format!(
+            "Not checked: {why}, so EmuWiz cannot tell whether Amiberry has everything this game \
+             needs. If the game does not start, look at Amiberry's Paths page."
+        ));
     }
     if slave.runtime_version < KICKSTART_IN_HEADER {
         return HelperCheck::NotChecked(
-            "Not checked: Amiberry has WHDLoad, but this older game does not say whether it also \
-             needs a Kickstart file (.RTB), so EmuWiz cannot tell if that is there. If the game \
-             does not start, press \"Update WHDBooter files\" on Amiberry's Paths page."
+            "Not checked: Amiberry has WHDLoad and its own Kickstart, but this older game does not \
+             say whether it needs one more Kickstart and its .RTB file, so EmuWiz cannot tell if \
+             they are there. The game's own ReadMe names them."
                 .into(),
         );
     }
@@ -115,10 +129,11 @@ fn not_checked(why: &str) -> HelperCheck {
 
 struct Settings {
     folder: Option<PathBuf>,
+    roms: Option<PathBuf>,
     jst_instead: bool,
 }
 
-/// Only these two settings are taken from the file.
+/// Only these three settings are taken from the file.
 fn read_settings(path: &Path) -> Result<Settings, String> {
     let unreadable = || "Amiberry's settings file could not be read".to_string();
     let metadata = std::fs::metadata(path).map_err(|_| unreadable())?;
@@ -132,6 +147,7 @@ fn read_settings(path: &Path) -> Result<Settings, String> {
     let text = String::from_utf8_lossy(&bytes);
     let mut settings = Settings {
         folder: None,
+        roms: None,
         jst_instead: false,
     };
     for line in text.lines() {
@@ -142,6 +158,9 @@ fn read_settings(path: &Path) -> Result<Settings, String> {
         match key.trim() {
             "whdboot_path" => {
                 settings.folder = Some(PathBuf::from(value)).filter(|path| path.is_absolute());
+            }
+            "rom_path" => {
+                settings.roms = Some(PathBuf::from(value)).filter(|path| path.is_absolute());
             }
             "use_jst_instead_of_whd" => {
                 settings.jst_instead =
@@ -209,6 +228,11 @@ mod tests {
     use crate::launch::amiga_whdload_command::tests::input;
     use crate::patch_manager::AmigaEmulatorKind;
 
+    /// Made-up bytes Amiberry would take for the A1200's Kickstart 3.1.
+    fn a1200() -> Vec<u8> {
+        super::super::amiberry_kickstarts::made_up_rom(512 * 1024, 0x1483_a091)
+    }
+
     struct Lab {
         root: tempfile::TempDir,
         slave: ParsedWHDLoadSlave,
@@ -221,11 +245,23 @@ mod tests {
                 slave: input(AmigaEmulatorKind::Amiberry).slave.unwrap().parsed,
             };
             std::fs::create_dir_all(lab.boot().join("save-data/Kickstarts")).unwrap();
-            lab.settings(&format!("whdboot_path={}/", lab.boot().display()));
+            std::fs::create_dir_all(lab.roms()).unwrap();
+            lab.settings(&format!(
+                "whdboot_path={}/\nrom_path={}/",
+                lab.boot().display(),
+                lab.roms().display()
+            ));
+            lab.rom("any name.bin", &a1200());
             lab
         }
         fn boot(&self) -> PathBuf {
             self.root.path().join("WHDBoot")
+        }
+        fn roms(&self) -> PathBuf {
+            self.root.path().join("ROMs")
+        }
+        fn rom(&self, name: &str, bytes: &[u8]) {
+            std::fs::write(self.roms().join(name), bytes).unwrap();
         }
         fn settings(&self, text: &str) {
             std::fs::write(self.root.path().join("amiberry.conf"), text).unwrap();
@@ -275,10 +311,45 @@ mod tests {
         assert!(!said.contains("add it yourself"), "{said}");
         // Capitals make no difference to the Amiga.
         lab.add("save-data/Kickstarts/kick34005.a500.rtb");
+        // The Kickstart itself is found by its content, not by its name.
+        let rom = vec![7u8; 256 * 1024];
+        let mut crc = crate::dat::archive::lha_header::Crc16::default();
+        crc.update(&rom);
+        lab.slave.kick_size = Some(256 * 1024);
+        lab.slave.kick_crc = Some(crc.finish());
+        lab.rom("kick34005.A500", &vec![8u8; 256 * 1024]);
+        assert!(lab.not_checked().contains("kick34005.A500"));
+        std::fs::remove_file(lab.roms().join("kick34005.A500")).unwrap();
+        let said = lab.missing();
+        assert!(said.contains("kick34005.A500"), "{said}");
+        assert!(said.contains(&lab.roms().display().to_string()), "{said}");
+        lab.rom("old one.rom", &rom);
         assert_eq!(lab.check(), HelperCheck::Present);
         // One Amiberry's button does not bring.
         lab.slave.kick_name = Some("kick99999.x".into());
         assert!(lab.missing().contains("add it yourself"));
+    }
+
+    /// An ordinary Amiberry whose ROM folder holds only the free AROS files.
+    #[test]
+    fn the_a1200_kickstart_is_looked_for_in_amiberrys_rom_folder_by_content() {
+        let lab = Lab::new();
+        lab.add("WHDLoad");
+        assert_eq!(lab.check(), HelperCheck::Present);
+        std::fs::remove_file(lab.roms().join("any name.bin")).unwrap();
+        let mut aros = vec![0u8; 512 * 1024];
+        aros[100..104].copy_from_slice(b"AROS");
+        lab.rom("aros-rom.bin", &aros);
+        let said = lab.missing();
+        assert!(said.contains("Kickstart 3.1 for the Amiga 1200"), "{said}");
+        assert!(said.contains("Rescan ROMs"), "{said}");
+        assert!(!said.contains("helper program WHDLoad"), "{said}");
+        // An encrypted ROM may be the right one: that is not known.
+        lab.rom("amiga-os-310-a1200.rom", b"AMIROMTYPE1 encrypted");
+        assert!(lab.not_checked().contains("encrypted"));
+        std::fs::create_dir(lab.roms().join("mine")).unwrap();
+        lab.rom("mine/a.rom", &a1200());
+        assert_eq!(lab.check(), HelperCheck::Present);
     }
 
     #[test]
@@ -288,7 +359,7 @@ mod tests {
         lab.slave.runtime_version = 15;
         assert!(lab.not_checked().contains("older game"));
         lab.slave.runtime_version = 18;
-        lab.settings("rom_path=/roms");
+        lab.settings(&format!("rom_path={}", lab.roms().display()));
         assert!(lab.not_checked().contains("do not say where"));
         lab.settings("whdboot_path=WHDBoot");
         assert!(lab.not_checked().contains("do not say where"));
@@ -297,6 +368,8 @@ mod tests {
             lab.boot().display()
         ));
         assert!(lab.not_checked().contains("JST"));
+        lab.settings(&format!("whdboot_path={}", lab.boot().display()));
+        assert!(lab.not_checked().contains("Kickstart files are"));
         std::fs::remove_file(lab.root.path().join("amiberry.conf")).unwrap();
         assert!(lab.not_checked().starts_with("Not checked"));
     }

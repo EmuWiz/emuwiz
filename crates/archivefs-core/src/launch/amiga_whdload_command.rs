@@ -191,11 +191,13 @@ fn common_blockers(input: &WHDLoadLaunchInput, emulator: AmigaEmulatorKind) -> V
     }
     // The isolated FS-UAE config consumes the explicitly approved template
     // ROM, never the live profile's ROM path. Keep the legacy firmware gate
-    // for every other route and for requests without template authority.
+    // for requests without template authority. Amiberry finds its Kickstart in
+    // its own ROM folder and has no setting for it; what is in that folder is
+    // checked by `amiberry_whdload_helpers`.
     #[cfg(target_os = "linux")]
-    let template_firmware = emulator == AmigaEmulatorKind::FsUae && input.boot.is_ok();
+    let template_firmware = emulator == AmigaEmulatorKind::Amiberry || input.boot.is_ok();
     #[cfg(not(target_os = "linux"))]
-    let template_firmware = false;
+    let template_firmware = emulator == AmigaEmulatorKind::Amiberry;
     if !template_firmware
         && matches!(
             input.profile.kickstart,
@@ -810,15 +812,11 @@ pub(crate) mod tests {
         );
     }
     #[test]
-    fn missing_kickstart_is_blocked() {
+    fn amiberry_is_not_asked_for_a_kickstart_setting_it_does_not_have() {
         let mut value = input(AmigaEmulatorKind::Amiberry);
-        value.profile.kickstart = AmigaKickstartState::Missing;
-        assert!(
-            build_amiberry_whdload_command_plan(&value)
-                .blockers
-                .iter()
-                .any(|b| b.kind == LaunchBlockerKind::WhdloadKickstartUnavailable)
-        );
+        value.profile.kickstart = AmigaKickstartState::NotConfigured;
+        let plan = build_amiberry_whdload_command_plan(&value);
+        assert!(plan.command.is_some(), "{:?}", plan.blockers);
     }
     #[test]
     fn ambiguous_profile_is_blocked() {

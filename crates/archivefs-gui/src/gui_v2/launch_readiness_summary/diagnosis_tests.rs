@@ -728,7 +728,7 @@ fn a_missing_amiga_helper_program_is_named_and_offers_check_again() {
         "Amiberry does not have the Amiga helper program WHDLoad. Press Check again here.".into();
     let summary = project(&plan(vec![candidate]), ReadinessFreshness::Current);
     let finding = &summary.findings[0];
-    assert_eq!(finding.title, "An Amiga helper program is missing");
+    assert_eq!(finding.title, "An Amiga file this game needs is missing");
     assert!(
         finding
             .missing
