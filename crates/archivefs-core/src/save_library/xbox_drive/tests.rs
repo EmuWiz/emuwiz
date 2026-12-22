@@ -436,7 +436,7 @@ fn first_save_bytes(image: &Path) -> Vec<u8> {
 /// drive. Nothing happens while xemu runs.
 #[test]
 fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
-    let temp = tempdir().unwrap();
+    let temp = leasable_tempdir();
     let drive = temp.path().join("xemu").join("xbox_hdd.qcow2");
     std::fs::create_dir(drive.parent().unwrap()).unwrap();
     let (disk, data) = console_drive();
@@ -570,7 +570,7 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
 /// for one drive's state is refused once the drive has changed.
 #[test]
 fn a_drive_backup_only_goes_back_onto_the_same_unchanged_drive() {
-    let temp = tempdir().unwrap();
+    let temp = leasable_tempdir();
     let closed = Sees(EmulatorQuiescence::Closed);
     let (disk, _) = console_drive();
     let drive = temp.path().join("xbox_hdd.qcow2");
@@ -876,8 +876,11 @@ fn a_program_opening_the_new_drive_at_once_is_never_rolled_back_under() {
     drop(held);
     let preview = j.preview(&closed).unwrap();
     let drive = j.drive.clone();
+    let exchanged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = exchanged.clone();
     AFTER_RENAME.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move || {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
             // Held back by the lease until EmuWiz releases it, then writes.
             let status = std::process::Command::new("sh")
                 .arg("-c")
@@ -893,6 +896,10 @@ fn a_program_opening_the_new_drive_at_once_is_never_rolled_back_under() {
     let result = j.restore(&preview, &closed);
     AFTER_RENAME.with(|hook| hook.borrow_mut().take());
     let message = result.unwrap_err();
+    assert!(
+        exchanged.load(std::sync::atomic::Ordering::SeqCst),
+        "the restore stopped before the exchange, so this test proves nothing: {message}"
+    );
     // Not reversed: the backup's drive is in place (plus what the program
     // wrote), and the message does not claim nothing changed.
     assert!(!message.starts_with("Nothing was changed"), "{message}");
