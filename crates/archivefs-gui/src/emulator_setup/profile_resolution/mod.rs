@@ -248,56 +248,29 @@ pub(crate) fn select_for_launch_from_view(
     view: &DuckStationResolutionView,
 ) -> DuckStationLaunchSelection {
     let mut authority = launch_authority(view);
-    let mut roots = inputs.roots.clone();
-    if let DuckStationLaunchAuthority::Authorised {
-        profile_root,
-        layout,
-        ..
-    } = &authority
-    {
-        // The resolver has already proven this exact pair. Make the legacy
-        // discovery materialise that profile (it may live outside the
-        // locations legacy discovery would search on its own) so that the
-        // launch binding and the preflight, which re-run discovery with these
-        // same roots, describe the same pair.
-        let list = if *layout == ProfileLayout::Portable {
-            &mut roots.portable_configuration_roots
-        } else {
-            &mut roots.explicit_configuration_roots
-        };
-        if !list.contains(profile_root) {
-            list.push(profile_root.clone());
-        }
-    }
-    if let DuckStationLaunchAuthority::Authorised { executable, .. } = &authority
-        && roots.explicit_executables.contains(executable)
-    {
-        // Legacy discovery attaches every explicit executable to the default
-        // profile and then calls the result ambiguous. The resolver has
-        // already chosen between them, so offer only its executable (the
-        // preflight re-runs discovery with these same roots) and do not let
-        // PATH add another.
-        roots.explicit_executables = vec![executable.clone()];
-        roots.path_override = Some(Vec::new());
-        // Nor the folder of EmuWiz's own AppImage (`$APPIMAGE` of this
-        // process): it is where EmuWiz was started from, not where the
-        // chosen DuckStation is, and could add a second program.
-        roots.appimage_directory = None;
-    }
-    let mut discovery = archivefs_core::patch_manager::discover_duckstation_profiles(&roots);
+    // The one narrowing Play and every page use (core's
+    // `play_installation::duckstation::narrow_for_play`), so a page asking
+    // which DuckStation Play starts cannot get a different answer.
+    let authorised = match &authority {
+        DuckStationLaunchAuthority::Authorised {
+            executable,
+            profile_root,
+            layout,
+            ..
+        } => Some((executable.as_path(), profile_root.as_path(), *layout)),
+        DuckStationLaunchAuthority::Refused { .. } => None,
+    };
+    let (roots, discovery) =
+        archivefs_core::launch::play_installation::duckstation::narrow_for_play(
+            &inputs.roots,
+            authorised,
+        );
     match &authority {
         DuckStationLaunchAuthority::Authorised {
             executable,
             profile_root,
             ..
         } => {
-            discovery.profiles.retain(|profile| {
-                profile.configuration_path == *profile_root
-                    && archivefs_core::patch_manager::resolve_duckstation_native_launch_binding(
-                        profile, &roots,
-                    )
-                    .is_ok_and(|binding| binding.executable == *executable)
-            });
             if discovery.profiles.is_empty() {
                 authority = DuckStationLaunchAuthority::Refused {
                     reason: format!(
@@ -308,7 +281,8 @@ pub(crate) fn select_for_launch_from_view(
                 };
             }
         }
-        DuckStationLaunchAuthority::Refused { .. } => discovery.profiles.clear(),
+        // Nothing authorised: the narrowing left no profile.
+        DuckStationLaunchAuthority::Refused { .. } => {}
     }
     DuckStationLaunchSelection {
         roots,
