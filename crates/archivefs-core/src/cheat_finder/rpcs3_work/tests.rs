@@ -208,3 +208,181 @@ fn save_points_are_refused_in_plain_words() {
     let why = format!("{:?}", w.save_state(WAIT).unwrap_err());
     assert!(why.contains("not available"), "{why}");
 }
+
+// ---- Live journey against a real RPCS3 (ignored; run by the sandbox script) ----
+// `EMUWIZ_RPCS3_GDB=<socket> EMUWIZ_RPCS3_BOOT_SECS=<n> EMUWIZ_RPCS3_TITLE=<id>`
+// Prints every step so the run's log is the evidence.
+
+fn live_work() -> Rpcs3Work<std::os::unix::net::UnixStream> {
+    use std::os::unix::net::UnixStream;
+    let path = std::env::var("EMUWIZ_RPCS3_GDB").unwrap();
+    let boot: u64 = std::env::var("EMUWIZ_RPCS3_BOOT_SECS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let title = std::env::var("EMUWIZ_RPCS3_TITLE").unwrap();
+    std::thread::sleep(Duration::from_secs(boot));
+    let stream = UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut backend = Rpcs3Backend::new(GdbRemote::connect(stream).unwrap(), &title);
+    // The game is running after the connection's first resume.
+    backend.resume().unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    let at = std::time::Instant::now();
+    backend.probe().unwrap();
+    println!("probe+map: {:?}", at.elapsed());
+    backend.remember_program().unwrap();
+    let mut w = Rpcs3Work::new(backend, &title, "live");
+    w.write_binding("s1", PROFILE_ID).unwrap();
+    w
+}
+
+fn live_set<S: std::io::Read + std::io::Write>(
+    w: &mut Rpcs3Work<S>,
+    address: u32,
+    value: Value,
+) -> WriteOutcome {
+    let at = std::time::Instant::now();
+    let out = w.write_once(
+        &set(address, value),
+        SessionState::Active,
+        Some(Order::Big),
+        &[],
+        true,
+        Duration::from_secs(5),
+    );
+    println!(
+        "write {address:#x} -> {:?} in {:?}",
+        short(&out),
+        at.elapsed()
+    );
+    out
+}
+
+fn short(out: &WriteOutcome) -> String {
+    match out {
+        WriteOutcome::Written(ok) => {
+            format!("written (before {:02x?}, paused {})", ok.before, ok.paused)
+        }
+        WriteOutcome::Refused(why) => format!("refused: {why:?}"),
+        WriteOutcome::NotVerified { reason, .. } => format!("not verified: {reason}"),
+        WriteOutcome::Failed { failure, .. } => format!("FAILED: {}", failure.reason),
+    }
+}
+
+/// A heap word that is the same across two stops a second apart and takes a
+/// write (found by trying; the old value is put back at once).
+fn live_candidate<S: std::io::Read + std::io::Write>(w: &mut Rpcs3Work<S>) -> u32 {
+    let start = 0x3000_0000u64;
+    let len = 256 * 1024;
+    let a = w.read(start, len).unwrap().bytes;
+    std::thread::sleep(Duration::from_secs(1));
+    let b = w.read(start, len).unwrap().bytes;
+    for i in (0..len).step_by(4) {
+        let (x, y) = (&a[i..i + 4], &b[i..i + 4]);
+        if x == y && x != [0, 0, 0, 0] && x.iter().any(|v| *v != 0xff) {
+            let address = start as u32 + i as u32;
+            let old = u32::from_be_bytes(x.try_into().unwrap());
+            if let WriteOutcome::Written(_) = live_set(w, address, u32be(old ^ 0x0101_0101)) {
+                live_set(w, address, u32be(old));
+                return address;
+            }
+        }
+    }
+    panic!("no stable writable heap word found");
+}
+
+#[test]
+#[ignore = "needs a sandboxed RPCS3 with a game booting"]
+fn live_rpcs3_change_see_undo_and_refusals() {
+    let mut w = live_work();
+    let address = live_candidate(&mut w);
+    let old = w.read(u64::from(address), 4).unwrap().bytes;
+    println!("candidate {address:#x} holds {old:02x?}");
+    // 32, 16 and 8 bits: change, read back, undo.
+    for (value, width) in [
+        (u32be(0x1234_5678), 4),
+        (
+            Value::U16 {
+                value: 0x4321,
+                order: Order::Big,
+            },
+            2,
+        ),
+        (Value::U8(0x7e), 1),
+    ] {
+        assert!(matches!(
+            live_set(&mut w, address, value),
+            WriteOutcome::Written(_)
+        ));
+        let now = w.read(u64::from(address), width).unwrap().bytes;
+        println!("read back {now:02x?}");
+        println!("HOLD-FOR-SCREENSHOT {width}-bit change in place");
+        std::thread::sleep(Duration::from_secs(3));
+        let back = u32::from_be_bytes(old[..4].try_into().unwrap());
+        let undo = match width {
+            4 => u32be(back),
+            2 => Value::U16 {
+                value: u16::from_be_bytes(old[..2].try_into().unwrap()),
+                order: Order::Big,
+            },
+            _ => Value::U8(old[0]),
+        };
+        assert!(matches!(
+            live_set(&mut w, address, undo),
+            WriteOutcome::Written(_)
+        ));
+        assert_eq!(w.read(u64::from(address), 4).unwrap().bytes, old, "undone");
+    }
+    // Refusals change nothing and writing stays open.
+    let code_before = w.read(0x1_0100, 4).unwrap().bytes;
+    for refused in [0x1_0100u32, 0xD000_0000, 0x2000_0000] {
+        let out = live_set(&mut w, refused, u32be(1));
+        assert!(matches!(out, WriteOutcome::Refused(_)), "{}", short(&out));
+    }
+    assert_eq!(w.read(0x1_0100, 4).unwrap().bytes, code_before);
+    assert!(matches!(
+        live_set(&mut w, address, u32be(5)),
+        WriteOutcome::Written(_)
+    ));
+    live_set(
+        &mut w,
+        address,
+        u32be(u32::from_be_bytes(old[..4].try_into().unwrap())),
+    );
+    assert!(!w.is_paused().unwrap(), "the game runs");
+}
+
+/// Writes every 300 ms until something fails; the runner closes or freezes
+/// RPCS3 meanwhile. Prints how long the failure took.
+#[test]
+#[ignore = "needs a sandboxed RPCS3; the runner closes or freezes it"]
+fn live_rpcs3_closed_in_the_middle_gives_a_clear_failure_in_bounded_time() {
+    let mut w = live_work();
+    let address = live_candidate(&mut w);
+    let old = u32::from_be_bytes(
+        w.read(u64::from(address), 4).unwrap().bytes[..4]
+            .try_into()
+            .unwrap(),
+    );
+    println!("READY-FOR-CLOSE");
+    let began = std::time::Instant::now();
+    loop {
+        let out = live_set(&mut w, address, u32be(old));
+        if !matches!(out, WriteOutcome::Written(_)) {
+            println!("ENDED after {:?}: {}", began.elapsed(), short(&out));
+            assert!(began.elapsed() < Duration::from_secs(120));
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(300),
+            "RPCS3 was never closed"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
