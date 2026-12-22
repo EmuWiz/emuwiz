@@ -349,6 +349,39 @@ pub fn installation_play_uses(emulator: &str) -> PlayInstallation {
     }
 }
 
+/// The xemu Play starts, for a panel with no game: Play's own pick
+/// ([`crate::launch::xemu_choice`]) from `roots` and `remembered`, which the
+/// caller builds exactly as Play does (the GUI's `xemu_launch_roots` with
+/// Setup's program and the managed AppImages, and Play's remembered xemu).
+/// Core cannot build them itself, so `installation_play_uses("xemu")` stays
+/// `NotYetShared`. Several startable copies and nothing to choose between
+/// them is `Ambiguous` (Play would ask); otherwise a refusal is `Gone`, in
+/// Play's own words. Blocking filesystem work: call from a worker.
+#[must_use]
+pub fn xemu_play_uses(
+    roots: &XemuProfileDiscoveryRoots,
+    remembered: Option<&str>,
+) -> PlayInstallation {
+    match crate::launch::xemu_choice(roots, remembered) {
+        Ok(choice) => xemu(&choice.profile_id, roots),
+        Err(reason) => {
+            let startable = discover_xemu_profiles(roots)
+                .profiles
+                .iter()
+                .filter(|profile| resolve_xemu_native_launch_binding(profile).is_ok())
+                .count();
+            if remembered.is_none() && startable > 1 {
+                PlayInstallation::Ambiguous {
+                    emulator: "xemu".into(),
+                    reason,
+                }
+            } else {
+                gone("xemu", reason)
+            }
+        }
+    }
+}
+
 pub(crate) fn pcsx2_play_uses(roots: &Pcsx2ProfileDiscoveryRoots) -> PlayInstallation {
     let Ok(discovery) = discover_pcsx2_profiles(roots) else {
         return gone("pcsx2", "PCSX2's settings could not be read");

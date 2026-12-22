@@ -408,9 +408,6 @@ impl State {
     /// never "no saves"), while it is looking again, and after a look that
     /// was stopped. A game of a system the page does not look after answers
     /// "not covered".
-    // Mr Wizzy's "Where are my saves?" calls it; that lands in WIZZY's own
-    // PR, which removes this.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn where_are_saves(
         &self,
         game_id: i64,

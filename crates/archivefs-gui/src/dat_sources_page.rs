@@ -4219,6 +4219,16 @@ impl DatSourcesPageState {
         self.platform_assignment.take()
     }
 
+    /// Asks for the next frame after a `poll`. A running job, which can take
+    /// half an hour, is looked at ten times a second, not at the screen's rate.
+    pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
+        if self.is_busy() {
+            context.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if changed {
+            context.request_repaint();
+        }
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.job.is_some()
             || self.native_verification_busy
@@ -12442,7 +12452,7 @@ fn show_managed_dat_source_row(
             let (label, tone) = managed_dat_status_presentation(&row.status);
             widgets::status_badge(ui, label, tone);
             if row.busy {
-                ui.spinner();
+                crate::gui_v2::busy_symbol::show(ui);
             }
         });
         ui.label(&row.source_label);
@@ -13727,7 +13737,7 @@ fn show_running_job(ui: &mut egui::Ui, running: &RunningJobView) -> Option<DatSo
     let mut action = None;
     widgets::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spinner();
+            crate::gui_v2::busy_symbol::show(ui);
             ui.label(egui::RichText::new(running.heading()).strong());
             if running.cancellation_requested {
                 // Cancel has been pressed; the button is gone and the wording
@@ -17317,9 +17327,8 @@ impl ArchiveFsApp {
             self.sources_ui.dat_authority.invalidate();
             self.needs_attention.invalidate();
         }
-        if dat_changed || page.is_busy() {
-            ui.ctx().request_repaint();
-        } else if page.no_intro_checking() || page.coverage_loading() {
+        page.look_again(ui.ctx(), dat_changed);
+        if page.no_intro_checking() || page.coverage_loading() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }

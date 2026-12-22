@@ -337,17 +337,16 @@ impl App {
         // "Check again" on a game asks for the library to be read again, so a
         // renamed or moved game is looked for at its path in the database.
         // Here, on the path every frame takes (eframe and tests alike).
-        if self.load_job.is_none()
-            && self.native_workflows.as_mut().is_some_and(|workflows| {
-                // Evaluate both: each flag is taken once.
-                let scanned = workflows.take_scan_finished();
-                workflows.take_library_reload() || scanned
-            })
-        {
-            self.load(false);
-        }
-        // Kept until no other load is in flight, so the reload is not lost.
-        if self.load_job.is_none() && std::mem::take(&mut self.tools.database.library_changed) {
+        // Every request is taken when it is made and kept until the library
+        // can be read (`library_reload_due`): one that arrives while another
+        // load runs, or while something holds the catalogue, is read later,
+        // never used up by a load that was refused.
+        let asked = self.native_workflows.as_mut().is_some_and(|workflows| {
+            // Evaluate both: each flag is taken once.
+            let scanned = workflows.take_scan_finished();
+            workflows.take_library_reload() || scanned
+        }) | std::mem::take(&mut self.tools.database.library_changed);
+        if self.library_reload_due(asked) {
             self.load(false);
         }
         super::simple_shell::prepare_keyboard_reveal(context);
@@ -389,7 +388,7 @@ impl App {
                     ui.label("Ready · browsing does not change your game files");
                 } else {
                     if running > 0 {
-                        ui.spinner();
+                        super::busy_symbol::show(ui);
                     }
                     ui.label(format!(
                         "{} active jobs · {running} running · {queued} waiting",
@@ -4053,11 +4052,14 @@ impl App {
             &mut self.activity,
         );
         let folder_confirm = workflows.take_folder_confirm();
+        let folder_review = workflows.take_folder_review();
         if let Some(route) = route {
             self.go(route);
         }
         if let Some(wanted) = folder_confirm {
             self.open_folder_systems(Some(wanted));
+        } else if folder_review {
+            self.open_folder_systems(None);
         }
     }
 

@@ -20,6 +20,7 @@ mod bezel_history;
 mod bg_readiness;
 mod big_picture;
 mod browse_play;
+pub(crate) mod busy_symbol;
 mod card_restore;
 mod cheat_assistant_kit;
 mod cheat_extras_page;
@@ -271,6 +272,8 @@ use crate::playing_library_page::{PlayingLibraryPageAction, PlayingLibraryPageSt
 use activity::Activity;
 
 pub(super) const DUPLICATE_SCAN_TITLE: &str = "Finding exact duplicate files";
+/// Most worker messages taken in one frame.
+const EVENTS_A_FRAME: usize = 32;
 /// Shown once the artwork index worker has stopped; it cannot restart.
 pub(super) const ARTWORK_STOPPED: &str =
     "Artwork discovery has stopped. Restart EmuWiz to show pictures again.";
@@ -1100,7 +1103,7 @@ impl App {
         }
         // The old list is freed elsewhere: this frame still holds a copy, and
         // freeing it here could hold the window for seconds.
-        free_later::free_shared(std::mem::replace(&mut self.library, library));
+        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
         // Play asks this library which discs make one game: the launch side
         // holds no library snapshot of its own until a scan loads one.
         self.library.publish_launch_media();
@@ -1140,7 +1143,7 @@ impl App {
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
         if let Some(index) = self.artwork.index.take() {
-            free_later::free_shared(index);
+            free_later::free_shared_large(index);
         }
         self.artwork.index_loading = false;
         self.index_job = None;
@@ -1472,6 +1475,26 @@ impl App {
             .queue(label, Route::Section(Section::Saves), false);
         self.saves_states.xbox.job = Some(id);
         if !self.send(id, Command::XboxSaves(Box::new(job))) {
+            self.saves_states.xbox.job = None;
+        }
+    }
+    /// Looks again at Xbox drives that were open, keeping the list shown.
+    /// Every such re-check reuses one Activity entry.
+    fn start_xbox_recheck(&mut self) {
+        const LABEL: &str = "Checking an Xbox drive that was open";
+        let xbox = &self.saves_states.xbox;
+        if xbox.job.is_some() {
+            return;
+        }
+        let id = match xbox.recheck_entry {
+            Some(id) if self.activity.reopen(id, LABEL) => id,
+            _ => self
+                .activity
+                .queue(LABEL, Route::Section(Section::Saves), false),
+        };
+        self.saves_states.xbox.recheck_entry = Some(id);
+        self.saves_states.xbox.job = Some(id);
+        if !self.send(id, Command::XboxSaves(Box::new(xbox_saves::Job::Read))) {
             self.saves_states.xbox.job = None;
         }
     }
@@ -2834,10 +2857,14 @@ impl App {
         let library = self.library.clone();
         self.collections.poll(&library);
         self.one_per_game.poll(&library);
-        for _ in 0..32 {
+        for taken in 1..=EVENTS_A_FRAME {
             let Ok(event) = self.backend.rx.try_recv() else {
                 break;
             };
+            if taken == EVENTS_A_FRAME {
+                // More may be waiting; the next look must not be a slow one.
+                context.request_repaint();
+            }
             match event {
                 Event::Started(id) => self.activity.start(id),
                 Event::Progress { id, progress } => self.activity.update_progress(id, progress),
@@ -3000,6 +3027,10 @@ impl App {
                                     // an Undo): the folder preview and any error
                                     // it showed are read again, ticks kept.
                                     self.folder_systems.loaded = false;
+                                    // A read that is running now started before
+                                    // this change: it is read again when it ends.
+                                    self.folder_systems.library_changed_during_read =
+                                        self.folder_systems.job.is_some();
                                 }
                                 Payload::Filter {
                                     indices,
@@ -3197,7 +3228,11 @@ impl App {
                                     let note = found.note.clone().unwrap_or_else(|| {
                                         "Read the folder systems. Nothing was changed.".into()
                                     });
-                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    let settled = match &found.stopped_part_way {
+                                        Some(error) => activity::Settled::Failed(error.clone()),
+                                        None => activity::Settled::Done,
+                                    };
+                                    self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
                                 Payload::LibraryFolders(found) => {
@@ -3462,12 +3497,14 @@ impl App {
             self.preferences_dirty = None;
             self.send(0, Command::Save(self.saved_preferences()));
         }
-        if self.activity.active() > 0
-            || self.artwork.active() > 0
+        if self.artwork.active() > 0
             || self.filter_dirty.is_some()
             || self.preferences_dirty.is_some()
         {
             context.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(wait) = self.activity.look_again_after() {
+            context.request_repaint_after(wait);
         }
     }
     fn finish_frame(&mut self) {
@@ -3645,6 +3682,7 @@ impl eframe::App for App {
         self.poll_romm_title();
         self.saved_recheck.poll();
         self.poll_auto_identify(ui.ctx());
+        self.note_quiet(ui.ctx());
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {

@@ -76,6 +76,14 @@ pub(super) struct NativeWorkflows {
     /// Set by the Launch page's "Confirm for this folder…" shortcut: the
     /// folder and system for the Folder systems page to tick.
     folder_confirm_requested: Option<(PathBuf, String)>,
+    /// The Launch page's "several folders at once" shortcut was pressed.
+    folder_review_requested: bool,
+    /// Folders the question "are all these games for one system?" is not
+    /// asked for: one the person said "Not now" to (kept while the app runs,
+    /// so it is not asked on every game's page), and folders that hold games
+    /// of several systems, where one answer cannot be right.
+    folder_question_off: std::collections::BTreeSet<PathBuf>,
+    mixed_folders: std::collections::BTreeSet<PathBuf>,
     /// "Rename also updates RomM's title", read when the RomM card is first
     /// drawn and after each change (and why saving it failed, if it did).
     romm_title_setting: Option<bool>,
@@ -582,6 +590,76 @@ pub(super) struct SavedFileFacts {
     pub file_missing: bool,
 }
 
+/// What the shown game's launch card says about which candidate Play starts.
+pub(super) enum PlaySource {
+    /// The launch check has not been drawn or has not finished.
+    Waiting,
+    /// Only a tie between cores or copies of one kind: Play will ask.
+    WillAsk,
+    /// A kind of game the shared installation answer does not cover.
+    NotCovered,
+    /// The card says Play does not start this game now (nothing installed,
+    /// everything blocked, a chosen emulator gone, a choice to make, the
+    /// source unreachable...). Its own words and action, never an emulator.
+    Card {
+        headline: String,
+        explanation: String,
+        action: Option<launch_readiness_summary::ReadinessAction>,
+    },
+    /// The card offers Play with this candidate. `stamp` moves when the
+    /// emulator environment or its choices do, so an old answer is not kept.
+    Candidate {
+        candidate: Box<archivefs_core::launch::LaunchCandidate>,
+        stamp: Option<u64>,
+    },
+}
+
+/// The pure part of [`NativeWorkflows::play_source`]: an emulator is named
+/// only when the card is Ready (or Ready with warnings) and offers Play;
+/// otherwise the card's own words and action are repeated.
+pub(super) fn play_source_from(
+    summary: &launch_readiness_summary::GameReadinessSummary,
+    input: &launch_readiness_page::LaunchReadinessInput,
+    stamp: Option<u64>,
+) -> PlaySource {
+    use launch_readiness_summary::{ReadinessAction, ReadinessPresentationState as State};
+    let playable = matches!(summary.status, State::Ready | State::ReadyWithWarnings)
+        && summary.primary_action == Some(ReadinessAction::Play);
+    if !playable {
+        return match summary.status {
+            State::Checking => PlaySource::Waiting,
+            _ => PlaySource::Card {
+                headline: summary.headline.clone(),
+                explanation: summary.explanation.clone(),
+                action: summary.primary_action,
+            },
+        };
+    }
+    match input {
+        launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+        | launch_readiness_page::LaunchReadinessInput::RetroArchNotScanned => PlaySource::Waiting,
+        launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
+            let candidate = launch_readiness_summary::selected_candidate(plan)
+                .or_else(|| plan.candidates.first());
+            match candidate {
+                Some(candidate)
+                    if candidate.warnings.iter().any(|w| {
+                        w.kind == archivefs_core::launch::LaunchWarningKind::MultipleEligibleProfiles
+                    }) =>
+                {
+                    PlaySource::WillAsk
+                }
+                Some(candidate) => PlaySource::Candidate {
+                    candidate: Box::new(candidate.clone()),
+                    stamp,
+                },
+                None => PlaySource::NotCovered,
+            }
+        }
+        _ => PlaySource::NotCovered,
+    }
+}
+
 impl NativeWorkflows {
     /// After [`Self::note_catalogue_row`]: what this game's current verified
     /// catalogue match says its system is, when `verified` (the caller's own
@@ -707,6 +785,9 @@ impl NativeWorkflows {
             library_reload_requested: false,
             scan_run_seen: None,
             folder_confirm_requested: None,
+            folder_review_requested: false,
+            folder_question_off: Default::default(),
+            mixed_folders: Default::default(),
             romm_title_setting: None,
             romm_title_setting_error: None,
             romm_title_token_draft: None,
@@ -833,8 +914,12 @@ impl NativeWorkflows {
             | self.app.launch_standalone.poll()
             | self.app.launch_amiga_whdload.poll();
         let active = self.launch_active();
-        if changed || active {
+        if changed {
             context.request_repaint();
+        } else if active {
+            // Active covers the whole time a game is played: drawing at full
+            // speed for that long takes processor time from the emulator.
+            context.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.observe_launch_activity(activity);
         self.observe_readiness_activity_now(activity);
@@ -1287,19 +1372,47 @@ impl NativeWorkflows {
                 && trial_systems.contains(&system)
                 && let Some(folder) =
                     archivefs_core::confirmed_folders::suggested_folder(path, system)
+                && !self.folder_question_off.contains(&folder)
+                && !self.mixed_folders.contains(&folder)
             {
                 let name = archivefs_core::platform::display_name_for(system);
                 let folder_name = folder.file_name().map_or_else(
                     || folder.display().to_string(),
                     |n| n.to_string_lossy().into_owned(),
                 );
+                // The quickest way to plain Play for the whole folder, so it is
+                // asked first, in plain words, before the one-game options.
+                ui.separator();
+                ui.strong(format!(
+                    "Are all the games in \"{folder_name}\" for the {name}?"
+                ));
+                ui.label(
+                    "Say yes once and the games in this folder that fit, and any added to it later, play with one click. Games that already have their own system from their content or your choice keep it. It is your choice, not identification, and you can change it any time under Detect Systems.",
+                );
                 if ui
-                    .button(format!("Use {name} for every game in \"{folder_name}\"…"))
+                    .add(egui::Button::new(format!(
+                        "Yes, they are all {name} games…"
+                    )).fill(ui.visuals().selection.bg_fill))
                     .on_hover_text("Shows what confirming this folder would do before anything changes. Its games, and games added to it later, then play without asking. Your choice, not identification; you can undo it.")
                     .clicked()
                 {
-                    self.folder_confirm_requested = Some((folder, system.to_string()));
+                    self.folder_confirm_requested = Some((folder.clone(), system.to_string()));
                 }
+                if ui
+                    .button("Not now")
+                    .on_hover_text("Stops asking about this folder. You can still confirm it any time under Detect Systems.")
+                    .clicked()
+                {
+                    self.folder_question_off.insert(folder);
+                }
+                if ui
+                    .button("Review several folders at once…")
+                    .on_hover_text("Opens Detect Systems: every folder of games that is only guessed from its name, with how many games each holds and how many keep a different system. Tick the ones you want and confirm them together. Undo is there too.")
+                    .clicked()
+                {
+                    self.folder_review_requested = true;
+                }
+                ui.separator();
             }
             if folder_only && !trial_systems.is_empty() {
                 ui.label(format!(
@@ -1554,6 +1667,28 @@ impl NativeWorkflows {
         launch_readiness_page::show_dolphin_profile_guidance(ui, &input);
         self.show_game_firmware_guidance(ui, game_id, path, &input);
         self.readiness_action_route(ui.ctx(), action?, game_id)
+    }
+
+    /// What the launch card says Play does for the shown game, for Mr Wizzy's
+    /// "Which emulator?" answer. Reads only held data (the card's own answer
+    /// and the held launch input); the shared installation answer is worked
+    /// out later on a worker. An emulator is named only when the card is
+    /// Ready (or Ready with warnings) and offers Play.
+    pub(super) fn play_source(&self, game_id: i64, path: &Path) -> PlaySource {
+        if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
+            return PlaySource::Waiting;
+        }
+        // The current answer, not the last card drawn: the Library panel does
+        // not record one, and a drive may have gone offline since.
+        let Some(summary) = self.readiness_summary(game_id, path) else {
+            return PlaySource::Waiting;
+        };
+        let input = self.shown_launch_input().input;
+        play_source_from(
+            &summary,
+            &input,
+            self.environment_signature(self.launch_input_memo.now()),
+        )
     }
 
     /// The Library's selected-game panel: the same projection as Game
@@ -2088,6 +2223,11 @@ impl NativeWorkflows {
         self.folder_confirm_requested.take()
     }
 
+    /// Once after the Launch page's "Review several folders at once…" shortcut.
+    pub(super) fn take_folder_review(&mut self) -> bool {
+        std::mem::take(&mut self.folder_review_requested)
+    }
+
     /// True once after an explicit "Check again" asked for the library to be
     /// read again.
     pub(super) fn take_library_reload(&mut self) -> bool {
@@ -2097,6 +2237,12 @@ impl NativeWorkflows {
     /// True once after a scan finished here (its run id changed): the pages
     /// that keep their own read of the library must read it again. The first
     /// look only records the current run.
+    /// Folders that hold games of several systems (from the Detect Systems
+    /// preview): the one-answer question is not asked for them.
+    pub(super) fn set_mixed_folders(&mut self, folders: std::collections::BTreeSet<PathBuf>) {
+        self.mixed_folders = folders;
+    }
+
     pub(super) fn take_scan_finished(&mut self) -> bool {
         let now = match &self.app.database_state {
             crate::DatabaseState::Ready {
@@ -3974,7 +4120,9 @@ impl NativeWorkflows {
                 // Launch see the renewed (or unchanged) evidence.
                 self.dat_identity_reload = true;
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => context.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                context.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.disc_recheck_message = Some((
                     path.clone(),
@@ -4902,9 +5050,8 @@ impl NativeWorkflows {
 
     fn poll_dat_activity(&mut self, context: &egui::Context, activity: &mut Activity) {
         if let Some(page) = self.app.sources_ui.dat_sources_page.as_mut() {
-            if page.poll() || page.is_busy() {
-                context.request_repaint();
-            }
+            let changed = page.poll();
+            page.look_again(context, changed);
             let generation = page.identity_enrichment_generation();
             if generation != self.dat_identity_seen {
                 self.dat_identity_seen = generation;
@@ -5688,6 +5835,11 @@ impl NativeWorkflows {
             } => Some((*profile, core_stem.clone())),
             _ => None,
         }
+    }
+
+    /// The Activity job of the launch in progress, until the game ends.
+    pub(super) fn launch_job(&self) -> Option<u64> {
+        self.launch_job
     }
 
     pub(super) fn launch_active(&self) -> bool {

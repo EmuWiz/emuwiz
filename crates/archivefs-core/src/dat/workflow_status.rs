@@ -489,6 +489,9 @@ impl WorkflowStatus {
                 "Your games could not be counted: the library could not be read.".into()
             }
             None => "Counting your games for the first time\u{2026}".into(),
+            Some(g) if g.games == 0 && !self.games_unreadable => {
+                "No games are scanned yet. They are checked by themselves once you add a game folder and scan it.".into()
+            }
             Some(g) => {
                 let mut line = format!(
                     "{}: {} verified, {} checked without a match, {} still to check, {} waiting",
