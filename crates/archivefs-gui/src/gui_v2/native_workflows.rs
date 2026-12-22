@@ -7610,6 +7610,7 @@ fn lifecycle_setup_panel(
 
 /// The projections as Emulator Setup shows them: the player's choices
 /// (keyed by lower-case emulator id) applied over the last setup check.
+#[cfg(test)]
 fn lifecycle_setup_view(
     projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
     choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
