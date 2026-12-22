@@ -558,5 +558,12 @@ mod same_program_tests {
         std::os::unix::fs::symlink(&other, &chosen).unwrap();
         assert!(!same_program(&chosen, &other));
         assert!(!same_program(&program, &other));
+        // A working choice today: a stable link to a versioned AppImage,
+        // reported by the finder as that link, still matches.
+        let versioned = real.join("Emu-1.2.3-x86_64.AppImage");
+        std::fs::write(&versioned, b"z").unwrap();
+        let stable = folder.path().join("Emu.AppImage");
+        std::os::unix::fs::symlink(&versioned, &stable).unwrap();
+        assert!(same_program(&stable, &stable));
     }
 }
