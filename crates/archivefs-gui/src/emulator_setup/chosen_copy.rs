@@ -512,8 +512,8 @@ pub(crate) fn explain_candidates(
 ) -> Option<String> {
     let mut used = None;
     for candidate in candidates {
-        let adapter_id: &'static str = match &candidate.target {
-            LaunchTarget::Standalone { adapter_id, .. } => *adapter_id,
+        let adapter_id: &'static str = match candidate.target {
+            LaunchTarget::Standalone { adapter_id, .. } => adapter_id,
             LaunchTarget::RetroArchCore { .. } => continue,
         };
         let Some(entry) = found.iter().find(|entry| entry.adapter_id == adapter_id) else {
