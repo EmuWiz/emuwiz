@@ -112,7 +112,7 @@ fn a_digital_pad_gets_buttons_only_and_keeps_its_other_settings() {
 }
 
 #[test]
-fn an_analog_pad_keeps_its_sticks_and_a_missing_type_is_set_explicitly() {
+fn an_analog_pad_keeps_its_sticks_and_a_missing_type_is_the_analog_default() {
     let analog = "[Pad1]\nType = AnalogController\n";
     assert_eq!(spec_for(analog).standard_type, "AnalogController");
     let c = plan_for(spec_for(analog), analog, 1, Mode::FillMissing).unwrap();
@@ -124,12 +124,32 @@ fn an_analog_pad_keeps_its_sticks_and_a_missing_type_is_set_explicitly() {
         c.iter()
             .any(|c| c.key == "SmallMotor" && c.after == "SDL-1/SmallMotor")
     );
+    // No Type line: DuckStation uses its analog pad itself, so EmuWiz keeps
+    // that (sticks and rumble included) and writes no Type line.
     let none = "[Main]\nSettingsVersion = 3\n";
+    assert_eq!(spec_for(none).standard_type, "AnalogController");
     let c = plan_for(spec_for(none), none, 0, Mode::FillMissing).unwrap();
+    assert!(c.iter().all(|c| c.key != "Type"));
+    assert!(c.iter().any(|c| c.key == "LLeft"));
+    // A port that was switched off is connected as the analog pad.
+    let off = "[Pad1]\nType = None\n";
+    let c = plan_for(spec_for(off), off, 0, Mode::FillMissing).unwrap();
     assert!(
         c.iter()
-            .any(|c| c.key == "Type" && c.after == "DigitalController")
+            .any(|c| c.key == "Type" && c.after == "AnalogController")
     );
+}
+
+#[test]
+fn keyboard_bindings_without_a_type_line_are_a_keyboard_pad_not_an_off_pad() {
+    use crate::apollo::pcsx2::controller::{PadVerdict, analyze_for};
+    let fresh = "[Pad1]\nUp = Keyboard/UpArrow\nCross = Keyboard/K\n";
+    let status = analyze_for(spec_for(fresh), Some(fresh)).unwrap();
+    assert_eq!(status.pad_type.as_deref(), Some("AnalogController"));
+    assert_ne!(status.verdict, PadVerdict::NotSetUp);
+    // Nothing at all: still "not set up".
+    let empty = analyze_for(spec_for(""), Some("")).unwrap();
+    assert_eq!(empty.verdict, PadVerdict::NotSetUp);
 }
 
 #[test]
@@ -240,4 +260,39 @@ fn a_profile_or_a_games_own_controller_settings_are_found_and_named_plainly() {
     assert!(!note.contains(LOGIN_LINE));
     assert_eq!(overrides(&digital_keyboard(), None), Overrides::default());
     assert!(Overrides::default().note().is_none());
+}
+
+#[test]
+fn a_games_folder_that_cannot_be_read_is_said_not_counted_as_none() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let games = dir.path().join("gamesettings");
+    fs::create_dir(&games).unwrap();
+    // A file, not a folder: reading it as a folder fails with something other
+    // than "not found".
+    let not_a_folder = dir.path().join("gamesettings-file");
+    fs::write(&not_a_folder, "x").unwrap();
+    let found = overrides(&digital_keyboard(), Some(&not_a_folder));
+    assert!(found.couldnt_check);
+    assert!(found.any());
+    assert!(found.note().unwrap().contains("couldn't check"));
+    // No folder at all is simply "none".
+    let missing = overrides(&digital_keyboard(), Some(&dir.path().join("nope")));
+    assert!(!missing.couldnt_check && !missing.any());
+    // A file that can't be opened is said too.
+    let secret = games.join("SLUS-00009.ini");
+    fs::write(
+        &secret,
+        "[ControllerPorts]\nUseGameSettingsForController = true\n",
+    )
+    .unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    // Running with enough rights to read it anyway (root): nothing to prove.
+    let readable_anyway = fs::read_to_string(&secret).is_ok();
+    let found = overrides(&digital_keyboard(), Some(&games));
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    if readable_anyway {
+        return;
+    }
+    assert!(found.couldnt_check);
 }

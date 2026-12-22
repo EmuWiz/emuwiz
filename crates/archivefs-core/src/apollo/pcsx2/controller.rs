@@ -35,6 +35,10 @@ pub struct PadSpec {
     pub type_key: &'static str,
     /// The `Type` value of the standard pad EmuWiz maps.
     pub standard_type: &'static str,
+    /// What the emulator uses itself when the pad has no `Type` line. `None`:
+    /// no line means the pad is off (PCSX2). DuckStation uses its analog pad,
+    /// so a missing line there must not be read as "off" or turned digital.
+    pub type_when_missing: Option<&'static str>,
     pub keys: &'static [PadKey],
     /// A section that can hold the player's login: never copied into a backup,
     /// put back from the live file by Undo.
@@ -51,6 +55,7 @@ pub const PCSX2: PadSpec = PadSpec {
     pad: "Pad1",
     type_key: "Type",
     standard_type: "DualShock2",
+    type_when_missing: None,
     keys: PAD_KEYS,
     private_section: "Achievements",
     journal_file: "pcsx2-controller-journal.json",
@@ -244,6 +249,13 @@ impl PadStatus {
     }
 }
 
+/// The pad's type as the emulator will see it: the `Type` line, or the
+/// emulator's own default when there is none.
+fn effective_type(spec: &PadSpec, ini: &IniText) -> Result<Option<String>, String> {
+    let written = ini.get(spec.pad, spec.type_key)?.filter(|t| !t.is_empty());
+    Ok(written.or_else(|| spec.type_when_missing.map(str::to_string)))
+}
+
 /// Reads pad 1 from the text of `PCSX2.ini`.
 pub fn analyze(global: Option<&str>) -> Result<PadStatus, String> {
     analyze_for(&PCSX2, global)
@@ -253,7 +265,7 @@ pub fn analyze(global: Option<&str>) -> Result<PadStatus, String> {
 pub fn analyze_for(spec: &PadSpec, global: Option<&str>) -> Result<PadStatus, String> {
     let (pad, type_key) = (spec.pad, spec.type_key);
     let ini = IniText::parse(global.unwrap_or_default());
-    let pad_type = ini.get(pad, type_key)?.filter(|t| !t.is_empty());
+    let pad_type = effective_type(spec, &ini)?;
     let mut rows = Vec::new();
     let mut devices: Vec<u32> = Vec::new();
     for k in spec.keys {
@@ -362,6 +374,9 @@ pub fn plan_for(
     }
     let mut out = Vec::new();
     match ini.get(pad, type_key)?.as_deref() {
+        // No line, and the emulator's own default is the standard pad: nothing
+        // to write.
+        None | Some("") if spec.type_when_missing == Some(standard) => {}
         None | Some("") | Some("None") => out.push(Change {
             kind: ChangeKind::Set,
             key: type_key.into(),
@@ -491,7 +506,7 @@ pub fn plan_second_pad_for(
 ) -> Result<Vec<Change>, String> {
     let (pad, type_key, standard) = (spec.pad, spec.type_key, spec.standard_type);
     let ini = IniText::parse(global);
-    if !matches!(ini.get(pad, type_key)?.as_deref(), Some(t) if t == standard) {
+    if effective_type(spec, &ini)?.as_deref() != Some(standard) {
         return Err("Player 1 isn't set up for a game controller yet. Set that up first, then add the streaming pad.".into());
     }
     let users = other_pads_using(spec, &ini, device);

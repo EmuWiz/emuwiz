@@ -82,11 +82,15 @@ pub const ANALOG_KEYS: &[PadKey] = &[
     pk("SmallMotor", "Rumble (light motor)", "SmallMotor", false),
 ];
 
+/// DuckStation uses the analog pad for port 1 when `[Pad1]` has no `Type`
+/// (`Settings::DEFAULT_CONTROLLER_1_TYPE` in `settings.h`), so a missing line
+/// is the analog pad, not an off pad and not a digital one.
 pub const DIGITAL: PadSpec = PadSpec {
     name: "DuckStation",
     pad: "Pad1",
     type_key: "Type",
     standard_type: "DigitalController",
+    type_when_missing: Some("AnalogController"),
     keys: DIGITAL_KEYS,
     private_section: "Cheevos",
     journal_file: "duckstation-controller-journal.json",
@@ -99,9 +103,11 @@ pub const ANALOG: PadSpec = PadSpec {
     ..DIGITAL
 };
 
-/// The table for the pad the player already has: an analog pad keeps its
-/// sticks; anything else (no type, off, digital, or a type EmuWiz does not
-/// map, which `plan` refuses) is read as the digital one.
+/// The table for the pad the player already has. Only a pad written as
+/// `DigitalController` gets the buttons-only table; no `Type` line (DuckStation
+/// then uses its analog pad), an off pad, an analog pad, or a type EmuWiz does
+/// not map (which `plan` refuses) get the analog one, so nothing the player has
+/// is silently taken away.
 pub fn spec_for(global: &str) -> &'static PadSpec {
     let mut in_pad = false;
     for line in global.lines() {
@@ -113,12 +119,12 @@ pub fn spec_for(global: &str) -> &'static PadSpec {
         } else if in_pad
             && let Some((k, v)) = t.split_once('=')
             && k.trim() == "Type"
-            && v.trim() == "AnalogController"
+            && v.trim() == "DigitalController"
         {
-            return &ANALOG;
+            return &DIGITAL;
         }
     }
-    &DIGITAL
+    &ANALOG
 }
 
 /// The shared "is DuckStation running" check (CHRONOS's `emulator_running_now`).
@@ -142,11 +148,14 @@ pub struct Overrides {
     pub games: usize,
     /// Their file names without `.ini` (game serials), the first few, sorted.
     pub names: Vec<String>,
+    /// The games' settings folder (or a file in it) exists but could not be
+    /// read, so the count may be too low.
+    pub couldnt_check: bool,
 }
 
 impl Overrides {
     pub fn any(&self) -> bool {
-        self.profile.is_some() || self.games > 0
+        self.profile.is_some() || self.games > 0 || self.couldnt_check
     }
 
     /// The plain-English line for the page, or `None`.
@@ -165,11 +174,19 @@ impl Overrides {
                 self.games
             ));
         }
+        let unchecked = if self.couldnt_check {
+            " EmuWiz couldn't read every game's own settings, so there may be more."
+        } else {
+            ""
+        };
         if parts.is_empty() {
-            return None;
+            return self.couldnt_check.then(|| {
+                "EmuWiz couldn't check whether any game has its own controller settings."
+                    .to_string()
+            });
         }
         Some(format!(
-            "These are DuckStation's own settings for every game, but {}. For those, EmuWiz's change does not apply.",
+            "These are DuckStation's own settings for every game, but {}. For those, EmuWiz's change does not apply.{unchecked}",
             parts.join(" and ")
         ))
     }
@@ -186,12 +203,19 @@ pub fn overrides(global: &str, game_settings: Option<&Path>) -> Overrides {
         profile: key_in(global, "ControllerPorts", "InputProfileName").filter(|v| !v.is_empty()),
         games: 0,
         names: Vec::new(),
+        couldnt_check: false,
     };
     let Some(dir) = game_settings else {
         return out;
     };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return out;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // No folder yet: no game has its own settings.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(_) => {
+            out.couldnt_check = true;
+            return out;
+        }
     };
     for entry in entries.flatten().take(5000) {
         let path = entry.path();
@@ -205,6 +229,7 @@ pub fn overrides(global: &str, game_settings: Option<&Path>) -> Overrides {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {
+            out.couldnt_check = true;
             continue;
         };
         let own = key_in(&text, "ControllerPorts", "UseGameSettingsForController")

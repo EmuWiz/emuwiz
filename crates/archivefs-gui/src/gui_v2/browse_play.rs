@@ -2452,12 +2452,26 @@ impl App {
                             if let Some(target) =
                                 super::controller_panel::target_for_platform(&game.platform)
                             {
-                                super::controller_panel::show(
-                                    ui,
-                                    &mut self.pcsx2_controller,
-                                    id,
-                                    target,
+                                let source = self.native_workflows.as_ref().map_or(
+                                    super::native_workflows::PlaySource::Waiting,
+                                    |workflows| {
+                                        workflows.play_source(id, &game.archive.absolute_path)
+                                    },
                                 );
+                                match super::controller_panel::gate(target, &source) {
+                                    super::controller_panel::Gate::Show => {
+                                        super::controller_panel::show(
+                                            ui,
+                                            &mut self.pcsx2_controller,
+                                            id,
+                                            target,
+                                        );
+                                    }
+                                    super::controller_panel::Gate::Say(line) => {
+                                        ui.add_space(theme::SPACE_SM);
+                                        ui.add(egui::Label::new(egui::RichText::new(line).weak()).wrap());
+                                    }
+                                }
                             }
                             if super::ps2_style::applies_to_platform(&game.platform) {
                                 ui.add_space(theme::SPACE_SM);

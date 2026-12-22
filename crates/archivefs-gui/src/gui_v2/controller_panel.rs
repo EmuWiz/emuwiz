@@ -86,8 +86,15 @@ struct View {
     pads: Vec<ListedPad>,
 }
 
+/// What a read found: the view, or why there is none, and the changes EmuWiz
+/// made earlier that Undo can still reach either way.
+struct Loaded {
+    view: Result<View, String>,
+    earlier: Vec<controller::Undoable>,
+}
+
 enum Message {
-    Loaded(Box<Result<View, String>>),
+    Loaded(Box<Loaded>),
     Done(Result<String, String>),
 }
 
@@ -96,6 +103,9 @@ pub(super) struct ControllerState {
     game: Option<i64>,
     target: Target,
     view: Option<Result<View, String>>,
+    /// Changes still undoable from the journal, shown even when there is no
+    /// view (the chosen copy can't be found).
+    earlier: Vec<controller::Undoable>,
     loading: bool,
     device: Option<u32>,
     replace_keyboard: bool,
@@ -151,6 +161,52 @@ pub(super) fn target_for_platform(platform: &str) -> Option<Target> {
         || p.contains("ps2");
     ((p.contains("playstation") && !other_sony) || p == "ps1" || p == "psx")
         .then_some(Target::DuckStation)
+}
+
+/// Whether the panel is for this game at all: only when Play starts the game
+/// in this emulator. Otherwise its settings would change nothing for the game.
+pub(super) enum Gate {
+    Show,
+    /// One plain line instead of the panel.
+    Say(String),
+}
+
+pub(super) fn gate(target: Target, source: &super::native_workflows::PlaySource) -> Gate {
+    use super::native_workflows::PlaySource;
+    use archivefs_core::launch::LaunchTarget;
+    let own = match target {
+        Target::Pcsx2 => "pcsx2",
+        Target::DuckStation => "duckstation",
+    };
+    match source {
+        PlaySource::Waiting => Gate::Say(
+            "EmuWiz is still checking which emulator Play starts this game in.".into(),
+        ),
+        PlaySource::WillAsk => Gate::Say(
+            "More than one way to play this game is set up and none is chosen, so EmuWiz offers no controller changes yet. Choose one in Emulator Setup.".into(),
+        ),
+        PlaySource::NotCovered => Gate::Say(
+            "EmuWiz can't tell which emulator Play starts this game in, so it offers no controller changes.".into(),
+        ),
+        PlaySource::Card { headline, .. } => Gate::Say(format!(
+            "Play can't start this game right now ({}), so EmuWiz offers no controller changes.",
+            headline.trim_end_matches('.')
+        )),
+        PlaySource::Candidate { candidate, .. } => match &candidate.target {
+            LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == own => Gate::Show,
+            LaunchTarget::Standalone { adapter_id, .. } => Gate::Say(format!(
+                "This game plays in {}, which has its own controller settings.",
+                match *adapter_id {
+                    "pcsx2" => "PCSX2",
+                    "duckstation" => "DuckStation",
+                    other => other,
+                }
+            )),
+            LaunchTarget::RetroArchCore { .. } => Gate::Say(
+                "This game plays in RetroArch, which has its own controller settings.".into(),
+            ),
+        },
+    }
 }
 
 impl View {
@@ -316,7 +372,8 @@ fn poll(state: &mut ControllerState) {
     match rx.try_recv() {
         Ok(Message::Loaded(view)) => {
             state.loading = false;
-            state.view = Some(*view);
+            state.view = Some(view.view);
+            state.earlier = view.earlier;
             state.rx = None;
             state.loaded_at = Some(std::time::Instant::now());
             // The copy, or the file, may have changed: never keep a preview
@@ -407,6 +464,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64,
                 if ui.button("Open Emulator Setup").clicked() {
                     state.open_setup = true;
                 }
+                // The journal's own record: an earlier change can be undone
+                // even when no copy is chosen now.
+                let earlier = state.earlier.clone();
+                undo_earlier(ui, state, target, spec_of(target), &earlier);
             }
             Some(Ok(view)) => body(ui, state, &view),
         });
@@ -414,7 +475,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64,
     if load_due(state, open, std::time::Instant::now()) {
         state.loading = true;
         spawn(state, ui.ctx(), move || {
-            Message::Loaded(Box::new(load(target)))
+            Message::Loaded(Box::new(Loaded {
+                view: load(target),
+                earlier: earlier_undo(target),
+            }))
         });
     } else if open {
         ui.ctx().request_repaint_after(REREAD);
@@ -526,29 +590,7 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             .wrap(),
         );
     }
-    for earlier in &view.other_undo {
-        ui.add_space(4.0);
-        if ui
-            .add_enabled(
-                !state.working,
-                egui::Button::new(format!(
-                    "Undo on the {} you used before",
-                    view.target.name()
-                )),
-            )
-            .on_hover_text(earlier.ini.display().to_string())
-            .clicked()
-        {
-            state.working = true;
-            let ini = earlier.ini.clone();
-            let program = earlier.program.clone();
-            let target = view.target;
-            let spec = view.spec();
-            spawn(state, ui.ctx(), move || {
-                Message::Done(run_undo(target, spec, &ini, program.as_deref()))
-            });
-        }
-    }
+    undo_earlier(ui, state, view.target, view.spec(), &view.other_undo);
     ui.add(
         egui::Label::new(
             egui::RichText::new(
@@ -589,6 +631,51 @@ fn overrides_note(ui: &mut egui::Ui, view: &View) {
                     );
                 }
             });
+    }
+}
+
+/// The table whose journal holds `target`'s changes (both DuckStation tables
+/// share one journal).
+fn spec_of(target: Target) -> &'static PadSpec {
+    match target {
+        Target::Pcsx2 => &controller::PCSX2,
+        Target::DuckStation => &duckstation::ANALOG,
+    }
+}
+
+/// Changes EmuWiz made that can still be undone, newest first.
+fn earlier_undo(target: Target) -> Vec<controller::Undoable> {
+    stores(target)
+        .map(|s| controller::undoable_files_for(spec_of(target), &s))
+        .unwrap_or_default()
+}
+
+/// One button per file with an earlier change, on a copy that is not the one
+/// shown.
+fn undo_earlier(
+    ui: &mut egui::Ui,
+    state: &mut ControllerState,
+    target: Target,
+    spec: &'static PadSpec,
+    list: &[controller::Undoable],
+) {
+    for earlier in list {
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                !state.working,
+                egui::Button::new(format!("Undo on the {} you used before", target.name())),
+            )
+            .on_hover_text(earlier.ini.display().to_string())
+            .clicked()
+        {
+            state.working = true;
+            let ini = earlier.ini.clone();
+            let program = earlier.program.clone();
+            spawn(state, ui.ctx(), move || {
+                Message::Done(run_undo(target, spec, &ini, program.as_deref()))
+            });
+        }
     }
 }
 
@@ -1042,7 +1129,11 @@ mod tests {
             rx: Some(rx),
             ..ControllerState::default()
         };
-        tx.send(Message::Loaded(Box::new(Err("x".into())))).unwrap();
+        tx.send(Message::Loaded(Box::new(Loaded {
+            view: Err("x".into()),
+            earlier: Vec::new(),
+        })))
+        .unwrap();
         poll(&mut state);
         assert!(!state.loading && state.plan.is_none() && state.second_plan.is_none());
         assert!(state.loaded_at.is_some());
@@ -1054,6 +1145,109 @@ mod tests {
         tx.send(Message::Done(Ok("done".into()))).unwrap();
         poll(&mut state);
         assert!(!state.loading && !state.working && state.view.is_none());
+    }
+
+    fn candidate(
+        target: archivefs_core::launch::LaunchTarget,
+    ) -> super::super::native_workflows::PlaySource {
+        use archivefs_core::launch::{
+            CandidatePreference, FirmwareReadiness, LaunchCandidate, LaunchContentRef,
+            LaunchReadiness,
+        };
+        super::super::native_workflows::PlaySource::Candidate {
+            candidate: Box::new(LaunchCandidate {
+                target,
+                content: LaunchContentRef {
+                    kind: None,
+                    container: None,
+                    resolved_path: Some("/roms/game.chd".into()),
+                    requires_mount: false,
+                    provenance: "test".into(),
+                },
+                firmware: FirmwareReadiness::NotRequired,
+                blockers: vec![],
+                warnings: vec![],
+                readiness: LaunchReadiness::Ready,
+                preference: CandidatePreference::SoleEligible,
+            }),
+            stamp: None,
+        }
+    }
+
+    fn standalone(adapter_id: &'static str) -> archivefs_core::launch::LaunchTarget {
+        archivefs_core::launch::LaunchTarget::Standalone {
+            adapter_id,
+            profile_id: "x".into(),
+            profile_path: None,
+        }
+    }
+
+    fn says(g: Gate) -> Option<String> {
+        match g {
+            Gate::Show => None,
+            Gate::Say(line) => Some(line),
+        }
+    }
+
+    #[test]
+    fn the_panel_shows_only_when_play_starts_the_game_in_that_emulator() {
+        use archivefs_core::emulator_environment::retroarch::{
+            ProfileKind, ProfileRef, ProfileScope,
+        };
+        use archivefs_core::launch::LaunchTarget;
+        // The emulator Play uses: shown.
+        assert!(
+            says(gate(
+                Target::DuckStation,
+                &candidate(standalone("duckstation"))
+            ))
+            .is_none()
+        );
+        assert!(says(gate(Target::Pcsx2, &candidate(standalone("pcsx2")))).is_none());
+        // Another standalone emulator: said, never this emulator's settings.
+        let line = says(gate(Target::DuckStation, &candidate(standalone("pcsx2")))).unwrap();
+        assert_eq!(
+            line,
+            "This game plays in PCSX2, which has its own controller settings."
+        );
+        // RetroArch, for a PlayStation 1 game and for a PlayStation 2 game.
+        let retroarch = || {
+            candidate(LaunchTarget::RetroArchCore {
+                profile: ProfileRef {
+                    profile_kind: ProfileKind::Native,
+                    scope: ProfileScope::User,
+                },
+                core_stem: "swanstation".into(),
+                platform_id: "PSX",
+            })
+        };
+        for target in [Target::DuckStation, Target::Pcsx2] {
+            assert_eq!(
+                says(gate(target, &retroarch())).unwrap(),
+                "This game plays in RetroArch, which has its own controller settings."
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_offered_while_the_emulator_is_unknown() {
+        use super::super::native_workflows::PlaySource;
+        for source in [
+            PlaySource::Waiting,
+            PlaySource::WillAsk,
+            PlaySource::NotCovered,
+        ] {
+            for target in [Target::DuckStation, Target::Pcsx2] {
+                assert!(says(gate(target, &source)).is_some());
+            }
+        }
+        let card = PlaySource::Card {
+            headline: "No emulator is installed.".into(),
+            explanation: String::new(),
+            action: None,
+        };
+        let line = says(gate(Target::Pcsx2, &card)).unwrap();
+        assert!(line.contains("No emulator is installed)"), "{line}");
     }
 
     #[test]
