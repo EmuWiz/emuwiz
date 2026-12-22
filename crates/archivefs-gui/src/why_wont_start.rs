@@ -35,7 +35,6 @@ fn go(label: &str, nav: &str) -> Next {
 
 /// Plain-English answer for one blocker. The planner's own detail text is kept
 /// at the end, so nothing EmuWiz found is lost or reworded into something else.
-#[cfg_attr(not(test), allow(dead_code))] // called by Mr Wizzy's page (WIZZY)
 pub(crate) fn why_wont_start(blocker: &GamerBlocker) -> WhyWontStart {
     let emulator = blocker.emulator.as_deref().unwrap_or("The emulator");
     let (lead, next) = match blocker.kind {
@@ -101,7 +100,6 @@ pub(crate) fn why_wont_start(blocker: &GamerBlocker) -> WhyWontStart {
 /// The same answer as one known fact for the optional AI prompt (see
 /// [`ask_ai::redacted_prompt_with_facts`]). The model may word it; it is told to
 /// answer only from it.
-#[cfg_attr(not(test), allow(dead_code))] // called by Mr Wizzy's page (WIZZY)
 pub(crate) fn known_facts(answer: &WhyWontStart) -> Vec<String> {
     vec![format!(
         "{}: {} (source: {})",

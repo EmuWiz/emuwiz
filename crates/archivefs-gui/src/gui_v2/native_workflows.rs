@@ -1717,6 +1717,28 @@ impl NativeWorkflows {
         )
     }
 
+    /// The held launch answer for the selected game, as the card and Play see
+    /// it, for "Why won't this game start?". `None` when another game is
+    /// selected. The caller caches the result per game and `why_stamp`.
+    pub(super) fn why_wont_start_answer(
+        &self,
+        game_id: i64,
+        path: &Path,
+    ) -> Option<crate::why_wont_start::WhyWontStart> {
+        if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
+            return None;
+        }
+        let input = self.shown_launch_input().input;
+        super::ask_wizzy::why_wont_start_for(&crate::launch_readiness_page::gamer_play_action(
+            &input,
+        ))
+    }
+
+    /// Changes when the held answer can change; the page's cache key.
+    pub(super) fn why_stamp(&self) -> Option<u64> {
+        self.environment_signature(self.launch_input_memo.now())
+    }
+
     /// The Library's selected-game panel: the same projection as Game
     /// Details, reduced to what the compact card shows. Play stays the
     /// existing Launch route, so the launch preflight still decides; nothing
