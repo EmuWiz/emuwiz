@@ -6,7 +6,7 @@
 use super::super::{
     App,
     dat_auto_update::{CatalogueRun, WAITS_FOR_PAGE, production_catalogues},
-    game_dat_check::{self, Stage, Target},
+    game_dat_check::{self, Finding, Stage, Target},
     identity_review::{Review, ReviewState},
     library::Game,
 };
@@ -34,6 +34,27 @@ pub(in crate::gui_v2) fn import_label(platform: &str) -> String {
 }
 
 pub(in crate::gui_v2) const CHECK_NOW: &str = "Check this game now";
+
+const OTHER_CHECK_RUNS: &str =
+    "Another game is being checked, so this one was not. Try again when that check has finished.";
+
+/// What the check alone can tell: its answer is not a saved result the page
+/// shows by itself.
+fn unsaved_answer(finished: &game_dat_check::Finished) -> Option<String> {
+    let because = match &finished.finding {
+        Finding::NotChecked(reason) => {
+            return Some(format!("This game could not be checked: {reason}."));
+        }
+        _ if finished.totals.saved > 0 => return None,
+        Finding::Verified => return None,
+        Finding::NoMatch => "This game is not in the catalogue",
+        Finding::Ambiguous => "The catalogue lists this file more than once",
+    };
+    Some(match &finished.totals.save_withheld {
+        Some(why) => format!("{because}. {why}"),
+        None => format!("{because}."),
+    })
+}
 
 /// The provider whose list EmuWiz may download for this system, if any.
 fn downloadable(platform: &str) -> Option<&'static str> {
@@ -141,13 +162,16 @@ impl App {
             if bright(ui, CHECK_NOW.into()) {
                 self.start_check_here(game);
             }
+            ui.small(format!(
+                "Only this game's file is read; it is never changed. If a catalogue verifies it and names {platform} itself, EmuWiz uses it for {platform} from now on, unless you took it off that system before."
+            ));
         } else if let Some(provider) = downloadable(platform) {
             if bright(ui, get_label(platform)) && !cfg!(test) {
                 let platform = platform.to_string();
                 self.start_get_catalogue(id, move || production_catalogues(Some(&platform)));
             }
             ui.small(format!(
-                "Downloads the {provider} list from libretro-database (CC-BY-SA-4.0). Then only this game's file is read; it is never changed."
+                "Downloads the {provider} list from libretro-database (CC-BY-SA-4.0). Then only this game's file is read; it is never changed. If the list verifies it, EmuWiz uses it for {platform} from now on."
             ));
             if ui.button(import_label(platform)).clicked() {
                 self.open_identification_data(id, &game.platform);
@@ -183,8 +207,13 @@ impl App {
 
     fn start_check_here(&mut self, game: &Game) {
         self.review.get_catalogue.note = None;
-        self.game_dat_check
+        let started = self
+            .game_dat_check
             .check_by_itself(Target::of(game), game_dat_check::load_inputs);
+        if !started {
+            let note = OTHER_CHECK_RUNS.to_string();
+            self.review.get_catalogue.note = Some((game.archive.id, note));
+        }
     }
 
     /// The list this game's page asked for is in the catalogue list, or not:
@@ -230,25 +259,27 @@ impl App {
             }
             return;
         };
-        self.review.get_catalogue.note = match &self.game_dat_check.stage {
+        let said = match &self.game_dat_check.stage {
             Stage::Failed(error) => Some((id, error.clone())),
             Stage::Choose => Some((
                 id,
                 "No catalogue that is ready covers this system, so nothing was checked.".into(),
             )),
+            Stage::Finished(finished) => unsaved_answer(finished).map(|answer| (id, answer)),
             _ => None,
         };
+        let note = &mut self.review.get_catalogue.note;
+        // What was said about another game stays until that game is checked.
+        if said.is_some() || matches!(note, Some((noted, _)) if *noted == id) {
+            *note = said;
+        }
         // The person asked for this system's catalogue and it proved itself
-        // on this game: it is kept for the system, with all the refusals of
-        // the ordinary assignment.
-        if let Some((source, platform, _)) = self.game_dat_check.assignable.take() {
-            let workflows = self.native_workflows.get_or_insert_with(|| {
-                Box::new(super::super::native_workflows::NativeWorkflows::new(
-                    context.clone(),
-                ))
-            });
-            self.game_dat_check.assignment =
-                Some(workflows.assign_catalogue_platform(&source, &platform));
+        // on this game: a worker saves the system its header names, as EmuWiz's
+        // own finding. Where the person took that system off before, the
+        // game's check page still asks.
+        if let Some((source, platform, name)) = self.game_dat_check.assignable.clone() {
+            self.use_catalogue_for(source, platform, name);
+            context.request_repaint();
         }
         // The page reads the answer that was just saved.
         self.review.invalidate();

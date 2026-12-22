@@ -72,7 +72,7 @@ pub(super) struct Finished {
     /// What a match is called for a game on storage that cannot show every
     /// later change. `None` on ordinary storage.
     pub weak_storage: Option<&'static str>,
-    /// Catalogues skipped because they could not be read, for the details
+    /// Catalogues skipped because they could not be used, for the details
     /// line. Empty almost always.
     pub skipped: Vec<String>,
 }
@@ -123,10 +123,13 @@ pub(super) struct State {
     /// The person pressed one button for "check this game now": the best
     /// catalogue is chosen and the preview confirmed without asking again.
     by_itself: bool,
-    /// The first catalogue's clean "No match", kept while others are tried:
-    /// a catalogue that cannot be read never replaces it with an error.
+    /// The best answer so far, kept while other catalogues are tried: a clean
+    /// "No match", or else that the game is not in what a catalogue lists. A
+    /// catalogue that cannot be read never replaces it with an error.
     held: Option<Box<Finished>>,
-    /// Catalogues that could not be read and were skipped.
+    /// Why the first catalogue could not be used, for when none answers.
+    refused: Option<String>,
+    /// Catalogues that could not be used and were skipped.
     skipped: Vec<String>,
     receiver: Option<Receiver<Message>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -271,6 +274,26 @@ pub(super) fn finding(totals: &VerificationTotals) -> Finding {
     }
 }
 
+impl Finding {
+    /// The file was read, and this catalogue does not list it: another one of
+    /// the system may.
+    fn not_in_this_catalogue(&self) -> bool {
+        use archivefs_core::dat::library_verification::{
+            MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+        };
+        match self {
+            Self::NoMatch => true,
+            Self::NotChecked(reason) => [
+                NOT_IN_CATALOGUE_FORMATS,
+                MEMBERS_WITHOUT_RESULT,
+                NO_DEFINITIVE_RESULT,
+            ]
+            .contains(&reason.as_str()),
+            Self::Verified | Self::Ambiguous => false,
+        }
+    }
+}
+
 impl State {
     pub(super) fn busy(&self) -> bool {
         self.receiver.is_some()
@@ -340,6 +363,24 @@ impl State {
         self.target.as_ref().map(|target| target.archive_id)
     }
 
+    /// This catalogue's system is saved: nothing is left to ask about it.
+    pub(super) fn system_was_saved(&mut self, source_id: &str) {
+        if matches!(&self.assignable, Some((asked, ..)) if asked == source_id) {
+            self.assignable = None;
+        }
+    }
+
+    /// A check that ended by itself with `stage`, for the page that shows it.
+    #[cfg(test)]
+    pub(super) fn ended_by_itself(target: Target, stage: Stage) -> Self {
+        Self {
+            target: Some(target),
+            stage,
+            by_itself: true,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn take_saved(&mut self) -> bool {
         std::mem::take(&mut self.saved)
     }
@@ -358,6 +399,7 @@ impl State {
         if !self.auto_next {
             // A check the person started: nothing carries over from before.
             self.held = None;
+            self.refused = None;
             self.skipped.clear();
         }
         self.stage = Stage::Previewing;
@@ -442,6 +484,18 @@ impl State {
                 }
             }
             Stage::Ready(_) => self.stage = Stage::Choose,
+            // Nothing of the game is read yet: the worker's answer is dropped.
+            Stage::Previewing => {
+                self.receiver = None;
+                self.auto_next = false;
+                self.by_itself = false;
+                self.stage = Stage::Choose;
+            }
+            Stage::Loading => {
+                self.receiver = None;
+                self.by_itself = false;
+                self.target = None;
+            }
             _ => {}
         }
     }
@@ -532,12 +586,14 @@ impl State {
                                 self.confirm();
                             }
                         }
-                        // A fallback that cannot be read is skipped; the
-                        // first catalogue's "No match" stands.
-                        Err(_) if next && self.held.is_some() => {
+                        // A catalogue that cannot be read, or lists other
+                        // kinds of files, is skipped; an earlier one's answer
+                        // stands.
+                        Err(error) if next || self.by_itself => {
                             if let Some(name) = self.choice_name() {
                                 self.skipped.push(name);
                             }
+                            self.refused.get_or_insert(error);
                             if !self.try_next() {
                                 self.finish_held();
                             }
@@ -547,16 +603,24 @@ impl State {
                 }
                 Message::Done(result) => {
                     self.receiver = None;
-                    self.cancel = None;
+                    // Pressed while the last of it ran: no other is tried.
+                    let cancelled = self
+                        .cancel
+                        .take()
+                        .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
                     match result {
                         Ok((totals, weak_storage)) => {
-                            self.saved = totals.saved > 0;
+                            self.saved |= totals.saved > 0;
                             let finding = finding(&totals);
                             self.assignable = assignable_after(&finding, self.executing.take());
-                            if matches!(finding, Finding::NoMatch) {
-                                // Keep the first catalogue's no match; try
-                                // the next ready catalogue for this system.
-                                if self.held.is_none() {
+                            if finding.not_in_this_catalogue() {
+                                // Keep the first catalogue's answer, a no
+                                // match before any other; try the next ready
+                                // catalogue for this system.
+                                let better = self.held.as_ref().is_none_or(|held| {
+                                    held.finding != Finding::NoMatch && finding == Finding::NoMatch
+                                });
+                                if better {
                                     self.held = Some(Box::new(Finished {
                                         finding,
                                         totals,
@@ -564,7 +628,7 @@ impl State {
                                         skipped: Vec::new(),
                                     }));
                                 }
-                                if !self.try_next() {
+                                if cancelled || !self.try_next() {
                                     self.finish_held();
                                 }
                             } else {
@@ -646,7 +710,10 @@ impl State {
                 held.skipped = std::mem::take(&mut self.skipped);
                 self.stage = Stage::Finished(held);
             }
-            None => self.stage = Stage::Failed("No result was produced.".into()),
+            None => {
+                let why = self.refused.take();
+                self.stage = Stage::Failed(why.unwrap_or_else(|| "No result was produced.".into()));
+            }
         }
     }
 }
@@ -701,7 +768,7 @@ fn show_suggested(
 
 pub(super) fn suggested_reason(platform: &str) -> String {
     format!(
-        "Its header says {platform}, but no system is saved for it. Choosing it tries it for this game only; nothing is saved to your setup unless this game is verified and you say Yes."
+        "Its header says {platform}, but no system is saved for it. Choosing it here tries it for this game only; this check saves that system only if the game is verified and you say Yes."
     )
 }
 
@@ -903,7 +970,7 @@ pub(super) fn show(
             ));
             if !finished.skipped.is_empty() {
                 ui.small(format!(
-                    "Skipped, could not be read: {}.",
+                    "Not used: could not be read, or lists other kinds of files: {}.",
                     finished.skipped.join(", ")
                 ));
             }

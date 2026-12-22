@@ -467,6 +467,7 @@ fn add_to_list(
                     after,
                     added: vec![entry],
                     taken_out: None,
+                    recognised: Vec::new(),
                 };
                 return Ok(Some((before, change)));
             }
@@ -518,6 +519,7 @@ fn take_out_of_list(
                     after,
                     added: Vec::new(),
                     taken_out: Some(out),
+                    recognised: Vec::new(),
                 }));
             }
             Err(DatSourcesSaveError::ChangedElsewhere) if tries > 1 => tries -= 1,

@@ -7690,7 +7690,7 @@ impl DatSourcesPageState {
                 let (registry, problems) = DatSourceRegistry::from_config(&config);
                 self.take_saved(registry.clone());
                 self.saved_revision = Some(revision);
-                self.list_changes.clear();
+                self.list_changes_read();
                 self.draft = registry;
                 self.load_problems = problems;
                 self.load_error = None;
