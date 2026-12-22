@@ -1388,9 +1388,8 @@ pub(crate) fn begin(
 }
 
 /// The library an entry's catalogue binding names, if it has one.
-pub(crate) fn bound_database(entry: &TransactionEntry) -> Option<PathBuf> {
-    let binding: Binding = serde_json::from_value(entry.unknown.get(KEY)?.clone()).ok()?;
-    Some(binding.database)
+pub(crate) fn entry_database(entry: &TransactionEntry) -> Option<PathBuf> {
+    bound_database(entry.unknown.get(KEY)?).ok()
 }
 
 /// [`begin`] for an Undo whose caller seals [`CatalogueMove::exchange`] into

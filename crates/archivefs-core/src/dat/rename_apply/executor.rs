@@ -996,7 +996,7 @@ impl Drop for WindowGuard {
     }
 }
 
-type HoldBackGate = Box<dyn FnMut(&TransactionEntry) -> Option<String>>;
+pub type HoldBackGate = Box<dyn FnMut(&TransactionEntry) -> Option<String>>;
 
 thread_local! {
     static HOLD_BACK: std::cell::RefCell<Option<HoldBackGate>> =

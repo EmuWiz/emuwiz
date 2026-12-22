@@ -619,7 +619,7 @@ pub(crate) fn first_save_on_undo(
                 }
             }
         } else {
-            let bound = crate::database::organisation_paths::bound_database(entry);
+            let bound = crate::database::organisation_paths::entry_database(entry);
             if let Some(path) = &bound {
                 libraries
                     .entry(path.clone())

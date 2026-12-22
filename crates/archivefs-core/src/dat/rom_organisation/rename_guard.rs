@@ -601,7 +601,7 @@ pub const RETROARCH_RECHECK: std::time::Duration = std::time::Duration::from_sec
 pub fn first_save_gate(
     locations: RetroArchSaveLocations,
     save_sources: BTreeSet<String>,
-) -> Box<dyn FnMut(&crate::dat::rename_apply::model::TransactionEntry) -> Option<String>> {
+) -> crate::dat::rename_apply::executor::HoldBackGate {
     first_save_gate_with(
         locations,
         save_sources,
@@ -618,13 +618,16 @@ pub fn first_save_gate(
     )
 }
 
+/// One look at RetroArch: whether it runs, and the files it has open.
+pub type RetroArchScan = Box<dyn FnMut() -> (bool, Vec<PathBuf>)>;
+
 /// [`first_save_gate`] with its scan and interval given (tests).
 pub fn first_save_gate_with(
     mut locations: RetroArchSaveLocations,
     save_sources: BTreeSet<String>,
     interval: std::time::Duration,
-    mut scan: Box<dyn FnMut() -> (bool, Vec<PathBuf>)>,
-) -> Box<dyn FnMut(&crate::dat::rename_apply::model::TransactionEntry) -> Option<String>> {
+    mut scan: RetroArchScan,
+) -> crate::dat::rename_apply::executor::HoldBackGate {
     let mut read_at = std::time::Instant::now();
     Box::new(move |entry| {
         if read_at.elapsed() >= interval {
