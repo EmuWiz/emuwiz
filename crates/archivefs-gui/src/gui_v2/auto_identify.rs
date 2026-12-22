@@ -938,13 +938,13 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
     lines.into_iter().map(|(_, line)| line).take(12).collect()
 }
 
-/// True when `error` is only "there is no library database" and nothing
-/// suggests a library ever existed: a profile that has not scanned yet. Any
-/// other error, or a library that may have gone missing, stays an error.
 /// What is said while the profile has not scanned a game folder.
 pub(super) const NOTHING_SCANNED_SUMMARY: &str =
     "Nothing is scanned yet. This starts by itself once you add a game folder and scan it.";
 
+/// True when `error` is only "there is no library database" and nothing
+/// suggests a library ever existed: a profile that has not scanned yet. Any
+/// other error, or a library that may have gone missing, stays an error.
 fn is_never_scanned(error: &str) -> bool {
     archivefs_core::default_database_path().is_ok_and(|path| never_scanned_at(error, &path))
 }

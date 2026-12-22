@@ -748,8 +748,10 @@ fn a_profile_that_has_not_scanned_is_not_a_problem_but_a_lost_library_is() {
 #[test]
 fn nothing_scanned_goes_away_once_a_count_or_a_pass_succeeds() {
     let now = Instant::now();
-    let mut state = State::default();
-    state.nothing_scanned = true;
+    let mut state = State {
+        nothing_scanned: true,
+        ..State::default()
+    };
     assert!(state.status_line().starts_with("Nothing is scanned yet"));
     state.start_counts(|_| Ok(CollectionCounts::default()));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -760,8 +762,10 @@ fn nothing_scanned_goes_away_once_a_count_or_a_pass_succeeds() {
     }
     assert!(!state.status_line().starts_with("Nothing is scanned yet"));
 
-    let mut pass = State::default();
-    pass.nothing_scanned = true;
+    let mut pass = State {
+        nothing_scanned: true,
+        ..State::default()
+    };
     pass.finish(now, Ok(AutoPassReport::default()));
     assert!(!pass.nothing_scanned);
     assert!(!pass.status_line().starts_with("Nothing is scanned yet"));
