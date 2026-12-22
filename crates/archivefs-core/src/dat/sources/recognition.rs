@@ -535,7 +535,8 @@ pub fn apply_safe_matches(
         }
         // Recomputed from the checked record, including a fresh look at the
         // file's size and modification time.
-        if safe_match(checked_entry).as_ref() != Some(item) {
+        let state = recognition_state(checked_entry);
+        if safe_match(checked_entry, &state).as_ref() != Some(item) {
             return Err(stale("changed after it was checked"));
         }
     }
