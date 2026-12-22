@@ -791,6 +791,11 @@ impl NativeWorkflows {
         self.app.source_action_available()
     }
 
+    /// A game or library work is running: scheduled maintenance waits.
+    pub(super) fn maintenance_hold_off(&self) -> bool {
+        self.launch_active() || !self.app.database_writers_idle()
+    }
+
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
         self.show_save_choice(context);
         self.show_disc_choice(context);

@@ -621,7 +621,10 @@ pub fn install_managed_appimage(
     let spec = emulator_download_spec(&plan.emulator_id).ok_or_else(|| {
         ManagedInstallError::Unsupported("unknown emulator download specification".into())
     })?;
-    if plan.distribution != EmulatorDistribution::GithubAppImage || plan.expected_sha256.is_none() {
+    if plan.distribution != EmulatorDistribution::GithubAppImage
+        || crate::emulator_download::is_link_only(&plan.emulator_id)
+        || plan.expected_sha256.is_none()
+    {
         return Err(ManagedInstallError::Verification(
             "managed installation requires an official AppImage and published SHA-256".into(),
         ));
