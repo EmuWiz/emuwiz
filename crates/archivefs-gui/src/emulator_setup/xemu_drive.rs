@@ -394,10 +394,10 @@ mod tests {
         state.xemu_drive.changed.clone().unwrap_or_default()
     }
 
-    /// Moving Play from the Flatpak (chosen, or the default with nothing
-    /// chosen and no program setting) to xemu-kvm says honestly that the
-    /// saves are on the other drive, naming both, never "stay where they
-    /// were". Also when the drive was not noted first: the program setting
+    /// Moving Play to xemu-kvm names the drive Play really used before: a
+    /// chosen Flatpak's drive, named beside the new one (never "stay where
+    /// they were"); with nothing chosen, whichever xemu Play itself picked
+    /// then. Also when the drive was not noted first: the program setting
     /// alone is read then, never the choice that is already the new one.
     #[test]
     fn moving_play_to_xemu_kvm_names_the_flatpak_drive_as_before() {
@@ -410,10 +410,25 @@ mod tests {
             xbox.flatpak_drive.display(),
             xbox.kvm_drive.display()
         );
-        for (earlier, note) in [(None, true), (Some(flatpak), true), (None, false)] {
-            let said = choose_kvm(&xbox, earlier.clone(), note);
-            assert!(said.starts_with(&honest), "{earlier:?} {note}: {said}");
-            assert!(!said.contains("stay where they were"), "{said}");
+        // A chosen Flatpak: the drive before is the Flatpak's, named as such.
+        let said = choose_kvm(&xbox, Some(flatpak), true);
+        assert!(said.starts_with(&honest), "flatpak chosen: {said}");
+        assert!(!said.contains("stay where they were"), "{said}");
+        // Nothing chosen and no program setting: the drive before is the one
+        // Play itself used then (here xemu-kvm in ~/Applications, found as
+        // the ordinary copy), noted first or read from the program setting.
+        set_in_memory_for_test("xemu", None);
+        let mut state = EmulatorReadinessState::default();
+        state.xemu_drive.test_roots = Some(xbox.roots.clone());
+        let used_before = state.read_xemu().ok().and_then(|(_, drive)| drive);
+        assert!(
+            used_before.is_some(),
+            "Play uses an xemu with nothing chosen"
+        );
+        let expected = what_changed(used_before.as_deref(), Some(&xbox.kvm_drive));
+        for note in [true, false] {
+            let said = choose_kvm(&xbox, None, note);
+            assert_eq!(said, expected, "nothing chosen, noted {note}");
         }
     }
 }
