@@ -181,8 +181,15 @@ impl CodeApply {
         self.step = Step::Checking(self.spawn(ctx, move |source, root| {
             let opened = open_game(&entry, &file)?;
             let files = (opened.path(), opened.played_as());
-            code_export::plan(&entry, files, &plays_in(), enable, root)
-                .map(|plan| (plan, source.applies_on_load))
+            let plan = code_export::plan(&entry, files, &plays_in(), enable, root)?;
+            let stem = entry
+                .launch
+                .as_ref()
+                .map(|l| l.core.trim_end_matches("_libretro"));
+            if let Some((_, core)) = source.cores.iter().find(|(s, _)| Some(s.as_str()) == stem) {
+                (source.reads_folder)(core, plan.core_folder)?;
+            }
+            Ok((plan, source.applies_on_load))
         }));
     }
 
@@ -586,6 +593,8 @@ mod tests {
                 target_root: Ok(root),
                 idle: |_| Ok(()),
                 applies_on_load: Some(true),
+                cores: vec![("genesis_plus_gx".into(), "/c/genesis_plus_gx.so".into())],
+                reads_folder: |_, _| Ok(()),
             }),
             ..Default::default()
         };
@@ -645,6 +654,31 @@ mod tests {
         assert!(!file.exists(), "Undo takes the new file away again");
         let texts = draw(&entry, &mut code, None);
         assert!(texts.iter().any(|t| t.contains("Undone")), "{texts:?}");
+    }
+
+    /// Some packages install one core under another's file name.
+    #[test]
+    fn a_core_that_reads_another_folder_gets_no_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        code.test_source.as_mut().unwrap().reads_folder = |core, folder| {
+            assert_eq!(core, Path::new("/c/genesis_plus_gx.so"));
+            Err(format!("really the PicoDrive core, not {folder}"))
+        };
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        code.start_pressed(&egui::Context::default(), || PlaysIn::NotKnown);
+        wait(&mut code);
+        let texts = draw(&entry, &mut code, None);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("really the PicoDrive core, not Genesis Plus GX")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Yes, add it"), "{texts:?}");
+        assert!(!file.exists());
     }
 
     #[test]
