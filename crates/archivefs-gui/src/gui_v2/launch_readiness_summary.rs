@@ -2517,8 +2517,11 @@ pub(crate) fn show_compact(
     } else {
         (width - gap * (slots - 1) as f32) / slots as f32
     };
-    // Equal height also leaves room for a two-line action label.
-    let action_size = [slot, 64.0];
+    // Equal height also leaves room for a two-line action label. Stacked in
+    // a narrow panel, three buttons of 64 points push Play and Cancel out of
+    // view, so each is 48 (still two lines).
+    let action_height = if stacked { 48.0 } else { 64.0 };
+    let action_size = [slot, action_height];
     let fix_button = |ui: &mut egui::Ui, primary: bool| {
         let fix = view.fix?;
         let mut button = egui::Button::new(egui::RichText::new(action_label(fix)).strong()).wrap();
@@ -2531,7 +2534,7 @@ pub(crate) fn show_compact(
             .then_some(CompactChoice::Action(fix))
     };
     let trailing_button = |ui: &mut egui::Ui, label: &str, width: f32| {
-        ui.add_sized([width, 64.0], egui::Button::new(label).wrap())
+        ui.add_sized([width, action_height], egui::Button::new(label).wrap())
             .clicked()
             .then_some(CompactChoice::Trailing)
     };
