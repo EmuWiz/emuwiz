@@ -342,8 +342,8 @@ fn a_package_above_the_limit_says_so_in_words_with_both_numbers() {
     };
     assert_eq!(
         message,
-        "This WHDLoad game cannot be started: the package holds 4,097 files, and the most \
-         EmuWiz can open is 4,096"
+        "This WHDLoad game cannot be started: the package holds 4,097 files \
+         and folders, and the most EmuWiz can open is 4,096"
     );
 }
 

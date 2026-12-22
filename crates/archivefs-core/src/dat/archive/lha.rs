@@ -546,7 +546,7 @@ impl std::fmt::Display for LhaError {
             ),
             Self::TooManyMembers { found, allowed } => write!(
                 formatter,
-                "the package holds {} files, and the most EmuWiz can open is {}",
+                "the package holds {} files and folders, and the most EmuWiz can open is {}",
                 with_commas(*found),
                 with_commas(*allowed)
             ),
