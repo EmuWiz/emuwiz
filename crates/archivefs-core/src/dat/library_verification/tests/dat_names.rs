@@ -148,6 +148,36 @@ fn the_rule_refuses_ambiguity_disagreement_and_missing_names() {
             ("Game (USA).gba", "Game (USA)", "a")
         );
     }
+    // A plain name whose check is out of date names nothing: only the
+    // numbered one is known to be right now.
+    let mut old = ok.clone();
+    old.status = Status::CatalogueChanged;
+    for rows in [[old.clone(), numbered.clone()], [numbered.clone(), old]] {
+        assert!(matches!(
+            decide_verified_dat_name(&rows),
+            V::Usable { game_name, .. } if game_name == "z002 - Game (USA)"
+        ));
+    }
+    // One file name, but one list numbers the game: a ZIP is named after the
+    // game, and gets the plain name in either order.
+    let mut zipped = numbered.clone();
+    zipped.canonical_rom_name = ok.canonical_rom_name.clone();
+    zipped.through_archive_member = true;
+    for rows in [[ok.clone(), zipped.clone()], [zipped, ok.clone()]] {
+        let V::Usable {
+            game_name,
+            dat_source_id,
+            through_archive_member,
+            ..
+        } = decide_verified_dat_name(&rows)
+        else {
+            panic!("the plain name is usable");
+        };
+        assert_eq!(
+            (&*game_name, &*dat_source_id, through_archive_member),
+            ("Game (USA)", "a", true)
+        );
+    }
     // Two numbers and no plain name: nothing to choose by.
     let twenty = row(
         "a",
@@ -440,7 +470,9 @@ fn name_on_disk(f: &Fixture) -> String {
 /// catalogue configured, saved check fresh), and the same name.
 #[test]
 fn the_verified_name_and_the_rename_candidates_agree_in_every_state() {
-    use crate::dat::rom_organisation::name_sources::catalogue_candidates;
+    use crate::dat::rom_organisation::name_sources::{
+        NameSource, RuleGame, catalogue_candidates, preview_by_rule,
+    };
     fn both(
         f: &Fixture,
         configured: &std::collections::HashMap<
@@ -463,6 +495,49 @@ fn the_verified_name_and_the_rename_candidates_agree_in_every_state() {
         matches!(&verified, VerifiedDatName::Usable { game_name, .. } if stems == [game_name.clone()]),
         "{verified:?} {stems:?}"
     );
+    // A second list that puts a release number before the name.
+    for (id, title) in [
+        ("a-numbered", "z002 - Synthetic"),
+        ("z-numbered", "2921 - Synthetic"),
+    ] {
+        let f = verified_fixture();
+        let mut configured = f.configured();
+        let mut second = configured["synthetic"].clone();
+        second.source_id = id.into();
+        configured.insert(id.into(), second);
+        let mut db = Database::open_or_create(&f.db).unwrap();
+        let mut row = db
+            .library_dat_identity_for_item(1, "synthetic")
+            .unwrap()
+            .unwrap();
+        row.source.source_id = id.into();
+        row.canonical.canonical_dat_name = Some(title.into());
+        row.canonical.canonical_rom_name = Some(format!("{title}.tap"));
+        db.persist_library_dat_identity(1, &row).unwrap();
+        let (verified, stems) = both(&f, &configured);
+        assert_eq!(stems.len(), 2, "{stems:?}");
+        let VerifiedDatName::Usable { game_name, .. } = verified else {
+            panic!("{verified:?}");
+        };
+        assert_eq!(game_name, "Synthetic");
+        // Rename by rule offers that name too, without asking which.
+        let rows = preview_by_rule(
+            &db,
+            &[RuleGame {
+                path: f.root.join("a.tap"),
+                title: "a".into(),
+                platform: "ZX Spectrum".into(),
+            }],
+            &NameSource::Catalogue,
+            &Default::default(),
+            &configured,
+            0,
+            &Default::default(),
+            false,
+        );
+        assert_eq!(rows[0].proposed.as_ref().unwrap().stem, "Synthetic");
+        assert_eq!(rows[0].candidates.len(), 2, "both can still be chosen");
+    }
     // Catalogue no longer configured: neither offers a name.
     let (verified, stems) = both(&f, &Default::default());
     assert!(
