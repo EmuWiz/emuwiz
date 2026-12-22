@@ -3445,7 +3445,11 @@ fn warnings_have_a_plain_summary_with_parser_details_on_demand() {
 
     let mut ui_state = DatSourcesPageUi::default();
     let output = render(&view, &mut ui_state);
-    assert!(rendered_text_contains(&output, "Valid, with warnings"));
+    // No system is set, so it is not in use; the warning still shows.
+    assert!(rendered_text_contains(
+        &output,
+        "Readable with warnings, not used yet"
+    ));
     assert!(rendered_text_contains(&output, "2 catalogue issues found"));
     assert!(rendered_text_contains(
         &output,
@@ -3585,7 +3589,11 @@ fn a_real_warning_shows_valid_with_warnings() {
 
     let mut ui_state = DatSourcesPageUi::default();
     let output = render_with_details(&view, &mut ui_state);
-    assert!(rendered_text_contains(&output, "Valid, with warnings"));
+    // No system is set, so it is not in use; the warning still shows.
+    assert!(rendered_text_contains(
+        &output,
+        "Readable with warnings, not used yet"
+    ));
     assert!(rendered_text_contains(
         &output,
         "1 warning type, 1 occurrence"
@@ -3641,7 +3649,11 @@ fn mixed_warning_and_notes_shows_valid_with_warnings() {
 
     let mut ui_state = DatSourcesPageUi::default();
     let output = render_with_details(&view, &mut ui_state);
-    assert!(rendered_text_contains(&output, "Valid, with warnings"));
+    // No system is set, so it is not in use; the warning still shows.
+    assert!(rendered_text_contains(
+        &output,
+        "Readable with warnings, not used yet"
+    ));
     assert!(rendered_text_contains(
         &output,
         "1 warning type, 1 occurrence"

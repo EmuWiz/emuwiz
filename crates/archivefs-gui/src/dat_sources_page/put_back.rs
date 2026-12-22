@@ -39,7 +39,7 @@ fn same_file(entry: &DatSourceEntry) -> bool {
 fn restore(registry: &mut DatSourceRegistry, before: &DatSourceEntry) -> Result<(), String> {
     let Some(entry) = registry.get_mut(&before.id) else {
         return registry
-            .add(before.clone())
+            .put_back(before.clone())
             .map_err(|error| error.to_string());
     };
     entry.display_name = before.display_name.clone();

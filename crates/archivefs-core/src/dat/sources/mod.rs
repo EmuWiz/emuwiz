@@ -803,6 +803,24 @@ impl DatSourceRegistry {
     /// is reported while the user is still looking at the dialog that produced
     /// it.
     pub fn add(&mut self, entry: DatSourceEntry) -> Result<(), DatRegistryError> {
+        self.check_new(&entry)?;
+        validate_dat_path(&entry.path, entry.kind)
+            .map_err(|refusal| DatRegistryError::Path { refusal })?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Puts back an entry that was in this list before. Its file may be away
+    /// now (an unplugged drive, a deleted folder): the entry was accepted when
+    /// it was added, and comes back as it was.
+    pub fn put_back(&mut self, entry: DatSourceEntry) -> Result<(), DatRegistryError> {
+        self.check_new(&entry)?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Refuses an ID, a name or a path this list cannot take.
+    fn check_new(&self, entry: &DatSourceEntry) -> Result<(), DatRegistryError> {
         validate_source_id(&entry.id).map_err(|reason| DatRegistryError::InvalidId {
             id: entry.id.clone(),
             reason,
@@ -824,9 +842,6 @@ impl DatSourceRegistry {
                 path: entry.path.clone(),
             });
         }
-        validate_dat_path(&entry.path, entry.kind)
-            .map_err(|refusal| DatRegistryError::Path { refusal })?;
-        self.entries.push(entry);
         Ok(())
     }
 

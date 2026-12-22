@@ -13923,7 +13923,13 @@ fn show_mame_replacement_candidate(
 
 /// For a readable catalogue no system uses: "Valid" would read as finished,
 /// and no game is checked against it.
-pub(crate) const NOT_USED_YET: &str = "Readable, not used yet";
+pub(crate) fn not_used_yet_label(state: DatHealthState) -> &'static str {
+    if state == DatHealthState::ValidWithWarnings {
+        "Readable with warnings, not used yet"
+    } else {
+        "Readable, not used yet"
+    }
+}
 
 /// For a list the game check cannot use whatever system it is given.
 const NO_CHECKSUMS: &str =
@@ -13931,7 +13937,7 @@ const NO_CHECKSUMS: &str =
 
 fn health_label(row: &DatSourceRowView) -> String {
     if row.readable_but_unused() {
-        return NOT_USED_YET.to_string();
+        return not_used_yet_label(row.health_state).to_string();
     }
     if row.health_stale {
         format!("{} (out of date)", row.health_state.label())
