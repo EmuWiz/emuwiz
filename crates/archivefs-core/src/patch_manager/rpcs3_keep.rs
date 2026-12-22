@@ -56,7 +56,7 @@ pub enum KeepClass {
 pub fn keep_class(address: u32, width: u8) -> KeepClass {
     let end = address.checked_add(u32::from(width));
     if matches!(width, 1 | 2 | 4)
-        && address % u32::from(width) == 0
+        && address.is_multiple_of(u32::from(width))
         && IMAGE.contains(&address)
         && end.is_some_and(|e| e <= IMAGE.end)
     {
@@ -255,8 +255,8 @@ pub fn plan_keep(
         return Err(KeepError::SessionOnly);
     }
     let mut operations = Vec::new();
-    match ours {
-        Some(bytes) => {
+    if let Some(bytes) = ours {
+        {
             // Only a file EmuWiz wrote and nobody changed is added to.
             let known = previous.is_some_and(|p| p.patch_sha256 == digest(bytes));
             if !known {
@@ -283,7 +283,6 @@ pub fn plan_keep(
             };
             operations = existing.operations.clone();
         }
-        None => {}
     }
     let op = operation(cheat)?;
     // Replacing a cheat at the same address keeps one value per address.

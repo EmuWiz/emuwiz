@@ -251,8 +251,10 @@ pub fn start_for_player(
     let has_saves = emulator.save_choices().contains(&SaveChoice::PlayersCopies);
     let mut emulator = emulator;
     emulator.keep_config = Some(config.clone());
-    let mut waits = Waits::default();
-    waits.connect = START_WAIT;
+    let waits = Waits {
+        connect: START_WAIT,
+        ..Waits::default()
+    };
     StandaloneRun::start(
         emulator,
         StandaloneArgs {

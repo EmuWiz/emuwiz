@@ -718,16 +718,15 @@ fn ps3_before(
     }
     ui.strong("Start from");
     let mut fresh = ps3.fresh || !ps3.has_saves;
-    if ps3.has_saves {
-        if ui
+    if ps3.has_saves
+        && (ui
             .radio_value(&mut fresh, false, "Copies of my saves of this game")
             .clicked()
             || ui
                 .radio_value(&mut fresh, true, "A fresh game (no saves)")
-                .clicked()
-        {
-            click(Action::SetFresh(fresh));
-        }
+                .clicked())
+    {
+        click(Action::SetFresh(fresh));
     }
     ui.label(ps3.saves_line());
     ui.strong(super::ps3::SESSION_ONLY);
