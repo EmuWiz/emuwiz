@@ -403,6 +403,9 @@ impl State {
     /// nothing is read. `None` until the page has looked for saves and
     /// matched them to the library in this session (then say "open Saves
     /// first", never "no saves"), or while it is looking again.
+    // Mr Wizzy's "Where are my saves?" calls it; that lands in WIZZY's own
+    // PR, which removes this.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn where_are_saves(
         &self,
         game_id: i64,
