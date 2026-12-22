@@ -403,22 +403,36 @@ impl DownloadedDisks {
         Some(Self::of(&list.dat.games))
     }
 
+    /// A file whose name counts the disks stands for the one it says; any
+    /// other only when its name leaves no doubt that it is the whole game.
     fn of(games: &[super::model::DatGameEntry]) -> Self {
+        let mut marked = games.to_vec();
+        super::entry_parts::mark(&mut marked, DatEcosystem::Tosec);
+        let whole = super::entry_parts::whole_by_name(games);
+        let counted = |name: &str| {
+            let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+            disk_of(stem).is_some_and(|(game, _)| game.of > 1)
+        };
         let mut times: BTreeMap<&str, usize> = BTreeMap::new();
         for rom in games.iter().flat_map(|game| &game.roms) {
             *times.entry(&rom.name).or_default() += 1;
         }
-        let alone = games.iter().filter_map(|game| match &game.roms[..] {
-            [rom]
-                if !game.unsupported_structure
-                    && game.disks.is_empty()
-                    && game.parts.is_empty()
-                    && times[rom.name.as_str()] == 1 =>
-            {
-                Some(rom.name.clone())
-            }
-            _ => None,
-        });
+        let alone = games
+            .iter()
+            .enumerate()
+            .filter_map(|(at, game)| match &game.roms[..] {
+                [rom]
+                    if !game.unsupported_structure
+                        && game.disks.is_empty()
+                        && game.parts.is_empty()
+                        && times[rom.name.as_str()] == 1
+                        && (counted(&rom.name)
+                            || (whole[at] && !marked[at].unsupported_structure)) =>
+                {
+                    Some(rom.name.clone())
+                }
+                _ => None,
+            });
         Self(alone.collect())
     }
 }
@@ -426,11 +440,12 @@ impl DownloadedDisks {
 /// What an archive with X68000 disks is according to a TOSEC catalogue, and
 /// the member that stands for it. TOSEC lists every disk as an entry of its
 /// own, so the disks are counted here. `None`: nothing can be said, or the
-/// archive holds several whole games.
+/// archive holds several whole games. No verdict: every file matches exactly,
+/// but nothing confirms that this is the whole game.
 pub(crate) fn judge_archive<'a>(
     outcome: &DatAuditOutcome,
     archive: &'a DatArchiveAudit,
-) -> Option<(&'a DatArchiveMemberAudit, AuditVerdict)> {
+) -> Option<(&'a DatArchiveMemberAudit, Option<AuditVerdict>)> {
     if !is_x68000(outcome.platform.as_deref())
         || (outcome.catalogue_ecosystem != Some(DatEcosystem::Tosec)
             && outcome.downloaded_disks.is_none())
@@ -492,7 +507,7 @@ pub(crate) fn judge_archive<'a>(
             }
             (ArchiveMemberStatus::HashComplete, Some(AuditVerdict::Ambiguous { detail })) => {
                 let detail = format!("{name}: {detail}");
-                return Some((member, AuditVerdict::Ambiguous { detail }));
+                return Some((member, Some(AuditVerdict::Ambiguous { detail })));
             }
             (
                 ArchiveMemberStatus::HashComplete,
@@ -538,7 +553,14 @@ pub(crate) fn judge_archive<'a>(
             },
             verdict => verdict,
         };
-        return Some((member, verdict));
+        return Some((member, Some(verdict)));
+    }
+    if outcome.downloaded_disks.is_some()
+        && unlisted.is_empty()
+        && likely.is_empty()
+        && games.iter().all(whole)
+    {
+        return Some((member, None));
     }
     let mut parts: Vec<String> = games
         .iter()
@@ -571,7 +593,7 @@ pub(crate) fn judge_archive<'a>(
         parts.push(format!("not in this catalogue: {}", unlisted.join(", ")));
     }
     let detail = format!("{PARTLY}{}.", parts.join("; "));
-    Some((member, AuditVerdict::Ambiguous { detail }))
+    Some((member, Some(AuditVerdict::Ambiguous { detail })))
 }
 
 #[cfg(test)]

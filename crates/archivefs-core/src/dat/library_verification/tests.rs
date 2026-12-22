@@ -2296,12 +2296,8 @@ fn an_entry_of_the_downloaded_list_with_more_than_its_disk_is_not_whole() {
     ] {
         let list = format!("{}{more}", list.strip_suffix(")\n").unwrap());
         let t = Fixture::downloaded_list(&list).check_disks(&[("Game.hdm", &disk)]);
-        assert_eq!(
-            (t.verified, t.ambiguous),
-            (0, 1),
-            "{more}: {:?}",
-            t.unchecked
-        );
+        assert_eq!((t.verified, t.unchecked.len()), (0, 1), "{more}");
+        assert_eq!(t.unchecked[0].reason, EXACT_NOT_WHOLE, "{more}");
     }
 }
 
@@ -2589,6 +2585,36 @@ fn exact_files_that_may_not_be_the_whole_game_are_said_to_be_that() {
 }
 
 #[test]
+fn a_file_the_downloaded_list_does_not_name_as_whole_is_never_verified() {
+    let dim = [&crate::dat::dim_contents::header()[..], &raw_disk(3)].concat();
+    let state = |rows: &[(&str, &str, &[u8])]| {
+        let list = libretro_list(rows);
+        let member = [(rows[0].1, dim.as_slice())];
+        both_ways(|| Fixture::downloaded_list(&list), X68000, &member)
+    };
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    // Checked the same way, an ordinary game of one disk is verified.
+    let whole = ("Game", "Game (1990)(Maker).dim", &one[..]);
+    assert_eq!(state(&[whole]), [VERIFIED; 2]);
+    for file in [
+        "Game (1990)(Maker)(JP)(Disk A).hfe",
+        "Game[X68000](1of2)83.1.raw",
+        "Game (1990)(Maker)[city data 2].dim",
+        "Game (1990)(Maker)[map data].dim",
+        "Game (1990)(Maker)(Something nobody foresaw).dim",
+        "Game Part 2 (1990)(Maker).dim",
+        "ZZZ-UNK-A.dim",
+    ] {
+        for state in state(&[("Game", file, &one)]) {
+            assert_ne!(state, VERIFIED, "{file}");
+        }
+    }
+    // Nor the game such a file belongs to.
+    let states = state(&[whole, ("Game", "Game (1990)(Maker)[map data].dim", &two)]);
+    assert!(states.iter().all(|state| state != VERIFIED), "{states:?}");
+}
+
+#[test]
 fn parts_that_only_show_beside_each_other_are_never_verified() {
     let (one, two) = (raw_disk(3), raw_disk(4));
     let list = libretro_list(&[
@@ -2604,10 +2630,23 @@ fn parts_that_only_show_beside_each_other_are_never_verified() {
 fn one_track_is_never_verified_as_the_whole_disc() {
     let track = body(2352 * 20, 7);
     for file in ["Disc Game (USA) (Track 02).bin", "Disc Game (USA).bin"] {
-        let list = list_for("Sega - Dreamcast", &[("Disc Game (USA)", file, &track)]);
-        for state in both_ways(|| Fixture::own_list(&list), "Dreamcast", &[(file, &track)]) {
+        // The same list does verify a game it has whole.
+        let (image, disc) = ("Other Game (USA).cdi", body(4096, 9));
+        let list = list_for(
+            "Sega - Dreamcast",
+            &[
+                ("Disc Game (USA)", file, &track),
+                ("Other Game (USA)", image, &disc),
+            ],
+        );
+        let make = || Fixture::own_list(&list);
+        for state in both_ways(make, "Dreamcast", &[(file, &track)]) {
             assert_ne!(state, VERIFIED, "{file}");
         }
+        assert_eq!(
+            both_ways(make, "Dreamcast", &[(image, &disc)]),
+            [VERIFIED; 2]
+        );
     }
 }
 

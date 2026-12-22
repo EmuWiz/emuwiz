@@ -394,7 +394,11 @@ fn project_archive_members_onto_parents(
         let archive = narrowed.as_ref().unwrap_or(archive);
         // TOSEC lists every disk of an X68000 game as an entry of its own;
         // the whole archive is judged, also when it is only partly there.
-        let judged = super::dim_contents::judge_archive(outcome, archive);
+        let judged = match super::dim_contents::judge_archive(outcome, archive) {
+            Some((_, None)) => continue,
+            Some((member, Some(verdict))) => Some((member, verdict)),
+            None => None,
+        };
         let Some(member) = judged
             .as_ref()
             .map(|(member, _)| *member)

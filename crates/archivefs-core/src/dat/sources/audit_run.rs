@@ -2042,6 +2042,8 @@ struct LoadedCombinedCatalogue {
     /// evidence path.  This is only a performance gate; every positive match
     /// is still cryptographically checked by `merge_combined_evidence`.
     may_match_lha_slave: bool,
+    /// `(game, file)` of entries that cannot stand for a whole game.
+    not_whole: std::collections::HashSet<(String, String)>,
 }
 
 fn load_combined_catalogue(
@@ -2101,6 +2103,15 @@ fn load_combined_catalogue(
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("slave"))
     });
+    let not_whole = parsed
+        .games
+        .iter()
+        .filter(|game| game.unsupported_structure)
+        .flat_map(|game| {
+            let files = game.roms.iter();
+            files.map(|rom| (game.name.clone(), rom.name.clone()))
+        })
+        .collect();
     Ok(LoadedCombinedCatalogue {
         source: source.clone(),
         entries: parsed.source.entry_count,
@@ -2111,6 +2122,7 @@ fn load_combined_catalogue(
         index: DatIndex::build(&parsed),
         names,
         may_match_lha_slave,
+        not_whole,
     })
 }
 
@@ -2557,7 +2569,18 @@ fn audit_combined_archives(
             members,
             combined_identity: None,
         };
-        archive.combined_identity = combined_archive_identity(&archive);
+        // One file is the whole game only where a catalogue that lists it says
+        // so. (A WHDLoad package is known by its slave, never by a disk.)
+        archive.combined_identity = combined_archive_identity(&archive).filter(|identity| {
+            archive.format == "lha"
+                || identity.evidence_sources.iter().any(|source| {
+                    let entry = (source.game_name.clone(), source.rom_name.clone());
+                    catalogues.iter().any(|catalogue| {
+                        catalogue.source.source_id == source.source_id
+                            && !catalogue.not_whole.contains(&entry)
+                    })
+                })
+        });
         archives.push(archive);
     }
     Ok((archives, bytes_hashed))

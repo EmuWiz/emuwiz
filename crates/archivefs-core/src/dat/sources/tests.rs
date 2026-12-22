@@ -3822,6 +3822,70 @@ fn combined_audit_zip_member_identity_and_rename_are_unaffected_by_rar_support()
     );
 }
 
+/// A catalogue entry for one disk of several is no name for the archive,
+/// unless another catalogue lists the same file as the whole game.
+#[test]
+fn combined_audit_proposes_no_name_for_one_part_of_a_game() {
+    use crate::dat::rename_plan::{RenamePlanContext, build_rename_plan};
+    use std::io::Write;
+
+    let dir = temp();
+    let sha1 = "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3";
+    let list = |file: &str, name: &str| {
+        write(
+            dir.path(),
+            file,
+            &format!(
+                "clrmamepro (\n\tname \"Test\"\n)\n\ngame (\n\tname \"{name}\"\n\trom ( name \"{name}.rom\" size 4 sha1 {sha1} )\n)\n"
+            ),
+        )
+    };
+    let part = list("part.dat", "Game (Disk 1 of 2)");
+    let whole = list("whole.dat", "Game (World)");
+    let xml = write(
+        dir.path(),
+        "xml.dat",
+        &format!(
+            r#"<datafile><header><name>Test</name></header><game name="Game (Disk 1 of 2)"><rom name="Game (Disk 1 of 2).rom" size="4" sha1="{sha1}"/></game></datafile>"#
+        ),
+    );
+    let roms = dir.path().join("roms");
+    std::fs::create_dir(&roms).unwrap();
+    let mut writer =
+        zip::ZipWriter::new(std::fs::File::create(roms.join("random-name.zip")).unwrap());
+    writer
+        .start_file("game.rom", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"test").unwrap();
+    writer.finish().unwrap();
+
+    let proposed = |sources: Vec<CombinedDatAuditSource>| {
+        let request = CombinedDatAuditRequest {
+            sources,
+            scan_root: roms.clone(),
+            limits: DatLimits::default(),
+        };
+        let outcome = run_combined_dat_audit(&request).unwrap();
+        let context = RenamePlanContext { generation: 1 };
+        let plan = build_rename_plan(&outcome, &context, &no_cancel()).unwrap();
+        assert_eq!(plan.proposals.len(), 1);
+        let proposal = &plan.proposals[0];
+        assert_eq!(proposal.actionable, proposal.proposed_basename.is_some());
+        (
+            proposal.proposed_basename.clone(),
+            proposal.blockers.clone(),
+        )
+    };
+    let (name, _) = proposed(vec![combined_source("whole", whole)]);
+    assert_eq!(name.as_deref(), Some("Game (World).zip"));
+    let (name, why) = proposed(vec![combined_source("part", part.clone())]);
+    assert_eq!(name, None);
+    assert!(why[0].contains("whole game"), "{why:?}");
+    let both = vec![combined_source("part", part), combined_source("xml", xml)];
+    let (name, _) = proposed(both);
+    assert_eq!(name.as_deref(), Some("Game (Disk 1 of 2).zip"));
+}
+
 // ---------------------------------------------------------------------------
 // Arcade DAT catalogue revision provenance
 // ---------------------------------------------------------------------------

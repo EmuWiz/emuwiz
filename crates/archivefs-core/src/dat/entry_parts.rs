@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::model::DatGameEntry;
+use super::model::{DatEcosystem, DatGameEntry};
 
 /// Words for a part of a game, when a number or letter follows them.
 const PARTS: [&str; 14] = [
@@ -87,9 +87,14 @@ const DISC_PIECES: [&str; 7] = ["sub", "mdf", "wav", "ape", "flac", "ogg", "mp3"
 const LARGEST_CARTRIDGE: u64 = 32 << 20;
 
 /// Marks every entry of one catalogue that cannot stand for a whole game.
-pub(crate) fn mark(games: &mut [DatGameEntry]) {
-    for game in games.iter_mut() {
-        game.unsupported_structure |= is_part(game);
+pub(crate) fn mark(games: &mut [DatGameEntry], ecosystem: DatEcosystem) {
+    // The chips of an arcade machine are no tracks of a disc.
+    let discs = !matches!(ecosystem, DatEcosystem::MAMEArcade | DatEcosystem::FBNeo);
+    let whole = whole_by_name(games);
+    for (game, whole) in games.iter_mut().zip(whole) {
+        // Only X68000 lists have DIM images, all named the TOSEC way.
+        let dim = matches!(&game.roms[..], [rom] if rom.name.to_lowercase().ends_with(".dim"));
+        game.unsupported_structure |= is_part(game, discs) || (dim && !whole);
     }
     // Parts that only show next to each other: `[city data 1]`, `[city data 2]`.
     let mut names: HashMap<String, HashSet<String>> = HashMap::new();
@@ -108,8 +113,93 @@ pub(crate) fn mark(games: &mut [DatGameEntry]) {
     }
 }
 
+/// For each entry, whether its one file is by its TOSEC name a game of its own:
+/// after `Title (year)(publisher)` come only marks known to say nothing about
+/// a part, and no other entry of that release has anything else there. What is
+/// not known is not harmless, so an unforeseen name is never a whole game.
+pub(crate) fn whole_by_name(games: &[DatGameEntry]) -> Vec<bool> {
+    let releases: Vec<Option<(String, bool)>> = games
+        .iter()
+        .map(|game| {
+            let [rom] = &game.roms[..] else { return None };
+            let (stem, _) = rom.name.rsplit_once('.')?;
+            let (release, rest) = release(stem)?;
+            Some((release, is_harmless(rest)))
+        })
+        .collect();
+    let in_parts: HashSet<&str> = releases
+        .iter()
+        .flatten()
+        .filter(|(_, harmless)| !harmless)
+        .map(|(release, _)| release.as_str())
+        .collect();
+    releases
+        .iter()
+        .map(|found| {
+            found
+                .as_ref()
+                .is_some_and(|(release, _)| !in_parts.contains(release.as_str()))
+        })
+        .collect()
+}
+
+/// `Title (year)(publisher)` in lower case, and what follows it.
+fn release(stem: &str) -> Option<(String, &str)> {
+    let year = |text: &str| {
+        let mut groups = text.split('-');
+        let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit() || b == b'x');
+        groups.next().is_some_and(|year| {
+            year.len() == 4 && (year.starts_with("19") || year.starts_with("20")) && digits(year)
+        }) && groups.all(|group| group.len() == 2 && digits(group))
+    };
+    stem.match_indices('(').find_map(|(at, _)| {
+        let (text, rest) = stem[at + 1..].split_once(')')?;
+        let (_, rest) = rest.strip_prefix('(')?.split_once(')')?;
+        let title = stem[..stem.len() - rest.len()].to_lowercase();
+        (at > 0 && year(text)).then_some((title, rest))
+    })
+}
+
+/// Whether `rest` of a TOSEC name has only its marks for a country, language
+/// or development status, for a single disk, and for a changed dump.
+fn is_harmless(mut rest: &str) -> bool {
+    loop {
+        rest = rest.trim_start();
+        let (known, after) = if rest.is_empty() {
+            return true;
+        } else if let Some((text, after)) = rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+            let codes = |case: fn(&u8) -> bool| {
+                text.split('-')
+                    .all(|code| code.len() == 2 && code.as_bytes().iter().all(case))
+            };
+            let known = codes(u8::is_ascii_uppercase)
+                || codes(u8::is_ascii_lowercase)
+                || [
+                    "alpha",
+                    "beta",
+                    "preview",
+                    "pre-release",
+                    "proto",
+                    "Disk 1 of 1",
+                ]
+                .contains(&text);
+            (known, after)
+        } else if let Some((text, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            let flag = text.split(' ').next().unwrap_or(text);
+            let flag = flag.trim_end_matches(|c: char| c.is_ascii_digit());
+            (text == "!" || DUMP_FLAGS.contains(&flag), after)
+        } else {
+            return false;
+        };
+        if !known {
+            return false;
+        }
+        rest = after;
+    }
+}
+
 /// Whether the entry is, or may be, only a part of a game.
-fn is_part(game: &DatGameEntry) -> bool {
+fn is_part(game: &DatGameEntry, discs: bool) -> bool {
     let kind = |name: &str| {
         name.rsplit_once('.')
             .map(|(_, kind)| kind.to_ascii_lowercase())
@@ -128,7 +218,7 @@ fn is_part(game: &DatGameEntry) -> bool {
         DISC_PIECES.contains(&kind.as_str())
             || (matches!(kind.as_str(), "bin" | "img" | "raw") && rom.size_bytes.is_none_or(raw))
     };
-    if game.roms.iter().any(track) || names_a_part(&game.name) {
+    if (discs && game.roms.iter().any(track)) || names_a_part(&game.name) {
         return true;
     }
     match &game.roms[..] {
@@ -143,11 +233,20 @@ fn is_part(game: &DatGameEntry) -> bool {
     }
 }
 
-/// Lower-case words and numbers of `text`; `disk1` and `diskb` are two.
+/// Lower-case words and numbers of `text`; `disk1` and `diskb` are two, `1of2`
+/// is three.
 fn words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let text = text.to_ascii_lowercase();
     for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        if let Some((number, of)) = word.split_once("of")
+            && digits(number)
+            && digits(of)
+        {
+            words.extend([number, "of", of].map(str::to_string));
+            continue;
+        }
         let joined = PARTS.iter().find_map(|part| {
             let rest = word.strip_prefix(part)?;
             let number = matches!(rest.len(), 1..=3) && rest.bytes().all(|b| b.is_ascii_digit());
@@ -293,6 +392,7 @@ mod tests {
             "GAME (DISK B)",
             "Game [Disk 2]",
             "TimeRace_DiskB",
+            "Detana!! TwinBee[X68000](1of2)83.1",
             "Game disk1",
             "Game (USA) (Disc 2)",
             "Game (USA) (Track 02)",
@@ -332,6 +432,31 @@ mod tests {
             "1000 Miglia - 1927-1933 Volume 1 (1992)(Simulmondo)(en-it)",
         ] {
             assert!(!names_a_part(whole), "{whole}");
+        }
+    }
+
+    #[test]
+    fn only_a_name_with_nothing_unknown_after_the_publisher_is_whole() {
+        let whole = |stem: &str| release(stem).is_some_and(|(_, rest)| is_harmless(rest));
+        for name in [
+            "Santakun (199x)(Active)",
+            "Game (Special) (1990-05-01)(Maker)(JP)(en-ja)[a2][h Someone]",
+            "Game (1990)(Maker)(Disk 1 of 1)[cr]",
+            "Game (1990)(Maker)(beta)[!]",
+        ] {
+            assert!(whole(name), "{name}");
+        }
+        for name in [
+            "Detana!! TwinBee[X68000](1of2)83.1",
+            "Abunai Tengu Densetsu (1989)(Alice Soft)(JP)(Disk A)",
+            "Sim City (1990)(Imagineer)[city data 2]",
+            "Super Daisenryaku 68K (1990)(System Soft)[map data]",
+            "Game (1990)(Maker)(Something nobody foresaw)",
+            "Game (1990)(Maker) and more",
+            "Game (1990)",
+            "ZZZ-UNK-A",
+        ] {
+            assert!(!whole(name), "{name}");
         }
     }
 
