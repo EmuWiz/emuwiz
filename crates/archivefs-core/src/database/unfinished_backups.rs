@@ -72,10 +72,13 @@ pub(super) fn hold_in_progress(file: &fs::File, folder: &Path) -> InUse {
 }
 
 #[cfg(test)]
+type ClaimHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
 thread_local! {
     /// Test hook: runs on the copying thread once the copy has been claimed
     /// and before it starts, with the temporary file's path.
-    pub(super) static AFTER_CLAIM: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+    pub(super) static AFTER_CLAIM: std::cell::RefCell<Option<ClaimHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
