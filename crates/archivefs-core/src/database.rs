@@ -5225,6 +5225,61 @@ pub enum LibraryDatState {
     NoMatch,
 }
 
+/// The saved DAT rows a review looks at, from one pass over the table:
+/// negative verdicts, the other unsettled ones, and rows marked stale.
+pub(crate) struct UnsettledDatRows {
+    /// Row ids, in table order.
+    pub(crate) ids: Vec<i64>,
+    /// The newest negative row of every (DAT source, current platform) pair.
+    newest_negative: HashMap<(String, String), (String, i64)>,
+}
+
+/// Reads [`UnsettledDatRows`]. None of these columns is indexed, so finding
+/// them takes one pass over the whole table; `NOT INDEXED` keeps that pass in
+/// table order instead of visiting every row through another index.
+pub(crate) fn unsettled_dat_rows(conn: &Connection) -> Result<UnsettledDatRows> {
+    let mut statement = conn
+        .prepare(
+            "SELECT d.id, d.dat_source_id, COALESCE(p.platform, ''), d.updated_at, \
+                    d.verification_state IN ('no_match', 'no_usable_evidence') \
+             FROM library_dat_identities d NOT INDEXED \
+             LEFT JOIN platform_assignments p ON p.archive_id = d.archive_id AND p.is_current = 1 \
+             WHERE d.verification_state IN ('no_match', 'conflicting', \
+                   'ambiguous_multiple_candidates', 'no_usable_evidence', \
+                   'filename_only_not_verified') OR d.revision_marked_stale = 1",
+        )
+        .map_err(|error| db_error("failed to prepare unsettled DAT row query", error))?;
+    let mut rows = statement
+        .query([])
+        .map_err(|error| db_error("failed to query unsettled DAT rows", error))?;
+    let mut found = UnsettledDatRows {
+        ids: Vec::new(),
+        newest_negative: HashMap::new(),
+    };
+    let unreadable = |error| db_error("failed to read unsettled DAT row", error);
+    while let Some(row) = rows.next().map_err(unreadable)? {
+        let id: i64 = row.get(0).map_err(unreadable)?;
+        found.ids.push(id);
+        if !row.get::<_, bool>(4).map_err(unreadable)? {
+            continue;
+        }
+        let pair = (
+            row.get::<_, String>(1).map_err(unreadable)?,
+            row.get::<_, String>(2).map_err(unreadable)?,
+        );
+        let written = (row.get::<_, String>(3).map_err(unreadable)?, id);
+        let newest = found
+            .newest_negative
+            .entry(pair)
+            .or_insert_with(|| written.clone());
+        if written > *newest {
+            *newest = written;
+        }
+    }
+    found.ids.sort_unstable();
+    Ok(found)
+}
+
 /// For every (DAT source, current platform) pair that has a saved negative
 /// verdict: whether that negative applies (see
 /// [`crate::dat::identity::negative_dat_result_applies`]). Each source's
@@ -5232,20 +5287,14 @@ pub enum LibraryDatState {
 pub(crate) fn negative_dat_applicability(
     conn: &Connection,
 ) -> Result<HashMap<(String, String), bool>> {
-    let mut statement = conn
-        .prepare(
-            "SELECT DISTINCT d.dat_source_id, COALESCE(p.platform, '') FROM library_dat_identities d \
-             LEFT JOIN platform_assignments p ON p.archive_id = d.archive_id AND p.is_current = 1 \
-             WHERE d.verification_state IN ('no_match', 'no_usable_evidence')",
-        )
-        .map_err(|error| db_error("failed to prepare negative DAT pair query", error))?;
-    let pairs = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|error| db_error("failed to query negative DAT pairs", error))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|error| db_error("failed to read negative DAT pair", error))?;
+    negatives_that_apply(conn, unsettled_dat_rows(conn)?)
+}
+
+/// [`negative_dat_applicability`] for rows that were already looked up.
+pub(crate) fn negatives_that_apply(
+    conn: &Connection,
+    rows: UnsettledDatRows,
+) -> Result<HashMap<(String, String), bool>> {
     /// Just the catalogue header of a saved record; the rest is not needed.
     #[derive(Default, serde::Deserialize)]
     struct Header {
@@ -5259,17 +5308,13 @@ pub(crate) fn negative_dat_applicability(
         source: Header,
     }
     let mut applicability = HashMap::new();
-    for (source, platform) in pairs {
+    for ((source, platform), (_, newest)) in rows.newest_negative {
         // The header of the newest negative row for this exact (source,
         // platform) pair: the record whose verdicts are being judged.
         let bytes: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT d.facts_json FROM library_dat_identities d \
-                 LEFT JOIN platform_assignments p ON p.archive_id = d.archive_id AND p.is_current = 1 \
-                 WHERE d.dat_source_id = ?1 AND COALESCE(p.platform, '') = ?2 \
-                   AND d.verification_state IN ('no_match', 'no_usable_evidence') \
-                 ORDER BY d.updated_at DESC, d.id DESC LIMIT 1",
-                params![source, platform],
+                "SELECT facts_json FROM library_dat_identities WHERE id = ?1",
+                params![newest],
                 |row| row.get(0),
             )
             .optional()
