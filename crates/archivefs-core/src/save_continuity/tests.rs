@@ -137,7 +137,13 @@ impl Bench {
         .flatten()
         .find(|dir| grants(dir.path()))
         .expect("this test needs a folder where the kernel grants file leases");
-        let store = SnapshotStore::open(&dir.path().join("store")).unwrap();
+        // GitLab's containers grant leases only on a 64 MB /dev/shm, which the
+        // real 64 MiB free-space reserve would refuse before any lease is
+        // tried. The reserve is not what these tests are about (it has its
+        // own tests); the lease is.
+        let store = SnapshotStore::open(&dir.path().join("store"))
+            .unwrap()
+            .with_reserve_for_tests(8 * 1024 * 1024);
         fs::create_dir(dir.path().join("saves")).unwrap();
         Self { dir, store }
     }
