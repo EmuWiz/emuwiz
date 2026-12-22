@@ -791,3 +791,75 @@ fn the_shared_status_says_why_identification_waits() {
         "not counted is no zero"
     );
 }
+
+#[test]
+fn a_look_for_a_running_game_that_hangs_holds_nothing_up() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.note_gaming(Some("Sonic".into()));
+    let (release, held) = mpsc::channel::<()>();
+    let begun = Instant::now();
+    state.look_for_game(now, move || {
+        let _ = held.recv();
+        None
+    });
+    // The last answer stands, and no second look is started beside it.
+    state.look_for_game(now + GAMING_LOOK * 2, || panic!("a second look"));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(state.gaming.as_deref(), Some("Sonic"));
+    release.send(()).unwrap();
+    while state.gaming.is_some() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        state.look_for_game(now, || None);
+    }
+}
+
+#[test]
+fn the_first_count_does_not_wait_for_identification_and_the_last_one_is_shown() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let last = LastCount {
+        games: GameCounts {
+            games: 20,
+            verified: 15,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let known = last.clone();
+    state.read_last_count(move || Some(known));
+    let begun = Instant::now();
+    while state.status_counts.is_none() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never read");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    let part = state.status_part();
+    assert_eq!(part.games.unwrap().verified, 15);
+    assert!(part.updating);
+
+    let (release, held) = mpsc::channel::<()>();
+    state.start_with(move |_, _, _| {
+        let _ = held.recv();
+        Ok(AutoPassReport::default())
+    });
+    assert!(state.busy());
+    assert!(state.counts_wanted(ready()), "beside identification");
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    while state.counts.is_none() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never counted");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(!state.status_part().updating);
+    // Later counts wait for it again.
+    state.count_again();
+    assert!(!state.counts_wanted(ready()));
+    release.send(()).unwrap();
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+    }
+    assert!(state.counts_wanted(ready()));
+}

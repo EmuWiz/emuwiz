@@ -4,11 +4,13 @@
 //! themselves: what is going on, why it waits, the numbers, what needs the
 //! person, and the one next step. There is no drawing in it. The sentences
 //! are here too, so that every place says the same.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use super::catalogue_overview::{CatalogueOverview, ProblemKind};
+use super::catalogue_overview::{CatalogueOverview, OldEntry, ProblemKind, SystemChoice};
 use super::collection_counts::{CollectionCounts, WaitingFor};
 use super::tosec_release_pack::attempts::{AttemptState, ImportAttempt};
+use crate::game_identity::IdentityPlatform;
+use serde::{Deserialize, Serialize};
 
 /// What is known when the status is made. Everything has been counted
 /// before, on a worker; making the status only puts it together.
@@ -19,6 +21,8 @@ pub struct StatusFacts {
     /// `None` until counted: a zero is never shown for "not counted yet".
     pub catalogues: Option<CatalogueOverview>,
     pub games: Option<GameCounts>,
+    /// `games` is the last known count and a newer one is on its way.
+    pub games_updating: bool,
     /// Counting them failed, so "counting" would be wrong as well.
     pub catalogues_unreadable: bool,
     pub games_unreadable: bool,
@@ -140,7 +144,8 @@ impl HoldReason {
 }
 
 /// The games of the library, each in exactly one part.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GameCounts {
     pub games: usize,
     pub verified: usize,
@@ -177,8 +182,34 @@ impl GameCounts {
     }
 }
 
+/// The last count, kept so that a start shows it at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastCount {
+    pub games: GameCounts,
+    pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
+}
+
+impl LastCount {
+    pub fn from_collection(counts: &CollectionCounts) -> Self {
+        Self {
+            games: GameCounts::from_collection(counts),
+            systems_without_catalogue: systems_without_catalogue(counts),
+        }
+    }
+
+    /// `None` when there is none, or it cannot be read: then it is counted.
+    pub fn load(path: &Path) -> Option<Self> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+
+    pub fn save(&self, path: &Path) -> crate::Result<()> {
+        crate::atomic_write_text(path, &serde_json::to_string(self).unwrap_or_default())
+    }
+}
+
 /// A system in the library that no installed catalogue covers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemWithoutCatalogue {
     pub system: String,
     pub games: usize,
@@ -211,6 +242,9 @@ pub struct Downloads {
     /// Never compared with the provider.
     pub never_compared: usize,
     pub failed: usize,
+    /// Days until EmuWiz next looks for updates by itself, 0 for today.
+    /// `None`: it does not, for any of them.
+    pub next_check_in_days: Option<u64>,
 }
 
 /// One thing the person may want to do, with the button that does it.
@@ -218,9 +252,26 @@ pub struct Downloads {
 pub struct Need {
     pub sentence: String,
     pub step: Step,
+    /// A second way to settle it.
+    pub or: Option<Step>,
     /// Something is wrong or waits for the person. The others are offers:
     /// everything works without them.
     pub needed: bool,
+}
+
+impl Need {
+    /// Only told under Details: nobody has to do anything about it. An offer
+    /// about work that waits stays with the reason for the wait.
+    pub fn in_details(&self) -> bool {
+        !self.needed
+            && matches!(
+                self.step,
+                Step::CheckForUpdates
+                    | Step::GetCatalogues
+                    | Step::ShowUnused
+                    | Step::RemoveOldEntries { .. }
+            )
+    }
 }
 
 /// What a button does. Its label says that, not where it leads.
@@ -238,10 +289,25 @@ pub enum Step {
     },
     RetryDownloads,
     ShowCatalogueProblems,
+    /// Choose the file of this catalogue again; its old one is gone.
+    FindFile {
+        id: String,
+        name: String,
+    },
     ChooseSystems,
     ChooseMatches,
     GetCatalogues,
-    ShowOldEntries,
+    /// The catalogues the library does not need.
+    ShowUnused,
+    /// Take the old entries below this folder off the list, never a file.
+    RemoveOldEntries {
+        folder: PathBuf,
+        count: usize,
+    },
+    /// The folder is somewhere else now.
+    ChooseFolderAgain {
+        folder: PathBuf,
+    },
     IdentifyAnyway,
     ResumeIdentification,
     SwitchIdentificationOn,
@@ -258,10 +324,14 @@ impl Step {
             }
             Self::RetryDownloads => "Try the downloads again".into(),
             Self::ShowCatalogueProblems => "Show and repair them".into(),
-            Self::ChooseSystems => "Choose their systems".into(),
+            Self::FindFile { .. } => "Find the file".into(),
+            Self::ChooseSystems => "Choose the system".into(),
             Self::ChooseMatches => "Choose the right match".into(),
             Self::GetCatalogues => "Find catalogues for them".into(),
-            Self::ShowOldEntries => "Show the old entries".into(),
+            Self::ShowUnused => "Show them".into(),
+            Self::RemoveOldEntries { count: 1, .. } => "Remove this old entry".into(),
+            Self::RemoveOldEntries { .. } => "Remove these old entries".into(),
+            Self::ChooseFolderAgain { .. } => "Choose the folder again".into(),
             Self::IdentifyAnyway => "Identify now anyway".into(),
             Self::ResumeIdentification => "Resume".into(),
             Self::SwitchIdentificationOn => "Switch it on".into(),
@@ -288,6 +358,7 @@ pub struct WorkflowStatus {
     pub hold: Option<HoldReason>,
     pub catalogues: Option<CatalogueOverview>,
     pub games: Option<GameCounts>,
+    pub games_updating: bool,
     pub catalogues_unreadable: bool,
     pub games_unreadable: bool,
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
@@ -337,6 +408,7 @@ impl WorkflowStatus {
             hold: facts.hold,
             catalogues: facts.catalogues,
             games: facts.games,
+            games_updating: facts.games_updating,
             catalogues_unreadable: facts.catalogues_unreadable,
             games_unreadable: facts.games_unreadable,
             systems_without_catalogue: facts.systems_without_catalogue,
@@ -359,37 +431,86 @@ impl WorkflowStatus {
         self.hold.as_ref().map(HoldReason::sentence)
     }
 
-    /// Catalogues and games, each counted and named on a line of its own.
+    /// What the catalogues do, and the games, each on a line of its own.
     pub fn count_lines(&self) -> [String; 2] {
         let catalogues = match &self.catalogues {
             None if self.catalogues_unreadable => {
-                "Catalogues: your catalogue list could not be read.".into()
+                "Your catalogue list could not be read.".to_string()
             }
-            None => "Catalogues: counting\u{2026}".into(),
+            None => "Counting your catalogues\u{2026}".into(),
+            Some(c) if c.in_use == 0 => "No catalogue checks your games yet.".into(),
             Some(c) => format!(
-                "Catalogues: {} in your list, {} switched on. {} in use for {}, {} without a system.",
-                number(c.in_list),
-                number(c.switched_on),
-                number(c.in_use),
+                "{} your games on {}.",
+                counted(c.in_use, "catalogue checks", "catalogues check"),
                 counted(c.systems.len(), "system", "systems"),
-                number(c.without_system),
             ),
         };
         let games = match &self.games {
-            None if self.games_unreadable => "Games: your library could not be read.".into(),
-            None => "Games: counting\u{2026}".into(),
-            Some(g) => format!(
-                "Games: {} in your library. {} verified, {} checked without a match, {} still to check, {} waiting, {} to choose for.",
-                number(g.games),
-                number(g.verified),
-                number(g.checked_without_match),
-                number(g.to_check),
-                number(g.waiting),
-                number(g.need_choice),
-            ),
+            None if self.games_unreadable => {
+                "Your games could not be counted: the library could not be read.".into()
+            }
+            None => "Counting your games for the first time\u{2026}".into(),
+            Some(g) => {
+                let mut line = format!(
+                    "{}: {} verified, {} checked without a match, {} still to check, {} waiting",
+                    counted(g.games, "game", "games"),
+                    number(g.verified),
+                    number(g.checked_without_match),
+                    number(g.to_check),
+                    number(g.waiting),
+                );
+                if g.need_choice > 0 {
+                    line.push_str(&format!(", {} to choose for", number(g.need_choice)));
+                }
+                line.push('.');
+                if self.games_unreadable {
+                    line.push_str(" Last known: the library could not be read just now.");
+                } else if self.games_updating {
+                    line.push_str(" Updating\u{2026}");
+                }
+                line
+            }
         };
         [catalogues, games]
     }
+
+    /// The whole list in numbers, for Details.
+    pub fn list_line(&self) -> Option<String> {
+        self.catalogues.as_ref().map(|c| {
+            format!(
+                "Catalogue list: {} in all, {} switched on, {} of them without a system.",
+                number(c.in_list),
+                number(c.switched_on),
+                number(c.without_system),
+            )
+        })
+    }
+}
+
+/// The systems of the library whose games wait for a catalogue, and which a
+/// catalogue without a system may be meant for. Only these are worth a
+/// question to the person.
+fn worth_a_choice<'a>(
+    catalogues: &'a CatalogueOverview,
+    waiting: &[SystemWithoutCatalogue],
+) -> Vec<&'a SystemChoice> {
+    let same = |a: &str, b: &str| {
+        a.eq_ignore_ascii_case(b) || {
+            let known = IdentityPlatform::from_catalogue(Some(a));
+            known == IdentityPlatform::from_catalogue(Some(b))
+                && known != IdentityPlatform::from_catalogue(None)
+        }
+    };
+    catalogues
+        .choices
+        .iter()
+        .filter(|choice| {
+            choice
+                .systems
+                .iter()
+                .any(|system| waiting.iter().any(|one| same(&one.system, system)))
+        })
+        .collect()
 }
 
 fn needs(facts: &StatusFacts) -> Vec<Need> {
@@ -398,6 +519,7 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         needs.push(Need {
             sentence,
             step,
+            or: None,
             needed,
         });
     };
@@ -457,15 +579,51 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         .filter(|(count, _)| *count > 0)
         .map(|(count, what)| format!("{} {what}", number(count)))
         .collect();
-        if !parts.is_empty() {
-            add(
+        match catalogues.problems.as_slice() {
+            [] => {}
+            [one] => {
+                let (why, step) = match one.what {
+                    ProblemKind::Missing => (
+                        format!("its file is missing. It was at {}.", one.path.display()),
+                        Step::FindFile {
+                            id: one.id.clone(),
+                            name: one.name.clone(),
+                        },
+                    ),
+                    ProblemKind::Unusable => (
+                        "its file cannot be read as a catalogue.".into(),
+                        Step::ShowCatalogueProblems,
+                    ),
+                    ProblemKind::WrongSystem => (
+                        "it names something else than the system set for it.".into(),
+                        Step::ShowCatalogueProblems,
+                    ),
+                };
+                add(
+                    true,
+                    format!("\u{201c}{}\u{201d} can\u{2019}t be used: {why}", one.name),
+                    step,
+                );
+            }
+            many => add(
                 true,
                 format!(
-                    "{} switched on but cannot be used: {}.",
-                    counted(catalogues.problems.len(), "catalogue is", "catalogues are"),
+                    "{} can\u{2019}t be used: {}.",
+                    counted(many.len(), "catalogue", "catalogues"),
                     parts.join(", ")
                 ),
                 Step::ShowCatalogueProblems,
+            ),
+        }
+        let choices = worth_a_choice(catalogues, &facts.systems_without_catalogue);
+        if !choices.is_empty() {
+            add(
+                true,
+                format!(
+                    "{} may be for games you have, but EmuWiz cannot tell the system for certain.",
+                    counted(choices.len(), "catalogue", "catalogues")
+                ),
+                Step::ChooseSystems,
             );
         }
     }
@@ -496,15 +654,24 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         let sentence = facts.hold.as_ref().map(HoldReason::sentence);
         add(false, sentence.unwrap_or_default(), step);
     }
-    if downloads.never_compared > 0 {
-        add(
-            false,
+    if downloads.installed > 0 {
+        let by_itself = downloads.next_check_in_days.map(|days| match days {
+            0 => "EmuWiz looks for catalogue updates by itself, next time today.".to_string(),
+            1 => "EmuWiz looks for catalogue updates by itself, next time tomorrow.".into(),
+            days => {
+                format!("EmuWiz looks for catalogue updates by itself, next time in {days} days.")
+            }
+        });
+        let unknown = (downloads.never_compared > 0).then(|| {
             format!(
-                "{} installed and not compared with the provider yet, so whether there is a newer version is not known.",
+                "{} not compared with the provider yet, so whether there is a newer version is not known.",
                 counted(downloads.never_compared, "catalogue is", "catalogues are")
-            ),
-            Step::CheckForUpdates,
-        );
+            )
+        });
+        let sentence: Vec<String> = unknown.into_iter().chain(by_itself).collect();
+        if !sentence.is_empty() {
+            add(false, sentence.join(" "), Step::CheckForUpdates);
+        }
     }
     if !facts.systems_without_catalogue.is_empty() {
         let games: usize = facts
@@ -523,29 +690,47 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         );
     }
     if let Some(catalogues) = &facts.catalogues {
-        if catalogues.without_system > 0 {
+        let choices = worth_a_choice(catalogues, &facts.systems_without_catalogue).len();
+        let unused = catalogues.without_system.saturating_sub(choices);
+        if unused > 0 && facts.games.is_some() {
             add(
                 false,
                 format!(
-                    "{} switched on without a system, so no games are checked against them.",
-                    counted(catalogues.without_system, "catalogue is", "catalogues are")
+                    "{} not needed for your library: none of your games waits for one of them.",
+                    counted(unused, "catalogue is", "catalogues are")
                 ),
-                Step::ChooseSystems,
+                Step::ShowUnused,
             );
         }
-        if !catalogues.old_entries.is_empty() {
-            add(
-                false,
-                format!(
-                    "{} from folders that are no longer there. They are switched off and nothing is lost.",
-                    counted(
-                        catalogues.old_entries.len(),
-                        "old catalogue entry is left",
-                        "old catalogue entries are left"
-                    )
+        let mut folders: Vec<(&Path, Vec<&OldEntry>)> = Vec::new();
+        for entry in &catalogues.old_entries {
+            let folder = entry.missing_folder.as_path();
+            match folders.iter_mut().find(|(one, _)| *one == folder) {
+                Some((_, entries)) => entries.push(entry),
+                None => folders.push((folder, vec![entry])),
+            }
+        }
+        for (folder, entries) in folders {
+            let elsewhere = if entries.iter().all(|entry| entry.elsewhere.is_some()) {
+                " You have the same catalogues elsewhere."
+            } else {
+                ""
+            };
+            needs.push(Need {
+                sentence: format!(
+                    "{} from a folder that is gone: {}. Switched off, and nothing is lost.{elsewhere}",
+                    counted(entries.len(), "old entry", "old entries"),
+                    folder.display()
                 ),
-                Step::ShowOldEntries,
-            );
+                step: Step::RemoveOldEntries {
+                    folder: folder.to_path_buf(),
+                    count: entries.len(),
+                },
+                or: Some(Step::ChooseFolderAgain {
+                    folder: folder.to_path_buf(),
+                }),
+                needed: false,
+            });
         }
     }
     needs.sort_by_key(|need| !need.needed);
@@ -590,7 +775,7 @@ mod tests {
         let status = WorkflowStatus::new(StatusFacts::default());
         assert_eq!(status.overall, Overall::Counting);
         for line in status.count_lines() {
-            assert!(line.ends_with("counting\u{2026}"), "{line}");
+            assert!(line.starts_with("Counting your"), "{line}");
         }
         let status = WorkflowStatus::new(counted_facts());
         assert_eq!(status.overall, Overall::Ready);
@@ -609,13 +794,15 @@ mod tests {
         assert_eq!(status.next_step(), Some(&Step::ReadAgain));
         let [catalogues, games] = status.count_lines();
         assert!(catalogues.contains("could not be read"), "{catalogues}");
-        assert!(games.contains("counting"), "{games}");
+        assert!(games.starts_with("Counting"), "{games}");
     }
 
     #[test]
     fn one_step_stands_out_and_offers_are_no_needs() {
         let mut facts = counted_facts();
+        facts.downloads.installed = 11;
         facts.downloads.never_compared = 11;
+        facts.downloads.next_check_in_days = Some(3);
         if let Some(catalogues) = &mut facts.catalogues {
             catalogues.without_system = 278;
         }
@@ -624,6 +811,12 @@ mod tests {
         assert_eq!(status.next_step(), None);
         assert_eq!(status.needs.len(), 2, "still offered");
         assert_eq!(status.needs[0].step.label(), "Check for updates");
+        assert!(status.needs.iter().all(Need::in_details));
+        assert!(
+            status.needs[1]
+                .sentence
+                .contains("278 catalogues are not needed")
+        );
 
         // Games without a catalogue are named, though nothing is wrong.
         facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
@@ -646,6 +839,89 @@ mod tests {
         assert_eq!(status.next_step(), Some(&Step::ChooseMatches));
         assert_eq!(status.needs[1].step.label(), "Download 4 updates");
         assert!(status.count_lines()[1].contains("146,935"));
+    }
+
+    #[test]
+    fn only_a_system_with_waiting_games_is_worth_a_question() {
+        let mut facts = counted_facts();
+        if let Some(catalogues) = &mut facts.catalogues {
+            catalogues.without_system = 280;
+            catalogues.choices = [("md", "Mega Drive"), ("gb", "GameBoy")]
+                .map(|(id, system)| SystemChoice {
+                    id: id.into(),
+                    name: id.into(),
+                    systems: vec![system.into()],
+                })
+                .to_vec();
+        }
+        assert_eq!(WorkflowStatus::new(facts.clone()).next_step(), None);
+        facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
+            system: "GameBoy".into(),
+            games: 5,
+        }];
+        let status = WorkflowStatus::new(facts);
+        assert_eq!(status.headline, "1 thing needs you.");
+        assert_eq!(status.next_step(), Some(&Step::ChooseSystems));
+        assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
+            && need.sentence.starts_with("279 catalogues are not needed")));
+    }
+
+    #[test]
+    fn old_entries_are_one_line_for_each_folder_with_both_ways_out() {
+        let mut facts = counted_facts();
+        let folder = PathBuf::from("/mnt/Pack");
+        if let Some(catalogues) = &mut facts.catalogues {
+            catalogues.old_entries = ["Atom", "BBC", "ST"]
+                .map(|name| OldEntry {
+                    id: name.into(),
+                    name: name.into(),
+                    path: folder.join(name),
+                    missing_folder: folder.clone(),
+                    elsewhere: Some("in a pack you have imported".into()),
+                })
+                .to_vec();
+        }
+        let status = WorkflowStatus::new(facts);
+        let [need] = status.needs.as_slice() else {
+            panic!("{:?}", status.needs)
+        };
+        assert!(need.in_details());
+        assert!(need.sentence.starts_with("3 old entries from a folder"));
+        assert!(need.sentence.contains("/mnt/Pack."), "{}", need.sentence);
+        assert!(need.sentence.contains("elsewhere"));
+        assert_eq!(need.step.label(), "Remove these old entries");
+        assert_eq!(
+            need.or.as_ref().map(Step::label).as_deref(),
+            Some("Choose the folder again")
+        );
+    }
+
+    #[test]
+    fn the_last_count_is_shown_while_a_new_one_is_made() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("count.json");
+        assert_eq!(LastCount::load(&path), None);
+        let last = LastCount {
+            games: GameCounts {
+                games: 20,
+                verified: 15,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        last.save(&path).unwrap();
+        assert_eq!(LastCount::load(&path), Some(last.clone()));
+        let mut facts = counted_facts();
+        facts.games = Some(last.games);
+        facts.games_updating = true;
+        let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
+        assert!(line.contains("15 verified"), "{line}");
+        assert!(line.ends_with("Updating\u{2026}"), "{line}");
+        facts.games_unreadable = true;
+        let line = WorkflowStatus::new(facts).count_lines()[1].clone();
+        assert!(line.contains("could not be read just now"), "{line}");
+        std::fs::write(&path, "no count").unwrap();
+        assert_eq!(LastCount::load(&path), None);
     }
 
     #[test]

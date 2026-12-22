@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use super::catalogue_recognition::CatalogueRecognition;
 use super::model::DatEcosystem;
-use super::sources::recognition::{CatalogueUse, recognition_rows};
+use super::sources::recognition::{CatalogueUse, RecognitionState, recognition_rows};
 use super::sources::{DatHealthState, DatSourceEntry, DatSourceRegistry};
 use super::tosec_release_pack::PersistedTosecPack;
 
@@ -41,7 +42,18 @@ pub struct OldEntry {
 pub struct CatalogueProblem {
     pub id: String,
     pub name: String,
+    /// Where its file is expected.
+    pub path: PathBuf,
     pub what: ProblemKind,
+}
+
+/// A catalogue without a system whose header names systems, but not in a way
+/// EmuWiz may settle by itself (extras, several systems, to be reviewed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemChoice {
+    pub id: String,
+    pub name: String,
+    pub systems: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,6 +85,8 @@ pub struct CatalogueOverview {
     pub systems: BTreeSet<String>,
     pub no_intro: ProviderInUse,
     pub problems: Vec<CatalogueProblem>,
+    /// Of those without a system: the ones a person could settle.
+    pub choices: Vec<SystemChoice>,
     pub old_entries: Vec<OldEntry>,
 }
 
@@ -122,6 +136,28 @@ pub fn catalogue_overview(
         .into_iter()
         .map(|row| {
             let used = row.catalogue_use();
+            if used == CatalogueUse::NoSystem
+                && row.assigned.is_none()
+                && let RecognitionState::Recognised(recognised) = &row.state
+            {
+                let systems: Vec<String> = match recognised {
+                    CatalogueRecognition::Extras { platform, .. }
+                    | CatalogueRecognition::NeedsReview { platform, .. } => {
+                        vec![(*platform).to_string()]
+                    }
+                    CatalogueRecognition::Ambiguous { platforms } => {
+                        platforms.iter().map(|one| (*one).to_string()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                if !systems.is_empty() {
+                    overview.choices.push(SystemChoice {
+                        id: row.source_id.clone(),
+                        name: row.display_name.clone(),
+                        systems,
+                    });
+                }
+            }
             (row.source_id, (used, row.assigned))
         })
         .collect();
@@ -177,6 +213,7 @@ pub fn catalogue_overview(
             overview.problems.push(CatalogueProblem {
                 id: entry.id.clone(),
                 name: entry.display_name.clone(),
+                path: entry.path.clone(),
                 what,
             });
         }
@@ -220,6 +257,35 @@ pub fn catalogue_overview(
         .problems
         .sort_by(|a, b| a.what.cmp(&b.what).then_with(|| a.name.cmp(&b.name)));
     overview
+}
+
+/// Where the old entries below `gone` are in the folder the person chose in
+/// its place: the entry, and its path there. The chosen folder may be the
+/// moved one itself, or one above or below it. `is_there` asks the disk.
+pub fn found_again(
+    old: &[OldEntry],
+    gone: &Path,
+    chosen: &Path,
+    is_there: &dyn Fn(&Path) -> bool,
+) -> Vec<(String, PathBuf)> {
+    old.iter()
+        .filter(|entry| entry.missing_folder == gone)
+        .filter_map(|entry| {
+            let from = gone.parent().unwrap_or(gone);
+            let parts: Vec<_> = entry.path.strip_prefix(from).ok()?.components().collect();
+            // The entry was that folder itself.
+            let itself = (entry.path == gone).then(|| chosen.to_path_buf());
+            (0..parts.len())
+                .map(|skip| {
+                    parts[skip..]
+                        .iter()
+                        .fold(chosen.to_path_buf(), |path, part| path.join(part))
+                })
+                .chain(itself)
+                .find(|path| is_there(path))
+                .map(|path| (entry.id.clone(), path))
+        })
+        .collect()
 }
 
 /// The date in a provider's own version text, as `2023-10-12`.
@@ -319,6 +385,39 @@ mod tests {
         // A drive that does not answer is not "gone".
         let silent = catalogue_overview(&registry, &[], &|_| false);
         assert!(silent.old_entries.is_empty());
+    }
+
+    #[test]
+    fn old_entries_are_found_in_the_folder_chosen_for_the_one_that_is_gone() {
+        let gone = Path::new("/mnt/Pack (2025)");
+        let old = |id: &str, path: &str| OldEntry {
+            id: id.into(),
+            name: id.into(),
+            path: path.into(),
+            missing_folder: gone.into(),
+            elsewhere: None,
+        };
+        let entries = [
+            old("atom", "/mnt/Pack (2025)/TOSEC/Atom"),
+            old("st", "/mnt/Pack (2025)/TOSEC/ST"),
+            OldEntry {
+                missing_folder: "/other".into(),
+                ..old("not asked", "/other/Atom")
+            },
+        ];
+        let there = |path: &Path| path == Path::new("/data/Pack (2025)/TOSEC/Atom");
+        // The moved folder, the one above it and the one below it all do.
+        for chosen in ["/data/Pack (2025)", "/data", "/data/Pack (2025)/TOSEC"] {
+            assert_eq!(
+                found_again(&entries, gone, Path::new(chosen), &there),
+                vec![(
+                    "atom".to_string(),
+                    PathBuf::from("/data/Pack (2025)/TOSEC/Atom")
+                )],
+                "{chosen}"
+            );
+        }
+        assert!(found_again(&entries, gone, Path::new("/elsewhere"), &there).is_empty());
     }
 
     #[test]

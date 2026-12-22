@@ -15,6 +15,12 @@ pub(super) struct PutBack {
     after: Option<Used>,
 }
 
+impl PutBack {
+    pub(super) fn was_removed(&self) -> bool {
+        self.after.is_none()
+    }
+}
+
 fn state_of(registry: &DatSourceRegistry, id: &str) -> Option<Used> {
     registry.get(id).map(|entry| {
         (
@@ -52,6 +58,7 @@ fn restore(registry: &mut DatSourceRegistry, before: &DatSourceEntry) -> Result<
         entry.path = before.path.clone();
         entry.kind = before.kind;
         entry.health = before.health.clone();
+        entry.enabled = before.enabled;
     }
     Ok(())
 }
@@ -93,7 +100,7 @@ impl DatSourcesPageState {
         }
     }
 
-    fn standing_put_back(&self) -> impl Iterator<Item = &PutBack> {
+    pub(super) fn standing_put_back(&self) -> impl Iterator<Item = &PutBack> {
         self.put_back
             .iter()
             .filter(|item| state_of(&self.saved, &item.before.id) == item.after)

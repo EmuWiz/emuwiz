@@ -1,7 +1,9 @@
 //! The catalogue page's part of the one status that this page and Activity
 //! show: the catalogues counted, the work under way, and what its buttons do.
 use super::*;
-use archivefs_core::dat::catalogue_overview::{CatalogueOverview, catalogue_overview};
+use archivefs_core::dat::catalogue_overview::{CatalogueOverview, catalogue_overview, found_again};
+use archivefs_core::dat::sources::validation::validate_dat_path;
+use archivefs_core::dat::updates::AUTOMATIC_UPDATE_INTERVAL_SECONDS;
 use archivefs_core::dat::workflow_status::{
     Downloads, StatusFacts, Step, Work, WorkKind, WorkflowStatus,
 };
@@ -19,10 +21,32 @@ pub(super) struct Counter {
     overview: Option<CatalogueOverview>,
     of: Option<CountedFor>,
     job: Option<Receiver<CatalogueOverview>>,
+    /// Looks where files the person pointed at are; how many were wanted.
+    looking: Option<(Receiver<FoundFiles>, usize)>,
+    /// What the last change made from the status did, in plain words.
+    pub(super) said: Option<String>,
+}
+
+/// Entries of the list and where their files are now, or why not.
+type FoundFiles = Result<Vec<(String, PathBuf)>, String>;
+
+fn is_there(path: &Path) -> bool {
+    matches!(
+        StorageWatch::shared().stat_waiting(path, true),
+        Bounded::Answered(_)
+    )
+}
+
+#[cfg(test)]
+impl Counter {
+    pub(super) fn settled(&self) -> bool {
+        self.overview.is_some() && self.job.is_none() && self.looking.is_none()
+    }
 }
 
 impl DatSourcesPageState {
     pub(super) fn poll_status_counts(&mut self) -> bool {
+        self.poll_found_files();
         if let Some(receiver) = &self.status_counts.job {
             match receiver.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return false,
@@ -80,11 +104,35 @@ impl DatSourcesPageState {
                 .flatten()
                 .filter(|row| !update_all::is_manual_redump_games(row)),
         );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let next_check_in_days = rows
+            .iter()
+            .flatten()
+            .filter(|row| {
+                row.configured
+                    && row.update_policy == ManagedDatUpdatePolicy::Automatic
+                    && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+            })
+            .map(|row| {
+                let due = row.last_checked_unix.unwrap_or(0) + AUTOMATIC_UPDATE_INTERVAL_SECONDS;
+                due.saturating_sub(now).div_ceil(24 * 60 * 60)
+            })
+            .min();
         Downloads {
+            next_check_in_days,
             installed: counts.installed,
             not_installed: counts.missing,
             updates: counts.outdated,
-            never_compared: counts.unchecked,
+            // One EmuWiz has compared before, and says when, is not unknown.
+            never_compared: update_all::count_catalogues(
+                rows.iter()
+                    .flatten()
+                    .filter(|row| !update_all::is_manual_redump_games(row))
+                    .filter(|row| row.last_checked.is_none()),
+            )
+            .unchecked,
             failed: counts.failed,
         }
     }
@@ -149,11 +197,13 @@ impl DatSourcesPageState {
 
     /// The one status, from this page and from automatic identification.
     pub(crate) fn workflow_status(&self, identification: Identification) -> WorkflowStatus {
+        self.status_shown.set(true);
         WorkflowStatus::new(StatusFacts {
             work: self.work().or(identification.work),
             hold: identification.hold,
             catalogues: self.status_counts.overview.clone(),
             games: identification.games,
+            games_updating: identification.updating,
             catalogues_unreadable: self.load_error.is_some(),
             games_unreadable: identification.unreadable,
             systems_without_catalogue: identification.systems_without_catalogue,
@@ -162,10 +212,181 @@ impl DatSourcesPageState {
         })
     }
 
+    /// Takes the switched-off entries whose folder is gone off the list. No
+    /// file is touched, and they can be put back.
+    fn remove_old_entries(&mut self, folder: &Path) {
+        if self.is_busy() {
+            self.status_counts.said =
+                Some("Wait for the running catalogue work to finish first.".into());
+            return;
+        }
+        let ids: Vec<String> = self
+            .status_counts
+            .overview
+            .iter()
+            .flat_map(|overview| &overview.old_entries)
+            .filter(|entry| entry.missing_folder == folder)
+            // Only while it is still the entry that was counted.
+            .filter(|entry| {
+                self.saved
+                    .get(&entry.id)
+                    .is_some_and(|now| !now.enabled && now.path == entry.path)
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
+        let mut saved = self.saved.clone();
+        let mut draft = self.draft.clone();
+        for id in &ids {
+            saved.remove(id);
+            draft.remove(id);
+        }
+        self.status_counts.said = None;
+        if self.save_registry(saved, &[]) {
+            self.draft = draft;
+        } else {
+            self.status_counts.said = Some("The list could not be saved. Nothing changed.".into());
+        }
+    }
+
+    /// How many catalogues the last change took off the list, while that can
+    /// be undone and nothing else was changed with it.
+    pub(crate) fn just_removed(&self) -> usize {
+        let mut removed = 0;
+        for item in self.standing_put_back() {
+            if !item.was_removed() {
+                return 0;
+            }
+            removed += 1;
+        }
+        removed
+    }
+
+    pub(crate) fn status_said(&self) -> Option<&str> {
+        self.status_counts.said.as_deref()
+    }
+
+    /// Uses the file the person chose for this entry.
+    pub(crate) fn use_file(&mut self, id: String, path: PathBuf) {
+        let Some(kind) = self.saved.get(&id).map(|entry| entry.kind) else {
+            return;
+        };
+        self.look_for_files(1, move || {
+            validate_dat_path(&path, kind).map_err(|refusal| refusal.to_string())?;
+            Ok(vec![(id, path)])
+        });
+    }
+
+    /// Looks for the old entries of `gone` in the folder the person chose.
+    pub(crate) fn use_folder(&mut self, gone: PathBuf, chosen: PathBuf) {
+        let old: Vec<_> = self
+            .status_counts
+            .overview
+            .iter()
+            .flat_map(|overview| overview.old_entries.clone())
+            .filter(|entry| entry.missing_folder == gone)
+            .collect();
+        let kinds: BTreeMap<String, DatSourceKind> = old
+            .iter()
+            .filter_map(|entry| Some((entry.id.clone(), self.saved.get(&entry.id)?.kind)))
+            .collect();
+        self.look_for_files(old.len(), move || {
+            Ok(found_again(&old, &gone, &chosen, &is_there)
+                .into_iter()
+                .filter(|(id, path)| {
+                    kinds
+                        .get(id)
+                        .is_some_and(|kind| validate_dat_path(path, *kind).is_ok())
+                })
+                .collect())
+        });
+    }
+
+    fn look_for_files(
+        &mut self,
+        wanted: usize,
+        look: impl FnOnce() -> FoundFiles + Send + 'static,
+    ) {
+        if self.is_busy() || self.status_counts.looking.is_some() {
+            self.status_counts.said =
+                Some("Wait for the running catalogue work to finish first.".into());
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("catalogue-find".to_string())
+            .spawn(move || {
+                let _ = sender.send(look());
+            });
+        if spawned.is_ok() {
+            self.status_counts.said = Some("Looking there\u{2026}".into());
+            self.status_counts.looking = Some((receiver, wanted));
+        }
+    }
+
+    fn poll_found_files(&mut self) {
+        // Saving waits for other work of this page; the answer is kept.
+        if self.is_busy() {
+            return;
+        }
+        let Some((receiver, wanted)) = &self.status_counts.looking else {
+            return;
+        };
+        let found = match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the look at the files ended early".to_string())
+            }
+            Ok(found) => found,
+        };
+        let wanted = *wanted;
+        self.status_counts.looking = None;
+        self.status_counts.said = Some(match found {
+            Err(why) => format!("Nothing was changed: {why}."),
+            Ok(found) => self.use_found_files(found, wanted),
+        });
+    }
+
+    fn use_found_files(&mut self, found: Vec<(String, PathBuf)>, wanted: usize) -> String {
+        let mut saved = self.saved.clone();
+        let mut draft = self.draft.clone();
+        let (mut used, mut there) = (0, 0);
+        for (id, path) in found {
+            if saved.entries().iter().any(|entry| entry.path == path) {
+                there += 1;
+                continue;
+            }
+            for registry in [&mut saved, &mut draft] {
+                if let Some(entry) = registry.get_mut(&id) {
+                    entry.path = path.clone();
+                    entry.enabled = true;
+                    entry.health = Default::default();
+                }
+            }
+            used += 1;
+        }
+        if used > 0 {
+            if !self.save_registry(saved, &[]) {
+                return "The list could not be saved. Nothing changed.".into();
+            }
+            self.draft = draft;
+            self.start_validate_matching(true);
+        }
+        let mut said = format!("{used} of {wanted} found there and in use again.");
+        if there > 0 {
+            said.push_str(&format!(" {there} already in your list."));
+        }
+        said
+    }
+
     /// Does what a button of the status says, where this page does it.
     /// `false`: the step belongs to another part of EmuWiz.
     pub(crate) fn take_status_step(&mut self, step: &Step) -> bool {
+        self.status_counts.said = None;
         let action = match step {
+            Step::RemoveOldEntries { folder, .. } => {
+                self.remove_old_entries(folder);
+                return true;
+            }
             Step::ImportPack { source, .. } => DatSourcesPageAction::TryImportAgain {
                 source: source.clone(),
             },

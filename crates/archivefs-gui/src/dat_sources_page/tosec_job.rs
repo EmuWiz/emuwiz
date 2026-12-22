@@ -66,6 +66,8 @@ pub(super) struct RunningTosecJob {
     pub(super) detail: String,
     /// Where stopping is safe at any moment: raised by Cancel.
     pub(super) cancel: Option<Arc<AtomicBool>>,
+    /// The person's Cancel is noted, so that closing now does not undo it.
+    cancel_noted: bool,
     messages: Receiver<TosecJobResult>,
 }
 
@@ -80,6 +82,20 @@ pub(super) fn clear_interrupted_imports(packs_path: &Path) {
     };
     let registered: Vec<PathBuf> = packs.into_iter().map(|pack| pack.root_path).collect();
     let _ = tosec::unfinished::clear_unfinished(&parent, &registered);
+}
+
+/// Whether the ZIP or folder is there and its drive answers; on the worker.
+fn source_answers(storage: &StorageWatch, source: &Path) -> Result<(), tosec::TosecPackError> {
+    let why = match storage.stat_waiting(source, true) {
+        Bounded::Answered(_) => return Ok(()),
+        Bounded::Absent => "it is not there now",
+        Bounded::Unreadable(_) => "it cannot be read",
+        _ => "the drive it is on does not answer",
+    };
+    Err(tosec::TosecPackError::Unreadable(format!(
+        "{} was not imported: {why}.",
+        source.display()
+    )))
 }
 
 /// Unpacks (for a ZIP), lists and checks a pack. Removes what it unpacked
@@ -187,7 +203,8 @@ impl DatSourcesPageState {
         self.start_pack_read(root, false, false);
     }
 
-    /// `by_itself`: a start does an import again that did not finish.
+    /// `by_itself`: nobody pressed anything for it. Nothing here touches the
+    /// file or its drive: a drive that hangs must not hold the window up.
     pub(super) fn start_pack_read(&mut self, source: PathBuf, one_step: bool, by_itself: bool) {
         self.tosec_action_error = None;
         if self.tosec_load_error.is_some() {
@@ -202,37 +219,58 @@ impl DatSourcesPageState {
                 Some("Wait for the running catalogue operation to finish first.".to_string());
             return;
         }
-        let parent = if source.is_file() {
-            match archivefs_core::app_dirs::data_path("tosec_pack_zips").and_then(|dir| {
-                std::fs::create_dir_all(&dir)
-                    .map(|_| dir)
-                    .map_err(Into::into)
-            }) {
-                Ok(parent) => Some(parent),
-                Err(error) => {
-                    self.tosec_action_error = Some(error.to_string());
-                    return;
-                }
-            }
-        } else {
-            None
-        };
         let database_path = self.database_path.clone();
         let installed = self.tosec_packs.to_vec();
         let packs_path = self.tosec_packs_path.clone();
         let (sender, messages) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let asked = Arc::clone(&cancel);
+        let storage = self.storage.clone();
         let importing = source.clone();
         let spawned = std::thread::Builder::new()
             .name("tosec-pack-import".to_string())
             .spawn(move || {
+                let there = source_answers(&storage, &source);
+                let key = there.is_ok().then(|| attempts::file_key(&source)).flatten();
                 // Before anything is read, so that an import the program ends
                 // in the middle of is known at the next start.
-                let _ = attempts::begin(&packs_path, &source, one_step, by_itself);
-                if parent.is_some() {
-                    clear_interrupted_imports(&packs_path);
+                let noted = attempts::begin(&packs_path, &source, key, one_step, by_itself);
+                if asked.load(Ordering::Relaxed) {
+                    // Cancelled before the note was there.
+                    let _ = attempts::cancelled(&packs_path, &source, None);
                 }
+                let refuse = |error| {
+                    let _ = sender.send(refused(error));
+                };
+                if let Err(error) = there {
+                    return refuse(error);
+                }
+                if by_itself && let Err(error) = noted {
+                    // It could not be told apart from one that never ran, and
+                    // would start again and again.
+                    return refuse(tosec::TosecPackError::Unreadable(format!(
+                        "The catalogue pack {} was not imported by itself: EmuWiz could not save a note about it ({error}).",
+                        source.display()
+                    )));
+                }
+                let parent = if source.is_file() {
+                    let parent = archivefs_core::app_dirs::data_path("tosec_pack_zips")
+                        .and_then(|dir| {
+                            std::fs::create_dir_all(&dir)?;
+                            Ok(dir)
+                        });
+                    match parent {
+                        Ok(parent) => {
+                            clear_interrupted_imports(&packs_path);
+                            Some(parent)
+                        }
+                        Err(error) => {
+                            return refuse(tosec::TosecPackError::Unreadable(error.to_string()));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let _ = sender.send(prepare_pack(
                     source,
                     parent,
@@ -251,6 +289,7 @@ impl DatSourcesPageState {
             detail: "Unpacking and reading the catalogue pack. The window stays usable."
                 .to_string(),
             cancel: Some(cancel),
+            cancel_noted: false,
             messages,
         });
     }
@@ -337,6 +376,7 @@ impl DatSourcesPageState {
         self.tosec_job = Some(RunningTosecJob {
             detail: "Preparing the selected catalogues. The window stays usable.".to_string(),
             cancel: None,
+            cancel_noted: false,
             messages,
         });
     }
@@ -366,6 +406,7 @@ impl DatSourcesPageState {
         self.tosec_job = Some(RunningTosecJob {
             detail: detail.to_string(),
             cancel: None,
+            cancel_noted: false,
             messages,
         });
     }
@@ -564,7 +605,25 @@ impl DatSourcesPageState {
         self.refresh_tosec_managed_view();
     }
 
+    /// Notes the person's Cancel at once, also while the worker is still
+    /// unpacking: closing EmuWiz now must not start the import again.
+    pub(super) fn note_cancel(&mut self) {
+        let asked = self.tosec_job.as_mut().is_some_and(|job| {
+            let asked = job
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed));
+            asked && !std::mem::replace(&mut job.cancel_noted, asked)
+        });
+        if asked && let Some(source) = &self.update_all.importing {
+            // Said again when the worker ends; a fault to write shows then.
+            let key = self.update_all.importing_download.clone();
+            let _ = attempts::cancelled(&self.tosec_packs_path, source, key);
+        }
+    }
+
     pub(super) fn poll_tosec_job(&mut self) -> bool {
+        self.note_cancel();
         let Some(job) = self.tosec_job.as_ref() else {
             return false;
         };
@@ -600,8 +659,18 @@ impl DatSourcesPageState {
                 imported_unix_seconds,
             } => {
                 self.remember_imported_download();
+                if self.prepare_registered() {
+                    return;
+                }
                 self.end_import(None);
-                let notice = already_have_text(catalogues, imported_unix_seconds);
+                let mut notice = already_have_text(catalogues, imported_unix_seconds);
+                if self.tosec_packs.iter().any(|pack| {
+                    pack.imported_unix_seconds == imported_unix_seconds
+                        && pack.dats.len() == catalogues
+                        && pack.selected_dats().next().is_none()
+                }) {
+                    notice.push_str(" None of them are ticked yet; tick any you want below.");
+                }
                 self.update_all.pack_notice = Some(notice.clone());
                 self.update_all.activity_notes.push(notice);
             }
@@ -644,8 +713,8 @@ impl DatSourcesPageState {
                         }
                     }
                     match self.tosec_action_error.clone() {
-                        Some(why) if registered.is_none() && !have => {
-                            let state = if too_much {
+                        Some(why) if registered.is_none() => {
+                            let state = if too_much || have {
                                 self.remember_imported_download();
                                 AttemptState::Damaged
                             } else {
@@ -654,25 +723,37 @@ impl DatSourcesPageState {
                             };
                             self.end_import(Some((state, why)));
                         }
-                        _ => {
-                            self.remember_imported_download();
-                            self.end_import(None);
-                        }
+                        _ => self.remember_imported_download(),
                     }
                     match registered {
-                        Some(registered) if prepared.one_step => self.finish_pack_import(
-                            registered,
-                            prepared.owned,
-                            &prepared.owned_formats,
-                            true,
-                        ),
+                        Some(registered) if prepared.one_step => {
+                            // The note stays until the catalogues are prepared.
+                            if let Some(source) = &self.update_all.importing {
+                                let _ = attempts::registered(
+                                    &self.tosec_packs_path,
+                                    source,
+                                    &registered.pack_id,
+                                );
+                            }
+                            self.tosec_action_error = None;
+                            self.finish_pack_import(
+                                registered,
+                                prepared.owned,
+                                &prepared.owned_formats,
+                                true,
+                            );
+                            if self.tosec_job.is_none() {
+                                self.end_preparing(self.tosec_action_error.clone());
+                            }
+                        }
                         Some(registered) => {
+                            self.end_import(None);
                             if let Some(note) = registered.update_note {
                                 self.update_all.pack_notice = Some(note.clone());
                                 self.update_all.activity_notes.push(note);
                             }
                         }
-                        None => {}
+                        None => self.end_import(None),
                     }
                 }
             },
@@ -680,6 +761,9 @@ impl DatSourcesPageState {
                 from_import,
                 result,
             } => {
+                if from_import {
+                    self.end_preparing(result.as_ref().as_ref().err().cloned());
+                }
                 match *result {
                     Ok((candidate, preview)) => {
                         self.tosec_managed_preview = Some(TosecManagedPreviewView {
@@ -719,6 +803,46 @@ impl DatSourcesPageState {
         }
     }
 
+    /// The catalogues of an imported pack are prepared, or why they are not.
+    fn end_preparing(&mut self, failed: Option<String>) {
+        self.end_import(failed.map(|why| (AttemptState::Stopped, why)));
+    }
+
+    /// An import that ended after its pack was registered: prepares the
+    /// ticked catalogues. `false` when there is nothing of the kind to do.
+    pub(super) fn prepare_registered(&mut self) -> bool {
+        let Some(source) = self.update_all.importing.clone() else {
+            return false;
+        };
+        let pack_id = attempts::load(&self.tosec_packs_path)
+            .into_iter()
+            .find(|one| one.source == source)
+            .and_then(|one| one.pack_id);
+        let Some(pack) = self
+            .tosec_packs
+            .iter()
+            .find(|pack| Some(&pack.pack_id) == pack_id.as_ref())
+        else {
+            return false;
+        };
+        let (pack_id, total) = (pack.pack_id.clone(), pack.dats.len());
+        if pack.selected_dats().next().is_none() {
+            self.end_import(None);
+            self.update_all.pack_notice = Some(format!(
+                "Imported {total} TOSEC catalogues. None are ticked yet; tick any you want below."
+            ));
+            return true;
+        }
+        self.update_all.pack_notice = Some(format!(
+            "Imported {total} TOSEC catalogues. Preparing the ticked ones now."
+        ));
+        self.start_tosec_stage(&pack_id, false, true);
+        if self.tosec_job.is_none() {
+            self.end_preparing(self.tosec_action_error.clone());
+        }
+        true
+    }
+
     /// Notes how the running import ended; `None` when it is done.
     fn end_import(&mut self, ended: Option<(AttemptState, String)>) {
         let Some(source) = self.update_all.importing.take() else {
@@ -739,12 +863,37 @@ impl DatSourcesPageState {
             .find(|one| one.source == source)
             .cloned();
         if let Some(one) = found {
+            if one.pack_id.is_some() && !self.is_busy() {
+                // Its pack is there, wherever the file is by now.
+                self.tosec_action_error = None;
+                self.update_all.importing = Some(one.source.clone());
+                if self.prepare_registered() {
+                    return;
+                }
+                self.update_all.importing = None;
+            }
+            let key = one.file_key.clone();
             self.start_pack_read(one.source, one.one_step, false);
+            if self.tosec_job.is_some() {
+                self.update_all.importing_download = key;
+            }
         }
     }
 
     /// Takes an import that did not finish off the page. No file is touched.
+    /// The download counts as dealt with, or the next start would find it in
+    /// Downloads and import it as if it were new.
     pub(super) fn forget_import(&mut self, source: &Path) {
+        let key = self
+            .update_all
+            .attempts
+            .iter()
+            .find(|one| one.source == source)
+            .and_then(|one| one.file_key.clone());
+        if !self.remember_downloads(key.into_iter().collect()) {
+            // Not saved: the note stays, as it is what holds the import back.
+            return;
+        }
         if let Err(error) = attempts::end(&self.tosec_packs_path, source, None) {
             self.tosec_action_error = Some(error.to_string());
         }

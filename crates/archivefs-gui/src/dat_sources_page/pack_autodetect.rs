@@ -199,11 +199,26 @@ impl DatSourcesPageState {
         let Some(again) = again.filter(|_| !self.is_busy()) else {
             return false;
         };
+        if again.pack_id.is_some() {
+            // Its pack is there; the file it came from is not needed again.
+            let _ = attempts::begin(
+                &self.tosec_packs_path,
+                &again.source,
+                again.file_key.clone(),
+                again.one_step,
+                true,
+            );
+            self.update_all.importing = Some(again.source.clone());
+            if self.prepare_registered() {
+                return true;
+            }
+            self.update_all.importing = None;
+        }
         self.start_pack_read(again.source.clone(), again.one_step, true);
         if self.tosec_job.is_none() {
             return false;
         }
-        self.update_all.importing_download = attempts::file_key(&again.source);
+        self.update_all.importing_download = again.file_key;
         self.update_all.pack_notice = Some(format!(
             "The import of \u{201c}{}\u{201d} did not finish last time. Importing it again now.",
             again
@@ -246,7 +261,7 @@ impl DatSourcesPageState {
                         "Found a TOSEC catalogue pack in Downloads ({} catalogues). Importing it now.",
                         pack.dat_count
                     ));
-                    self.start_pack_import(pack.path.clone());
+                    self.start_pack_read(pack.path.clone(), true, true);
                     acted = true;
                     // Noted as seen when the import has finished, so that one
                     // that was interrupted starts again.
@@ -280,9 +295,10 @@ impl DatSourcesPageState {
         self.remember_downloads(done.into_iter().collect());
     }
 
-    fn remember_downloads(&mut self, keys: Vec<String>) {
+    /// `false`: that could not be saved, and the page says so.
+    pub(super) fn remember_downloads(&mut self, keys: Vec<String>) -> bool {
         if keys.is_empty() {
-            return;
+            return true;
         }
         let saved = auto_catalogues::default_state_path().and_then(|path| {
             AutoState::update(&path, |fresh| {
@@ -292,9 +308,10 @@ impl DatSourcesPageState {
                 fresh.packs_seen.drain(..excess);
             })
         });
-        if let Err(error) = saved {
+        if let Err(error) = &saved {
             self.tosec_action_error = Some(error.to_string());
         }
+        saved.is_ok()
     }
 }
 

@@ -996,6 +996,8 @@ pub(crate) struct ManagedDatSourceRowView {
     pub(crate) installed: bool,
     pub(crate) current_revision: Option<String>,
     pub(crate) last_checked: Option<String>,
+    /// The last check or download, whichever is later.
+    pub(crate) last_checked_unix: Option<u64>,
     /// The previous locally retained snapshot's own revision label, as it
     /// stood while that snapshot was current - `None` when there is no
     /// previous snapshot, or one exists but predates this field (an older
@@ -3603,6 +3605,8 @@ pub(crate) struct DatSourcesPageState {
     managed_job: Option<RunningManagedDatJob>,
     update_all: update_all::Coordinator,
     status_counts: status::Counter,
+    /// The shared status is shown above this page.
+    status_shown: std::cell::Cell<bool>,
     update_health: update_health::Coordinator,
     /// Persisted, user-selected local TOSEC release packs. This is wholly
     /// separate from both the local DAT registry and managed remote sources.
@@ -3693,6 +3697,8 @@ pub(crate) struct DatSourcesPageState {
     mame_replacement_job: Option<RunningMameReplacementJob>,
     /// A TOSEC pack import/staging running on its own worker thread.
     tosec_job: Option<tosec_job::RunningTosecJob>,
+    /// Asks whether a pack's drive answers; only the import worker waits.
+    storage: archivefs_core::source_availability::StorageWatch,
     /// The once-per-session look at Downloads for a freshly downloaded pack.
     pack_detect: Option<Receiver<pack_autodetect::FoundAtStart>>,
     pack_detect_started: bool,
@@ -3993,6 +3999,7 @@ impl DatSourcesPageState {
             managed_statuses: BTreeMap::new(),
             managed_job: None,
             status_counts: Default::default(),
+            status_shown: Default::default(),
             update_all: update_all::Coordinator {
                 pack_undo_available,
                 attempts: archivefs_core::dat::tosec_release_pack::attempts::load(
@@ -4053,6 +4060,7 @@ impl DatSourcesPageState {
             job: None,
             mame_replacement_job: None,
             tosec_job: None,
+            storage: archivefs_core::source_availability::StorageWatch::shared().clone(),
             pack_detect: None,
             pack_detect_started: false,
             pack_reconcile_seen: 0,
@@ -5167,6 +5175,7 @@ impl DatSourcesPageState {
                     self.tosec_job.as_ref().and_then(|job| job.cancel.as_ref())
                 {
                     cancel.store(true, Ordering::Relaxed);
+                    self.note_cancel();
                 }
             }
             DatSourcesPageAction::Revert => {
@@ -6426,10 +6435,23 @@ impl DatSourcesPageState {
             );
             return None;
         }
+        // The unpacked copy of this very pack was deleted by hand: the new copy
+        // has its place and name, and takes over its entry with the choices.
+        let takes_over = |pack: &PersistedTosecPack| {
+            pack.pack_id == inventory.pack_id
+                && gone.contains(&pack.pack_id)
+                && !matches!(
+                    archivefs_core::dat::tosec_release_pack::suggest::compare_pack_dats(
+                        &inventory.dats,
+                        &pack.dats
+                    ),
+                    archivefs_core::dat::tosec_release_pack::suggest::PackRelation::Unrelated
+                )
+        };
         if self
             .tosec_packs
             .iter()
-            .any(|pack| pack.pack_id == inventory.pack_id)
+            .any(|pack| pack.pack_id == inventory.pack_id && !takes_over(pack))
         {
             self.tosec_action_error = Some(
                 "This TOSEC release pack is already configured. Remove it first before importing a new inventory."
@@ -6453,7 +6475,12 @@ impl DatSourcesPageState {
                 PackRelation::Identical if gone.contains(&pack.pack_id) => {
                     older.push(pack);
                     update_note.get_or_insert_with(|| {
-                        "The same release as a pack whose folder is no longer there, so this copy is used from now on. Your previous choices were kept. The older entry stays until you remove it.".to_string()
+                        let stays = if takes_over(pack) {
+                            ""
+                        } else {
+                            " The older entry stays until you remove it."
+                        };
+                        format!("The same release as a pack whose folder is no longer there, so this copy is used from now on. Your previous choices were kept.{stays}")
                     });
                 }
                 PackRelation::Identical => {
@@ -6510,6 +6537,7 @@ impl DatSourcesPageState {
         }
         let pack_id = inventory.pack_id.clone();
         let mut next = self.tosec_packs.to_vec();
+        next.retain(|pack| pack.pack_id != pack_id);
         next.push(PersistedTosecPack {
             pack_id: inventory.pack_id,
             root_path: inventory.pack_root,
@@ -8273,7 +8301,12 @@ impl DatSourcesPageState {
             platform_assignment: self.platform_assignment.clone(),
             recognition,
             last_import: self.last_import.clone(),
-            put_back: self.put_back_lines(),
+            // Removed ones are offered beside the status, once.
+            put_back: if self.just_removed() > 0 && self.status_shown.get() {
+                Vec::new()
+            } else {
+                self.put_back_lines()
+            },
             save_results: self.save_results.values().cloned().collect(),
             load_error: self.load_error.clone(),
             action_error: self.action_error.clone(),
@@ -8586,6 +8619,11 @@ impl DatSourcesPageState {
             last_checked: state
                 .and_then(|state| state.last_checked_at_unix_seconds)
                 .map(format_unix_timestamp),
+            last_checked_unix: state.and_then(|state| {
+                state
+                    .last_checked_at_unix_seconds
+                    .max(state.retrieved_at_unix_seconds)
+            }),
             previous_revision: state.and_then(|state| state.previous_upstream_revision.clone()),
             previous_retrieved: state
                 .and_then(|state| state.previous_retrieved_at_unix_seconds)

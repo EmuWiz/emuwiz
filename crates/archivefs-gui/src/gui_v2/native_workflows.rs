@@ -3265,6 +3265,7 @@ impl NativeWorkflows {
         &mut self,
         ui: &mut egui::Ui,
         identification: crate::workflow_status_view::Identification,
+        details: bool,
     ) -> Option<crate::workflow_status_view::Ask> {
         use crate::workflow_status_view::Ask;
         use archivefs_core::dat::workflow_status::Step;
@@ -3272,7 +3273,16 @@ impl NativeWorkflows {
         self.app.ensure_dat_sources_page_loaded().ok()?;
         let page = self.app.sources_ui.dat_sources_page.as_mut()?;
         let status = page.workflow_status(identification);
-        let ask = crate::workflow_status_view::show(ui, &status, &mut self.status_ui)?;
+        let ui_state = &mut self.status_ui;
+        let ask = if details {
+            crate::workflow_status_view::show_details(ui, &status, ui_state)
+        } else {
+            let ask = crate::workflow_status_view::show(ui, &status, ui_state);
+            let (said, removed) = (page.status_said(), page.just_removed());
+            ask.or(crate::workflow_status_view::show_way_back(
+                ui, said, removed,
+            ))
+        }?;
         match &ask {
             Ask::Cancel => {
                 page.apply(crate::dat_sources_page::DatSourcesPageAction::CancelJob);
@@ -3280,7 +3290,7 @@ impl NativeWorkflows {
             }
             Ask::Step(step) => {
                 let done = page.take_status_step(step);
-                if *step == Step::ChooseSystems {
+                if matches!(step, Step::ChooseSystems | Step::ShowUnused) {
                     let list = &mut self.app.sources_ui.dat_sources_ui;
                     list.local_source_query.clear();
                     list.local_source_status =
@@ -3300,6 +3310,18 @@ impl NativeWorkflows {
                 Some(ask)
             }
             Ask::Pause => Some(ask),
+            Ask::FileChosen { id, path } => {
+                page.use_file(id.clone(), path.clone());
+                None
+            }
+            Ask::FolderChosen { gone, chosen } => {
+                page.use_folder(gone.clone(), chosen.clone());
+                None
+            }
+            Ask::PutBack => {
+                page.apply(crate::dat_sources_page::DatSourcesPageAction::PutBackCatalogues);
+                None
+            }
         }
     }
 

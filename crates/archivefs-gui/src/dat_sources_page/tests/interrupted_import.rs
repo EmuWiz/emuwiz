@@ -93,7 +93,7 @@ fn other_endings(page: &mut DatSourcesPageState, root: &Path) {
     let pack = download(root);
     let packs_path = page.tosec_packs_path.clone();
     let ends = |page: &mut DatSourcesPageState, result| {
-        attempts::begin(&packs_path, &zip, true, false).unwrap();
+        attempts::begin(&packs_path, &zip, attempts::file_key(&zip), true, false).unwrap();
         page.update_all.importing = Some(zip.clone());
         page.apply_tosec_job_result(result);
         only_unfinished(page)
@@ -125,6 +125,40 @@ fn other_endings(page: &mut DatSourcesPageState, root: &Path) {
     page.apply(DatSourcesPageAction::ForgetImport { source: one.source });
     assert!(page.view().unfinished_imports.is_empty());
     assert_eq!(std::fs::read(&zip).unwrap(), good);
+}
+
+/// Closed after the pack was registered, before its catalogues were ready;
+/// and the unpacked copy deleted by hand.
+fn registered_only(page: &mut DatSourcesPageState, pack: DetectedPack) {
+    page.start_pack_import(pack.path.clone());
+    page.wait_tosec_job();
+    let mut packs = page.tosec_packs.to_vec();
+    let ticked = packs[0].dats[0].selection_key();
+    packs[0].selections.insert(ticked.clone());
+    archivefs_core::dat::tosec_release_pack::save_tosec_packs(&page.tosec_packs_path, &packs)
+        .unwrap();
+    let id = packs[0].pack_id.clone();
+    page.tosec_packs = packs.into();
+    let key = attempts::file_key(&pack.path);
+    attempts::begin(&page.tosec_packs_path, &pack.path, key, true, true).unwrap();
+    attempts::registered(&page.tosec_packs_path, &pack.path, &id).unwrap();
+    page.update_all.attempts = attempts::load(&page.tosec_packs_path);
+    assert!(only_unfinished(page).text().starts_with("Imported, but"));
+    assert!(page.tosec_managed_staged.is_none());
+    start(page, &pack);
+    assert_eq!(page.tosec_action_error, None);
+    assert!(page.tosec_managed_staged.is_some(), "still not prepared");
+    assert!(page.view().unfinished_imports.is_empty());
+
+    for copy in copies() {
+        std::fs::remove_dir_all(copy).unwrap();
+    }
+    page.start_pack_import(pack.path);
+    page.wait_tosec_job();
+    assert_eq!(page.tosec_action_error, None, "refused");
+    assert_eq!(page.tosec_packs.len(), 1);
+    assert!(page.tosec_packs[0].root_path.exists());
+    assert!(page.tosec_packs[0].selections.contains(&ticked));
 }
 
 fn files_in(folder: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
@@ -208,6 +242,52 @@ fn step() {
             let used = &page.tosec_packs[0].root_path;
             assert!(!used.starts_with(std::fs::canonicalize(&old).unwrap()));
             assert_eq!(catalogues_in(used), 3);
+            println!("step done");
+            std::process::exit(0);
+        }
+        // Taken off the page while its ZIP is still in Downloads.
+        "dismissed" => {
+            attempts::begin(
+                &page.tosec_packs_path,
+                &pack.path,
+                attempts::file_key(&pack.path),
+                true,
+                true,
+            )
+            .unwrap();
+            page.update_all.importing = Some(pack.path.clone());
+            let full = TosecPackError::Unreadable("the disk is full".into());
+            page.apply_tosec_job_result(tosec_job::refused(full));
+            only_unfinished(&page);
+            page.apply(DatSourcesPageAction::ForgetImport {
+                source: pack.path.clone(),
+            });
+            println!("step done");
+            std::process::exit(0);
+        }
+        "after dismissing" => {
+            start(&mut page, &pack);
+            assert!(!page.is_busy(), "dismissed, and imported all the same");
+            assert!(page.tosec_packs.is_empty());
+            println!("step done");
+            std::process::exit(0);
+        }
+        "cancel and close" => {
+            assert!(page.act_on_detected_packs(vec![pack]));
+            page.apply(DatSourcesPageAction::CancelJob);
+            println!("step done");
+            std::process::exit(0);
+        }
+        "after the cancel" => {
+            assert_eq!(only_unfinished(&page).state, AttemptState::Cancelled);
+            start(&mut page, &pack);
+            assert!(!page.is_busy(), "cancelled, and imported all the same");
+            assert!(page.tosec_packs.is_empty());
+            println!("step done");
+            std::process::exit(0);
+        }
+        "registered only" => {
+            registered_only(&mut page, pack);
             println!("step done");
             std::process::exit(0);
         }
@@ -303,6 +383,26 @@ fn an_import_closed_midway_can_be_done_again_by_hand() {
 fn a_leftover_copy_without_a_marker_is_never_touched() {
     let temp = closed_midway();
     run(&temp.root, "leftover without a marker").unwrap();
+}
+
+#[test]
+fn a_dismissed_import_does_not_come_back_at_the_next_start() {
+    let temp = profile();
+    run(&temp.root, "dismissed").unwrap();
+    run(&temp.root, "after dismissing").unwrap();
+}
+
+#[test]
+fn a_cancelled_import_does_not_start_again_after_closing_at_once() {
+    let temp = profile();
+    run(&temp.root, "cancel and close").unwrap();
+    run(&temp.root, "after the cancel").unwrap();
+}
+
+#[test]
+fn a_registered_pack_is_prepared_at_the_next_start_and_a_deleted_copy_made_again() {
+    let temp = profile();
+    run(&temp.root, "registered only").unwrap();
 }
 
 #[test]

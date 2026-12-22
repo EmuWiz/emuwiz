@@ -32,10 +32,10 @@ fn the_page_counts_on_a_worker_and_shows_no_zero_before_that() {
     let before = page.workflow_status(counted());
     assert_eq!(before.overall, Overall::Counting);
     let drawn = draw(&before);
-    assert!(rendered_text_contains(&drawn, "Catalogues: counting"));
+    assert!(rendered_text_contains(&drawn, "Counting your catalogues"));
     assert!(rendered_text_contains(
         &drawn,
-        "Games: 1,234 in your library"
+        "1,234 games: 1,000 verified"
     ));
 
     let begun = Instant::now();
@@ -90,4 +90,100 @@ fn work_shows_its_numbers_and_a_pause_its_reason_and_button() {
         "paused while Sonic is running"
     ));
     assert!(rendered_text_contains(&drawn, "Identify now anyway"));
+}
+
+/// Two switched-off entries whose folder is gone, counted.
+fn page_with_old_entries(root: &Path) -> DatSourcesPageState {
+    let folder = root.join("old");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut registry = DatSourceRegistry::default();
+    for name in ["Atom", "BBC"] {
+        let path = folder.join(format!("{name}.dat"));
+        std::fs::write(&path, "<datafile/>").unwrap();
+        let mut entry = DatSourceEntry::new(name.into(), name.into(), path, DatSourceKind::File);
+        entry.enabled = false;
+        registry.add(entry).unwrap();
+    }
+    let list = root.join("dat_sources.toml");
+    archivefs_core::dat::sources::config::save_dat_sources_config_to(&list, &registry.to_config())
+        .unwrap();
+    std::fs::rename(&folder, root.join("moved")).unwrap();
+    let mut page = DatSourcesPageState::load_with_transaction_dir(
+        list,
+        Vec::new(),
+        TrustedRoots::none(),
+        root.join("journal"),
+    );
+    settle(&mut page);
+    page
+}
+
+fn settle(page: &mut DatSourcesPageState) {
+    let begun = Instant::now();
+    loop {
+        page.poll();
+        if !page.is_busy() && page.status_counts.settled() {
+            return;
+        }
+        assert!(begun.elapsed().as_secs() < 30, "never settled");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn old_entries(page: &DatSourcesPageState) -> Option<(Step, Option<Step>)> {
+    page.workflow_status(counted())
+        .needs
+        .into_iter()
+        .find(|need| matches!(need.step, Step::RemoveOldEntries { .. }))
+        .map(|need| (need.step, need.or))
+}
+
+#[test]
+fn old_entries_leave_the_list_and_come_back_and_no_file_is_touched() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let mut page = page_with_old_entries(&root);
+    let (remove, _) = old_entries(&page).unwrap();
+    assert!(matches!(&remove, Step::RemoveOldEntries { count: 2, .. }));
+    let before = page.saved.clone();
+
+    assert!(page.take_status_step(&remove));
+    settle(&mut page);
+    assert!(page.saved.entries().is_empty());
+    assert_eq!(old_entries(&page), None);
+    assert_eq!(page.just_removed(), 2);
+    assert!(page.view().put_back.is_empty(), "offered once, above");
+    assert!(root.join("moved/Atom.dat").is_file());
+
+    page.apply(DatSourcesPageAction::PutBackCatalogues);
+    settle(&mut page);
+    assert_eq!(page.saved.entries().len(), 2);
+    for entry in before.entries() {
+        let now = page.saved.get(&entry.id).unwrap();
+        assert_eq!((&now.path, now.enabled), (&entry.path, false));
+    }
+    assert!(old_entries(&page).is_some());
+}
+
+#[test]
+fn a_folder_chosen_again_brings_its_old_entries_back_into_use() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let mut page = page_with_old_entries(&root);
+    let (_, again) = old_entries(&page).unwrap();
+    let Some(Step::ChooseFolderAgain { folder }) = again else {
+        panic!("{again:?}")
+    };
+    page.use_folder(folder.clone(), root.join("nowhere"));
+    settle(&mut page);
+    assert!(page.status_said().unwrap().starts_with("0 of 2 found"));
+    assert!(page.saved.entries().iter().all(|entry| !entry.enabled));
+
+    page.use_folder(folder, root.join("moved"));
+    settle(&mut page);
+    assert!(page.status_said().unwrap().starts_with("2 of 2 found"));
+    let atom = page.saved.get("Atom").unwrap();
+    assert!(atom.enabled);
+    assert_eq!(atom.path, root.join("moved/Atom.dat"));
+    assert_eq!(old_entries(&page), None);
 }
