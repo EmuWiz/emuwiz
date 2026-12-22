@@ -365,8 +365,6 @@ fn resolve_in_folder(
                     fallback: true,
                     picks_itself,
                     elsewhere: None,
-                    link_folders: 0,
-                    link_files: 0,
                 }
             }
             _ => Resolved {
@@ -374,8 +372,6 @@ fn resolve_in_folder(
                 fallback: false,
                 picks_itself: false,
                 elsewhere: None,
-                link_folders: 0,
-                link_files: 0,
             },
         };
     }
@@ -421,8 +417,6 @@ fn resolve_in_folder(
         fallback: false,
         picks_itself,
         elsewhere: None,
-        link_folders: 0,
-        link_files: 0,
     }
 }
 
@@ -432,9 +426,6 @@ struct Resolved {
     fallback: bool,
     picks_itself: bool,
     elsewhere: Option<PathBuf>,
-    /// How many other folders the BIOS-sized links lead into.
-    link_folders: usize,
-    link_files: usize,
 }
 
 /// How many folders [`find_named_elsewhere`] opens at most.
@@ -835,11 +826,7 @@ fn select_in_folder_with(
     let (look_root, look_name, look_evidence) =
         (folder.clone(), configured.clone(), evidence.to_vec());
     let answered = gate.ask(&lexical_normal(bios_root), move || {
-        let mut resolved = resolve_in_folder(&look_root, look_name.as_deref(), &look_evidence);
-        if resolved.picks_itself {
-            resolved.link_folders = bios_link_scan(&look_root).folders.len();
-        }
-        resolved
+        resolve_in_folder(&look_root, look_name.as_deref(), &look_evidence)
     });
     let resolved = answered.unwrap_or_else(|| Resolved {
         outcome: Pcsx2BiosVerificationOutcome::Unreadable {
@@ -848,7 +835,6 @@ fn select_in_folder_with(
         fallback: false,
         picks_itself: false,
         elsewhere: None,
-        link_folders: 0,
     });
     Pcsx2BiosSelection {
         folder,
@@ -858,8 +844,8 @@ fn select_in_folder_with(
         read_only_note: None,
         picks_itself: resolved.picks_itself,
         elsewhere: resolved.elsewhere,
-        link_folders: resolved.link_folders,
-        link_files: resolved.link_files,
+        link_folders: 0,
+        link_files: 0,
     }
 }
 
