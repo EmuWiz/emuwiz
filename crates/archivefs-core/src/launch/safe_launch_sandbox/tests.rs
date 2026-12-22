@@ -1388,7 +1388,16 @@ fn concurrent_children_each_clean_up_only_their_own_workspace() {
     let slow_command = PreparedProcessCommand {
         executable: {
             let path = f.temp.path().join("slow-emulator");
-            host_fs::write(&path, "#!/bin/sh\nsleep 1.5\n").unwrap();
+            // Runs until the test releases it, however long a busy machine
+            // takes to finish the other launch; never for a fixed time.
+            host_fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n",
+                    f.temp.path().join("release-slow").display()
+                ),
+            )
+            .unwrap();
             host_fs::set_permissions(&path, host_fs::Permissions::from_mode(0o700)).unwrap();
             path
         },
@@ -1409,6 +1418,8 @@ fn concurrent_children_each_clean_up_only_their_own_workspace() {
     // The other child's workspace is untouched while it still runs.
     assert!(slow_dir.exists());
     assert_eq!(slow_process.cleanup_outcome(), CleanupOutcome::Running);
+    // Only now does the slow child end (the checks above are done).
+    host_fs::write(f.temp.path().join("release-slow"), "").unwrap();
     wait(&mut slow_process.process);
 }
 
