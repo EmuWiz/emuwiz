@@ -135,17 +135,22 @@ fn executables(roots: &MgbaProfileDiscoveryRoots) -> Vec<MgbaExecutable> {
 }
 
 fn executables_all(roots: &MgbaProfileDiscoveryRoots) -> Vec<MgbaExecutable> {
-    let mut paths: Vec<(PathBuf, MgbaInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .cloned()
-        .map(|p| (p, MgbaInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, MgbaInstallationType)> = Vec::new();
     if let Some(path_env) = env::var_os("PATH") {
         for dir in env::split_paths(&path_env) {
             paths.push((dir.join("mgba"), MgbaInstallationType::Native));
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "mGBA",
+        &roots.explicit_executables,
+        &paths,
+        MgbaInstallationType::Explicit,
+        MgbaInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| &entry.0);

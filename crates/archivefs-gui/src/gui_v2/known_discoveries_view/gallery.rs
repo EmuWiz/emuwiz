@@ -166,6 +166,7 @@ fn blurb(entry: &KnownDiscovery) -> String {
 
 /// One of the entry's screenshots, whole, on black. Read only once it is in
 /// view, so a long list does not read every picture at the start.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn picture(
     ui: &mut egui::Ui,
     thumbs: &mut Thumbs,
@@ -174,6 +175,7 @@ pub(super) fn picture(
     name: Option<&str>,
     caption: &str,
     height: f32,
+    cover: Option<(&mut crate::gui_v2::artwork::Artwork, i64)>,
 ) {
     let size = egui::vec2(ui.available_width(), height);
     let (frame, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -189,7 +191,89 @@ pub(super) fn picture(
             let target = egui::Rect::from_center_size(frame.center(), size * scale);
             egui::Image::new((texture.id(), size)).paint_at(ui, target);
         }
-        None => fallback_panel(ui, frame, caption),
+        None => match cover.and_then(|(artwork, game)| own_cover(ui, artwork, game)) {
+            Some(texture) => {
+                let size = texture.size_vec2();
+                let scale = (frame.width() / size.x).min(frame.height() / size.y);
+                let target = egui::Rect::from_center_size(frame.center(), size * scale);
+                egui::Image::new((texture.id(), size)).paint_at(ui, target);
+            }
+            None => fallback_panel(ui, frame, caption),
+        },
+    }
+}
+
+/// The player's own cover for a library game: local artwork and covers already
+/// kept only, never a provider request. `None` until it is ready or when the
+/// game has none.
+fn own_cover(
+    _ui: &egui::Ui,
+    artwork: &mut crate::gui_v2::artwork::Artwork,
+    game: i64,
+) -> Option<egui::TextureHandle> {
+    use crate::gui_v2::artwork::Picture;
+    let key = artwork.request_local(game, crate::gui_v2::media_sources::Kind::Cover);
+    match artwork.pictures.get(&key) {
+        Some(Picture::Ready { texture, .. }) => Some(texture.clone()),
+        _ => None,
+    }
+}
+
+/// File extensions that mark a name as a file name, not a title.
+const FILE_EXTENSIONS: &[&str] = &[
+    "st", "stx", "msa", "zip", "7z", "rar", "adf", "d64", "t64", "md", "gen", "smd", "bin", "sfc",
+    "smc", "nes", "gb", "gbc", "gba", "iso", "chd", "cue", "dsk", "tap", "tzx", "z80", "sna",
+    "crt", "lha", "ipf", "z64", "n64", "v64", "nds", "pce", "sms", "gg",
+];
+
+/// A game name for the card only: when the name is really a file name
+/// ("1_Atomix (1990)(U.S. Gold).st") the leading "1_", the extension and the
+/// bracketed groups are left off ("Atomix"). Anything else is shown as it is;
+/// Details keeps the exact name.
+fn readable_game(name: &str) -> String {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return name.to_owned();
+    };
+    if !FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+        return name.to_owned();
+    }
+    let digits = stem.chars().take_while(char::is_ascii_digit).count();
+    let stem = match stem[digits..].strip_prefix('_') {
+        Some(rest) if digits > 0 => rest,
+        _ => stem,
+    };
+    let (mut out, mut depth) = (String::new(), 0u32);
+    for c in stem.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.trim();
+    if out.is_empty() {
+        name.to_owned()
+    } else {
+        out.to_owned()
+    }
+}
+
+/// The card title: the exhibit's own title, with the file name it quotes made
+/// readable the same way. The data is not changed.
+fn readable_title(entry: &KnownDiscovery) -> String {
+    let readable = readable_game(&entry.game);
+    if readable == entry.game {
+        return entry.title.clone();
+    }
+    let bare = entry
+        .game
+        .rsplit_once('.')
+        .map_or(entry.game.as_str(), |(stem, _)| stem);
+    if entry.title.contains(&entry.game) {
+        entry.title.replace(&entry.game, &readable)
+    } else {
+        entry.title.replace(bare, &readable)
     }
 }
 
@@ -213,7 +297,7 @@ fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
     ui.painter().text(
         egui::pos2(frame.center().x, frame.bottom() - 10.0),
         egui::Align2::CENTER_BOTTOM,
-        "Picture coming soon",
+        "No picture yet",
         egui::FontId::proportional(kit::SMALL),
         blue::SECONDARY_TEXT,
     );
@@ -222,7 +306,11 @@ fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
 impl KnownView {
     /// Draws the Museum's rooms. False when the whole list should be drawn
     /// instead: it is not loaded, has no exhibits, or was asked for.
-    pub(super) fn show_gallery(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn show_gallery(
+        &mut self,
+        ui: &mut egui::Ui,
+        artwork: Option<&mut crate::gui_v2::artwork::Artwork>,
+    ) -> bool {
         let Load::Ready(list) = &self.load else {
             return false;
         };
@@ -309,14 +397,19 @@ impl KnownView {
         // new exhibits, rooms and systems without a rebuild.
         self.refresh_controls(ui);
         if self.gallery.tab == Tab::Vault {
-            self.rooms(ui, &vault);
+            self.rooms(ui, &vault, artwork);
         } else {
-            self.rooms(ui, &exhibits);
+            self.rooms(ui, &exhibits, artwork);
         }
         true
     }
 
-    fn rooms(&mut self, ui: &mut egui::Ui, exhibits: &[KnownDiscovery]) {
+    fn rooms(
+        &mut self,
+        ui: &mut egui::Ui,
+        exhibits: &[KnownDiscovery],
+        mut artwork: Option<&mut crate::gui_v2::artwork::Artwork>,
+    ) {
         let copies = self.in_library.copies();
         let copies = copies.as_deref();
         let mut rooms: Vec<(&str, usize)> = Vec::new();
@@ -425,7 +518,7 @@ impl KnownView {
         let mut play = None;
         kit::card_grid(ui, "museum_cards", CARD_WIDTH, shown, |ui, index| {
             let entry = chosen[index];
-            self.card(ui, entry, copies, &mut play);
+            self.card(ui, entry, copies, &mut play, artwork.as_deref_mut());
         });
         if shown < chosen.len()
             && kit::secondary_button(ui, &format!("Show more ({} left)", chosen.len() - shown))
@@ -481,6 +574,7 @@ impl KnownView {
         entry: &KnownDiscovery,
         copies: Option<&Copies>,
         play: &mut Want,
+        artwork: Option<&mut crate::gui_v2::artwork::Artwork>,
     ) {
         let folder = self.list_folder.as_deref();
         let first = entry.evidence_files().first().copied();
@@ -490,8 +584,9 @@ impl KnownView {
             folder,
             &entry.id,
             first,
-            &entry.game,
+            &readable_game(&entry.game),
             PICTURE_HEIGHT,
+            artwork.zip(copies.and_then(|copies| copies.cover_game(entry))),
         );
         if let Some(it) = &entry.restoration {
             super::restoration::origin_chip(ui, it);
@@ -518,13 +613,13 @@ impl KnownView {
             );
         }
         ui.label(
-            egui::RichText::new(&entry.title)
+            egui::RichText::new(readable_title(entry))
                 .size(kit::BODY)
                 .strong()
                 .color(blue::PRIMARY_TEXT),
         );
         ui.label(
-            egui::RichText::new(format!("{} · {}", entry.game, entry.system))
+            egui::RichText::new(format!("{} · {}", readable_game(&entry.game), entry.system))
                 .size(kit::SMALL)
                 .color(blue::SECONDARY_TEXT),
         );
@@ -649,6 +744,16 @@ impl KnownView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_name_is_shown_as_a_readable_game_name_and_a_title_is_left_alone() {
+        use super::readable_game;
+        assert_eq!(readable_game("1_Atomix (1990)(U.S. Gold).st"), "Atomix");
+        assert_eq!(readable_game("Beach-Head (Europe).zip"), "Beach-Head");
+        assert_eq!(readable_game("Comix Zone (USA)"), "Comix Zone (USA)");
+        assert_eq!(readable_game("Dr. Mario"), "Dr. Mario");
+        assert_eq!(readable_game("(Beta).st"), "(Beta).st");
+    }
+
     use super::*;
     use archivefs_core::patch_manager::parse_known_discoveries;
 

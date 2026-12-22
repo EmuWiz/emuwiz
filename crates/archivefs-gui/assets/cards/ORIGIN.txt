@@ -1,0 +1,6 @@
+Memory card pictures (card_<kind>.png at 128 px, card_<kind>@2x.png at 256 px).
+Origin: original artwork drawn by scripts/art/make_card_art.py from plain shapes
+and gradients (Python Pillow). No console maker logos, no product photos, no
+third-party images; no licence to carry. Regenerate with
+`python3 -I scripts/art/make_card_art.py`. Kinds: ps1, ps2, vmu, gamecube,
+n64pak, saturn, xbox, handheld (3DS/Vita), neutral. About 220 KB for all 18 files.

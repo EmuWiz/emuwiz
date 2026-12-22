@@ -819,7 +819,9 @@ impl App {
                     None,
                 );
                 self.museum_library(ui);
-                self.cheats_centre.known.show_in_museum(ui);
+                self.cheats_centre
+                    .known
+                    .show_in_museum(ui, Some(&mut self.artwork));
                 self.check_pressed_code(ui.ctx());
                 self.play_pressed(ui.ctx());
             });

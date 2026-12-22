@@ -960,3 +960,35 @@ fn collect_text(shape: &eframe::egui::Shape, texts: &mut Vec<String>) {
         _ => (),
     }
 }
+
+#[test]
+fn each_reason_a_game_is_unchecked_opens_the_page_that_fixes_it_and_never_acts() {
+    use super::super::routes::{Route, Section};
+    use archivefs_core::dat::game_check::CheckFix;
+    let game = fixture("ZX Spectrum", "tap").game;
+    let id = game.archive.id;
+    let button = |fix| why_unchecked_button(fix, &game);
+    assert_eq!(
+        button(CheckFix::ChooseMatch),
+        Some(("Choose the match", Route::ReviewIdentity(id)))
+    );
+    assert_eq!(
+        button(CheckFix::AddCatalogue),
+        Some(("Add a catalogue", Route::Section(Section::Dat)))
+    );
+    assert_eq!(
+        button(CheckFix::ReconnectStorage),
+        Some(("Open game folders", Route::LibraryFolders))
+    );
+    // The game's own page, not the general Detect Systems page.
+    assert_eq!(
+        button(CheckFix::SetSystem),
+        Some(("Choose the system", Route::ReviewIdentity(id)))
+    );
+    assert_eq!(
+        button(CheckFix::SeeEvidence),
+        Some(("See why", Route::ReviewIdentity(id)))
+    );
+    // The one-game check already has its one button, which the card points at.
+    assert_eq!(button(CheckFix::CheckNow), None);
+}
