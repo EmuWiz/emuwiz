@@ -1109,7 +1109,7 @@ fn a_plain_play_uses_exactly_the_cheats_switched_on_in_the_file_emuwiz_wrote() {
                 .collect();
             assert_eq!(ticked, [("Infinite Health", true)]);
             assert!(
-                note.starts_with("Play, with 1 cheat on: Infinite Health")
+                note.starts_with("Started with 1 cheat on: Infinite Health")
                     && note.contains("Play without cheats"),
                 "{note}"
             );
@@ -1196,7 +1196,7 @@ fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_pl
     };
     let (words, button) = card_words(&ours).unwrap();
     assert!(
-        words.contains("with 2 cheats on: Infinite Health, Max Ammo"),
+        words.contains("2 cheats on: Infinite Health, Max Ammo"),
         "{words}"
     );
     assert_eq!(button, CardButton::PlayWithoutCheats);

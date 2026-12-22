@@ -100,9 +100,7 @@ pub(crate) fn card_words(state: &InstalledState) -> Option<(String, CardButton)>
     let names = state.on.join(", ");
     match &state.written {
         WrittenCht::Ours(_) => Some((
-            format!(
-                "In RetroArch, Play starts this game with {n} {many} on: {names} (from Cheats & Mods)."
-            ),
+            format!("{n} {many} on: {names}."),
             CardButton::PlayWithoutCheats,
         )),
         WrittenCht::Ask(_) => Some((
@@ -182,7 +180,7 @@ pub(crate) fn offer_from(request: &RetroArchLaunchRequest, written: WrittenCht) 
         names.push(row.candidate.title.clone());
     }
     let note = format!(
-        "Play, with {} cheat{} on: {}. \"Play without cheats\" starts it as usual.",
+        "Started with {} cheat{} on: {}.",
         names.len(),
         if names.len() == 1 { "" } else { "s" },
         names.join(", ")
