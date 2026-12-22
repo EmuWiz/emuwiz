@@ -438,7 +438,18 @@ pub fn resolve_xemu_native_launch_binding(
         XemuInstallationType::Native => {
             &[XemuInstallationType::Native, XemuInstallationType::Explicit]
         }
-        XemuInstallationType::FlatpakUser => return resolve_flatpak_xemu_binding(profile),
+        XemuInstallationType::FlatpakUser => {
+            // Never when another copy is chosen in Emulator Setup, or the
+            // saved choices cannot be read: Play starts no copy but the
+            // chosen one.
+            if !crate::emulator_install_choice::allows_flatpak("xemu", FLATPAK_APP_ID) {
+                return Err(launch_blocker(
+                    XemuLaunchBlockerKind::UnsupportedInstallationType,
+                    "another xemu is chosen in Emulator Setup",
+                ));
+            }
+            return resolve_flatpak_xemu_binding(profile);
+        }
         other => {
             return Err(launch_blocker(
                 XemuLaunchBlockerKind::UnsupportedInstallationType,
@@ -735,10 +746,13 @@ fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| entry.as_path());
+    paths.retain(|path| is_regular_file(path) && !is_flatpak_wrapper_script(path));
+    // Only the program chosen in Emulator Setup, when one is chosen: a
+    // `xemu` on PATH or in a home folder never stands in for it, and a
+    // chosen Flatpak (or a chosen program that has gone) keeps no program.
+    let paths = crate::emulator_install_choice::prefer_chosen("xemu", paths, PathBuf::as_path);
     paths
         .into_iter()
-        .filter(|path| is_regular_file(path))
-        .filter(|path| !is_flatpak_wrapper_script(path))
         .map(|path| XemuExecutable {
             installation_type: if roots.explicit_executables.contains(&path) {
                 XemuInstallationType::Explicit

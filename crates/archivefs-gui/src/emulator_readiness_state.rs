@@ -172,6 +172,9 @@ impl EmulatorReadinessState {
     /// is written into the old copy's folder.
     pub(crate) fn installation_choice_changed(&mut self, emulator_id: &str) {
         forget_folders_found_for_old_choice(&mut self.dolphin_profiles, emulator_id);
+        if emulator_id.eq_ignore_ascii_case("xemu") {
+            self.forget_xemu_drive_reads();
+        }
     }
 
     pub(crate) fn new() -> Self {

@@ -87,6 +87,7 @@ const CHOOSABLE: &[Choosable] = &[
     choosable("stella", "Stella", "Stella", Rule::Program),
     choosable("vice", "VICE", "VICE", Rule::Program),
     choosable("vita3k", "Vita3K", "Vita3K", Rule::Program),
+    choosable("xemu", "xemu", "xemu", Rule::Program),
 ];
 
 /// One emulator whose chosen copy explains why Play has nothing of it to
@@ -2187,7 +2188,7 @@ mod tests {
 
     /// Systems no RetroArch core plays at all (no libretro core exists for
     /// them), so not even an unreviewed core can stand in there.
-    const NO_LIBRETRO_CORE: &[&str] = &["PS3", "PS4", "WiiU", "PlayStation Vita"];
+    const NO_LIBRETRO_CORE: &[&str] = &["PS3", "PS4", "WiiU", "PlayStation Vita", "Xbox"];
 
     /// Chosen emulators with no stand-in route of any kind: every system
     /// they play is in [`NO_LIBRETRO_CORE`] and offers no other standalone,
@@ -2208,6 +2209,10 @@ mod tests {
         (
             "vita3k",
             "PlayStation Vita: no RetroArch core exists, reviewed or not, and no other standalone",
+        ),
+        (
+            "xemu",
+            "Xbox: no RetroArch core exists, reviewed or not, and no other standalone",
         ),
     ];
 
@@ -2743,6 +2748,73 @@ mod tests {
         }
         // No choice: nothing is explained, held or changed.
         let unchosen = unusable(&profiles, |_| None, |_| None, |_| None);
+        assert!(unchosen.is_empty(), "{unchosen:?}");
+    }
+
+    /// xemu chosen in Emulator Setup and gone (or a chosen Flatpak never
+    /// opened, so not ready): the Xbox game is held on its card with the
+    /// reason, Fix (or why nothing fixes it) and Choose another; there is
+    /// no "Play once" (no other route plays Xbox) and nothing starts by
+    /// itself. Repaired, xemu is the route again; with no choice nothing is
+    /// explained.
+    #[test]
+    fn a_gone_or_unready_chosen_xemu_holds_the_xbox_game_and_starts_nothing() {
+        const GAME: &str = "/g/game.iso";
+        let folder = |eligible| StandaloneProfileInput {
+            adapter_id: "xemu",
+            profile_id: "xemu:/home/player/.local/share/xemu/xemu".into(),
+            profile_path: None,
+            eligible,
+            firmware: FirmwareReadiness::NotRequired,
+        };
+        assert!(offered_for("xemu", "Xbox") && !offered_for("xemu", "Xbox360"));
+        let environment = retroarch(&[]);
+        for (problem, chosen) in [
+            (
+                ChosenCopyProblem::Gone,
+                "/home/player/Applications/xemu-kvm",
+            ),
+            (ChosenCopyProblem::NotReady, "the Flatpak app.xemu.xemu"),
+        ] {
+            let (plan, found) = plan_with_choice(
+                "Xbox",
+                GAME,
+                &[folder(false)],
+                &environment,
+                ("xemu", problem.clone(), Some(chosen)),
+            );
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].adapter_id, "xemu");
+            assert!(held(&plan), "{problem:?}: {plan:?}");
+            assert_eq!(automatic(&plan), None, "{problem:?}: {plan:?}");
+            let card = held_choice(&plan).expect("held card");
+            assert!(
+                card.line
+                    .starts_with("Your chosen xemu can't start this game"),
+                "{}",
+                card.line
+            );
+            assert!(
+                !card.fixes.is_empty() || card.unfixable.is_some(),
+                "{card:?}"
+            );
+            assert!(card.play_once.is_none(), "{card:?}");
+        }
+        // Repaired: xemu is the route Play starts again.
+        let repaired = plan_today("Xbox", GAME, &[folder(true)], &environment);
+        assert!(
+            matches!(
+                automatic(&repaired),
+                Some(LaunchTarget::Standalone {
+                    adapter_id: "xemu",
+                    ..
+                })
+            ),
+            "{repaired:?}"
+        );
+        assert_eq!(held_choice(&repaired), None);
+        // No choice: nothing is explained.
+        let unchosen = unusable(&[folder(false)], |_| None, |_| None, |_| None);
         assert!(unchosen.is_empty(), "{unchosen:?}");
     }
 }
