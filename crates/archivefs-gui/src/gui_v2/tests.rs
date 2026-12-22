@@ -7218,7 +7218,7 @@ fn gui_v2_browse_play_draws_only_visible_rows_of_a_huge_library_and_counts_it() 
     assert!(!app.browse_play.reset_scroll_pending());
 }
 
-/// While a game is being checked, Play, Cancel and what is happening are in
+/// While a game is being checked, Play and what is happening are in
 /// view without scrolling, at the two window sizes people use most.
 #[test]
 fn gui_v2_library_play_cancel_and_the_reason_are_in_view_at_common_sizes() {
@@ -7248,7 +7248,15 @@ fn gui_v2_library_play_cancel_and_the_reason_are_in_view_at_common_sizes() {
         let output = frame(&context, &mut app, size);
         // The bar at the bottom of the window is not part of the page.
         let floor = size[1] - 56.0;
-        for needle in ["Play", "Cancel", "Checking"] {
+        // Before the check starts there is nothing to cancel yet; Cancel is
+        // the same button row as Play, covered by the layout tests of
+        // `show_compact`.
+        for needle in [
+            "Play",
+            "Game details",
+            "! Checking",
+            "EmuWiz is checking that this game can start. Play is available once the checks pass.",
+        ] {
             assert!(
                 output.shapes.iter().any(|shape| visible(
                     &shape.shape,

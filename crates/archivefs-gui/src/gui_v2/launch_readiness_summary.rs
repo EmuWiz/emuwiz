@@ -2553,7 +2553,7 @@ pub(crate) fn show_compact(
             } else if stacked {
                 // Stacked: keep the fix button's slot so Play and the
                 // trailing button stay put when a fix appears.
-                ui.allocate_space(egui::vec2(slot, 64.0));
+                ui.allocate_space(egui::vec2(slot, action_height));
             }
             let mut play = egui::Button::new(egui::RichText::new("Play").strong());
             if view.play_enabled && !fix_is_primary {

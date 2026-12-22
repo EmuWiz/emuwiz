@@ -1246,9 +1246,23 @@ fn artwork_mode_hides_every_favourites_and_collections_control_until_it_ends() {
         app.collections.pending = 0;
         app.collections.scope = Some(5);
         app.router.current = route.clone();
+        // A tall window: in a short panel Play comes first and Favourite
+        // is reached by scrolling, so it is not drawn until it scrolls in.
+        let tall = |app: &mut super::super::App| {
+            context.run(
+                eframe::egui::RawInput {
+                    screen_rect: Some(eframe::egui::Rect::from_min_size(
+                        eframe::egui::Pos2::ZERO,
+                        eframe::egui::vec2(1400.0, 1600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            )
+        };
         let shown = |app: &mut super::super::App| {
-            frame(&context, app, vec![]);
-            let drawn = frame(&context, app, vec![]);
+            tall(app);
+            let drawn = tall(app);
             (super::super::tests::text(&drawn), stars(&drawn).len())
         };
         let (normal, _) = shown(&mut app);
@@ -1257,6 +1271,11 @@ fn artwork_mode_hides_every_favourites_and_collections_control_until_it_ends() {
         app.collections.dialog = super::Dialog::Gone { collection: 5 };
         let (artwork, star_count) = shown(&mut app);
         for label in editing {
+            // The panel's own "Rename" button renames the game's file, not a
+            // collection; a tall window shows it.
+            if label == "Rename" && route == super::super::routes::Route::BrowsePlayGame(2) {
+                continue;
+            }
             assert!(
                 !artwork.iter().any(|s| s == label),
                 "{route:?}: {label} offered while selecting for artwork: {artwork:?}"
