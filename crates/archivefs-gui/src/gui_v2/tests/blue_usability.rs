@@ -295,6 +295,82 @@ fn page_keys_are_left_to_a_focused_text_field() {
     );
 }
 
+/// "Open it" beside a catalogue that can't be used shows that catalogue, also
+/// when Details was closed: while it slides open there is no page to go down.
+#[test]
+fn a_catalogue_opened_from_the_status_is_in_view_when_details_was_closed() {
+    use std::fmt::Write as _;
+    let folder = tempfile::tempdir().unwrap();
+    let mut registry = String::new();
+    for number in 0..60 {
+        let file = folder.path().join(format!("{number}.dat"));
+        std::fs::write(
+            &file,
+            "<datafile><header><name>Nintendo - Virtual Boy</name></header><game name=\"A\">\
+             <rom name=\"a.vb\" size=\"4\" crc=\"00000001\"/></game></datafile>",
+        )
+        .unwrap();
+        let system = if number == 40 {
+            "Sega Pico"
+        } else {
+            "Virtual Boy"
+        };
+        write!(
+            registry,
+            "[[sources]]\nid = \"{number}\"\ndisplay_name = \"Catalogue {number}\"\n\
+             path = \"{}\"\nkind = \"file\"\nenabled = true\npriority = 100\n\
+             platform = \"{system}\"\n\n",
+            file.display()
+        )
+        .unwrap();
+    }
+    let path = folder.path().join("dat_sources.toml");
+    std::fs::write(&path, registry).unwrap();
+
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, Vec::new());
+    app.router.current = Route::Section(Section::Dat);
+    let size = [1280.0, 720.0];
+    frame(&context, &mut app, size);
+    app.native_workflows
+        .as_mut()
+        .unwrap()
+        .app
+        .load_dat_sources_page(path);
+    let press = |app: &mut App, label: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let output = frame(&context, app, size);
+            if let Some(bounds) = text_bounds(&output, label).first() {
+                return click(&context, app, size, bounds.center());
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {label}: {:#?}",
+                text(&output)
+            );
+            input(&context, app, size, vec![key(egui::Key::PageDown)]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    // Open in page tests, closed for a person.
+    press(&mut app, "Details");
+    for _ in 0..30 {
+        input(&context, &mut app, size, vec![key(egui::Key::PageUp)]);
+    }
+    press(&mut app, "Show and repair them");
+    press(&mut app, "Open it");
+    let mut output = frame(&context, &mut app, size);
+    for _ in 0..90 {
+        output = frame(&context, &mut app, size);
+    }
+    assert!(
+        top_of(&output, "Catalogue 40 · File").is_some(),
+        "in view: {:#?}",
+        text(&output)
+    );
+}
+
 // ------------------------------------------------- D3 Review identity
 
 /// Play on an unverified game leads on to the existing Review identity route
