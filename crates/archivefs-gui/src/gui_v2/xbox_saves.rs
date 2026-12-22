@@ -53,14 +53,20 @@ pub(super) struct State {
     /// keyed by the exact file they were read from. Kept for this session;
     /// the next library scan records them.
     pub(super) title_ids: BTreeMap<TitleKey, Result<String, String>>,
-    /// The title-ID read under way, on its own thread (never the shared
-    /// worker, so a disc that stops answering holds nothing else up).
-    title_read: Option<TitleRead>,
+    /// Title-ID reads under way, one per game, each on its own thread
+    /// (never the shared worker, so a disc that stops answering holds
+    /// nothing else up).
+    title_reads: BTreeMap<TitleKey, TitleRead>,
+    /// Reader threads still alive, those given up on included: a hung
+    /// disc's thread counts until it really ends.
+    title_threads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Games whose read could not start because the limit was reached,
+    /// waiting for the person's Try again.
+    title_waiting: std::collections::BTreeSet<TitleKey>,
 }
 
 /// A title-ID read on its own thread.
 struct TitleRead {
-    key: TitleKey,
     started: std::time::Instant,
     answer: std::sync::mpsc::Receiver<Result<String, String>>,
 }
@@ -69,84 +75,117 @@ struct TitleRead {
 /// with Try again; its thread is left to end by itself.
 const TITLE_READ_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// At most this many reader threads at once, hung ones included, so
+/// repeated Try again on a drive that does not answer (a USB drive is not
+/// limited by the storage permits) cannot pile up threads.
+pub(super) const TITLE_READ_LIMIT: usize = 2;
+
 /// What the page shows for a title-ID read.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TitleReadState {
     Done(Result<String, String>),
     Reading,
     NotAnswering,
+    /// Not started: other reads that have not ended fill the limit.
+    WaitingForOtherReads,
+}
+
+/// Counts one reader thread until it ends, also by panic.
+struct ThreadCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ThreadCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl State {
-    /// Starts reading `key`'s title ID with `read` on a thread of its own,
-    /// unless a read is already under way.
+    /// Starts reading `key`'s title ID with `read` on a thread of its own.
+    /// When the limit of live reader threads is reached nothing starts and
+    /// the game waits for Try again.
     pub(super) fn start_title_read(
         &mut self,
         key: TitleKey,
         context: Option<egui::Context>,
         read: impl FnOnce() -> Result<String, String> + Send + 'static,
     ) {
-        if self.title_read.is_some() {
+        use std::sync::atomic::Ordering;
+        if self.title_reads.contains_key(&key) || self.title_waiting.contains(&key) {
             return;
         }
+        let counted = self
+            .title_threads
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
+                (live < TITLE_READ_LIMIT).then_some(live + 1)
+            })
+            .is_ok();
+        if !counted {
+            self.title_waiting.insert(key);
+            return;
+        }
+        let count = ThreadCount(self.title_threads.clone());
         let (sender, answer) = std::sync::mpsc::channel();
         super::backend::spawn_worker(move || {
+            let _count = count;
             let _ = sender.send(read());
             if let Some(context) = context {
                 context.request_repaint();
             }
         });
-        self.title_read = Some(TitleRead {
+        self.title_reads.insert(
             key,
-            started: std::time::Instant::now(),
-            answer,
-        });
+            TitleRead {
+                started: std::time::Instant::now(),
+                answer,
+            },
+        );
     }
 
     /// What is known about `key`'s title ID now. Never waits.
     pub(super) fn title_read_state(&mut self, key: TitleKey) -> Option<TitleReadState> {
-        if let Some(read) = &self.title_read {
+        let mut finished = Vec::new();
+        for (done, read) in &self.title_reads {
             match read.answer.try_recv() {
-                Ok(result) => {
-                    let done = read.key;
-                    self.title_read = None;
-                    self.title_ids.insert(done, result);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let done = read.key;
-                    self.title_read = None;
-                    self.title_ids.insert(
-                        done,
-                        Err("the read stopped unexpectedly; nothing was changed".into()),
-                    );
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) if read.key == key => {
-                    return Some(if read.started.elapsed() >= TITLE_READ_PATIENCE {
-                        TitleReadState::NotAnswering
-                    } else {
-                        TitleReadState::Reading
-                    });
-                }
+                Ok(result) => finished.push((*done, result)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => finished.push((
+                    *done,
+                    Err("the read stopped unexpectedly; nothing was changed".into()),
+                )),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+        }
+        for (done, result) in finished {
+            self.title_reads.remove(&done);
+            self.title_ids.insert(done, result);
+        }
+        if let Some(read) = self.title_reads.get(&key) {
+            return Some(if read.started.elapsed() >= TITLE_READ_PATIENCE {
+                TitleReadState::NotAnswering
+            } else {
+                TitleReadState::Reading
+            });
+        }
+        if self.title_waiting.contains(&key) {
+            return Some(TitleReadState::WaitingForOtherReads);
         }
         self.title_ids.get(&key).cloned().map(TitleReadState::Done)
     }
 
-    /// Try again: forget this game's failed or unanswered read.
+    /// Try again: forget this game's failed, unanswered or waiting read.
+    /// An unanswered read's thread still counts until it ends.
     pub(super) fn retry_title_read(&mut self, key: TitleKey) {
-        if self.title_read.as_ref().is_some_and(|read| read.key == key) {
-            self.title_read = None;
-        }
+        self.title_reads.remove(&key);
+        self.title_waiting.remove(&key);
         if self.title_ids.get(&key).is_some_and(Result::is_err) {
             self.title_ids.remove(&key);
         }
     }
 
-    /// Looking for saves again forgets every failed read, so a disc that is
-    /// back (a drive plugged in again) is read again.
+    /// Looking for saves again forgets every failed or waiting read, so a
+    /// disc that is back (a drive plugged in again) is read again.
     pub(super) fn forget_failed_title_reads(&mut self) {
         self.title_ids.retain(|_, result| result.is_ok());
+        self.title_waiting.clear();
     }
 }
 
@@ -728,6 +767,11 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
                     ui.weak("Reading this game's title ID from the disc…");
                     None
                 }
+                Some(TitleReadState::WaitingForOtherReads) => {
+                    ui.label(format!("EmuWiz is still waiting for other discs that have not answered (it reads at most {TITLE_READ_LIMIT} at once), so it has not read this game's title ID yet. Nothing was changed. Check that those drives are connected, then try again."));
+                    retry = ui.button("Try again").clicked();
+                    None
+                }
                 None => {
                     let path = game.archive.absolute_path.clone();
                     let platform = game.archive.platform.clone();
@@ -1179,7 +1223,7 @@ mod tests {
             "another drive job finishes while the read hangs"
         );
 
-        state.title_read.as_mut().unwrap().started -= TITLE_READ_PATIENCE;
+        state.title_reads.get_mut(&key).unwrap().started -= TITLE_READ_PATIENCE;
         assert_eq!(
             state.title_read_state(key),
             Some(TitleReadState::NotAnswering)
@@ -1189,6 +1233,66 @@ mod tests {
         state.start_title_read(key, None, || Ok("4D530058".into()));
         assert_eq!(
             settle_read(&mut state, key),
+            TitleReadState::Done(Ok("4D530058".into()))
+        );
+    }
+
+    /// One game's disc hanging never stops another game's read; repeated
+    /// Try again on a hung disc cannot pile up threads past the limit, and a
+    /// game that cannot start then says so and offers Try again, never an
+    /// endless "Reading".
+    #[test]
+    fn a_hung_disc_never_stops_another_games_title_read() {
+        let mut state = State::default();
+        let a = (1, Some(1), Some(1));
+        let b = (2, Some(1), Some(1));
+        let c = (3, Some(1), Some(1));
+        let (release, hang) = std::sync::mpsc::channel::<()>();
+        let hang = std::sync::Arc::new(std::sync::Mutex::new(hang));
+        let hung = |hang: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>| {
+            move || {
+                let _ = hang.lock().unwrap().recv();
+                Err("released".to_string())
+            }
+        };
+        state.start_title_read(a, None, hung(hang.clone()));
+        state.start_title_read(b, None, || Ok("4D530064".into()));
+        assert_eq!(
+            settle_read(&mut state, b),
+            TitleReadState::Done(Ok("4D530064".into())),
+            "B is read while A hangs"
+        );
+
+        // A is given up on and tried again: its first thread still counts.
+        state.title_reads.get_mut(&a).unwrap().started -= TITLE_READ_PATIENCE;
+        assert_eq!(
+            state.title_read_state(a),
+            Some(TitleReadState::NotAnswering)
+        );
+        state.retry_title_read(a);
+        state.start_title_read(a, None, hung(hang.clone()));
+        state.start_title_read(c, None, || Ok("4D530058".into()));
+        assert_eq!(
+            state.title_read_state(c),
+            Some(TitleReadState::WaitingForOtherReads),
+            "the limit is reached: C says so instead of reading forever"
+        );
+
+        // The hung reads end (the drive answers); Try again reads C.
+        drop(release);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state
+            .title_threads
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        state.retry_title_read(c);
+        state.start_title_read(c, None, || Ok("4D530058".into()));
+        assert_eq!(
+            settle_read(&mut state, c),
             TitleReadState::Done(Ok("4D530058".into()))
         );
     }
