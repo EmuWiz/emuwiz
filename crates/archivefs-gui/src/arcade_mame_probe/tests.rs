@@ -263,6 +263,69 @@ fn timeouts_and_spawn_failures_are_not_cached_as_answers() {
     );
 }
 
+/// A look that must be answered by `executable` itself within a couple of
+/// seconds, not after the back-off that follows a failure.
+fn answered_soon(executable: &Path, dir: &Path) -> Arc<ArcadeSetProbe> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(Lookup::Done(probe)) = lookup_with(executable, dir, &[], &[])
+            && probe.verdict.readiness == ArcadeReadiness::Ready
+        {
+            return probe;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still the old failure, the new MAME was not tried"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_program_that_could_not_run_is_tried_again_at_once_when_it_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    // Nothing at the path: MAME could not be started.
+    let exe = root.path().join("mame");
+    let probe = settle(&exe, &dir, &[]);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::MameCouldNotRun)
+    );
+    // The same path now holds a working MAME (installed, or a launcher fixed).
+    fake(root.path(), "mame", "", "", GOOD);
+    answered_soon(&exe, &dir);
+}
+
+#[test]
+fn a_program_that_ran_and_said_nothing_is_tried_again_at_once_when_it_is_updated() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let exe = root.path().join("mame");
+    write_script(&exe, "#!/bin/sh\nexit 3\n");
+    let probe = settle(&exe, &dir, &[]);
+    assert!(
+        probe
+            .verdict
+            .block_reason
+            .is_some_and(ArcadeBlockReason::is_no_answer),
+        "{:?}",
+        probe.verdict.block_reason
+    );
+    fake(root.path(), "mame", "", "", GOOD);
+    answered_soon(&exe, &dir);
+}
+
+#[test]
+fn a_different_program_path_is_not_held_back_by_the_failure_of_the_old_one() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let broken = root.path().join("no-such-mame");
+    settle(&broken, &dir, &[]);
+    let working = fake(root.path(), "mame", "", "", GOOD);
+    answered_soon(&working, &dir);
+}
+
 #[test]
 fn cache_refreshes_when_rom_files_the_parent_or_an_extra_path_change() {
     let root = tempfile::tempdir().unwrap();
