@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Cause {
     InspectionIncomplete,
+    /// MAME gave no answer about an arcade game (too slow, stopped): says
+    /// nothing against the game, and Play may ask again.
+    ArcadeCheckDidNotFinish,
     GameFileUnavailable,
     /// An arcade set that MAME cannot use because files of it are missing.
     ArcadeSetIncomplete,
@@ -53,7 +56,8 @@ pub(crate) struct Finding {
 fn classify(kind: LaunchBlockerKind) -> Cause {
     use LaunchBlockerKind::*;
     match kind {
-        InspectionIncomplete | MameCheckDidNotFinish => Cause::InspectionIncomplete,
+        InspectionIncomplete => Cause::InspectionIncomplete,
+        MameCheckDidNotFinish => Cause::ArcadeCheckDidNotFinish,
         MameCouldNotRun => Cause::EmulatorSetupIncomplete,
         ContentNotResolved => Cause::GameFileUnavailable,
         MediaTopologyBlocked => Cause::DiscSetProblem,
@@ -115,6 +119,11 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             "Rescan to finish checking this game",
             "The last scan could not finish reading this game's file, so what EmuWiz saved about it may be out of date. Nothing about the game or its file was changed.",
             Some(ReadinessAction::CheckGamesFolder),
+        ),
+        Cause::ArcadeCheckDidNotFinish => (
+            "MAME took too long to check this game",
+            "The computer may be busy. MAME did not give an answer, so nothing is known against this game, and your files are unchanged. Try again.",
+            Some(ReadinessAction::RecheckReadiness),
         ),
         Cause::ArcadeSetIncomplete => (
             "This arcade set is incomplete",
@@ -213,7 +222,7 @@ const ARCADE_NOT_VERIFIED: Wording = Wording {
 
 /// MAME gave no answer: too slow, stopped, or could not be run. Not a verdict.
 const ARCADE_CHECK_DID_NOT_FINISH: Wording = Wording {
-    cause: Cause::InspectionIncomplete,
+    cause: Cause::ArcadeCheckDidNotFinish,
     title: "MAME took too long to check this game",
     why: "The computer may be busy. MAME did not give an answer, so nothing is known against this game, and your files are unchanged. Try again.",
     fix: Some(ReadinessAction::RecheckReadiness),

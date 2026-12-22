@@ -173,6 +173,8 @@ pub(super) struct NativeWorkflows {
     reload_when_open: Option<PathBuf>,
     /// The last answer to Play was that its storage check is still running.
     waiting_for_source: bool,
+    /// A pressed Play is waiting for MAME's answer (shown on the card).
+    waiting_for_arcade_check: bool,
     /// The last Play was refused because its storage is not delivering the
     /// file: the card says so, and the Launch page is not opened for it.
     source_refused: bool,
@@ -747,6 +749,7 @@ impl NativeWorkflows {
             source_check: Default::default(),
             reload_when_open: None,
             waiting_for_source: false,
+            waiting_for_arcade_check: false,
             source_refused: false,
             launch_input_memo: Default::default(),
             context: context.clone(),
@@ -1749,6 +1752,15 @@ impl NativeWorkflows {
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
         }
+        if action == ReadinessAction::CancelCheck {
+            // Stop waiting: nothing launches. MAME's check may still finish in
+            // the background, as it does when a game is only selected.
+            self.pending_play = None;
+            self.pending_on_card = false;
+            self.waiting_for_arcade_check = false;
+            self.play_asked = None;
+            return None;
+        }
         if action == ReadinessAction::LookUpOnline {
             self.lookup_online_requested = true;
         }
@@ -1759,6 +1771,15 @@ impl NativeWorkflows {
             // Emulator Setup opens at that emulator's card, once.
             self.app.emulator_readiness.emulator_setup_focus =
                 Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
+        }
+        if action == ReadinessAction::Play && self.arcade_check_unfinished(game_id) {
+            // No answer from MAME yet: ask again now (never trusting the
+            // failed answer). The launch builder still refuses without an
+            // accepted answer.
+            if let Some(path) = self.selected.clone() {
+                crate::arcade_mame_probe::invalidate_path(&path);
+            }
+            self.launch_input_memo.forget();
         }
         if action == ReadinessAction::Play && !self.play_offered(game_id) {
             // Nothing is queued: the Launch page shows the checks, and Play
@@ -1782,6 +1803,7 @@ impl NativeWorkflows {
                 // is unfinished: wait where it was pressed.
                 PlayOutcome::Waiting
                     if self.play_waits_for_source()
+                        || self.play_waits_for_arcade_check()
                         || self.play_waits_for_bios()
                         || self.play_waits_for_save()
                         || self.play_waits_for_disc_saves() =>
@@ -1847,6 +1869,25 @@ impl NativeWorkflows {
 
     /// Whether the checks for exactly this game, the one selected, have passed,
     /// so that Play may be pressed. Another game's answer never counts.
+    /// MAME gave no answer for the selected arcade game (so Play asks again).
+    fn arcade_check_unfinished(&self, game_id: i64) -> bool {
+        self.selected_game == Some(game_id)
+            && self
+                .selected
+                .as_deref()
+                .and_then(|path| self.summary_of(game_id, path, None))
+                .is_some_and(|summary| {
+                    summary.findings.first().is_some_and(|finding| {
+                        finding.cause == launch_readiness_summary::Cause::ArcadeCheckDidNotFinish
+                    })
+                })
+    }
+
+    /// A pressed Play is waiting for MAME's answer.
+    pub(super) fn play_waits_for_arcade_check(&self) -> bool {
+        self.pending_play.is_some() && self.waiting_for_arcade_check
+    }
+
     pub(super) fn play_offered(&self, game_id: i64) -> bool {
         #[cfg(test)]
         if self.offer_play_for_test == Some(game_id) {
@@ -1885,6 +1926,7 @@ impl NativeWorkflows {
         }
         let (input, firmware) = self.play_input(asked);
         self.waiting_for_bios = false;
+        self.waiting_for_arcade_check = false;
         match firmware {
             LaunchAnswer::Current => {}
             LaunchAnswer::Pending => {
@@ -1945,6 +1987,8 @@ impl NativeWorkflows {
                 PlayOutcome::Started
             }
             GamerPlayAction::BlockedTyped(blocker) if still_checking(blocker.kind) => {
+                // MAME's own answer is what is awaited: the card shows it.
+                self.waiting_for_arcade_check = true;
                 PlayOutcome::Waiting
             }
             // The whole-file check this press asked for has not answered yet.
@@ -2069,7 +2113,9 @@ impl NativeWorkflows {
         summary: &launch_readiness_summary::GameReadinessSummary,
     ) -> launch_readiness_summary::CompactReadiness {
         let view = launch_readiness_summary::compact(summary, self.selected_checksum_pending());
-        if self.selected_checksum_running() {
+        if self.pending_on_card && self.play_waits_for_arcade_check() {
+            launch_readiness_summary::compact_while_play_checks(view)
+        } else if self.selected_checksum_running() {
             launch_readiness_summary::compact_while_reading_whole_file(view)
         } else {
             view
@@ -6906,6 +6952,7 @@ pub(super) enum PlayOutcome {
 pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<Route> {
     match action {
         ReadinessAction::RecheckReadiness
+        | ReadinessAction::CancelCheck
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
