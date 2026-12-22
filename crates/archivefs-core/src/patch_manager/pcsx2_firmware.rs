@@ -345,7 +345,42 @@ pub struct Pcsx2BiosSelection {
     pub outcome: Pcsx2BiosVerificationOutcome,
 }
 
+/// What was found where EmuWiz looked, for a screen to word its own way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pcsx2BiosFinding {
+    /// The configured (or only) file is there and matches the catalogue.
+    Verified,
+    /// The configured file is missing; the only BIOS-sized file in the folder
+    /// matches the catalogue and PCSX2 will use it.
+    VerifiedThroughFallback,
+    /// Nothing usable: the configured file, or any BIOS, is not in the folder.
+    Missing,
+    /// A file is there but is not in the catalogue.
+    NotInCatalogue,
+    /// The file is a link or not a plain file, so it is never used.
+    LinkOrNotAFile,
+    /// The folder or file could not be read, or the storage did not answer.
+    Unreadable,
+    /// The configured file is missing and PCSX2 would pick another itself; or
+    /// several files could be picked. EmuWiz cannot say which.
+    Pcsx2PicksAnother,
+}
+
 impl Pcsx2BiosSelection {
+    pub fn finding(&self) -> Pcsx2BiosFinding {
+        match &self.outcome {
+            Pcsx2BiosVerificationOutcome::Verified(_) if self.fallback => {
+                Pcsx2BiosFinding::VerifiedThroughFallback
+            }
+            Pcsx2BiosVerificationOutcome::Verified(_) => Pcsx2BiosFinding::Verified,
+            Pcsx2BiosVerificationOutcome::Unknown { .. } => Pcsx2BiosFinding::NotInCatalogue,
+            Pcsx2BiosVerificationOutcome::Missing => Pcsx2BiosFinding::Missing,
+            Pcsx2BiosVerificationOutcome::Unreadable { .. } => Pcsx2BiosFinding::Unreadable,
+            Pcsx2BiosVerificationOutcome::Unsafe { .. } => Pcsx2BiosFinding::LinkOrNotAFile,
+            Pcsx2BiosVerificationOutcome::Ambiguous { .. } => Pcsx2BiosFinding::Pcsx2PicksAnother,
+        }
+    }
+
     /// Plain words: which file PCSX2 is set to, where EmuWiz looked, what was
     /// found, and what the player can do. Never changes any setting.
     pub fn explain(&self) -> String {
@@ -520,11 +555,20 @@ pub fn pcsx2_profile_bios_verification(
     profile: &Pcsx2Profile,
     firmware_evidence: &[FirmwareIdentityRecord],
 ) -> Pcsx2BiosVerification {
+    pcsx2_profile_bios_selection(profile, firmware_evidence)
+        .outcome
+        .as_legacy_state()
+}
+
+/// The facts behind [`pcsx2_profile_bios_verification`]: the file PCSX2 is set
+/// to, the folder searched and what was found, for a screen to word.
+pub fn pcsx2_profile_bios_selection(
+    profile: &Pcsx2Profile,
+    firmware_evidence: &[FirmwareIdentityRecord],
+) -> Pcsx2BiosSelection {
     let global_config =
         inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
     select_pcsx2_bios(profile, &global_config, None, firmware_evidence)
-        .outcome
-        .as_legacy_state()
 }
 
 /// The files [`pcsx2_profile_bios_verification`] reads its answer from: the
