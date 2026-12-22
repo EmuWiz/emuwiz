@@ -46,7 +46,7 @@ fn the_page_counts_on_a_worker_and_shows_no_zero_before_that() {
     assert!(page.workflow_status(counted()).catalogues.is_some());
     // The same list is not counted a second time.
     assert!(!page.poll_status_counts());
-    assert!(page.status_counts.job.is_none());
+    assert!(page.status_counts.settled());
 }
 
 #[test]
