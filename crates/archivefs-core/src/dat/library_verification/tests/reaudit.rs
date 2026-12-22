@@ -1849,12 +1849,17 @@ mod first_matching {
         f.add(1, "game.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
         f.add(2, "x.nes", Some(b"nes game"), Some("NES"));
         f.sized();
-        // Validated as updated, then put back to the list before that.
-        let registry = x68000_lists(&f, 1);
+        // Two lists: a system's only list has to be validated again after a
+        // change before it is used; one of several is read as it is now.
+        let registry = x68000_lists(&f, 2);
         let inputs = inputs_for(&registry, &f);
-        let path = f.dir.path().join("x68k-0.dat");
+        let list = |n: usize| f.dir.path().join(format!("x68k-{n}.dat"));
+        let path = list(0);
         let updated = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, updated.replace(".dim\"", ".adf\"")).unwrap();
+        for n in 0..2 {
+            let text = std::fs::read_to_string(list(n)).unwrap();
+            std::fs::write(list(n), text.replace(".dim\"", ".adf\"")).unwrap();
+        }
         let before = collection_counts(&f.db, inputs).unwrap();
         assert_eq!((before.ready_to_check, before.waiting_total()), (0, 2));
         let mut listed = 0;
