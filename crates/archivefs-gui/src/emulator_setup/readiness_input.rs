@@ -1385,13 +1385,14 @@ impl ReadinessSources<'_> {
             pcsx2_context
                 .as_ref()
                 .map(|context| {
+                    let watched_profiles = context.discovery.profiles.clone();
                     let verifications = self.readiness.pcsx2_bios_cache.answers(
                         self.firmware_use,
                         &(&context.discovery.profiles, &context.firmware_evidence),
                         std::time::Instant::now(),
-                        |index| {
+                        move |index| {
                             archivefs_core::patch_manager::pcsx2_profile_bios_inputs(
-                                &context.discovery.profiles[index],
+                                &watched_profiles[index],
                             )
                         },
                         || {
@@ -1409,8 +1410,11 @@ impl ReadinessSources<'_> {
                         .discovery
                         .profiles
                         .iter()
-                        .zip(verifications)
-                        .map(|(profile, verification)| {
+                        .enumerate()
+                        .map(|(index, profile)| {
+                            // Not answered yet: the BIOS is being checked on
+                            // another thread. Unknown, never a refusal.
+                            let verification = verifications.get(index).copied();
                             archivefs_core::launch::StandaloneProfileInput {
                                 adapter_id: "pcsx2",
                                 profile_id: profile.profile_id.clone(),
@@ -1423,8 +1427,9 @@ impl ReadinessSources<'_> {
                                     &context.roots,
                                 )
                                 .is_ok(),
-                                firmware: archivefs_core::launch::pcsx2_firmware_readiness(
-                                    verification,
+                                firmware: verification.map_or(
+                                    archivefs_core::launch::FirmwareReadiness::Unknown,
+                                    archivefs_core::launch::pcsx2_firmware_readiness,
                                 ),
                             }
                         })
@@ -1445,13 +1450,14 @@ impl ReadinessSources<'_> {
             match &self.readiness.flycast_profiles {
                 FlycastProfilesState::Ready(ready) => {
                     let profiles = &ready.discovery.profiles;
+                    let watched_profiles = profiles.clone();
                     let bios = self.readiness.flycast_bios_cache.answers(
                         self.firmware_use,
                         profiles,
                         std::time::Instant::now(),
-                        |index| {
+                        move |index| {
                             archivefs_core::patch_manager::flycast_profile_dreamcast_bios_inputs(
-                                &profiles[index],
+                                &watched_profiles[index],
                             )
                         },
                         || {
@@ -1465,8 +1471,9 @@ impl ReadinessSources<'_> {
                     );
                     profiles
                         .iter()
-                        .zip(bios)
-                        .map(|(profile, dreamcast_bios)| {
+                        .enumerate()
+                        .map(|(index, profile)| {
+                            let dreamcast_bios = bios.get(index).cloned();
                             archivefs_core::launch::StandaloneProfileInput {
                                 adapter_id: "flycast",
                                 profile_id: profile.profile_id.clone(),
@@ -1476,8 +1483,9 @@ impl ReadinessSources<'_> {
                                         profile,
                                     )
                                     .is_ok(),
-                                firmware: archivefs_core::launch::flycast_firmware_readiness(
-                                    dreamcast_bios,
+                                firmware: dreamcast_bios.map_or(
+                                    archivefs_core::launch::FirmwareReadiness::Unknown,
+                                    archivefs_core::launch::flycast_firmware_readiness,
                                 ),
                             }
                         })

@@ -40,7 +40,7 @@ impl ArchiveFsApp {
         if !is_rpcs3_route(w) {
             return Err("RPCS3 patches are not selected".into());
         }
-        match self.build_launch_readiness_input(live) {
+        match self.build_shown_launch_readiness_input(live) {
             crate::launch_readiness_page::LaunchReadinessInput::Plan {
                 plan,
                 rpcs3: Some(context),

@@ -277,7 +277,7 @@ fn check_grant_path(path: &Path) -> Result<(), InstallationError> {
     let text = path
         .to_str()
         .ok_or_else(|| unsafe_grant("path is not UTF-8"))?;
-    if text.contains([':', '\0', '\n']) {
+    if text.contains([':', '\0', '\n', '\\']) {
         return Err(unsafe_grant(
             "path contains a character Flatpak would misparse",
         ));

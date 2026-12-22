@@ -14,6 +14,7 @@ use archivefs_core::dat::auto_identify::{
     AutoPhase, lower_this_thread_priority, run_background_pass_reusing,
 };
 use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
+use archivefs_core::dat::configured_catalogues::same_catalogues;
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress};
 use archivefs_core::dat::workflow_status::{GameCounts, HoldReason, LastCount, Work, WorkKind};
 use archivefs_core::safe_read::TrustedRoots;
@@ -513,6 +514,8 @@ impl State {
             }
             Ok(Ok(counts)) => {
                 self.status_counts = Some(LastCount::from_collection(&counts));
+                // An update of the catalogues arrived meanwhile: nobody has to ask.
+                self.counts_stale |= counts.catalogues_changed;
                 // A library that can be counted has been scanned.
                 self.nothing_scanned = false;
                 self.counts = Some(counts);
@@ -712,7 +715,7 @@ impl State {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
                 self.saved |= report.saved() > 0;
-                self.counts_stale |= report.saved() > 0;
+                self.counts_stale |= report.saved() > 0 || report.catalogues_changed;
                 self.totals.read += report.read();
                 self.totals.verified += report.verified();
                 self.totals.no_match += report.no_match();
@@ -1176,12 +1179,12 @@ fn production_pass(
         .lock()
         .map(|mut plans| plans.take())
         .unwrap_or((None, 0));
-    let report = run_background_pass_reusing(
+    let mut report = run_background_pass_reusing(
         &database,
         &AutoPassInputs {
             configured: &configured,
             for_platform: &|platform| catalogues.for_platform(platform),
-            resolve: &|id| catalogues.resolve(id),
+            resolve: &|id| catalogues.resolve_in(&configured, id),
             trusted: &trusted,
             gate: &archivefs_core::dat::rename_apply::writer_gate::check,
             make_backup: &|path| {
@@ -1199,6 +1202,12 @@ fn production_pass(
         progress,
         &mut kept,
     );
+    if let Ok(report) = &mut report
+        && !same_catalogues(&configured, &catalogues.configured())
+    {
+        report.catalogues_changed = true;
+        kept = None;
+    }
     if let Ok(mut plans) = plans.lock() {
         plans.put_back(kept, generation);
     }
