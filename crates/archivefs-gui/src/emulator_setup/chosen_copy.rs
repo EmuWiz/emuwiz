@@ -1979,6 +1979,10 @@ mod tests {
         ("snes9x", "/g/a.sfc"),
         ("stella", "/g/a.a26"),
         ("vice", "/g/a.d64"),
+        // Dolphin and RetroArch's dolphin core are both automatic candidates
+        // for GameCube, so a usable Dolphin would make Play ask, not lead:
+        // a gone Dolphin holds nothing there.
+        ("dolphin", "/g/game.rvz"),
     ];
 
     /// The rows whose game is held: where that emulator is the automatic
@@ -1992,6 +1996,10 @@ mod tests {
     /// play, the platform map names no RetroArch core and no other
     /// standalone, so a held game has no "Play once" to offer.
     const NO_STAND_IN: &[(&str, &str)] = &[
+        (
+            "shadps4",
+            "PS4: the platform map names no RetroArch core and no other standalone",
+        ),
         (
             "pcsx2",
             "PS2: the platform map names no RetroArch core and no other standalone",
