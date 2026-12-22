@@ -71,6 +71,19 @@ pub(crate) fn state(game: &Path, history_root: &Path) -> InstalledState {
     InstalledState { written, on }
 }
 
+/// The names of the cheats switched on in a cheat file, read as the file says.
+fn switched_on_in(file: &Path) -> std::collections::BTreeSet<String> {
+    archivefs_core::cheat_finder::cht_add::cheats_in_file(file)
+        .map(|cheats| {
+            cheats
+                .into_iter()
+                .filter(|c| c.enabled)
+                .map(|c| c.description)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// What the game's page says before Play, and what the button there does.
 pub(crate) fn card_words(state: &InstalledState) -> Option<(String, CardButton)> {
     if state.on.is_empty() {
@@ -117,21 +130,21 @@ pub(crate) fn offer_from(request: &RetroArchLaunchRequest, written: WrittenCht) 
         // The game's page asks once; this Play stays ordinary.
         WrittenCht::Earlier(file) => {
             return decide_unusable(
-                request,
                 &file,
                 "they were saved with an earlier version of EmuWiz; confirm on the game's page that they are for this game",
             );
         }
-        WrittenCht::Unusable { file, why } => return decide_unusable(request, &file, &why),
+        WrittenCht::Unusable { file, why } => return decide_unusable(&file, &why),
     };
     let mut choice = match Choice::load(request, &file) {
         Ok(choice) => choice,
         Err(why) => return Offer::Ordinary(not_used(&why)),
     };
+    let switched_on = switched_on_in(&file);
     let on: Vec<&mut Row> = choice
         .rows
         .iter_mut()
-        .filter(|row| row.on_by_default())
+        .filter(|row| switched_on.contains(&row.candidate.title))
         .collect();
     if on.is_empty() {
         return Offer::Nothing;
@@ -172,10 +185,11 @@ pub(crate) fn offer_from(request: &RetroArchLaunchRequest, written: WrittenCht) 
 /// A file that changed (RetroArch rewrites it when a game closes) or cannot
 /// be read: the card says so only when a cheat is switched on in it, so a
 /// file with nothing on never adds a line.
-fn decide_unusable(request: &RetroArchLaunchRequest, file: &Path, why: &str) -> Offer {
-    match Choice::load(request, file) {
-        Ok(choice) if choice.rows.iter().any(Row::on_by_default) => Offer::Ordinary(not_used(why)),
-        _ => Offer::Nothing,
+fn decide_unusable(file: &Path, why: &str) -> Offer {
+    if switched_on_in(file).is_empty() {
+        Offer::Nothing
+    } else {
+        Offer::Ordinary(not_used(why))
     }
 }
 
