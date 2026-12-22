@@ -604,6 +604,8 @@ fn a_failing_batch_is_rolled_back_whole() {
 fn the_preview_and_the_confirmation_use_one_rule_for_games_that_already_have_a_system() {
     use crate::database::{ARCHIVE_MEMBER_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE};
     let mut lib = Lib::new();
+    // The folder is offered because its name suggests the system.
+    lib.game("C64/Plain.tap", Some((C64, "folder_alias")));
     // Read from the file's own content, inside an archive: stays.
     let inside = lib.game(
         "C64/Inside.tap",
@@ -629,7 +631,7 @@ fn the_preview_and_the_confirmation_use_one_rule_for_games_that_already_have_a_s
     // The confirmation did exactly what the preview said.
     assert_eq!(done.conflicts.len(), 1);
     assert_eq!(done.conflicts[0].path, lib.root.join("C64/Inside.tap"));
-    assert_eq!(done.confirmed, 2);
+    assert_eq!(done.confirmed, 3);
     assert_eq!(
         lib.current(inside),
         pair("ZX Spectrum", ARCHIVE_MEMBER_PLATFORM_SOURCE)
