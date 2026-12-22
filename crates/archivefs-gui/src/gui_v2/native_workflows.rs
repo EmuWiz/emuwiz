@@ -78,6 +78,12 @@ pub(super) struct NativeWorkflows {
     folder_confirm_requested: Option<(PathBuf, String)>,
     /// The Launch page's "several folders at once" shortcut was pressed.
     folder_review_requested: bool,
+    /// Folders the question "are all these games for one system?" is not
+    /// asked for: one the person said "Not now" to (kept while the app runs,
+    /// so it is not asked on every game's page), and folders that hold games
+    /// of several systems, where one answer cannot be right.
+    folder_question_off: std::collections::BTreeSet<PathBuf>,
+    mixed_folders: std::collections::BTreeSet<PathBuf>,
     /// "Rename also updates RomM's title", read when the RomM card is first
     /// drawn and after each change (and why saving it failed, if it did).
     romm_title_setting: Option<bool>,
@@ -707,6 +713,8 @@ impl NativeWorkflows {
             scan_run_seen: None,
             folder_confirm_requested: None,
             folder_review_requested: false,
+            folder_question_off: Default::default(),
+            mixed_folders: Default::default(),
             romm_title_setting: None,
             romm_title_setting_error: None,
             romm_title_token_draft: None,
@@ -1280,6 +1288,8 @@ impl NativeWorkflows {
                 && trial_systems.contains(&system)
                 && let Some(folder) =
                     archivefs_core::confirmed_folders::suggested_folder(path, system)
+                && !self.folder_question_off.contains(&folder)
+                && !self.mixed_folders.contains(&folder)
             {
                 let name = archivefs_core::platform::display_name_for(system);
                 let folder_name = folder.file_name().map_or_else(
@@ -1293,7 +1303,7 @@ impl NativeWorkflows {
                     "Are all the games in \"{folder_name}\" for the {name}?"
                 ));
                 ui.label(
-                    "Say yes once and the games in this folder that fit, and any added to it later, play with one click. Games that already have their own system from their content or your choice keep it. It is your choice, not identification, and you can change it any time under Confirmed folders.",
+                    "Say yes once and the games in this folder that fit, and any added to it later, play with one click. Games that already have their own system from their content or your choice keep it. It is your choice, not identification, and you can change it any time under Detect Systems.",
                 );
                 if ui
                     .add(egui::Button::new(format!(
@@ -1302,7 +1312,14 @@ impl NativeWorkflows {
                     .on_hover_text("Shows what confirming this folder would do before anything changes. Its games, and games added to it later, then play without asking. Your choice, not identification; you can undo it.")
                     .clicked()
                 {
-                    self.folder_confirm_requested = Some((folder, system.to_string()));
+                    self.folder_confirm_requested = Some((folder.clone(), system.to_string()));
+                }
+                if ui
+                    .button("Not now")
+                    .on_hover_text("Stops asking about this folder. You can still confirm it any time under Detect Systems.")
+                    .clicked()
+                {
+                    self.folder_question_off.insert(folder);
                 }
                 if ui
                     .button("Review several folders at once…")
@@ -2078,6 +2095,12 @@ impl NativeWorkflows {
     /// True once after a scan finished here (its run id changed): the pages
     /// that keep their own read of the library must read it again. The first
     /// look only records the current run.
+    /// Folders that hold games of several systems (from the Detect Systems
+    /// preview): the one-answer question is not asked for them.
+    pub(super) fn set_mixed_folders(&mut self, folders: std::collections::BTreeSet<PathBuf>) {
+        self.mixed_folders = folders;
+    }
+
     pub(super) fn take_scan_finished(&mut self) -> bool {
         let now = match &self.app.database_state {
             crate::DatabaseState::Ready {

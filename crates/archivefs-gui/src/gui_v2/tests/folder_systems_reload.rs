@@ -39,11 +39,42 @@ fn a_refused_library_load_keeps_the_reload_request_and_the_next_one_runs_once() 
     app.load_job = Some(7);
     assert!(!app.library_reload_due(true));
     assert!(app.library_reload_wanted, "the request must not be used up");
-    assert!(!app.library_reload_due(false), "still refused while it runs");
+    assert!(
+        !app.library_reload_due(false),
+        "still refused while it runs"
+    );
     assert!(app.library_reload_wanted);
     // The next possible moment: it runs, exactly once.
     app.load_job = None;
     assert!(app.library_reload_due(false));
     assert!(!app.library_reload_due(false), "one reload per request");
     assert!(!app.library_reload_wanted);
+}
+
+#[test]
+fn a_library_that_arrives_during_a_folder_read_goes_through_the_event_path() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    // A read of the folders is running when a scan's new library arrives.
+    app.folder_systems.job = Some(11);
+    app.load_job = Some(12);
+    answers
+        .send(Event::Finished {
+            id: 12,
+            outcome: Ok(Payload::Library(std::sync::Arc::new(Library::new(
+                Vec::new(),
+            )))),
+        })
+        .unwrap();
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    assert!(
+        app.folder_systems.library_changed_during_read,
+        "the arriving library must be remembered, not set by hand"
+    );
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(!app.folder_systems.loaded, "it is read again");
 }

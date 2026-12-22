@@ -700,7 +700,10 @@ fn the_preview_totals_equal_what_the_confirmation_does_nested_folders_included()
     // A subfolder already confirmed as another system: its games are not
     // this folder's, so the preview must not count them.
     lib.game("C64/C128/Inner.d71", Some((C128, CONFIRMED_FOLDER_SOURCE)));
-    lib.game("C64/C128/InnerGuess.d71", Some((C128, "heuristic-path-detector")));
+    lib.game(
+        "C64/C128/InnerGuess.d71",
+        Some((C128, "heuristic-path-detector")),
+    );
     let outer = lib.root.join("C64");
     let inner = outer.join("C128");
     confirm(&mut lib.db, &lib.store, &[(inner, C128.into())]).unwrap();

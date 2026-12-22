@@ -36,6 +36,10 @@ pub(super) struct State {
     pub lost_ticks: usize,
     /// The library changed while a read of the folders was running.
     pub library_changed_during_read: bool,
+    /// The read that is running (or ran last) was the automatic one.
+    pub last_was_load: bool,
+    /// The error shown came from something the person asked for.
+    pub error_from_action: bool,
     pub result: Option<String>,
     pub error: Option<String>,
     /// Why a folder cannot be reached, in plain words, by folder.
@@ -82,9 +86,16 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             }
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
-            let applied =
-                folders::confirm(&mut database, &store, &here).map_err(|e| e.to_string())?;
-            let mut note = confirmed_note(here.len(), &applied);
+            // An error part-way keeps the rule and the batches already
+            // written: the page is read again and says so, instead of
+            // showing only an error over a changed library.
+            let mut note = match folders::confirm(&mut database, &store, &here) {
+                Ok(applied) => confirmed_note(here.len(), &applied),
+                Err(error) => format!(
+                    "Confirming stopped part-way ({}). What was already confirmed stays, and Undo on the folder takes it back. Your game files were not changed.",
+                    error.to_string().trim_start_matches("database error: ")
+                ),
+            };
             if !away.is_empty() {
                 note.push(' ');
                 note.push_str(&away_text(&away));
@@ -263,7 +274,12 @@ impl App {
             self.activity
                 .queue_with(label, Route::FolderSystems, CancelPolicy::NotCancellable);
         self.folder_systems.job = Some(job);
-        self.folder_systems.error = None;
+        // The automatic re-read does not wipe an error a person's action left.
+        self.folder_systems.last_was_load = matches!(action, FolderAction::Load);
+        if !self.folder_systems.last_was_load {
+            self.folder_systems.error = None;
+            self.folder_systems.error_from_action = false;
+        }
         self.send(job, Command::FolderSystems { action });
     }
 
@@ -271,10 +287,15 @@ impl App {
         let state = &mut self.folder_systems;
         state.job = None;
         // A library change that arrived during this read is not lost: the
-        // preview is read again.
-        state.loaded = !std::mem::take(&mut state.library_changed_during_read);
+        // preview is read again, and what this outdated answer cannot decide
+        // (ticks, the folder to tick) waits for that read.
+        let outdated = std::mem::take(&mut state.library_changed_during_read);
+        state.loaded = !outdated;
         match result {
             Ok(found) => {
+                if !state.error_from_action {
+                    state.error = None;
+                }
                 let changed = found.note.is_some();
                 state.rules = found.rules;
                 state.candidates = found.candidates;
@@ -284,14 +305,17 @@ impl App {
                 }
                 state.result = found.note.or(state.result.take());
                 let before = state.ticked.len();
-                state.ticked.retain(|key| {
-                    state
-                        .candidates
-                        .iter()
-                        .any(|c| (&c.folder, &c.platform) == (&key.0, &key.1) && offerable(c))
-                });
-                state.lost_ticks = before - state.ticked.len();
-                if let Some(wanted) = state.wanted.take() {
+                if !outdated {
+                    state.ticked.retain(|key| {
+                        state
+                            .candidates
+                            .iter()
+                            .any(|c| (&c.folder, &c.platform) == (&key.0, &key.1) && offerable(c))
+                    });
+                    state.lost_ticks = before - state.ticked.len();
+                }
+                // The folder to tick stays until a read that is current.
+                if let Some(wanted) = state.wanted.take_if(|_| !outdated) {
                     let found = state
                         .candidates
                         .iter()
@@ -310,6 +334,15 @@ impl App {
                         }
                     }
                 }
+                let mixed = state
+                    .candidates
+                    .iter()
+                    .filter(|c| c.mixed > 0)
+                    .map(|c| c.folder.clone())
+                    .collect();
+                if let Some(workflows) = &mut self.native_workflows {
+                    workflows.set_mixed_folders(mixed);
+                }
                 if changed {
                     // Every game's system may have changed: read the library
                     // again and forget launch answers given before.
@@ -318,6 +351,7 @@ impl App {
                 }
             }
             Err(error) => {
+                state.error_from_action = !state.last_was_load;
                 state.error = Some(error.trim_start_matches("database error: ").to_string())
             }
         }
