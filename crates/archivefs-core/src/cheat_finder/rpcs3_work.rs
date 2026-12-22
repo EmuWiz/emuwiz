@@ -15,17 +15,24 @@
 //! - **Checked before, read back after.** The game is stopped, its program
 //!   must still be the one first seen, the bytes there before are read, the
 //!   change is written and read back, and the game runs again if it was
-//!   running (measured on RPCS3 0.0.42: a stop takes 3-15 ms).
+//!   running (measured on RPCS3 0.0.42: a stop takes 3-15 ms). If it cannot
+//!   be stopped or does not run again, it is told to run, writing closes and
+//!   the session must end; the old value stays in the evidence. Read-only
+//!   memory is refused by RPCS3 itself and changes nothing.
 //! - **Held values** are written only by the session's own tick, at most
 //!   four, none overlapping, and only after one change was seen to arrive.
 //!
 //! One GDB connection is kept for the session: RPCS3 stops answering a new
 //! connection while the game runs after one was closed.
 //!
+//! The session is started by a launcher that does not exist yet (it follows
+//! the shared "which installation Play starts" function); until then nothing
+//! can start one.
+//!
 //! [`write_binding`]: WorkSession::write_binding
 
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use archivefs_memscan::{
     BackendError, BackendReport, Capabilities, ContentIdentity, FrameCount, MemoryBackend,
@@ -42,6 +49,10 @@ use super::write::{
     profile_may_write, write_allowlist,
 };
 use super::write_op::WriteOutcome;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// The one profile an RPCS3 session writes under.
 pub const PROFILE_ID: &str = super::profiles::RPCS3_PROFILE_ID;
@@ -178,12 +189,17 @@ impl<S: Read + Write> Rpcs3Work<S> {
         state: SessionState,
         byte_order: Option<Order>,
         others: &[ActiveEntry],
+        timeout: Duration,
     ) -> WriteOutcome {
         if let Err(why) = self.judge(request, state, byte_order, others) {
             return Self::refuse(why);
         }
         let bytes = request.value.bytes();
-        match self.backend.change(u64::from(request.address), &bytes) {
+        let deadline = Instant::now() + timeout;
+        match self
+            .backend
+            .change(u64::from(request.address), &bytes, deadline)
+        {
             Ok(before) => {
                 if request.kind == WriteKind::SetOnce {
                     self.proved = true;
@@ -200,12 +216,19 @@ impl<S: Read + Write> Rpcs3Work<S> {
                     replies: Vec::new(),
                 }
             }
-            Err(ChangeError::Answer(what)) => {
+            // Read-only memory: RPCS3 said no and nothing changed. Writing stays open.
+            Err(ChangeError::Refused(why)) => Self::refuse(why),
+            Err(ChangeError::Answer { why, before }) => {
                 let reason = "RPCS3 did not take the change as expected".to_string();
                 self.lock.close(&reason);
                 self.held.clear();
+                // The old value is kept in the evidence, so it can be put back.
+                let replies = match before {
+                    Some(before) => format!("{why}; the bytes there before: {}", hex(&before)),
+                    None => why,
+                };
                 WriteOutcome::Failed {
-                    evidence: self.evidence(request, &reason, what),
+                    evidence: self.evidence(request, &reason, replies),
                     failure: SeriousFailure { reason },
                 }
             }
@@ -270,7 +293,7 @@ impl<S: Read + Write> WorkSession for Rpcs3Work<S> {
         byte_order: Option<Order>,
         active: &[ActiveEntry],
         _pause_confirmed: bool,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> WriteOutcome {
         if request.kind == WriteKind::FreezeTick {
             return Self::refuse("a held value is written only by the session's own freeze tick");
@@ -278,7 +301,7 @@ impl<S: Read + Write> WorkSession for Rpcs3Work<S> {
         // Every held entry counts as active, whatever the caller passed.
         let mut others = active.to_vec();
         others.extend(self.spans(None));
-        self.write_inner(request, state, byte_order, &others)
+        self.write_inner(request, state, byte_order, &others, timeout)
     }
 
     fn needs_first_write(&self) -> bool {
@@ -319,7 +342,7 @@ impl<S: Read + Write> WorkSession for Rpcs3Work<S> {
 
     fn freeze_tick(
         &mut self,
-        _timeout: Duration,
+        timeout: Duration,
         byte_order: Option<Order>,
     ) -> Vec<(Held, WriteOutcome)> {
         let mut out = Vec::new();
@@ -335,7 +358,8 @@ impl<S: Read + Write> WorkSession for Rpcs3Work<S> {
                 kind: WriteKind::FreezeTick,
             };
             let others = self.spans(Some(held.address));
-            let outcome = self.write_inner(&request, SessionState::Active, byte_order, &others);
+            let outcome =
+                self.write_inner(&request, SessionState::Active, byte_order, &others, timeout);
             let clean = matches!(outcome, WriteOutcome::Written(_));
             out.push((held, outcome));
             if !clean {

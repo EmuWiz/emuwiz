@@ -272,9 +272,10 @@ pub fn write_allowlist(profile_id: &str) -> &'static [Span] {
         start: 0x0010_0000,
         end: 0x03F0_0000,
     }];
-    // RPCS3 (CALIBURN 2026-12-21): the program's data and the game's heap.
-    // Program code and the stacks stay out; read-only pages also refuse a
-    // write (measured: E03).
+    // RPCS3 (CALIBURN 2026-12-21): the program's range and the game's heap;
+    // the stacks and everything else stay out. The program's range includes
+    // its code, which RPCS3 refuses to write (measured: E03, nothing changes),
+    // so the refusal, not this list, protects it.
     const PS3_GAME: [Span; 2] = [
         Span {
             start: 0x0001_0000,

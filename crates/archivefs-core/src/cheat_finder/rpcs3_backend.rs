@@ -1,6 +1,8 @@
-//! The Cheat Finder's view of a PlayStation 3 game running in RPCS3: search
-//! only. Memory is read through RPCS3's own GDB server; nothing here writes
-//! guest memory. Measured on RPCS3 0.0.42 with a real game, 2026-12-13.
+//! The Cheat Finder's view of a PlayStation 3 game running in RPCS3. Memory
+//! is read and, for a checked change, written through RPCS3's own GDB
+//! server; whether a change may happen is judged by the write gate
+//! ([`super::rpcs3_work`]), never here. Measured on RPCS3 0.0.42 with a real
+//! game, 2026-12-13.
 //!
 //! RPCS3 stops the game when the connection opens, `vCont;c` lets it run and
 //! the byte `0x03` stops it again (3 to 15 ms). Memory is only answered
@@ -12,6 +14,7 @@
 //! by asking: one byte every 64 KiB, the console's smallest mapping.
 
 use std::io::{Read, Write};
+use std::time::Instant;
 
 use archivefs_memscan::{
     Attr, BackendError, BackendReport, BankIdentity, ByteOrder, Capabilities, CapabilityStatus,
@@ -66,8 +69,25 @@ const PROGRAM_PROOF: usize = 0x100;
 pub enum ChangeError {
     /// The machine no longer holds the game that was started.
     OtherGame(String),
-    /// RPCS3 did not take the change as expected.
-    Answer(String),
+    /// RPCS3 refused cleanly (for example read-only memory) and the bytes
+    /// there are what they were: nothing changed.
+    Refused(String),
+    /// RPCS3 did not take the change as expected, or did not run again. The
+    /// change may or may not have landed. `before` is what was there before,
+    /// when it was read: the caller keeps and shows it so it can be put back.
+    Answer {
+        why: String,
+        before: Option<Vec<u8>>,
+    },
+}
+
+impl ChangeError {
+    fn answer(why: impl Into<String>, before: Option<Vec<u8>>) -> Self {
+        Self::Answer {
+            why: why.into(),
+            before,
+        }
+    }
 }
 
 impl<S: Read + Write> Rpcs3Backend<S> {
@@ -113,48 +133,87 @@ impl<S: Read + Write> Rpcs3Backend<S> {
             Err(BackendError::Refused(_)) => {
                 Err(ChangeError::OtherGame("the game's program is gone".into()))
             }
-            Err(other) => Err(ChangeError::Answer(other.to_string())),
+            Err(other) => Err(ChangeError::answer(other.to_string(), None)),
         }
     }
 
-    /// Changes `bytes` at `address` in the stopped game, leaving it running
-    /// or stopped as it was found. Returns the bytes that were there. The
-    /// game is checked first, and the new bytes are read back.
-    pub fn change(&mut self, address: u64, bytes: &[u8]) -> Result<Vec<u8>, ChangeError> {
+    /// Changes `bytes` at `address` in the game, stopping it for the change
+    /// and leaving it running or stopped as it was found. Returns the bytes
+    /// that were there. The game is checked first, and the new bytes are
+    /// read back. Nothing is started after `deadline`. If the game cannot be
+    /// stopped, or does not run again, it is told to run and the error says
+    /// so; the caller ends the session.
+    pub fn change(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Result<Vec<u8>, ChangeError> {
         let ran = self.gdb.is_running();
-        self.gdb
-            .interrupt()
-            .map_err(|e| ChangeError::Answer(e.to_string()))?;
-        let done = self.change_stopped(address, bytes);
+        if let Err(e) = self.gdb.interrupt() {
+            let _ = self.gdb.resume();
+            return Err(ChangeError::answer(
+                format!("RPCS3 did not stop for the change ({e}); it was told to run again"),
+                None,
+            ));
+        }
+        let done = self.change_stopped(address, bytes, deadline);
         if ran && let Err(e) = self.gdb.resume() {
-            return Err(done.err().unwrap_or(ChangeError::Answer(format!(
-                "RPCS3 did not resume after the change ({e})"
-            ))));
+            return Err(match done {
+                Ok(before) => ChangeError::answer(
+                    format!("the change was made but RPCS3 did not run again ({e})"),
+                    Some(before),
+                ),
+                Err(ChangeError::Answer { why, before }) => ChangeError::answer(
+                    format!("{why}; RPCS3 also did not run again ({e})"),
+                    before,
+                ),
+                Err(other) => other,
+            });
         }
         done
     }
 
-    fn change_stopped(&mut self, address: u64, bytes: &[u8]) -> Result<Vec<u8>, ChangeError> {
-        self.holds_game()?;
-        let answer = |e: BackendError| ChangeError::Answer(e.to_string());
-        let before = self.gdb.read_memory(address, bytes.len()).map_err(answer)?;
-        // Reads the bytes back and refuses anything else than what it wrote.
-        self.gdb.write_memory(address, bytes).map_err(answer)?;
-        Ok(before)
-    }
-
-    /// Runs `with` on the stopped game and leaves it as it was found.
-    fn stopped<T>(
+    fn change_stopped(
         &mut self,
-        with: impl FnOnce(&mut Self) -> Result<T, BackendError>,
-    ) -> Result<T, BackendError> {
-        let ran = self.gdb.is_running();
-        self.gdb.interrupt()?;
-        let out = with(self);
-        if ran {
-            self.gdb.resume()?;
+        address: u64,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> Result<Vec<u8>, ChangeError> {
+        let late = || Instant::now() > deadline;
+        self.holds_game()?;
+        let before = self
+            .gdb
+            .read_memory(address, bytes.len())
+            .map_err(|e| ChangeError::answer(e.to_string(), None))?;
+        if late() {
+            return Err(ChangeError::Refused(
+                "the change took too long to start; nothing was changed".into(),
+            ));
         }
-        out
+        // Writes, then reads the bytes back and refuses anything else.
+        if let Err(e) = self.gdb.write_memory(address, bytes) {
+            let now = if self.gdb.is_out_of_step() {
+                None
+            } else {
+                self.gdb.read_memory(address, bytes.len()).ok()
+            };
+            if matches!(e, BackendError::Refused(_)) && now.as_deref() == Some(&before[..]) {
+                return Err(ChangeError::Refused(e.to_string()));
+            }
+            return Err(ChangeError::answer(
+                format!(
+                    "{e}{}",
+                    match now.as_deref() {
+                        Some(n) if n == bytes => "; the new bytes are in place",
+                        Some(_) => "; the bytes there are neither the old nor the new ones",
+                        None => "; what is there now could not be read",
+                    }
+                ),
+                Some(before),
+            ));
+        }
+        Ok(before)
     }
 
     /// Whether the byte at `addr` exists now.
@@ -255,7 +314,13 @@ impl<S: Read + Write> MemoryBackend for Rpcs3Backend<S> {
     }
 
     fn identity(&mut self) -> Result<ContentIdentity, BackendError> {
-        self.stopped(Self::check_loaded)?;
+        self.stopped(|this| match this.program {
+            // Once a program was recorded, it must still be the one.
+            Some(_) => this
+                .holds_game()
+                .map_err(|e| BackendError::Refused(format!("{e:?}"))),
+            None => this.check_loaded(),
+        })?;
         Ok(self.content())
     }
 

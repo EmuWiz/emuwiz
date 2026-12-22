@@ -87,8 +87,8 @@ fn nothing_is_written_before_binding() {
 #[test]
 fn only_the_games_memory_big_endian_and_at_most_32_bits_is_changed() {
     let mut w = bound();
-    // The program's code (read-only), a stack, and nothing at all.
-    for address in [0x1_0100u32, 0xD000_0000, 0x4000_0000, 0x2000_0000] {
+    // A stack, memory above the heap, and a gap: outside the allowlist.
+    for address in [0xD000_0000u32, 0x4000_0000, 0x2000_0000] {
         assert!(
             matches!(
                 once(&mut w, &set(address, Value::U8(1))),
@@ -112,6 +112,19 @@ fn only_the_games_memory_big_endian_and_at_most_32_bits_is_changed() {
 }
 
 #[test]
+fn program_code_is_inside_the_list_but_rpcs3_refuses_and_writing_stays_open() {
+    let mut w = bound();
+    assert!(matches!(
+        once(&mut w, &set(0x1_0100, Value::U8(1))),
+        WriteOutcome::Refused(_)
+    ));
+    assert!(matches!(
+        once(&mut w, &set(GOLD, u32be(1))),
+        WriteOutcome::Written(_)
+    ));
+}
+
+#[test]
 fn another_game_in_the_machine_writes_nothing_and_closes_writing() {
     let mut w = bound();
     let mut other = game();
@@ -129,16 +142,27 @@ fn another_game_in_the_machine_writes_nothing_and_closes_writing() {
 }
 
 #[test]
-fn a_page_that_cannot_be_written_is_a_serious_failure_that_closes_writing() {
-    let mut w = bound();
-    // Inside the allowlist, but in program code: RPCS3 answers E03.
+fn a_connection_lost_after_a_write_is_a_serious_failure_that_keeps_the_old_value() {
+    let mut fake = game();
+    fake.close_after_write = true;
+    let mut backend = Rpcs3Backend::new(GdbRemote::connect(fake).unwrap(), "TEST00001");
+    backend.probe().unwrap();
+    let mut w = Rpcs3Work::new(backend, "TEST00001", "build-1");
+    w.write_binding("s1", PROFILE_ID).unwrap();
+    match once(&mut w, &set(GOLD, u32be(150))) {
+        WriteOutcome::Failed { evidence, .. } => {
+            assert!(
+                evidence.replies.contains(&format!("{:02x}", 100u8)),
+                "{}",
+                evidence.replies
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // Closed for the rest of the session.
     assert!(matches!(
-        once(&mut w, &set(0x2_0000, Value::U8(1))),
-        WriteOutcome::Failed { .. } | WriteOutcome::Refused(_)
-    ));
-    assert!(matches!(
-        once(&mut w, &set(GOLD, u32be(1))),
-        WriteOutcome::Refused(_) | WriteOutcome::Failed { .. }
+        once(&mut w, &set(GOLD, u32be(2))),
+        WriteOutcome::Refused(_)
     ));
 }
 

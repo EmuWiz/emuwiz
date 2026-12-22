@@ -14,6 +14,16 @@ pub(crate) struct Fake {
     packet: Vec<u8>,
     pending: VecDeque<u8>,
     pub(crate) ignored_while_running: usize,
+    /// Faults. A command starting with this text is acknowledged but never
+    /// answered (a lost reply).
+    pub(crate) lose_reply_to: Option<&'static str>,
+    /// The reply to a stop request is not a stop.
+    pub(crate) garble_stop: bool,
+    /// After a write the connection is closed.
+    pub(crate) close_after_write: bool,
+    /// Reads answer half of what was asked.
+    pub(crate) short_reads: bool,
+    closed: bool,
 }
 
 impl Fake {
@@ -26,6 +36,9 @@ impl Fake {
 
     fn command(&mut self, text: &str) {
         self.pending.push_back(b'+');
+        if self.lose_reply_to.is_some_and(|p| text.starts_with(p)) {
+            return;
+        }
         if text == "vCont;c" {
             self.running = true;
         } else if text.starts_with("qSupported") {
@@ -37,6 +50,13 @@ impl Fake {
             let found = self.memory.iter().find_map(|(start, bytes)| {
                 let from = usize::try_from(at.checked_sub(*start)?).ok()?;
                 bytes.get(from..from.checked_add(len)?)
+            });
+            let found = found.map(|b| {
+                if self.short_reads {
+                    &b[..b.len() / 2]
+                } else {
+                    b
+                }
             });
             match found.map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>()) {
                 Some(hex) => self.answer(hex.as_bytes()),
@@ -58,6 +78,7 @@ impl Fake {
                 Some(slot) if at >= 0x3000_0000 => {
                     slot.copy_from_slice(&bytes);
                     self.answer(b"OK");
+                    self.closed = self.close_after_write;
                 }
                 // Program code is read-only, as measured: E03.
                 _ => self.answer(b"E03"),
@@ -75,6 +96,7 @@ impl Read for Fake {
                 buf[0] = byte;
                 Ok(1)
             }
+            None if self.closed => Ok(0),
             None => Err(std::io::ErrorKind::WouldBlock.into()),
         }
     }
@@ -86,7 +108,7 @@ impl Write for Fake {
             if self.running {
                 if *byte == 0x03 {
                     self.running = false;
-                    self.answer(b"S05");
+                    self.answer(if self.garble_stop { b"OK" } else { b"S05" });
                 } else if *byte == b'$' {
                     self.ignored_while_running += 1;
                 }

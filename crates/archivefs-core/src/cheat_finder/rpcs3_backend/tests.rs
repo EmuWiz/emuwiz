@@ -1,6 +1,8 @@
 use archivefs_memscan::{BackendError, MemoryBackend};
 
 use super::super::gdb_remote::GdbRemote;
+use std::time::{Duration, Instant};
+
 use super::fake::{Fake, game};
 use super::{ChangeError, Rpcs3Backend};
 
@@ -109,11 +111,17 @@ fn probed(fake: Fake) -> Rpcs3Backend<Fake> {
     b
 }
 
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
 #[test]
 fn a_change_is_checked_written_read_back_and_leaves_the_game_running() {
     let mut b = probed(game());
     b.resume().unwrap();
-    let before = b.change(0x3000_0010, &150u32.to_be_bytes()).unwrap();
+    let before = b
+        .change(0x3000_0010, &150u32.to_be_bytes(), soon())
+        .unwrap();
     assert_eq!(before, 100u32.to_be_bytes());
     assert!(
         !b.is_paused().unwrap(),
@@ -125,26 +133,92 @@ fn a_change_is_checked_written_read_back_and_leaves_the_game_running() {
 #[test]
 fn a_change_to_a_stopped_game_leaves_it_stopped() {
     let mut b = probed(game());
-    b.change(0x3000_0010, &[1]).unwrap();
+    b.change(0x3000_0010, &[1], soon()).unwrap();
     assert!(b.is_paused().unwrap());
 }
 
 #[test]
-fn another_game_or_a_read_only_page_is_refused_and_nothing_is_written() {
+fn read_only_memory_is_refused_by_rpcs3_and_changes_nothing_and_writing_goes_on() {
     let mut b = probed(game());
-    // Program code is not writable.
+    // Program code is inside the allowlist and RPCS3 says no (E03).
     assert!(matches!(
-        b.change(0x1_0100, &[1]),
-        Err(ChangeError::Answer(_))
+        b.change(0x1_0100, &[1], soon()),
+        Err(ChangeError::Refused(_))
     ));
-    // The machine now holds a different program.
+    assert_eq!(b.read(0x1_0100, 1).unwrap().bytes, [0]);
+    // The connection is still in step: an ordinary change works.
+    b.change(0x3000_0010, &[7], soon()).unwrap();
+}
+
+#[test]
+fn another_game_is_refused_and_nothing_is_written() {
     let mut other = game();
     other.memory[0].1[8] = 0x55;
-    let mut b2 = probed(game());
-    b2.replace_connection(other);
+    let mut b = probed(game());
+    b.replace_connection(other);
     assert!(matches!(
-        b2.change(0x3000_0010, &[1]),
+        b.change(0x3000_0010, &[1], soon()),
         Err(ChangeError::OtherGame(_))
     ));
-    assert_eq!(b2.read(0x3000_0010, 4).unwrap().bytes, 100u32.to_be_bytes());
+    assert_eq!(b.read(0x3000_0010, 4).unwrap().bytes, 100u32.to_be_bytes());
+    assert!(b.identity().is_err(), "identity checks the program too");
+}
+
+#[test]
+fn a_lost_reply_stops_the_session_but_the_game_is_told_to_run() {
+    let mut fake = game();
+    fake.lose_reply_to = Some("m30000010");
+    let mut b = probed(fake);
+    b.resume().unwrap();
+    let error = b.change(0x3000_0010, &[1], soon()).unwrap_err();
+    assert!(matches!(error, ChangeError::Answer { .. }), "{error:?}");
+    // It is running, never left frozen, and nothing more is asked of RPCS3.
+    assert!(!b.is_paused().unwrap());
+    assert!(b.read(0x3000_0010, 4).is_err());
+}
+
+#[test]
+fn a_connection_lost_after_the_write_keeps_the_old_value() {
+    let mut fake = game();
+    fake.close_after_write = true;
+    let mut b = probed(fake);
+    match b.change(0x3000_0010, &150u32.to_be_bytes(), soon()) {
+        Err(ChangeError::Answer { why, before }) => {
+            assert_eq!(before, Some(100u32.to_be_bytes().to_vec()), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_stop_that_is_not_confirmed_still_ends_with_a_real_run_and_an_error() {
+    let mut fake = game();
+    fake.garble_stop = true;
+    let mut b = probed(fake);
+    b.resume().unwrap();
+    let error = b.change(0x3000_0010, &[1], soon()).unwrap_err();
+    assert!(matches!(error, ChangeError::Answer { .. }), "{error:?}");
+    assert!(
+        !b.is_paused().unwrap(),
+        "unknown is never taken for stopped"
+    );
+}
+
+#[test]
+fn a_change_that_starts_too_late_is_refused_and_changes_nothing() {
+    let mut b = probed(game());
+    let past = Instant::now() - Duration::from_secs(1);
+    assert!(matches!(
+        b.change(0x3000_0010, &[1], past),
+        Err(ChangeError::Refused(_))
+    ));
+    assert_eq!(b.read(0x3000_0010, 4).unwrap().bytes, 100u32.to_be_bytes());
+}
+
+#[test]
+fn a_short_read_is_an_error_not_wrong_bytes() {
+    let mut fake = game();
+    fake.short_reads = true;
+    let mut b = backend(fake);
+    assert!(b.probe().is_err() || b.read(0x3000_0010, 4).is_err());
 }
