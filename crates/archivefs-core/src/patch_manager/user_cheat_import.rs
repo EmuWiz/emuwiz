@@ -734,7 +734,7 @@ fn parse_one_file(
             let mut found = candidate_from_cht(path, provenance, document, limits, library);
             if let Some(read) = &snes9x {
                 let mut notes = vec![format!(
-                    "Snes9x's own cheat file: {} cheat(s) can be used, {} cannot",
+                    "Snes9x's own cheat file, only read here (nothing is applied or changed): {} cheat(s) read as codes, {} could not be",
                     read.usable,
                     read.unusable.len()
                 )];
@@ -1681,7 +1681,8 @@ cheat0_enable = true
         assert_eq!(report.candidates.len(), 1);
         let found = &report.candidates[0];
         assert_eq!(found.cheat_count, 1);
-        assert!(found.parser_warnings[0].contains("1 cheat(s) can be used, 1 cannot"));
+        assert!(found.parser_warnings[0].contains("only read here"));
+        assert!(found.parser_warnings[0].contains("1 cheat(s) read as codes, 1 could not be"));
         assert!(
             found
                 .parser_warnings
