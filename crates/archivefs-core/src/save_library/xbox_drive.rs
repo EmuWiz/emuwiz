@@ -977,6 +977,15 @@ impl<'a> DriveClosed<'a> {
         }
     }
 
+    /// Ends the lease on the new drive (after the exchange), saying whether
+    /// it was intact until then. Its open descriptor would otherwise stop
+    /// any fresh lease on the drive, including a new proof of closure.
+    pub fn release_incoming(&self) -> bool {
+        let intact = self.incoming_intact();
+        *lock_lease(&self.incoming) = None;
+        intact
+    }
+
     /// Nothing has opened the new drive file for writing since it was
     /// leased (true when it was never leased: see [`Self::lease_incoming`]).
     pub fn incoming_intact(&self) -> bool {

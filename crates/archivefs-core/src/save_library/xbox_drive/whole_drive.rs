@@ -631,9 +631,9 @@ fn restore_held(
     let swap = result.map_err(|e| (e.to_string(), e.may_have_replaced()))?;
     // Neither the old drive nor the new one was opened for writing, and the
     // new drive is provably closed under a fresh lease of its own.
-    let opened_during = !held.lease_intact()
-        || !held.incoming_intact()
-        || DriveClosed::prove(observer, drive).is_err();
+    let incoming_intact = held.release_incoming();
+    let opened_during =
+        !held.lease_intact() || !incoming_intact || DriveClosed::prove(observer, drive).is_err();
     Ok(DriveRestoreDone {
         swap,
         before,
