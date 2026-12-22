@@ -803,3 +803,86 @@ fn a_last_launch_with_a_sha1_stays_readable_by_dev_10_4_and_10_5_and_theirs_here
     record_last_launch(&records, &key, &origin, now_s()).unwrap();
     assert_eq!(last_launch(&records, &key).unwrap().game_sha1, None);
 }
+
+/// Review of B (M1): a kept value that is not a valid SHA-1 (cut off, say)
+/// counts as none, so a later read can still add the right one.
+#[test]
+fn a_kept_value_that_is_not_a_sha1_counts_as_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let key = h('e');
+    record_last_launch(&records, &key, &origin, now_s()).unwrap();
+    let path = launch_path(&records, &key).unwrap();
+    let mut damaged: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    damaged["game_sha1"] = serde_json::Value::String("a1b2c3".into());
+    fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+    record_last_launch(&records, &key, &origin, now_s()).unwrap();
+    assert_eq!(last_launch(&records, &key).unwrap().game_sha1, None);
+
+    fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+    link_game_sha1(&records, &key, &"a".repeat(40)).unwrap();
+    assert_eq!(
+        last_launch(&records, &key).unwrap().game_sha1,
+        Some("a".repeat(40))
+    );
+}
+
+/// Review of B (M3): once a valid SHA-1 is kept for the key, a later run
+/// reads nothing of the game. The second run's file would give a different
+/// SHA-1 if it were read; it is not, and the kept one stays.
+#[test]
+fn a_known_sha1_means_the_game_is_not_read_again() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+    let rom = dir.path().join("Zelda.gb");
+    fs::write(&rom, b"zelda rom bytes").unwrap();
+    let key = sha256_hex_of(b"zelda rom bytes");
+    let run = zelda_run(dir.path(), &rom, &key);
+    fs::write(folder.join("Zelda.state1"), b"state").unwrap();
+    record_retroarch_run(&records, &run, &folder, now_s()).unwrap();
+    assert!(link_game_sha1_in_background(records.clone(), &run, &BUSY));
+    wait_until_free(&BUSY);
+    let known = last_launch(&records, &key).unwrap().game_sha1.unwrap();
+
+    // A second run: the path is now a FIFO, so any read would hang.
+    fs::remove_file(&rom).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&rom)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let again = zelda_run(dir.path(), &rom, &key);
+    record_retroarch_run(&records, &again, &folder, now_s()).unwrap();
+    assert!(
+        !link_game_sha1_in_background(records.clone(), &again, &BUSY),
+        "no read is started"
+    );
+    assert!(!BUSY.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(last_launch(&records, &key).unwrap().game_sha1, Some(known));
+}
+
+/// Review of B (M5): the read slot is released when its thread ends without
+/// linking (here the records folder is unusable), so a later game's SHA-1
+/// is still read. The release is a drop guard, so an unwinding panic in the
+/// thread releases it the same way.
+#[test]
+fn the_read_slot_is_released_when_its_thread_ends() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    // A records root that is a file: linking fails inside the thread.
+    let records = dir.path().join("records");
+    fs::write(&records, b"not a folder").unwrap();
+    let rom = dir.path().join("Zelda.gb");
+    fs::write(&rom, b"zelda").unwrap();
+    let run = zelda_run(dir.path(), &rom, &sha256_hex_of(b"zelda"));
+    assert!(link_game_sha1_in_background(records.clone(), &run, &BUSY));
+    wait_until_free(&BUSY);
+    assert!(link_game_sha1_in_background(records, &run, &BUSY));
+    wait_until_free(&BUSY);
+}

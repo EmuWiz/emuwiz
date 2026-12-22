@@ -107,6 +107,43 @@ pub struct LastLaunch {
 /// SHA-1 added to it later come from different threads.
 static LAUNCH_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Held while a last launch is read and written back: the thread lock
+/// above, and an exclusive lock on `launches/.writing.lock` so a second
+/// EmuWiz process never writes an older last launch back over a newer one.
+struct LaunchWriter {
+    _file: fs::File,
+    _thread: std::sync::MutexGuard<'static, ()>,
+}
+
+fn lock_launches(root: &Path) -> Result<LaunchWriter, String> {
+    let folder = root.join("launches");
+    fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let thread = LAUNCH_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(folder.join(".writing.lock"))
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
+    file.lock()
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
+    Ok(LaunchWriter {
+        _file: file,
+        _thread: thread,
+    })
+}
+
+/// The valid SHA-1 kept with `game_key`'s last launch, if any: a value that
+/// is not a well-formed SHA-1 (cut off, say) counts as none.
+fn kept_game_sha1(root: &Path, game_key: &str) -> Option<String> {
+    last_launch(root, game_key)?
+        .game_sha1
+        .as_deref()
+        .and_then(sha1_hex)
+}
+
 fn launch_path(root: &Path, game_key: &str) -> Option<PathBuf> {
     let key = sha(&Some(game_key.to_string()))?;
     Some(root.join("launches").join(format!("{key}.json")))
@@ -124,10 +161,9 @@ pub fn record_last_launch(
         return Err("the emulator build (and core) was not fingerprinted".into());
     }
     let path = launch_path(root, game_key).ok_or("the game has no verified key")?;
-    fs::create_dir_all(root.join("launches")).map_err(|e| format!("{}: {e}", root.display()))?;
-    let _one_writer = LAUNCH_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let _one_writer = lock_launches(root)?;
     // The same key is the same bytes: a SHA-1 an earlier run read stays.
-    let game_sha1 = last_launch(root, game_key).and_then(|launch| launch.game_sha1);
+    let game_sha1 = kept_game_sha1(root, game_key);
     save_json(
         &path,
         &LastLaunch {
@@ -146,9 +182,9 @@ pub fn record_last_launch(
 pub fn link_game_sha1(root: &Path, game_key: &str, game_sha1: &str) -> Result<(), String> {
     let sha1 = sha1_hex(game_sha1).ok_or("not a SHA-1")?;
     let path = launch_path(root, game_key).ok_or("the game has no verified key")?;
-    let _one_writer = LAUNCH_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let _one_writer = lock_launches(root)?;
     let mut launch = last_launch(root, game_key).ok_or("no launch is recorded for the game")?;
-    if launch.game_sha1.is_some() {
+    if launch.game_sha1.as_deref().and_then(sha1_hex).is_some() {
         return Ok(());
     }
     launch.game_sha1 = Some(sha1);
@@ -170,6 +206,10 @@ pub fn link_game_sha1_in_background(
     let Some(key) = sha(&run.game_key) else {
         return false;
     };
+    // Known already: the same key is the same bytes, so nothing is read.
+    if kept_game_sha1(&root, &key).is_some() {
+        return false;
+    }
     if busy.swap(true, SeqCst) {
         return false;
     }
@@ -785,7 +825,7 @@ pub fn attach_recorded_games(
         };
         let game_sha1 = sha1_by_key
             .entry(key.clone())
-            .or_insert_with(|| last_launch(root, &key).and_then(|launch| launch.game_sha1))
+            .or_insert_with(|| kept_game_sha1(root, &key))
             .clone();
         record.game_identity.push(IdentityEvidence {
             kind: IdentityKind::LooseRomSha256,
