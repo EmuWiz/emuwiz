@@ -1024,7 +1024,9 @@ fn change_fingerprint(installed: &[String], removed: &[String]) -> String {
 /// command again, and installs only if the list of packages is exactly the
 /// one that was shown (packages can change while the prompt is open).
 const GUARDED_APT: &str = r#"exp=$1; shift
-now=$(apt-get -s "$@" | awk '/^(Inst|Remv|Purg) /{print $1" "$2}' | LC_ALL=C sort)
+[ -n "$exp" ] || { echo "no list of packages to compare with; nothing was changed" >&2; exit 74; }
+sim=$(apt-get -s "$@") || { echo "apt could not work out the change as administrator (a held or broken package?); nothing was changed" >&2; exit 76; }
+now=$(printf '%s\n' "$sim" | awk '/^(Inst|Remv|Purg) /{print $1" "$2}' | LC_ALL=C sort)
 [ "$now" = "$exp" ] || { echo "the packages apt would change are no longer the ones you were shown; nothing was changed" >&2; exit 75; }
 exec apt-get "$@""#;
 
@@ -1480,6 +1482,9 @@ fn distribution_update_locked(
                 .collect::<Vec<_>>(),
             &[],
         );
+        if expected.is_empty() {
+            return Err("apt reported no change to make; nothing was changed".into());
+        }
         r.run_privileged(
             route,
             &guarded_apt_args(
@@ -1616,6 +1621,9 @@ pub fn distribution_rollback_with(
             .collect::<Vec<_>>(),
         &[],
     );
+    if expected.is_empty() {
+        return Err("apt reported no change to make; nothing was changed".into());
+    }
     let outcome = {
         let _step = AptStep::enter();
         let mut apt_args = vec!["install", "-y", "--no-remove", "--allow-downgrades"];
@@ -3546,7 +3554,37 @@ mod tests {
             "{out:?}"
         );
         assert!(!ran.exists(), "apt was not started");
+        // An empty expected list and a failing root simulation each refuse,
+        // with their own reason.
+        std::fs::write(&sim, "Inst vice [1.0] (2.0 x [amd64])\n").unwrap();
+        let out = run("");
+        assert_eq!(out.status.code(), Some(74));
+        assert!(!ran.exists());
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -s ]; then echo 'E: held packages' >&2; exit 100; fi\ntouch '{}'\n",
+                ran.display()
+            ),
+        )
+        .unwrap();
+        let out = run("Inst vice");
+        assert_eq!(out.status.code(), Some(76));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("could not work out the change"),
+            "{out:?}"
+        );
+        assert!(!ran.exists());
         // A removal appearing is stopped the same way.
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -s ]; then cat '{}'; else echo \"$@\" > '{}'; fi\n",
+                sim.display(),
+                ran.display()
+            ),
+        )
+        .unwrap();
         std::fs::write(&sim, "Inst vice [1.0] (2.0 x [amd64])\nRemv libx [1]\n").unwrap();
         assert_eq!(run("Inst vice").status.code(), Some(75));
         assert!(!ran.exists());
