@@ -315,18 +315,30 @@ pub fn unlisted(state_path: &Path, list_path: &Path) -> Result<Unlisted> {
 /// Whether the catalogue at `path`, or another revision of the same list
 /// (they lie in one folder), is in the catalogue list or was taken out of it.
 fn list_knows(config: &DatSourcesConfig, path: &Path) -> bool {
-    let removed = config.removed_sources.iter().flatten();
-    config
-        .sources
-        .iter()
-        .flatten()
-        .chain(removed.map(|removed| &removed.entry))
-        .map(|entry| Path::new(&entry.path))
-        .any(|known| same_list(known, path))
+    let mut removed = config.removed_sources.iter().flatten();
+    list_holds(config, path)
+        || removed.any(|removed| same_list(Path::new(&removed.entry.path), path))
+}
+
+fn list_holds(config: &DatSourcesConfig, path: &Path) -> bool {
+    let mut sources = config.sources.iter().flatten();
+    sources.any(|entry| same_list(Path::new(&entry.path), path))
 }
 
 fn same_list(one: &Path, other: &Path) -> bool {
     one == other || one.parent() == other.parent()
+}
+
+/// Who wants a list in the catalogue list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wish {
+    /// EmuWiz by itself, while the setting is on.
+    Nobody,
+    /// The person, asked about a list that is not there.
+    Answered,
+    /// The person, who pressed a button to get it. That also brings back one
+    /// they took out before.
+    Button,
 }
 
 /// What became of a list that was to join the catalogue list.
@@ -346,15 +358,14 @@ pub enum Entered {
 /// the journal or the list says by now that it is there, was undone or was
 /// taken out. Both are read here, not when the run began, and the journal
 /// stays locked until the outcome is recorded: an Undo or another window comes
-/// before or after, never between. `asked`: the person pressed a button for
-/// it, so the automatic setting does not stand in the way.
+/// before or after, never between.
 ///
 /// Waits for locks and reads the file: for a worker, not the window's thread.
 pub fn enter_in_list(
     state_path: &Path,
     list_path: &Path,
     added: &AutoAdded,
-    asked: bool,
+    wish: Wish,
 ) -> Entered {
     // The store names a file after its contents.
     if let Ok(false) = added.dat_path.try_exists() {
@@ -384,13 +395,13 @@ pub fn enter_in_list(
         if record.undone {
             return Entered::Settled("you left it out");
         }
-        if record.listed == Some(true) {
+        if record.listed == Some(true) && wish != Wish::Button {
             return Entered::Settled("it reached your list before");
         }
-        if !asked && !enabled {
+        if wish == Wish::Nobody && !enabled {
             return Entered::Refused("adding catalogues automatically was switched off".into());
         }
-        match add_to_list(list_path, added) {
+        match add_to_list(list_path, added, wish) {
             Ok(before) => {
                 record.listed = Some(true);
                 let entered = match &before {
@@ -419,12 +430,18 @@ pub fn enter_in_list(
 fn add_to_list(
     list_path: &Path,
     added: &AutoAdded,
+    wish: Wish,
 ) -> std::result::Result<Option<(DatSourcesConfig, ListChange)>, String> {
     let mut tries = 5;
     loop {
         let (before, revision) =
             load_dat_sources_config_with_revision(list_path).map_err(|e| e.to_string())?;
-        if list_knows(&before, &added.dat_path) {
+        let known = if wish == Wish::Button {
+            list_holds
+        } else {
+            list_knows
+        };
+        if known(&before, &added.dat_path) {
             return Ok(None);
         }
         let (mut registry, _) = DatSourceRegistry::from_config(&before);
@@ -538,6 +555,59 @@ pub fn run(
     transport: &dyn ManagedSourceTransport,
     now_unix: u64,
 ) -> RunReport {
+    run_lists(
+        state_path,
+        registry_path,
+        root,
+        owned_platforms,
+        owned_formats_of,
+        resolver,
+        transport,
+        now_unix,
+        false,
+    )
+}
+
+/// [`run`] for one system, because the person pressed a button for it. The
+/// automatic setting and an earlier Undo don't stand in the way of that; every
+/// other rule (allowed provider, format overlap, journal) still holds. A list
+/// added before is returned again, so the caller can put it back in use.
+#[allow(clippy::too_many_arguments)]
+pub fn run_asked_for(
+    state_path: &Path,
+    registry_path: &Path,
+    root: &Path,
+    platform: &str,
+    owned_formats_of: &dyn Fn(&str) -> BTreeSet<String>,
+    resolver: &impl HostResolver,
+    transport: &dyn ManagedSourceTransport,
+    now_unix: u64,
+) -> RunReport {
+    run_lists(
+        state_path,
+        registry_path,
+        root,
+        &BTreeSet::from([platform.to_string()]),
+        owned_formats_of,
+        resolver,
+        transport,
+        now_unix,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_lists(
+    state_path: &Path,
+    registry_path: &Path,
+    root: &Path,
+    owned_platforms: &BTreeSet<String>,
+    owned_formats_of: &dyn Fn(&str) -> BTreeSet<String>,
+    resolver: &impl HostResolver,
+    transport: &dyn ManagedSourceTransport,
+    now_unix: u64,
+    asked: bool,
+) -> RunReport {
     let mut report = RunReport::default();
     let mut state = match AutoState::load(state_path) {
         Ok(state) => state,
@@ -546,7 +616,7 @@ pub fn run(
             return report;
         }
     };
-    if !state.enabled {
+    if !state.enabled && !asked {
         return report;
     }
     let mut registry = match CustomDatSourceRegistry::load(registry_path) {
@@ -559,11 +629,17 @@ pub fn run(
     let mut formats_cache: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (system, platform) in eligible_lists(owned_platforms) {
         let key = list_key(&system);
-        if state.added.iter().any(|a| a.list_key == key) {
+        if asked {
+            state.added.retain(|a| a.list_key != key || !a.undone);
+        }
+        if let Some(before) = state.added.iter().find(|a| a.list_key == key) {
+            if asked && before.dat_path.is_file() {
+                report.added.push(before.clone());
+            }
             continue;
         }
         // Switched off meanwhile: nothing more is fetched.
-        if !AutoState::load(state_path).is_ok_and(|now| now.enabled) {
+        if !asked && !AutoState::load(state_path).is_ok_and(|now| now.enabled) {
             break;
         }
         let Ok(source) = libretro::source_for(&system) else {
@@ -577,13 +653,20 @@ pub fn run(
             .or_insert_with(|| owned_formats_of(platform))
             .clone();
         if owned.is_empty() {
+            if asked {
+                report.problems.push(format!(
+                    "{}: which kinds of {platform} files you have could not be read just now",
+                    system.label()
+                ));
+            }
             continue;
         }
         let fingerprint: Vec<String> = owned.iter().cloned().collect();
-        if state
-            .declined
-            .iter()
-            .any(|d| d.list_key == key && d.owned_formats == fingerprint)
+        if !asked
+            && state
+                .declined
+                .iter()
+                .any(|d| d.list_key == key && d.owned_formats == fingerprint)
         {
             continue;
         }
@@ -652,6 +735,12 @@ pub fn run(
         };
         // Recorded at once: a crash during the next download must not lose it.
         if let Err(error) = AutoState::update(state_path, |fresh| {
+            if asked {
+                // Asked for after an Undo: that Undo is over.
+                fresh
+                    .added
+                    .retain(|a| a.list_key != added.list_key || !a.undone);
+            }
             if !fresh.added.iter().any(|a| a.list_key == added.list_key) {
                 fresh.added.push(added.clone());
             }

@@ -6,7 +6,7 @@
 //! are never touched. A changed catalogue reloads the library, so automatic
 //! identification checks again against it (and takes its verified library
 //! backup first, as always).
-use archivefs_core::dat::auto_catalogues::{self, AutoAdded, AutoState, Entered};
+use archivefs_core::dat::auto_catalogues::{self, AutoAdded, AutoState, Entered, Wish};
 use archivefs_core::dat::sources::ListChange;
 use archivefs_core::dat::updates::{ManagedDatSourceId, ManagedDatUpdateOutcome};
 use std::path::PathBuf;
@@ -19,6 +19,8 @@ mod tests;
 /// Each source's own result (a source can also appear a second time with
 /// the error of a follow-up step, such as marking old results stale).
 type Outcomes = Result<Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome, String>)>, String>;
+
+pub(super) const WAITS_FOR_PAGE: &str = "A catalogue is waiting to join your list. It does once the DATs page has finished its work and its changes are saved or reverted.";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -55,37 +57,65 @@ enum Why {
     Lost,
     /// The person pressed Add.
     Asked,
+    /// The person asked for this system's list on this game's page.
+    ForGame(i64),
 }
 
 /// What became of one list, told as soon as it is done: a page that is being
 /// edited must know of every change to the saved list.
+#[derive(Default)]
 struct StepNews {
     /// (title, text) for Activity.
     note: Option<(&'static str, String)>,
     change: Option<ListChange>,
+    /// Whether the list a game's page asked for is there now, or why not.
+    for_game: Option<(i64, Result<(), String>)>,
 }
 
 impl Step {
     fn run(self, files: &Files, tell: impl Fn(StepNews)) {
         match self {
             Self::Enter(lists, why) => {
+                let wish = match why {
+                    Why::Downloaded | Why::Lost => Wish::Nobody,
+                    Why::Asked => Wish::Answered,
+                    Why::ForGame(_) => Wish::Button,
+                };
+                let mut for_game = None;
                 for added in lists {
-                    let outcome = auto_catalogues::enter_in_list(
-                        &files.journal,
-                        &files.list,
-                        &added,
-                        why == Why::Asked,
-                    );
+                    let outcome =
+                        auto_catalogues::enter_in_list(&files.journal, &files.list, &added, wish);
                     if matches!(outcome, Entered::Failed(_)) {
                         // It may have been put in and taken out again.
                         crate::dat_catalogue_picker::note_check_finished(&files.list);
+                    }
+                    if let Why::ForGame(id) = why {
+                        // One list that works is enough for the check.
+                        let result = match &outcome {
+                            Entered::Refused(reason) | Entered::Failed(reason) => {
+                                Err(reason.clone())
+                            }
+                            _ => Ok(()),
+                        };
+                        if !matches!(for_game, Some((_, Ok(())))) {
+                            for_game = Some((id, result));
+                        }
                     }
                     let change = match &outcome {
                         Entered::Added(change) => Some(change.clone()),
                         _ => None,
                     };
-                    let note = entered_note(&added, why, outcome);
-                    tell(StepNews { note, change });
+                    tell(StepNews {
+                        note: entered_note(&added, why, outcome),
+                        change,
+                        ..StepNews::default()
+                    });
+                }
+                if for_game.is_some() {
+                    tell(StepNews {
+                        for_game,
+                        ..StepNews::default()
+                    });
                 }
             }
             Self::LeaveOut(added) => {
@@ -105,6 +135,7 @@ impl Step {
                 tell(StepNews {
                     note: Some(("Catalogue left out", text)),
                     change: undone.change,
+                    ..StepNews::default()
                 });
             }
         }
@@ -125,6 +156,11 @@ fn entered_note(added: &AutoAdded, why: Why, outcome: Entered) -> Option<(&'stat
         Entered::Added(_) if why == Why::Downloaded => {
             Some(("Catalogue added automatically", added_text(added)))
         }
+        Entered::Added(_) if matches!(why, Why::ForGame(_)) => {
+            Some(("Catalogue added", added_text(added)))
+        }
+        // The game's own page says it.
+        _ if matches!(why, Why::ForGame(_)) => None,
         Entered::Added(_) => Some((
             "Catalogue added",
             format!(
@@ -167,19 +203,26 @@ impl Files {
     }
 }
 
-type CatalogueRun = Result<auto_catalogues::RunReport, String>;
+pub(super) type CatalogueRun = Result<auto_catalogues::RunReport, String>;
 
 /// The real run: the eligible libretro lists for the systems in the library,
 /// downloaded one at a time at low priority and added only when the formats
 /// they list overlap the formats of the person's files. Does nothing when the
 /// person has switched the setting off.
 fn production_auto_catalogues() -> CatalogueRun {
+    production_catalogues(None)
+}
+
+/// `asked`: only this system's lists, because the person pressed a button for
+/// it on [`Review identity`](super::identity_review_page).
+pub(super) fn production_catalogues(asked: Option<&str>) -> CatalogueRun {
     archivefs_core::dat::auto_identify::lower_this_thread_priority();
     let files = Files::of_the_person().map_err(|e| e.to_string())?;
     let state_path = files.journal.clone();
-    if !AutoState::load(&state_path)
-        .map_err(|e| e.to_string())?
-        .enabled
+    if asked.is_none()
+        && !AutoState::load(&state_path)
+            .map_err(|e| e.to_string())?
+            .enabled
     {
         return Ok(Default::default());
     }
@@ -202,11 +245,27 @@ fn production_auto_catalogues() -> CatalogueRun {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Nobody waits for this one, so it may take its time.
+    // Nobody waits for the automatic run, so it may take its time.
     let zips = archivefs_core::zip_open::NameReader::new(
-        std::time::Duration::from_secs(600),
+        if asked.is_some() {
+            auto_catalogues::FORMATS_TIME
+        } else {
+            std::time::Duration::from_secs(600)
+        },
         std::sync::Arc::default(),
     );
+    if let Some(platform) = asked {
+        return Ok(auto_catalogues::run_asked_for(
+            &state_path,
+            &registry,
+            &root,
+            platform,
+            &|platform| auto_catalogues::owned_formats(&database, platform, &zips),
+            &archivefs_core::identity_source::net_policy::SystemResolver,
+            &archivefs_core::identity_source::managed_snapshot::HttpsManagedSourceTransport::default(),
+            now,
+        ));
+    }
     let report = auto_catalogues::run(
         &state_path,
         &registry,
@@ -586,6 +645,9 @@ impl super::App {
                     if let (Some(change), Some(page)) = (news.change, self.catalogue_page()) {
                         page.hand_over_change(change);
                     }
+                    if let Some((id, result)) = news.for_game {
+                        self.catalogue_entered(id, result);
+                    }
                     if let Some((title, text)) = news.note {
                         self.note_catalogue(title, text);
                     }
@@ -595,6 +657,17 @@ impl super::App {
             }
         }
         self.start_catalogue_step(context);
+        // A worker that died, or a list that could not be opened, must not
+        // leave the game's page waiting.
+        let state = &self.dat_auto_update;
+        let for_game = |step: &Step| matches!(step, Step::Enter(_, Why::ForGame(_)));
+        if state.step.is_none()
+            && !state.steps.iter().any(for_game)
+            && let Some(id) = self.review.get_catalogue.entering()
+        {
+            let why = "your catalogue list could not be changed";
+            self.catalogue_entered(id, Err(why.into()));
+        }
         changed
     }
 
@@ -604,9 +677,16 @@ impl super::App {
             .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_mut())
     }
 
+    /// Has downloaded lists put in the catalogue list for a game's page;
+    /// `catalogue_entered` hears when that is done.
+    pub(super) fn enter_catalogues_for_game(&mut self, id: i64, lists: Vec<AutoAdded>) {
+        let steps = &mut self.dat_auto_update.steps;
+        steps.push(Step::Enter(lists, Why::ForGame(id)));
+    }
+
     /// The list is not changed under a page that is working with it or has
     /// changes that are not saved: its own save would be refused.
-    fn catalogue_page_is_free(&self) -> bool {
+    pub(super) fn catalogue_page_is_free(&self) -> bool {
         self.native_workflows
             .as_ref()
             .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_ref())
@@ -685,7 +765,7 @@ impl super::App {
             self.answer_unlisted_catalogue(index, add);
         }
         if !self.dat_auto_update.steps.is_empty() && !self.catalogue_page_is_free() {
-            ui.label("A catalogue is waiting to join your list. It does once the DATs page has finished its work and its changes are saved or reverted.");
+            ui.label(WAITS_FOR_PAGE);
         }
     }
 

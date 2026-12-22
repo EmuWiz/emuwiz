@@ -1219,3 +1219,51 @@ fn a_fallback_catalogue_that_cannot_be_read_never_turns_no_match_into_an_error()
         finished.skipped
     );
 }
+
+/// One press checks the game from start to finish and ends once.
+#[test]
+fn a_check_by_itself_needs_no_further_press() {
+    let f = VerifiedGame::new();
+    let game = game(&f);
+    let loaded = inputs(&f);
+    let mut state = State::default();
+    assert!(state.check_by_itself(Target::of(&game), move || Ok(loaded)));
+    assert!(state.checks_by_itself(game.archive.id));
+    assert_eq!(state.take_ended_by_itself(), None);
+    wait(&mut state, |stage| {
+        matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+    });
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("the check failed");
+    };
+    assert_eq!(finished.finding, Finding::Verified);
+    assert_eq!(state.take_ended_by_itself(), Some(game.archive.id));
+    assert_eq!(state.take_ended_by_itself(), None);
+}
+
+/// A just-downloaded catalogue has no saved system yet: its own header names
+/// it, and the engine proves that again.
+#[test]
+fn a_check_by_itself_uses_a_catalogue_whose_header_names_the_system() {
+    let f = VerifiedGame::new();
+    let game = game(&f);
+    let mut loaded = inputs(&f);
+    for entry in loaded.inventory.local_registry.entries().to_vec() {
+        loaded
+            .inventory
+            .local_registry
+            .get_mut(&entry.id)
+            .unwrap()
+            .set_platform_by_person(None);
+    }
+    let mut state = State::default();
+    state.check_by_itself(Target::of(&game), move || Ok(loaded));
+    wait(&mut state, |stage| {
+        matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+    });
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("the check failed");
+    };
+    assert_eq!(finished.finding, Finding::Verified);
+    assert!(state.assignable.is_some());
+}

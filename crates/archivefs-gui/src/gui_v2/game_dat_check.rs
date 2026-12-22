@@ -120,6 +120,9 @@ pub(super) struct State {
     /// The next catalogue is being tried because the previous had no match:
     /// its preview is confirmed without asking again (the same file is read).
     auto_next: bool,
+    /// The person pressed one button for "check this game now": the best
+    /// catalogue is chosen and the preview confirmed without asking again.
+    by_itself: bool,
     /// The first catalogue's clean "No match", kept while others are tried:
     /// a catalogue that cannot be read never replaces it with an error.
     held: Option<Box<Finished>>,
@@ -301,6 +304,42 @@ impl State {
         });
     }
 
+    /// Checks `target` from start to finish; the button that calls this says
+    /// so. False while a confirmed check still runs.
+    pub(super) fn check_by_itself(
+        &mut self,
+        target: Target,
+        load: impl FnOnce() -> Result<Inputs, String> + Send + 'static,
+    ) -> bool {
+        if matches!(self.stage, Stage::Running(_)) {
+            return false;
+        }
+        self.target = None;
+        self.open(target, load);
+        self.by_itself = true;
+        true
+    }
+
+    /// Whether such a check of game `id` is under way or has just ended.
+    pub(super) fn checks_by_itself(&self, id: i64) -> bool {
+        self.by_itself && self.target.as_ref().is_some_and(|t| t.archive_id == id)
+    }
+
+    /// The game such a check has ended for, once.
+    pub(super) fn take_ended_by_itself(&mut self) -> Option<i64> {
+        let ended = self.by_itself
+            && !self.busy()
+            && matches!(
+                self.stage,
+                Stage::Choose | Stage::Finished(_) | Stage::Failed(_)
+            );
+        if !ended {
+            return None;
+        }
+        self.by_itself = false;
+        self.target.as_ref().map(|target| target.archive_id)
+    }
+
     pub(super) fn take_saved(&mut self) -> bool {
         std::mem::take(&mut self.saved)
     }
@@ -474,6 +513,9 @@ impl State {
                             };
                             self.inputs = Some(inputs);
                             self.stage = Stage::Choose;
+                            if self.by_itself {
+                                self.choose_and_preview(&platform);
+                            }
                         }
                         Err(error) => {
                             self.stage = Stage::Failed(format!("{error}. Nothing was checked."))
@@ -486,7 +528,7 @@ impl State {
                     match result {
                         Ok(preview) => {
                             self.stage = Stage::Ready(preview);
-                            if next {
+                            if next || self.by_itself {
                                 self.confirm();
                             }
                         }
@@ -553,10 +595,33 @@ impl State {
         }
     }
 
+    /// Every catalogue for this system in the order to try them, those whose
+    /// own header names it last. They are tried for this game only; the
+    /// engine proves each header again before anything is read.
+    fn choose_and_preview(&mut self, platform: &str) {
+        let mut order: Vec<CatalogueRef> =
+            archivefs_core::dat::catalogue_selection::ranked_catalogues(platform, &self.catalogues)
+                .into_iter()
+                .map(|index| self.catalogues[index].reference.clone())
+                .collect();
+        for row in self.catalogues.iter().chain(&self.suggested) {
+            if !order.contains(&row.reference) {
+                order.push(row.reference.clone());
+            }
+        }
+        if order.is_empty() {
+            return;
+        }
+        self.choice = Some(order.remove(0));
+        self.fallbacks = order;
+        self.preview();
+    }
+
     /// The catalogue now chosen, by name.
     fn choice_name(&self) -> Option<String> {
         self.catalogues
             .iter()
+            .chain(&self.suggested)
             .find(|row| Some(&row.reference) == self.choice.as_ref())
             .map(|row| row.display_name.clone())
     }

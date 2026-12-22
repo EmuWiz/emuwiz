@@ -336,7 +336,7 @@ fn undo_works_for_a_list_the_open_page_has_not_heard_of() {
     let (mut app, files, added, mine) = with_open_page(&context, directory.path());
     let path = mine.dat_path.clone();
     page(&mut app).apply(DatSourcesPageAction::AddFile { path });
-    let entered = auto_catalogues::enter_in_list(&files.journal, &files.list, &added, false);
+    let entered = auto_catalogues::enter_in_list(&files.journal, &files.list, &added, Wish::Nobody);
     let Entered::Added(entered) = entered else {
         panic!("{entered:?}");
     };
@@ -498,5 +498,38 @@ fn an_old_record_is_asked_about_in_activity_and_the_answer_is_kept() {
         assert_eq!(in_the_saved_list(&files, &added), add);
         let later = auto_catalogues::unlisted(&files.journal, &files.list).unwrap();
         assert_eq!(later, Default::default(), "not asked again");
+    }
+}
+
+/// The button on a game's page: its download joins the catalogue list, and
+/// the page hears when it could not.
+#[test]
+fn a_catalogue_asked_for_on_a_games_page_reaches_the_list_or_says_why_not() {
+    for damaged in [false, true] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        let directory = tempfile::tempdir().unwrap();
+        let (files, added) = downloaded_list(directory.path(), Some(false));
+        app.dat_auto_update.files = Some(files.clone());
+        if damaged {
+            std::fs::write(&added.dat_path, "something else").unwrap();
+        }
+        let report = auto_catalogues::RunReport {
+            added: vec![added.clone()],
+            ..Default::default()
+        };
+        // A game the library no longer has, so no check follows.
+        let game = 999_999;
+        app.start_get_catalogue(game, move || Ok(report));
+        let start = std::time::Instant::now();
+        while app.review.get_catalogue.working() {
+            assert!(start.elapsed().as_secs() < 30);
+            app.poll_get_catalogue(&context);
+            app.poll_dat_auto_update(&context);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(in_the_saved_list(&files, &added), !damaged);
+        let note = app.review.get_catalogue.said(game).unwrap_or_default();
+        assert_eq!(note.contains("not as EmuWiz saved it"), damaged, "{note}");
     }
 }

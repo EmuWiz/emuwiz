@@ -3723,6 +3723,7 @@ impl eframe::App for App {
         // A finished one-game check saves new evidence even when its page is
         // no longer showing; reload so Game Details reads it.
         self.game_dat_check.poll();
+        self.poll_get_catalogue(ui.ctx());
         self.poll_session_checks(ui.ctx());
         self.poll_rename_rule(ui.ctx());
         self.poll_rename_recheck();
