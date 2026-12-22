@@ -437,6 +437,29 @@ fn headline(status: &PadStatus) -> (String, Chip) {
 
 /// Draws the panel for the selected PlayStation game, or nothing.
 pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64, target: Target) {
+    show_with_note(ui, state, game_id, target, None);
+}
+
+/// [`show`] for a game whose emulator cannot be used for controller changes
+/// right now (`note` says why): the reason is given in the section, and an
+/// earlier change from the journal can still be undone from here.
+pub(super) fn show_unavailable(
+    ui: &mut egui::Ui,
+    state: &mut ControllerState,
+    game_id: i64,
+    target: Target,
+    note: &str,
+) {
+    show_with_note(ui, state, game_id, target, Some(note));
+}
+
+fn show_with_note(
+    ui: &mut egui::Ui,
+    state: &mut ControllerState,
+    game_id: i64,
+    target: Target,
+    note: Option<&str>,
+) {
     if state.game != Some(game_id) || state.target != target {
         *state = ControllerState {
             game: Some(game_id),
@@ -445,11 +468,28 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64,
         };
     }
     poll(state);
+    if note.is_some() && state.view.is_some() && state.earlier.is_empty() {
+        // Nothing to undo and nothing to change: the caller's line says why.
+        return;
+    }
     ui.add_space(crate::ui::theme::SPACE_SM);
     let header = egui::CollapsingHeader::new("Controller")
         .id_salt(("v2_pcsx2_controller", game_id, target.name()))
         .default_open(false)
         .show(ui, |ui| match state.view.clone() {
+            _ if note.is_some() && state.view.is_some() => {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Changes EmuWiz made earlier can still be undone, even though controller changes are not offered now.",
+                        )
+                        .weak(),
+                    )
+                    .wrap(),
+                );
+                let earlier = state.earlier.clone();
+                undo_earlier(ui, state, target, spec_of(target), &earlier);
+            }
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();

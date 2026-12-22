@@ -2471,7 +2471,14 @@ impl App {
                 }
                 super::controller_panel::Gate::Say(line) => {
                     ui.add_space(theme::SPACE_SM);
-                    ui.add(egui::Label::new(egui::RichText::new(line).weak()).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(&line).weak()).wrap());
+                    super::controller_panel::show_unavailable(
+                        ui,
+                        &mut self.pcsx2_controller,
+                        id,
+                        target,
+                        &line,
+                    );
                 }
             }
         }
