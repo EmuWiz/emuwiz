@@ -63,12 +63,17 @@ fn production_auto_catalogues() -> CatalogueRun {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    // Nobody waits for this one, so it may take its time.
+    let zips = archivefs_core::zip_open::NameReader::new(
+        std::time::Duration::from_secs(600),
+        std::sync::Arc::default(),
+    );
     Ok(auto_catalogues::run(
         &state_path,
         &registry,
         &root,
         &owned_platforms,
-        &|platform| auto_catalogues::owned_formats(&database, platform),
+        &|platform| auto_catalogues::owned_formats(&database, platform, &zips),
         &archivefs_core::identity_source::net_policy::SystemResolver,
         &archivefs_core::identity_source::managed_snapshot::HttpsManagedSourceTransport::default(),
         now,

@@ -786,6 +786,9 @@ pub struct XemuInstall {
     pub program: PathBuf,
     pub flatpak: bool,
     pub drive: Option<PathBuf>,
+    /// The console identity file (EEPROM) named in its settings. Saves the
+    /// console signed are tied to it.
+    pub eeprom: Option<PathBuf>,
 }
 
 /// Every xemu that could be started from `roots`, each with its own drive,
@@ -797,21 +800,27 @@ pub fn xemu_installs(roots: &XemuProfileDiscoveryRoots, in_use: Option<&str>) ->
         .iter()
         .filter_map(|profile| {
             let binding = crate::patch_manager::resolve_xemu_native_launch_binding(profile).ok()?;
-            let drive = crate::patch_manager::inspect_xemu_game(
+            let files = crate::patch_manager::inspect_xemu_game(
                 profile,
                 &crate::patch_manager::XemuGameRequest::default(),
             )
             .config
-            .system_files
-            .into_iter()
-            .find(|file| file.kind == crate::patch_manager::XemuSystemFileKind::HddImage)
-            .and_then(|file| file.configured_path);
+            .system_files;
+            let path_of = |kind| {
+                files
+                    .iter()
+                    .find(|file| file.kind == kind)
+                    .and_then(|file| file.configured_path.clone())
+            };
+            let drive = path_of(crate::patch_manager::XemuSystemFileKind::HddImage);
+            let eeprom = path_of(crate::patch_manager::XemuSystemFileKind::Eeprom);
             Some(XemuInstall {
                 profile_id: profile.profile_id.clone(),
                 program: binding.executable,
                 flatpak: profile.installation_type
                     == crate::patch_manager::XemuInstallationType::FlatpakUser,
                 drive,
+                eeprom,
             })
         })
         .collect();
@@ -834,6 +843,7 @@ mod install_list_tests {
             program: "/p/xemu".into(),
             flatpak,
             drive: Some(drive.into()),
+            eeprom: None,
         }
     }
 

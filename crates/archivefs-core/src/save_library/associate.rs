@@ -87,6 +87,10 @@ pub struct GameCopy {
     pub id: i64,
     pub strength: Strength,
     pub storage: Storage,
+    /// The best link without the game files save states recorded: what
+    /// connects the group's other saves (cards, states recording nothing)
+    /// to this file. `None` when only recorded states name it.
+    pub besides_states: Option<Strength>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -523,9 +527,14 @@ pub fn associate(
             .copied()
     };
     let mut found: BTreeMap<usize, Strength> = BTreeMap::new();
+    let mut besides: BTreeMap<usize, Strength> = BTreeMap::new();
     let mut add = |at: usize, strength: Strength| {
         let known = found.entry(at).or_insert(strength);
         *known = (*known).max(strength);
+        if strength != Strength::RecordedByEmulator {
+            let known = besides.entry(at).or_insert(strength);
+            *known = (*known).max(strength);
+        }
     };
     for name in names(library, game) {
         titled(name)
@@ -576,6 +585,7 @@ pub fn associate(
         .map(|(at, strength)| GameCopy {
             id: index.games[at].id,
             strength,
+            besides_states: besides.get(&at).copied(),
             storage: index.mounts.place(&index.games[at].path).storage,
         })
         .collect();

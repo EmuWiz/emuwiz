@@ -341,11 +341,13 @@ pub fn preview_melonds_install(
     if executable_evidence.hash
         != "5f80351b63e2a8fd7b7cdf8b61c07761c6240d0c586601b72b788ad6147121ce"
     {
-        #[cfg(not(test))]
+        // Test builds (this crate's and dependants' `test-support`, which
+        // only dev-dependencies enable) also accept one synthetic binary.
+        #[cfg(not(any(test, feature = "test-support")))]
         return Err(
             "Only the exact official melonDS 1.1 Ubuntu x86-64 native binary is enabled".into(),
         );
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if executable_evidence.hash != hash(b"synthetic melonDS 1.1") {
             return Err("Unsupported melonDS executable".into());
         }

@@ -61,18 +61,142 @@ impl Choice {
 static CACHE: Mutex<Option<BTreeMap<String, Choice>>> = Mutex::new(None);
 
 #[must_use]
+/// The saved choices, or an empty map when there are none or the file cannot
+/// be read. Prefer [`load_checked`], which tells the two apart.
 pub fn load_at(file: &Path) -> BTreeMap<String, Choice> {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    load_checked(file).unwrap_or_default()
 }
 
+/// The choices file exists but cannot be read as choices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableChoices;
+
+/// The saved choices. A missing file is no choices; a file that exists but
+/// cannot be read or parsed is an error, never silently "no choices".
+pub fn load_checked(file: &Path) -> Result<BTreeMap<String, Choice>, UnreadableChoices> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text).map_err(|_| UnreadableChoices),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(_) => Err(UnreadableChoices),
+    }
+}
+
+/// Copies an unreadable choices file aside, never over an earlier copy, and
+/// returns where it went. The original stays where it is.
+pub fn keep_unreadable_copy(file: &Path) -> Option<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let name = file.file_name()?.to_string_lossy().into_owned();
+    let copy = file.with_file_name(format!("{name}.unreadable-{stamp}"));
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&copy)
+        .ok()?;
+    let mut source = std::fs::File::open(file).ok()?;
+    std::io::copy(&mut source, &mut target).ok()?;
+    target.sync_all().ok()?;
+    Some(copy)
+}
+
+/// Writes the choices so a crash leaves either the old file or the new one:
+/// the new text is flushed to disk before it replaces the old file.
 pub fn save_at(file: &Path, choices: &BTreeMap<String, Choice>) -> std::io::Result<()> {
+    use std::io::Write;
     let text = serde_json::to_string_pretty(choices).map_err(std::io::Error::other)?;
     let temporary = file.with_extension("json.part");
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, file)
+    let mut part = std::fs::File::create(&temporary)?;
+    part.write_all(text.as_bytes())?;
+    part.sync_all()?;
+    drop(part);
+    std::fs::rename(&temporary, file)?;
+    if let Some(folder) = file.parent()
+        && let Ok(folder) = std::fs::File::open(folder)
+    {
+        let _ = folder.sync_all();
+    }
+    Ok(())
+}
+
+/// After the player has been told about an unreadable choices file and a
+/// copy of it is kept, starts a new choices file from the choices made in
+/// this run. Refused, with the reason in plain words, when no copy could be
+/// kept, the settings folder cannot be found, or the new file cannot be
+/// saved; the choices then stay unreadable, so Play still guesses nothing.
+pub fn start_fresh_choices() -> Result<(), String> {
+    let Some(kept) = unreadable_choices_file() else {
+        return Ok(());
+    };
+    let Ok(file) = crate::app_dirs::config_path(FILE_NAME) else {
+        return Err(
+            "EmuWiz could not find its settings folder, so it cannot save your choices.".into(),
+        );
+    };
+    if kept == file {
+        return Err(
+            "EmuWiz could not keep a copy of the old choices file, so it will not save over it."
+                .into(),
+        );
+    }
+    // The choices made in this run; no lock is held while they are read or
+    // saved.
+    save_at(&file, &all())
+        .map_err(|error| format!("EmuWiz could not save your choices: {error}."))?;
+    *UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    Ok(())
+}
+
+/// Set when the choices file could not be read: the player is told, and no
+/// save may replace it until they have dealt with it.
+static UNREADABLE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// When the saved choices could not be read: where a copy of that file was
+/// kept (or the file itself, if no copy could be made; an empty path when
+/// EmuWiz's settings folder itself could not be found). EmuWiz never saves
+/// over the file, and Play starts no copy whose choice it cannot read.
+#[must_use]
+pub fn unreadable_choices_file() -> Option<PathBuf> {
+    UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// The one sentence shown wherever Play or a page refuses because the
+/// saved choices cannot be read: on cards, in launch blockers and on pages.
+#[must_use]
+pub fn choices_unreadable_sentence(display_name: &str, kept_copy: &Path) -> String {
+    if kept_copy.as_os_str().is_empty() {
+        format!(
+            "EmuWiz could not find where your saved emulator choices are kept, so it will not guess which {display_name} to use. Open Emulator Setup."
+        )
+    } else {
+        format!(
+            "EmuWiz could not read your saved emulator choices (a copy is kept at {}), so it will not guess which {display_name} to use. Open Emulator Setup.",
+            kept_copy.display()
+        )
+    }
+}
+
+/// [`unreadable_choices_file`] after the choices have been loaded once: the
+/// one question every finder asks before trusting "nothing chosen".
+#[must_use]
+pub fn choices_unreadable() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(kept) = TEST_UNREADABLE.with(|kept| kept.borrow().clone()) {
+            return Some(kept);
+        }
+        if TEST_CHOICES.with(|choices| choices.borrow().is_some()) {
+            return None;
+        }
+    }
+    let _ = all();
+    unreadable_choices_file()
 }
 
 fn key(emulator_id: &str) -> String {
@@ -80,9 +204,25 @@ fn key(emulator_id: &str) -> String {
 }
 
 fn load_saved() -> BTreeMap<String, Choice> {
-    crate::app_dirs::config_path(FILE_NAME)
-        .map(|file| load_at(&file))
-        .unwrap_or_default()
+    // A settings folder that cannot be found is not "nothing chosen": the
+    // player may have chosen a copy, so it is treated as unreadable (with
+    // no copy kept) and Play guesses nothing.
+    let Ok(file) = crate::app_dirs::config_path(FILE_NAME) else {
+        *UNREADABLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PathBuf::new());
+        return BTreeMap::new();
+    };
+    match load_checked(&file) {
+        Ok(choices) => choices,
+        Err(UnreadableChoices) => {
+            let kept = keep_unreadable_copy(&file).unwrap_or(file);
+            *UNREADABLE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(kept);
+            BTreeMap::new()
+        }
+    }
 }
 
 /// Every saved choice, keyed by lower-case emulator id.
@@ -167,7 +307,8 @@ impl Choice {
 /// With no choice every item is returned and the adapter's own rules apply.
 ///
 /// A saved choice that is not among `items` (the program was removed, or the
-/// `flatpak` program is missing) returns nothing: Play refuses instead of
+/// `flatpak` program is missing), or choices that cannot be read at all,
+/// return nothing: Play refuses instead of
 /// silently starting a different copy, which may keep different saves and
 /// settings. Emulator Setup then says the chosen installation can no longer
 /// be found and offers to choose again or forget the choice.
@@ -179,6 +320,11 @@ pub fn prefer_chosen_installation<T>(
 ) -> Vec<T> {
     if ignoring_choices() {
         return items;
+    }
+    // Choices that cannot be read are never "nothing chosen": the player may
+    // have chosen any of these, so none is started by a guess.
+    if choices_unreadable().is_some() {
+        return Vec::new();
     }
     let Some(chosen) = get(emulator_id) else {
         return items;
@@ -250,17 +396,27 @@ pub enum ChosenCopyProblem {
     /// The folder or drive holding the chosen program is not available (an
     /// unplugged drive): the choice is kept for when it returns.
     PlaceUnavailable { folder: PathBuf },
+    /// The chosen copy is there, but Play cannot start it yet (a Flatpak
+    /// that has never been opened has no settings folder, for example).
+    NotReady,
+    /// The saved choices could not be read, so which copy was chosen is not
+    /// known; `kept_copy` is where the unreadable file was kept (empty when
+    /// EmuWiz's settings folder itself could not be found).
+    ChoicesUnreadable { kept_copy: PathBuf },
 }
 
-/// The reason, if any, that `emulator_id`'s saved choice explains Play
-/// having nothing to start. `None` when nothing is chosen, or the chosen
-/// copy is still there (Play's own refusal then speaks for itself).
+/// Why `emulator_id`'s saved choice leaves Play nothing to start. Call it
+/// only when no settings folder of that emulator can be started. `None`
+/// when nothing is chosen.
 #[must_use]
 pub fn chosen_copy_problem(emulator_id: &str) -> Option<ChosenCopyProblem> {
+    if let Some(kept_copy) = choices_unreadable() {
+        return Some(ChosenCopyProblem::ChoicesUnreadable { kept_copy });
+    }
     match get(emulator_id)? {
         Choice::Path { path } => {
             if path.is_file() {
-                return None;
+                return Some(ChosenCopyProblem::NotReady);
             }
             match path.parent() {
                 Some(folder) if !folder.is_dir() => Some(ChosenCopyProblem::PlaceUnavailable {
@@ -271,9 +427,15 @@ pub fn chosen_copy_problem(emulator_id: &str) -> Option<ChosenCopyProblem> {
         }
         Choice::Flatpak { app_id } => {
             let roots = crate::launch::installation_known::KnownInstallRoots::from_environment()?;
-            crate::launch::installation_known::resolve_flatpak_launch(&app_id, &roots)
-                .is_err()
-                .then_some(ChosenCopyProblem::Gone)
+            Some(
+                if crate::launch::installation_known::resolve_flatpak_launch(&app_id, &roots)
+                    .is_err()
+                {
+                    ChosenCopyProblem::Gone
+                } else {
+                    ChosenCopyProblem::NotReady
+                },
+            )
         }
     }
 }
@@ -302,7 +464,10 @@ pub fn set(emulator_id: &str, choice: Option<Choice>) {
         Some(choice) => choices.insert(key(emulator_id), choice),
         None => choices.remove(&key(emulator_id)),
     };
-    if let Ok(file) = crate::app_dirs::config_path(FILE_NAME) {
+    // An unreadable file is never saved over: the choice holds for this run.
+    if unreadable_choices_file().is_none()
+        && let Ok(file) = crate::app_dirs::config_path(FILE_NAME)
+    {
         let _ = save_at(&file, &choices);
     }
     *cache = Some(choices);
@@ -324,6 +489,19 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 thread_local! {
     static TEST_CHOICES: std::cell::RefCell<Option<BTreeMap<String, Choice>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+// A test's "the choices file could not be read", on its own thread only.
+#[cfg(test)]
+thread_local! {
+    static TEST_UNREADABLE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes this thread's choices unreadable (`Some(kept copy)`) or readable.
+#[cfg(test)]
+pub(crate) fn set_unreadable_for_test(kept_copy: Option<PathBuf>) {
+    TEST_UNREADABLE.with(|kept| *kept.borrow_mut() = kept_copy);
 }
 
 #[cfg(test)]
@@ -461,6 +639,38 @@ mod adapter_tests {
 mod tests {
     use super::*;
 
+    /// Unreadable choices are never "nothing chosen": a finder keeps no
+    /// copy, and the reason names the kept file. Listing every copy for
+    /// Emulator Setup still works.
+    #[test]
+    fn unreadable_choices_keep_nothing_and_say_why() {
+        let _guard = test_guard();
+        let items = || {
+            vec![
+                Found::Program(Path::new("/usr/bin/pcsx2")),
+                Found::Flatpak("net.pcsx2.PCSX2"),
+            ]
+        };
+        set_in_memory_for_test("PCSX2", None);
+        set_unreadable_for_test(Some(PathBuf::from("/cfg/choices.json.unreadable-1")));
+        let kept = prefer_chosen_installation("PCSX2", items(), |found| *found);
+        let listed =
+            without_choice(|| prefer_chosen_installation("PCSX2", items(), |found| *found));
+        let problem = chosen_copy_problem("PCSX2");
+        set_unreadable_for_test(None);
+        let readable = prefer_chosen_installation("PCSX2", items(), |found| *found);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            problem,
+            Some(ChosenCopyProblem::ChoicesUnreadable {
+                kept_copy: PathBuf::from("/cfg/choices.json.unreadable-1")
+            })
+        );
+        // Readable and nothing chosen: every copy, as before.
+        assert_eq!(readable.len(), 2);
+    }
+
     fn native(path: &str) -> ExactBinding {
         ExactBinding::NativeExecutable { path: path.into() }
     }
@@ -521,6 +731,56 @@ mod tests {
         assert_eq!(setup, items.to_vec());
         assert_eq!(after, vec![Found::Flatpak("net.pcsx2.PCSX2")]);
         assert_eq!(unchosen, items.to_vec());
+    }
+
+    #[test]
+    fn a_damaged_choices_file_is_an_error_kept_aside_not_an_empty_list() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let file = folder.path().join(FILE_NAME);
+        let mut choices = BTreeMap::new();
+        choices.insert(
+            "pcsx2".to_string(),
+            Choice::Flatpak {
+                app_id: "net.pcsx2.PCSX2".into(),
+            },
+        );
+        save_at(&file, &choices).unwrap();
+        assert_eq!(load_checked(&file), Ok(choices));
+        assert_eq!(
+            load_checked(&folder.path().join("missing.json")),
+            Ok(BTreeMap::new())
+        );
+
+        std::fs::write(
+            &file,
+            b"{\"pcsx2\": {\"kind\": \"flatpak\", \"app_id\": \"net.pc",
+        )
+        .unwrap();
+        assert_eq!(load_checked(&file), Err(UnreadableChoices));
+        let copy = keep_unreadable_copy(&file).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&file).unwrap());
+        // A second copy never replaces the first.
+        let again = keep_unreadable_copy(&file);
+        assert_ne!(again.as_deref(), Some(copy.as_path()));
+    }
+
+    /// Entries saved with extra fields (a later version's `chosen_at`, `by`)
+    /// still read as the same choice, so a rollback keeps every choice.
+    #[test]
+    fn extra_fields_in_an_entry_are_ignored_on_reading() {
+        let text = r#"{"xemu": {"kind": "flatpak", "app_id": "app.xemu.xemu", "chosen_at": 1, "by": "player"},
+                       "mame": {"kind": "path", "path": "/a/mame", "by": "player"}}"#;
+        let choices: BTreeMap<String, Choice> = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            choices.get("xemu"),
+            Some(&Choice::Flatpak {
+                app_id: "app.xemu.xemu".into()
+            })
+        );
+        assert_eq!(
+            choices.get("mame").and_then(Choice::path),
+            Some(Path::new("/a/mame"))
+        );
     }
 
     #[test]

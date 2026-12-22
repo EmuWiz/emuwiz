@@ -770,3 +770,55 @@ fn nothing_scanned_goes_away_once_a_count_or_a_pass_succeeds() {
     assert!(!pass.nothing_scanned);
     assert!(!pass.status_line().starts_with("Nothing is scanned yet"));
 }
+
+#[test]
+fn the_person_can_identify_beside_a_running_game_until_it_ends() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.tick(now, ready());
+    let playing = Frame {
+        gaming: true,
+        ..ready()
+    };
+    state.note_gaming(Some("Ico (PCSX2)".into()));
+    let later = now + FIRST_DELAY + Duration::from_secs(1);
+    assert!(!state.tick(later, playing));
+    assert_eq!(state.held_by_game(), Some("Ico (PCSX2)"));
+
+    state.identify_anyway(later);
+    assert!(state.tick(later, playing), "starts beside the game");
+    assert_eq!(state.held_by_game(), None);
+    assert!(state.counts_wanted(playing));
+
+    // Another game is another choice.
+    state.ask(later);
+    state.note_gaming(Some("Hades (Steam)".into()));
+    assert!(!state.tick(later, playing));
+    assert_eq!(state.held_by_game(), Some("Hades (Steam)"));
+    // And it carries on by itself once that one has ended.
+    state.note_gaming(None);
+    assert!(state.tick(later, ready()));
+}
+
+#[test]
+fn a_look_for_a_running_game_that_hangs_holds_nothing_up() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.note_gaming(Some("Sonic".into()));
+    let (release, held) = mpsc::channel::<()>();
+    let begun = Instant::now();
+    state.look_for_game(now, move || {
+        let _ = held.recv();
+        None
+    });
+    // The last answer stands, and no second look is started beside it.
+    state.look_for_game(now + GAMING_LOOK * 2, || panic!("a second look"));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(state.gaming.as_deref(), Some("Sonic"));
+    release.send(()).unwrap();
+    while state.gaming.is_some() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        state.look_for_game(now, || None);
+    }
+}

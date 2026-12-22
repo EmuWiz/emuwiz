@@ -180,6 +180,7 @@ pub mod pcsx2_command;
 pub mod pcsx2_execution;
 pub mod planning;
 pub mod platform_map;
+pub mod play_installation;
 /// Java phone games (FreeJ2ME-Plus) and Palm OS programs (PumpkinOS).
 pub mod pocket;
 pub mod ppsspp_command;

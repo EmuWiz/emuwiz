@@ -1990,32 +1990,16 @@ pub(crate) fn show_cheats_mods_page(
             }
             CheatEmulatorAdapter::Pcsx2 => {
                 action = show_pcsx2_workflow(ui, workflow, pcsx2_profiles, clipboard).or(action);
-                let selected_profile = match pcsx2_profiles {
-                    Pcsx2ProfilesState::Ready(discovery) => workflow
-                        .selected_pcsx2_profile_id
-                        .as_deref()
-                        .and_then(|id| {
-                            discovery
-                                .profiles
-                                .iter()
-                                .find(|profile| profile.profile_id == id)
-                        }),
-                    _ => None,
-                };
                 ui.add_space(theme::SECTION_GAP);
-                match selected_profile {
-                    Some(profile) => crate::pcsx2_texture_mod_page::show_pcsx2_texture_mod_panel(
-                        ui,
-                        &mut dolphin_texture_mod.pcsx2_texture_mod,
-                        &workflow.archive_path,
-                        profile,
-                        crate::ready_game_identity(workflow),
-                    ),
-                    None => {
-                        widgets::section_header(ui, "PCSX2 Texture Mods", None);
-                        widgets::card(ui, |ui| ui.label("Select a PCSX2 profile above first."));
-                    }
-                }
+                // Texture packs go only into the PCSX2 Play uses (never the
+                // profile picked above for cheats). This page has no route to
+                // Emulator Setup, so its button only explains.
+                let _ = crate::pcsx2_texture_mod_page::show_for_play_copy(
+                    ui,
+                    &mut dolphin_texture_mod.pcsx2_texture_mod,
+                    &workflow.archive_path,
+                    crate::ready_game_identity(workflow),
+                );
             }
             CheatEmulatorAdapter::Dolphin => {
                 action =
@@ -2090,11 +2074,13 @@ pub(crate) fn show_cheats_mods_page(
             CheatEmulatorAdapter::Unsupported
                 if crate::cheats_mods::melonds::is_melonds_route(workflow) =>
             {
-                crate::cheats_mods::melonds::show(
+                if crate::cheats_mods::melonds::show(
                     ui,
                     &mut workflow.melonds,
                     &workflow.archive_path,
-                );
+                ) {
+                    action = Some(CheatWorkflowAction::OpenEmulatorSetup);
+                }
             }
             CheatEmulatorAdapter::Unsupported if crate::cheats_mods::ppsspp::is_route(workflow) => {
                 let identity = crate::ready_game_identity(workflow).cloned();

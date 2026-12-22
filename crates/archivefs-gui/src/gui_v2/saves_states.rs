@@ -45,6 +45,8 @@ pub(super) struct SavesStatesState {
     pub(super) snapshots: super::save_snapshots::SnapshotPanelState,
     pub(super) card_restore: super::card_restore::CardRestoreState,
     pub(super) single_file: super::single_file_restore::State,
+    /// Original Xbox saves inside xemu's drives.
+    pub(super) xbox: super::xbox_saves::State,
     /// The save restores History lists (its page state is taken while it draws).
     pub(super) history_restores: super::history_save_restores::State,
     pub(super) kept: Box<super::kept_copies::State>,
@@ -604,7 +606,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 ui.ctx().clone(),
             ))
         });
-        workflows.show_save_vault(ui, advanced);
+        if workflows.show_save_vault(ui, advanced) {
+            app.go(Route::Section(Section::Emulators));
+        }
         return;
     }
     if refresh && !app.saves_states.loading {
@@ -682,6 +686,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         snapshot_overview(ui, &app.saves_states.snapshots);
         super::save_snapshots::show_pre_cheat_backups(ui, app);
         super::save_compatibility::show(app, ui, game);
+        if super::xbox_saves::is_xbox_game(game) {
+            super::xbox_saves::show(ui, app, game);
+        }
     }
     // A Play with cheats session whose tracking could not be verified stays
     // in view, above the list (before the inventory is borrowed), until dismissed: its saves are neither

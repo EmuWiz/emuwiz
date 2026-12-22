@@ -40,6 +40,8 @@ pub(super) const AFTER_REFUSAL: Duration = Duration::from_secs(300);
 /// How often the running programs are looked at for a game or a stream.
 pub(super) const GAMING_LOOK: Duration = Duration::from_secs(5);
 
+pub(super) const ANYWAY: &str = "Identify now anyway";
+
 pub(super) const REMOTE_TOGGLE: &str =
     "Identify games on archive-mounted and network storage automatically in the background";
 pub(super) const TOGGLE: &str = "Identify games automatically in the background";
@@ -137,9 +139,13 @@ pub(super) struct State {
     own_reload: bool,
     was_loading: bool,
     seen_first_load: bool,
-    /// A game, emulator or stream is running: nothing is read meanwhile.
+    /// The game or emulator that is running: nothing is read meanwhile.
     pub gaming: Option<String>,
+    /// The person chose to identify beside this one, until it ends.
+    beside: Option<String>,
     gaming_checked: Option<Instant>,
+    /// The look for a running game that is under way.
+    gaming_look: Option<Receiver<Option<String>>>,
     /// The collection counted once (see [`CollectionCounts`]); kept while a
     /// newer count is being made so the line never blinks away.
     pub counts: Option<CollectionCounts>,
@@ -182,7 +188,9 @@ impl Default for State {
             was_loading: false,
             seen_first_load: false,
             gaming: None,
+            beside: None,
             gaming_checked: None,
+            gaming_look: None,
             counts: None,
             counts_error: None,
             counts_receiver: None,
@@ -202,7 +210,7 @@ pub(super) struct Frame {
     pub ready: bool,
     pub loading: bool,
     pub others_busy: bool,
-    /// A game, emulator or stream is running (its name is `State::gaming`).
+    /// A game or emulator is running (its name is `State::gaming`).
     pub gaming: bool,
 }
 
@@ -245,7 +253,7 @@ impl State {
     pub(super) fn tick(&mut self, now: Instant, frame: Frame) -> bool {
         // Somebody playing counts as other work: nothing is read meanwhile.
         let frame = Frame {
-            others_busy: frame.others_busy || frame.gaming,
+            others_busy: frame.others_busy || (frame.gaming && !self.allowed_beside()),
             ..frame
         };
         self.others_busy.store(frame.others_busy, Ordering::Relaxed);
@@ -343,6 +351,68 @@ impl State {
         self.stopped_for_session && (self.busy() || self.counts_receiver.is_some())
     }
 
+    /// Looks for a running game now and then, on a worker: reading about a
+    /// process that is stuck can take as long as it is stuck. Until a look
+    /// has answered, the last answer stands and no second one is started.
+    pub(super) fn look_for_game(
+        &mut self,
+        now: Instant,
+        look: impl FnOnce() -> Option<String> + Send + 'static,
+    ) {
+        if let Some(receiver) = &self.gaming_look {
+            match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(gaming) => {
+                    self.gaming_look = None;
+                    self.note_gaming(gaming);
+                }
+                Err(TryRecvError::Disconnected) => self.gaming_look = None,
+            }
+        }
+        if self
+            .gaming_checked
+            .is_some_and(|at| now.duration_since(at) < GAMING_LOOK)
+        {
+            return;
+        }
+        self.gaming_checked = Some(now);
+        let (sender, receiver) = mpsc::channel();
+        self.gaming_look = Some(receiver);
+        crate::gui_v2::backend::spawn_worker(move || {
+            let _ = sender.send(look());
+        });
+    }
+
+    /// Notes which game is running. The choice to go on beside one ends with it.
+    pub(super) fn note_gaming(&mut self, gaming: Option<String>) {
+        if self.beside != gaming {
+            self.beside = None;
+        }
+        self.gaming = gaming;
+    }
+
+    fn allowed_beside(&self) -> bool {
+        self.beside.is_some() && self.beside == self.gaming
+    }
+
+    /// The running game that holds identification back, when one does.
+    pub(super) fn held_by_game(&self) -> Option<&str> {
+        if !self.enabled
+            || self.stopped_for_session
+            || !self.waiting_for_other_work
+            || self.allowed_beside()
+        {
+            return None;
+        }
+        self.gaming.as_deref()
+    }
+
+    /// "Identify now anyway": goes on beside the game that is running now.
+    pub(super) fn identify_anyway(&mut self, now: Instant) {
+        self.beside = self.gaming.clone();
+        self.due = Some(now);
+    }
+
     pub(super) fn resume(&mut self, now: Instant) {
         self.stopped_for_session = false;
         self.ask(now);
@@ -373,7 +443,7 @@ impl State {
         frame.ready
             && !frame.loading
             && !frame.others_busy
-            && !frame.gaming
+            && (!frame.gaming || self.allowed_beside())
             && !self.busy()
             && self.counts_receiver.is_none()
             // Paused means nothing is read: Resume counts again.
@@ -619,7 +689,7 @@ impl State {
             return NOTHING_SCANNED_SUMMARY.into();
         }
         if self.waiting_for_other_work {
-            if let Some(game) = &self.gaming {
+            if let Some(game) = self.held_by_game() {
                 return format!(
                     "Paused while {game} is running, so nothing slows your game. It carries on by itself when it stops."
                 );
@@ -666,6 +736,15 @@ impl State {
                     }
                 } else if self.stopped_for_session && ui.small_button("Resume").clicked() {
                     self.resume(now);
+                } else if self.held_by_game().is_some()
+                    && ui
+                        .small_button(ANYWAY)
+                        .on_hover_text(
+                            "Runs beside your game at the lowest priority. The game may load more slowly if both use the same drive.",
+                        )
+                        .clicked()
+                {
+                    self.identify_anyway(now);
                 }
             }
             ui.weak(self.status_line());
@@ -1096,13 +1175,9 @@ impl super::App {
         // Looked at calmly (a few small reads), never every frame.
         if cfg!(test) {
             self.auto_identify.gaming_checked = Some(now);
-        } else if self
-            .auto_identify
-            .gaming_checked
-            .is_none_or(|at| now.duration_since(at) >= GAMING_LOOK)
-        {
-            self.auto_identify.gaming_checked = Some(now);
-            self.auto_identify.gaming = archivefs_core::dat::gaming_guard::gaming_activity();
+        } else {
+            self.auto_identify
+                .look_for_game(now, archivefs_core::dat::gaming_guard::gaming_activity);
         }
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,

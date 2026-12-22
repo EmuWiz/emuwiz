@@ -1,6 +1,12 @@
 #[cfg(test)]
 crate::install_test_environment!();
 
+// The test-support feature (test-environment isolation and test seams) is
+// enabled only from `[dev-dependencies]`, which never apply to a release
+// build: a shipped program must never contain it.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("the test-support feature must never be enabled in a release build");
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt;
@@ -75,6 +81,7 @@ pub mod catalogue_health;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;
 pub mod cheat_finder;
+pub mod cheat_placement;
 pub mod collection_intelligence;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
@@ -93,6 +100,7 @@ pub mod emulator_install_choice;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
+pub mod emulator_maintenance;
 pub mod emulator_profile_resolver;
 pub mod emulator_recommendation;
 pub mod emulator_resolve;
@@ -209,6 +217,8 @@ pub mod uef_tape;
 pub mod verified_game_fixture;
 pub mod vmu_live;
 pub mod whdload_options;
+/// Mr Wizzy's "Where are my saves?" wording.
+pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
@@ -247,9 +257,10 @@ pub use database::{
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
     journal_recoveries, latest_schema_version, library_absence, library_database_open_by,
     pending_index_only_upgrade, pending_schema_migration_versions,
-    persisted_archive_has_unknown_platform, platform_source_words, prepare_database_restore,
-    prepare_journal_recovery, read_journal_recovery_receipt, restore_database,
-    rollback_database_restore, scan_and_persist, undo_journal_recovery, upgrade_library_database,
+    persisted_archive_has_unknown_platform, platform_source_vouches_for_disc_identity,
+    platform_source_words, prepare_database_restore, prepare_journal_recovery,
+    read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
+    undo_journal_recovery, upgrade_library_database,
 };
 pub use database::{
     ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,

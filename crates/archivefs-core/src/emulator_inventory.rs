@@ -46,6 +46,13 @@ pub enum InventoryEmulator {
     Beebjit,
     Cemu,
     Amiberry,
+    Mesen,
+    Mgba,
+    Vita3k,
+    Xenia,
+    Eden,
+    Rmg,
+    MelonDs,
 }
 
 impl InventoryEmulator {
@@ -72,6 +79,13 @@ impl InventoryEmulator {
             Self::Beebjit => "beebjit",
             Self::Cemu => "Cemu",
             Self::Amiberry => "Amiberry",
+            Self::Mesen => "Mesen",
+            Self::Mgba => "mGBA",
+            Self::Vita3k => "Vita3K",
+            Self::Xenia => "Xenia",
+            Self::Eden => "Eden",
+            Self::Rmg => "RMG",
+            Self::MelonDs => "melonDS",
         }
     }
 
@@ -100,6 +114,13 @@ impl InventoryEmulator {
             Self::Beebjit => &["beebjit"],
             Self::Cemu => &["cemu", "Cemu"],
             Self::Amiberry => &["amiberry"],
+            Self::Mesen => &["Mesen", "mesen"],
+            Self::Mgba => &["mgba-qt", "mgba"],
+            Self::Vita3k => &["Vita3K"],
+            Self::Xenia => &["xenia_canary", "xenia"],
+            Self::Eden => &["eden"],
+            Self::Rmg => &["RMG", "rmg"],
+            Self::MelonDs => &["melonDS", "melonds"],
         }
     }
 }
@@ -435,6 +456,13 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
             | InventoryEmulator::Beebjit
             | InventoryEmulator::Cemu
             | InventoryEmulator::Amiberry
+            | InventoryEmulator::Mesen
+            | InventoryEmulator::Mgba
+            | InventoryEmulator::Vita3k
+            | InventoryEmulator::Xenia
+            | InventoryEmulator::Eden
+            | InventoryEmulator::Rmg
+            | InventoryEmulator::MelonDs
             | InventoryEmulator::Pcsx2
             | InventoryEmulator::Xemu
             | InventoryEmulator::Rpcs3
@@ -566,6 +594,13 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
             InventoryEmulator::Beebjit,
             InventoryEmulator::Cemu,
             InventoryEmulator::Amiberry,
+            InventoryEmulator::Mesen,
+            InventoryEmulator::Mgba,
+            InventoryEmulator::Vita3k,
+            InventoryEmulator::Xenia,
+            InventoryEmulator::Eden,
+            InventoryEmulator::Rmg,
+            InventoryEmulator::MelonDs,
         ] {
             for name in emulator.executable_names() {
                 let path = directory.join(name);
