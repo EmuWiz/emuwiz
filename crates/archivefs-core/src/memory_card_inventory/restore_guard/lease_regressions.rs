@@ -1026,3 +1026,142 @@ fn emuwiz_waits_for_its_own_brief_lease_on_the_card_instead_of_refusing() {
     ));
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
+
+/// A real child that holds a copy of `file` and of nothing else, for
+/// `holds` (or until it is ended). It never executes a program: this is the
+/// moment between fork and exec, made longer.
+struct ForkedChild(libc::pid_t);
+
+impl ForkedChild {
+    fn holding(file: &fs::File, holds: Option<std::time::Duration>) -> Self {
+        let fd = file.as_raw_fd() as libc::c_uint;
+        let pause = libc::timespec {
+            tv_sec: holds.map_or(60, |d| d.as_secs() as libc::time_t),
+            tv_nsec: holds.map_or(0, |d| libc::c_long::from(d.subsec_nanos())),
+        };
+        // SAFETY: the child calls only async-signal-safe functions, on values
+        // made before the fork, and ends with `_exit`. It closes the copies
+        // of every other descriptor so that it disturbs no other test.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            unsafe {
+                if fd > 0 {
+                    libc::syscall(libc::SYS_close_range, libc::c_uint::MIN, fd - 1, 0);
+                }
+                libc::syscall(libc::SYS_close_range, fd + 1, libc::c_uint::MAX, 0);
+                libc::nanosleep(&pause, std::ptr::null_mut());
+                libc::_exit(0);
+            }
+        }
+        Self(pid)
+    }
+}
+
+impl Drop for ForkedChild {
+    fn drop(&mut self) {
+        // SAFETY: our own child, not waited for yet, so its PID is still its.
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+            libc::waitpid(self.0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_program_being_started_does_not_make_the_card_look_in_use() {
+    let world = World::new();
+    let file = fs::File::open(&world.card).unwrap();
+    let _child = ForkedChild::holding(&file, Some(std::time::Duration::from_millis(200)));
+    // Closed here; only the child still has it, as after a write by EmuWiz
+    // while another thread starts a program.
+    drop(file);
+    assert!(matches!(
+        CardWriteLease::acquire(&world.card, None),
+        CardLeaseAttempt::Held(_)
+    ));
+}
+
+#[test]
+fn a_card_another_process_keeps_open_is_still_refused() {
+    let world = World::new();
+    let file = fs::File::open(&world.card).unwrap();
+    let child = ForkedChild::holding(&file, None);
+    drop(file);
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        CardWriteLease::acquire(&world.card, None),
+        CardLeaseAttempt::Writers
+    ));
+    assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+    drop(child);
+    assert!(matches!(
+        CardWriteLease::acquire(&world.card, None),
+        CardLeaseAttempt::Held(_)
+    ));
+}
+
+#[test]
+fn many_open_files_share_one_patience_and_each_still_gets_the_first_attempts() {
+    use card_lease::LeasePatience;
+    let world = World::new();
+    let open = fs::File::open(&world.card).unwrap();
+    let ask =
+        |patience: &LeasePatience| CardWriteLease::acquire_within(&world.card, None, patience);
+    // One open file uses up its own share, never the whole job's.
+    let job = LeasePatience::whole_job();
+    let whole = job.extra_left();
+    assert!(matches!(ask(&job), CardLeaseAttempt::Writers));
+    let left = job.extra_left();
+    assert!(left < whole && !left.is_zero(), "{left:?} of {whole:?}");
+    // A job whose extra time is used up does not wait for it again.
+    let job = LeasePatience::with_extra(std::time::Duration::from_millis(50));
+    assert!(matches!(ask(&job), CardLeaseAttempt::Writers));
+    assert!(job.extra_left().is_zero());
+    // The next file is still asked about for the first 100 ms.
+    let started = std::time::Instant::now();
+    assert!(matches!(ask(&job), CardLeaseAttempt::Writers));
+    assert!(started.elapsed() >= std::time::Duration::from_millis(90));
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(open);
+    });
+    assert!(matches!(ask(&job), CardLeaseAttempt::Held(_)));
+    release.join().unwrap();
+}
+
+#[test]
+fn waiting_for_our_own_lease_and_asking_again_do_not_multiply() {
+    use card_lease::{LeasePatience, OWN_WAIT};
+    let world = World::new();
+    let (taken, wait) = std::sync::mpsc::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let card = world.card.clone();
+    let other = std::thread::spawn(move || {
+        let held = lease(&card);
+        taken.send(()).unwrap();
+        let _ = finished.recv();
+        drop(held);
+    });
+    wait.recv().unwrap();
+    // Another thread of EmuWiz keeps its lease all the time: waited for
+    // once, then asked again as for any other program.
+    OWN_WAIT.set(std::time::Duration::from_millis(300));
+    let patience = LeasePatience::whole_job();
+    let before = patience.extra_left();
+    let started = std::time::Instant::now();
+    let answer = CardWriteLease::acquire_within(&world.card, None, &patience);
+    let took = started.elapsed();
+    drop(finish);
+    other.join().unwrap();
+    assert!(matches!(answer, CardLeaseAttempt::Writers));
+    // The wait once for every attempt would be 15 seconds.
+    assert!(took >= std::time::Duration::from_millis(700), "{took:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    // Waiting for ourselves costs nothing of the patience.
+    let used = before - patience.extra_left();
+    assert!(
+        used <= took - std::time::Duration::from_millis(300),
+        "{used:?}"
+    );
+}

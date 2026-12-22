@@ -1762,6 +1762,32 @@ pub(crate) struct XeniaLaunchContext {
     pub(crate) verified_xex_media_id: Option<String>,
 }
 
+/// FS-UAE plays a WHDLoad game from a private copy that is deleted when it
+/// closes, and everything the game saved with it. Said before the start.
+pub(crate) const WHDLOAD_SAVES_NOT_KEPT: &str =
+    "Saves made inside this game aren't kept after you close it yet.";
+
+impl AmigaWHDLoadLaunchContext {
+    /// Whether `target` starts a WHDLoad game that way. Disk games have
+    /// starts of their own and are not meant.
+    pub(crate) fn loses_saves(&self, target: &LaunchTarget) -> bool {
+        let LaunchTarget::Standalone {
+            adapter_id,
+            profile_id,
+            ..
+        } = target
+        else {
+            return false;
+        };
+        self.requests.iter().any(|(adapter, profile, request)| {
+            adapter == adapter_id
+                && profile == profile_id
+                && request.profile.emulator
+                    == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AmigaWHDLoadLaunchContext {
     pub(crate) requests: Vec<(String, String, WHDLoadLaunchInput)>,
@@ -1893,7 +1919,7 @@ impl AmigaWHDLoadLaunchState {
             };
             let result = preflight_and_launch_amiga_whdload(&plan)
                 .map(AmigaWHDLoadProcess::Running)
-                .map_err(|error: AmigaWHDLoadLaunchError| format!("{error:?}"));
+                .map_err(|error: AmigaWHDLoadLaunchError| error.detail);
             let _ = sender.send(result);
         });
         self.tracked = Some((path, adapter, AmigaWHDLoadStage::Starting(receiver)));
@@ -8884,7 +8910,7 @@ fn show_amiga_whdload_launch_action(
         Some(request.profile.emulator),
     );
     if request.profile.emulator == archivefs_core::patch_manager::AmigaEmulatorKind::FsUae {
-        ui.small("Disposable WHDLoad session: new saves are discarded after exit.");
+        ui.small(WHDLOAD_SAVES_NOT_KEPT);
     }
     let same_request = state.tracked.as_ref().is_some_and(|(path, adapter, _)| {
         let request_path = request

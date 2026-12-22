@@ -131,6 +131,9 @@ pub struct AutoPassReport {
     /// ([`run_background_pass_reusing`]): it reads other games, so it follows
     /// even when this pass saved nothing.
     pub plan_kept: bool,
+    /// An update of the catalogues arrived during the pass: what it planned
+    /// is out of date, so the next pass plans afresh (set by the caller).
+    pub catalogues_changed: bool,
 }
 
 impl AutoPassReport {
@@ -158,11 +161,12 @@ impl AutoPassReport {
     /// Whether another pass straight away would find more to read. Only
     /// after a pass that saved something, or that kept the rest of its plan:
     /// a pass that saved nothing and planned afresh would only be followed by
-    /// the same reads with the same answer.
+    /// the same reads with the same answer. Also after an update of the
+    /// catalogues, which can answer what the earlier ones could not.
     pub fn more_to_do(&self) -> bool {
         self.held.is_none()
-            && self.left_for_later > 0
-            && (self.saved() > 0 || self.plan_kept)
+            && (self.catalogues_changed
+                || (self.left_for_later > 0 && (self.saved() > 0 || self.plan_kept)))
             && self.reports().all(|r| r.stopped.is_none())
     }
 }

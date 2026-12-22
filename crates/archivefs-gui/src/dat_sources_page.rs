@@ -135,7 +135,10 @@ mod auto_adopt;
 mod auto_card;
 mod custom;
 mod family_status_panel;
+mod file_looks;
+mod kept;
 mod libretro_card;
+pub(crate) mod long_list;
 mod native_verification;
 mod no_intro_check;
 mod pack_autodetect;
@@ -3325,6 +3328,15 @@ fn authored_language_list(config: &DatPolicyConfig, scope: &Option<String>) -> V
     }
 }
 
+/// The list's entries by id: looking each one up in the list itself takes
+/// longer than drawing them when there are thousands.
+fn by_id(list: &DatSourceRegistry) -> std::collections::HashMap<&str, &DatSourceEntry> {
+    list.entries()
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect()
+}
+
 /// A preference list rendered as one line for the summary, or "Any" when the
 /// list is empty (an empty preference list means no preference - all regions
 /// or languages are treated as equal).
@@ -3703,7 +3715,7 @@ pub(crate) struct DatSourcesPageState {
     managed_sources: ManagedDatSources,
     managed_load_error: Option<String>,
     managed_action_error: Option<String>,
-    managed_statuses: BTreeMap<String, ManagedDatStatusView>,
+    managed_statuses: kept::Counted<BTreeMap<String, ManagedDatStatusView>>,
     managed_job: Option<RunningManagedDatJob>,
     update_all: update_all::Coordinator,
     status_counts: status::Counter,
@@ -3782,20 +3794,20 @@ pub(crate) struct DatSourcesPageState {
     save_results: BTreeMap<(DatSaveOperation, String), DatSaveResult>,
     /// Sources validated this session whose next step, an Audit, has not run
     /// yet. Only used to point at that step; nothing runs automatically.
-    validated_awaiting_audit: BTreeSet<String>,
+    validated_awaiting_audit: kept::Counted<BTreeSet<String>>,
     action_error: Option<String>,
     /// The last validation report for each source, this session.
-    validations: BTreeMap<String, DatValidationReport>,
+    validations: kept::Counted<BTreeMap<String, DatValidationReport>>,
     /// On-demand DAT coverage reads, keyed by source id. Populated only
     /// when the user expands a source's coverage panel; each value is one
     /// bounded read of the authoritative core aggregation plus the pages
     /// of missing identities the user has scrolled to. Never recomputed
     /// here, never involves a DAT parse / ROM / hash / audit.
-    coverage_cache: BTreeMap<String, CoverageCacheEntry>,
+    coverage_cache: kept::Counted<BTreeMap<String, CoverageCacheEntry>>,
     /// The grouped diagnostics for each validated source, derived once when the
     /// report lands and cached so the per-frame view rebuild does not re-group
     /// thousands of diagnostics. Kept in lockstep with `validations`.
-    diagnostic_groups: BTreeMap<String, Vec<DiagnosticGroupView>>,
+    diagnostic_groups: kept::Counted<BTreeMap<String, Vec<DiagnosticGroupView>>>,
     /// The final tally of the last completed (or cancelled) "Validate all"
     /// run, this session. `None` until one has run at least once, and reset
     /// to `None` at the start of the next run and on Revert.
@@ -3815,6 +3827,9 @@ pub(crate) struct DatSourcesPageState {
     tosec_job: Option<tosec_job::RunningTosecJob>,
     /// Asks whether a pack's drive answers; only the import worker waits.
     storage: archivefs_core::source_availability::StorageWatch,
+    /// Size and time of the catalogue files, for the page to show.
+    file_looks: file_looks::FileLooks,
+    keeper: std::cell::RefCell<kept::Keeper>,
     /// The once-per-session look at Downloads for a freshly downloaded pack.
     pack_detect: Option<Receiver<pack_autodetect::FoundAtStart>>,
     pack_detect_started: bool,
@@ -4112,7 +4127,7 @@ impl DatSourcesPageState {
             managed_sources,
             managed_load_error,
             managed_action_error: None,
-            managed_statuses: BTreeMap::new(),
+            managed_statuses: Default::default(),
             managed_job: None,
             status_counts: Default::default(),
             update_all: update_all::Coordinator {
@@ -4150,7 +4165,7 @@ impl DatSourcesPageState {
             no_intro_import_status: None,
             database_path: None,
             native_verification_busy: false,
-            coverage_cache: BTreeMap::new(),
+            coverage_cache: Default::default(),
             saved,
             saved_revision,
             recognition_message: None,
@@ -4162,10 +4177,10 @@ impl DatSourcesPageState {
             save_state: DatSaveState::Idle,
             platform_assignment: None,
             save_results: BTreeMap::new(),
-            validated_awaiting_audit: BTreeSet::new(),
+            validated_awaiting_audit: Default::default(),
             action_error: None,
-            validations: BTreeMap::new(),
-            diagnostic_groups: BTreeMap::new(),
+            validations: Default::default(),
+            diagnostic_groups: Default::default(),
             last_validate_all_summary: None,
             catalogue_check: None,
             import_autosave: None,
@@ -4184,6 +4199,8 @@ impl DatSourcesPageState {
             mame_replacement_job: None,
             tosec_job: None,
             storage: archivefs_core::source_availability::StorageWatch::shared().clone(),
+            file_looks: Default::default(),
+            keeper: Default::default(),
             pack_detect: None,
             pack_detect_started: false,
             pack_reconcile_seen: 0,
@@ -4376,7 +4393,10 @@ impl DatSourcesPageState {
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        self.draft.to_config() != self.saved.to_config()
+        // Equal lists, the usual case, need no copy of either.
+        self.draft.revision() != self.saved.revision()
+            && self.draft != self.saved
+            && self.draft.to_config() != self.saved.to_config()
     }
 
     /// Whether a background job is running.
@@ -4389,7 +4409,7 @@ impl DatSourcesPageState {
     /// half an hour, is looked at ten times a second, not at the screen's rate.
     pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
         let reading = self.catalogue_check.is_some() || self.tosec_managed_reading.is_some();
-        if self.is_busy() || reading {
+        if self.is_busy() || reading || self.file_looks.is_looking() {
             context.request_repaint_after(std::time::Duration::from_millis(100));
         } else if changed {
             context.request_repaint();
@@ -4828,6 +4848,11 @@ impl DatSourcesPageState {
     pub(crate) fn poll(&mut self) -> bool {
         let working = self.is_busy();
         let changed = self.poll_work();
+        // Here and not where the page is drawn: other pages tell about the
+        // same files.
+        let also = self.managed_state_files();
+        self.file_looks
+            .poll(&self.storage, &self.draft, also, changed);
         if working && !self.is_busy() {
             self.read_downloads_again();
         }
@@ -7705,12 +7730,11 @@ impl DatSourcesPageState {
 
     /// The recognition summary for the catalogues as they are on this page.
     fn recognition_view(&self) -> RecognitionView {
-        use archivefs_core::dat::sources::recognition::{
-            last_undoable_apply, recognition_rows, safe_matches,
-        };
+        use archivefs_core::dat::sources::recognition::last_undoable_apply;
+        let recognition = self.file_looks.recognition(&self.storage, &self.draft);
         RecognitionView {
-            rows: recognition_rows(&self.draft),
-            safe: safe_matches(&self.draft),
+            rows: recognition.rows,
+            safe: recognition.safe,
             undo: last_undoable_apply(&self.saved),
             message: self.recognition_message.clone(),
             checks_finished: self.recognition_checks_finished,
@@ -8495,33 +8519,31 @@ impl DatSourcesPageState {
     /// staleness, no clock beyond formatting a stored timestamp (and the
     /// running job's elapsed time, read from the instant the job started).
     pub(crate) fn view(&self) -> DatSourcesPageView {
-        self.view_with_romm_summary(None)
+        let kept = self.take_kept();
+        self.keep(kept.clone());
+        self.view_of(kept, None)
     }
 
-    pub(crate) fn view_with_romm_summary(
+    fn view_of(
         &self,
+        kept: kept::Kept,
         romm_summary: Option<crate::romm_source::VerifyRommSummary>,
     ) -> DatSourcesPageView {
-        let recognition = self.recognition_view();
-        let mut uses: std::collections::HashMap<&str, CatalogueUse> = recognition
-            .rows
-            .iter()
-            .map(|row| (row.source_id.as_str(), row.catalogue_use()))
-            .collect();
-        let rows: Vec<DatSourceRowView> = self
-            .draft
-            .sorted_all()
-            .into_iter()
-            .map(|entry| DatSourceRowView {
-                catalogue_use: uses.remove(entry.id.as_str()).unwrap_or_default(),
-                ..self.row_view(entry)
-            })
-            .collect();
-
-        let managed_rows = self.managed_rows_view();
-        let redump_bios_rows = self.redump_bios_rows_view();
-        let redump_game_rows = self.redump_game_rows_view();
-        let fbneo_rows = self.fbneo_rows_view();
+        let kept::Kept {
+            rows,
+            recognition,
+            managed_rows,
+            redump_bios_rows,
+            redump_game_rows,
+            fbneo_rows,
+            update_health,
+            authority_rows,
+            coverage_sources,
+            unresolved,
+            pending_consequences,
+            policy,
+            dirty,
+        } = kept;
         DatSourcesPageView {
             update_all_report: self.update_all.report.clone(),
             update_all_running: self.update_all.job.is_some(),
@@ -8532,13 +8554,8 @@ impl DatSourcesPageState {
             unfinished_imports: self.unfinished_imports(),
             pack_undo_available: self.update_all.pack_undo_available,
             recommended_preview: self.update_all.confirm_recommended,
-            update_health: self.health_rows(
-                &managed_rows,
-                &redump_bios_rows,
-                &redump_game_rows,
-                &fbneo_rows,
-            ),
-            authority_rows: self.authority_projection_view(&redump_game_rows, &fbneo_rows),
+            update_health,
+            authority_rows,
             managed_rows,
             redump_bios_rows,
             redump_game_rows,
@@ -8579,16 +8596,9 @@ impl DatSourcesPageState {
             no_intro_checking: self.no_intro_checking(),
             no_intro_action_error: self.no_intro_action_error.clone(),
             no_intro_import_status: self.no_intro_import_status,
-            unresolved: self
-                .draft
-                .unresolved_settings()
-                .iter()
-                .map(|setting: &UnresolvedDatSetting| UnresolvedDatRowView {
-                    explanation: setting.describe(),
-                })
-                .collect(),
+            unresolved,
             load_problems: self.load_problems.clone(),
-            dirty: self.is_dirty(),
+            dirty,
             config_path: self.config_path.clone(),
             save_state: self.save_state.clone(),
             platform_assignment: self.platform_assignment.clone(),
@@ -8598,7 +8608,7 @@ impl DatSourcesPageState {
             save_results: self.save_results.values().cloned().collect(),
             load_error: self.load_error.clone(),
             action_error: self.action_error.clone(),
-            pending_consequences: self.pending_consequences(&rows),
+            pending_consequences,
             background_busy: self.is_busy(),
             last_validate_all_summary: self.last_validate_all_summary,
             running: self.job.as_ref().map(|job| RunningJobView {
@@ -8654,10 +8664,10 @@ impl DatSourcesPageState {
             remote_offer: self.remote_offer,
             identity_enrichment: self.identity_enrichment.clone(),
             platform_corrections: self.platform_corrections.view(),
-            policy: self.policy_view(),
+            policy,
             rename_plan: self.rename_plan_view(),
             rename_apply: self.rename_apply_view(),
-            coverage_sources: self.coverage_sources_view(),
+            coverage_sources,
             romm_summary,
             rows,
         }
@@ -9482,8 +9492,7 @@ impl DatSourcesPageState {
         options
     }
 
-    fn row_view(&self, entry: &DatSourceEntry) -> DatSourceRowView {
-        let saved = self.saved.get(&entry.id);
+    fn row_view(&self, entry: &DatSourceEntry, saved: Option<&DatSourceEntry>) -> DatSourceRowView {
         let changed = match saved {
             None => true,
             Some(saved) => saved != entry,
@@ -9512,7 +9521,9 @@ impl DatSourcesPageState {
             .flatten();
         let mame_replacement_available = mame_replacement_contract(entry).is_some();
         // Never waits: a drive that has not answered says nothing yet.
-        let look = self.storage.stat_shown(&entry.path, true).known();
+        let look = self.file_looks.look(&self.storage, &self.draft, entry);
+        // Until it is looked at, it is as it was last checked.
+        let there = matches!(look, None | Some(Bounded::Answered(_)));
         let is_no_file = match &look {
             Some(Bounded::Answered(facts)) => !facts.is_file(),
             Some(Bounded::Absent) => true,
@@ -9540,10 +9551,7 @@ impl DatSourcesPageState {
             ) || is_no_file
                 || health_stale);
         DatSourceRowView {
-            arcade_verification: simple::arcade_label(
-                entry,
-                file.is_some() && !is_no_file && !health_stale,
-            ),
+            arcade_verification: simple::arcade_label(entry, there && !is_no_file && !health_stale),
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
             path: entry.path.to_string_lossy().into_owned(),
@@ -9602,8 +9610,9 @@ impl DatSourcesPageState {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let (listed, drafted) = (by_id(&self.saved), by_id(&self.draft));
         for row in rows.iter().filter(|row| row.changed) {
-            match self.saved.get(&row.id) {
+            match listed.get(row.id.as_str()) {
                 None => out.push(format!(
                     "'{}' will be added to EmuWiz, using {}.",
                     row.display_name, row.path
@@ -9649,7 +9658,7 @@ impl DatSourcesPageState {
         }
         // Removals: named from the saved side, since they are gone from the draft.
         for saved in self.saved.sorted_all() {
-            if self.draft.get(&saved.id).is_none() {
+            if !drafted.contains_key(saved.id.as_str()) {
                 out.push(format!(
                     "'{}' will be removed from EmuWiz. The file at {} is not deleted.",
                     saved.display_name,
@@ -10364,6 +10373,9 @@ pub(crate) struct DatSourcesPageUi {
     /// `None` leaves individual card state alone; explicit actions set the
     /// whole list to compact or expanded browsing.
     pub(crate) local_sources_expanded: Option<bool>,
+    /// Counts "Expand all" and "Collapse all". Each starts every row anew, the
+    /// rows out of view too, which are not drawn to be told.
+    local_sources_all_changed: u32,
     pub(crate) managed_sources_expanded: Option<bool>,
     /// Large local DAT registries are platform-first by default. These are
     /// session-only disclosure choices; the registry itself is unchanged.
@@ -10872,9 +10884,11 @@ pub(crate) fn show_dat_sources_page(
         // section it must stay consistent with.
         if ui.button("Expand all").clicked() {
             ui_state.local_sources_expanded = Some(true);
+            ui_state.local_sources_all_changed += 1;
         }
         if ui.button("Collapse all").clicked() {
             ui_state.local_sources_expanded = Some(false);
+            ui_state.local_sources_all_changed += 1;
         }
     });
     if !view.rows.is_empty() {
@@ -10931,6 +10945,7 @@ pub(crate) fn show_dat_sources_page(
             .map(|row| row.display_name.as_str())
             .filter(|name| !names.insert(*name))
             .collect();
+        let listed = visible_rows.len();
         for row in visible_rows {
             let open = ui_state
                 .local_sources_expanded
@@ -10953,35 +10968,43 @@ pub(crate) fn show_dat_sources_page(
                     .stroke(ui.visuals().selection.stroke)
                     .inner_margin(6.0);
             }
-            frame.show(ui, |ui| {
-                egui::CollapsingHeader::new(title)
-                    .id_salt(("local-dat-source", row.id.as_str()))
-                    .default_open(open)
-                    .open((asked_for && show_matches).then_some(true))
-                    .show(ui, |ui| {
-                        if action.is_none()
-                            && let Some(row_action) = show_source_row(ui, row, view, ui_state)
-                        {
-                            action = Some(if needs_system {
-                                save_chosen_system_now(view, row, row_action)
-                            } else {
-                                row_action
-                            });
-                        }
-                    });
-                if needs_system
-                    && action.is_none()
-                    && let Some(systems) = ui_state.needs_system.get(&row.id)
-                    && let Some(platform) = show_named_systems(ui, &row.id, systems)
-                {
-                    let chosen = DatSourcesPageAction::SetPlatform {
-                        id: row.id.clone(),
-                        platform: Some(platform),
-                    };
-                    action = Some(save_chosen_system_now(view, row, chosen));
-                }
+            // With the buttons for its system a row is higher.
+            let name = (
+                row.id.as_str(),
+                ui_state.local_sources_all_changed,
+                needs_system,
+            );
+            long_list::row(ui, listed, name, |ui| {
+                frame.show(ui, |ui| {
+                    egui::CollapsingHeader::new(title)
+                        .id_salt(("local-dat-source", row.id.as_str()))
+                        .default_open(open)
+                        .open((asked_for && show_matches).then_some(true))
+                        .show(ui, |ui| {
+                            if action.is_none()
+                                && let Some(row_action) = show_source_row(ui, row, view, ui_state)
+                            {
+                                action = Some(if needs_system {
+                                    save_chosen_system_now(view, row, row_action)
+                                } else {
+                                    row_action
+                                });
+                            }
+                        });
+                    if needs_system
+                        && action.is_none()
+                        && let Some(systems) = ui_state.needs_system.get(&row.id)
+                        && let Some(platform) = show_named_systems(ui, &row.id, systems)
+                    {
+                        let chosen = DatSourcesPageAction::SetPlatform {
+                            id: row.id.clone(),
+                            platform: Some(platform),
+                        };
+                        action = Some(save_chosen_system_now(view, row, chosen));
+                    }
+                });
+                ui.add_space(8.0);
             });
-            ui.add_space(8.0);
         }
     }
     });
@@ -17767,7 +17790,7 @@ impl ArchiveFsApp {
             }
             page.auto_card.show(ui, &page.config_path);
         }
-        let view = page.view_with_romm_summary(self.romm_ui.verify_summary);
+        let view = page.lend_view(self.romm_ui.verify_summary);
         let assignment_action = if simple_check {
             None
         } else {
@@ -17798,6 +17821,7 @@ impl ArchiveFsApp {
         } else {
             dat_sources_page::show_dat_sources_page(ui, &view, &mut self.sources_ui.dat_sources_ui)
         };
+        page.give_back(view);
         if !identify_rename && !simple_check {
             widgets::technical_details(ui, "identity-provider-management", |ui| {
                 self.sources_ui.identity_providers.show(ui);

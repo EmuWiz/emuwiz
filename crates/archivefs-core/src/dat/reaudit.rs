@@ -763,7 +763,8 @@ type PlannedGroup = (String, Vec<PoolCatalogue>, Vec<ReauditItem>);
 /// single identity they agree on is ever saved. `resolve` reads one of them
 /// by source id, to tell whether the check can use it for the system.
 ///
-/// Opens the library read-only; reads no game content and writes nothing.
+/// Opens the library read-only and reads no game content. Writes nothing but
+/// its own notes on what the zips hold, beside the library.
 pub fn plan_first_matching(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
@@ -840,6 +841,7 @@ pub fn plan_first_matching_in(
         mounts.probe(std::time::Duration::from_secs(3));
         mounts
     });
+    let zip_kinds = super::zip_kinds::SaveAtEnd(super::zip_kinds::ZipKinds::beside(database_path));
     let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
@@ -881,28 +883,16 @@ pub fn plan_first_matching_in(
                 scope.stop,
             )
         });
-        let (source_id, catalogue_name, catalogue_sha, pool, kinds) = match catalogue {
-            Ok(Choice::One {
-                source_id,
-                name,
-                sha256,
-                kinds,
-            }) => (
-                source_id.clone(),
-                name.clone(),
-                sha256.clone(),
-                Vec::new(),
-                kinds.clone(),
-            ),
-            Ok(Choice::Set { pool, set_sha256 }) => (
-                catalogue_set_key(platform),
-                format!("{} catalogues for {platform}", pool.len()),
-                set_sha256.clone(),
-                pool.clone(),
-                pool.iter()
-                    .flat_map(|c| c.kinds.iter().cloned())
-                    .collect::<BTreeSet<String>>(),
-            ),
+        // Borrowed: most games are skipped below, and a system can have many
+        // catalogues.
+        let Choice {
+            source_id,
+            name: catalogue_name,
+            sha256: catalogue_sha,
+            pool,
+            kinds,
+        } = match &*catalogue {
+            Ok(choice) => choice,
             Err(why) => {
                 wait((Some(platform.to_string()), why.clone()));
                 continue;
@@ -916,7 +906,7 @@ pub fn plan_first_matching_in(
         // an X68000 "not in this catalogue" from before raw disks were
         // compared with DIM images: read once more, then it is marked.
         if saved_here.is_some_and(|sources| {
-            (sources.contains(&source_id)
+            (sources.contains(source_id)
                 && !before_dim.contains(&(archive.id, source_id.clone(), catalogue_sha.clone())))
                 || pool.iter().any(|c| {
                     sources.contains(&c.source_id)
@@ -939,12 +929,8 @@ pub fn plan_first_matching_in(
         // match this kind of file (a hard-disk image or an Amiga archive when
         // the lists hold floppy images only): it waits as 'no catalogue
         // available', with the import action, instead of costing a read.
-        if no_catalogue_lists_kind_remembered(
-            &archive.absolute_path,
-            archive.size_bytes,
-            archive.modified_time_unix_seconds,
-            &kinds,
-        ) {
+        let notes = on_disk.as_ref().map(|seen| (&*zip_kinds.0, seen));
+        if no_catalogue_lists_kind(&archive.absolute_path, kinds, notes) {
             wait((Some(platform.to_string()), FirstMatchWait::KindNotListed));
             continue;
         }
@@ -957,7 +943,7 @@ pub fn plan_first_matching_in(
                     &archive.absolute_path,
                     archive.size_bytes,
                     platform,
-                    &catalogue_sha,
+                    catalogue_sha,
                     archive.last_verified_missing_at.is_some(),
                 )
             })
@@ -994,7 +980,7 @@ pub fn plan_first_matching_in(
             .get(&(archive.id, source_id.clone()))
             .and_then(|note| {
                 let digest = if pool.is_empty() {
-                    super::dim_contents::answer_digest(platform, &catalogue_sha)
+                    super::dim_contents::answer_digest(platform, catalogue_sha)
                 } else {
                     catalogue_sha.clone()
                 };
@@ -1009,8 +995,8 @@ pub fn plan_first_matching_in(
             };
         }
         groups
-            .entry((source_id, platform))
-            .or_insert_with(|| (catalogue_name, pool, Vec::new()))
+            .entry((source_id.clone(), platform))
+            .or_insert_with(|| (catalogue_name.clone(), pool.clone(), Vec::new()))
             .2
             .push(ReauditItem {
                 archive_id: archive.id,
@@ -1049,19 +1035,16 @@ pub fn plan_first_matching_in(
 
 /// The catalogue(s) first-time matching uses for one system.
 #[derive(Clone, Debug)]
-enum Choice {
-    One {
-        source_id: String,
-        name: String,
-        sha256: String,
-        kinds: BTreeSet<String>,
-    },
-    /// Two or more, sorted by source id; `set_sha256` is their
-    /// [`crate::database::CatalogueSet`] digest.
-    Set {
-        pool: Vec<PoolCatalogue>,
-        set_sha256: String,
-    },
+struct Choice {
+    /// The one catalogue, or [`catalogue_set_key`] for a set.
+    source_id: String,
+    name: String,
+    /// Of the one catalogue, or the [`crate::database::CatalogueSet`] digest.
+    sha256: String,
+    /// The set: two or more, sorted by source id. Empty for one catalogue.
+    pool: Vec<PoolCatalogue>,
+    /// The kinds of file any of them lists.
+    kinds: BTreeSet<String>,
 }
 
 /// A catalogue a re-check can resolve again by id, with a content digest to
@@ -1112,10 +1095,11 @@ fn catalogues_for(
             }
             let (source_id, name, sha256) =
                 bindable(&resolved.source_id, catalogues).ok_or_else(unbindable)?;
-            return Ok(Choice::One {
+            return Ok(Choice {
                 source_id,
                 name,
                 sha256,
+                pool: Vec::new(),
                 kinds: rom_kinds(&resolved, platform),
             });
         }
@@ -1184,17 +1168,21 @@ fn catalogues_for(
         )),
         1 => {
             let only = pool.remove(0);
-            Ok(Choice::One {
+            Ok(Choice {
                 source_id: only.source_id,
                 name: only.display_name,
                 sha256: only.sha256,
+                pool: Vec::new(),
                 kinds: only.kinds,
             })
         }
-        _ => {
-            let set_sha256 = pool_set(platform, &pool).sha256();
-            Ok(Choice::Set { pool, set_sha256 })
-        }
+        _ => Ok(Choice {
+            source_id: catalogue_set_key(platform),
+            name: format!("{} catalogues for {platform}", pool.len()),
+            sha256: pool_set(platform, &pool).sha256(),
+            kinds: pool.iter().flat_map(|c| c.kinds.iter().cloned()).collect(),
+            pool,
+        }),
     }
 }
 
@@ -1247,6 +1235,20 @@ impl ReauditCatalogues {
     /// The catalogue saved rows name by `source_id`, as it is right now.
     pub fn resolve(&self, source_id: &str) -> Result<ResolvedCatalogue, String> {
         super::configured_catalogues::resolve_configured_catalogue(source_id, self.inputs())
+    }
+
+    /// [`Self::resolve`] with the list from [`Self::configured`], for a run that
+    /// looks up many catalogues. One whose file changed since is looked up afresh.
+    pub fn resolve_in(
+        &self,
+        configured: &HashMap<String, ConfiguredCatalogue>,
+        source_id: &str,
+    ) -> Result<ResolvedCatalogue, String> {
+        super::configured_catalogues::resolve_configured_catalogue_in(
+            configured,
+            source_id,
+            self.inputs(),
+        )
     }
 
     /// The one usable game catalogue for a system, by the rule Check Games
@@ -1867,110 +1869,38 @@ fn rom_kinds(resolved: &ResolvedCatalogue, platform: &str) -> BTreeSet<String> {
 /// reading such a file can only end undecided. Other kinds are never refused
 /// here: a list may name a ROM `.gb` where the file is `.gbc`, and matching
 /// is by content.
-const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &[
+pub(crate) const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &[
     "hdf", "lha", "lzh", "dim", "xdf", "d88", "d77", "hdm", "2hd",
 ];
 
 /// Whether `path` is of a kind no catalogue of its system lists (see
 /// [`KINDS_NEEDING_THEIR_OWN_LIST`]); `kinds` are the extensions the lists
 /// hold. An empty set (a list read no entries) refuses nothing.
-pub(crate) fn no_catalogue_lists_kind(path: &Path, kinds: &BTreeSet<String>) -> bool {
-    kind_verdict(path, kinds).unwrap_or(false)
-}
-
-/// The judgement behind [`no_catalogue_lists_kind`]. `None` means it could
-/// not be made (the zip could not be opened or one of its member names could
-/// not be read): such a file is never refused here, and the answer is not
-/// worth remembering.
-fn kind_verdict(path: &Path, kinds: &BTreeSet<String>) -> Option<bool> {
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())?;
-    if kinds.is_empty() {
-        return Some(false);
-    }
-    if ext == "zip" {
-        // Planning asks this of every zip of a system, so a normal zip's
-        // directory is read from its end. `ZipArchive::new` would read the
-        // whole file to look for it.
-        let zip = crate::zip_open::open_zip(File::open(path).ok()?).ok()?;
-        let mut seen = false;
-        for name in zip.file_names() {
-            // A member name that cannot be read is not judged: read the file.
-            let Ok(name) = name else {
-                return None;
-            };
-            let Some(member) = Path::new(&*name)
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            else {
-                return Some(false);
-            };
-            if kinds.contains(&member) || !KINDS_NEEDING_THEIR_OWN_LIST.contains(&member.as_str()) {
-                return Some(false);
-            }
-            seen = true;
-        }
-        return Some(seen);
-    }
-    Some(KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str()) && !kinds.contains(&ext))
-}
-
-/// What one zip's judgement was for, so a later plan of an unchanged file
-/// against unchanged lists does not open it again: the path, its recorded
-/// size and modified time, and the extensions the lists hold.
-type KindMemoryKey = (PathBuf, u64, i64, String);
-
-/// Planning asks the same question of every zip of a system each time it
-/// runs (an X68000 library is some ten thousand zips on a busy drive). The
-/// answer only changes with the file or the lists, so it is remembered for
-/// the life of the process, keyed by all three. Only a judgement that was
-/// actually made is remembered, never a failure to open.
-fn kind_memory() -> &'static std::sync::Mutex<HashMap<KindMemoryKey, bool>> {
-    static MEMORY: std::sync::OnceLock<std::sync::Mutex<HashMap<KindMemoryKey, bool>>> =
-        std::sync::OnceLock::new();
-    MEMORY.get_or_init(Default::default)
-}
-
-/// Most zips remembered before the memory starts over.
-const KIND_MEMORY_LIMIT: usize = 200_000;
-
-/// [`no_catalogue_lists_kind`], remembering a zip's answer while its recorded
-/// size and modified time and the lists' extensions stay the same. A file
-/// without a recorded size and time is judged afresh every time.
-pub(crate) fn no_catalogue_lists_kind_remembered(
+///
+/// A zip that cannot be opened or listed is never refused here. `notes` is what
+/// is known of the library's zips, with what looking at `path` just now gave;
+/// without it the zip is opened.
+pub(crate) fn no_catalogue_lists_kind(
     path: &Path,
-    size_bytes: Option<u64>,
-    modified_unix_seconds: Option<i64>,
     kinds: &BTreeSet<String>,
+    notes: Option<(&super::zip_kinds::ZipKinds, &std::fs::Metadata)>,
 ) -> bool {
-    let is_zip = path
+    if kinds.is_empty() {
+        return false;
+    }
+    let Some(ext) = path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    let (true, Some(size), Some(modified)) = (is_zip, size_bytes, modified_unix_seconds) else {
-        return no_catalogue_lists_kind(path, kinds);
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
     };
-    let key: KindMemoryKey = (
-        path.to_path_buf(),
-        size,
-        modified,
-        kinds.iter().cloned().collect::<Vec<_>>().join("|"),
-    );
-    if let Some(known) = kind_memory()
-        .lock()
-        .ok()
-        .and_then(|memory| memory.get(&key).copied())
-    {
-        return known;
+    if ext == "zip" {
+        return match notes {
+            Some((notes, seen)) => notes.unlisted(path, seen, kinds),
+            None => super::zip_kinds::zip_unlisted(path, kinds),
+        };
     }
-    let verdict = kind_verdict(path, kinds);
-    if let (Some(answer), Ok(mut memory)) = (verdict, kind_memory().lock()) {
-        if memory.len() >= KIND_MEMORY_LIMIT {
-            memory.clear();
-        }
-        memory.insert(key, answer);
-    }
-    verdict.unwrap_or(false)
+    KINDS_NEEDING_THEIR_OWN_LIST.contains(&ext.as_str()) && !kinds.contains(&ext)
 }
 
 /// See [`PoolCatalogue::rank`].
@@ -2290,6 +2220,8 @@ fn screen_pool(
         seen: rows.keys().map(|id| (*id, Vec::new())).collect(),
         shas: Vec::new(),
     };
+    // Every archive is unpacked once for all of them.
+    let _screening = super::sources::archive_reads::Screening::begin();
     let mut watch = None;
     for (index, catalogue) in group.pool.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
