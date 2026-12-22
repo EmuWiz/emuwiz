@@ -87,6 +87,9 @@ pub struct PlayInstallationFacts {
     pub emulator: String,
     /// The same profile id as the candidate's [`LaunchTarget`].
     pub profile_id: String,
+    /// One short name for this copy, the same on every page, such as
+    /// "xemu-kvm", "xemu, Flatpak" or "PCSX2, portable (~/Games/PCSX2)".
+    pub display_name: String,
     pub kind: InstallKind,
     /// The program Play runs; for a Flatpak, the `flatpak` program.
     pub program: PathBuf,
@@ -163,6 +166,36 @@ fn saved_choice_note(
     vec![PlayNote::SavedChoiceMissing { saved }]
 }
 
+/// The display name of one copy of `emulator` (its usual name, such as
+/// "PCSX2"); `standard_program` is the file name its ordinary native build
+/// has, so a differently named program (xemu-kvm) keeps its own name.
+fn display_name(
+    emulator: &str,
+    standard_program: &str,
+    kind: &InstallKind,
+    program: &std::path::Path,
+    settings_folder: &std::path::Path,
+) -> String {
+    let file = program
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match kind {
+        InstallKind::Flatpak {
+            scope: FlatpakScope::User,
+            ..
+        } => format!("{emulator}, Flatpak"),
+        InstallKind::Flatpak {
+            scope: FlatpakScope::System,
+            ..
+        } => format!("{emulator}, Flatpak (system)"),
+        InstallKind::AppImage => format!("{emulator}, AppImage"),
+        InstallKind::Portable => format!("{emulator}, portable ({})", settings_folder.display()),
+        InstallKind::Native if !file.is_empty() && file != standard_program => file,
+        InstallKind::Native => emulator.to_string(),
+    }
+}
+
 fn kind_of(
     launch: &LaunchInstallation,
     portable: bool,
@@ -214,10 +247,18 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
         _ => None,
     };
     let portable = profile.installation_type == Pcsx2InstallationType::Portable;
+    let kind = kind_of(&binding.installation, portable, scope);
     PlayInstallation::Exact(PlayInstallationFacts {
         emulator: EMULATOR.into(),
         profile_id: profile.profile_id.clone(),
-        kind: kind_of(&binding.installation, portable, scope),
+        display_name: display_name(
+            "PCSX2",
+            "pcsx2-qt",
+            &kind,
+            &binding.executable,
+            &profile.configuration_path,
+        ),
+        kind,
         notes: saved_choice_note("PCSX2", &binding.executable, &binding.installation),
         program: binding.executable,
         launch: binding.installation,

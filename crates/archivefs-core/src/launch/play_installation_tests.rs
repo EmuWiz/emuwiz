@@ -111,6 +111,7 @@ fn a_saved_program_is_the_installation_and_settings_play_uses() {
     set_in_memory_for_test("PCSX2", None);
     let facts = exact(answer);
     assert_eq!(facts.kind, InstallKind::Native);
+    assert_eq!(facts.display_name, "PCSX2");
     assert_eq!(facts.program, machine.native);
     assert_eq!(facts.launch, LaunchInstallation::Native);
     assert_eq!(facts.settings_folder, machine.native_settings);
@@ -152,6 +153,7 @@ fn a_saved_flatpak_beside_a_native_copy_is_the_flatpak_and_its_own_settings() {
         }
     );
     assert_eq!(facts.settings_folder, machine.flatpak_settings);
+    assert_eq!(facts.display_name, "PCSX2, Flatpak");
     assert!(facts.notes.is_empty(), "{:?}", facts.notes);
     // With the Flatpak chosen, the native settings folder no longer has a
     // program Play would start, so no panel may write there for Play.
@@ -246,5 +248,54 @@ fn an_emulator_not_wired_yet_keeps_its_panels_as_they_are() {
         PlayInstallation::NotYetShared {
             emulator: "mgba".into()
         }
+    );
+}
+
+#[test]
+fn every_copy_gets_one_short_name_and_a_renamed_program_keeps_its_own() {
+    let flatpak = InstallKind::Flatpak {
+        app_id: "app.xemu.xemu".into(),
+        scope: FlatpakScope::User,
+    };
+    let folder = Path::new("/home/a/.local/share/xemu/xemu");
+    assert_eq!(
+        display_name(
+            "xemu",
+            "xemu",
+            &InstallKind::Native,
+            Path::new("/home/a/Applications/xemu-kvm"),
+            folder
+        ),
+        "xemu-kvm"
+    );
+    assert_eq!(
+        display_name(
+            "xemu",
+            "xemu",
+            &flatpak,
+            Path::new("/usr/bin/flatpak"),
+            folder
+        ),
+        "xemu, Flatpak"
+    );
+    assert_eq!(
+        display_name(
+            "xemu",
+            "xemu",
+            &InstallKind::AppImage,
+            Path::new("/a/Xemu.AppImage"),
+            folder
+        ),
+        "xemu, AppImage"
+    );
+    assert_eq!(
+        display_name(
+            "xemu",
+            "xemu",
+            &InstallKind::Native,
+            Path::new("/usr/bin/xemu"),
+            folder
+        ),
+        "xemu"
     );
 }
