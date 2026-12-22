@@ -6323,6 +6323,256 @@ mod tests {
     }
 }
 
+/// Emulator Setup journey: change my emulator copy, then change it back.
+///
+/// The setup check assesses every copy it finds, whatever the saved choice,
+/// so each copy that is not in use must keep an enabled "Use this
+/// installation" button. Choices are supplied in memory only: these tests
+/// never read or write the saved choices file.
+#[cfg(test)]
+mod lifecycle_setup_journey_tests {
+    use super::{
+        lifecycle_choice_is_launchable, lifecycle_setup_installations, lifecycle_setup_view,
+        lifecycle_use_button,
+    };
+    use crate::emulator_install_choice::Choice;
+    use archivefs_core::emulator_inventory::{InstallationType, VersionConfidence, VersionSource};
+    use archivefs_core::emulator_lifecycle::{
+        EmulatorLifecycleInstallation, EmulatorLifecycleProjection, ExactBinding, LifecycleChannel,
+        LifecycleProvenance, LifecycleState, LocalHealth, OwnershipCategory, UpdateAuthority,
+        VersionEvidence,
+    };
+    use archivefs_core::launch::installation::InstallationKind;
+    use archivefs_core::launch::installation_support::LaunchSupport;
+    use eframe::egui;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    /// The six assessed emulators: lifecycle id and the Flatpak app id
+    /// `launch::installation_known` knows for it.
+    const ASSESSED: [(&str, &str); 6] = [
+        ("PCSX2", "net.pcsx2.PCSX2"),
+        ("DuckStation", "org.duckstation.DuckStation"),
+        ("PPSSPP", "org.ppsspp.PPSSPP"),
+        ("melonDS", "net.kuribo64.melonDS"),
+        ("Dolphin", "org.DolphinEmu.dolphin-emu"),
+        ("RPCS3", "net.rpcs3.RPCS3"),
+    ];
+
+    const GONE_NOTICE: &str = "Your selected installation can no longer be found.";
+    const USE_BUTTON: &str = "Use this installation";
+    const SELECTED: &str = "Currently selected";
+
+    fn native_path(emulator_id: &str) -> PathBuf {
+        let name = emulator_id.to_ascii_lowercase();
+        PathBuf::from(format!("/opt/emuwiz-journey-fixture/{name}/bin/{name}"))
+    }
+
+    fn installation(
+        emulator_id: &str,
+        exact_binding: ExactBinding,
+        installation_type: InstallationType,
+        kind: InstallationKind,
+    ) -> EmulatorLifecycleInstallation {
+        EmulatorLifecycleInstallation {
+            emulator_id: emulator_id.into(),
+            exact_binding,
+            installation_type,
+            ownership_category: OwnershipCategory::Unknown,
+            version: VersionEvidence {
+                version: None,
+                raw_output: None,
+                source: VersionSource::Unknown,
+                confidence: VersionConfidence::Unknown,
+            },
+            channel: LifecycleChannel::Unknown,
+            local_health: LocalHealth::Unknown,
+            launch_readiness: None,
+            launch_support: LaunchSupport::Launchable { kind },
+            package: None,
+            update_authority: UpdateAuthority::Unknown,
+            update_status: None,
+            selected: false,
+            provenance: LifecycleProvenance {
+                discovered_by: vec!["fixture".into()],
+                selected_by: Vec::new(),
+                package_manager: None,
+                flatpak_scope: None,
+                metadata_timestamp_unix: None,
+            },
+        }
+    }
+
+    /// A native program and its Flatpak, both assessed as launchable, as the
+    /// setup check reports them before any choice is applied.
+    fn native_and_flatpak(emulator_id: &str, app_id: &str) -> EmulatorLifecycleProjection {
+        EmulatorLifecycleProjection {
+            schema_version: 1,
+            emulator_id: emulator_id.into(),
+            state: LifecycleState::MultipleInstallations,
+            selected: None,
+            stale_selected: false,
+            installations: vec![
+                installation(
+                    emulator_id,
+                    ExactBinding::NativeExecutable {
+                        path: native_path(emulator_id),
+                    },
+                    InstallationType::SystemPackage,
+                    InstallationKind::Native,
+                ),
+                installation(
+                    emulator_id,
+                    ExactBinding::FlatpakApp {
+                        app_id: app_id.into(),
+                    },
+                    InstallationType::Flatpak,
+                    InstallationKind::Flatpak,
+                ),
+            ],
+        }
+    }
+
+    /// Choices as the saved file keys them: by lower-case emulator id.
+    fn choices(emulator_id: &str, choice: Choice) -> BTreeMap<String, Choice> {
+        BTreeMap::from([(emulator_id.to_ascii_lowercase(), choice)])
+    }
+
+    /// Per installation (native first, then Flatpak): whether it is the
+    /// selected copy, and the "Use this installation" button decision.
+    fn decisions(view: &[EmulatorLifecycleProjection]) -> Vec<(bool, Option<bool>)> {
+        assert_eq!(view.len(), 1);
+        view[0]
+            .installations
+            .iter()
+            .map(|installation| (installation.selected, lifecycle_use_button(installation)))
+            .collect()
+    }
+
+    fn render(
+        projections: &[EmulatorLifecycleProjection],
+        choices: &BTreeMap<String, Choice>,
+    ) -> String {
+        let context = egui::Context::default();
+        let mut app = crate::tests::app_for_operation_tests();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 4000.0),
+            )),
+            ..Default::default()
+        };
+        let output = context.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                lifecycle_setup_installations(ui, projections, choices, &mut app);
+            });
+        });
+        crate::transaction_outcome::test_support::rendered_text(&output)
+    }
+
+    #[test]
+    fn flatpak_chosen_offers_the_native_copy() {
+        for (emulator_id, app_id) in ASSESSED {
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let chosen = choices(
+                emulator_id,
+                Choice::Flatpak {
+                    app_id: app_id.into(),
+                },
+            );
+            let view = lifecycle_setup_view(&projections, &chosen);
+            assert!(!view[0].stale_selected, "{emulator_id}");
+            assert_eq!(
+                decisions(&view),
+                vec![(false, Some(true)), (true, None)],
+                "{emulator_id}: native offered and enabled, Flatpak selected"
+            );
+
+            let text = render(&projections, &chosen);
+            assert_eq!(text.matches(USE_BUTTON).count(), 1, "{emulator_id}\n{text}");
+            assert_eq!(text.matches(SELECTED).count(), 1, "{emulator_id}\n{text}");
+            assert!(!text.contains(GONE_NOTICE), "{emulator_id}\n{text}");
+        }
+    }
+
+    #[test]
+    fn native_chosen_again_offers_the_flatpak_copy() {
+        for (emulator_id, app_id) in ASSESSED {
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let chosen = choices(
+                emulator_id,
+                Choice::Path {
+                    path: native_path(emulator_id),
+                },
+            );
+            let view = lifecycle_setup_view(&projections, &chosen);
+            assert!(!view[0].stale_selected, "{emulator_id}");
+            assert_eq!(
+                decisions(&view),
+                vec![(true, None), (false, Some(true))],
+                "{emulator_id}: native selected, Flatpak offered and enabled"
+            );
+
+            let text = render(&projections, &chosen);
+            assert_eq!(text.matches(USE_BUTTON).count(), 1, "{emulator_id}\n{text}");
+            assert_eq!(text.matches(SELECTED).count(), 1, "{emulator_id}\n{text}");
+            assert!(!text.contains(GONE_NOTICE), "{emulator_id}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_copy_that_is_gone_offers_both_copies() {
+        for (emulator_id, app_id) in ASSESSED {
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let chosen = choices(
+                emulator_id,
+                Choice::Path {
+                    path: PathBuf::from(format!(
+                        "/nonexistent/emuwiz-journey-fixture/{}/removed",
+                        emulator_id.to_ascii_lowercase()
+                    )),
+                },
+            );
+            let view = lifecycle_setup_view(&projections, &chosen);
+            assert!(view[0].stale_selected, "{emulator_id}");
+            assert_eq!(
+                decisions(&view),
+                vec![(false, Some(true)), (false, Some(true))],
+                "{emulator_id}: both copies offered and enabled"
+            );
+
+            let text = render(&projections, &chosen);
+            assert!(text.contains(GONE_NOTICE), "{emulator_id}\n{text}");
+            assert_eq!(text.matches(USE_BUTTON).count(), 2, "{emulator_id}\n{text}");
+            assert!(!text.contains(SELECTED), "{emulator_id}\n{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_not_launchable_yet_copy_cannot_be_chosen() {
+        for kind in [
+            InstallationKind::Native,
+            InstallationKind::AppImage,
+            InstallationKind::Flatpak,
+        ] {
+            assert!(lifecycle_choice_is_launchable(&LaunchSupport::Launchable {
+                kind
+            }));
+        }
+        assert!(lifecycle_choice_is_launchable(
+            &LaunchSupport::AwaitingConfirmation {
+                path: PathBuf::from("/opt/emuwiz-journey-fixture/found.AppImage"),
+            }
+        ));
+        assert!(lifecycle_choice_is_launchable(&LaunchSupport::NotAssessed));
+        assert!(!lifecycle_choice_is_launchable(
+            &LaunchSupport::NotLaunchableYet {
+                reason: "no launch binding".into(),
+            }
+        ));
+    }
+}
+
 fn lifecycle_setup_panel(
     ui: &mut egui::Ui,
     projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
@@ -6348,8 +6598,39 @@ fn lifecycle_setup_panel(
         }
     }
     // Your own choice shows at once, before the next setup check.
+    let choices = crate::emulator_install_choice::all();
+    lifecycle_setup_installations(ui, projections, &choices, app);
+}
+
+/// The projections as Emulator Setup shows them: the player's choices
+/// (keyed by lower-case emulator id) applied over the last setup check.
+fn lifecycle_setup_view(
+    projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
+    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+) -> Vec<archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection> {
     let mut view = projections.to_vec();
-    crate::emulator_install_choice::apply(&mut view, &crate::emulator_install_choice::all());
+    crate::emulator_install_choice::apply(&mut view, choices);
+    view
+}
+
+/// The "Use this installation" button for one installation: `None` for the
+/// selected installation (no button), otherwise whether it is enabled.
+fn lifecycle_use_button(
+    installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
+) -> Option<bool> {
+    (!installation.selected).then(|| lifecycle_choice_is_launchable(&installation.launch_support))
+}
+
+/// Every emulator's installations, with the given choices applied. Split from
+/// [`lifecycle_setup_panel`] so tests supply choices in memory and never read
+/// the saved choices file.
+fn lifecycle_setup_installations(
+    ui: &mut egui::Ui,
+    projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
+    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+    app: &mut ArchiveFsApp,
+) {
+    let view = lifecycle_setup_view(projections, choices);
     for projection in &view {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -6428,8 +6709,7 @@ fn lifecycle_setup_panel(
                     if projection.emulator_id == "xemu" {
                         ui.label(xemu_drive_note(&installation.exact_binding));
                     }
-                    let launchable = lifecycle_choice_is_launchable(&installation.launch_support);
-                    if !installation.selected
+                    if let Some(launchable) = lifecycle_use_button(installation)
                         && ui
                             .add_enabled(launchable, egui::Button::new("Use this installation"))
                             .on_disabled_hover_text(
