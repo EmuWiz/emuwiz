@@ -283,7 +283,6 @@ fn a_refused_request_keeps_the_launch_tracked_and_says_to_close_it() {
 
 /// A fixture launcher: a script, so the owned child is its interpreter.
 fn launcher(dir: &std::path::Path, body: &str) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("retroarch");
     crate::launch_readiness_page::script_for_tests::write_executable(
         &path,
