@@ -15,32 +15,27 @@ use archivefs_core::emulator_environment::{
     BoundedReadResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
 };
 use archivefs_core::patch_manager::{
-    CheatCandidateOptions, CheatCodeDecodeResult, CheatDestinationRequest, CheatDocument,
-    CheatIssue, CheatJourneyApplyApproval, CheatJourneyApplyOptions, CheatJourneyGameIdentity,
-    CheatJourneyPreview, CheatJourneyPreviewAction, CheatJourneyUndoConfirmation,
-    CheatJourneyUndoOptions, CheatJourneyUndoPreview, CheatOperation, CheatPackCatalogueGame,
-    CheatPackLimits, CheatPackPreview, CheatPlatform, CheatSourceFormat, CheatTargetFormat,
-    CheatTargetPlatform, ConversionCapability, DolphinCandidate, DolphinInstallPreview,
-    DolphinInstallPreviewRequest, LocalDolphinInstallState, LocalPcsx2InstallState,
-    LocalXeniaInstallState, Pcsx2GameIdentity, Pcsx2InstallPreview, Pcsx2InstallPreviewRequest,
-    Pcsx2Profile, PreviewProposedAction, SharedApplyConfirmation, SharedApplyOptions,
-    SharedApplyResult, SharedApplyStatus, SharedRollbackConfirmation, SharedRollbackOptions,
-    SharedRollbackPreview, UserCheatCandidate, UserCheatDiagnostic, UserCheatFormat,
-    UserCheatImportError, UserCheatImportReport, UserCheatLibraryGame, UserCheatMatchState,
-    XeniaInstallPreview, XeniaInstallPreviewRequest, XeniaProfile, apply_cheat_journey,
-    build_dolphin_install_preview, build_pcsx2_install_preview, build_shared_transaction_plan,
-    build_xenia_install_preview, check_local_dolphin_install_state,
+    CheatCandidateOptions, CheatCodeDecodeResult, CheatDocument, CheatIssue,
+    CheatJourneyGameIdentity, CheatOperation, CheatPackCatalogueGame, CheatPackLimits,
+    CheatPackPreview, CheatPlatform, CheatSourceFormat, CheatTargetFormat, CheatTargetPlatform,
+    ConversionCapability, DolphinCandidate, DolphinInstallPreview, DolphinInstallPreviewRequest,
+    LocalDolphinInstallState, LocalPcsx2InstallState, LocalXeniaInstallState, Pcsx2GameIdentity,
+    Pcsx2InstallPreview, Pcsx2InstallPreviewRequest, Pcsx2Profile, PreviewProposedAction,
+    SharedApplyConfirmation, SharedApplyOptions, SharedApplyResult, SharedApplyStatus,
+    SharedRollbackConfirmation, SharedRollbackOptions, SharedRollbackPreview, UserCheatCandidate,
+    UserCheatDiagnostic, UserCheatFormat, UserCheatImportError, UserCheatImportReport,
+    UserCheatLibraryGame, UserCheatMatchState, XeniaInstallPreview, XeniaInstallPreviewRequest,
+    XeniaProfile, build_dolphin_install_preview, build_pcsx2_install_preview,
+    build_shared_transaction_plan, build_xenia_install_preview, check_local_dolphin_install_state,
     check_local_pcsx2_install_state, check_local_xenia_install_state, decode_action_replay,
     default_shared_backup_root, default_shared_history_root, detect_action_replay_format,
     discover_local_dolphin_cheat_file, discover_local_pcsx2_pnach_file,
     discover_local_retroarch_cheat_file, discover_local_xenia_patch_file, dolphin_line_to_ir,
     dolphin_on_frame_line_to_ir, execute_shared_apply, execute_shared_rollback,
     generate_shared_operation_id, load_dolphin_destination, load_local_xenia_destination,
-    parse_ds_action_replay_document, pnach_line_to_ir, preview_cheat_journey,
-    preview_cheat_journey_undo, preview_cheat_pack, preview_shared_rollback,
-    scan_user_cheat_directory, scan_user_cheat_file, select_cheat_journey_candidate,
-    stage_local_dolphin_codes, stage_local_xenia_patch_file, stage_pcsx2_pnach,
-    supported_targets_for, undo_cheat_journey,
+    parse_ds_action_replay_document, pnach_line_to_ir, preview_cheat_pack, preview_shared_rollback,
+    scan_user_cheat_directory, scan_user_cheat_file, stage_local_dolphin_codes,
+    stage_local_xenia_patch_file, stage_pcsx2_pnach, supported_targets_for,
 };
 #[path = "user_cheat_import_page/verified_conversion.rs"]
 mod verified_conversion;
@@ -3426,6 +3421,7 @@ mod tests {
     use super::*;
     use crate::cheats_mods::add_to_retroarch::Place;
     use crate::shared_apply_warnings::test_support::{assert_shows_warning, render, warned_result};
+    use archivefs_core::patch_manager::CheatDestinationRequest;
 
     #[test]
     fn local_pcsx2_apply_shows_shared_transaction_warnings() {
@@ -3456,9 +3452,6 @@ mod tests {
         assert!(message.starts_with("Apply did not fully succeed"));
         assert_shows_warning(&message);
     }
-    use archivefs_core::patch_manager::{
-        CheatJourneyApplyResult, SharedApplyFailure, SharedApplyFailureKind, SharedApplyOutcome,
-    };
 
     #[test]
     fn converter_detects_unique_formats_but_refuses_to_guess_plain_pairs() {
