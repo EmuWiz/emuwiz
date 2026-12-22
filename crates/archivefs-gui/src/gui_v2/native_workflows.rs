@@ -7802,6 +7802,18 @@ fn lifecycle_setup_installations(
     app: &mut ArchiveFsApp,
 ) -> bool {
     let (view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
+    if let Some(emulator) = super::setup_target::take_not_installed(ui, |wanted| {
+        view.iter()
+            .find(|projection| wanted(&projection.emulator_id))
+            .map(|projection| !projection.installations.is_empty())
+    }) {
+        // The card below, where its program is chosen, whatever was filtered.
+        let readiness = &mut app.emulator_readiness;
+        readiness.emulator_setup_page.platform_filter.clear();
+        readiness.emulator_setup_page.search.clear();
+        readiness.emulator_setup_focus =
+            Some(crate::EmulatorSetupFocus::Emulator(emulator.to_owned()));
+    }
     for projection in &view {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
             let card = egui::Frame::group(ui.style()).show(ui, |ui| {

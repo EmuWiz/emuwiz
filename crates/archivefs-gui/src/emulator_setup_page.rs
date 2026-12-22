@@ -742,7 +742,7 @@ pub(crate) fn show(
                             if simple { ui.label("Open Change setup to see what is configured and what to do next. Your games are unchanged."); }
                             egui::CollapsingHeader::new(if simple { "Change setup" } else { "Setup details" })
                                 .id_salt(("candidate-setup", candidate.adapter_id, candidate.platform_id))
-                                .default_open(focused)
+                                .open(focused.then_some(true))
                                 .show(ui, |ui| {
                             ui.label(&candidate.reason);
                             if let Some(emulator) =

@@ -96,6 +96,30 @@ pub(super) fn for_cheats(platform: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// The requested emulator when it has no installation here: its card in this
+/// list says only that, while the list below has the card where its program is
+/// chosen. The request is then done. `installed` answers for one emulator of
+/// this list, `None` for one it doesn't have.
+pub(super) fn take_not_installed(
+    ui: &egui::Ui,
+    installed: impl Fn(&dyn Fn(&str) -> bool) -> Option<bool>,
+) -> Option<&'static str> {
+    let target = ui.data(|data| data.get_temp::<Target>(key()))?;
+    let is_wanted = |id: &str| same(&target.emulator, id);
+    if target.draws > 0
+        || ui.input(|input| input.time) - target.since > WAIT_SECONDS
+        || installed(&is_wanted) != Some(false)
+    {
+        return None;
+    }
+    let adapter = archivefs_core::launch::LAUNCH_COMPATIBILITY
+        .iter()
+        .flat_map(|system| system.standalone_adapters.iter().copied())
+        .find(|adapter| is_wanted(adapter))?;
+    ui.data_mut(|data| data.remove::<Target>(key()));
+    Some(adapter)
+}
+
 /// Called after each emulator's card is drawn, with the card's place.
 pub(super) fn reveal(ui: &egui::Ui, emulator: &str, card: egui::Rect) {
     let Some(mut target) = ui.data(|data| data.get_temp::<Target>(key())) else {
