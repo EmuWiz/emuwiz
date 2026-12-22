@@ -1724,7 +1724,9 @@ fn the_running_check_never_runs_on_the_window_thread_or_without_a_time_limit() {
     })
     .join();
     match outcome {
-        Err(_) => assert!(cfg!(debug_assertions)),
+        // Only a debug build may refuse by panicking.
+        Err(_) if cfg!(debug_assertions) => {}
+        Err(_) => panic!("a release build must answer Unknown on the window thread, not panic"),
         Ok(answer) => assert_eq!(answer.state, EmulatorQuiescence::Unknown),
     }
 }
