@@ -769,7 +769,6 @@ mod tests {
     use super::*;
     use archivefs_core::launch::{CandidatePreference, FirmwareReadiness, LaunchContentRef};
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture(
         code: i32,
