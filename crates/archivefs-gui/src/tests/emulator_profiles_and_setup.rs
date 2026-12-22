@@ -4947,6 +4947,7 @@ fn selected_page_launch_readiness_receives_the_real_discovered_dolphin_profile_n
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     };
     let discovery = archivefs_core::patch_manager::discover_dolphin_local_profiles(&roots);
     let profile_id = format!("dolphin:{}", directory.display());
@@ -5070,6 +5071,7 @@ fn an_incomplete_inspection_withdraws_blue_readiness_and_a_rescan_restores_it() 
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     };
     let discovery = archivefs_core::patch_manager::discover_dolphin_local_profiles(&roots);
     app.emulator_readiness.dolphin_local_profiles =

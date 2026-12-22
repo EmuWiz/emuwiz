@@ -1718,6 +1718,11 @@ pub struct DolphinLocalDiscoveryRoots {
     /// Optional controlled PATH directories for deterministic callers and
     /// tests. `None` means use the process environment in production.
     pub path_override: Option<Vec<PathBuf>>,
+    /// Bind only the copy chosen in Emulator Setup. On in the running app
+    /// ([`Self::from_environment`]); off in test builds and in roots a test
+    /// writes out, so no test reads the saved choices file. A test that
+    /// sets a choice in memory turns it on.
+    pub follow_choice: bool,
 }
 
 impl DolphinLocalDiscoveryRoots {
@@ -1745,6 +1750,7 @@ impl DolphinLocalDiscoveryRoots {
             appimage_directory,
             dolphin_emu_userpath_override: env::var_os("DOLPHIN_EMU_USERPATH").map(PathBuf::from),
             path_override: None,
+            follow_choice: !cfg!(test),
         })
     }
 }
@@ -2304,7 +2310,9 @@ pub fn resolve_dolphin_native_launch_binding(
     match profile.installation_type {
         DolphinLocalInstallationType::Native => resolve_default_native_binding(profile, roots),
         DolphinLocalInstallationType::AppImage => resolve_appimage_binding(profile, roots),
-        DolphinLocalInstallationType::Explicit => resolve_explicit_root_binding(profile),
+        DolphinLocalInstallationType::Explicit => {
+            resolve_explicit_root_binding(profile, roots.follow_choice)
+        }
         DolphinLocalInstallationType::FlatpakUser => resolve_flatpak_binding(profile, roots),
         DolphinLocalInstallationType::Portable => Err(launch_blocker(
             DolphinLaunchBlockerKind::UnsupportedInstallationType,
@@ -2359,7 +2367,7 @@ fn resolve_default_native_binding(
             "configuration root, data root, or Dolphin.ini no longer match the discovered profile",
         ));
     }
-    let executable = resolve_native_executable(profile)?;
+    let executable = pick_native_executable(profile, roots.follow_choice)?;
     if let Some(blocker) = portable_txt_conflict(&executable) {
         return Err(blocker);
     }
@@ -2378,7 +2386,7 @@ fn resolve_appimage_binding(
     if profile.configuration_root == default_config {
         resolve_default_native_binding(profile, roots)
     } else {
-        resolve_explicit_root_binding(profile)
+        resolve_explicit_root_binding(profile, roots.follow_choice)
     }
 }
 
@@ -2439,11 +2447,15 @@ fn resolve_flatpak_binding(
             "Dolphin Flatpak deployment was not found",
         ));
     }
-    let found_flatpaks = crate::emulator_install_choice::prefer_chosen_installation(
-        "Dolphin",
-        found_flatpaks,
-        |found| crate::emulator_install_choice::Found::Flatpak(&found.app_id),
-    );
+    let found_flatpaks = if roots.follow_choice {
+        crate::emulator_install_choice::prefer_chosen_installation(
+            "Dolphin",
+            found_flatpaks,
+            |found| crate::emulator_install_choice::Found::Flatpak(&found.app_id),
+        )
+    } else {
+        found_flatpaks
+    };
     let Some(found) = found_flatpaks.first() else {
         return Err(not_chosen_copy());
     };
@@ -2501,6 +2513,7 @@ fn dolphin_launch_installation(
 
 fn resolve_explicit_root_binding(
     profile: &DolphinLocalProfile,
+    follow_choice: bool,
 ) -> Result<DolphinNativeLaunchBinding, DolphinLaunchBlocker> {
     if profile.configuration_root != profile.data_root {
         return Err(launch_blocker(
@@ -2558,7 +2571,7 @@ fn resolve_explicit_root_binding(
             ),
         ));
     }
-    let executable = resolve_native_executable(profile)?;
+    let executable = pick_native_executable(profile, follow_choice)?;
     Ok(DolphinNativeLaunchBinding {
         installation: dolphin_launch_installation(profile.installation_type, &executable),
         executable,
@@ -2586,8 +2599,19 @@ fn portable_txt_conflict(executable: &Path) -> Option<DolphinLaunchBlocker> {
 /// across every discovered profile and is not otherwise scoped per-profile.
 /// Never falls back to a hard-coded name: a profile with no matching,
 /// verified-safe candidate is always blocked.
+#[cfg(test)]
 fn resolve_native_executable(
     profile: &DolphinLocalProfile,
+) -> Result<PathBuf, DolphinLaunchBlocker> {
+    pick_native_executable(profile, false)
+}
+
+/// Binds exactly one executable to `profile` (see `resolve_native_executable`);
+/// with `follow_choice`, only the copy chosen
+/// in Emulator Setup.
+fn pick_native_executable(
+    profile: &DolphinLocalProfile,
+    follow_choice: bool,
 ) -> Result<PathBuf, DolphinLaunchBlocker> {
     let matching: Vec<&DolphinExecutable> = profile
         .executable_candidates
@@ -2610,7 +2634,7 @@ fn resolve_native_executable(
     }
     // Only the copy chosen in Emulator Setup, when one is chosen; never
     // another copy in its place.
-    if !valid.is_empty() {
+    if follow_choice && !valid.is_empty() {
         valid =
             crate::emulator_install_choice::prefer_chosen_installation("Dolphin", valid, |path| {
                 crate::emulator_install_choice::Found::Program(path.as_path())
@@ -3678,6 +3702,7 @@ mod tests {
             appimage_directory: None,
             dolphin_emu_userpath_override: None,
             path_override: Some(Vec::new()),
+            follow_choice: false,
         }
     }
 
@@ -4152,6 +4177,7 @@ mod tests {
         let _guard = test_guard();
         let root = fixture("launch-chosen-copy");
         let mut roots = local_roots(&root);
+        roots.follow_choice = true;
         let bin = root.join("bin");
         let flatpak = bin.join("flatpak");
         make_executable(&flatpak);

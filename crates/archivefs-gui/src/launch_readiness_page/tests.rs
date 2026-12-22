@@ -2476,6 +2476,7 @@ fn base_dolphin_roots(fixture: &DolphinFixture) -> DolphinLocalDiscoveryRoots {
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     }
 }
 
@@ -2491,6 +2492,7 @@ fn empty_dolphin_roots() -> DolphinLocalDiscoveryRoots {
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     }
 }
 

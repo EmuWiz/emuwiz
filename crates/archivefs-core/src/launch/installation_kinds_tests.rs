@@ -189,6 +189,7 @@ fn machine() -> Machine {
             appimage_directory: None,
             dolphin_emu_userpath_override: None,
             path_override: Some(vec![bin.clone(), home.join(".local/bin")]),
+            follow_choice: false,
         },
         rpcs3: crate::patch_manager::Rpcs3ProfileDiscoveryRoots {
             home: home.clone(),

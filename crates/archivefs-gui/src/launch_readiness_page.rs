@@ -4089,6 +4089,11 @@ impl DolphinLaunchState {
             let roots = crate::storage_gate::before_launch_io(&request.selected_content_path)
                 .and_then(|()| {
                     DolphinLocalDiscoveryRoots::from_environment()
+                        .map(|mut roots| {
+                            // GUI tests never read the saved choices.
+                            roots.follow_choice = !cfg!(test);
+                            roots
+                        })
                         .map_err(|error| std::io::Error::other(error.to_string()))
                 });
             let result = match roots {

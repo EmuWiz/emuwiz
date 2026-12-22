@@ -46,6 +46,7 @@ fn two_dolphins(home: &Path) -> super::super::DolphinLaunchContext {
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     };
     super::super::DolphinLaunchContext {
         discovery: discover_dolphin_local_profiles(&roots),

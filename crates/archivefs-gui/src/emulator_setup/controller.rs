@@ -1484,7 +1484,9 @@ impl ArchiveFsApp {
             let result =
                 archivefs_core::patch_manager::DolphinLocalDiscoveryRoots::from_environment()
                     .map_err(|error| error.to_string())
-                    .map(|roots| {
+                    .map(|mut roots| {
+                        // GUI tests never read the saved choices.
+                        roots.follow_choice = !cfg!(test);
                         let discovery =
                             archivefs_core::patch_manager::discover_dolphin_local_profiles(&roots);
                         DolphinLocalProfilesReady { discovery, roots }

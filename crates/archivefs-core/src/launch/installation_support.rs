@@ -204,7 +204,11 @@ impl AssessmentRoots {
             duckstation: DuckStationProfileDiscoveryRoots::from_environment().ok()?,
             ppsspp: PpssppProfileDiscoveryRoots::from_environment().ok()?,
             melonds: MelonDsProfileDiscoveryRoots::from_environment().ok()?,
-            dolphin: DolphinLocalDiscoveryRoots::from_environment().ok()?,
+            // Emulator Setup judges every copy, chosen or not.
+            dolphin: DolphinLocalDiscoveryRoots {
+                follow_choice: false,
+                ..DolphinLocalDiscoveryRoots::from_environment().ok()?
+            },
             rpcs3: Rpcs3ProfileDiscoveryRoots::from_environment().ok()?,
         })
     }
