@@ -80,11 +80,20 @@ pub(super) struct SavesStatesState {
     pub(super) tracking: super::save_tracking::State,
 }
 
-/// What an empty tab says: the kind of record it lists, in plain words.
 /// The card line for a save the player confirmed: their statement, not
-/// something EmuWiz observed.
-pub(super) const ADOPTED_CARD_LINE: &str = "You confirmed this save belongs to this game. That is your confirmation, not something EmuWiz observed.";
+/// something EmuWiz observed. It names the game file they confirmed, since
+/// Save Centre shows the card without a game.
+pub(super) fn adopted_card_line(cartridge: &std::path::Path) -> String {
+    let game = cartridge.file_stem().map_or_else(
+        || cartridge.display().to_string(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    format!(
+        "You confirmed this save belongs to {game}. That is your confirmation, not something EmuWiz observed."
+    )
+}
 
+/// What an empty tab says: the kind of record it lists, in plain words.
 fn none_found_title(filter: Filter) -> &'static str {
     match filter {
         Filter::All => "Nothing found yet",
@@ -1807,13 +1816,16 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 }
                 if let Some(origin) = record.sram_origin.as_ref() {
                     let (label, good) = match origin.state {
-                        _ if origin.adopted.is_some() => (ADOPTED_CARD_LINE, true),
+                        _ if origin.adopted.is_some() => {
+                            (adopted_card_line(&origin.context.cartridge.path), true)
+                        }
                         archivefs_core::sram_provenance::OriginState::Associated => {
-                            ("EmuWiz watched this game write it", true)
+                            ("EmuWiz watched this game write it".to_string(), true)
                         }
-                        archivefs_core::sram_provenance::OriginState::NeedsReview => {
-                            ("Needs a look: what tied it to its game has changed", false)
-                        }
+                        archivefs_core::sram_provenance::OriginState::NeedsReview => (
+                            "Needs a look: what tied it to its game has changed".to_string(),
+                            false,
+                        ),
                     };
                     let colour = if good {
                         theme::muted(ui)

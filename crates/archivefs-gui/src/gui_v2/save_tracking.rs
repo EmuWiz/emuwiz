@@ -188,8 +188,10 @@ mod tests {
     /// confirmation, never as EmuWiz's proof.
     #[test]
     fn a_confirmed_save_card_says_it_is_the_players_confirmation() {
-        let line = super::super::saves_states::ADOPTED_CARD_LINE;
-        assert!(line.contains("You confirmed"));
+        let line = super::super::saves_states::adopted_card_line(std::path::Path::new(
+            "/roms/gb/Tetris (World).gb",
+        ));
+        assert!(line.contains("You confirmed this save belongs to Tetris (World)."));
         assert!(line.contains("not something EmuWiz observed"));
         assert!(!line.contains("Not matched"));
     }
