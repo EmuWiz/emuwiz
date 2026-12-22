@@ -149,36 +149,14 @@ fn stamp(paths: &[PathBuf], wall_now: SystemTime) -> Option<Vec<Watched>> {
     let unsettled = |identity: &Option<FileIdentity>| {
         identity.is_some_and(|identity| identity.newer_than(settled_before))
     };
+    let gate = archivefs_core::bounded_paths::PathGate::new();
     let mut stamps = Vec::with_capacity(paths.len());
     for path in paths {
-        let itself = std::fs::symlink_metadata(path).ok();
-        let target = std::fs::metadata(path).ok();
-        let mut entries = None;
-        if target.as_ref().is_some_and(std::fs::Metadata::is_dir)
-            && let Ok(listing) = std::fs::read_dir(path)
-        {
-            let mut found = Vec::new();
-            for entry in listing {
-                let Ok(entry) = entry else {
-                    return None;
-                };
-                if found.len() == MAX_WATCHED_ENTRIES {
-                    return None;
-                }
-                let identity = std::fs::symlink_metadata(entry.path())
-                    .ok()
-                    .map(|metadata| FileIdentity::of(&metadata));
-                found.push((entry.file_name(), identity));
-            }
-            found.sort_by(|left, right| left.0.cmp(&right.0));
-            entries = Some(found);
-        }
-        let watched = Watched {
-            path: path.clone(),
-            itself: itself.as_ref().map(FileIdentity::of),
-            target: target.as_ref().map(FileIdentity::of),
-            entries,
-        };
+        // Every look at the disk goes through the shared bounded gate: a
+        // share that does not answer gives no stamp (the answers then fall
+        // back to the timer) instead of a wait with no limit.
+        let looked = path.clone();
+        let watched = gate.ask(path, move || look_at(&looked)).flatten()?;
         if unsettled(&watched.itself)
             || unsettled(&watched.target)
             || watched
@@ -192,6 +170,39 @@ fn stamp(paths: &[PathBuf], wall_now: SystemTime) -> Option<Vec<Watched>> {
         stamps.push(watched);
     }
     Some(stamps)
+}
+
+/// One path as it is now. `None` when a folder is too large or unreadable to
+/// be relied on.
+fn look_at(path: &PathBuf) -> Option<Watched> {
+    let itself = std::fs::symlink_metadata(path).ok();
+    let target = std::fs::metadata(path).ok();
+    let mut entries = None;
+    if target.as_ref().is_some_and(std::fs::Metadata::is_dir)
+        && let Ok(listing) = std::fs::read_dir(path)
+    {
+        let mut found = Vec::new();
+        for entry in listing {
+            let Ok(entry) = entry else {
+                return None;
+            };
+            if found.len() == MAX_WATCHED_ENTRIES {
+                return None;
+            }
+            let identity = std::fs::symlink_metadata(entry.path())
+                .ok()
+                .map(|metadata| FileIdentity::of(&metadata));
+            found.push((entry.file_name(), identity));
+        }
+        found.sort_by(|left, right| left.0.cmp(&right.0));
+        entries = Some(found);
+    }
+    Some(Watched {
+        path: path.clone(),
+        itself: itself.as_ref().map(FileIdentity::of),
+        target: target.as_ref().map(FileIdentity::of),
+        entries,
+    })
 }
 
 fn hash_of(text: &str) -> u64 {
@@ -336,6 +347,14 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
         if let Some(entry) = shared.entry.as_mut() {
             entry.due = true;
         }
+    }
+
+    /// True while there is no answer at all yet: the first look is running on
+    /// its worker thread. A card shows "Checking the BIOS" for this, not a
+    /// warning (the profile's firmware is `Unknown` until the answer arrives).
+    #[allow(dead_code)] // read by the readiness card, which WIZZY words
+    pub(crate) fn is_checking(&self) -> bool {
+        lock(&self.shared).entry.is_none()
     }
 
     /// Forgets what an earlier [`FirmwareUse::Launch`] request got. Called

@@ -858,3 +858,25 @@ fn a_hung_folder_never_holds_up_the_interface_thread() {
     );
     cache.settle();
 }
+
+#[test]
+fn the_card_is_told_it_is_still_checking_until_the_first_answer_arrives() {
+    let dir = folder("checking");
+    std::fs::write(dir.join("bios.bin"), "one").unwrap();
+    let profiles = vec![Profile {
+        folder: dir.clone(),
+    }];
+    let cache = FirmwareAnswerCache::<Answer>::with_settled_files();
+    assert!(cache.is_checking(), "nothing asked yet");
+    let first = ask_as(
+        FirmwareUse::Shown,
+        &cache,
+        &profiles,
+        &Vec::new(),
+        Instant::now(),
+    );
+    assert!(first.is_empty() && cache.is_checking());
+    cache.settle();
+    assert!(!cache.is_checking());
+    let _ = std::fs::remove_dir_all(dir);
+}

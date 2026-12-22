@@ -393,6 +393,10 @@ pub struct Pcsx2BiosSelection {
     /// The configured file was missing and PCSX2 would choose for itself.
     pub fallback: bool,
     pub outcome: Pcsx2BiosVerificationOutcome,
+    /// One line for the details: PCSX2 reads this BIOS folder but cannot write
+    /// to it. Worked out where the selection is (on a worker), never while a
+    /// page is drawn.
+    pub read_only_note: Option<String>,
 }
 
 /// What was found where EmuWiz looked, for a screen to word its own way.
@@ -529,7 +533,10 @@ impl Pcsx2BiosSelection {
             ),
             Pcsx2BiosVerificationOutcome::Ambiguous { detail } => format!("{detail}. {fix_choose}"),
         };
-        format!("{set_to} {found}")
+        match &self.read_only_note {
+            Some(note) => format!("{set_to} {found} {note}"),
+            None => format!("{set_to} {found}"),
+        }
     }
 }
 
@@ -578,6 +585,7 @@ fn select_in_folder_with(
         configured_name: configured,
         fallback,
         outcome,
+        read_only_note: None,
     }
 }
 
@@ -606,11 +614,13 @@ pub fn select_pcsx2_bios(
     per_game: Option<&Pcsx2Config>,
     evidence: &[FirmwareIdentityRecord],
 ) -> Pcsx2BiosSelection {
-    select_in_folder(
+    let mut selection = select_in_folder(
         &pcsx2_bios_folder(&profile.configuration_path, global_config),
         effective_bios_name(global_config, per_game),
         evidence,
-    )
+    );
+    selection.read_only_note = pcsx2_bios_read_only_note(profile, &selection);
+    selection
 }
 
 /// [`super::pcsx2_local::inspect_pcsx2_game`], with the BIOS status
@@ -688,8 +698,24 @@ pub fn pcsx2_bios_read_grants(
     selection: &Pcsx2BiosSelection,
     app_id: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
-    let Pcsx2BiosVerificationOutcome::Verified(verified) = &selection.outcome else {
+    let own = flatpak_own_folder(&profile.configuration_path)
+        .map(|own| fs::canonicalize(&own).unwrap_or(own));
+    let covered = |path: &Path| {
+        own.as_ref().is_some_and(|own| path.starts_with(own))
+            || app_id
+                .is_some_and(|id| flatpak_existing_access(id, path) == FlatpakAccess::ReadWrite)
+    };
+    // Is a grant needed at all? Not when the BIOS folder is the app's own or
+    // the sandbox already has full access to it.
+    let real_folder_now =
+        fs::canonicalize(&selection.folder).unwrap_or_else(|_| selection.folder.clone());
+    if covered(&real_folder_now) {
         return Ok(Vec::new());
+    }
+    // A grant is needed, so what PCSX2 will load must be a BIOS EmuWiz called
+    // ready: otherwise Play must not start into a sandbox with no BIOS folder.
+    let Pcsx2BiosVerificationOutcome::Verified(verified) = &selection.outcome else {
+        return Err(selection.summary());
     };
     let named = verified.path.clone();
     if named.to_string_lossy().contains('\\') {
@@ -698,12 +724,8 @@ pub fn pcsx2_bios_read_grants(
             tidy(&named)
         ));
     }
-    let own = flatpak_own_folder(&profile.configuration_path)
-        .map(|own| fs::canonicalize(&own).unwrap_or(own));
     let name = named.file_name().map(std::ffi::OsString::from);
     let look = named.clone();
-    // The folder may itself run through links: use its real place, keep the
-    // file's own name so that a link in it stays the path PCSX2 opens.
     let answered = PathGate::new().ask(&selection.folder, move || {
         let real_folder = fs::canonicalize(look.parent()?).ok()?;
         let real_file = fs::canonicalize(&look).ok()?;
@@ -715,43 +737,42 @@ pub fn pcsx2_bios_read_grants(
             tidy(&named)
         ));
     };
+    // The folder as PCSX2's settings name it, with `..` folded away, must be
+    // the real folder: a link in the folder's own path would not exist inside
+    // the sandbox, so PCSX2 could not open the file by the name its settings give.
+    if lexical_normal(&selection.folder) != real_folder {
+        return Err(format!(
+            "PCSX2's BIOS folder {} is reached through a link to {}; give PCSX2 the real folder in its settings so the sandbox can open it",
+            tidy(&selection.folder),
+            real_folder.display()
+        ));
+    }
     let by_name = match name {
         Some(name) => real_folder.join(name),
         None => real_file.clone(),
     };
     let mut grants: Vec<PathBuf> = Vec::new();
     for path in [by_name, real_file] {
-        let inside_own = own.as_ref().is_some_and(|own| path.starts_with(own));
-        let covered =
-            app_id.is_some_and(|id| flatpak_existing_access(id, &path) != FlatpakAccess::None);
-        if !inside_own && !covered && !grants.contains(&path) {
+        if !covered(&path) && !grants.contains(&path) {
             grants.push(path);
         }
     }
     Ok(grants)
 }
 
-/// One line for the details when the BIOS folder is outside PCSX2's own
-/// folder and the sandbox has no write access to it: PCSX2 can read the BIOS
-/// but cannot save its console settings (the `.nvm` and `.mec` files) there.
-pub fn pcsx2_bios_read_only_note(
-    profile: &Pcsx2Profile,
-    selection: &Pcsx2BiosSelection,
-) -> Option<String> {
-    let app_id = flatpak_app_id_of(&profile.configuration_path)?;
-    let own = flatpak_own_folder(&profile.configuration_path)?;
-    let folder = fs::canonicalize(&selection.folder).unwrap_or_else(|_| selection.folder.clone());
-    let own = fs::canonicalize(&own).unwrap_or(own);
-    if folder.starts_with(&own)
-        || flatpak_existing_access(&app_id, &folder) == FlatpakAccess::ReadWrite
-    {
-        return None;
+/// `a/b/../c` as `a/c` without touching the disk (a link in the path is not followed).
+fn lexical_normal(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
     }
-    Some(
-        "PCSX2 reads this BIOS folder but cannot write to it, so it cannot save console settings \
-         (language, clock) there; EmuWiz never changes your BIOS folder."
-            .to_string(),
-    )
+    out
 }
 
 /// The files [`pcsx2_profile_bios_verification`] reads its answer from: the

@@ -56,25 +56,39 @@ fn user_flatpak_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/flatpak"))
 }
 
+/// The permission files of the install that will actually run the app: the
+/// user installation when the app is installed there, else the system one.
+/// Later files override earlier ones, as Flatpak applies them.
 fn permission_files(app_id: &str) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Some(user) = user_flatpak_dir() {
-        files.push(
+    if let Some(user) = user_flatpak_dir()
+        && user.join("app").join(app_id).exists()
+    {
+        return vec![
             user.join("app")
                 .join(app_id)
                 .join("current/active/metadata"),
-        );
-        files.push(user.join("overrides/global"));
-        files.push(user.join("overrides").join(app_id));
+            user.join("overrides/global"),
+            user.join("overrides").join(app_id),
+        ];
     }
-    files.push(
+    vec![
         PathBuf::from("/var/lib/flatpak/app")
             .join(app_id)
             .join("current/active/metadata"),
-    );
-    files.push(PathBuf::from("/var/lib/flatpak/overrides/global"));
-    files.push(PathBuf::from("/var/lib/flatpak/overrides").join(app_id));
-    files
+        PathBuf::from("/var/lib/flatpak/overrides/global"),
+        PathBuf::from("/var/lib/flatpak/overrides").join(app_id),
+    ]
+}
+
+/// Folders Flatpak never shows an app from the host, whatever the permissions
+/// say: `/tmp`, `/var`, `/root` and `/run` (except `/run/media`).
+fn reserved_by_flatpak(path: &Path) -> bool {
+    if path.starts_with("/run/media") {
+        return false;
+    }
+    ["/tmp", "/var", "/root", "/run"]
+        .iter()
+        .any(|reserved| path.starts_with(reserved))
 }
 
 /// The `filesystems=` entries of one permission file's `[Context]` group.
@@ -97,15 +111,23 @@ fn filesystem_entries(text: &str) -> Vec<String> {
     entries
 }
 
-/// Access the entries already give to `path` (an absolute, normalised path).
+/// Access the entries (in the order Flatpak applies them) give to `path`, an
+/// absolute, normalised path. A later entry overrides an earlier one: a `!`
+/// entry takes access away, `!host:reset` takes all of it away.
 pub fn access_from_entries(entries: &[String], path: &Path, home: Option<&Path>) -> FlatpakAccess {
+    if reserved_by_flatpak(path) {
+        return FlatpakAccess::None;
+    }
     let mut best = FlatpakAccess::None;
-    let mut denied = false;
     for entry in entries {
         let (negated, entry) = match entry.strip_prefix('!') {
             Some(rest) => (true, rest),
             None => (false, entry.as_str()),
         };
+        if negated && entry.ends_with(":reset") {
+            best = FlatpakAccess::None;
+            continue;
+        }
         let (spec, mode) = match entry.rsplit_once(':') {
             Some((spec, "ro")) => (spec, FlatpakAccess::ReadOnly),
             Some((spec, "rw" | "create")) => (spec, FlatpakAccess::ReadWrite),
@@ -128,13 +150,9 @@ pub fn access_from_entries(entries: &[String], path: &Path, home: Option<&Path>)
         if !covers {
             continue;
         }
-        if negated {
-            denied = true;
-        } else if mode == FlatpakAccess::ReadWrite || best == FlatpakAccess::None {
-            best = mode;
-        }
+        best = if negated { FlatpakAccess::None } else { mode };
     }
-    if denied { FlatpakAccess::None } else { best }
+    best
 }
 
 /// What the app `app_id` already has for `path`, from its manifest and overrides.
