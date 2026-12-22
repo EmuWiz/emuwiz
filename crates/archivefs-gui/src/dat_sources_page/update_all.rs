@@ -681,9 +681,10 @@ impl DatSourcesPageState {
         let systems: BTreeSet<String> = suggested.iter().map(|k| k.system.clone()).collect();
         pack.selections.extend(suggested.iter().cloned());
         let anything_on = pack.selected_dats().next().is_some();
-        if archivefs_core::dat::tosec_release_pack::save_tosec_packs(&self.tosec_packs_path, &next)
-            .is_err()
+        if let Err(error) =
+            archivefs_core::dat::tosec_release_pack::save_tosec_packs(&self.tosec_packs_path, &next)
         {
+            self.tosec_action_error = Some(format!("Its choices could not be saved ({error})."));
             return;
         }
         self.tosec_packs = next.into();

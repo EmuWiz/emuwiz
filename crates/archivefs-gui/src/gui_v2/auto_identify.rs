@@ -142,6 +142,8 @@ pub(super) struct State {
     /// The person chose to identify beside this one, until it ends.
     beside: Option<String>,
     gaming_checked: Option<Instant>,
+    /// The look for a running game that is under way.
+    gaming_look: Option<Receiver<Option<String>>>,
     /// The collection counted once (see [`CollectionCounts`]); kept while a
     /// newer count is being made so the line never blinks away.
     pub counts: Option<CollectionCounts>,
@@ -185,6 +187,7 @@ impl Default for State {
             gaming: None,
             beside: None,
             gaming_checked: None,
+            gaming_look: None,
             counts: None,
             counts_error: None,
             counts_receiver: None,
@@ -343,6 +346,38 @@ impl State {
     /// check, within a few seconds).
     pub(super) fn pausing(&self) -> bool {
         self.stopped_for_session && (self.busy() || self.counts_receiver.is_some())
+    }
+
+    /// Looks for a running game now and then, on a worker: reading about a
+    /// process that is stuck can take as long as it is stuck. Until a look
+    /// has answered, the last answer stands and no second one is started.
+    pub(super) fn look_for_game(
+        &mut self,
+        now: Instant,
+        look: impl FnOnce() -> Option<String> + Send + 'static,
+    ) {
+        if let Some(receiver) = &self.gaming_look {
+            match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(gaming) => {
+                    self.gaming_look = None;
+                    self.note_gaming(gaming);
+                }
+                Err(TryRecvError::Disconnected) => self.gaming_look = None,
+            }
+        }
+        if self
+            .gaming_checked
+            .is_some_and(|at| now.duration_since(at) < GAMING_LOOK)
+        {
+            return;
+        }
+        self.gaming_checked = Some(now);
+        let (sender, receiver) = mpsc::channel();
+        self.gaming_look = Some(receiver);
+        crate::gui_v2::backend::spawn_worker(move || {
+            let _ = sender.send(look());
+        });
     }
 
     /// Notes which game is running. The choice to go on beside one ends with it.
@@ -1111,14 +1146,9 @@ impl super::App {
         // Looked at calmly (a few small reads), never every frame.
         if cfg!(test) {
             self.auto_identify.gaming_checked = Some(now);
-        } else if self
-            .auto_identify
-            .gaming_checked
-            .is_none_or(|at| now.duration_since(at) >= GAMING_LOOK)
-        {
-            self.auto_identify.gaming_checked = Some(now);
+        } else {
             self.auto_identify
-                .note_gaming(archivefs_core::dat::gaming_guard::gaming_activity());
+                .look_for_game(now, archivefs_core::dat::gaming_guard::gaming_activity);
         }
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,

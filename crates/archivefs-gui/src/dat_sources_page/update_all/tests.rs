@@ -494,3 +494,39 @@ fn the_same_pack_again_is_said_at_once_and_its_copy_is_removed() {
     let note = registered.update_note.unwrap();
     assert!(note.contains("folder is no longer there"), "{note}");
 }
+
+/// The worker looks for the file, never the window: its drive may hang.
+#[test]
+fn a_pack_whose_drive_is_away_is_looked_for_by_the_worker_and_keeps_its_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    let source = temp.path().join("away/TOSEC-pack.zip");
+    page.start_pack_import(source.clone());
+    assert!(page.tosec_job.is_some(), "the worker finds that out");
+    page.wait_tosec_job();
+    let error = page.tosec_action_error.clone().unwrap();
+    assert!(error.contains("it is not there now"), "{error}");
+    let unfinished = page.view().unfinished_imports;
+    assert_eq!(unfinished.len(), 1);
+    assert_eq!(unfinished[0].source, source);
+}
+
+#[test]
+fn an_import_that_cannot_be_noted_starts_only_when_asked() {
+    use archivefs_core::dat::tosec_release_pack::attempts;
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    let folder = temp.path().join("pack");
+    std::fs::create_dir(&folder).unwrap();
+    // A folder in its place: the note cannot be written.
+    std::fs::create_dir(attempts::attempts_path(&page.tosec_packs_path)).unwrap();
+    page.start_pack_read(folder.clone(), true, true);
+    page.wait_tosec_job();
+    let error = page.tosec_action_error.clone().unwrap();
+    assert!(error.contains("could not save a note"), "{error}");
+
+    page.start_pack_read(folder, true, false);
+    page.wait_tosec_job();
+    let error = page.tosec_action_error.clone().unwrap_or_default();
+    assert!(!error.contains("could not save a note"), "{error}");
+}

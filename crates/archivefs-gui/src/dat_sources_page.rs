@@ -5150,6 +5150,7 @@ impl DatSourcesPageState {
                     self.tosec_job.as_ref().and_then(|job| job.cancel.as_ref())
                 {
                     cancel.store(true, Ordering::Relaxed);
+                    self.note_cancel();
                 }
             }
             DatSourcesPageAction::Revert => {
@@ -6409,10 +6410,23 @@ impl DatSourcesPageState {
             );
             return None;
         }
+        // The unpacked copy of this very pack was deleted by hand: the new copy
+        // has its place and name, and takes over its entry with the choices.
+        let takes_over = |pack: &PersistedTosecPack| {
+            pack.pack_id == inventory.pack_id
+                && gone.contains(&pack.pack_id)
+                && !matches!(
+                    archivefs_core::dat::tosec_release_pack::suggest::compare_pack_dats(
+                        &inventory.dats,
+                        &pack.dats
+                    ),
+                    archivefs_core::dat::tosec_release_pack::suggest::PackRelation::Unrelated
+                )
+        };
         if self
             .tosec_packs
             .iter()
-            .any(|pack| pack.pack_id == inventory.pack_id)
+            .any(|pack| pack.pack_id == inventory.pack_id && !takes_over(pack))
         {
             self.tosec_action_error = Some(
                 "This TOSEC release pack is already configured. Remove it first before importing a new inventory."
@@ -6436,7 +6450,12 @@ impl DatSourcesPageState {
                 PackRelation::Identical if gone.contains(&pack.pack_id) => {
                     older.push(pack);
                     update_note.get_or_insert_with(|| {
-                        "The same release as a pack whose folder is no longer there, so this copy is used from now on. Your previous choices were kept. The older entry stays until you remove it.".to_string()
+                        let stays = if takes_over(pack) {
+                            ""
+                        } else {
+                            " The older entry stays until you remove it."
+                        };
+                        format!("The same release as a pack whose folder is no longer there, so this copy is used from now on. Your previous choices were kept.{stays}")
                     });
                 }
                 PackRelation::Identical => {
@@ -6493,6 +6512,7 @@ impl DatSourcesPageState {
         }
         let pack_id = inventory.pack_id.clone();
         let mut next = self.tosec_packs.to_vec();
+        next.retain(|pack| pack.pack_id != pack_id);
         next.push(PersistedTosecPack {
             pack_id: inventory.pack_id,
             root_path: inventory.pack_root,

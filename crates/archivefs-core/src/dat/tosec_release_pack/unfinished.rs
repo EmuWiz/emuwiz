@@ -43,6 +43,7 @@ impl UnfinishedCopy {
 
     /// The pack is registered: the folder is an ordinary one from now on.
     pub fn finish(self) -> PathBuf {
+        // While the lock is still held; see `clear_unfinished`.
         let _ = std::fs::remove_file(self.folder.join(MARKER));
         self.folder
     }
@@ -50,6 +51,15 @@ impl UnfinishedCopy {
     /// Nothing was imported: the folder this import made goes.
     pub fn discard(self) {
         let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Whether the file at `path` is still the one that is open.
+fn is_still(path: &Path, open: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::symlink_metadata(path), open.metadata()) {
+        (Ok(at), Ok(open)) => (at.dev(), at.ino()) == (open.dev(), open.ino()),
+        _ => false,
     }
 }
 
@@ -80,6 +90,9 @@ pub fn clear_unfinished(parent: &Path, registered: &[PathBuf]) -> usize {
                 .read_to_string(&mut written)
                 .is_err()
             || written != WRITTEN
+            // An import that finished just now took its marker away before it
+            // let go of the lock: what is locked here is then no marker.
+            || !is_still(&marker, &lock)
         {
             continue;
         }
@@ -98,6 +111,17 @@ pub fn clear_unfinished(parent: &Path, registered: &[PathBuf]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_marker_taken_away_before_the_lock_came_free_is_no_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let copy = UnfinishedCopy::create(&temp.path().join("copy")).unwrap();
+        let marker = copy.folder().join(MARKER);
+        let open = File::open(&marker).unwrap();
+        assert!(is_still(&marker, &open));
+        copy.finish();
+        assert!(!is_still(&marker, &open));
+    }
 
     #[test]
     fn only_a_marked_unregistered_copy_that_nobody_holds_is_cleared() {

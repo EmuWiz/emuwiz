@@ -10,6 +10,9 @@
 //! - the pack itself is damaged or is no catalogue pack: only when the file
 //!   has changed;
 //! - cancelled by the person: only when they ask.
+//!
+//! An import whose pack is registered but whose catalogues are not prepared
+//! yet keeps its note with that pack, and the next start prepares them.
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -45,6 +48,9 @@ pub struct ImportAttempt {
     /// How many times in a row the program ended during it.
     #[serde(default)]
     pub interruptions: u32,
+    /// The pack is registered under this id; its catalogues are not prepared.
+    #[serde(default)]
+    pub pack_id: Option<String>,
 }
 
 impl ImportAttempt {
@@ -61,6 +67,21 @@ impl ImportAttempt {
 
     /// What the page says about it.
     pub fn text(&self) -> String {
+        if self.pack_id.is_some() && self.interruptions >= MAX_INTERRUPTIONS {
+            return format!(
+                "Imported, but EmuWiz closed {} times while preparing its catalogues, so it no longer carries on by itself.",
+                self.interruptions
+            );
+        }
+        if self.pack_id.is_some() {
+            let why = match self.reason.trim() {
+                "" => "EmuWiz was closed before that was done.".to_string(),
+                reason => sentence(reason),
+            };
+            return format!(
+                "Imported, but its catalogues are not ready to use yet: {why} EmuWiz carries on at the next start."
+            );
+        }
         match self.state {
             AttemptState::Running if self.interruptions >= MAX_INTERRUPTIONS => format!(
                 "Not imported: EmuWiz closed during this import {} times, so it no longer starts by itself.",
@@ -137,25 +158,25 @@ fn save(packs_path: &Path, attempts: &[ImportAttempt]) -> crate::Result<()> {
     crate::atomic_write_text(&path, &text)
 }
 
-/// Notes that `source` is being imported now. `by_itself`: a start does it
-/// again, so an interruption before counts on.
+/// Notes that `source` is being imported now. `key` is its [`file_key`],
+/// `None` when it cannot be read now. `by_itself`: a start does it again, so
+/// an interruption before counts on.
 pub fn begin(
     packs_path: &Path,
     source: &Path,
+    key: Option<String>,
     one_step: bool,
     by_itself: bool,
 ) -> crate::Result<()> {
     let mut attempts = load(packs_path);
-    let key = file_key(source);
-    let interruptions = attempts
-        .iter()
-        .find(|one| {
-            by_itself
-                && one.source == source
-                && one.file_key == key
-                && one.state == AttemptState::Running
-        })
+    let earlier = attempts.iter().find(|one| one.source == source);
+    // A file that does not answer now is taken to be the one it was.
+    let key = key.or_else(|| earlier.and_then(|one| one.file_key.clone()));
+    let same = earlier.filter(|one| one.file_key == key);
+    let interruptions = same
+        .filter(|one| by_itself && one.state == AttemptState::Running)
         .map_or(0, |one| one.interruptions);
+    let pack_id = same.and_then(|one| one.pack_id.clone());
     attempts.retain(|one| one.source != source);
     attempts.push(ImportAttempt {
         source: source.to_path_buf(),
@@ -165,10 +186,44 @@ pub fn begin(
         reason: String::new(),
         // Counted now: nothing can be written once the program has ended.
         interruptions: interruptions + 1,
+        pack_id,
     });
     let excess = attempts.len().saturating_sub(KEPT);
     attempts.drain(..excess);
     save(packs_path, &attempts)
+}
+
+/// Notes that the pack of `source` is registered, and only its catalogues are
+/// still to be prepared.
+pub fn registered(packs_path: &Path, source: &Path, pack_id: &str) -> crate::Result<()> {
+    let mut attempts = load(packs_path);
+    for one in attempts.iter_mut().filter(|one| one.source == source) {
+        one.pack_id = Some(pack_id.to_string());
+    }
+    save(packs_path, &attempts)
+}
+
+/// Notes the person's Cancel while the import still runs, also when the note
+/// of its beginning is not there yet. `key`: the file's key, where known.
+pub fn cancelled(packs_path: &Path, source: &Path, key: Option<String>) -> crate::Result<()> {
+    let mut attempts = load(packs_path);
+    if !attempts.iter().any(|one| one.source == source) {
+        attempts.push(ImportAttempt {
+            source: source.to_path_buf(),
+            file_key: key,
+            one_step: true,
+            state: AttemptState::Cancelled,
+            reason: String::new(),
+            interruptions: 0,
+            pack_id: None,
+        });
+        save(packs_path, &attempts)?;
+    }
+    end(
+        packs_path,
+        source,
+        Some((AttemptState::Cancelled, String::new())),
+    )
 }
 
 /// Notes how the import of `source` ended; `None` when it is done.
@@ -191,13 +246,23 @@ pub fn end(
     save(packs_path, &attempts)
 }
 
-/// The import a start does again, if any. `is_there` says whether the file
-/// or folder is there and answers.
+/// The import a start does again, if any, with the key its file has now.
+/// `is_there` says whether the file or folder is there and answers. A pack
+/// that is registered no longer needs its file.
 pub fn due_at_start(packs_path: &Path, is_there: impl Fn(&Path) -> bool) -> Option<ImportAttempt> {
-    load(packs_path)
-        .into_iter()
-        .rev()
-        .find(|one| is_there(&one.source) && one.due(file_key(&one.source).as_deref()))
+    load(packs_path).into_iter().rev().find_map(|mut one| {
+        let key = if is_there(&one.source) {
+            file_key(&one.source)
+        } else if one.pack_id.is_some() {
+            one.file_key.clone()
+        } else {
+            return None;
+        };
+        one.due(key.as_deref()).then(|| {
+            one.file_key = key;
+            one
+        })
+    })
 }
 
 #[cfg(test)]
@@ -212,7 +277,7 @@ mod tests {
         std::fs::write(&zip, "one").unwrap();
         let due = || due_at_start(&packs, |path| path.exists()).is_some();
         let ends = |state, why: &str| {
-            begin(&packs, &zip, true, false).unwrap();
+            begin(&packs, &zip, file_key(&zip), true, false).unwrap();
             end(&packs, &zip, Some((state, why.into()))).unwrap();
             load(&packs).pop().unwrap()
         };
@@ -237,11 +302,48 @@ mod tests {
         std::fs::write(&zip, "another file").unwrap();
         assert!(due(), "the file has changed");
 
-        begin(&packs, &zip, true, false).unwrap();
+        begin(&packs, &zip, file_key(&zip), true, false).unwrap();
         end(&packs, &zip, None).unwrap();
         assert!(load(&packs).is_empty());
         std::fs::write(attempts_path(&packs), "not json").unwrap();
         assert!(!due());
+    }
+
+    #[test]
+    fn a_cancel_is_noted_before_the_import_has_noted_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let packs = temp.path().join("packs.json");
+        let zip = temp.path().join("pack.zip");
+        std::fs::write(&zip, "one").unwrap();
+        cancelled(&packs, &zip, file_key(&zip)).unwrap();
+        assert!(due_at_start(&packs, |path| path.exists()).is_none());
+        assert_eq!(load(&packs)[0].file_key, file_key(&zip));
+    }
+
+    #[test]
+    fn a_registered_pack_is_carried_on_without_its_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let packs = temp.path().join("packs.json");
+        let zip = temp.path().join("pack.zip");
+        std::fs::write(&zip, "one").unwrap();
+        let key = file_key(&zip);
+        begin(&packs, &zip, key.clone(), true, false).unwrap();
+        registered(&packs, &zip, "pack").unwrap();
+        let again = due_at_start(&packs, |_| false).unwrap();
+        assert_eq!(again.pack_id.as_deref(), Some("pack"));
+        assert_eq!(again.file_key, key);
+        assert!(
+            again.text().starts_with("Imported, but"),
+            "{}",
+            again.text()
+        );
+        // Asked for while its drive is away: it stays the same file and pack.
+        begin(&packs, &zip, None, true, false).unwrap();
+        assert_eq!(load(&packs)[0].pack_id.as_deref(), Some("pack"));
+        // Another file under this name is another import.
+        std::fs::write(&zip, "another").unwrap();
+        begin(&packs, &zip, file_key(&zip), true, false).unwrap();
+        assert_eq!(load(&packs)[0].pack_id, None);
     }
 
     #[test]
@@ -251,15 +353,15 @@ mod tests {
         let zip = temp.path().join("pack.zip");
         std::fs::write(&zip, "one").unwrap();
         let due = || due_at_start(&packs, |path| path.exists()).is_some();
-        begin(&packs, &zip, true, false).unwrap();
+        begin(&packs, &zip, file_key(&zip), true, false).unwrap();
         for _ in 1..MAX_INTERRUPTIONS {
             assert!(due());
-            begin(&packs, &zip, true, true).unwrap();
+            begin(&packs, &zip, file_key(&zip), true, true).unwrap();
         }
         assert!(!due());
         assert!(load(&packs)[0].text().contains("3 times"));
         // The person can still ask, and that starts the count again.
-        begin(&packs, &zip, true, false).unwrap();
+        begin(&packs, &zip, file_key(&zip), true, false).unwrap();
         assert!(due());
     }
 }

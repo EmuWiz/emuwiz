@@ -760,3 +760,26 @@ fn the_person_can_identify_beside_a_running_game_until_it_ends() {
     state.note_gaming(None);
     assert!(state.tick(later, ready()));
 }
+
+#[test]
+fn a_look_for_a_running_game_that_hangs_holds_nothing_up() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.note_gaming(Some("Sonic".into()));
+    let (release, held) = mpsc::channel::<()>();
+    let begun = Instant::now();
+    state.look_for_game(now, move || {
+        let _ = held.recv();
+        None
+    });
+    // The last answer stands, and no second look is started beside it.
+    state.look_for_game(now + GAMING_LOOK * 2, || panic!("a second look"));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(state.gaming.as_deref(), Some("Sonic"));
+    release.send(()).unwrap();
+    while state.gaming.is_some() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        state.look_for_game(now, || None);
+    }
+}
