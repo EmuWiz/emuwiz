@@ -1771,7 +1771,7 @@ pub enum PriorAttempt {
 /// Whether a saved reason is a definitive answer for unchanged inputs.
 /// Anything not named here counts as a failure that can pass, so a new
 /// reason is retried (at most daily), never given up on.
-fn reason_is_definitive(reason: &str) -> bool {
+pub(super) fn reason_is_definitive(reason: &str) -> bool {
     use super::library_verification::{
         MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
     };

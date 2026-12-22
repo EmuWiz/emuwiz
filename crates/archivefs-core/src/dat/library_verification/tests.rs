@@ -84,6 +84,14 @@ impl Fixture {
             .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
             .unwrap()
     }
+    fn zip_stored(&self, name: &str, member: &str, body: &[u8]) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(self.root.join(name)).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(member, stored).unwrap();
+        zip.write_all(body).unwrap();
+        zip.finish().unwrap();
+    }
     fn zip(&self, name: &str, member: &str, body: &[u8]) {
         let file = std::fs::File::create(self.root.join(name)).unwrap();
         let mut zip = zip::ZipWriter::new(file);

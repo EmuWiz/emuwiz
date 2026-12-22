@@ -2388,6 +2388,12 @@ impl App {
         };
         self.game_dat_check
             .open(Target::of(&game), game_dat_check::load_inputs);
+        self.game_dat_check.confirmed = game.dat_exact.is_some()
+            && self
+                .game_dat_check
+                .target
+                .as_ref()
+                .is_some_and(|target| target.archive_id == id);
         match game_dat_check::show(ui, &mut self.game_dat_check, id) {
             Some(PageAction::BackToGame) => self.go(Route::Game(id)),
             Some(PageAction::CheckWholePlatform) => self.go_verification(

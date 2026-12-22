@@ -1069,12 +1069,15 @@ impl VerificationPreview {
         totals.saved = saved.inserted + saved.updated;
         // A check of one game that settled nothing is remembered with its
         // reason, as the background check does for its games: the game was
-        // checked, and its page has to say so. (A re-check of rows records
-        // its own reasons.)
+        // checked, and its page has to say so. Only an answer: a read that
+        // failed is not one, and a note of it would keep the background check
+        // away from the game for a day. (A re-check of rows records its own
+        // reasons.)
         if self.single_game && !self.rows_population {
             let notes: Vec<_> = totals
                 .unchecked
                 .iter()
+                .filter(|one| super::reaudit::reason_is_definitive(&one.reason))
                 .filter_map(|one| {
                     let row = self.scope.eligible.get(&one.path)?;
                     Some((*row, one.path.clone(), one.reason.clone()))

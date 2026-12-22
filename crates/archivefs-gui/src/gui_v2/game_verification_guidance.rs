@@ -1,6 +1,7 @@
 //! Read-only Game Details guidance. Catalogue readiness is never game identity.
 //! Selection, catalogue resolution, format eligibility and persistence remain
 //! owned by the existing verification workflow.
+use super::game_dat_check::{CHECKED_NO_CERTAIN_MATCH, NO_CERTAIN_ENTRY};
 use super::library::Game;
 use archivefs_core::dat::catalogue_selection::{
     CatalogueAvailability, CatalogueRef, InstalledCatalogueSummary, list_installed_catalogues,
@@ -120,7 +121,7 @@ impl Outcome {
             Self::NotRecognised => "Not recognised",
             Self::NeedsSetup => "Needs setup",
             Self::NotCheckedYet => "Not checked yet",
-            Self::CheckedWithoutMatch => "Checked, no certain match",
+            Self::CheckedWithoutMatch => CHECKED_NO_CERTAIN_MATCH,
             Self::CheckNotFinished => "The last check could not finish",
             Self::NeedsAttention => "Needs attention",
         }
@@ -144,9 +145,8 @@ impl Outcome {
             Self::NotCheckedYet => {
                 "A trusted catalogue is ready. You can preview and then confirm a read-only check."
             }
-            Self::CheckedWithoutMatch => {
-                "The catalogue has no entry that is certainly this file. That does not mean the file is damaged."
-            }
+            // `show` puts "The catalogue" before it.
+            Self::CheckedWithoutMatch => NO_CERTAIN_ENTRY,
             Self::CheckNotFinished => {
                 "Nothing was found out about this file. You can check it again."
             }
@@ -777,7 +777,11 @@ fn show(
     if let Some(checked) = &guidance.checked {
         ui.add(eframe::egui::Label::new(checked).wrap());
     }
-    ui.label(outcome.next_step());
+    if outcome == Outcome::CheckedWithoutMatch {
+        ui.label(format!("The catalogue {}", outcome.next_step()));
+    } else {
+        ui.label(outcome.next_step());
+    }
     if let Some(found) = other_version {
         for line in [found.sentence().as_str(), found.next_step()] {
             ui.add(eframe::egui::Label::new(line).wrap());

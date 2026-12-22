@@ -1420,3 +1420,45 @@ fn a_check_by_itself_can_be_cancelled_while_it_is_prepared() {
     assert_eq!(state.take_ended_by_itself(), None);
     assert!(!state.take_saved());
 }
+
+/// Checked again with a catalogue that does not list it: what another
+/// catalogue confirmed for the unchanged file stays, on both pages.
+#[test]
+fn a_check_that_settles_nothing_leaves_an_earlier_confirmed_result_standing() {
+    let (f, game) = zipped();
+    let mut loaded = catalogues_with_another_first(&f, "SNES", "Another Game.fig");
+    let first = loaded.clone();
+    let mut state = State::default();
+    assert!(state.check_by_itself(Target::of(&game), move || Ok(first)));
+    let ended = |stage: &Stage| matches!(stage, Stage::Finished(_) | Stage::Failed(_));
+    wait(&mut state, ended);
+    assert!(
+        matches!(&state.stage, Stage::Finished(done) if done.finding == Finding::Verified),
+        "confirmed first"
+    );
+    let saved = dat_rows(&f);
+    let game = game_of(&f);
+    assert!(game.dat_exact.is_some());
+
+    let own = super::super::verified_game_fixture::DAT_SOURCE_ID;
+    let registry = &mut loaded.inventory.local_registry;
+    registry.get_mut(own).unwrap().enabled = false;
+    let mut state = State::default();
+    assert!(state.check_by_itself(Target::of(&game), move || Ok(loaded)));
+    wait(&mut state, ended);
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("it was checked");
+    };
+    assert!(finished.finding.not_in_this_catalogue());
+    assert!(finished.still_confirmed);
+    assert_eq!(dat_rows(&f), saved, "the confirmed result is untouched");
+
+    state.confirmed = game.dat_exact.is_some();
+    let painted = crate::shared_apply_warnings::test_support::render(|ui| {
+        let _ = show(ui, &mut state, game.archive.id);
+    });
+    assert!(painted.contains(STILL_CONFIRMED), "{painted}");
+    let game = game_of(&f);
+    assert!(game.dat_exact.is_some());
+    assert_eq!(panel(&f, &game).reason, "Verified");
+}

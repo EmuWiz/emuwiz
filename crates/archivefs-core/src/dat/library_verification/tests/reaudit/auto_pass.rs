@@ -1009,3 +1009,180 @@ fn a_pause_during_the_backup_leaves_no_partial_copy_and_resume_takes_a_whole_one
     assert!(resumed.backup_taken.is_some());
     assert!(recorded_first_run_backup(&f.db).is_some());
 }
+
+// What a check of one game (the button on its page) that settles nothing means
+// for the background check.
+impl Fixture {
+    /// The Spectrum catalogue with one entry that states no checksum, so "no
+    /// entry fits" is no certain answer for a tape, and with `also` listed.
+    fn write_unsure_dat(&self, version: &str, also: Option<&[u8]>) {
+        self.write_games_dat(3, version);
+        let mut entries =
+            String::from("<game name=\"Unsure\"><rom name=\"Unsure.tap\" size=\"9\"/></game>");
+        if let Some(content) = also {
+            let sha1: String = Sha1::digest(content)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            entries.push_str(&format!(
+                "<game name=\"Also\"><rom name=\"Also.tap\" size=\"{}\" sha1=\"{sha1}\"/></game>",
+                content.len()
+            ));
+        }
+        let xml = std::fs::read_to_string(&self.dat).unwrap();
+        std::fs::write(
+            &self.dat,
+            xml.replace("</datafile>", &format!("{entries}</datafile>")),
+        )
+        .unwrap();
+    }
+
+    fn check_one(&self, id: i64, name: &str) -> VerificationTotals {
+        self.sized();
+        self.game_preview(id, name)
+            .unwrap()
+            .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+            .unwrap()
+    }
+
+    fn checked_without_result(&self, id: i64, name: &str) -> Option<bool> {
+        let database = Database::open_read_only(&self.db).unwrap();
+        crate::dat::reaudit::checked_without_result(&database, id, &self.root.join(name))
+            .unwrap()
+            .map(|last| last.settled)
+    }
+}
+
+#[test]
+fn a_one_game_check_that_settles_nothing_holds_only_for_this_file_and_catalogue() {
+    let unsure = || {
+        let f = world();
+        f.write_unsure_dat("v2", None);
+        let totals = f.check_one(11, "unknown.tap");
+        assert_eq!((totals.saved, totals.unchecked.len()), (0, 1), "{totals:?}");
+        assert_eq!(f.checked_without_result(11, "unknown.tap"), Some(true));
+        f
+    };
+    let f = unsure();
+    let same = pass(&f, limits(100, 2));
+    assert_eq!(same.settled_before, 1, "{same:#?}");
+    assert!(!rows(&f).contains_key(&11));
+
+    // The catalogue changed, and lists it now.
+    f.write_unsure_dat("v3", Some(b"in no catalogue"));
+    let changed = pass(&f, limits(100, 2));
+    assert_eq!(changed.settled_before, 0, "{changed:#?}");
+    assert!(rows(&f).contains_key(&11), "{changed:#?}");
+
+    // The file changed.
+    let g = unsure();
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    std::fs::write(g.root.join("unknown.tap"), body(1)).unwrap();
+    assert_eq!(g.checked_without_result(11, "unknown.tap"), None);
+    let changed = pass(&g, limits(100, 2));
+    assert_eq!(changed.settled_before, 0, "{changed:#?}");
+    assert!(rows(&g).contains_key(&11), "{changed:#?}");
+}
+
+#[test]
+fn a_one_game_check_with_one_catalogue_leaves_the_others_to_the_background_check() {
+    let f = world();
+    // An entry without a checksum in this one, so it cannot say "no" for sure.
+    f.registry();
+    let listed = std::fs::read_to_string(f.dir.path().join("gb-one.dat")).unwrap();
+    let unsure = f.dir.path().join("gb-one-unsure.dat");
+    std::fs::write(
+        &unsure,
+        listed.replace(
+            "</datafile>",
+            "<game name=\"Unsure\"><rom name=\"unsure.gb\" size=\"9\"/></game></datafile>",
+        ),
+    )
+    .unwrap();
+    let mut registry = DatSourceRegistry::default();
+    registry
+        .add(DatSourceEntry::new(
+            "gb-one".into(),
+            "gb-one".into(),
+            unsure,
+            DatSourceKind::File,
+        ))
+        .unwrap();
+    f.sized();
+    let totals = preview_game_verification(
+        resolve_catalogue(&CatalogueRef::local("gb-one"), inputs_for(&registry, &f)).unwrap(),
+        f.db.clone(),
+        "Game Boy".into(),
+        13,
+        f.root.join("game.gb"),
+    )
+    .unwrap()
+    .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+    .unwrap();
+    assert_eq!((totals.saved, totals.unchecked.len()), (0, 1), "{totals:?}");
+    let notes = f.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        (notes[0].archive_id, &*notes[0].dat_source_id),
+        (13, "gb-one")
+    );
+
+    // As if that very catalogue were the installed one.
+    let digest = sha256_of(&f.dir.path().join("gb-one.dat"));
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "UPDATE dat_recheck_attempts SET catalogue_sha256 = ?1",
+            [digest],
+        )
+        .unwrap();
+
+    let report = pass(&f, limits(100, 2));
+    assert_eq!(
+        (report.settled_before, report.retry_later),
+        (0, 0),
+        "{report:#?}"
+    );
+    // 10, 11 and 13 are read, the last against both of its catalogues.
+    let first = report.first_match.as_ref().unwrap();
+    assert_eq!(first.planned, 3, "{report:#?}");
+}
+
+#[test]
+fn a_cancelled_or_unreadable_one_game_check_is_no_answer_and_holds_nothing_back() {
+    let f = world();
+    f.sized();
+    let cancel = AtomicBool::new(false);
+    let cancelled =
+        f.game_preview(11, "unknown.tap")
+            .unwrap()
+            .execute(&TrustedRoots::none(), &cancel, &|_| {
+                cancel.store(true, Ordering::Relaxed)
+            });
+    assert!(cancelled.is_err(), "{cancelled:?}");
+    assert!(f.notes().is_empty());
+    assert_eq!(f.checked_without_result(11, "unknown.tap"), None);
+
+    // A ZIP whose content does not agree with its own checksum.
+    f.add(20, "broken.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    f.zip_stored("broken.zip", "game.tap", b"broken tape");
+    let path = f.root.join("broken.zip");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(11)
+        .position(|window| window == b"broken tape")
+        .unwrap();
+    bytes[at] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let totals = f.check_one(20, "broken.zip");
+    assert_eq!((totals.saved, totals.errors), (0, 1), "{totals:?}");
+    assert!(f.notes().is_empty(), "{:?}", f.notes());
+    assert_eq!(f.checked_without_result(20, "broken.zip"), None);
+
+    let report = pass(&f, limits(100, 2));
+    assert_eq!(
+        (report.settled_before, report.retry_later),
+        (0, 0),
+        "{report:#?}"
+    );
+}
