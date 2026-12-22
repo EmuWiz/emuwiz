@@ -1175,12 +1175,15 @@ impl App {
                                 None => None,
                             };
                             let answer = held.and_then(|held| held.answer);
-                            ctx.data_mut(|data| match &answer {
-                                Some(answer) => data.insert_temp(
-                                    why_facts_id(),
-                                    crate::why_wont_start::known_facts(answer),
-                                ),
-                                None => data.remove::<Vec<String>>(why_facts_id()),
+                            ctx.data_mut(|data| {
+                                if let Some(answer) = &answer {
+                                    data.insert_temp(
+                                        why_facts_id(),
+                                        crate::why_wont_start::known_facts(answer),
+                                    );
+                                } else {
+                                    data.remove::<Vec<String>>(why_facts_id());
+                                }
                             });
                             if let Some(answer) = &answer {
                                 ui.label(&answer.reason);
