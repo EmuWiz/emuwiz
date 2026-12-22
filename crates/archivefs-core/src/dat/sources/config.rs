@@ -50,6 +50,12 @@ pub struct DatSourcesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources: Option<Vec<DatSourceConfigEntry>>,
 
+    /// Entries taken off the list in one go, kept so that Undo survives a
+    /// restart. Written in the same save as the removal. Builds that predate
+    /// it keep it as an unknown key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_sources: Option<Vec<RemovedSourceConfigEntry>>,
+
     /// The DAT matching policy, present only when the user has set at least
     /// one preference. Absent means the safe defaults apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +64,18 @@ pub struct DatSourcesConfig {
     /// Top-level keys a newer build wrote. Never interpreted, never dropped.
     #[serde(flatten)]
     pub unknown_fields: toml::Table,
+}
+
+/// One `[[removed_sources]]` entry: the whole entry as it was, and which
+/// removal took it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemovedSourceConfigEntry {
+    pub removed_batch: String,
+    pub removed_unix_seconds: u64,
+    /// The folder that was gone, for the person to recognise it by.
+    pub removed_folder: String,
+    #[serde(flatten)]
+    pub entry: DatSourceConfigEntry,
 }
 
 /// One `[[sources]]` entry.

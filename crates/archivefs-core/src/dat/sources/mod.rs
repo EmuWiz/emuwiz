@@ -42,6 +42,7 @@ pub mod audit_targets;
 pub mod auto_validate;
 pub mod config;
 pub mod recognition;
+pub mod removed;
 pub mod validation;
 
 use std::collections::BTreeMap;
@@ -359,12 +360,9 @@ impl DatSourceHealth {
     /// is the timestamp alone rather than a staleness claim that would be wrong
     /// as often as it was right.
     pub fn is_stale_for(&self, path: &Path, kind: DatSourceKind) -> bool {
-        if kind != DatSourceKind::File {
+        if kind != DatSourceKind::File || self.observed_size_bytes.is_none() {
             return false;
         }
-        let Some(recorded_size) = self.observed_size_bytes else {
-            return false;
-        };
         let Ok(metadata) = std::fs::metadata(path) else {
             // Gone or unreadable. Reported as unreadable by the next
             // validation; not called stale here, because "stale" implies the
@@ -375,24 +373,34 @@ impl DatSourceHealth {
             .modified()
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|elapsed| elapsed.as_secs() as i64);
-        if metadata.len() != recorded_size || modified != self.observed_modified_unix_seconds {
+            .map(|elapsed| (elapsed.as_secs() as i64, elapsed.subsec_nanos()));
+        self.is_stale_now(kind, metadata.len(), modified)
+    }
+
+    /// [`is_stale_for`](Self::is_stale_for) with the file's size and time as
+    /// they were looked up elsewhere: for a window that must not ask a drive.
+    pub fn is_stale_now(
+        &self,
+        kind: DatSourceKind,
+        size: u64,
+        modified: Option<(i64, u32)>,
+    ) -> bool {
+        let Some(recorded_size) = self
+            .observed_size_bytes
+            .filter(|_| kind == DatSourceKind::File)
+        else {
+            return false;
+        };
+        if size != recorded_size
+            || modified.map(|(seconds, _)| seconds) != self.observed_modified_unix_seconds
+        {
             return true;
         }
         // Same size and same second: only a recorded sub-second part can tell
         // an edit made within that second from the file we validated. A record
         // without one stays at whole-second resolution.
-        match self.observed_modified_subsec_nanos {
-            Some(recorded) => {
-                let current = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|elapsed| elapsed.subsec_nanos());
-                current != Some(recorded)
-            }
-            None => false,
-        }
+        self.observed_modified_subsec_nanos
+            .is_some_and(|recorded| modified.map(|(_, nanos)| nanos) != Some(recorded))
     }
 }
 
@@ -651,6 +659,8 @@ pub struct DatSourceRegistry {
     /// The DAT matching policy, carried through load/edit/save like any other
     /// user preference. `Default` means the safe defaults apply.
     policy: DatPolicyConfig,
+    /// Entries taken off the list that can be put back (see [`removed`]).
+    removed: Vec<removed::RemovedSource>,
     /// Top-level keys a newer build wrote, re-emitted verbatim on save.
     unknown_top_level: toml::Table,
 }
@@ -670,6 +680,13 @@ impl DatSourceRegistry {
         let mut registry = Self {
             entries: Vec::new(),
             policy: config.policy.clone().unwrap_or_default(),
+            removed: config
+                .removed_sources
+                .iter()
+                .flatten()
+                .cloned()
+                .map(removed::RemovedSource::from_config)
+                .collect(),
             unknown_top_level: config.unknown_fields.clone(),
         };
         let mut problems = Vec::new();
@@ -713,6 +730,12 @@ impl DatSourceRegistry {
             } else {
                 Some(sources)
             },
+            removed_sources: (!self.removed.is_empty()).then(|| {
+                self.removed
+                    .iter()
+                    .map(removed::RemovedSource::to_config)
+                    .collect()
+            }),
             policy: if self.policy == DatPolicyConfig::default() {
                 None
             } else {

@@ -752,10 +752,26 @@ impl App {
                         Route::Section(Section::Sources) => self.sources(ui),
                         Route::Section(Section::Romm) => self.romm_library_page(ui),
                         Route::Section(Section::Dat) => {
-                            if ui.button("Open TOSEC Collection Inventory").clicked() {
-                                self.go(Route::TosecInventory);
-                            }
-                            self.dat_sources(ui);
+                            self.show_workflow_status(ui, false);
+                            // The status is the page; the rest is for those
+                            // who look for it, or come to set up one game.
+                            let open = self
+                                .native_workflows
+                                .as_mut()
+                                .is_some_and(|workflows| workflows.take_open_dat_details())
+                                || self.review.dat_context.is_some();
+                            egui::CollapsingHeader::new("Details")
+                                .id_salt("dat-page-details")
+                                // Page tests look at what is inside.
+                                .default_open(cfg!(test))
+                                .open(open.then_some(true))
+                                .show(ui, |ui| {
+                                    self.show_workflow_status(ui, true);
+                                    self.dat_sources(ui);
+                                    if ui.button("Open TOSEC Collection Inventory").clicked() {
+                                        self.go(Route::TosecInventory);
+                                    }
+                                });
                         }
                         Route::Section(Section::Artwork) => self.artwork_metadata(ui, None),
                         Route::Section(Section::Mods) => self.mods_page(ui, None),
@@ -4185,7 +4201,7 @@ impl App {
     }
 
     fn dat_sources(&mut self, ui: &mut egui::Ui) {
-        if primary(ui, "Verify library games…") {
+        if ui.button("Verify library games…").clicked() {
             let platform = self
                 .review
                 .dat_context
@@ -4613,11 +4629,46 @@ impl App {
         workflows.show_tape(ui, selected);
     }
 
+    /// Catalogues and identification in one status: what is going on, the
+    /// numbers, and the next step.
+    /// `details`: the part under Details that nobody has to act on.
+    fn show_workflow_status(&mut self, ui: &mut egui::Ui, details: bool) {
+        use crate::workflow_status_view::Ask;
+        use archivefs_core::dat::workflow_status::Step;
+        let part = self.auto_identify.status_part();
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
+        let now = std::time::Instant::now();
+        match workflows.show_workflow_status(ui, part, details) {
+            Some(Ask::Pause) => self.auto_identify.stop_for_session(),
+            Some(Ask::Step(Step::IdentifyAnyway)) => self.auto_identify.identify_anyway(now),
+            Some(Ask::Step(Step::ResumeIdentification)) => self.auto_identify.resume(now),
+            Some(Ask::Step(Step::SwitchIdentificationOn)) => {
+                self.auto_identify.set_enabled(true, now);
+                self.preferences_dirty = Some(now);
+            }
+            Some(Ask::Step(Step::ReadAgain)) => self.auto_identify.count_again(),
+            Some(Ask::Step(Step::ChooseMatches)) => self.go(Route::Section(Section::Check)),
+            Some(Ask::Step(Step::ChooseSystems | Step::ShowUnused) | Ask::FindCatalogue(_)) => {
+                self.go(Route::Section(Section::Dat));
+            }
+            _ => {}
+        }
+    }
+
     fn activities(&mut self, ui: &mut egui::Ui) {
         ui.label("Work continues when you leave this page. No estimated completion time is shown unless it is known.");
-        // Automatic identification: its status, Pause and Resume, and the
-        // collection counts, where background work is looked at.
-        self.show_auto_identify(ui);
+        self.show_workflow_status(ui, false);
+        egui::CollapsingHeader::new("Details")
+            .id_salt("activity-status-details")
+            .default_open(cfg!(test))
+            .show(ui, |ui| {
+                self.show_workflow_status(ui, true);
+                self.show_auto_identify(ui);
+            });
         if self.activity.jobs.is_empty()
             && empty_state(
                 ui,

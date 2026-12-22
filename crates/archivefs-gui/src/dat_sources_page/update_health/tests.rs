@@ -362,17 +362,97 @@ fn cached_no_intro_versions_are_visible_without_turning_active_into_current() {
         .join("snapshots")
         .join("c".repeat(64))
         .join("dats/0.dat");
-    let (version, hash, _) = cached_no_intro_metadata(&status, temp.path(), &path).unwrap();
+    let metadata = cached_no_intro_metadata(&status, temp.path());
+    let (version, hash, _) = &metadata[&path];
     assert_eq!(version.as_deref(), Some("20261017"));
     assert_eq!(hash.as_deref(), Some("a".repeat(64).as_str()));
     assert_eq!(
         assess_health(hash.as_deref(), &CheckHistory::default(), 101).health,
         archivefs_core::dat::update_health::Health::Unknown
     );
-    assert!(
-        cached_no_intro_metadata(&status, temp.path(), &temp.path().join("unrelated.dat"))
-            .is_none()
-    );
+    assert!(!metadata.contains_key(&temp.path().join("unrelated.dat")));
+}
+
+/// The look-up made once answers every path as looking through all packs for
+/// each path did: also for files with the same name in different packs, and
+/// for a pack that is listed twice, where the first one counts.
+#[test]
+fn the_no_intro_look_up_answers_as_looking_through_every_pack_did() {
+    use archivefs_core::identity_source::no_intro::{
+        ManagedNoIntroStatusReport, NoIntroPackMemberEvidence, NoIntroPackSnapshot,
+        NoIntroPackStatus, NoIntroVariant, report_no_intro_lifecycle,
+    };
+    fn before(
+        status: &ManagedNoIntroStatusReport,
+        root: &Path,
+        path: &Path,
+    ) -> Option<(Option<String>, Option<String>, bool)> {
+        status.snapshots.iter().find_map(|snapshot| {
+            let dats = root
+                .join("snapshots")
+                .join(&snapshot.snapshot_sha256)
+                .join("dats");
+            let mut members = snapshot.members.iter().enumerate();
+            let (_, member) =
+                members.find(|(index, _)| dats.join(format!("{index}.dat")) == path)?;
+            Some((
+                member.upstream_version.clone(),
+                Some(member.dat_member_sha256.clone()),
+                snapshot.invalid || snapshot.unresolved,
+            ))
+        })
+    }
+    let pack = |id: &str, order: u64, versions: &[Option<&str>]| NoIntroPackSnapshot {
+        pack_sha256: format!("{order}").repeat(64),
+        snapshot_sha256: id.repeat(64),
+        imported_at_unix_seconds: 100 + order,
+        import_order: order,
+        status: NoIntroPackStatus::Current,
+        members: versions
+            .iter()
+            .enumerate()
+            .map(|(index, version)| NoIntroPackMemberEvidence {
+                source_member_name: "Game Boy.dat".into(),
+                system_name: "Game Boy".into(),
+                variant: NoIntroVariant::Headerless,
+                artifact_sha256: format!("{order}{index}").repeat(32),
+                upstream_version: version.map(Into::into),
+            })
+            .collect(),
+        coverage: Vec::new(),
+        predecessor: None,
+        successor: None,
+        rejected: Vec::new(),
+    };
+    let mut status = report_no_intro_lifecycle(&[
+        pack("a", 1, &[Some("20260101"), None]),
+        pack(
+            "b",
+            2,
+            &[Some("20260202"), Some("20260203"), Some("20260204")],
+        ),
+    ]);
+    let mut twice = status.snapshots[0].clone();
+    twice.members[0].upstream_version = Some("listed again".into());
+    status.snapshots.push(twice);
+    status.snapshots[1].invalid = !status.snapshots[0].invalid;
+
+    let root = Path::new("/packs");
+    let all = cached_no_intro_metadata(&status, root);
+    let mut found = 0;
+    for id in ["a", "b", "c"] {
+        for name in ["0.dat", "1.dat", "2.dat", "3.dat", "00.dat", "x.dat"] {
+            let path = root
+                .join("snapshots")
+                .join(id.repeat(64))
+                .join("dats")
+                .join(name);
+            let was = before(&status, root, &path);
+            found += usize::from(was.is_some());
+            assert_eq!(all.get(&path).cloned(), was, "{}", path.display());
+        }
+    }
+    assert_eq!((found, all.len()), (5, 5));
 }
 
 #[test]
@@ -392,16 +472,44 @@ fn tosec_release_metadata_only_describes_owned_materialized_members() {
         pack_id: "pack".into(),
         relative_path: PathBuf::from("game.dat"),
     };
-    assert_eq!(page.cached_pack_metadata(&entry).0, None);
+    assert_eq!(
+        page.cached_pack_metadata(&entry, &Default::default()).0,
+        None
+    );
     entry.path = page
         .managed_root
         .join("tosec-snapshots/materialized")
         .join("a".repeat(64))
         .join("game.dat");
     assert_eq!(
-        page.cached_pack_metadata(&entry).0.as_deref(),
+        page.cached_pack_metadata(&entry, &Default::default())
+            .0
+            .as_deref(),
         Some("TOSEC release")
     );
     entry.ownership = archivefs_core::dat::sources::DatSourceOwnership::UserLocal;
-    assert_eq!(page.cached_pack_metadata(&entry).0, None);
+    assert_eq!(
+        page.cached_pack_metadata(&entry, &Default::default()).0,
+        None
+    );
+}
+
+#[test]
+fn the_status_keeps_what_it_read_until_work_ends() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.add_managed_mame_software_list("gamecom".into());
+    let installed = |page: &DatSourcesPageState| {
+        let status = page.workflow_status(Default::default());
+        status.downloads.installed
+    };
+    assert_eq!(installed(&page), 0);
+    install(&page.managed_root, &descriptor("gamecom"));
+    assert_eq!(installed(&page), 0, "read again although nothing ended");
+
+    // A check that ends without an answer.
+    page.update_health.job = Some(std::sync::mpsc::channel().1);
+    page.poll();
+    assert!(!page.is_busy());
+    assert_eq!(installed(&page), 1);
 }

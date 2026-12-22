@@ -29,18 +29,40 @@ fn is_no_intro_pack_list(entry: &DatSourceEntry) -> bool {
     entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
 }
 
-/// Whether the file is readable and still the one its last check saw.
+/// What waits for the look at the files.
+#[derive(Debug, Clone)]
+pub(super) enum What {
+    /// The removal with this name.
+    Removal(String),
+    /// What the last change on this page took away.
+    LastChange,
+}
+
+/// Answers which entries still have the same file.
+pub(super) type Looking = (What, Receiver<Vec<String>>);
+
+/// Whether the file is there and still the one its last check saw. Asks the
+/// storage, so never on the window's thread.
 fn same_file(entry: &DatSourceEntry) -> bool {
+    use archivefs_core::source_availability::StorageWatch;
     entry.health.observed_size_bytes.is_some()
-        && std::fs::File::open(&entry.path).is_ok()
-        && !entry.health.is_stale_for(&entry.path, entry.kind)
+        && StorageWatch::shared()
+            .stat_waiting(&entry.path, true)
+            .answered()
+            .is_some_and(|file| {
+                !entry
+                    .health
+                    .is_stale_now(entry.kind, file.size, file.modified)
+            })
 }
 
 fn restore(registry: &mut DatSourceRegistry, before: &DatSourceEntry) -> Result<(), String> {
     let Some(entry) = registry.get_mut(&before.id) else {
-        return registry
+        registry
             .put_back(before.clone())
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())?;
+        registry.forget_removed(before);
+        return Ok(());
     };
     entry.display_name = before.display_name.clone();
     entry.platform = before.platform.clone();
@@ -52,11 +74,59 @@ fn restore(registry: &mut DatSourceRegistry, before: &DatSourceEntry) -> Result<
         entry.path = before.path.clone();
         entry.kind = before.kind;
         entry.health = before.health.clone();
+        entry.enabled = before.enabled;
     }
     Ok(())
 }
 
 impl DatSourcesPageState {
+    /// Looks on a worker which of `entries` have the same file as before, and
+    /// then puts them back.
+    pub(super) fn look_before_putting_back(&mut self, what: What, entries: Vec<DatSourceEntry>) {
+        if entries.is_empty() {
+            return self.finish_putting_back(what, &[]);
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("catalogue-put-back".to_string())
+            .spawn(move || {
+                let same = entries.iter().filter(|entry| same_file(entry));
+                let _ = sender.send(same.map(|entry| entry.id.clone()).collect());
+            });
+        match spawned {
+            Ok(_) => {
+                self.status_counts.said = Some("Putting them back\u{2026}".into());
+                self.status_counts.putting_back = Some((what, receiver));
+            }
+            // Not looked at: their games are checked again.
+            Err(_) => self.finish_putting_back(what, &[]),
+        }
+    }
+
+    pub(super) fn poll_put_back(&mut self) {
+        let Some((_, receiver)) = &self.status_counts.putting_back else {
+            return;
+        };
+        let unchanged = match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Vec::new(),
+            Ok(unchanged) => unchanged,
+        };
+        if let Some((what, _)) = self.status_counts.putting_back.take() {
+            self.finish_putting_back(what, &unchanged);
+        }
+    }
+
+    fn finish_putting_back(&mut self, what: What, unchanged: &[String]) {
+        match what {
+            What::Removal(batch) => self.finish_undo_removal(&batch, unchanged),
+            What::LastChange => {
+                self.status_counts.said = None;
+                self.finish_put_back_catalogues(unchanged);
+            }
+        }
+    }
+
     /// Notes what the save from `before` to the present list took away. A
     /// save that took nothing away leaves an earlier offer standing.
     ///
@@ -77,6 +147,8 @@ impl DatSourcesPageState {
             .entries()
             .iter()
             .filter(|entry| !(pack_swapped && is_no_intro_pack_list(entry)))
+            // The status offers the Undo of these itself.
+            .filter(|entry| !self.just_took_off(&entry.id))
             .filter_map(|entry| {
                 let after = state_of(&self.saved, &entry.id);
                 let kept = after.as_ref().is_some_and(|(platform, path, _)| {
@@ -121,8 +193,21 @@ impl DatSourcesPageState {
     /// Puts those catalogues back as they were and saves that alone: other
     /// unsaved edits on the page stay unsaved.
     pub(super) fn put_back_catalogues(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        let removed = self
+            .standing_put_back()
+            .filter(|item| item.after.is_none())
+            .map(|item| item.before.clone())
+            .collect();
+        self.look_before_putting_back(What::LastChange, removed);
+    }
+
+    /// `unchanged`: a removed list with the same file keeps its results.
+    fn finish_put_back_catalogues(&mut self, unchanged: &[String]) {
         let items: Vec<PutBack> = self.standing_put_back().cloned().collect();
-        if items.is_empty() || self.is_busy() {
+        if items.is_empty() {
             return;
         }
         let mut saved = self.saved.clone();
@@ -135,15 +220,9 @@ impl DatSourcesPageState {
                 return;
             }
         }
-        // A removed list whose file is unchanged keeps its results as they are.
-        let unchanged: Vec<String> = items
-            .iter()
-            .filter(|item| item.after.is_none() && same_file(&item.before))
-            .map(|item| item.before.id.clone())
-            .collect();
         self.action_error = None;
         self.put_back.clear();
-        if self.save_registry(saved, &unchanged) {
+        if self.save_registry(saved, unchanged) {
             for item in &items {
                 self.validations.remove(&item.before.id);
                 self.diagnostic_groups.remove(&item.before.id);

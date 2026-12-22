@@ -4,6 +4,7 @@
 //! It does not parse catalogues, walk the library, contact providers, or invent
 //! a denominator when the core has not produced one.
 //!
+use archivefs_core::dat::catalogue_overview::ProviderInUse;
 use archivefs_core::identity_source::no_intro::{
     ManagedNoIntroStatusReport, NoIntroLifecycleHealth,
 };
@@ -37,6 +38,13 @@ pub(crate) enum NoIntroHealthView {
     Unavailable,
 }
 
+/// One that is switched off and gone is an old entry, not a fault.
+fn wants_attention(row: &super::DatSourceRowView) -> bool {
+    row.health_stale
+        || row.health_state == DatHealthState::Invalid
+        || (row.enabled && row.health_state == DatHealthState::Unreadable)
+}
+
 pub(crate) fn build(view: &DatSourcesPageView) -> VerifyHealthView {
     let checked_count = view
         .rows
@@ -48,17 +56,7 @@ pub(crate) fn build(view: &DatSourcesPageView) -> VerifyHealthView {
         .iter()
         .filter(|row| matches!(row.health_state, DatHealthState::Valid))
         .count();
-    let attention_count = view
-        .rows
-        .iter()
-        .filter(|row| {
-            row.health_stale
-                || matches!(
-                    row.health_state,
-                    DatHealthState::Invalid | DatHealthState::Unreadable
-                )
-        })
-        .count()
+    let attention_count = view.rows.iter().filter(|row| wants_attention(row)).count()
         + view.load_problems.len()
         + view.unresolved.len();
     let coverage_loaded = view
@@ -74,7 +72,7 @@ pub(crate) fn build(view: &DatSourcesPageView) -> VerifyHealthView {
         coverage_count: view.coverage_sources.len(),
         coverage_loaded,
         no_intro: no_intro_health(
-            view.no_intro_status.as_ref(),
+            view.no_intro_status.as_deref(),
             // Still being read counts as not known, never as "no pack".
             view.no_intro_status_error.is_some() || view.no_intro_checking,
         ),
@@ -168,7 +166,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) {
             Some("Only current catalogue evidence is listed here."),
         );
         widgets::card(ui, |ui| {
-            for row in &view.rows {
+            for row in view.rows.iter().filter(|row| wants_attention(row)) {
                 if row.health_stale {
                     ui.label(format!(
                         "{} — catalogue changed; validate it again",
@@ -331,75 +329,91 @@ fn percentage(numerator: usize, denominator: u64) -> String {
     format!("{:.1}", numerator as f64 * 100.0 / denominator as f64)
 }
 
+/// What the No-Intro catalogues are doing: a word, and lines in plain English.
+/// EmuWiz has no way to ask No-Intro for its newest lists, so they are never
+/// called current; their own dates are shown instead.
+fn no_intro_lines(in_use: Option<&ProviderInUse>) -> (&'static str, Vec<String>) {
+    let lists = |count: usize| match count {
+        1 => "1 No-Intro catalogue".to_string(),
+        _ => format!("{count} No-Intro catalogues"),
+    };
+    let how = "No-Intro has no automatic update check. To get newer lists, download the daily pack from its website and import it here.";
+    let Some(have) = in_use else {
+        return (
+            "COUNTING",
+            vec!["Counting your No-Intro catalogues\u{2026}".into()],
+        );
+    };
+    if have.catalogues == 0 {
+        return (
+            "NOT ADDED",
+            vec!["No-Intro lists are for cartridge and handheld games. Download the daily pack from its website and import it here.".into()],
+        );
+    }
+    let mut lines = Vec::new();
+    if have.in_use == 0 {
+        lines.push(format!(
+            "You have {}, but no games are checked against {} yet.",
+            lists(have.catalogues),
+            if have.catalogues == 1 { "it" } else { "them" },
+        ));
+        lines.push(if have.switched_on == 0 {
+            "Switch on the ones you want in the list below.".into()
+        } else {
+            "They are used once they have been checked and have a system.".into()
+        });
+        return ("NOT IN USE", lines);
+    }
+    lines.push(format!(
+        "{} {} your games.",
+        lists(have.in_use),
+        if have.in_use == 1 { "checks" } else { "check" },
+    ));
+    match &have.dates {
+        Some((oldest, newest)) if oldest == newest => {
+            lines.push(format!("Catalogue date: {newest}."));
+        }
+        Some((oldest, newest)) => {
+            lines.push(format!("Catalogue dates: from {oldest} to {newest}."));
+        }
+        None => lines.push("Catalogue date unknown.".into()),
+    }
+    if have.dates.is_some() && !have.undated.is_empty() {
+        lines.push(format!("Date unknown for {} of them.", have.undated.len()));
+    }
+    lines.push(how.into());
+    ("IN USE", lines)
+}
+
 fn show_no_intro(ui: &mut egui::Ui, view: &DatSourcesPageView) {
-    widgets::section_header(
-        ui,
-        "Managed No-Intro",
-        Some("Lifecycle status comes from the core's read-only managed-pack report."),
-    );
+    widgets::section_header(ui, "No-Intro", None);
     widgets::card(ui, |ui| {
-        let (label, tone, detail) = match view.no_intro_status.as_ref().map(|report| report.health)
-        {
-            Some(NoIntroLifecycleHealth::Healthy) => (
-                "CURRENT",
-                widgets::StatusTone::Success,
-                "The managed pack is current for its known platforms.",
-            ),
-            Some(NoIntroLifecycleHealth::Stale) => (
-                "STALE",
-                widgets::StatusTone::Warning,
-                "A managed pack is no longer the current evidence for at least one platform.",
-            ),
-            Some(NoIntroLifecycleHealth::Unknown) => (
-                "FRESHNESS UNKNOWN",
-                widgets::StatusTone::Info,
-                "The lifecycle report cannot establish freshness.",
-            ),
-            Some(NoIntroLifecycleHealth::Conflict) => (
-                "CONFLICT",
-                widgets::StatusTone::Warning,
-                "Managed snapshots disagree about which pack is current.",
-            ),
-            Some(NoIntroLifecycleHealth::Invalid) => (
-                "INVALID",
-                widgets::StatusTone::Blocked,
-                "The managed lifecycle contains invalid evidence and needs review.",
-            ),
-            Some(NoIntroLifecycleHealth::NoCurrent) => (
-                "NO CURRENT PACK",
-                widgets::StatusTone::Info,
-                "Add a validated No-Intro pack to check cartridge coverage.",
-            ),
-            None if view.no_intro_checking => (
-                "CHECKING",
-                widgets::StatusTone::Info,
-                super::no_intro_check::CHECKING,
-            ),
-            None if view.no_intro_status_error.is_none() => (
-                "NO CURRENT PACK",
-                widgets::StatusTone::Info,
-                "Add a validated No-Intro pack to check cartridge coverage.",
-            ),
-            None => (
-                "UNAVAILABLE",
-                widgets::StatusTone::Info,
-                "Managed No-Intro status is unavailable; no lifecycle conclusion is shown.",
-            ),
-        };
+        let (label, lines) = no_intro_lines(view.no_intro_in_use.as_ref());
         ui.horizontal_wrapped(|ui| {
-            ui.strong("No-Intro");
+            ui.strong("No-Intro catalogues");
+            let tone = if label == "IN USE" {
+                widgets::StatusTone::Success
+            } else {
+                widgets::StatusTone::Info
+            };
             widgets::status_badge(ui, label, tone);
         });
-        ui.label(detail);
-        if let Some(report) = &view.no_intro_status {
-            ui.label(format!(
-                "{} platform(s) covered · {} historical snapshot(s) · {} rollback option(s)",
-                report.summary.platforms_covered,
-                report.summary.historical_snapshots,
-                report.summary.rollback_available
-            ));
+        for line in lines {
+            ui.label(line);
         }
-        ui.label("Snapshot IDs and lifecycle warnings remain available in technical details on the catalogue-management surface.");
+        // The pack EmuWiz keeps itself is only worth a word when it is wrong.
+        let wrong = match view.no_intro_status.as_ref().map(|report| report.health) {
+            Some(NoIntroLifecycleHealth::Conflict) => {
+                Some("Two imported No-Intro packs disagree. Import the pack again to settle it.")
+            }
+            Some(NoIntroLifecycleHealth::Invalid) => {
+                Some("The imported No-Intro pack is damaged. Import it again.")
+            }
+            _ => None,
+        };
+        if let Some(wrong) = wrong {
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), wrong);
+        }
     });
 }
 
@@ -421,5 +435,34 @@ mod tests {
     #[test]
     fn zero_denominator_never_becomes_zero_percent() {
         assert_eq!(percentage(0, 0), "—");
+    }
+
+    #[test]
+    fn no_intro_is_never_called_current_and_shows_its_dates() {
+        let words = |have: Option<ProviderInUse>| {
+            let (label, lines) = no_intro_lines(have.as_ref());
+            assert!(!label.contains("CURRENT"));
+            (label, lines.join(" "))
+        };
+        assert_eq!(words(None).0, "COUNTING");
+        assert_eq!(words(Some(ProviderInUse::default())).0, "NOT ADDED");
+        let mut have = ProviderInUse {
+            catalogues: 370,
+            switched_on: 370,
+            ..ProviderInUse::default()
+        };
+        assert_eq!(words(Some(have.clone())).0, "NOT IN USE");
+        have.in_use = 61;
+        have.undated = vec!["x".into(); 61];
+        let (label, text) = words(Some(have.clone()));
+        assert_eq!(label, "IN USE");
+        assert!(text.starts_with("61 No-Intro catalogues check your games."));
+        assert!(text.contains("Catalogue date unknown."), "{text}");
+        assert!(text.contains("import it here"), "{text}");
+        have.dates = Some(("2023-10-12".into(), "2025-03-01".into()));
+        have.undated.truncate(2);
+        let (_, text) = words(Some(have));
+        assert!(text.contains("from 2023-10-12 to 2025-03-01."), "{text}");
+        assert!(text.contains("Date unknown for 2 of them."), "{text}");
     }
 }

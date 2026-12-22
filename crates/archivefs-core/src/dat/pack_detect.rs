@@ -11,7 +11,9 @@
 //! and a ZIP of Redump DATs is not recognised here. Detection reads only the
 //! ZIP directory of top-level `.zip` files, opens nothing it does not need,
 //! and changes nothing.
+use crate::dat::tosec_release_pack::PersistedTosecPack;
 use crate::zip_open::{NameReader, ZipNames};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -36,6 +38,8 @@ pub struct DetectedPack {
     pub path: PathBuf,
     pub kind: DetectedPackKind,
     pub dat_count: usize,
+    /// The file names of its catalogues, without their folders.
+    pub dat_names: BTreeSet<String>,
     /// Size and modification time make a stable "have I seen this one" key
     /// without reading the file again.
     pub size_bytes: u64,
@@ -43,6 +47,17 @@ pub struct DetectedPack {
 }
 
 impl DetectedPack {
+    /// Whether every one of its catalogues is in `pack`, by file name; the
+    /// names carry the release.
+    pub fn is_in(&self, pack: &PersistedTosecPack) -> bool {
+        let have: BTreeSet<&str> = pack
+            .dats
+            .iter()
+            .filter_map(|dat| dat.relative_path.file_name()?.to_str())
+            .collect();
+        !self.dat_names.is_empty() && self.dat_names.iter().all(|name| have.contains(&**name))
+    }
+
     pub fn seen_key(&self) -> String {
         format!(
             "{}|{}|{}",
@@ -124,6 +139,12 @@ pub fn detect_packs(folder: &Path) -> Vec<DetectedPack> {
             path,
             kind,
             dat_count,
+            dat_names: names
+                .iter()
+                .filter(|name| name.to_ascii_lowercase().ends_with(".dat"))
+                .filter_map(|name| name.rsplit('/').next())
+                .map(str::to_string)
+                .collect(),
             size_bytes: meta.len(),
             modified_unix_seconds,
         });

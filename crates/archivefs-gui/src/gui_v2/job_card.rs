@@ -149,7 +149,7 @@ pub(super) fn show(ui: &mut egui::Ui, job: &Job, compact: bool) -> JobCardRespon
     }
     if job.can_cancel() {
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
+            if ui.button(job.cancel_policy.button()).clicked() {
                 response.cancel = true;
             }
             if !compact && let Some(hint) = text.cancel_hint {
@@ -183,7 +183,7 @@ pub(super) fn show_inline(ui: &mut egui::Ui, job: &Job) -> JobCardResponse {
     if job.cancelling() {
         ui.label("Stopping at a safe point…");
     }
-    if job.can_cancel() && ui.button("Cancel").clicked() {
+    if job.can_cancel() && ui.button(job.cancel_policy.button()).clicked() {
         response.cancel = true;
     }
     response

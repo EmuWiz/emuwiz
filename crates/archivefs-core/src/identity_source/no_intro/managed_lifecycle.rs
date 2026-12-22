@@ -233,6 +233,49 @@ pub fn register_no_intro_pack_at(
     Ok(snapshot)
 }
 
+fn coverage_of_member(member: &NoIntroPackMemberEvidence) -> NoIntroPackCoverage {
+    NoIntroPackCoverage {
+        canonical_platform: platform_for_system(&member.system_name),
+        family: member.system_name.clone(),
+        dat_member_identity: member.artifact_sha256.clone(),
+        variant: member.variant,
+        source_member_name: member.source_member_name.clone(),
+    }
+}
+
+/// The registered snapshots, for showing what is in use. A pack imported
+/// before EmuWiz kept this registry has only its own record; which systems it
+/// covers is then worked out from the catalogue names in that record. Nothing
+/// is written: the old record stays as it is.
+pub fn load_no_intro_snapshots_in_use_at(
+    root: &Path,
+) -> Result<Vec<NoIntroPackSnapshot>, NoIntroPackImportError> {
+    let mut snapshots = load_no_intro_pack_snapshots_at(root)?;
+    if snapshots.is_empty()
+        && let Some((pack_sha256, snapshot_sha256, members, written)) =
+            super::pack_import::active_pack_record(root)?
+    {
+        snapshots.push(NoIntroPackSnapshot {
+            pack_sha256,
+            snapshot_sha256,
+            imported_at_unix_seconds: written,
+            import_order: 1,
+            status: NoIntroPackStatus::Current,
+            members,
+            coverage: Vec::new(),
+            predecessor: None,
+            successor: None,
+            rejected: Vec::new(),
+        });
+    }
+    for snapshot in &mut snapshots {
+        if snapshot.coverage.is_empty() {
+            snapshot.coverage = snapshot.members.iter().map(coverage_of_member).collect();
+        }
+    }
+    Ok(snapshots)
+}
+
 pub fn load_no_intro_pack_snapshots_at(
     root: &Path,
 ) -> Result<Vec<NoIntroPackSnapshot>, NoIntroPackImportError> {
