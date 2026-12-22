@@ -83,6 +83,11 @@ pub(crate) fn paint_accent_rule(painter: &egui::Painter, rect: egui::Rect) {
 
 /// A left-to-right gradient through `stops` (at least two).
 pub(crate) fn paint_gradient(painter: &egui::Painter, rect: egui::Rect, stops: &[egui::Color32]) {
+    painter.add(gradient_shape(rect, stops));
+}
+
+/// The shape [`paint_gradient`] paints, to put into a reserved layer slot.
+pub(crate) fn gradient_shape(rect: egui::Rect, stops: &[egui::Color32]) -> egui::Shape {
     let mut mesh = egui::Mesh::default();
     let step = rect.width() / (stops.len().saturating_sub(1).max(1)) as f32;
     for (index, colour) in stops.iter().enumerate() {
@@ -95,7 +100,7 @@ pub(crate) fn paint_gradient(painter: &egui::Painter, rect: egui::Rect, stops: &
         mesh.add_triangle(base, base + 1, base + 2);
         mesh.add_triangle(base + 2, base + 1, base + 3);
     }
-    painter.add(egui::Shape::mesh(mesh));
+    egui::Shape::mesh(mesh)
 }
 
 /// The soft coloured light around a panel.
@@ -132,6 +137,8 @@ pub(crate) fn hero_banner_art(
 ) {
     let background = ui.painter().add(egui::Shape::Noop);
     let art_slot = ui.painter().add(egui::Shape::Noop);
+    // Reserved before the words are drawn, so the fade lies under them.
+    let fade_slot = ui.painter().add(egui::Shape::Noop);
     // A short window keeps its room for the page below.
     let short = ui.ctx().screen_rect().height() < 900.0;
     let inner = egui::Frame::new()
@@ -195,13 +202,15 @@ pub(crate) fn hero_banner_art(
         // Soften the picture's left edge into the panel.
         let fade = egui::Rect::from_min_max(
             image.min,
-            egui::pos2(image.left() + image.width() * 0.25, image.bottom()),
+            egui::pos2(image.left() + image.width() * 0.4, image.bottom()),
         );
         let base = blue::CARD_SURFACE_TOP;
-        paint_gradient(
-            ui.painter(),
-            fade,
-            &[base, base.gamma_multiply(0.5), egui::Color32::TRANSPARENT],
+        painter.set(
+            fade_slot,
+            gradient_shape(
+                fade,
+                &[base, base.gamma_multiply(0.72), egui::Color32::TRANSPARENT],
+            ),
         );
     }
     // The drawn scene takes what the words leave free on the right when
@@ -615,36 +624,65 @@ mod tests {
 mod hero_tests {
     use super::*;
 
-    fn banner_height(art: bool) -> f32 {
+    fn window() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// The banner's height, and the order its shapes are painted in: the
+    /// position of the picture's fade and of the first words.
+    fn run(with_art: bool) -> (f32, Option<usize>, Option<usize>) {
         let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "hero-test",
+            egui::ColorImage::filled([16, 4], egui::Color32::from_rgb(80, 60, 160)),
+            egui::TextureOptions::LINEAR,
+        );
         let mut height = 0.0;
+        let mut out = (0.0, None, None);
         for _ in 0..2 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280.0, 720.0),
-                )),
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| {
+            let full = ctx.run(window(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let before = ui.cursor().top();
-                    if art {
-                        hero_banner_art(ui, "Save Centre", "Your saves in one place.", None, None);
-                    } else {
-                        hero_banner(ui, "Save Centre", "Your saves in one place.", None);
-                    }
+                    let art = with_art.then_some(&texture);
+                    hero_banner_art(ui, "Save Centre", "Your saves in one place.", None, art);
                     height = ui.cursor().top() - before;
                 });
             });
+            let shapes: Vec<_> = full.shapes.iter().map(|clipped| &clipped.shape).collect();
+            let fade = shapes
+                .iter()
+                .position(|shape| matches!(shape, egui::Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::default() && mesh.vertices.len() == 6));
+            let words = shapes
+                .iter()
+                .position(|shape| matches!(shape, egui::Shape::Text(_)));
+            out = (height, fade, words);
         }
-        height
+        out
     }
 
     /// Without a picture the banner is today's banner, the same size.
     #[test]
     fn no_picture_gives_the_same_banner_as_before() {
-        assert_eq!(banner_height(true), banner_height(false));
-        assert!(banner_height(false) > 40.0);
+        let (none, _, _) = run(false);
+        assert!(none > 40.0, "the banner has a height: {none}");
+        assert_eq!(run(true).0, none, "a picture does not change the height");
+    }
+
+    /// With a picture, the fade into the panel is painted before the words,
+    /// so a long subtitle running over it is not dimmed.
+    #[test]
+    fn with_a_picture_the_words_are_drawn_after_the_fade() {
+        let (_, fade, words) = run(true);
+        let (fade, words) = (fade.expect("the fade is painted"), words.expect("words"));
+        assert!(
+            fade < words,
+            "fade {fade} must come before the words {words}"
+        );
     }
 }
