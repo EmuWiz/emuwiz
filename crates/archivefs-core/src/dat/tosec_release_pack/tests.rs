@@ -2355,9 +2355,9 @@ fn an_updated_pack_replaces_the_older_packs_registrations_and_keeps_the_rest() {
         user,
     );
     std::fs::write(&registry, text).unwrap();
-    let old: BTreeSet<String> = ["old".to_string()].into();
-    let outcome = supersede_in_registry(&registry, "new", &old, 42).unwrap();
-    assert_eq!((outcome.replaced, outcome.kept), (1, 1), "{outcome:?}");
+    let outcome = supersede_in_registry(&registry, "new", 42).unwrap();
+    assert_eq!((outcome.replaced, outcome.kept), (1, 2), "{outcome:?}");
+    assert!(outcome.emptied.is_empty(), "each still has an entry");
     let backup = outcome.backup.expect("a copy is kept for Undo");
     assert!(std::fs::read_to_string(&backup).unwrap().contains("old-a"));
     let (after, _) = crate::dat::sources::load_dat_sources_config_with_revision(&registry).unwrap();
@@ -2367,8 +2367,8 @@ fn an_updated_pack_replaces_the_older_packs_registrations_and_keeps_the_rest() {
         .flatten()
         .map(|e| e.id.as_str())
         .collect();
-    // The matching older entry is gone; the one the new pack lacks, the
-    // other workflow's entry and the user's own source are untouched.
+    // The matching older entry is gone; the one the new pack lacks, one of
+    // the same day whose content is not known, and the user's own stay.
     assert_eq!(ids, ["old-b", "new-a", "other", "mine"]);
     let new_a = after
         .sources
@@ -2414,8 +2414,7 @@ fn undoing_a_pack_update_restores_the_old_entries_and_their_choices() {
         ),
     )
     .unwrap();
-    let old: BTreeSet<String> = ["old".to_string()].into();
-    let outcome = supersede_in_registry(&registry, "new", &old, 42).unwrap();
+    let outcome = supersede_in_registry(&registry, "new", 42).unwrap();
     let copy = outcome.backup.unwrap();
     let journal = PackUpdateJournal {
         new_pack_id: "new".into(),
@@ -2624,6 +2623,7 @@ fn a_damaged_new_file_does_not_drop_the_working_version_in_use() {
                 relative_path: PathBuf::from(format!("other{n}.dat")),
                 reason: "damaged".into(),
                 in_use: InUse::No,
+                not_recognised: false,
             },
         );
     }
@@ -2851,11 +2851,12 @@ fn undoing_a_pack_keeps_what_the_person_chose_since() {
     let (now, _) = crate::dat::sources::load_dat_sources_config_with_revision(&registry).unwrap();
     let now = now.sources.unwrap();
     let ids: Vec<&str> = now.iter().map(|entry| entry.id.as_str()).collect();
-    assert_eq!(ids, ["kept", "a-old", "b-old"], "C and D stay removed");
-    assert_eq!(now[0].enabled, Some(false));
-    assert_eq!((now[1].enabled, now[1].priority), (Some(false), Some(7)));
-    assert_eq!(now[1].platform.as_deref(), Some("amiga"));
-    assert_eq!((now[2].enabled, now[2].priority), (Some(true), Some(100)));
+    // In the order from before the pack.
+    assert_eq!(ids, ["a-old", "b-old", "kept"], "C and D stay removed");
+    assert_eq!((now[0].enabled, now[0].priority), (Some(false), Some(7)));
+    assert_eq!(now[0].platform.as_deref(), Some("amiga"));
+    assert_eq!((now[1].enabled, now[1].priority), (Some(true), Some(100)));
+    assert_eq!(now[2].enabled, Some(false));
 }
 
 #[test]

@@ -43,7 +43,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Instant;
 
@@ -859,6 +859,84 @@ impl AuditProgressView {
 }
 
 /// Everything the page draws.
+/// The pack in use as its store has it. What `before` says of the same pack is
+/// kept: a pack never changes under its digest.
+fn read_managed_view(
+    store: Result<TosecManagedSnapshotStore, String>,
+    config_path: &Path,
+    before: TosecManagedLifecycleView,
+) -> TosecManagedLifecycleView {
+    let mut view = TosecManagedLifecycleView {
+        last_use: archivefs_core::dat::tosec_release_pack::last_pack_use(config_path),
+        ..TosecManagedLifecycleView::empty()
+    };
+    let read = |view: &mut TosecManagedLifecycleView| -> Result<(), String> {
+        let store = store?;
+        let failed = |error: archivefs_core::ArchiveFsError| {
+            format!("TOSEC managed snapshot state could not be read: {error}")
+        };
+        let record = store.active_record().map_err(failed)?;
+        let history = store.store().history_snapshots().map_err(failed)?;
+        view.history_sha256 = history.into_iter().map(|one| one.sha256).collect();
+        let Some(record) = record else {
+            return Ok(());
+        };
+        view.active_since = Some(record.retrieved_at_unix_seconds);
+        if before.error.is_none() && before.active_sha256.as_ref() == Some(&record.sha256) {
+            view.active_release = before.active_release;
+            view.active_pack_id = before.active_pack_id;
+            view.active_files = before.active_files;
+            view.active_dat_count = before.active_dat_count;
+            view.active_source_path = before.active_source_path;
+        } else if let Some(snapshot) = store.active_snapshot().map_err(failed)? {
+            view.active_files = Arc::new(
+                snapshot
+                    .dats
+                    .iter()
+                    .filter_map(|(dat, _)| dat.relative_path.file_name())
+                    .map(|name| name.to_os_string())
+                    .collect(),
+            );
+            view.active_dat_count = snapshot.dats.len();
+            view.active_release = snapshot.release_version;
+            view.active_pack_id = Some(snapshot.pack_id);
+            view.active_source_path = Some(snapshot.source_path);
+        }
+        view.active_sha256 = Some(record.sha256);
+        Ok(())
+    };
+    if let Err(error) = read(&mut view) {
+        view = TosecManagedLifecycleView {
+            last_use: view.last_use,
+            error: Some(error),
+            ..TosecManagedLifecycleView::empty()
+        };
+    }
+    view
+}
+
+/// A background check of new catalogues, and the systems set from it.
+struct CatalogueCheck {
+    finished: std::sync::mpsc::Receiver<(
+        archivefs_core::dat::sources::auto_validate::AutoValidation,
+        pack_autodetect::Reconciled,
+    )>,
+    /// How many were read, of how many.
+    numbers: Arc<(AtomicUsize, AtomicUsize)>,
+    cancel: Arc<AtomicBool>,
+    attempt: u8,
+    /// Another check was asked for while this one ran; whether this one had
+    /// been cancelled by then.
+    again: Option<bool>,
+}
+
+impl CatalogueCheck {
+    fn numbers(&self) -> (usize, usize) {
+        let (done, total) = &*self.numbers;
+        (done.load(Ordering::Relaxed), total.load(Ordering::Relaxed))
+    }
+}
+
 /// The recognition summary shown to a person.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RecognitionView {
@@ -3637,6 +3715,8 @@ pub(crate) struct DatSourcesPageState {
     tosec_managed_preview: Option<TosecManagedPreviewView>,
     tosec_managed_error: Option<String>,
     tosec_managed_view: TosecManagedLifecycleView,
+    /// The view above is being read again.
+    tosec_managed_reading: Option<Receiver<TosecManagedLifecycleView>>,
     no_intro_selected_pack: Option<PathBuf>,
     no_intro_inspection: Option<NoIntroPackInspection>,
     no_intro_staged: Option<NoIntroPackInspection>,
@@ -3658,7 +3738,7 @@ pub(crate) struct DatSourcesPageState {
     saved: DatSourceRegistry,
     /// A background check of never-checked catalogues, started after a
     /// download, update or import finished. Sends once when it is done.
-    catalogue_check: Option<std::sync::mpsc::Receiver<()>>,
+    catalogue_check: Option<CatalogueCheck>,
     /// A catalogue the person just imported by hand, kept only while its
     /// check runs: when the check passes it is saved, so it is usable at
     /// once with no Save or Validate step.
@@ -4040,6 +4120,7 @@ impl DatSourcesPageState {
             tosec_managed_preview: None,
             tosec_managed_error: None,
             tosec_managed_view: TosecManagedLifecycleView::empty(),
+            tosec_managed_reading: None,
             no_intro_selected_pack: None,
             no_intro_inspection: None,
             no_intro_staged: None,
@@ -4174,41 +4255,105 @@ impl DatSourcesPageState {
     /// list, and only for catalogues whose file exists. The pass saves under
     /// the list's revision check, so it never overwrites a newer change.
     pub(super) fn start_catalogue_check(&mut self) {
-        if self.catalogue_check.is_some() || self.load_error.is_some() {
+        self.try_catalogue_check(1);
+    }
+
+    fn try_catalogue_check(&mut self, attempt: u8) {
+        if let Some(check) = self.catalogue_check.as_mut() {
+            // It may have read the list before the newest came to it.
+            check.again = Some(check.cancel.load(Ordering::Relaxed));
+            return;
+        }
+        if self.load_error.is_some() {
             return;
         }
         let path = self.config_path.clone();
+        let database_path = self.database_path.clone();
+        let automatic = self.automatic_catalogues_path();
         let limits = self.limits;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        self.catalogue_check = Some(receiver);
+        let (sender, finished) = std::sync::mpsc::channel();
+        let numbers: Arc<(AtomicUsize, AtomicUsize)> = Default::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.catalogue_check = Some(CatalogueCheck {
+            finished,
+            numbers: numbers.clone(),
+            cancel: cancel.clone(),
+            attempt,
+            again: None,
+        });
         std::thread::spawn(move || {
-            let cancel = AtomicBool::new(false);
-            let _ = archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
+            let checked = archivefs_core::dat::sources::auto_validate::check_catalogues(
                 &path,
                 limits,
                 &cancel,
-                &mut |_| {},
-            );
-            let _ = sender.send(());
+                &mut |_, done, total| {
+                    numbers.0.store(done, Ordering::Relaxed);
+                    numbers.1.store(total, Ordering::Relaxed);
+                },
+            )
+            .unwrap_or_default();
+            // Only what a catalogue says about itself makes its system
+            // certain, so the systems are set now and not before.
+            let reconciled = match automatic {
+                Some(automatic) if checked.checked_any() && !checked.not_saved => {
+                    pack_autodetect::reconcile_catalogues(
+                        &automatic,
+                        &path,
+                        database_path.as_deref(),
+                    )
+                }
+                _ => Default::default(),
+            };
+            let _ = sender.send((checked, reconciled));
         });
     }
 
-    /// When the check is done, takes up what it saved, unless the page has
-    /// unsaved edits of its own (those are never replaced).
+    /// When the check is done, takes up what it saved and lets identification
+    /// look again, unless the page has unsaved edits of its own (those are
+    /// never replaced).
     fn poll_catalogue_check(&mut self) -> bool {
-        let Some(receiver) = self.catalogue_check.as_ref() else {
+        // The answer waits while other work changes the list.
+        if self.is_busy() {
+            return false;
+        }
+        let Some(check) = self.catalogue_check.as_ref() else {
             return false;
         };
-        match receiver.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            _ => {
-                self.catalogue_check = None;
-                if !self.is_dirty() && !self.is_busy() {
-                    self.reload_setup();
-                }
-                true
+        let answer = check.finished.try_recv();
+        if matches!(answer, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            return false;
+        }
+        let (attempt, stopped) = (check.attempt, check.cancel.load(Ordering::Relaxed));
+        // A cancel after the last request is meant for that one too.
+        let again = check.again.is_some_and(|earlier| earlier || !stopped);
+        self.catalogue_check = None;
+        let (checked, reconciled) = answer.unwrap_or_default();
+        if checked.not_saved && !stopped && attempt < 3 {
+            // The list was changed meanwhile: once more, with the new one.
+            self.try_catalogue_check(attempt + 1);
+            return true;
+        }
+        if !self.is_dirty() && !self.take_reconciled(&reconciled) {
+            let signalled = self.identity_enrichment_generation;
+            self.reload_setup();
+            if checked.checked_any() && !checked.not_saved {
+                self.signal_identification_since(signalled);
             }
         }
+        if again {
+            self.try_catalogue_check(1);
+        }
+        true
+    }
+
+    /// Where the choices for automatic catalogues are kept. Page tests never
+    /// read the person's: theirs count only when a test wrote them.
+    pub(super) fn automatic_catalogues_path(&self) -> Option<PathBuf> {
+        if cfg!(test) {
+            let path = self.config_path.with_file_name("auto_catalogues.json");
+            return path.exists().then_some(path);
+        }
+        archivefs_core::dat::auto_catalogues::default_state_path().ok()
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
@@ -4224,7 +4369,8 @@ impl DatSourcesPageState {
     /// Asks for the next frame after a `poll`. A running job, which can take
     /// half an hour, is looked at ten times a second, not at the screen's rate.
     pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
-        if self.is_busy() {
+        let reading = self.catalogue_check.is_some() || self.tosec_managed_reading.is_some();
+        if self.is_busy() || reading {
             context.request_repaint_after(std::time::Duration::from_millis(100));
         } else if changed {
             context.request_repaint();
@@ -4274,6 +4420,14 @@ impl DatSourcesPageState {
                 title: "Preparing TOSEC catalogues",
                 detail: job.detail.clone(),
                 cancel: job.cancel.clone(),
+            });
+        }
+        if let Some(check) = &self.catalogue_check {
+            let (done, total) = check.numbers();
+            return Some(DatBackgroundActivity {
+                title: "Reading new catalogues",
+                detail: format!("{done} of {total}"),
+                cancel: Some(check.cancel.clone()),
             });
         }
         if let Some(job) = &self.mame_replacement_job {
@@ -4633,7 +4787,19 @@ impl DatSourcesPageState {
             return false;
         }
         self.seen_check_generation = now;
+        let read = |list: &DatSourceRegistry| {
+            let entries = list.entries().iter();
+            entries
+                .filter(|entry| entry.health.current_header().is_some())
+                .count()
+        };
+        let (before, signalled) = (read(&self.saved), self.identity_enrichment_generation);
         self.reload_setup();
+        // What a catalogue says about itself makes its system certain: the
+        // reconcile that follows this sets it.
+        if read(&self.saved) != before {
+            self.signal_identification_since(signalled);
+        }
         true
     }
 
@@ -4666,6 +4832,7 @@ impl DatSourcesPageState {
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
+        changed |= self.poll_managed_view();
         changed |= self.poll_tosec_job();
         self.start_pack_detect_once();
         changed |= self.poll_pack_detect();
@@ -5234,6 +5401,8 @@ impl DatSourcesPageState {
                 {
                     cancel.store(true, Ordering::Relaxed);
                     self.note_cancel();
+                } else if let Some(check) = &self.catalogue_check {
+                    check.cancel.store(true, Ordering::Relaxed);
                 }
             }
             DatSourcesPageAction::Revert => {
@@ -6767,64 +6936,60 @@ impl DatSourcesPageState {
             .map_err(|error| error.to_string())
     }
 
+    /// Reads what is known of the pack in use again. Its file holds every
+    /// catalogue of the pack (hundreds of megabytes) and is checked whole, so
+    /// that is never done on this thread. The view stays as it was until then.
     fn refresh_tosec_managed_view(&mut self) {
-        let staged_preview = self.tosec_managed_preview.clone();
-        let mut view = TosecManagedLifecycleView {
-            staged_preview,
-            last_use: archivefs_core::dat::tosec_release_pack::last_pack_use(&self.config_path),
-            ..TosecManagedLifecycleView::empty()
-        };
-        match self.tosec_managed_store() {
-            Ok(store) => {
-                match (
-                    store.active_record(),
-                    store.active_snapshot(),
-                    store.store().history_snapshots(),
-                ) {
-                    (Ok(record), Ok(snapshot), Ok(history)) => {
-                        view.active_sha256 = record.as_ref().map(|record| record.sha256.clone());
-                        view.active_since = record
-                            .as_ref()
-                            .map(|record| record.retrieved_at_unix_seconds);
-                        view.active_release = snapshot
-                            .as_ref()
-                            .and_then(|snapshot| snapshot.release_version.clone());
-                        view.active_pack_id =
-                            snapshot.as_ref().map(|snapshot| snapshot.pack_id.clone());
-                        view.active_files = Arc::new(
-                            snapshot
-                                .iter()
-                                .flat_map(|snapshot| &snapshot.dats)
-                                .filter_map(|(dat, _)| dat.relative_path.file_name())
-                                .map(|name| name.to_os_string())
-                                .collect(),
-                        );
-                        view.active_dat_count =
-                            snapshot.as_ref().map_or(0, |snapshot| snapshot.dats.len());
-                        view.active_source_path = snapshot
-                            .as_ref()
-                            .map(|snapshot| snapshot.source_path.clone());
-                        view.history_sha256 = history
-                            .into_iter()
-                            .map(|snapshot| snapshot.sha256)
-                            .collect();
-                    }
-                    (record, snapshot, history) => {
-                        view.error = Some(format!(
-                            "TOSEC managed snapshot state could not be read: {}",
-                            record
-                                .err()
-                                .or_else(|| snapshot.err())
-                                .or_else(|| history.err())
-                                .map(|error| error.to_string())
-                                .unwrap_or_else(|| "unknown error".to_string())
-                        ));
-                    }
-                }
-            }
-            Err(error) => view.error = Some(error),
+        self.start_reading_managed_view();
+        if cfg!(test) {
+            self.wait_managed_view();
         }
-        self.tosec_managed_view = view;
+    }
+
+    fn start_reading_managed_view(&mut self) {
+        let store = self.tosec_managed_store();
+        let config_path = self.config_path.clone();
+        let before = self.tosec_managed_view.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("tosec-pack-in-use".into())
+            .spawn(move || {
+                let _ = sender.send(read_managed_view(store, &config_path, before));
+            });
+        match spawned {
+            // An earlier reading that is still running is of no use any more.
+            Ok(_) => self.tosec_managed_reading = Some(receiver),
+            Err(error) => {
+                self.tosec_managed_view.error =
+                    Some(format!("The pack in use could not be read: {error}"));
+            }
+        }
+    }
+
+    /// Takes over what was read. While it is read, no pack is offered and no
+    /// prepared one is taken into use: that depends on the one in use.
+    fn poll_managed_view(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(reading) = self.tosec_managed_reading.as_ref() else {
+            return false;
+        };
+        match reading.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(view) => self.tosec_managed_view = view,
+            Err(TryRecvError::Disconnected) => {
+                self.tosec_managed_view.error = Some("The pack in use could not be read.".into());
+            }
+        }
+        self.tosec_managed_reading = None;
+        true
+    }
+
+    fn wait_managed_view(&mut self) {
+        if let Some(reading) = self.tosec_managed_reading.take()
+            && let Ok(view) = reading.recv()
+        {
+            self.tosec_managed_view = view;
+        }
     }
 
     fn stage_tosec_selection(&mut self, pack_id: &str) {
