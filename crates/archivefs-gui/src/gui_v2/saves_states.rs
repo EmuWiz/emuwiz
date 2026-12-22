@@ -1512,18 +1512,33 @@ pub(super) fn game_association_listed(
 /// A state named like this game's and written while EmuWiz ran this game
 /// (its verified key is in the run record). Still a file-name match: listed
 /// here, backed up without identity, always Try restore.
+///
+/// The game's key is what Play recorded: its DAT's exact SHA-256 or a
+/// verified identity report. A game verified only by its DAT has no report
+/// (real run 2026-12-22: the state stayed off its game's page), so both
+/// count, and any disagreeing key refuses the match.
 fn written_while_emuwiz_ran(record: &PersistentStateRecord, game: &Game) -> bool {
     use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
     let Some(key) = archivefs_core::save_library::state_origin::run_candidate_key(record) else {
         return false;
     };
-    game.archive.identity_report.as_ref().is_some_and(|report| {
-        report.evidence.iter().any(|e| {
-            e.kind == IdentityKind::LooseRomSha256
-                && e.status == IdentityStatus::Verified
-                && e.value.as_deref() == Some(key)
-        })
-    })
+    let known: Vec<&str> = game
+        .dat_exact_hashes
+        .as_ref()
+        .and_then(|h| h.sha256.as_deref())
+        .into_iter()
+        .chain(
+            game.archive
+                .identity_report
+                .iter()
+                .flat_map(|r| r.evidence.iter())
+                .filter(|e| {
+                    e.kind == IdentityKind::LooseRomSha256 && e.status == IdentityStatus::Verified
+                })
+                .filter_map(|e| e.value.as_deref()),
+        )
+        .collect();
+    !known.is_empty() && known.iter().all(|v| v.eq_ignore_ascii_case(key))
 }
 
 fn verified_ps1_serials(game: &Game) -> impl Iterator<Item = &str> {
@@ -1997,6 +2012,79 @@ mod tests {
         assert_eq!(
             game_association(&record, &game, &library, &Default::default()),
             None
+        );
+    }
+
+    /// Real run 2026-12-22: a game verified only by its DAT has no identity
+    /// report, so a state Play recorded for it never reached its Saves page.
+    /// The DAT's exact SHA-256 is the key Play records; a different key, or
+    /// no key at all, still lists nothing.
+    #[test]
+    fn a_state_recorded_during_play_is_listed_under_a_dat_verified_game() {
+        use archivefs_core::game_identity::*;
+        let key = "ed42628d5cd8c73a6f8c6a8965f19674876a4fa04e616834e26b81b35963ad87";
+        let mut record = record_at("/states/Gambatte/Zelda.state");
+        record.emulator = StateEmulator::RetroArch;
+        record.state_type = PersistentStateType::SaveState;
+        record.game_identity.push(IdentityEvidence {
+            kind: IdentityKind::LooseRomSha256,
+            status: IdentityStatus::Candidate,
+            value: Some(key.into()),
+            confidence: IdentityConfidence::StructuredMetadata,
+            provenance: IdentityProvenance {
+                archive_path: record.path.clone(),
+                member_path: None,
+                member_index: None,
+                method: format!(
+                    "{}fixture",
+                    archivefs_core::save_library::state_origin::RECORDED_BY_RUN
+                ),
+            },
+            diagnostic: String::new(),
+        });
+        let with_dat = |sha: Option<&str>| {
+            let mut game = gb_game(3, "Zelda", "/roms/Zelda.gb", None);
+            game.dat_exact_hashes =
+                sha.map(
+                    |sha| archivefs_core::dat::library_identity_summary::LibraryItemHashes {
+                        sha256: Some(sha.into()),
+                        ..Default::default()
+                    },
+                );
+            game
+        };
+        let game = with_dat(Some(&key.to_uppercase()));
+        let library = vec![game.clone()];
+        assert_eq!(
+            game_association(&record, &game, &library, &Default::default()),
+            Some(GameAssociation::MatchedByFilename)
+        );
+        let other = with_dat(Some(&"0".repeat(64)));
+        assert_eq!(
+            game_association(&record, &other, &[other.clone()], &Default::default()),
+            None
+        );
+        let unverified = with_dat(None);
+        assert_eq!(
+            game_association(
+                &record,
+                &unverified,
+                &[unverified.clone()],
+                &Default::default()
+            ),
+            None
+        );
+        let mut disagreeing = gb_game(3, "Zelda", "/roms/Zelda.gb", Some(&"1".repeat(64)));
+        disagreeing.dat_exact_hashes = with_dat(Some(key)).dat_exact_hashes;
+        assert_eq!(
+            game_association(
+                &record,
+                &disagreeing,
+                &[disagreeing.clone()],
+                &Default::default()
+            ),
+            None,
+            "a second, different verified key refuses the match"
         );
     }
 
