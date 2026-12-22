@@ -506,7 +506,7 @@ pub(crate) fn first_save_check(
     }
     let renamed = game.file_name() != destination.file_name();
     let moved = game.parent() != destination.parent();
-    if !(renamed || moved && locations.first_save_beside) {
+    if !(renamed || (moved && locations.first_save_beside)) {
         return Ok(None);
     }
     match locations.retroarch_has(&[game]) {
@@ -1016,9 +1016,8 @@ fn recheck_preview(
         return Err(RETROARCH_RUNNING.into());
     }
     // O8: a game with no save yet that RetroArch loaded since the preview.
-    let games: Vec<&Path> = owners.iter().map(PathBuf::as_path).collect();
     if preview.saves.is_empty()
-        && save_locations.retroarch_has(&games)
+        && save_locations.retroarch_has(&owners)
             == crate::retroarch_playlist_relink::RetroArchHas::Loaded
     {
         return Err(FIRST_SAVE_RENAME.into());
