@@ -122,6 +122,15 @@ impl<S: Read + Write> Rpcs3Backend<S> {
         Ok(())
     }
 
+    /// Whether the game now running is the one first seen. Stops a running
+    /// game for the look and lets it run again.
+    pub fn confirm_program(&mut self) -> Result<(), ChangeError> {
+        match self.stopped(|this| Ok(this.holds_game())) {
+            Ok(answer) => answer,
+            Err(e) => Err(ChangeError::answer(e.to_string(), None)),
+        }
+    }
+
     /// Whether a game is loaded and is the one first seen.
     pub fn holds_game(&mut self) -> Result<(), ChangeError> {
         let Some(expected) = self.program.clone() else {

@@ -85,6 +85,21 @@ fn nothing_is_written_before_binding() {
 }
 
 #[test]
+fn binding_a_running_game_stops_it_for_the_look_and_lets_it_run_again() {
+    // Found by the live run: the check used to read while the game ran.
+    let mut backend = Rpcs3Backend::new(GdbRemote::connect(game()).unwrap(), "TEST00001");
+    backend.probe().unwrap();
+    backend.resume().unwrap();
+    let mut w = Rpcs3Work::new(backend, "TEST00001", "build-1");
+    w.write_binding("s1", PROFILE_ID).unwrap();
+    assert!(!w.is_paused().unwrap(), "it runs again");
+    assert!(matches!(
+        once(&mut w, &set(GOLD, u32be(1))),
+        WriteOutcome::Written(_)
+    ));
+}
+
+#[test]
 fn only_the_games_memory_big_endian_and_at_most_32_bits_is_changed() {
     let mut w = bound();
     // A stack, memory above the heap, and a gap: outside the allowlist.

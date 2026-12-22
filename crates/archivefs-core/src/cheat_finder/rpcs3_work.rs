@@ -278,8 +278,8 @@ impl<S: Read + Write> WorkSession for Rpcs3Work<S> {
                 .remember_program()
                 .map_err(|e| format!("RPCS3 does not hold this session's game ({e})"))?;
             self.backend
-                .holds_game()
-                .map_err(|_| "RPCS3 does not hold this session's game".to_string())
+                .confirm_program()
+                .map_err(|e| format!("RPCS3 does not hold this session's game ({e:?})"))
         })();
         match result {
             Ok(()) => {
