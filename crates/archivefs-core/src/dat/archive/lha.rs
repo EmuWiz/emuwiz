@@ -1750,10 +1750,17 @@ mod tests {
     #[test]
     fn files_on_both_sides_of_a_batch_boundary_get_their_own_hashes() {
         let Some(provider) = provider() else { return };
-        let files = BATCH_MEMBERS + 3;
+        // Long names fill a batch first: an archive with more files than one
+        // batch may hold is refused before anything is read.
+        let files = 1000;
         let contents: Vec<(String, Vec<u8>)> = (0..files)
-            .map(|n| (format!("{n:05}"), format!("content of {n}").into_bytes()))
+            .map(|n| {
+                let name = format!("{n:05}{}", "x".repeat(155));
+                (name, format!("content of {n}").into_bytes())
+            })
             .collect();
+        let names: usize = contents.iter().map(|(name, _)| name.len() + 1).sum();
+        assert!(names > BATCH_NAME_BYTES && names < 2 * BATCH_NAME_BYTES);
         let entries: Vec<Entry> = contents
             .iter()
             .map(|(name, bytes)| Entry::unix(name, bytes, 0o100644).level(2))
