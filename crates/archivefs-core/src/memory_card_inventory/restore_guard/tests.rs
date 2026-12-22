@@ -1297,3 +1297,171 @@ fn an_emulator_without_a_flatpak_is_not_matched_by_an_unrelated_flatpak_run() {
         );
     }
 }
+
+// ------------------------------------------------- emulator-only running check
+
+fn emulator_state(root: &Path, emulator: &str, ignore: &dyn Fn(u32) -> bool) -> EmulatorQuiescence {
+    ProcScanQuiescence::with_root(root.to_path_buf())
+        .report_emulator(emulator, ignore)
+        .state
+}
+
+/// All three answers, with no file anywhere: a running emulator by name, by
+/// Flatpak launch and by app scope is Running; only other programs is Closed.
+#[test]
+fn emulator_only_check_answers_running_and_closed_without_a_file() {
+    let quiet = fake_proc(&[("4100", "bash", "/bin/bash", None)]);
+    assert_eq!(
+        emulator_state(quiet.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+    assert_eq!(
+        emulator_state(quiet.path(), "pcsx2", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+
+    let named = fake_proc(&[
+        ("4100", "bash", "/bin/bash", None),
+        (
+            "4200",
+            "retroarch",
+            "/usr/bin/retroarch -L core.so game.cue",
+            None,
+        ),
+    ]);
+    assert_eq!(
+        emulator_state(named.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Running
+    );
+    // Another emulator's process says nothing about this one.
+    assert_eq!(
+        emulator_state(named.path(), "pcsx2", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+
+    let flatpak = fake_proc(&[(
+        "4300",
+        "bwrap",
+        "/usr/bin/bwrap --args 40 net.pcsx2.PCSX2",
+        None,
+    )]);
+    assert_eq!(
+        emulator_state(flatpak.path(), "pcsx2", &|_| false),
+        EmulatorQuiescence::Running
+    );
+
+    let scoped = fake_proc(&[("4400", "main", "/app/bin/main", None)]);
+    fs::write(
+        scoped.path().join("4400/cgroup"),
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.libretro.RetroArch-1234.scope\n",
+    )
+    .unwrap();
+    assert_eq!(
+        emulator_state(scoped.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Running
+    );
+}
+
+/// A process whose name, command line or cgroup cannot be read could be the
+/// emulator: Unknown, never Closed. Unreadable descriptors alone (root's
+/// processes, whose names are readable) do not make it Unknown. Neither does
+/// a file: there is none to look at. An emulator with no identity here, or
+/// an unreadable process list, is Unknown.
+#[test]
+fn emulator_only_check_is_unknown_only_when_identity_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let unreadable =
+        |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable_after =
+        |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    // A test run as root reads everything; the refusals cannot be shown then.
+    let probe = tempfile::NamedTempFile::new().unwrap();
+    unreadable(probe.path());
+    if fs::read(probe.path()).is_ok() {
+        return;
+    }
+
+    let root_owned = fake_proc(&[("4500", "systemd", "/sbin/init", None)]);
+    unreadable(&root_owned.path().join("4500/fd"));
+    assert_eq!(
+        emulator_state(root_owned.path(), "retroarch", &|_| false),
+        EmulatorQuiescence::Closed
+    );
+    readable_after(&root_owned.path().join("4500/fd"));
+
+    for leaf in ["comm", "cmdline", "cgroup"] {
+        let proc = fake_proc(&[("4600", "worker", "/usr/bin/worker", None)]);
+        unreadable(&proc.path().join("4600").join(leaf));
+        assert_eq!(
+            emulator_state(proc.path(), "retroarch", &|_| false),
+            EmulatorQuiescence::Unknown,
+            "{leaf} unreadable"
+        );
+        // Unknown never lets a write through.
+        assert_ne!(
+            crate::emulator_update::QuiescenceEvidence::from(emulator_state(
+                proc.path(),
+                "retroarch",
+                &|_| false
+            )),
+            crate::emulator_update::QuiescenceEvidence::Stopped
+        );
+    }
+
+    let quiet = fake_proc(&[("4700", "bash", "/bin/bash", None)]);
+    assert_eq!(
+        emulator_state(quiet.path(), "no-such-emulator", &|_| false),
+        EmulatorQuiescence::Unknown
+    );
+    assert_eq!(
+        emulator_state(&quiet.path().join("missing"), "retroarch", &|_| false),
+        EmulatorQuiescence::Unknown
+    );
+}
+
+/// A RetroArch the caller proved its own (Cheat Finder's session) does not
+/// count; any other RetroArch still does. The conversion keeps the meaning.
+#[test]
+fn emulator_only_check_drops_only_the_processes_the_caller_proved_its_own() {
+    use crate::emulator_update::QuiescenceEvidence;
+    let own = fake_proc(&[(
+        "4800",
+        "retroarch",
+        "/usr/bin/retroarch --appendconfig session.cfg",
+        None,
+    )]);
+    assert_eq!(
+        emulator_state(own.path(), "retroarch", &|pid| pid == 4800),
+        EmulatorQuiescence::Closed
+    );
+    let both = fake_proc(&[
+        (
+            "4800",
+            "retroarch",
+            "/usr/bin/retroarch --appendconfig session.cfg",
+            None,
+        ),
+        ("4900", "retroarch", "/usr/bin/retroarch", None),
+    ]);
+    assert_eq!(
+        emulator_state(both.path(), "retroarch", &|pid| pid == 4800),
+        EmulatorQuiescence::Running
+    );
+
+    assert_eq!(
+        QuiescenceEvidence::from(EmulatorQuiescence::Closed),
+        QuiescenceEvidence::Stopped
+    );
+    assert_eq!(
+        QuiescenceEvidence::from(EmulatorQuiescence::Running),
+        QuiescenceEvidence::Running
+    );
+    assert_eq!(
+        QuiescenceEvidence::from(EmulatorQuiescence::CardInUse),
+        QuiescenceEvidence::Running
+    );
+    assert_eq!(
+        QuiescenceEvidence::from(EmulatorQuiescence::Unknown),
+        QuiescenceEvidence::Unknown
+    );
+}

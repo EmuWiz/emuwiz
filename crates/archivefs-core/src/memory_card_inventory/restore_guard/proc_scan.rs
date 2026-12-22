@@ -78,7 +78,7 @@ impl ProcScanQuiescence {
     }
     /// Strict scan: every uninspectable process is `Unknown`.
     pub fn report(&self, binding: &DirectorySaveBinding) -> ProcScanReport {
-        self.scan(binding, None, false)
+        self.scan(binding, None, false, false)
     }
     /// [`Self::report`] for a save that may not exist yet: if the file
     /// itself is absent ("not found", in a real folder reached without
@@ -86,7 +86,7 @@ impl ProcScanQuiescence {
     /// for holders. Used only by a restore that publishes without replacing
     /// (#774); every other caller keeps "missing" as `Unknown`.
     pub fn report_for_missing_target(&self, binding: &DirectorySaveBinding) -> ProcScanReport {
-        self.scan(binding, None, true)
+        self.scan(binding, None, true, false)
     }
     /// Scan while the caller holds `lease` on the card (see module docs).
     pub fn report_under_card_lease(
@@ -94,13 +94,47 @@ impl ProcScanQuiescence {
         binding: &DirectorySaveBinding,
         lease: &CardWriteLease,
     ) -> ProcScanReport {
-        self.scan(binding, Some(lease), false)
+        self.scan(binding, Some(lease), false, false)
+    }
+    /// Is `emulator` running at all, whichever files it has open? For
+    /// settings an emulator reads at start and rewrites on exit (cheat
+    /// lists, controller setups), where no file proves anything.
+    ///
+    /// The same identity checks as every other scan (name, program file,
+    /// launch route, Flatpak scope, markers), but no file and no descriptor
+    /// evidence: `Running` on an emulator identity; `Unknown` when the
+    /// process list cannot be read, the emulator has no identity here, or a
+    /// process's name, command line or cgroup cannot be read (it could be
+    /// the emulator); otherwise `Closed`. Unreadable descriptors alone never
+    /// make it `Unknown` (root processes whose names are readable).
+    ///
+    /// `ignore` drops processes the caller has proved its own (Cheat
+    /// Finder's session RetroArch); they count neither way.
+    pub fn report_emulator(&self, emulator: &str, ignore: &dyn Fn(u32) -> bool) -> ProcScanReport {
+        let binding = DirectorySaveBinding {
+            game: ResolvedSaveGame::Unique(String::new()),
+            emulator: emulator.to_string(),
+            profile: String::new(),
+            artifact_type: SaveArtifactType::Other,
+        };
+        let mut report = self.scan(&binding, None, false, true);
+        report.emulator_processes.retain(|pid| !ignore(*pid));
+        report.unreadable_processes.retain(|pid| !ignore(*pid));
+        report.state = if !report.emulator_processes.is_empty() {
+            EmulatorQuiescence::Running
+        } else if report.listing_unavailable || !report.unreadable_processes.is_empty() {
+            EmulatorQuiescence::Unknown
+        } else {
+            EmulatorQuiescence::Closed
+        };
+        report
     }
     fn scan(
         &self,
         binding: &DirectorySaveBinding,
         lease: Option<&CardWriteLease>,
         missing_ok: bool,
+        identity_only: bool,
     ) -> ProcScanReport {
         let known = EmulatorIdentity::for_binding(binding);
         let mut report = ProcScanReport {
@@ -126,6 +160,8 @@ impl ProcScanQuiescence {
         // at. Only "not found" for the file itself, in a real folder reached
         // without following a link; any other error stays Unknown.
         let card = match fs::metadata(&binding.profile) {
+            // No file at all: only the emulator's identity is asked for.
+            _ if identity_only => None,
             Ok(card) => Some(card),
             Err(error)
                 if missing_ok
@@ -281,11 +317,18 @@ impl ProcScanQuiescence {
             // process's descriptors runs on a worker with a time limit; a
             // process that does not answer in time counts as unreadable
             // (fails closed), never as not holding the card.
-            match scan_descriptors(
-                dir.join("fd"),
-                card.as_ref().map(|card| (card.dev(), card.ino())),
-                DESCRIPTOR_SCAN_LIMIT,
-            ) {
+            // An identity-only scan never reads descriptors (nothing there
+            // answers its question).
+            let descriptors = if identity_only {
+                DescriptorScan::Clear
+            } else {
+                scan_descriptors(
+                    dir.join("fd"),
+                    card.as_ref().map(|card| (card.dev(), card.ino())),
+                    DESCRIPTOR_SCAN_LIMIT,
+                )
+            };
+            match descriptors {
                 DescriptorScan::Holds => report.card_holders.push(pid),
                 DescriptorScan::Clear => {}
                 DescriptorScan::Gone if !dir.exists() => {}
@@ -312,7 +355,10 @@ impl ProcScanQuiescence {
             {
                 report.emulator_processes.truncate(seen_before);
             }
-            if identity_unreadable || (descriptors_unreadable && cgroup_unreadable) {
+            if identity_unreadable
+                || (descriptors_unreadable && cgroup_unreadable)
+                || (identity_only && cgroup_unreadable)
+            {
                 report.unreadable_processes.push(pid);
             } else if descriptors_unreadable {
                 // Without readable descriptors, any emulator marker at all in

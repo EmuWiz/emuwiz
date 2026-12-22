@@ -58,6 +58,16 @@ pub use discovery::{
     discover_ps2_restore_journals, recover_all_interrupted_ps2_restores,
 };
 pub use proc_scan::{ProcScanQuiescence, ProcScanReport, RETROARCH_FOR_PLAYSTATION_CARDS};
+
+/// The shared "is this emulator running?" answer, with no file: `Running`,
+/// `Closed`, or `Unknown` when it genuinely cannot be told (see
+/// [`ProcScanQuiescence::report_emulator`]). Only `Closed` may let a write
+/// through. `ignore` drops processes the caller has proved its own.
+pub fn emulator_running_now(emulator: &str, ignore: &dyn Fn(u32) -> bool) -> EmulatorQuiescence {
+    ProcScanQuiescence::new()
+        .report_emulator(emulator, ignore)
+        .state
+}
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 

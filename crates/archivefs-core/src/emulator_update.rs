@@ -364,6 +364,19 @@ pub enum QuiescenceEvidence {
     Unknown,
 }
 
+/// The shared running check's answer (`emulator_running_now`): only
+/// `Closed` becomes `Stopped`; a program holding the save is `Running`.
+impl From<crate::save_snapshots::tree_restore::safety::EmulatorQuiescence> for QuiescenceEvidence {
+    fn from(state: crate::save_snapshots::tree_restore::safety::EmulatorQuiescence) -> Self {
+        use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence as Seen;
+        match state {
+            Seen::Closed => Self::Stopped,
+            Seen::Running | Seen::CardInUse => Self::Running,
+            Seen::Unknown => Self::Unknown,
+        }
+    }
+}
+
 impl QuiescenceEvidence {
     /// Combines two independent observations: any `Running` wins, then any
     /// `Unknown`; `Stopped` only when both say so.
