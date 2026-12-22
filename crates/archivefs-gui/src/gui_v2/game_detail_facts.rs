@@ -463,6 +463,9 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
 /// The copy the launch check really names, when it is known exactly: the
 /// program Play runs, or the Flatpak's app id. Comes from the shared answer
 /// (`installation_for_play`), worked out on a worker, never per frame.
+// Nothing builds one in the app yet: the worker that fills it from the
+// shared answer is the next step, so only the tests construct it for now.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ShownCopy {
     Program(std::path::PathBuf),
