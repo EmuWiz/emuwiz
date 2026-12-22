@@ -696,3 +696,45 @@ fn a_games_page_hears_whether_its_list_was_there_before() {
         assert_eq!(heard.into_inner(), [(7, Ok(expected))]);
     }
 }
+
+/// The session's one run did nothing while the switch was off.
+#[test]
+fn turning_automatic_catalogues_on_starts_their_run_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let context = eframe::egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    let folder = tempfile::tempdir().unwrap();
+    let mut workflows = super::super::native_workflows::NativeWorkflows::new(context.clone());
+    workflows
+        .app
+        .load_dat_sources_page(folder.path().join("dat_sources.toml"));
+    app.native_workflows = Some(Box::new(workflows));
+    app.dat_auto_update.started = true;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let ask = |app: &mut crate::gui_v2::App| {
+        let ran = runs.clone();
+        app.start_auto_catalogues_when_turned_on(
+            move || {
+                ran.fetch_add(1, Ordering::Relaxed);
+                Ok(Default::default())
+            },
+            &context,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.dat_auto_update.catalogues.is_some() {
+            assert!(std::time::Instant::now() < deadline, "never ended");
+            app.poll_dat_auto_update(&context);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    ask(&mut app);
+    assert_eq!(runs.load(Ordering::Relaxed), 0, "not turned on");
+    app.catalogue_page().unwrap().turn_automatic_for_test(true);
+    ask(&mut app);
+    ask(&mut app);
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+    app.catalogue_page().unwrap().turn_automatic_for_test(false);
+    ask(&mut app);
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+}

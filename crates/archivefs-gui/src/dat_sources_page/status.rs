@@ -740,6 +740,18 @@ impl DatSourcesPageState {
                 self.switch_on(ids);
                 return true;
             }
+            Step::SetSystems { ids } => {
+                let mut certain =
+                    archivefs_core::dat::sources::recognition::safe_matches(&self.saved);
+                certain.retain(|one| ids.contains(&one.source_id));
+                self.apply(DatSourcesPageAction::ApplyRecognisedSystems { preview: certain });
+                self.status_counts.said = match &self.recognition_message {
+                    Some(Ok(said)) => Some(format!("{said} You can undo this under Details.")),
+                    Some(Err(why)) => Some(why.clone()),
+                    None => None,
+                };
+                return true;
+            }
             Step::UseImported { pack_id } => {
                 self.use_imported(pack_id);
                 if self.tosec_job.is_none() {

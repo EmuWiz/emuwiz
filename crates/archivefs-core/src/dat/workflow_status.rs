@@ -346,6 +346,10 @@ pub enum Step {
         name: String,
     },
     ChooseSystems,
+    /// Set the system each of these names for certain.
+    SetSystems {
+        ids: Vec<String>,
+    },
     ChooseMatches,
     /// Switch these catalogues of the list on again.
     SwitchOn {
@@ -382,6 +386,8 @@ impl Step {
             Self::ShowCatalogueProblems => "Show and repair them".into(),
             Self::FindFile { .. } => "Find the file".into(),
             Self::ChooseSystems => "Choose the system".into(),
+            Self::SetSystems { ids } if ids.len() == 1 => "Set its system".into(),
+            Self::SetSystems { .. } => "Set their systems".into(),
             Self::ChooseMatches => "Choose the right match".into(),
             Self::SwitchOn { ids } if ids.len() == 1 => "Switch it on".into(),
             Self::SwitchOn { .. } => "Switch them on".into(),
@@ -488,7 +494,7 @@ impl WorkflowStatus {
         self.catalogues
             .as_ref()
             .map_or_else(Vec::new, |catalogues| {
-                worth_a_choice(catalogues, &self.systems_without_catalogue)
+                for_waiting_games(&catalogues.choices, &self.systems_without_catalogue)
             })
     }
 
@@ -684,12 +690,11 @@ impl WorkflowStatus {
 /// The systems of the library whose games wait for a catalogue, and which a
 /// catalogue without a system may be meant for. Only these are worth a
 /// question to the person.
-fn worth_a_choice<'a>(
-    catalogues: &'a CatalogueOverview,
+fn for_waiting_games<'a>(
+    catalogues: &'a [SystemChoice],
     waiting: &[SystemWithoutCatalogue],
 ) -> Vec<&'a SystemChoice> {
     catalogues
-        .choices
         .iter()
         .filter(|choice| {
             choice
@@ -880,7 +885,24 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                 Step::ShowCatalogueProblems,
             ),
         }
-        let choices = worth_a_choice(catalogues, &facts.systems_without_catalogue);
+        let certain = for_waiting_games(&catalogues.certain, &facts.systems_without_catalogue);
+        if !certain.is_empty() {
+            add(
+                true,
+                if certain.len() == 1 {
+                    "1 catalogue names a system whose games wait for one, but is not set to it. Until then no game is checked with it.".into()
+                } else {
+                    format!(
+                        "{} catalogues name systems whose games wait for one, but are not set to them. Until then no game is checked with them.",
+                        number(certain.len())
+                    )
+                },
+                Step::SetSystems {
+                    ids: certain.iter().map(|one| one.id.clone()).collect(),
+                },
+            );
+        }
+        let choices = for_waiting_games(&catalogues.choices, &facts.systems_without_catalogue);
         if !choices.is_empty() {
             add(
                 true,
@@ -978,8 +1000,11 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         );
     }
     if let Some(catalogues) = &facts.catalogues {
-        let choices = worth_a_choice(catalogues, &facts.systems_without_catalogue).len();
-        let unused = catalogues.without_system.saturating_sub(choices);
+        let choices =
+            for_waiting_games(&catalogues.choices, &facts.systems_without_catalogue).len();
+        let certain =
+            for_waiting_games(&catalogues.certain, &facts.systems_without_catalogue).len();
+        let unused = catalogues.without_system.saturating_sub(choices + certain);
         if unused > 0 && facts.games.is_some() {
             add(
                 false,
@@ -1215,11 +1240,28 @@ mod tests {
             system: "GameBoy".into(),
             games: 5,
         }];
-        let status = WorkflowStatus::new(facts);
+        let status = WorkflowStatus::new(facts.clone());
         assert_eq!(status.headline, "1 thing needs you.");
         assert_eq!(status.next_step(), Some(&Step::ChooseSystems));
         assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
             && need.sentence.starts_with("279 catalogues are not needed")));
+        assert_eq!(status.systems_to_choose().len(), 1);
+
+        // One that names the system for certain is not for the person to
+        // choose, and not one the library can do without.
+        if let Some(catalogues) = &mut facts.catalogues {
+            catalogues.certain = vec![SystemChoice {
+                id: "sure".into(),
+                name: "sure".into(),
+                systems: vec!["GameBoy".into()],
+            }];
+        }
+        let status = WorkflowStatus::new(facts);
+        let ids = vec!["sure".into()];
+        assert_eq!(status.next_step(), Some(&Step::SetSystems { ids }));
+        assert_eq!(status.systems_to_choose().len(), 1);
+        assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
+            && need.sentence.starts_with("278 catalogues are not needed")));
     }
 
     #[test]

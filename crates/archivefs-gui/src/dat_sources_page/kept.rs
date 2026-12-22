@@ -6,6 +6,7 @@
 //! input, and a list that was changed has another revision.
 
 use super::*;
+use archivefs_core::dat::sources::recognition::RecognitionState;
 use std::ops::{Deref, DerefMut};
 
 /// Counts every change of a value: whoever may change it has changed it.
@@ -205,6 +206,19 @@ impl DatSourcesPageState {
             .iter()
             .map(|row| (row.source_id.as_str(), row.catalogue_use()))
             .collect();
+        // What a refused catalogue could be used for: only a header that names
+        // one system for certain says so.
+        let mut named: std::collections::HashMap<&str, &'static str> = recognition
+            .rows
+            .iter()
+            .filter(|row| matches!(row.catalogue_use(), CatalogueUse::Refused { .. }))
+            .filter_map(|row| match &row.state {
+                RecognitionState::Recognised(header) => {
+                    Some((row.source_id.as_str(), header.safe_platform()?))
+                }
+                _ => None,
+            })
+            .collect();
         let saved = by_id(&self.saved);
         let rows: Vec<DatSourceRowView> = self
             .draft
@@ -212,6 +226,7 @@ impl DatSourcesPageState {
             .into_iter()
             .map(|entry| DatSourceRowView {
                 catalogue_use: uses.remove(entry.id.as_str()).unwrap_or_default(),
+                named_system: named.remove(entry.id.as_str()),
                 ..self.row_view(entry, saved.get(entry.id.as_str()).copied())
             })
             .collect();

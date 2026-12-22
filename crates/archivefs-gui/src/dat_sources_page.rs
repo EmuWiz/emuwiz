@@ -281,6 +281,8 @@ pub(crate) struct DatSourceRowView {
     pub(crate) mame_replacement_candidate: Option<MameReplacementCandidate>,
     /// Whether the library's games are checked against it, and why not.
     pub(crate) catalogue_use: CatalogueUse,
+    /// For one whose header rules its system out: the system it names.
+    pub(crate) named_system: Option<&'static str>,
     /// `catalogue_use` is what it will be after Save: the list, its file, its
     /// system or its switch has an unsaved change.
     pub(crate) use_unsaved: bool,
@@ -319,6 +321,7 @@ impl Default for DatSourceRowView {
             mame_replacement_checking: false,
             mame_replacement_candidate: None,
             catalogue_use: CatalogueUse::default(),
+            named_system: None,
             use_unsaved: false,
         }
     }
@@ -2600,6 +2603,12 @@ pub(crate) enum DatSourcesPageAction {
         id: String,
         platform: String,
     },
+    /// The person agreed that a catalogue whose header rules its system out is
+    /// used for the one it names. Saved at once, unless other edits wait.
+    UseNamedSystem {
+        id: String,
+        platform: String,
+    },
     /// Undoes the last saved change that stopped catalogues being used as
     /// they were (see `put_back.rs`), saved at once and alone.
     PutBackCatalogues,
@@ -3833,6 +3842,10 @@ pub(crate) struct DatSourcesPageState {
     /// The once-per-session look at Downloads for a freshly downloaded pack.
     pack_detect: Option<Receiver<pack_autodetect::FoundAtStart>>,
     pack_detect_started: bool,
+    /// Automatic catalogues were just switched on, so the look is due again.
+    pack_look_wanted: Option<egui::Context>,
+    /// The same for the lists EmuWiz downloads itself.
+    automatic_turned_on: bool,
     /// The library change the left-off catalogues were last reconciled for.
     pack_reconcile_seen: u64,
     pack_reconcile: Option<Receiver<pack_autodetect::Reconciled>>,
@@ -4203,6 +4216,8 @@ impl DatSourcesPageState {
             keeper: Default::default(),
             pack_detect: None,
             pack_detect_started: false,
+            pack_look_wanted: None,
+            automatic_turned_on: false,
             pack_reconcile_seen: 0,
             pack_reconcile: None,
             pack_checks_autosave: false,
@@ -4862,6 +4877,9 @@ impl DatSourcesPageState {
     fn poll_work(&mut self) -> bool {
         let mut changed = self.poll_apply();
         changed |= self.recovery_cleanup.take_finished();
+        if let Some(turned) = self.auto_card.take_turned() {
+            self.automatic_catalogues_turned(turned);
+        }
         if let Some(change) = self.auto_card.poll() {
             self.hand_over_change(change);
             self.list_changes_over();
@@ -5313,7 +5331,16 @@ impl DatSourcesPageState {
             DatSourcesPageAction::UndoRecognisedSystems => self.undo_recognised(),
             DatSourcesPageAction::ReloadSetup => self.reload_setup(),
             DatSourcesPageAction::AssignPlatformNow { id, platform } => {
-                self.platform_assignment = Some(self.assign_platform_now(&id, &platform));
+                self.platform_assignment = Some(self.assign_platform_now(&id, &platform, false));
+            }
+            DatSourcesPageAction::UseNamedSystem { id, platform } => {
+                if self.is_dirty() {
+                    if let Some(entry) = self.draft.get_mut(&id) {
+                        entry.set_platform_by_person(Some(platform));
+                    }
+                } else if let Err(error) = self.assign_platform_now(&id, &platform, true) {
+                    self.action_error = Some(error);
+                }
             }
             DatSourcesPageAction::PutBackCatalogues => self.put_back_catalogues(),
             DatSourcesPageAction::Remove { id } => {
@@ -7549,8 +7576,14 @@ impl DatSourcesPageState {
 
     /// Saves only `id`'s system assignment, through the same registry writer
     /// as Save. Refuses an unknown system, a catalogue not yet saved, or one
-    /// already assigned to another system; on any failure nothing changes.
-    fn assign_platform_now(&mut self, id: &str, platform: &str) -> Result<String, String> {
+    /// already assigned to another system unless `replaces`; on any failure
+    /// nothing changes.
+    fn assign_platform_now(
+        &mut self,
+        id: &str,
+        platform: &str,
+        replaces: bool,
+    ) -> Result<String, String> {
         if self.load_error.is_some() {
             return Err("Not saved: the existing catalogue list could not be read.".into());
         }
@@ -7583,9 +7616,11 @@ impl DatSourcesPageState {
             }
             return Ok(format!("Saved: {name} is no longer used for a system."));
         }
-        if entry.platform.as_deref().is_some_and(|current| {
-            archivefs_core::canonical_platform_for_alias(current) != Some(platform)
-        }) {
+        if !replaces
+            && entry.platform.as_deref().is_some_and(|current| {
+                archivefs_core::canonical_platform_for_alias(current) != Some(platform)
+            })
+        {
             return Err("Not saved: this catalogue is already assigned to another system.".into());
         }
         entry.set_platform_by_person(Some(platform.to_string()));
@@ -9597,6 +9632,7 @@ impl DatSourcesPageState {
                 .cloned(),
             // Filled in by the page view, from the recognition it shows.
             catalogue_use: CatalogueUse::default(),
+            named_system: None,
             use_unsaved: saved.is_none_or(|saved| {
                 (saved.enabled, &saved.path, &saved.platform)
                     != (entry.enabled, &entry.path, &entry.platform)
@@ -14906,6 +14942,15 @@ fn show_platform_control(
                 row.platform_display.as_deref().unwrap_or("this system"),
             ),
         );
+        if let Some(platform) = row.named_system {
+            let name = archivefs_core::platform::display_name_for(platform);
+            if ui.button(format!("Use it for {name}")).clicked() {
+                action = Some(DatSourcesPageAction::UseNamedSystem {
+                    id: row.id.clone(),
+                    platform: platform.to_string(),
+                });
+            }
+        }
     }
 
     if row.catalogue_use == CatalogueUse::NoChecksums {
@@ -17827,7 +17872,9 @@ impl ArchiveFsApp {
             {
                 page.apply(DatSourcesPageAction::AddFile { path });
             }
-            page.auto_card.show(ui, &page.config_path);
+            if let Some(state_path) = page.automatic_catalogues_path() {
+                page.auto_card.show(ui, &state_path, &page.config_path);
+            }
         }
         let view = page.lend_view(self.romm_ui.verify_summary);
         let assignment_action = if simple_check {

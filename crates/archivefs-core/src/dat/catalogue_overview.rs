@@ -127,6 +127,9 @@ pub struct CatalogueOverview {
     pub problems: Vec<CatalogueProblem>,
     /// Of those without a system: the ones a person could settle.
     pub choices: Vec<SystemChoice>,
+    /// Of those without a system: the ones whose header names it for certain.
+    /// Not one whose system the person took away.
+    pub certain: Vec<SystemChoice>,
     pub old_entries: Vec<OldEntry>,
     /// Switched off, with their file there and a known system.
     pub switched_off: Vec<SwitchedOff>,
@@ -194,6 +197,17 @@ pub fn catalogue_overview(
                 && row.assigned.is_none()
                 && let RecognitionState::Recognised(recognised) = &row.state
             {
+                if let CatalogueRecognition::Games { platform } = recognised
+                    && registry
+                        .get(&row.source_id)
+                        .is_some_and(|entry| !entry.automatic_system_declined)
+                {
+                    overview.certain.push(SystemChoice {
+                        id: row.source_id.clone(),
+                        name: row.display_name.clone(),
+                        systems: vec![(*platform).to_string()],
+                    });
+                }
                 let systems: Vec<String> = match recognised {
                     CatalogueRecognition::Extras { platform, .. }
                     | CatalogueRecognition::NeedsReview { platform, .. } => {
