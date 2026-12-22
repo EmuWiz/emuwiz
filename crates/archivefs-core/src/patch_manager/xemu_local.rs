@@ -505,7 +505,26 @@ const FLATPAK_XEMU_LAUNCHER: &str = "/usr/bin/flatpak";
 fn resolve_flatpak_xemu_binding(
     profile: &XemuProfile,
 ) -> Result<XemuNativeLaunchBinding, XemuLaunchBlocker> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(launcher) = FLATPAK_LAUNCHER_FOR_TEST.with(|cell| cell.borrow().clone()) {
+        return resolve_flatpak_xemu_binding_with(profile, &launcher);
+    }
     resolve_flatpak_xemu_binding_with(profile, Path::new(FLATPAK_XEMU_LAUNCHER))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FLATPAK_LAUNCHER_FOR_TEST: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Uses `launcher` in place of `/usr/bin/flatpak` on this thread, so a test
+/// sees the same answer on every computer (a missing path: no Flatpak can
+/// start). `None` restores the real launcher.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_flatpak_launcher_for_test(launcher: Option<PathBuf>) {
+    FLATPAK_LAUNCHER_FOR_TEST.with(|cell| *cell.borrow_mut() = launcher);
 }
 
 fn resolve_flatpak_xemu_binding_with(

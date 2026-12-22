@@ -410,6 +410,16 @@ mod tests {
             xbox.flatpak_drive.display(),
             xbox.kvm_drive.display()
         );
+        // A Flatpak launcher that can start (set for this test, so every
+        // computer gives the same answer).
+        let launcher = xbox._temp.path().join("bin/flatpak");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(Some(launcher));
         // A chosen Flatpak: the drive before is the Flatpak's, named as such.
         let said = choose_kvm(&xbox, Some(flatpak), true);
         assert!(said.starts_with(&honest), "flatpak chosen: {said}");
@@ -417,34 +427,28 @@ mod tests {
         // Nothing chosen and no program setting: the drive before is the one
         // Play itself used then, noted first or read from the program
         // setting. Play's rule (`pick_xemu`, unchanged since dev.10.4)
-        // prefers the Flatpak when it can start, which needs the host's
-        // `/usr/bin/flatpak`; on a computer without it xemu-kvm is the only
-        // copy. Either way that drive is named, never another.
-        set_in_memory_for_test("xemu", None);
-        let mut state = EmulatorReadinessState::default();
-        state.xemu_drive.test_roots = Some(xbox.roots.clone());
-        let used_before = state.read_xemu().ok().and_then(|(_, drive)| drive);
-        let flatpak_can_start = std::path::Path::new("/usr/bin/flatpak").is_file();
-        let play_drive = if flatpak_can_start {
-            &xbox.flatpak_drive
-        } else {
-            &xbox.kvm_drive
-        };
-        assert_eq!(
-            used_before.as_deref(),
-            Some(play_drive.as_path()),
-            "with nothing chosen Play uses the Flatpak when it can start (flatpak {flatpak_can_start})"
-        );
-        let expected = what_changed(used_before.as_deref(), Some(&xbox.kvm_drive));
+        // prefers the Flatpak when it can start, so with a Flatpak launcher
+        // the Flatpak's drive is named; without one xemu-kvm is the only
+        // copy and its drive stays. Both on every computer: the launcher is
+        // set for this test.
         for note in [true, false] {
             let said = choose_kvm(&xbox, None, note);
-            assert_eq!(said, expected, "nothing chosen, noted {note}");
-            if flatpak_can_start {
-                assert!(
-                    said.starts_with(&honest),
-                    "nothing chosen, noted {note}: {said}"
-                );
-            }
+            assert!(
+                said.starts_with(&honest),
+                "nothing chosen, Flatpak can start, noted {note}: {said}"
+            );
+            assert!(!said.contains("stay where they were"), "{said}");
         }
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(Some(
+            xbox._temp.path().join("no/flatpak"),
+        ));
+        for note in [true, false] {
+            let said = choose_kvm(&xbox, None, note);
+            assert_eq!(
+                said, "Xbox saves stay where they were: both use the same virtual hard drive.",
+                "nothing chosen, no Flatpak launcher, noted {note}"
+            );
+        }
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(None);
     }
 }

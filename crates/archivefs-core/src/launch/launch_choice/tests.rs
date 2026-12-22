@@ -1190,3 +1190,70 @@ fn a_default_saved_with_the_old_id_still_starts_the_chosen_copy() {
         set_in_memory_for_test(choice_id, None);
     }
 }
+
+/// A PCSX2 default saved by dev.10.4 for an AppImage with a marker beside
+/// it (then typed portable, `pcsx2-portable-<hash of its folder>`) still
+/// names the ordinary profile that AppImage uses now; one for another
+/// folder, or with no such AppImage, does not.
+#[test]
+fn a_pcsx2_default_saved_for_a_portable_typed_appimage_still_names_its_copy() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    let _guard = test_guard();
+    let folder = tempfile::TempDir::new().unwrap();
+    // How dev.10.4 named a portable profile: its folder's hash.
+    let old_id = |folder: &std::path::Path| {
+        let digest = Sha256::digest(folder.as_os_str().as_bytes());
+        format!(
+            "pcsx2-portable-{:016x}",
+            u64::from_be_bytes(digest[..8].try_into().unwrap())
+        )
+    };
+    let beside = folder.path().join("Applications/PCSX2");
+    std::fs::create_dir_all(&beside).unwrap();
+    let appimage = beside.join("pcsx2-v2.2.0-linux-appimage-x64-Qt.AppImage");
+    std::fs::write(&appimage, b"x").unwrap();
+    std::fs::write(beside.join("portable.ini"), b"").unwrap();
+    let elsewhere = folder.path().join("Elsewhere/PCSX2");
+
+    // The helper itself: only the AppImage's own folder, only AppImages.
+    let programs = [appimage.clone()];
+    assert!(crate::patch_manager::pcsx2_old_portable_id_names(
+        &old_id(&beside),
+        &programs
+    ));
+    assert!(!crate::patch_manager::pcsx2_old_portable_id_names(
+        &old_id(&elsewhere),
+        &programs
+    ));
+    let native = beside.join("pcsx2-qt");
+    assert!(!crate::patch_manager::pcsx2_old_portable_id_names(
+        &old_id(&beside),
+        &[native]
+    ));
+
+    // Through the saved default, with the AppImage chosen in Emulator Setup.
+    let now = LaunchTarget::Standalone {
+        adapter_id: "pcsx2",
+        profile_id: "pcsx2-native-0123456789abcdef".into(),
+        profile_path: None,
+    };
+    let saved = |id: &str| format!("standalone/pcsx2/{id}");
+    set_in_memory_for_test(
+        "PCSX2",
+        Some(Choice::Path {
+            path: appimage.clone(),
+        }),
+    );
+    assert!(option_id_matches(&now, &saved(&old_id(&beside))));
+    assert!(!option_id_matches(&now, &saved(&old_id(&elsewhere))));
+    // A Flatpak profile is never named by it.
+    let flatpak = LaunchTarget::Standalone {
+        adapter_id: "pcsx2",
+        profile_id: "pcsx2-flatpak-user-0123456789abcdef".into(),
+        profile_path: None,
+    };
+    assert!(!option_id_matches(&flatpak, &saved(&old_id(&beside))));
+    set_in_memory_for_test("PCSX2", None);
+}

@@ -208,6 +208,10 @@ pub fn launch_option_id(target: &LaunchTarget) -> String {
 /// - RMG and Stella: `<emu>:<path>` matches `<emu>:native` only when
 ///   `<path>` is the program chosen in Emulator Setup, the one program
 ///   that profile can start.
+/// - PCSX2: `pcsx2-portable-<hash>` (dev.10.4 typed an AppImage with a
+///   marker beside it portable) matches the ordinary `pcsx2-native-…`
+///   profile only when `<hash>` is the folder of a PCSX2 AppImage Play can
+///   start now (chosen, or found at the known places).
 #[must_use]
 pub fn option_id_matches(target: &LaunchTarget, option_id: &str) -> bool {
     let current = launch_option_id(target);
@@ -246,6 +250,15 @@ pub fn option_id_matches(target: &LaunchTarget, option_id: &str) -> bool {
                             &chosen,
                         )
                     })
+        }
+        "pcsx2" => {
+            // Only an old portable id costs the (local, bounded) look.
+            profile_id.starts_with("pcsx2-native-")
+                && saved.starts_with("pcsx2-portable-")
+                && crate::patch_manager::pcsx2_old_portable_id_names(
+                    saved,
+                    &crate::patch_manager::pcsx2_appimages_now(),
+                )
         }
         _ => false,
     }

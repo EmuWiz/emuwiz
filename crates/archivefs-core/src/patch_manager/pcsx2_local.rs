@@ -1148,6 +1148,42 @@ fn is_real_directory_no_follow(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Whether `saved`, a profile id an earlier EmuWiz saved, named the folder
+/// of one of `programs` as a portable PCSX2 (`pcsx2-portable-<hash>`).
+/// Before dev.10.5 a PCSX2 AppImage with a marker beside it was typed
+/// portable with its settings there; it always used the ordinary settings
+/// folder, which is what it is typed now. A default saved for it then is
+/// still the same program, so the player never has to choose again. Only
+/// AppImages: a native pcsx2-qt with a marker is still portable.
+#[must_use]
+pub fn pcsx2_old_portable_id_names(saved: &str, programs: &[PathBuf]) -> bool {
+    saved.starts_with("pcsx2-portable-")
+        && programs
+            .iter()
+            .filter(|program| {
+                program
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("appimage"))
+            })
+            .filter_map(|program| program.parent())
+            .any(|folder| profile_id(Pcsx2InstallationType::Portable, folder) == saved)
+}
+
+/// The PCSX2 AppImages Play can start now: the one chosen in Emulator Setup
+/// and those found at the known places (as `from_environment` finds them).
+#[must_use]
+pub fn pcsx2_appimages_now() -> Vec<PathBuf> {
+    let mut programs = crate::emulator_install_choice::chosen_programs("PCSX2");
+    if let Ok(known) = KnownInstallRoots::from_environment() {
+        programs.extend(
+            discover_appimages(&KNOWN_PCSX2, &known)
+                .into_iter()
+                .map(|found| found.path),
+        );
+    }
+    programs
+}
+
 fn profile_id(kind: Pcsx2InstallationType, path: &Path) -> String {
     let mut digest = Sha256::new();
     #[cfg(unix)]
