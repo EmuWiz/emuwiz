@@ -67,11 +67,15 @@ pub(super) struct FolderSystems {
     pub note: Option<String>,
     pub reasons: Vec<(PathBuf, String)>,
     pub review: Option<(PathBuf, folders::ReviewSamples)>,
+    /// What was asked stopped part-way (the error): never shown as a finished
+    /// activity, although the page is read again to show what was done.
+    pub stopped_part_way: Option<String>,
 }
 
 /// Runs `action` against the library at `database_path`.
 pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderSystems, String> {
     let store = folders::store_path(database_path);
+    let mut stopped_part_way = None;
     let note = match action {
         FolderAction::Load => None,
         FolderAction::Confirm(chosen) => {
@@ -91,10 +95,15 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             // showing only an error over a changed library.
             let mut note = match folders::confirm(&mut database, &store, &here) {
                 Ok(applied) => confirmed_note(here.len(), &applied),
-                Err(error) => format!(
-                    "Confirming stopped part-way ({}). What was already confirmed stays, and Undo on the folder takes it back. Your game files were not changed.",
-                    error.to_string().trim_start_matches("database error: ")
-                ),
+                Err(error) => {
+                    let error = error.to_string();
+                    let error = error.trim_start_matches("database error: ").to_string();
+                    let text = format!(
+                        "Confirming stopped part-way ({error}). What was already confirmed stays, and Undo on the folder takes it back. Your game files were not changed."
+                    );
+                    stopped_part_way = Some(error);
+                    text
+                }
             };
             if !away.is_empty() {
                 note.push(' ');
@@ -106,12 +115,21 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         FolderAction::Undo(chosen) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
-            let changed =
-                folders::undo(&mut database, &store, chosen).map_err(|e| e.to_string())?;
-            Some(format!(
-                "Confirmation removed. {changed} game{} went back to the system EmuWiz had before. Your game files were not changed.",
-                plural(changed)
-            ))
+            match folders::undo(&mut database, &store, chosen) {
+                Ok(changed) => Some(format!(
+                    "Confirmation removed. {changed} game{} went back to the system EmuWiz had before. Your game files were not changed.",
+                    plural(changed)
+                )),
+                Err(error) => {
+                    let error = error.to_string();
+                    let error = error.trim_start_matches("database error: ").to_string();
+                    let text = format!(
+                        "Removing the confirmation stopped part-way ({error}). Some games went back and some did not; the list below shows which, and Undo can be pressed again. Your game files were not changed."
+                    );
+                    stopped_part_way = Some(error);
+                    Some(text)
+                }
+            }
         }
     };
     // Reading the folders' systems never writes. A library that still waits
@@ -159,6 +177,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         note,
         reasons,
         review,
+        stopped_part_way,
     })
 }
 

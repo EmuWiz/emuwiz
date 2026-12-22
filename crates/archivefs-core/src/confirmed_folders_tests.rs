@@ -271,7 +271,10 @@ fn bulk_preview_lists_folder_systems_with_exclusions_and_conflicts() {
         .iter()
         .find(|c| c.folder == lib.root.join("C64") && c.platform == C64)
         .unwrap();
-    assert_eq!((c64.games, c64.left_out, c64.conflicts), (3, 1, 1));
+    // Stray.tap would change to this system if the folder were confirmed, so it
+    // counts in games and, because its folder names another system, in mixed
+    // (which keeps the folder from being offered in bulk).
+    assert_eq!((c64.games, c64.left_out, c64.conflicts), (4, 1, 1));
     // Stray.tap's folder guess is another system; the nested C128 folder
     // is its own candidate and does not count.
     assert_eq!(c64.mixed, 1, "{preview:#?}");

@@ -3071,7 +3071,11 @@ impl App {
                                     let note = found.note.clone().unwrap_or_else(|| {
                                         "Read the folder systems. Nothing was changed.".into()
                                     });
-                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    let settled = match &found.stopped_part_way {
+                                        Some(error) => activity::Settled::Failed(error.clone()),
+                                        None => activity::Settled::Done,
+                                    };
+                                    self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
                                 Payload::LibraryFolders(found) => {

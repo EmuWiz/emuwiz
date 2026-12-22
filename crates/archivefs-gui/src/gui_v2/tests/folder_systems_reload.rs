@@ -9,6 +9,7 @@ fn nothing_found() -> confirmed_folders_page::FolderSystems {
         note: None,
         reasons: Vec::new(),
         review: None,
+        stopped_part_way: None,
     }
 }
 
@@ -77,4 +78,70 @@ fn a_library_that_arrives_during_a_folder_read_goes_through_the_event_path() {
     );
     app.finish_folder_systems(Ok(nothing_found()));
     assert!(!app.folder_systems.loaded, "it is read again");
+}
+
+#[test]
+fn something_that_stopped_part_way_is_a_failed_activity_and_still_refreshes_the_page() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let id = app
+        .activity
+        .queue("Confirming folder systems", Route::FolderSystems, false);
+    app.activity.start(id);
+    app.folder_systems.job = Some(id);
+    let mut found = nothing_found();
+    found.note = Some("Confirming stopped part-way (disk full).".into());
+    found.stopped_part_way = Some("disk full".into());
+    answers
+        .send(Event::Finished {
+            id,
+            outcome: Ok(Payload::FolderSystems(found)),
+        })
+        .unwrap();
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    assert_eq!(app.activity.failed(), 1, "not a finished activity");
+    assert!(app.folder_systems.job.is_none(), "the page took the answer");
+    assert!(
+        app.folder_systems
+            .result
+            .as_deref()
+            .is_some_and(|text| text.contains("part-way")),
+        "the page says part was done"
+    );
+}
+
+#[test]
+fn the_automatic_reread_keeps_an_error_a_person_s_action_left_and_an_outdated_read_keeps_the_folder_to_tick()
+ {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.folder_systems.error = Some("nothing could be confirmed".into());
+    app.folder_systems.error_from_action = true;
+    app.folder_systems.job = Some(1);
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(
+        app.folder_systems.error.is_some(),
+        "the re-read must not wipe it"
+    );
+    // An error from the automatic read itself is cleared by a good read.
+    app.folder_systems.error_from_action = false;
+    app.folder_systems.job = Some(2);
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(app.folder_systems.error.is_none());
+    // A read the library has since outdated does not use up the folder to tick.
+    app.folder_systems.wanted = Some(("/games/C64".into(), "Commodore 64".into()));
+    app.folder_systems.job = Some(3);
+    app.folder_systems.library_changed_during_read = true;
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(app.folder_systems.wanted.is_some());
+    app.folder_systems.job = Some(4);
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(
+        app.folder_systems.wanted.is_none(),
+        "the current read uses it"
+    );
 }
