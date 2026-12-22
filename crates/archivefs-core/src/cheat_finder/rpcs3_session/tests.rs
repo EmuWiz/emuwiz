@@ -13,6 +13,7 @@ fn emulator(output: Output) -> Rpcs3Emulator {
         Rpcs3Files {
             dev_flash: "/nowhere/dev_flash".into(),
             exdata: None,
+            savedata: None,
         },
         "NPEB00526",
         output,
@@ -47,7 +48,7 @@ fn a_path_the_settings_cannot_hold_is_refused() {
 }
 
 #[test]
-fn only_a_fresh_start_is_offered_and_the_players_saves_are_refused() {
+fn without_saves_of_the_players_only_a_fresh_start_is_offered() {
     let mut e = emulator(Output::Silent);
     assert_eq!(e.save_choices(), vec![SaveChoice::Fresh]);
     let r = e.prepare(
@@ -55,7 +56,34 @@ fn only_a_fresh_start_is_offered_and_the_players_saves_are_refused() {
         Path::new("/g"),
         SaveChoice::PlayersCopies,
     );
-    assert_eq!(r.unwrap_err(), NO_SAVES);
+    assert!(r.is_err());
+}
+
+#[test]
+fn only_this_games_saves_are_copied_and_the_originals_are_untouched() {
+    let root = std::env::temp_dir().join(format!("rpcs3-saves-{}", std::process::id()));
+    let own = root.join("savedata");
+    std::fs::create_dir_all(own.join("NPEB00526-AUTO/x")).unwrap();
+    std::fs::write(own.join("NPEB00526-AUTO/x/data"), b"progress").unwrap();
+    std::fs::create_dir_all(own.join("NPEH00050-OTHER")).unwrap();
+    let mut e = emulator(Output::Silent);
+    e.files.savedata = Some(own.clone());
+    assert_eq!(
+        e.save_choices(),
+        vec![SaveChoice::PlayersCopies, SaveChoice::Fresh]
+    );
+    let into = root.join("session/savedata");
+    e.bring_saves(&into).unwrap();
+    assert_eq!(
+        std::fs::read(into.join("NPEB00526-AUTO/x/data")).unwrap(),
+        b"progress"
+    );
+    assert!(!into.join("NPEH00050-OTHER").exists());
+    assert_eq!(
+        std::fs::read(own.join("NPEB00526-AUTO/x/data")).unwrap(),
+        b"progress"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

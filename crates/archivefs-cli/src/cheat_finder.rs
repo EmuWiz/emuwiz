@@ -101,8 +101,8 @@ only read, and what the session saves can be kept afterwards only if you say so:
   --test-display         controller 1 is the keyboard; no devices; software rendering
 
 PlayStation 3 (--profile playstation-3-rpcs3) runs your own RPCS3 (the Flatpak) in
-a session folder of its own: a copy of your firmware and licences, no saves, the
-game only read. The picture and sound are yours unless you test:
+a session folder of its own: copies of your firmware, licences and this game's saves
+(or --fresh for none); the game and your own files are only read. The picture and sound are yours unless you test:
   --test-display         draw on the graphics card, no input devices, no sound
   --test-silent          draw nothing and make no sound
 
@@ -607,9 +607,7 @@ pub fn run(args: Vec<String>) -> Outcome {
             return Err("RPCS3 takes its firmware from your own RPCS3".into());
         }
         if standalone.keep_progress {
-            return Err(
-                "--keep-progress is not available for RPCS3: a session starts with no saves".into(),
-            );
+            return Err("--keep-progress is not available for RPCS3 yet".into());
         }
         let parent = scratch_parent(parent, default_scratch_parent)?;
         catch_stop_signals();
@@ -618,6 +616,7 @@ pub fn run(args: Vec<String>) -> Outcome {
             parent,
             &rpcs3_session::player::Rpcs3Start {
                 blind,
+                fresh: standalone.fresh,
                 test_graphics: standalone.test_display,
                 test_silent: standalone.test_silent,
                 title_id: None,

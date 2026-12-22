@@ -23,6 +23,8 @@ pub struct Rpcs3Start {
     pub test_graphics: bool,
     /// A test with nothing drawn at all.
     pub test_silent: bool,
+    /// Start without the player's saves.
+    pub fresh: bool,
     /// The game's title id, when the caller already knows it.
     pub title_id: Option<String>,
 }
@@ -150,6 +152,7 @@ pub fn start_for_player(
         ));
     }
     let exdata = config.join("dev_hdd0/home/00000001/exdata");
+    let savedata = config.join("dev_hdd0/home/00000001/savedata");
     let test = options.test_graphics || options.test_silent;
     let output = match (options.test_graphics, options.test_silent) {
         (true, _) => Output::Graphics,
@@ -174,10 +177,12 @@ pub fn start_for_player(
         Rpcs3Files {
             dev_flash,
             exdata: exdata.is_dir().then_some(exdata),
+            savedata: savedata.is_dir().then_some(savedata),
         },
         &title_id,
         output,
     );
+    let has_saves = emulator.save_choices().contains(&SaveChoice::PlayersCopies);
     let mut waits = Waits::default();
     waits.connect = START_WAIT;
     StandaloneRun::start(
@@ -186,7 +191,11 @@ pub fn start_for_player(
             profile,
             scratch_parent: parent,
             content,
-            saves: SaveChoice::Fresh,
+            saves: if options.fresh || !has_saves {
+                SaveChoice::Fresh
+            } else {
+                SaveChoice::PlayersCopies
+            },
             environment: Environment::from_process(),
             waits,
             kept_logs: default_kept_logs_dir(),

@@ -24,9 +24,9 @@
 //!   from RPCS3 says to stop the game in RPCS3 and start it again.
 //! - **A game paused in RPCS3's own window** cannot be told apart from a
 //!   running one by the debugger alone; see [`super::rpcs3_backend`].
-//! - **Saves.** A session starts from a fresh profile: the player's own
-//!   PlayStation 3 saves are neither read nor written, and progress made in
-//!   a session is not kept (see [`NO_SAVES`]).
+//! - **Saves.** The player's own saves of this game are copied in (the
+//!   originals are only read); a fresh start reads none. Progress made in a
+//!   session is not kept (see [`NO_KEEPING`]).
 
 use std::ffi::OsString;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -47,8 +47,15 @@ pub mod player;
 /// RPCS3's Flatpak application id.
 pub const APP_ID: &str = "net.rpcs3.RPCS3";
 /// Said to the player once, with every session.
-pub const NO_SAVES: &str = "This session starts with no saves: your own PlayStation 3 saves are not \
-     read or changed, and progress made here is not kept.";
+pub const NO_KEEPING: &str = "Progress made in this session is not kept: your own PlayStation 3 saves are \
+     only read (copies are used) and never changed.";
+/// Said when the session starts without the player's saves.
+pub const FRESH: &str =
+    "This session starts without your saves, and progress made in it isn't kept.";
+/// The most save folders of one game copied into a session.
+const MAX_SAVE_FOLDERS: usize = 64;
+/// The most bytes of one game's saves copied into a session.
+const MAX_SAVE_BYTES: u64 = 256 * 1024 * 1024;
 const DEBUGGER: &str = "gdb.sock";
 /// The longest a socket path may be (`sockaddr_un`).
 pub const SOCKET_PATH_MAX: usize = 107;
@@ -85,6 +92,8 @@ pub struct Rpcs3Files {
     /// The player's licence folder (`exdata`): its small `.rap` files are
     /// copied (0600) for games that need one. Never printed or reported.
     pub exdata: Option<PathBuf>,
+    /// The player's save folder (`savedata`): this game's folders are copied.
+    pub savedata: Option<PathBuf>,
 }
 
 /// How the session shows and plays the game.
@@ -118,7 +127,7 @@ impl Rpcs3Emulator {
             title_id: title_id.to_string(),
             output,
             pending: None,
-            notes: vec![FRAME_NOTE.to_string(), NO_SAVES.to_string()],
+            notes: vec![FRAME_NOTE.to_string(), NO_KEEPING.to_string()],
         }
     }
 
@@ -127,9 +136,14 @@ impl Rpcs3Emulator {
         &self.notes
     }
 
-    /// Only starting from nothing is offered (see [`NO_SAVES`]).
+    /// The player's own saves (copies), or nothing.
     pub fn save_choices(&self) -> Vec<SaveChoice> {
-        vec![SaveChoice::Fresh]
+        let mut choices = Vec::new();
+        if self.files.savedata.is_some() {
+            choices.push(SaveChoice::PlayersCopies);
+        }
+        choices.push(SaveChoice::Fresh);
+        choices
     }
 }
 
@@ -176,6 +190,27 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The bytes of the plain files below `dir`; refuses anything else.
+fn tree_bytes(dir: &Path) -> Result<u64, String> {
+    let told = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(dir).map_err(|e| told(dir, e))? {
+        let entry = entry.map_err(|e| told(dir, e))?;
+        let kind = entry.file_type().map_err(|e| told(dir, e))?;
+        if kind.is_dir() {
+            total += tree_bytes(&entry.path())?;
+        } else if kind.is_file() {
+            total += entry.metadata().map_err(|e| told(dir, e))?.len();
+        } else {
+            return Err(format!(
+                "{} is not a plain file or folder",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(total)
+}
+
 impl Rpcs3Emulator {
     /// The folder RPCS3 reads its settings from, inside scratch.
     fn config_dir(&self, app: &FlatpakApp, scratch: &Path) -> PathBuf {
@@ -200,6 +235,46 @@ impl Rpcs3Emulator {
             }
         }
         Ok(text)
+    }
+
+    /// This game's save folders (named with its title id), copied into the
+    /// session's own profile. The player's are only read.
+    fn bring_saves(&mut self, into: &Path) -> Result<(), String> {
+        let Some(savedata) = self.files.savedata.clone() else {
+            return Ok(());
+        };
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(into)
+            .map_err(|e| format!("{}: {e}", into.display()))?;
+        let mut folders = 0usize;
+        let mut bytes = 0u64;
+        for entry in std::fs::read_dir(&savedata)
+            .map_err(|e| format!("{}: {e}", savedata.display()))?
+            .flatten()
+        {
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else { continue };
+            if !text.starts_with(&self.title_id) || text.contains(['/', '\\']) {
+                continue;
+            }
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            folders += 1;
+            bytes += tree_bytes(&entry.path())?;
+            if folders > MAX_SAVE_FOLDERS || bytes > MAX_SAVE_BYTES {
+                return Err("this game's saves are larger than a session copies".into());
+            }
+            copy_tree(&entry.path(), &into.join(text))?;
+        }
+        self.notes.push(if folders == 0 {
+            "You have no saves of this game yet, so the session starts a new game.".to_string()
+        } else {
+            format!("Copies of {folders} of your saves of this game are in this session.")
+        });
+        Ok(())
     }
 
     /// The small licence files the player's RPCS3 holds, copied into the
@@ -243,8 +318,8 @@ impl StandaloneEmulator for Rpcs3Emulator {
         content: &Path,
         saves: SaveChoice,
     ) -> Result<LaunchPlan, String> {
-        if saves != SaveChoice::Fresh {
-            return Err(NO_SAVES.into());
+        if saves == SaveChoice::PlayersCopies && self.files.savedata.is_none() {
+            return Err("RPCS3 has no saves of yours to copy".into());
         }
         if !plain_title(&self.title_id) {
             return Err("the game's title id is not a plain id".into());
@@ -294,6 +369,11 @@ impl StandaloneEmulator for Rpcs3Emulator {
             .create(&exdata)
             .map_err(|e| format!("{}: {e}", exdata.display()))?;
         self.bring_licences(&exdata)?;
+        if saves == SaveChoice::PlayersCopies {
+            self.bring_saves(&config.join("dev_hdd0/home/00000001/savedata"))?;
+        } else {
+            self.notes.push(FRESH.to_string());
+        }
         let settings = self.settings(&socket)?;
         std::fs::write(config.join("config.yml"), settings)
             .map_err(|e| format!("{}: {e}", config.join("config.yml").display()))?;
