@@ -2255,7 +2255,17 @@ impl UserCheatImportPageState {
             return;
         };
         let path = candidate.provenance.original_path.clone();
-        if ui.button("Install this cheat file").clicked() {
+        // A second press while an install runs would replace its stage and
+        // hide that install's result and Undo.
+        let installing = matches!(
+            self.local_pcsx2_install,
+            LocalPcsx2InstallStage::Applying { .. }
+        );
+        if ui
+            .add_enabled(!installing, egui::Button::new("Install this cheat file"))
+            .on_disabled_hover_text("An install of a cheat file is still running.")
+            .clicked()
+        {
             self.start_local_pcsx2_install(path, &install_context.identity, profile.clone());
         }
     }
