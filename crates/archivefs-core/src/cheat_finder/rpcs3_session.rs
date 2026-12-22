@@ -97,6 +97,11 @@ pub struct Rpcs3Files {
     /// The player's RPCS3 has an update of this game installed. A session
     /// runs the game as its own files are, without that update.
     pub update_installed: bool,
+    /// RPCS3's own small `persistent_settings.dat`, which holds, among other
+    /// things, that the player already accepted its "unofficial Flatpak
+    /// build" notice. Without it a session with a window waits behind that
+    /// notice, and the game never starts. Copied (0600), never changed.
+    pub gui_state: Option<PathBuf>,
 }
 
 /// What a session may read of the game, from the real path of its program:
@@ -421,6 +426,15 @@ impl StandaloneEmulator for Rpcs3Emulator {
             self.bring_saves(&config.join("dev_hdd0/home/00000001/savedata"))?;
         } else {
             self.notes.push(FRESH.to_string());
+        }
+        if let Some(state) = &self.files.gui_state {
+            let dir = config.join("GuiConfigs");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            super::standalone::bring_copy(state, &dir, "persistent_settings.dat")?;
         }
         if self.files.update_installed {
             self.notes.push(UPDATE_NOTE.to_string());
