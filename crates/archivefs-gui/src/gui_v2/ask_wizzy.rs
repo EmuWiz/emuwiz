@@ -412,10 +412,10 @@ fn resolved_save_folders(
     let mut all = Vec::new();
     for folder in folders {
         all.push(folder.path.clone());
-        if let Ok(real) = std::fs::canonicalize(&folder.path) {
-            if real != folder.path {
-                all.push(real);
-            }
+        if let Ok(real) = std::fs::canonicalize(&folder.path)
+            && real != folder.path
+        {
+            all.push(real);
         }
     }
     all
