@@ -144,6 +144,56 @@ fn plays_here_waits_ties_and_other_emulators_write_nothing() {
     assert_eq!(PlayPick::Tie.core(), None);
 }
 
+/// The whole chain once the checks have finished: Play prefers one of two
+/// cores, the pick is that core, a write for the other core is refused and the
+/// one for Play's core passes.
+#[test]
+fn a_finished_check_lets_only_the_core_play_prefers_write() {
+    let mut preferred = pick(ProfileKind::Native, "swanstation");
+    preferred.preference = CandidatePreference::Remembered;
+    let mut other = pick(ProfileKind::Native, "pcsx_rearmed");
+    other.preference = CandidatePreference::Undetermined;
+    let input = crate::gui_v2::launch_readiness_summary::tests::plan(vec![preferred, other]);
+    let picked = PlayPick::from_input(&input).unwrap();
+    assert_eq!(picked.core(), Some("swanstation"));
+    let play = plays("native", "swanstation");
+    let mut right = cheats_for("native", "swanstation");
+    right.plays = picked.clone();
+    assert_eq!(same_as_play(&right, &play), Ok(()));
+    let mut wrong = cheats_for("native", "pcsx_rearmed");
+    wrong.plays = picked;
+    assert!(same_as_play(&wrong, &play).is_err());
+}
+
+/// Finished "no" answers are not a wait, and say where to go.
+#[test]
+fn finished_answers_that_play_cannot_start_are_not_a_wait() {
+    use crate::launch_readiness_page::{IdentityUnknownReason, LaunchReadinessInput};
+    for input in [
+        LaunchReadinessInput::IdentityConflicting,
+        LaunchReadinessInput::InspectionIncomplete,
+        LaunchReadinessInput::DiscFilesUnresolved("track 2".into()),
+        LaunchReadinessInput::IdentityUnknown(IdentityUnknownReason::NotConfirmed),
+    ] {
+        let picked = PlayPick::from_input(&input).unwrap();
+        assert!(matches!(picked, PlayPick::CannotStart(_)), "{picked:?}");
+    }
+    // Every candidate blocked (a missing BIOS): not a tie either.
+    let mut blocked = pick(ProfileKind::Native, "swanstation");
+    blocked.readiness = LaunchReadiness::Blocked;
+    let picked = PlayPick::from_input(&crate::gui_v2::launch_readiness_summary::tests::plan(vec![
+        blocked,
+    ]))
+    .unwrap();
+    let mut target = cheats_for("native", "swanstation");
+    target.plays = picked;
+    let why = plays_here(&target).unwrap_err();
+    assert!(
+        why.contains("Play page") && why.contains("Nothing was changed"),
+        "{why}"
+    );
+}
+
 fn standalone() -> LaunchCandidate {
     let mut c = pick(ProfileKind::Native, "swanstation");
     c.target = LaunchTarget::Standalone {

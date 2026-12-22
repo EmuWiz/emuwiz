@@ -162,6 +162,49 @@ fn the_cheats_page_selects_its_game_and_waits_for_play() {
     assert_eq!(workflows.selected.as_deref(), Some(second.as_path()));
 }
 
+/// The same route, a loose ROM and one RetroArch with two cores where Play
+/// prefers one: once the checks have finished the pick is that core, and the
+/// other core is refused.
+#[test]
+fn the_cheats_page_takes_the_core_play_prefers() {
+    use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};
+    use archivefs_core::launch::{
+        CandidatePreference, FirmwareReadiness, LaunchReadiness, LaunchTarget,
+    };
+    let candidate = |core: &str, preference| {
+        let mut c = crate::gui_v2::launch_readiness_summary::tests::candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![],
+            preference,
+            Some("/roms/first.chd"),
+        );
+        c.target = LaunchTarget::RetroArchCore {
+            profile: ProfileRef {
+                profile_kind: ProfileKind::Native,
+                scope: ProfileScope::User,
+            },
+            core_stem: core.into(),
+            platform_id: "PSX",
+        };
+        c
+    };
+    let root = tempfile::tempdir().unwrap();
+    let first = game_file(&root, "first.chd");
+    let context = egui::Context::default();
+    let mut workflows = fresh(&context);
+    workflows.shown_input_for_test =
+        Some(crate::gui_v2::launch_readiness_summary::tests::plan(vec![
+            candidate("swanstation", CandidatePreference::Remembered),
+            candidate("pcsx_rearmed", CandidatePreference::Undetermined),
+        ]));
+    let game = Game::from_archive(row(&first, "PlayStation"));
+    frame(&context, &mut workflows, &game);
+    let pick = workflows.app.cheat_play_pick(&first);
+    assert_eq!(pick.core(), Some("swanstation"), "{pick:?}");
+}
+
 #[test]
 fn fresh_session_follows_another_game_an_emulator_choice_and_a_system_change() {
     let root = tempfile::tempdir().unwrap();

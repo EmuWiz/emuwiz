@@ -3742,6 +3742,10 @@ impl NativeWorkflows {
         let shown = self.readiness_for_cheats(ui.ctx(), game);
         self.app
             .take_play_pick(&game.archive.absolute_path, Some(&*shown));
+        if let Some(why) = self.readiness_error() {
+            self.app
+                .note_play_check_failed(&game.archive.absolute_path, &why);
+        }
         self.app
             .open_catalogued_cheats_workspace(ui.ctx(), &game.archive);
         // Same stale-target refresh as Classic's reconcile step.
@@ -5341,6 +5345,11 @@ impl NativeWorkflows {
         game: &crate::gui_v2::library::Game,
     ) -> std::rc::Rc<launch_readiness_page::LaunchReadinessInput> {
         let path = game.archive.absolute_path.as_path();
+        // The planner gets this game's own library row and identity, as every
+        // other page that reads the readiness does: never the previous game's.
+        self.note_catalogue_row(&game.archive);
+        self.note_verified_system(game, game.dat_exact.is_some());
+        self.catalogue_identity_report = game.archive.identity_report.clone();
         self.selected_game = Some(game.archive.id);
         self.select(path);
         if self.source_check.borrow_mut().open(path, Some(context)) {

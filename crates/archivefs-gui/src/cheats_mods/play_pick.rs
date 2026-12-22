@@ -25,6 +25,10 @@ pub(crate) enum PlayPick {
     /// Play's plan is there, but no single way of starting the game stands
     /// out (two copies or cores that fit equally well).
     Tie,
+    /// A finished answer: Play cannot start this game yet (the game is not
+    /// identified, a BIOS or setup is missing, its file could not be read).
+    /// Not a wait: it says why, and where the game's own Play page is.
+    CannotStart(String),
     /// Play starts the game in an emulator other than RetroArch.
     OtherEmulator,
     /// Play starts the game in this RetroArch copy and core.
@@ -39,6 +43,7 @@ impl PartialEq for PlayPick {
             (Self::NotChecked, Self::NotChecked)
             | (Self::Tie, Self::Tie)
             | (Self::OtherEmulator, Self::OtherEmulator) => true,
+            (Self::CannotStart(a), Self::CannotStart(b)) => a == b,
             (Self::RetroArch(a), Self::RetroArch(b)) => a.target == b.target,
             _ => false,
         }
@@ -50,6 +55,7 @@ const NOT_CHECKED: &str = "EmuWiz has not finished checking which RetroArch and 
      this game in, so nothing was changed. Wait a moment, then try again.";
 const TIE: &str = "EmuWiz cannot tell which RetroArch and core Play starts for this game, so \
      nothing was changed. Open Emulators or this game's Play page, choose one, then try again.";
+const CANNOT_START: &str = "Play cannot start this game yet";
 const OTHER_EMULATOR: &str = "Play starts this game in another emulator, not RetroArch, so these \
      cheats would do nothing. Nothing was changed.";
 
@@ -66,18 +72,47 @@ impl PlayPick {
         }
     }
 
+    /// A finished answer that Play cannot start the game yet, with the reason.
+    pub(crate) fn cannot_start(reason: &str) -> Self {
+        Self::CannotStart(format!(
+            "{reason} Open this game's Play page to put that right."
+        ))
+    }
+
     /// The pick a launch input stands for; `None` while it says nothing yet
-    /// (the game's evidence or RetroArch's scan is not in).
+    /// (the game's evidence or RetroArch's scan is still loading). Answers
+    /// that are finished, even when they are "no", are never `None`.
     pub(crate) fn from_input(input: &launch_readiness_page::LaunchReadinessInput) -> Option<Self> {
+        use launch_readiness_page::LaunchReadinessInput as Input;
         match input {
-            launch_readiness_page::LaunchReadinessInput::Plan {
-                plan,
-                retroarch_scanned: true,
+            Input::EvidenceNotLoaded | Input::RetroArchNotScanned => None,
+            Input::Plan {
+                retroarch_scanned: false,
                 ..
-            } => Some(Self::of(
-                crate::gui_v2::launch_readiness_summary::selected_candidate(plan),
+            } => None,
+            Input::Plan { plan, .. } => {
+                let usable = plan.candidates.iter().any(|candidate| {
+                    candidate.readiness != archivefs_core::launch::LaunchReadiness::Blocked
+                        && candidate.blockers.is_empty()
+                });
+                if !usable {
+                    return Some(Self::cannot_start(
+                        "Every way of starting this game is blocked (for example a BIOS or \
+                         a core is missing).",
+                    ));
+                }
+                Some(Self::of(
+                    crate::gui_v2::launch_readiness_summary::selected_candidate(plan),
+                ))
+            }
+            Input::IdentityUnknown(_)
+            | Input::IdentityConflicting
+            | Input::DiscFilesUnresolved(_)
+            | Input::InspectionIncomplete => Some(Self::cannot_start(
+                "EmuWiz has not been able to identify this game or read its file.",
             )),
-            _ => None,
+            // Other emulators' own snapshots: never a RetroArch core.
+            _ => Some(Self::OtherEmulator),
         }
     }
 
@@ -119,6 +154,7 @@ pub(crate) fn plays_here(target: &Target) -> Result<(), String> {
     match &target.plays {
         PlayPick::RetroArch(candidate) => same_as_play(target, &installation_for_play(candidate)),
         PlayPick::NotChecked => Err(NOT_CHECKED.into()),
+        PlayPick::CannotStart(why) => Err(format!("{CANNOT_START}: {why} Nothing was changed.")),
         PlayPick::Tie => Err(TIE.into()),
         PlayPick::OtherEmulator => Err(OTHER_EMULATOR.into()),
     }
@@ -211,6 +247,16 @@ impl ArchiveFsApp {
         };
         if let Some(pick) = PlayPick::from_input(input) {
             self.cheat_play_pick = Some((archive.to_path_buf(), pick));
+        }
+    }
+
+    /// The game's own check failed: a finished "no", not a wait.
+    pub(crate) fn note_play_check_failed(&mut self, archive: &Path, why: &str) {
+        if self.archive_context.focused.as_deref() == Some(archive) {
+            self.cheat_play_pick = Some((
+                archive.to_path_buf(),
+                PlayPick::cannot_start(&format!("Its check failed ({why}).")),
+            ));
         }
     }
 
