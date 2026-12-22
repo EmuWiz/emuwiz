@@ -81,6 +81,10 @@ pub(super) struct SavesStatesState {
 }
 
 /// What an empty tab says: the kind of record it lists, in plain words.
+/// The card line for a save the player confirmed: their statement, not
+/// something EmuWiz observed.
+pub(super) const ADOPTED_CARD_LINE: &str = "You confirmed this save belongs to this game. That is your confirmation, not something EmuWiz observed.";
+
 fn none_found_title(filter: Filter) -> &'static str {
     match filter {
         Filter::All => "Nothing found yet",
@@ -1783,7 +1787,16 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                         .color(crate::ui::theme::blue::SECONDARY_TEXT),
                 );
                 ui.label(egui::RichText::new(kind.description()).size(page_kit::BODY));
-                if row.game.is_none() && matches!(kind, SaveKind::GameSave | SaveKind::SaveState) {
+                // A save the player confirmed is theirs to vouch for: its card
+                // says so (below) instead of "Not matched" (real run 2026-12-22).
+                let confirmed_by_player = record
+                    .sram_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.adopted.is_some());
+                if row.game.is_none()
+                    && !confirmed_by_player
+                    && matches!(kind, SaveKind::GameSave | SaveKind::SaveState)
+                {
                     ui.colored_label(
                         theme::warning(ui),
                         "Not matched to a game yet. EmuWiz never guesses from a file name.",
@@ -1794,9 +1807,7 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 }
                 if let Some(origin) = record.sram_origin.as_ref() {
                     let (label, good) = match origin.state {
-                        _ if origin.adopted.is_some() => {
-                            ("You confirmed this save belongs to its game", true)
-                        }
+                        _ if origin.adopted.is_some() => (ADOPTED_CARD_LINE, true),
                         archivefs_core::sram_provenance::OriginState::Associated => {
                             ("EmuWiz watched this game write it", true)
                         }

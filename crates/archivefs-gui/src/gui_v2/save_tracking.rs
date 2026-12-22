@@ -43,7 +43,7 @@ pub(super) fn run(job: Job) -> Result<String, String> {
             archivefs_core::sram_provenance::adopt_existing_save(&session, &save).map(|done| {
                 format!(
                     "{} is tracked from now on. It was backed up first (backup {}). Its earlier history was not observed.",
-                    done.save.display(),
+                    shown_name(&done.save),
                     done.backup_snapshot
                 )
             })
@@ -59,6 +59,14 @@ pub(super) fn run(job: Job) -> Result<String, String> {
             "Your confirmation was taken back. The save and its backup were not changed.".into()
         }),
     }
+}
+
+/// The save's file name, as a person reads it; the full path is on hover.
+fn shown_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// The same join as a save's origin: the game's own verified content
@@ -101,8 +109,9 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, game: Option<&Game>) {
         ui.push_id(("track-save", &offer.session, &offer.save), |ui| {
             ui.strong(format!(
                 "Save EmuWiz is not tracking: {}",
-                offer.save.display()
-            ));
+                shown_name(&offer.save)
+            ))
+            .on_hover_text(offer.save.display().to_string());
             ui.label(OFFER);
             let key = (offer.session.clone(), offer.save.clone());
             if confirming.as_ref() == Some(&key) {
@@ -131,7 +140,8 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, game: Option<&Game>) {
     }
     for save in &adopted {
         ui.push_id(("tracked-save", &save.id), |ui| {
-            ui.strong(save.save.display().to_string());
+            ui.strong(shown_name(&save.save))
+                .on_hover_text(save.save.display().to_string());
             ui.label(format!(
                 "{CONFIRMED} Confirmed {}.",
                 super::history_view::format_time(u64::try_from(save.confirmed_at).unwrap_or(0))
@@ -159,5 +169,28 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App, game: Option<&Game>) {
         state.confirming = None;
         state.message = None;
         app.start_save_tracking(job);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Real run 2026-12-22: the tracking text showed the whole folder path.
+    #[test]
+    fn a_tracked_save_is_named_by_its_file_not_its_whole_path() {
+        let save = std::path::Path::new("/home/someone/.config/retroarch/saves/Gambatte/Zelda.srm");
+        assert_eq!(shown_name(save), "Zelda.srm");
+        assert_eq!(shown_name(std::path::Path::new("/")), "/");
+    }
+
+    /// The card line for a save the player confirmed names it as their
+    /// confirmation, never as EmuWiz's proof.
+    #[test]
+    fn a_confirmed_save_card_says_it_is_the_players_confirmation() {
+        let line = super::super::saves_states::ADOPTED_CARD_LINE;
+        assert!(line.contains("You confirmed"));
+        assert!(line.contains("not something EmuWiz observed"));
+        assert!(!line.contains("Not matched"));
     }
 }
