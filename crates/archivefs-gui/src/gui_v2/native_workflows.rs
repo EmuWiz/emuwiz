@@ -6400,8 +6400,8 @@ mod tests {
 #[cfg(test)]
 mod lifecycle_setup_journey_tests {
     use super::{
-        lifecycle_choice_is_launchable, lifecycle_setup_installations, lifecycle_setup_view,
-        lifecycle_use_button,
+        lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_setup_installations,
+        lifecycle_setup_view, lifecycle_use_button,
     };
     use crate::emulator_install_choice::Choice;
     use archivefs_core::emulator_inventory::{InstallationType, VersionConfidence, VersionSource};
@@ -6536,6 +6536,65 @@ mod lifecycle_setup_journey_tests {
             });
         });
         crate::transaction_outcome::test_support::rendered_text(&output)
+    }
+
+    /// Before anything is chosen, Emulator Setup says beside each Flatpak
+    /// EmuWiz can't start yet what Play can do with it, from the same core
+    /// table Play's refusal reads; its button stays enabled. A Flatpak Play
+    /// starts, and every native copy, get no note.
+    #[test]
+    fn a_flatpak_emuwiz_cannot_start_yet_is_named_before_it_is_chosen() {
+        const NOT_YET: &str = "EmuWiz can't start this version yet";
+        const FLOPPY: &str =
+            "EmuWiz can start this version for floppy games, not yet for WHDLoad games";
+        for (emulator_id, app_id, start) in
+            archivefs_core::emulator_install_choice::FLATPAK_NOT_STARTABLE
+        {
+            let expected = match start {
+                archivefs_core::emulator_install_choice::FlatpakStart::NotYet => NOT_YET,
+                archivefs_core::emulator_install_choice::FlatpakStart::FloppyGamesOnly => FLOPPY,
+            };
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let unchosen = BTreeMap::new();
+            let view = lifecycle_setup_view(&projections, &unchosen);
+            let notes: Vec<_> = view[0]
+                .installations
+                .iter()
+                .map(|installation| {
+                    lifecycle_flatpak_note(emulator_id, &installation.exact_binding)
+                })
+                .collect();
+            assert_eq!(notes, vec![None, Some(expected)], "{emulator_id}");
+            // Both stay choosable: the player may still choose the Flatpak.
+            assert_eq!(
+                decisions(&view),
+                vec![(false, Some(true)), (false, Some(true))],
+                "{emulator_id}"
+            );
+            let text = render(&projections, &unchosen);
+            assert_eq!(text.matches(expected).count(), 1, "{emulator_id}\n{text}");
+            assert_eq!(text.matches(USE_BUTTON).count(), 2, "{emulator_id}\n{text}");
+        }
+        assert_eq!(
+            ["Flycast", "mGBA", "RMG"]
+                .iter()
+                .filter(|id| {
+                    archivefs_core::emulator_install_choice::FLATPAK_NOT_STARTABLE
+                        .iter()
+                        .any(|(listed, _, start)| {
+                            listed == *id
+                                && *start
+                                    == archivefs_core::emulator_install_choice::FlatpakStart::NotYet
+                        })
+                })
+                .count(),
+            3
+        );
+        for (emulator_id, app_id) in ASSESSED {
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let text = render(&projections, &BTreeMap::new());
+            assert!(!text.contains(NOT_YET), "{emulator_id}\n{text}");
+        }
     }
 
     #[test]
@@ -6691,6 +6750,24 @@ fn lifecycle_setup_view(
     view
 }
 
+/// Beside a Flatpak EmuWiz can't start yet (core's one table, which Play's
+/// refusal also reads): what Play can and cannot do with it.
+fn lifecycle_flatpak_note(
+    emulator_id: &str,
+    binding: &archivefs_core::emulator_lifecycle::ExactBinding,
+) -> Option<&'static str> {
+    use archivefs_core::emulator_install_choice::{FlatpakStart, flatpak_start};
+    let archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id } = binding else {
+        return None;
+    };
+    Some(match flatpak_start(emulator_id, app_id)? {
+        FlatpakStart::NotYet => "EmuWiz can't start this version yet",
+        FlatpakStart::FloppyGamesOnly => {
+            "EmuWiz can start this version for floppy games, not yet for WHDLoad games"
+        }
+    })
+}
+
 /// The "Use this installation" button for one installation: `None` for the
 /// selected installation (no button), otherwise whether it is enabled.
 fn lifecycle_use_button(
@@ -6795,6 +6872,13 @@ fn lifecycle_setup_installations(
                             .unwrap_or("Latest version unknown")
                     ));
                     ui.label(installation.launch_support.label());
+                    // Said before the choice is saved; the button stays, so
+                    // the player may still choose it.
+                    if let Some(note) =
+                        lifecycle_flatpak_note(&projection.emulator_id, &installation.exact_binding)
+                    {
+                        ui.colored_label(egui::Color32::from_rgb(235, 178, 76), note);
+                    }
                     if projection.emulator_id == "xemu" {
                         ui.label(xemu_drive_note(&installation.exact_binding));
                     }

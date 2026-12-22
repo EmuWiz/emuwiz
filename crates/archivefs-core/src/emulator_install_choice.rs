@@ -264,6 +264,59 @@ pub const PROGRAM_CHOICE_EMULATORS: &[&str] = &[
     "SameBoy", "Snes9x", "Stella", "VICE", "Vita3K",
 ];
 
+/// How far EmuWiz can start one emulator's Flatpak yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlatpakStart {
+    /// Play cannot start this Flatpak for any game yet.
+    NotYet,
+    /// Play starts it for floppy (ADF) games, not yet for WHDLoad games.
+    FloppyGamesOnly,
+}
+
+/// The one table of program-only emulators whose Flatpak Emulator Setup can
+/// show and choose but Play cannot (fully) start yet: `(emulator id,
+/// Flatpak id, how far)`. Play's refusal, its "Use … instead" offer and
+/// Emulator Setup's note beside each such Flatpak all read it, so they
+/// cannot disagree. A saved Flatpak choice for one of these keeps no
+/// program from its finder (Amiberry's floppy route starts the Flatpak by
+/// itself).
+pub const FLATPAK_NOT_STARTABLE: [(&str, &str, FlatpakStart); 4] = [
+    (
+        "Amiberry",
+        "com.blitterstudio.amiberry",
+        FlatpakStart::FloppyGamesOnly,
+    ),
+    ("Flycast", "org.flycast.Flycast", FlatpakStart::NotYet),
+    ("mGBA", "io.mgba.mGBA", FlatpakStart::NotYet),
+    ("RMG", "com.github.Rosalie241.RMG", FlatpakStart::NotYet),
+];
+
+/// How far EmuWiz can start `emulator_id`'s Flatpak `app_id`: `None` when it
+/// is not in [`FLATPAK_NOT_STARTABLE`] (Play starts it, or it is not known).
+#[must_use]
+pub fn flatpak_start(emulator_id: &str, app_id: &str) -> Option<FlatpakStart> {
+    FLATPAK_NOT_STARTABLE
+        .iter()
+        .find(|(id, flatpak, _)| id.eq_ignore_ascii_case(emulator_id) && *flatpak == app_id)
+        .map(|(_, _, start)| *start)
+}
+
+/// Whether `emulator_id`'s saved choice is a Flatpak its pages and finders
+/// cannot use yet ([`FLATPAK_NOT_STARTABLE`]).
+#[must_use]
+pub fn chosen_flatpak_not_usable(emulator_id: &str) -> bool {
+    matches!(
+        get(emulator_id),
+        Some(Choice::Flatpak { app_id }) if flatpak_start(emulator_id, &app_id).is_some()
+    )
+}
+
+fn flatpak_not_startable(emulator_id: &str) -> bool {
+    FLATPAK_NOT_STARTABLE
+        .iter()
+        .any(|(id, _, _)| id.eq_ignore_ascii_case(emulator_id))
+}
+
 /// Keeps only the program the player chose for this emulator. With no
 /// choice saved every item is returned and the adapter's own selection rules
 /// apply. A saved choice that is not among `items` (the program was removed,
@@ -287,24 +340,6 @@ pub fn prefer_chosen<T>(emulator_id: &str, items: Vec<T>, path_of: impl Fn(&T) -
                 && crate::launch::installation_known::flatpak_program_matches(path_of(item), app_id)
         }
     })
-}
-
-/// Program-only emulators whose Flatpak Emulator Setup can show and choose,
-/// but whose Play routes cannot start that Flatpak with its own settings yet
-/// (Amiberry's floppy route can; its WHDLoad route cannot). A saved Flatpak
-/// choice for one of these keeps no program: Play refuses, says so, and
-/// offers the other installed copy instead. `(emulator id, Flatpak id)`.
-pub const FLATPAK_NOT_STARTABLE: [(&str, &str); 4] = [
-    ("Amiberry", "com.blitterstudio.amiberry"),
-    ("Flycast", "org.flycast.Flycast"),
-    ("mGBA", "io.mgba.mGBA"),
-    ("RMG", "com.github.Rosalie241.RMG"),
-];
-
-fn flatpak_not_startable(emulator_id: &str) -> bool {
-    FLATPAK_NOT_STARTABLE
-        .iter()
-        .any(|(id, _)| id.eq_ignore_ascii_case(emulator_id))
 }
 
 /// Whether a route that starts `emulator_id`'s Flatpak `app_id` by itself
@@ -337,9 +372,9 @@ pub fn other_programs(emulator_id: &str) -> Vec<PathBuf> {
         MgbaProfileDiscoveryRoots, RmgProfileDiscoveryRoots, discover_amiga_profiles,
         discover_flycast_profiles, discover_mgba_profiles, discover_rmg_profiles,
     };
-    let Some((_, app_id)) = FLATPAK_NOT_STARTABLE
+    let Some((_, app_id, _)) = FLATPAK_NOT_STARTABLE
         .iter()
-        .find(|(id, _)| id.eq_ignore_ascii_case(emulator_id))
+        .find(|(id, _, _)| id.eq_ignore_ascii_case(emulator_id))
     else {
         return Vec::new();
     };
@@ -865,7 +900,7 @@ mod tests {
             path_dirs: Vec::new(),
         };
         let known = [&AMIBERRY, &FLYCAST, &MGBA, &RMG];
-        for ((id, app_id), def) in FLATPAK_NOT_STARTABLE.iter().zip(known) {
+        for ((id, app_id, _), def) in FLATPAK_NOT_STARTABLE.iter().zip(known) {
             assert_eq!(def.id, *id);
             assert_eq!(def.flatpak_ids, [*app_id], "{id}");
             assert!(PROGRAM_CHOICE_EMULATORS.contains(id), "{id}");

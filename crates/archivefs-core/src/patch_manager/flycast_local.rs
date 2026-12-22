@@ -1327,6 +1327,54 @@ mod tests {
             image
         );
     }
+    /// Flycast's pages (cheats, BIOS guidance and Play all take the profile
+    /// Play binds) never use the native Flycast folder for a chosen Flatpak:
+    /// no profile binds until another copy is chosen.
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_flatpak_never_binds_the_native_flycast_folder() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        let t = TempDir::new().unwrap();
+        let r = roots(&t);
+        let dir = r.home.join("Applications/Flycast");
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("flycast-x86_64-2.7.AppImage");
+        let mut bytes = b"\x7fELF\x02\x01\x01\x00AI\x02".to_vec();
+        bytes.resize(64, 0);
+        fs::write(&image, &bytes).unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        write(&r.xdg_config_home.join("flycast"), "[config]\n");
+        set_in_memory_for_test(
+            "Flycast",
+            Some(Choice::Flatpak {
+                app_id: "org.flycast.Flycast".into(),
+            }),
+        );
+        let flatpak = discover_flycast_profiles(&r);
+        set_in_memory_for_test("Flycast", None);
+        let unchosen = discover_flycast_profiles(&r);
+        assert!(
+            flatpak
+                .profiles
+                .iter()
+                .all(|profile| resolve_flycast_native_launch_binding(profile).is_err()),
+            "{:?}",
+            flatpak.profiles
+        );
+        let native = unchosen
+            .profiles
+            .iter()
+            .find(|p| p.installation_type == FlycastInstallationType::Native)
+            .unwrap();
+        assert_eq!(
+            resolve_flycast_native_launch_binding(native)
+                .unwrap()
+                .executable,
+            image
+        );
+    }
     fn write(root: &Path, text: &str) {
         fs::create_dir_all(root).unwrap();
         fs::write(root.join("emu.cfg"), text).unwrap()
