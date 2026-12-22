@@ -141,7 +141,7 @@ fn what_the_row_says_is_what_confirming_changes_including_subfolders() {
     lib.game("Disks/b.d64", None);
     lib.game("Disks/More/c.d64", None);
     lib.game("Disks/More/d.d64", Some((d64(), GUESS_SOURCE)));
-    lib.game("Disks/More/e.d64", Some((d64(), "header_identity")));
+    lib.game("Disks/More/e.d64", Some(("nes", "header_identity")));
     let folder = lib.root.join("Disks");
     let effect = confirm_effect(&lib.db, &lib.store, &folder, d64()).unwrap();
     assert_eq!(effect.here, 2);
@@ -169,7 +169,9 @@ fn a_game_identified_since_the_list_was_drawn_is_left_alone_and_counted() {
     lib.game("Disks/a.d64", None);
     lib.game("Disks/b.d64", None);
     let a = id_of(&lib, "Disks/a.d64");
-    lib.db.assign_platform(a, Some("nes"), "header_identity").unwrap();
+    lib.db
+        .assign_platform(a, Some("nes"), "header_identity")
+        .unwrap();
     let paths = vec![lib.root.join("Disks/a.d64"), lib.root.join("Disks/b.d64")];
     let done = choose_system(&mut lib.db, &paths, d64()).unwrap();
     assert_eq!((done.set, done.skipped), (1, 1));
