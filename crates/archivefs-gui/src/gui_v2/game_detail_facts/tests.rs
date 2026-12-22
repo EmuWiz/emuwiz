@@ -446,7 +446,10 @@ fn the_emulator_row_only_names_what_the_launch_check_chose() {
         "Emulator",
     );
     assert_eq!(row.value, "DuckStation");
-    assert!(row.note.unwrap().starts_with("Flatpak"));
+    assert_eq!(
+        row.note.as_deref(),
+        Some("DuckStation (Flatpak) · chosen automatically")
+    );
 
     let mut stale = chosen.clone();
     stale.freshness = ReadinessFreshness::Stale;
