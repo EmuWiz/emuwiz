@@ -2277,7 +2277,15 @@ fn apply_pcsx2_setting(settings: &mut Pcsx2Settings, section: &str, key: &str, v
             settings.audio_backend = value_or_none(value)
         }
         ("EmuCore/GS", "LoadTextureReplacements") => settings.texture_replacement_enabled = boolean,
-        _ if settings.unknown.len() < MAX_RETAINED_UNKNOWN_SETTINGS => {
+        // The few settings a decision is made on are kept whatever else the
+        // file holds, so a large file cannot hide them.
+        _ if (section.eq_ignore_ascii_case("Folders")
+            && ["Bios", "MemoryCards", "Savestates"]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name)))
+            || (section.eq_ignore_ascii_case("Filenames") && key.eq_ignore_ascii_case("BIOS"))
+            || settings.unknown.len() < MAX_RETAINED_UNKNOWN_SETTINGS =>
+        {
             settings
                 .unknown
                 .insert(format!("{section}/{key}"), value.to_string());

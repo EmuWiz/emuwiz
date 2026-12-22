@@ -9,6 +9,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::flatpak_access::access_from_entries;
 use super::*;
 use crate::dat::firmware_evidence::FirmwareSystem;
 use crate::dat::model::DatEcosystem;
@@ -951,21 +952,203 @@ fn a_bios_folder_that_does_not_answer_gives_up_instead_of_waiting() {
     ));
 }
 
+fn selected(profile: &Pcsx2Profile, evidence: &[FirmwareIdentityRecord]) -> Pcsx2BiosSelection {
+    pcsx2_profile_bios_selection(profile, evidence)
+}
+
 #[test]
-fn a_sandbox_is_given_the_bios_folder_and_the_folders_its_links_lead_to() {
+fn a_sandbox_is_given_only_the_selected_bios_file_and_what_it_leads_to() {
     let root = fixture_root("grants");
     let profile_root = root.join("cfg");
     let folder = root.join("bios/ps2");
     fs::create_dir_all(&folder).unwrap();
     write_bios(&root.join("bios"), "real.bin", BIOS_BYTES);
     symlink("../real.bin", folder.join("a.bin")).unwrap();
+    // Unrelated links: one into a private folder, one that goes nowhere.
+    fs::create_dir_all(root.join("private")).unwrap();
+    fs::write(root.join("private/secret"), b"x").unwrap();
+    symlink(root.join("private/secret"), folder.join("b.bin")).unwrap();
+    symlink("nowhere", folder.join("c.bin")).unwrap();
     write_ini(
         &profile_root,
-        &format!("[Folders]\nBios = {}\n", folder.display()),
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = a.bin\n",
+            folder.display()
+        ),
     );
-    let grants = pcsx2_bios_read_grants(&profile_at(&profile_root));
-    let want = |p: &std::path::Path| fs::canonicalize(p).unwrap();
-    assert!(grants.contains(&want(&folder)), "{grants:?}");
-    assert!(grants.contains(&want(&root.join("bios"))), "{grants:?}");
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    let grants = pcsx2_bios_read_grants(&profile, &selection, None).expect("grants");
+    let real = |p: &std::path::Path| fs::canonicalize(p).unwrap();
+    assert_eq!(
+        grants,
+        vec![
+            real(&folder).join("a.bin"),
+            real(&root.join("bios/real.bin"))
+        ],
+        "the path PCSX2 opens, and the real file: nothing else"
+    );
+    assert!(
+        grants.iter().all(|g| !g.starts_with(root.join("private"))),
+        "an unrelated link grants nothing"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn nothing_is_granted_inside_the_apps_own_folder() {
+    let root = fixture_root("grants-own");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&profile_root.join("bios"), "own.bin", BIOS_BYTES);
+    write_ini(&profile_root, "[Filenames]\nBIOS = own.bin\n");
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    let grants =
+        pcsx2_bios_read_grants(&profile, &selection, Some("net.pcsx2.PCSX2")).expect("grants");
+    assert!(grants.is_empty(), "{grants:?}");
+    assert!(pcsx2_bios_read_only_note(&profile, &selection).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_custom_folder_without_write_access_says_so_in_one_line() {
+    let root = fixture_root("grants-note");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let folder = root.join("shared-bios");
+    write_bios(&folder, "x.bin", BIOS_BYTES);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    let note = pcsx2_bios_read_only_note(&profile, &selection).expect("a note");
+    assert!(note.contains("cannot save console settings"), "{note}");
+    assert!(!note.contains('\n'));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_backslash_in_the_bios_path_refuses_the_grant_with_the_reason() {
+    let root = fixture_root("grants-backslash");
+    let profile_root = root.join("cfg");
+    let folder = root.join("bios");
+    write_bios(&folder, "a\\b.bin", BIOS_BYTES);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = a\\b.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    let error = pcsx2_bios_read_grants(&profile, &selection, None).unwrap_err();
+    assert!(error.contains("backslash"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn what_the_sandbox_already_has_is_never_lowered() {
+    let entries = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    let path = std::path::Path::new("/mnt/usbdrive/bios/ps2/a.bin");
+    let home = std::path::Path::new("/home/someone");
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/local", "/mnt/games:rw"]), path, Some(home)),
+        FlatpakAccess::None
+    );
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/usbdrive"]), path, Some(home)),
+        FlatpakAccess::ReadWrite
+    );
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/usbdrive/bios:ro"]), path, Some(home)),
+        FlatpakAccess::ReadOnly
+    );
+    assert_eq!(
+        access_from_entries(&entries(&["host"]), path, Some(home)),
+        FlatpakAccess::ReadWrite
+    );
+    assert_eq!(
+        access_from_entries(
+            &entries(&["/mnt/usbdrive", "!/mnt/usbdrive/bios"]),
+            path,
+            Some(home)
+        ),
+        FlatpakAccess::None
+    );
+    assert_eq!(
+        access_from_entries(
+            &entries(&["home"]),
+            std::path::Path::new("/home/someone/x"),
+            Some(home)
+        ),
+        FlatpakAccess::ReadWrite
+    );
+    assert_eq!(
+        flatpak_app_id_of(std::path::Path::new(
+            "/home/u/.var/app/net.pcsx2.PCSX2/config/PCSX2"
+        ))
+        .as_deref(),
+        Some("net.pcsx2.PCSX2")
+    );
+}
+
+#[test]
+fn a_file_and_a_link_to_it_are_one_bios_not_two() {
+    let root = fixture_root("one-bios");
+    let profile_root = root.join("cfg");
+    let folder = root.join("bios");
+    let bytes = big_bios(7);
+    write_bios(&folder, "real.bin", &bytes);
+    symlink("real.bin", folder.join("alias.bin")).unwrap();
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let evidence = vec![record_for("synthetic", &bytes)];
+    let selection = selected(&profile_at(&profile_root), &evidence);
+    assert_eq!(
+        selection.finding(),
+        Pcsx2BiosFinding::VerifiedThroughFallback
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_bios_folder_is_found_in_a_settings_file_with_hundreds_of_other_keys() {
+    let root = fixture_root("big-ini");
+    let profile_root = root.join("cfg");
+    let mut text = String::from("[Other]\n");
+    for index in 0..400 {
+        text.push_str(&format!("Key{index} = {index}\n"));
+    }
+    text.push_str("[Folders]\nBios = /somewhere/else/bios\n[Filenames]\nBIOS = x.bin\n");
+    write_ini(&profile_root, &text);
+    let profile = profile_at(&profile_root);
+    let config = inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
+    assert_eq!(
+        pcsx2_bios_folder(&profile.configuration_path, &config),
+        PathBuf::from("/somewhere/else/bios")
+    );
+    assert_eq!(configured_bios_filename(&config), Some("x.bin"));
     fs::remove_dir_all(root).unwrap();
 }

@@ -92,6 +92,10 @@ const MAX_WATCHED_ENTRIES: usize = 256;
 /// is older than this, its answers fall back to [`FIRMWARE_ANSWER_RECHECK`].
 const UNSETTLED_FILE_AGE: Duration = Duration::from_secs(2);
 
+/// The least time between two looks at the watched files. Every look is made
+/// on a thread of its own, never on the interface thread.
+const STAMP_INTERVAL: Duration = Duration::from_millis(250);
+
 /// What identifies one file's current content without reading it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
@@ -234,6 +238,8 @@ struct Entry<T> {
     /// The watched files as they were just before the answers were computed.
     stamp: Option<Vec<Watched>>,
     verified: Instant,
+    /// When the files were last looked at (on the worker thread).
+    checked: Instant,
     /// Recheck was pressed: verify again whatever the files look like.
     due: bool,
 }
@@ -255,6 +261,10 @@ struct Shared<T> {
     computed: u64,
     /// The time of day, for judging how recently a file was changed.
     wall_clock: fn() -> SystemTime,
+    /// The least time between two looks at the watched files.
+    stamp_interval: Duration,
+    /// Held answers that were verified again (not first answers).
+    refreshes: u64,
 }
 
 /// Per-profile firmware answers for the launch planner. See the module text.
@@ -274,6 +284,8 @@ impl<T> Default for FirmwareAnswerCache<T> {
                 wake: None,
                 computed: 0,
                 wall_clock: SystemTime::now,
+                stamp_interval: STAMP_INTERVAL,
+                refreshes: 0,
             })),
         }
     }
@@ -345,45 +357,41 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
     /// read from. `job()` is called only when answers have to be computed and
     /// returns the work, owning everything it needs, so that it can run on
     /// another thread: `work(index)` is that profile's answer.
-    pub(crate) fn answers<I, J>(
+    ///
+    /// Nothing is looked at on the asking thread for [`FirmwareUse::Shown`]
+    /// or [`FirmwareUse::Launch`]: not the watched files, not their folders,
+    /// not the settings that name them (`watched` runs on the worker too).
+    /// When there is nothing to show yet the result is empty: the answers are
+    /// being checked, and the interface is woken when they arrive.
+    pub(crate) fn answers<I, J, W>(
         &self,
         usage: FirmwareUse,
         inputs: &I,
         now: Instant,
-        watched: impl Fn(usize) -> Vec<PathBuf>,
+        watched: W,
         job: impl FnOnce() -> J,
     ) -> Vec<T>
     where
         I: FirmwareInputs,
         J: Fn(usize) -> T + Send + 'static,
+        W: Fn(usize) -> Vec<PathBuf> + Send + Sync + 'static,
     {
         let count = inputs.profile_count();
         if count == 0 {
             return Vec::new();
         }
         let (profiles, key) = inputs.keys();
-        // Always taken before anything is computed: a file that changes while
-        // it is being read then differs from this, and is verified again.
-        let stamp_now = |wall_clock: fn() -> SystemTime| {
-            let paths: Vec<PathBuf> = (0..count).flat_map(&watched).collect();
-            stamp(&paths, wall_clock())
-        };
-        // Computed on this thread and kept. A verification still running was
-        // started for an earlier state: its answers are not taken.
-        let compute_here = |stamp: Option<Vec<Watched>>, work: J| {
-            let answers: Vec<T> = (0..count).map(&work).collect();
-            let mut shared = lock(&self.shared);
-            shared.computed += count as u64;
-            shared.refreshing = None;
-            shared.entry = Some(Entry {
-                key,
-                profiles,
-                answers: answers.clone(),
-                stamp,
-                verified: now,
-                due: false,
-            });
-            answers
+        let watched = Arc::new(watched);
+        // Taken before anything is computed: a file that changes while it is
+        // being read then differs from this, and is verified again.
+        let stamper = {
+            let watched = Arc::clone(&watched);
+            move |wall_clock: fn() -> SystemTime| {
+                let paths: Vec<PathBuf> = (0..count)
+                    .flat_map(|index| watched.as_ref()(index))
+                    .collect();
+                stamp(&paths, wall_clock())
+            }
         };
 
         let shared = lock(&self.shared);
@@ -403,10 +411,25 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
                 return entry.answers.clone();
             }
             drop(shared);
-            return compute_here(stamp_now(wall_clock), job());
+            let work = job();
+            let stamp = stamper(wall_clock);
+            let answers: Vec<T> = (0..count).map(&work).collect();
+            let mut shared = lock(&self.shared);
+            shared.computed += count as u64;
+            shared.refreshing = None;
+            shared.entry = Some(Entry {
+                key,
+                profiles,
+                answers: answers.clone(),
+                stamp,
+                verified: now,
+                checked: now,
+                due: false,
+            });
+            return answers;
         }
 
-        let (answers, seen) = if let FirmwareUse::Launch { asked } = usage {
+        let (answers, mode) = if let FirmwareUse::Launch { asked } = usage {
             let current = held.is_some_and(|entry| {
                 entry.key == key
                     && !entry.due
@@ -426,30 +449,18 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
             if answered {
                 return answers;
             }
-            (answers, stamp_now(wall_clock))
+            (answers, VerifyMode::Force)
         } else {
-            let Some(entry) = held else {
-                // Nothing to show: compute here, once.
-                drop(shared);
-                return compute_here(stamp_now(wall_clock), job());
-            };
-            let answers = entry.answers.clone();
-            let (entry_key, due, verified) = (entry.key, entry.due, entry.verified);
-            let then = entry.stamp.clone();
-            drop(shared);
-
-            let seen = stamp_now(wall_clock);
-            let age = now.saturating_duration_since(verified);
-            let current = entry_key == key
-                && !due
-                && match (&then, &seen) {
-                    (Some(then), Some(seen)) => then == seen && age < FIRMWARE_ANSWER_BACKSTOP,
-                    _ => age < FIRMWARE_ANSWER_RECHECK,
-                };
-            if current {
-                return answers;
+            let answers = held.map(|entry| entry.answers.clone()).unwrap_or_default();
+            if let Some(entry) = held
+                && entry.key == key
+                && !entry.due
+                && now.saturating_duration_since(entry.checked) < shared.stamp_interval
+            {
+                return answers; // looked at a moment ago
             }
-            (answers, seen)
+            drop(shared);
+            (answers, VerifyMode::Check)
         };
 
         let mut shared = lock(&self.shared);
@@ -470,6 +481,32 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
                 asked: now,
                 delivered: false,
             };
+            let seen = stamper(wall_clock);
+            if mode == VerifyMode::Check {
+                let mut shared = lock(&in_flight.cache);
+                let still_mine = shared.refreshing == Some(mark);
+                let mut unchanged = false;
+                if let Some(entry) = shared.entry.as_mut()
+                    && still_mine
+                    && entry.key == key
+                    && entry.profiles == profiles
+                    && !entry.due
+                {
+                    let age = now.saturating_duration_since(entry.verified);
+                    unchanged = match (&entry.stamp, &seen) {
+                        (Some(then), Some(seen)) => then == seen && age < FIRMWARE_ANSWER_BACKSTOP,
+                        _ => age < FIRMWARE_ANSWER_RECHECK,
+                    };
+                    if unchanged {
+                        entry.checked = now;
+                    }
+                }
+                if unchanged {
+                    in_flight.delivered = true;
+                    shared.refreshing = None;
+                    return;
+                }
+            }
             let answers: Vec<T> = (0..count).map(&work).collect();
             let cache = Arc::clone(&in_flight.cache);
             let mut shared = lock(&cache);
@@ -479,16 +516,22 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
             }
             shared.refreshing = None;
             shared.computed += count as u64;
-            let differ = shared
+            let previous = shared
                 .entry
                 .as_ref()
-                .is_none_or(|held| held.profiles != profiles || held.answers != answers);
+                .filter(|held| held.profiles == profiles && held.answers.len() == count);
+            let had_held = previous.is_some();
+            let differ = previous.is_none_or(|held| held.answers != answers);
+            if had_held {
+                shared.refreshes += 1;
+            }
             shared.entry = Some(Entry {
                 key,
                 profiles,
                 answers,
                 stamp: seen,
                 verified: now,
+                checked: now,
                 due: false,
             });
             let wake = differ.then(|| shared.wake.clone()).flatten();
@@ -513,13 +556,24 @@ impl<T: Clone + PartialEq + Send + 'static> FirmwareAnswerCache<T> {
     }
 }
 
+/// Whether a verification may conclude "nothing changed" and keep what is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyMode {
+    Check,
+    Force,
+}
+
 #[cfg(test)]
 impl<T> FirmwareAnswerCache<T> {
     /// A cache for which every fixture file was last changed long ago, as
     /// real BIOS files were: the time of day it uses is an hour ahead.
     pub(crate) fn with_settled_files() -> Self {
         let cache = Self::default();
-        lock(&cache.shared).wall_clock = || SystemTime::now() + Duration::from_secs(3600);
+        {
+            let mut shared = lock(&cache.shared);
+            shared.wall_clock = || SystemTime::now() + Duration::from_secs(3600);
+            shared.stamp_interval = Duration::ZERO;
+        }
         cache
     }
 
@@ -532,13 +586,17 @@ impl<T> FirmwareAnswerCache<T> {
     /// time of day it uses is an hour behind.
     pub(crate) fn with_unsettled_files() -> Self {
         let cache = Self::default();
-        lock(&cache.shared).wall_clock = || SystemTime::now() - Duration::from_secs(3600);
+        {
+            let mut shared = lock(&cache.shared);
+            shared.wall_clock = || SystemTime::now() - Duration::from_secs(3600);
+            shared.stamp_interval = Duration::ZERO;
+        }
         cache
     }
 
-    /// Verifications started on their own thread so far.
+    /// Held answers verified again on a thread of their own so far.
     pub(crate) fn refreshes(&self) -> u64 {
-        lock(&self.shared).started
+        lock(&self.shared).refreshes
     }
 
     /// Waits for a verification running on its own thread to deliver.

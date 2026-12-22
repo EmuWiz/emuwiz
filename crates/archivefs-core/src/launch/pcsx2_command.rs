@@ -137,12 +137,14 @@ pub fn build_pcsx2_command_plan(
     build_pcsx2_command_plan_with_grants(identity, verified_ps2_serial, candidate, binding, &[])
 }
 
-/// The read-only folders a sandboxed (Flatpak) PCSX2 needs for its BIOS, or
-/// nothing when the binding is not a Flatpak one (those need no grants).
+/// The read-only paths a sandboxed (Flatpak) PCSX2 needs for the ONE BIOS
+/// selected, or nothing when the binding is not a Flatpak one. `Err` is the
+/// reason the selected BIOS cannot be given to the sandbox.
 pub fn pcsx2_bios_grants_for(
     binding: &Result<Pcsx2NativeLaunchBinding, Pcsx2LaunchBlocker>,
     profile: &crate::patch_manager::Pcsx2Profile,
-) -> Vec<PathBuf> {
+    selection: &crate::patch_manager::Pcsx2BiosSelection,
+) -> Result<Vec<PathBuf>, String> {
     match binding {
         Ok(binding)
             if matches!(
@@ -150,14 +152,20 @@ pub fn pcsx2_bios_grants_for(
                 Pcsx2UserDirectoryMode::FlatpakSandbox
             ) =>
         {
-            crate::patch_manager::pcsx2_bios_read_grants(profile)
+            let app_id = match &binding.installation {
+                crate::launch::installation::LaunchInstallation::Flatpak { app_id } => {
+                    Some(app_id.as_str())
+                }
+                _ => None,
+            };
+            crate::patch_manager::pcsx2_bios_read_grants(profile, selection, app_id)
         }
-        _ => Vec::new(),
+        _ => Ok(Vec::new()),
     }
 }
 
 /// [`build_pcsx2_command_plan`] plus read-only folders the sandbox must see
-/// for the BIOS (see [`pcsx2_bios_grants_for`]).
+/// for the selected BIOS (see [`pcsx2_bios_grants_for`]).
 pub fn build_pcsx2_command_plan_with_grants(
     identity: &CanonicalIdentityStatus,
     verified_ps2_serial: Option<&str>,
@@ -293,7 +301,7 @@ pub fn build_pcsx2_command_plan_with_grants(
     let mut visibility = crate::launch::installation::VisibilityPlan::new();
     visibility.content(&content_path);
     for folder in bios_grants {
-        visibility.read_only(folder, "PCSX2 BIOS (read-only)");
+        visibility.read_only(folder, "the selected PCSX2 BIOS (read-only)");
     }
     let arguments = match binding.installation.wrap_arguments(&visibility, arguments) {
         Ok(arguments) => arguments,

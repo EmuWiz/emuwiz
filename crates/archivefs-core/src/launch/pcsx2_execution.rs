@@ -421,7 +421,17 @@ pub fn preflight_pcsx2_launch(
     }
 
     // --- 9: rebuild the command plan ---
-    let bios_grants = crate::launch::pcsx2_command::pcsx2_bios_grants_for(&binding_result, profile);
+    let bios_grants = crate::launch::pcsx2_command::pcsx2_bios_grants_for(
+        &binding_result,
+        profile,
+        &inspection_with_firmware.bios_selection,
+    )
+    .map_err(|reason| {
+        preflight_error(
+            Pcsx2LaunchPreflightErrorKind::CommandBlocked,
+            format!("the selected BIOS cannot be given to the sandbox: {reason}"),
+        )
+    })?;
     let command_plan = crate::launch::pcsx2_command::build_pcsx2_command_plan_with_grants(
         &identity_status,
         Some(&verified_serial),

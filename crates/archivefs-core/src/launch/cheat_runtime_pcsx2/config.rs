@@ -371,10 +371,23 @@ pub(super) fn folder(value: Option<&str>, base: &Path, default: &str) -> Result<
     if value.contains([';', '\\', '\n', '\r', '\0']) {
         return Err("Folder contains ambiguous INI/sandbox characters".into());
     }
-    let path = if raw.is_absolute() {
+    let joined: PathBuf = if raw.is_absolute() {
         raw.into()
     } else {
         base.join(raw)
+    };
+    // A relative folder such as `../../mnt/x` is PCSX2's own ordinary form:
+    // resolve it to the place it really names FIRST, then judge that place
+    // (links and all) with the rules below. A path that cannot be resolved is
+    // refused, never guessed.
+    let path = if joined
+        .components()
+        .any(|p| matches!(p, std::path::Component::ParentDir))
+    {
+        std::fs::canonicalize(&joined)
+            .map_err(|e| format!("Folder {} could not be resolved: {e}", joined.display()))?
+    } else {
+        joined
     };
     if path.components().any(|p| {
         !matches!(

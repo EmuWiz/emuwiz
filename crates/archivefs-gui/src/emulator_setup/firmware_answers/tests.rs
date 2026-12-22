@@ -25,13 +25,24 @@ type Answer = (String, ThreadId);
 
 /// Asks the cache the way the drawn readiness card does: the answer is read
 /// from the profile's folder, on whichever thread the cache chooses.
+///
+/// Nothing is read on the asking thread, so a first answer is empty ("being
+/// checked"); this waits for the checking thread and asks again. The answers
+/// returned are what the call itself got back (held ones when there are any),
+/// and the thread it started has finished by the time it returns.
 fn ask(
     cache: &FirmwareAnswerCache<Answer>,
     profiles: &Vec<Profile>,
     evidence: &Vec<String>,
     now: Instant,
 ) -> Vec<Answer> {
-    ask_as(FirmwareUse::Shown, cache, profiles, evidence, now)
+    let mut answers = ask_as(FirmwareUse::Shown, cache, profiles, evidence, now);
+    cache.settle();
+    if answers.is_empty() {
+        answers = ask_as(FirmwareUse::Shown, cache, profiles, evidence, now);
+        cache.settle();
+    }
+    answers
 }
 
 /// Asks the way Play, the Launch page and every other caller do.
@@ -51,11 +62,12 @@ fn ask_as(
     evidence: &Vec<String>,
     now: Instant,
 ) -> Vec<Answer> {
+    let watch = profiles.clone();
     cache.answers(
         usage,
         &(profiles, evidence),
         now,
-        |index| vec![profiles[index].folder.clone()],
+        move |index| vec![watch[index].folder.clone()],
         || {
             let profiles = profiles.clone();
             let evidence = evidence.clone();
@@ -94,10 +106,10 @@ fn answers_are_reused_for_as_long_as_the_files_are_unchanged() {
 
     let first = ask(&cache, &profiles, &evidence, start);
     assert_eq!(texts(&first), ["one/"]);
-    assert_eq!(
+    assert_ne!(
         first[0].1,
         std::thread::current().id(),
-        "with nothing to return, the first answer is computed where it is asked for"
+        "the first answer is computed on a thread of its own, never where it is asked for"
     );
     assert_eq!(cache.computed(), 1);
 
@@ -241,7 +253,7 @@ fn new_evidence_is_answered_from_what_is_held_until_it_is_verified() {
 }
 
 #[test]
-fn a_changed_profile_list_is_answered_at_once() {
+fn a_changed_profile_list_is_answered_from_a_thread_of_its_own() {
     let (one, two) = (folder("list-one"), folder("list-two"));
     std::fs::write(one.join("bios.bin"), "one").unwrap();
     std::fs::write(two.join("bios.bin"), "two").unwrap();
@@ -262,7 +274,7 @@ fn a_changed_profile_list_is_answered_at_once() {
         ["one/", "two/"],
         "one answer per profile, never a shorter list from before"
     );
-    assert_eq!(answers[1].1, std::thread::current().id());
+    assert_ne!(answers[1].1, std::thread::current().id());
     assert_eq!((cache.computed(), cache.refreshes()), (3, 0));
 
     // The same number of profiles, but a different one: also at once.
@@ -359,21 +371,20 @@ fn the_interface_is_told_when_verified_answers_arrive() {
     let now = Instant::now();
 
     ask(&cache, &profiles, &evidence, now);
-    assert_eq!(
-        crate::emulator_setup::answers::count(&context),
-        0,
-        "an answer computed where it was asked for is already in the input"
-    );
+    // The first answers arrive from the checking thread: the interface is told.
+    let wait_for = |wanted: u64| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while crate::emulator_setup::answers::count(&context) < wanted {
+            assert!(Instant::now() < deadline, "the interface was never told");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait_for(1);
     std::fs::write(dir.join("bios.bin"), "two!").unwrap();
     ask(&cache, &profiles, &evidence, now);
-    cache.settle();
     // The count is what makes the remembered readiness input build again.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while crate::emulator_setup::answers::count(&context) == 0 {
-        assert!(Instant::now() < deadline, "the interface was never told");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(crate::emulator_setup::answers::count(&context), 1);
+    wait_for(2);
+    assert_eq!(crate::emulator_setup::answers::count(&context), 2);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -394,7 +405,10 @@ fn one_verification_runs_at_a_time_however_often_it_is_asked_for() {
             FirmwareUse::Shown,
             &profiles,
             now,
-            |index| vec![profiles[index].folder.clone()],
+            {
+                let watch = profiles.clone();
+                move |index| vec![watch[index].folder.clone()]
+            },
             || {
                 let profiles = profiles.clone();
                 move |index: usize| {
@@ -406,15 +420,18 @@ fn one_verification_runs_at_a_time_however_often_it_is_asked_for() {
             },
         )
     };
+    assert!(ask_slowly(false).is_empty(), "being checked");
+    cache.settle();
     assert_eq!(ask_slowly(false), ["one"]);
+    cache.settle();
     std::fs::write(dir.join("bios.bin"), "two!").unwrap();
     // Ten frames ask while the verification is still reading.
     for _ in 0..10 {
         assert_eq!(ask_slowly(true), ["one"]);
     }
-    assert_eq!(cache.refreshes(), 1);
     release.send(()).unwrap();
     cache.settle();
+    assert_eq!(cache.refreshes(), 1, "ten requests, one verification");
     assert_eq!(ask_slowly(false), ["two!"]);
     assert_eq!(cache.computed(), 2);
     let _ = std::fs::remove_dir_all(dir);
@@ -534,7 +551,10 @@ fn everything_but_the_drawn_card_gets_fresh_answers_as_before() {
         FirmwareUse::Shown,
         &(&profiles, &evidence),
         much_later,
-        |index| vec![profiles[index].folder.clone()],
+        {
+            let watch = profiles.clone();
+            move |index| vec![watch[index].folder.clone()]
+        },
         || {
             let gate = Arc::clone(&gate);
             move |_: usize| {
@@ -547,7 +567,6 @@ fn everything_but_the_drawn_card_gets_fresh_answers_as_before() {
         },
     );
     assert_eq!(texts(&held), ["one/record"]);
-    assert_eq!(cache.refreshes(), 1);
     // ...but a click on Play does not get it, and does not wait for the
     // verification that is running: it reads the file itself.
     let clicked = ask_fresh(&cache, &profiles, &evidence, much_later);
@@ -564,7 +583,11 @@ fn everything_but_the_drawn_card_gets_fresh_answers_as_before() {
         texts(&ask(&cache, &profiles, &evidence, much_later)),
         ["two!/record"]
     );
-    assert_eq!(cache.refreshes(), 1, "fresh answers never start a thread");
+    assert_eq!(
+        cache.refreshes(),
+        0,
+        "the overtaken verification delivered nothing, and fresh answers start no thread"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -582,7 +605,10 @@ fn a_verification_that_dies_does_not_stop_later_ones() {
             FirmwareUse::Shown,
             &profiles,
             now,
-            |index| vec![profiles[index].folder.clone()],
+            {
+                let watch = profiles.clone();
+                move |index| vec![watch[index].folder.clone()]
+            },
             || {
                 let profiles = profiles.clone();
                 move |index: usize| {
@@ -592,7 +618,10 @@ fn a_verification_that_dies_does_not_stop_later_ones() {
             },
         )
     };
+    assert!(ask_with(false).is_empty(), "being checked");
+    cache.settle();
     assert_eq!(ask_with(false), ["one"]);
+    cache.settle();
     std::fs::write(dir.join("bios.bin"), "two!").unwrap();
     assert_eq!(
         ask_with(true),
@@ -600,14 +629,18 @@ fn a_verification_that_dies_does_not_stop_later_ones() {
         "the held answer, while it is verified"
     );
     cache.settle(); // the failed thread has let go
-    assert_eq!(cache.refreshes(), 1);
+    assert_eq!(
+        cache.refreshes(),
+        0,
+        "the failed verification delivered nothing"
+    );
     assert_eq!(
         ask_with(false),
         ["one"],
         "still held: nothing was delivered"
     );
-    assert_eq!(cache.refreshes(), 2, "and another verification has started");
     cache.settle();
+    assert_eq!(cache.refreshes(), 1, "and another verification delivered");
     assert_eq!(ask_with(false), ["two!"]);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -628,7 +661,10 @@ fn the_interface_is_not_woken_for_answers_that_did_not_change() {
             FirmwareUse::Shown,
             &profiles,
             now,
-            |index| vec![profiles[index].folder.clone()],
+            {
+                let watch = profiles.clone();
+                move |index| vec![watch[index].folder.clone()]
+            },
             || {
                 let profiles = profiles.clone();
                 move |index: usize| {
@@ -638,6 +674,9 @@ fn the_interface_is_not_woken_for_answers_that_did_not_change() {
         )
     };
     ask_at(start);
+    cache.settle();
+    std::thread::sleep(Duration::from_millis(50));
+    let first_arrival = crate::emulator_setup::answers::count(&context);
     // The backstop verifies again and finds the same answer.
     ask_at(start + FIRMWARE_ANSWER_BACKSTOP);
     cache.settle();
@@ -645,7 +684,7 @@ fn the_interface_is_not_woken_for_answers_that_did_not_change() {
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(
         crate::emulator_setup::answers::count(&context),
-        0,
+        first_arrival,
         "the remembered readiness input has nothing new to show"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -756,7 +795,10 @@ fn play_is_told_when_the_verification_dies_and_the_next_press_tries_again() {
             FirmwareUse::Launch { asked },
             &profiles,
             asked,
-            |index| vec![profiles[index].folder.clone()],
+            {
+                let watch = profiles.clone();
+                move |index| vec![watch[index].folder.clone()]
+            },
             move || {
                 move |_: usize| -> String {
                     assert!(!die, "the verification dies");
@@ -770,10 +812,49 @@ fn play_is_told_when_the_verification_dies_and_the_next_press_tries_again() {
     assert_eq!(ask(pressed, true), LaunchAnswer::Pending);
     cache.settle();
     assert_eq!(ask(pressed, true), LaunchAnswer::Failed);
-    assert_eq!(cache.refreshes(), 1, "not tried for ever");
+    assert_eq!(lock(&cache.shared).started, 1, "not tried for ever");
     let again = pressed + Duration::from_secs(5);
     assert_eq!(ask(again, false), LaunchAnswer::Pending);
     cache.settle();
     assert_eq!(ask(again, false), LaunchAnswer::Current);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The folder a card is read from may be on a share that does not answer. The
+/// drawn card must never wait for it: not for the first answer, not for the
+/// settings that name the files, not for the files themselves.
+#[test]
+fn a_hung_folder_never_holds_up_the_interface_thread() {
+    let profiles = vec![Profile {
+        folder: PathBuf::from("/hung-share/bios"),
+    }];
+    let cache = FirmwareAnswerCache::<String>::with_settled_files();
+    let hang = || {
+        let started = Instant::now();
+        let answers = cache.answers(
+            FirmwareUse::Shown,
+            &profiles,
+            started,
+            |_| {
+                std::thread::sleep(Duration::from_millis(1500)); // the share answers late
+                vec![PathBuf::from("/hung-share/bios")]
+            },
+            || |_: usize| -> String { "answered".into() },
+        );
+        (answers, started.elapsed())
+    };
+    let (first, took) = hang();
+    assert!(first.is_empty(), "being checked, not answered here");
+    assert!(
+        took < Duration::from_millis(500),
+        "the first look took {took:?}"
+    );
+    cache.settle();
+    let (held, took) = hang();
+    assert_eq!(held, ["answered"]);
+    assert!(
+        took < Duration::from_millis(500),
+        "a later look took {took:?}"
+    );
+    cache.settle();
 }

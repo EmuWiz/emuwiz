@@ -47,6 +47,11 @@ use super::pcsx2_local::{
 };
 use crate::bounded_paths::PathGate;
 
+mod flatpak_access;
+pub use flatpak_access::{
+    FlatpakAccess, flatpak_app_id_of, flatpak_existing_access, flatpak_own_folder,
+};
+
 const HASH_CHUNK_BYTES: usize = 256 * 1024;
 /// A real PS2 BIOS dump is a few MiB; this is a generous ceiling against a
 /// misconfigured `bios` directory pointed at something enormous, not a
@@ -270,6 +275,7 @@ fn fallback_choice(
         }
     };
     let mut candidates = Vec::new();
+    let mut seen: Vec<Option<(u64, u64)>> = Vec::new();
     let mut looked = 0usize;
     for entry in entries.flatten() {
         looked += 1;
@@ -297,7 +303,15 @@ fn fallback_choice(
             continue;
         };
         if (PCSX2_MIN_BIOS_BYTES..=PCSX2_MAX_BIOS_BYTES).contains(&size) {
-            candidates.push(path);
+            // A file and a link to it are one BIOS, not two.
+            let same = fs::metadata(&path).ok().map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino())
+            });
+            if same.is_none() || !seen.contains(&same) {
+                seen.push(same);
+                candidates.push(path);
+            }
         }
     }
     match candidates.as_slice() {
@@ -340,6 +354,10 @@ fn resolve_in_folder(
             for candidate in many {
                 if let Pcsx2BiosVerificationOutcome::Verified(verified_bios) =
                     verify_one_bios_path(candidate, evidence)
+                    // A file and a link to it are one BIOS.
+                    && !verified
+                        .iter()
+                        .any(|seen: &Pcsx2VerifiedBios| seen.sha1 == verified_bios.sha1)
                 {
                     verified.push(verified_bios);
                 }
@@ -502,7 +520,7 @@ impl Pcsx2BiosSelection {
             }
             Pcsx2BiosVerificationOutcome::Unsafe { path, detail } => {
                 format!(
-                    "{} was not used: {detail}. EmuWiz only trusts a plain file, not a link.",
+                    "{} was not used: {detail}. EmuWiz needs it to lead to a regular BIOS file.",
                     tidy(path)
                 )
             }
@@ -655,44 +673,85 @@ pub fn pcsx2_profile_bios_selection(
     select_pcsx2_bios(profile, &global_config, None, firmware_evidence)
 }
 
-/// The folders a sandboxed PCSX2 must be able to READ for the BIOS EmuWiz
-/// called ready: the BIOS folder itself, and the folder each link in it
-/// leads to (a folder of links to files kept one folder up is useless to a
-/// sandbox that sees only the links). Read-only grants; looked up through
-/// [`PathGate`], so storage that does not answer gives just the folder.
-pub fn pcsx2_bios_read_grants(profile: &Pcsx2Profile) -> Vec<PathBuf> {
-    let global_config =
-        inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
-    let folder = pcsx2_bios_folder(&profile.configuration_path, &global_config);
-    let look = folder.clone();
-    let targets = PathGate::new()
-        .ask(&folder, move || {
-            let mut parents: Vec<PathBuf> = Vec::new();
-            if let Ok(entries) = fs::read_dir(&look) {
-                for entry in entries.flatten().take(MAX_FALLBACK_ENTRIES) {
-                    let path = entry.path();
-                    if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-                        continue;
-                    }
-                    if let Some(parent) = fs::canonicalize(&path)
-                        .ok()
-                        .and_then(|real| real.parent().map(Path::to_path_buf))
-                        && !parents.contains(&parent)
-                    {
-                        parents.push(parent);
-                    }
-                }
-            }
-            parents
-        })
-        .unwrap_or_default();
-    let mut grants = vec![fs::canonicalize(&folder).unwrap_or(folder)];
-    for parent in targets {
-        if !grants.contains(&parent) {
-            grants.push(parent);
+/// What a Flatpak PCSX2 must be given so that it can read the BIOS EmuWiz
+/// called ready, and nothing more: the ONE file selected, read-only, by the
+/// path PCSX2's settings name (the link, if it is one) and by the real file it
+/// leads to. No folder, no other link, nothing inside the app's own folder
+/// (`~/.var/app/<id>`, where PCSX2 already has full access, so that console
+/// settings beside the BIOS keep being saved), and nothing the sandbox already
+/// has through its manifest or the user's overrides (a grant given on the
+/// command line would replace that access and could lower it).
+///
+/// `Err` carries the reason a launch cannot be given the selected BIOS.
+pub fn pcsx2_bios_read_grants(
+    profile: &Pcsx2Profile,
+    selection: &Pcsx2BiosSelection,
+    app_id: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    let Pcsx2BiosVerificationOutcome::Verified(verified) = &selection.outcome else {
+        return Ok(Vec::new());
+    };
+    let named = verified.path.clone();
+    if named.to_string_lossy().contains('\\') {
+        return Err(format!(
+            "the BIOS path {} contains a backslash, which a sandbox grant cannot carry",
+            tidy(&named)
+        ));
+    }
+    let own = flatpak_own_folder(&profile.configuration_path)
+        .map(|own| fs::canonicalize(&own).unwrap_or(own));
+    let name = named.file_name().map(std::ffi::OsString::from);
+    let look = named.clone();
+    // The folder may itself run through links: use its real place, keep the
+    // file's own name so that a link in it stays the path PCSX2 opens.
+    let answered = PathGate::new().ask(&selection.folder, move || {
+        let real_folder = fs::canonicalize(look.parent()?).ok()?;
+        let real_file = fs::canonicalize(&look).ok()?;
+        Some((real_folder, real_file))
+    });
+    let Some((real_folder, real_file)) = answered.flatten() else {
+        return Err(format!(
+            "the BIOS {} could not be located for the sandbox (the storage did not answer or the link is broken)",
+            tidy(&named)
+        ));
+    };
+    let by_name = match name {
+        Some(name) => real_folder.join(name),
+        None => real_file.clone(),
+    };
+    let mut grants: Vec<PathBuf> = Vec::new();
+    for path in [by_name, real_file] {
+        let inside_own = own.as_ref().is_some_and(|own| path.starts_with(own));
+        let covered =
+            app_id.is_some_and(|id| flatpak_existing_access(id, &path) != FlatpakAccess::None);
+        if !inside_own && !covered && !grants.contains(&path) {
+            grants.push(path);
         }
     }
-    grants
+    Ok(grants)
+}
+
+/// One line for the details when the BIOS folder is outside PCSX2's own
+/// folder and the sandbox has no write access to it: PCSX2 can read the BIOS
+/// but cannot save its console settings (the `.nvm` and `.mec` files) there.
+pub fn pcsx2_bios_read_only_note(
+    profile: &Pcsx2Profile,
+    selection: &Pcsx2BiosSelection,
+) -> Option<String> {
+    let app_id = flatpak_app_id_of(&profile.configuration_path)?;
+    let own = flatpak_own_folder(&profile.configuration_path)?;
+    let folder = fs::canonicalize(&selection.folder).unwrap_or_else(|_| selection.folder.clone());
+    let own = fs::canonicalize(&own).unwrap_or(own);
+    if folder.starts_with(&own)
+        || flatpak_existing_access(&app_id, &folder) == FlatpakAccess::ReadWrite
+    {
+        return None;
+    }
+    Some(
+        "PCSX2 reads this BIOS folder but cannot write to it, so it cannot save console settings \
+         (language, clock) there; EmuWiz never changes your BIOS folder."
+            .to_string(),
+    )
 }
 
 /// The files [`pcsx2_profile_bios_verification`] reads its answer from: the
