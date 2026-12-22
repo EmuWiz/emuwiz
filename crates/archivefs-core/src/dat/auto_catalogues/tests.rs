@@ -140,7 +140,7 @@ fn undo_unregisters_the_list_keeps_the_file_and_it_is_never_added_again() {
     let setup = Setup::new();
     let fake = Fake::default();
     let added = setup.run(&["dim"], &fake).added.remove(0);
-    let undone = undo(&setup.state(), &setup.registry(), &added.list_key).unwrap();
+    let undone = undo_it(&setup, &added).unwrap();
     assert_eq!(undone.source_id, added.source_id);
     assert!(
         CustomDatSourceRegistry::load(&setup.registry())
@@ -154,7 +154,7 @@ fn undo_unregisters_the_list_keeps_the_file_and_it_is_never_added_again() {
     assert!(setup.run(&["dim"], &fake).added.is_empty());
     assert_eq!(*fake.fetches.borrow(), 1);
     // A second undo of the same list has nothing to undo.
-    assert!(undo(&setup.state(), &setup.registry(), &added.list_key).is_err());
+    assert!(undo_it(&setup, &added).is_err());
 }
 
 #[test]
@@ -245,4 +245,158 @@ fn formats_come_from_the_zips_that_answer_and_are_unknown_when_none_does() {
         formats_of(&files(&["a.adf"]), |_| unreachable!()),
         set(&["adf"])
     );
+}
+
+/// What is missing from the catalogue list is told apart: lost on the way
+/// (put back), not known (asked), and there or taken out by the person (never
+/// brought up again, also after a later removal).
+#[test]
+fn a_list_missing_from_the_catalogue_list_is_lost_unsure_or_left_alone() {
+    let setup = Setup::new();
+    let list = setup.dir.path().join("dat_sources.toml");
+    let added = setup.run(&["dim"], &Fake::default()).added.remove(0);
+    assert_eq!(added.listed, Some(false));
+    let check = || unlisted(&setup.state(), &list).unwrap();
+    assert_eq!(check().lost, [added.clone()]);
+    assert!(check().unsure.is_empty());
+
+    // A record of a build that did not note it.
+    let forget = || {
+        AutoState::update(&setup.state(), |state| state.added[0].listed = None).unwrap();
+    };
+    forget();
+    assert_eq!(check().unsure.len(), 1);
+    assert!(check().lost.is_empty());
+
+    let entry = |table: &str| {
+        format!(
+            "[[{table}]]\nremoved_batch = \"b\"\nremoved_unix_seconds = 1\nremoved_folder = \"f\"\nid = \"x\"\ndisplay_name = \"x\"\npath = {:?}\nkind = \"file\"\n",
+            added.dat_path
+        )
+    };
+    for table in ["sources", "removed_sources"] {
+        forget();
+        std::fs::write(&list, entry(table)).unwrap();
+        assert_eq!(check(), Unlisted::default(), "{table}");
+        std::fs::remove_file(&list).unwrap();
+        assert_eq!(check(), Unlisted::default(), "{table}, taken out later");
+    }
+}
+
+/// A run is under way (or another window's) while the person takes the list
+/// out again: it does not come back, whichever way they did it.
+#[test]
+fn a_list_taken_out_during_the_run_does_not_come_back() {
+    let setup = Setup::new();
+    let list = setup.dir.path().join("dat_sources.toml");
+    let added = setup.run(&["dim"], &Fake::default()).added.remove(0);
+    let enter = |asked| enter_in_list(&setup.state(), &list, &added, asked);
+    let in_list = || {
+        let config = crate::dat::sources::load_dat_sources_config_from(&list).unwrap();
+        config.sources.iter().flatten().count()
+    };
+    // Another window was first, and the person removed the list there.
+    assert!(matches!(enter(false), Entered::Added(_)));
+    assert_eq!(in_list(), 1);
+    std::fs::write(&list, "").unwrap();
+    assert!(matches!(enter(false), Entered::Settled(_)));
+    assert_eq!(in_list(), 0);
+    // Taken out with a record in the list's own file.
+    AutoState::update(&setup.state(), |state| state.added[0].listed = Some(false)).unwrap();
+    let removed = format!(
+        "[[removed_sources]]\nremoved_batch = \"b\"\nremoved_unix_seconds = 1\nremoved_folder = \"/x\"\nid = \"a\"\ndisplay_name = \"a\"\npath = \"{}\"\nkind = \"file\"\n",
+        added.dat_path.display()
+    );
+    std::fs::write(&list, removed).unwrap();
+    assert!(matches!(enter(false), Entered::Settled(_)));
+    assert_eq!(in_list(), 0);
+    // Undone.
+    std::fs::write(&list, "").unwrap();
+    AutoState::update(&setup.state(), |state| {
+        state.added[0].listed = Some(false);
+        state.mark_undone(&added.list_key)
+    })
+    .unwrap();
+    assert!(matches!(enter(true), Entered::Settled(_)));
+    assert_eq!(in_list(), 0);
+}
+
+#[test]
+fn nothing_is_entered_when_a_file_cannot_be_read_or_the_setting_went_off() {
+    let setup = Setup::new();
+    let list = setup.dir.path().join("dat_sources.toml");
+    let added = setup.run(&["dim"], &Fake::default()).added.remove(0);
+    let enter = |asked| enter_in_list(&setup.state(), &list, &added, asked);
+    let journal = std::fs::read_to_string(setup.state()).unwrap();
+
+    std::fs::write(setup.state(), "not json").unwrap();
+    assert!(matches!(enter(true), Entered::Failed(_)));
+    assert!(!list.exists());
+    std::fs::write(setup.state(), &journal).unwrap();
+    std::fs::write(&list, "not = [toml").unwrap();
+    assert!(matches!(enter(true), Entered::Failed(_)));
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "not = [toml");
+    let state = AutoState::load(&setup.state()).unwrap();
+    assert_eq!(state.added[0].listed, Some(false), "still to be done");
+    std::fs::remove_file(&list).unwrap();
+
+    AutoState::update(&setup.state(), |state| state.enabled = false).unwrap();
+    assert!(matches!(enter(false), Entered::Refused(_)));
+    assert!(!list.exists());
+
+    let text = std::fs::read_to_string(&added.dat_path).unwrap();
+    std::fs::write(&added.dat_path, "something else").unwrap();
+    assert!(matches!(enter(true), Entered::Refused(_)));
+    std::fs::remove_file(&added.dat_path).unwrap();
+    assert!(matches!(enter(true), Entered::Refused(_)));
+    assert!(!list.exists());
+    std::fs::write(&added.dat_path, text).unwrap();
+    assert!(
+        matches!(enter(true), Entered::Added(_)),
+        "the person asked for it"
+    );
+}
+
+fn undo_it(setup: &Setup, added: &AutoAdded) -> Result<AutoAdded> {
+    let list = setup.dir.path().join("dat_sources.toml");
+    undo(&setup.state(), &setup.registry(), &list, &added.list_key).result
+}
+
+/// "Removed" is said only when the list is out of the file; what else is in
+/// the file stays, and a failed Undo can be pressed again.
+#[test]
+fn undo_takes_the_list_off_the_saved_catalogue_list_or_says_it_could_not() {
+    let setup = Setup::new();
+    let list = setup.dir.path().join("dat_sources.toml");
+    let added = setup.run(&["dim"], &Fake::default()).added.remove(0);
+    let own = "[[sources]]\nid = \"own\"\ndisplay_name = \"own\"\npath = \"/own/own.dat\"\nkind = \"file\"\nnewer = 7\n";
+    std::fs::write(&list, own).unwrap();
+    let entered = enter_in_list(&setup.state(), &list, &added, false);
+    let Entered::Added(entered) = entered else {
+        panic!("{entered:?}");
+    };
+    let good = std::fs::read_to_string(&list).unwrap();
+
+    std::fs::write(&list, "not = [toml").unwrap();
+    assert!(undo_it(&setup, &added).is_err());
+    assert!(!AutoState::load(&setup.state()).unwrap().added[0].undone);
+
+    std::fs::write(&list, good).unwrap();
+    let undone = undo(&setup.state(), &setup.registry(), &list, &added.list_key);
+    assert!(undone.result.is_ok());
+    let change = undone.change.unwrap();
+    assert_eq!(
+        change.before, entered.after,
+        "the notices follow each other"
+    );
+    let config = crate::dat::sources::load_dat_sources_config_from(&list).unwrap();
+    let left = config.sources.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, "own");
+    assert!(
+        std::fs::read_to_string(&list)
+            .unwrap()
+            .contains("newer = 7")
+    );
+    assert_eq!(config.removed_sources.unwrap().len(), 1, "a way back");
 }

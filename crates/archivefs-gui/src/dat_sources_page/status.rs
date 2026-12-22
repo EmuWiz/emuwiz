@@ -75,7 +75,7 @@ fn new_removal() -> (String, u64) {
     (since.as_nanos().to_string(), since.as_secs())
 }
 
-fn undo_dropped(one: &Removal) -> String {
+pub(super) fn undo_dropped(one: &Removal) -> String {
     format!(
         "History keeps the last {REMOVALS_KEPT} removals. The Undo of the oldest one ({}, from {}) made room for this one.",
         format_unix_timestamp(one.unix_seconds),

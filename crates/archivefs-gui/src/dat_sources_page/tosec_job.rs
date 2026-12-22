@@ -58,6 +58,8 @@ pub(super) enum TosecJobResult {
     Cancelled,
     Refreshed(super::update_all::RefreshedPacks),
     Activated(Box<Result<Activated, String>>),
+    /// An earlier release is in use again, and what that did to the list.
+    RolledBack(Box<Result<tosec::TosecRegistrationOutcome, String>>),
     NoIntroInspected(Box<Result<NoIntroPackInspection, String>>),
     NoIntroStaged(Box<NoIntroStagedParts>),
     NoIntroActivated(Box<Result<NoIntroPackActivationReport, String>>),
@@ -587,6 +589,63 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Uses an earlier stored release again. Its file is read whole and every
+    /// catalogue of it is written and registered: never on this thread.
+    pub(super) fn start_tosec_rollback(&mut self, hash: &str) {
+        self.tosec_action_error = None;
+        self.tosec_managed_error = None;
+        if self.has_unsaved_edits() {
+            return;
+        }
+        let store = match self.tosec_managed_store() {
+            Ok(store) => store,
+            Err(error) => {
+                self.tosec_managed_error = Some(error.clone());
+                self.tosec_action_error = Some(error);
+                return;
+            }
+        };
+        let config_path = self.config_path.clone();
+        let hash = hash.to_string();
+        self.start_tosec_worker(
+            "Going back to an earlier release. The window stays usable.",
+            move || {
+                let result = store
+                    .rollback(&hash)
+                    .and_then(|_| {
+                        store.register_active_snapshot_to_registry(&config_path, unix_now())
+                    })
+                    .map_err(|error| error.to_string());
+                TosecJobResult::RolledBack(Box::new(result))
+            },
+        );
+    }
+
+    fn finish_tosec_rollback(&mut self, result: Result<tosec::TosecRegistrationOutcome, String>) {
+        match result {
+            Ok(outcome) => {
+                self.reload_registry_after_tosec_activation(outcome, "rollback");
+                self.identity_enrichment_generation += 1;
+                self.tosec_managed_staged = None;
+                self.tosec_managed_preview = None;
+                // Catalogues that came back may never have been read.
+                self.start_catalogue_check();
+            }
+            Err(error) => {
+                // It may have ended after the list was changed.
+                let signalled = self.identity_enrichment_generation;
+                let before = self.saved_revision.clone();
+                self.reload_setup();
+                if self.saved_revision != before {
+                    self.signal_identification_since(signalled);
+                }
+                self.tosec_managed_error = Some(error.clone());
+                self.tosec_action_error = Some(error);
+            }
+        }
+        self.refresh_tosec_managed_view();
+    }
+
     fn finish_tosec_activation(&mut self, result: Result<Activated, String>) {
         match result {
             Ok(done) => {
@@ -596,6 +655,8 @@ impl DatSourcesPageState {
                     .chain(&done.outcome.deferred)
                     .map(|(path, why)| format!("{}: {why}", path.display()))
                     .collect();
+                let registered = done.outcome.registered.iter();
+                let added: BTreeSet<_> = registered.map(|dat| dat.entry.id.clone()).collect();
                 self.reload_registry_after_tosec_activation(done.outcome, &done.pack_id);
                 // The catalogue set changed: the library reloads and the
                 // automatic identification looks again at games no catalogue
@@ -613,6 +674,13 @@ impl DatSourcesPageState {
                 let not_recognised = left_out.iter().filter(|dat| dat.not_recognised).count();
                 let mut said = archivefs_core::dat::workflow_status::PackUsed {
                     added: applied.map_or(0, |applied| applied.registered),
+                    // Also one that took over a catalogue that was off.
+                    off: self
+                        .saved
+                        .entries()
+                        .iter()
+                        .filter(|entry| !entry.enabled && added.contains(&entry.id))
+                        .count(),
                     replaced: done.replaced.replaced,
                     had: applied.map_or(0, |applied| applied.already_registered),
                     not_recognised,
@@ -785,6 +853,7 @@ impl DatSourcesPageState {
     pub(super) fn apply_tosec_job_result(&mut self, result: TosecJobResult) {
         match result {
             TosecJobResult::Activated(result) => self.finish_tosec_activation(*result),
+            TosecJobResult::RolledBack(result) => self.finish_tosec_rollback(*result),
             TosecJobResult::NoIntroInspected(result) => match *result {
                 Ok(inspection) => self.no_intro_inspection = Some(inspection),
                 Err(error) => self.no_intro_action_error = Some(error),

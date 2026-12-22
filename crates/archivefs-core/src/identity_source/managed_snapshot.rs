@@ -1169,7 +1169,7 @@ fn unique_temp_path(directory: &Path, stem: &str) -> Result<PathBuf> {
     ))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
         File::open(path).map_err(|error| ArchiveFsError::io(path.to_path_buf(), error))?;
     let mut hasher = Sha256::new();

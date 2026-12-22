@@ -262,6 +262,35 @@ pub struct ProcessExitReport {
     pub stderr: Vec<u8>,
 }
 
+/// Plain words when a process ended by crashing, `None` for any other end (a
+/// normal close, a plain failing exit code, the player closing it, or EmuWiz
+/// stopping it). A crash is a fault signal (abort, segmentation fault, bus
+/// error, illegal instruction, arithmetic fault, bad system call), or the exit
+/// code 128 + that signal a sandbox (`bwrap`, `flatpak run`) reports for a
+/// program that died of it.
+#[cfg(unix)]
+pub fn crash_words(status: &std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    const FAULTS: [(i32, &str); 6] = [
+        (libc::SIGABRT, "it aborted"),
+        (libc::SIGSEGV, "it hit a memory fault"),
+        (libc::SIGBUS, "it hit a memory fault"),
+        (libc::SIGILL, "it hit an instruction it cannot run"),
+        (libc::SIGFPE, "it hit an arithmetic fault"),
+        (libc::SIGSYS, "it made a call the system refused"),
+    ];
+    let signal = status
+        .signal()
+        .or_else(|| status.code().and_then(|code| code.checked_sub(128)))?;
+    let (_, what) = FAULTS.iter().find(|(number, _)| *number == signal)?;
+    let dumped = if status.core_dumped() {
+        ", and left a core file"
+    } else {
+        ""
+    };
+    Some(format!("{what} (signal {signal}){dumped}"))
+}
+
 /// Says why an emulator that closed almost at once did not get going, from how
 /// long it ran, how it ended and the last thing it printed. `None` for an
 /// ordinary close: after `ran` of 15 seconds with success, or of a minute with
@@ -1600,3 +1629,39 @@ mod capture_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "process_spawn/second_stop_tests.rs"]
 mod second_stop_tests;
+
+#[cfg(all(test, unix))]
+mod crash_words_tests {
+    use super::crash_words;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn a_fault_signal_or_the_sandbox_code_for_one_is_a_crash() {
+        // Raw wait statuses: a signal is the low bits, an exit code the high byte.
+        let aborted = ExitStatus::from_raw(libc::SIGABRT);
+        assert!(crash_words(&aborted).unwrap().contains("aborted"));
+        let dumped = ExitStatus::from_raw(libc::SIGSEGV | 0x80);
+        let words = crash_words(&dumped).unwrap();
+        assert!(
+            words.contains("memory fault") && words.contains("core file"),
+            "{words}"
+        );
+        // Flatpak / bwrap report 128 + the signal as an ordinary exit code.
+        assert!(crash_words(&ExitStatus::from_raw(134 << 8)).is_some());
+        assert!(crash_words(&ExitStatus::from_raw(139 << 8)).is_some());
+    }
+
+    #[test]
+    fn a_normal_close_a_plain_failing_code_or_a_stop_is_not_a_crash() {
+        assert_eq!(crash_words(&ExitStatus::from_raw(0)), None);
+        // Some emulators end a normal session with a failing status.
+        assert_eq!(crash_words(&ExitStatus::from_raw(1 << 8)), None);
+        assert_eq!(crash_words(&ExitStatus::from_raw(2 << 8)), None);
+        // Closed by the player, the system or EmuWiz.
+        assert_eq!(crash_words(&ExitStatus::from_raw(libc::SIGTERM)), None);
+        assert_eq!(crash_words(&ExitStatus::from_raw(libc::SIGINT)), None);
+        assert_eq!(crash_words(&ExitStatus::from_raw(libc::SIGKILL)), None);
+        assert_eq!(crash_words(&ExitStatus::from_raw(libc::SIGHUP)), None);
+    }
+}
