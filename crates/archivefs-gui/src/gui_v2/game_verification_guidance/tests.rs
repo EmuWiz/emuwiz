@@ -967,7 +967,7 @@ fn each_reason_a_game_is_unchecked_opens_the_page_that_fixes_it_and_never_acts()
     use archivefs_core::dat::game_check::CheckFix;
     let game = fixture("ZX Spectrum", "tap").game;
     let id = game.archive.id;
-    let button = |fix| why_unchecked_button(fix, &game).map(|(label, route)| (label, route));
+    let button = |fix| why_unchecked_button(fix, &game);
     assert_eq!(
         button(CheckFix::ChooseMatch),
         Some(("Choose the match", Route::ReviewIdentity(id)))

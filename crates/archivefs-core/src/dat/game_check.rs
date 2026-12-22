@@ -127,10 +127,8 @@ pub fn check_of(one: &Buckets) -> Option<GameCheck> {
         CheckWhy::NeedsCheckingAgain
     } else if one.ready_to_check > 0 {
         CheckWhy::Ready
-    } else if let Some(wait) = one.waiting.keys().next() {
-        CheckWhy::Waiting(*wait)
     } else {
-        return None;
+        CheckWhy::Waiting(*one.waiting.keys().next()?)
     };
     Some(GameCheck { why })
 }
