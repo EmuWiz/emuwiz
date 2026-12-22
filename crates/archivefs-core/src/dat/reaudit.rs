@@ -327,12 +327,13 @@ impl ReauditPlan {
         for group in &mut self.groups {
             let sha = catalogues
                 .get(&group.source_id)
-                .and_then(|catalogue| catalogue.sha256.as_deref());
+                .and_then(|catalogue| catalogue.sha256.as_deref())
+                .map(|sha| super::dim_contents::answer_digest(&group.platform, sha));
             let source_id = group.source_id.clone();
             group.items.retain(|item| {
                 match notes
                     .get(&(item.archive_id, source_id.clone()))
-                    .and_then(|note| prior_attempt(note, sha, &item.path, now_unix))
+                    .and_then(|note| prior_attempt(note, sha.as_deref(), &item.path, now_unix))
                 {
                     Some(PriorAttempt::Settled) => settled += 1,
                     Some(PriorAttempt::RetryLater) => later += 1,
@@ -807,6 +808,9 @@ pub fn plan_first_matching_in(
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
     let unlisted = db.saved_dat_unlisted_sources().map_err(|e| e.to_string())?;
+    let before_dim = db
+        .unlisted_before_raw_disks_as_dim()
+        .map_err(|e| e.to_string())?;
     // (game, catalogue): what a previous run that saved nothing found.
     let tried: HashMap<(i64, String), crate::database::DatRecheckAttempt> = db
         .dat_recheck_attempts()
@@ -908,9 +912,12 @@ pub fn plan_first_matching_in(
         // the re-check's job. But "not in this catalogue" from one of several
         // is no answer from the others (one may have been added since), so
         // that game is matched against the whole set; the set's own "listed
-        // in none" record below then stops it being read again.
+        // in none" record below then stops it being read again. The same for
+        // an X68000 "not in this catalogue" from before raw disks were
+        // compared with DIM images: read once more, then it is marked.
         if saved_here.is_some_and(|sources| {
-            sources.contains(&source_id)
+            (sources.contains(&source_id)
+                && !before_dim.contains(&(archive.id, source_id.clone(), catalogue_sha.clone())))
                 || pool.iter().any(|c| {
                     sources.contains(&c.source_id)
                         && !unlisted.contains(&(archive.id, c.source_id.clone()))
@@ -986,7 +993,12 @@ pub fn plan_first_matching_in(
         if let Some(prior) = tried
             .get(&(archive.id, source_id.clone()))
             .and_then(|note| {
-                prior_attempt(note, Some(&catalogue_sha), &archive.absolute_path, now_unix)
+                let digest = if pool.is_empty() {
+                    super::dim_contents::answer_digest(platform, &catalogue_sha)
+                } else {
+                    catalogue_sha.clone()
+                };
+                prior_attempt(note, Some(&digest), &archive.absolute_path, now_unix)
             })
         {
             first.retry.insert(archive.id);
@@ -2838,12 +2850,16 @@ fn run_locked(
                     .chain(&outcome.settled_notes)
                     .cloned()
                     .collect();
+                // (A set's own digest already says how it was compared.)
+                let digest = outcome.catalogue_sha256.as_deref().map(|sha| {
+                    if group.pool.is_empty() {
+                        super::dim_contents::answer_digest(&group.platform, sha)
+                    } else {
+                        sha.to_string()
+                    }
+                });
                 let recorded = Database::open_existing(database_path).and_then(|mut db| {
-                    db.record_dat_recheck_attempts(
-                        &group.source_id,
-                        outcome.catalogue_sha256.as_deref(),
-                        &all,
-                    )
+                    db.record_dat_recheck_attempts(&group.source_id, digest.as_deref(), &all)
                 });
                 if let Err(error) = recorded {
                     report.warnings.push(format!(

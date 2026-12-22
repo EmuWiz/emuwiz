@@ -30,8 +30,9 @@ use super::archive::{ArchiveMemberStatus, ArchivePassCompletion};
 use super::audit::{AuditVerdict, KnownFileEvidence, audit_one};
 use super::index::DatIndex;
 use super::model::DatEcosystem;
+use super::set::SetState;
 use super::sources::audit_run::{
-    DatArchiveAudit, DatArchiveMemberAudit, DatAuditOutcome, safe_archive_member_name,
+    DatArchiveAudit, DatArchiveMemberAudit, DatAuditOutcome, UnhashedFile, safe_archive_member_name,
 };
 use crate::identity_source::hashing::{Crc32, FileFingerprint, HASH_CHUNK_BYTES};
 use crate::safe_read::{TrustedRoots, open_bounded_read};
@@ -155,6 +156,8 @@ fn evidence(name: &Path) -> KnownFileEvidence {
 /// Compares a disk that matched nothing by its own hashes. `read` hands over
 /// the disk's bytes, and is called only when the catalogue has a DIM image
 /// with the CRC32 this disk would have. `None`: nothing new was found.
+/// `NoUsableEvidence`: the catalogue has it by CRC32, but the disk could not
+/// be read again, so nothing may be concluded from it.
 pub(crate) fn compare(
     name: &Path,
     size: u64,
@@ -180,10 +183,9 @@ pub(crate) fn compare(
         return matches!(verdict, AuditVerdict::Probable { .. }).then_some((verdict, known));
     }
     let mut hashes = WithHeader::new();
-    if !read(&mut hashes) {
-        return None;
-    }
-    let known = hashes.finish(name)?;
+    let Some(known) = read(&mut hashes).then(|| hashes.finish(name)).flatten() else {
+        return Some((AuditVerdict::NoUsableEvidence, evidence(name)));
+    };
     let verdict = match audit_one(&known, index) {
         AuditVerdict::Exact {
             game_name,
@@ -222,6 +224,34 @@ pub(crate) fn compare(
         _ => return None,
     };
     Some((verdict, known))
+}
+
+/// A file or archive [`compare`] could not read again. The check says so and
+/// tries it another day; it never says that no catalogue has the game.
+pub(crate) fn not_read_again(path: &Path) -> UnhashedFile {
+    UnhashedFile {
+        path: path.to_string_lossy().into_owned(),
+        file_name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        code: "second-read-failed".into(),
+        detail: "the disk could not be read again to compare it with the catalogue's DIM image"
+            .into(),
+    }
+}
+
+/// The digest under which an answer from one catalogue is remembered. Raw
+/// disks are compared with DIM images now, so an answer about an X68000 game
+/// from before that is not the one the same catalogue gives today.
+pub(crate) fn answer_digest(platform: &str, catalogue_sha256: &str) -> String {
+    if !is_x68000(Some(platform)) {
+        return catalogue_sha256.to_string();
+    }
+    sha2::Sha256::digest(format!("raw disks as DIM\n{catalogue_sha256}"))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Hands a loose file's bytes to `hashes`, if it is still the exact file the
@@ -307,6 +337,32 @@ fn numbers(numbers: &[u32]) -> String {
     format!("{word} {}", list.join(", "))
 }
 
+/// What `archive` lacks of the catalogue entry `game`: an entry can list
+/// several files, and only one that is wholly here is that game. `None` when
+/// it is complete, or when no exact match says anything about the whole.
+fn missing_files(
+    outcome: &DatAuditOutcome,
+    archive: &DatArchiveAudit,
+    game: &str,
+) -> Option<String> {
+    let set = outcome.sets.iter().find(|set| {
+        set.archive_path == archive.archive_path
+            && set.identity.game_name == game
+            && set.state != SetState::Complete
+    })?;
+    let missing: Vec<&str> = set
+        .members_required
+        .iter()
+        .filter(|name| !set.members_verified.contains(name))
+        .map(String::as_str)
+        .collect();
+    Some(if missing.is_empty() {
+        "the catalogue entry could not be confirmed as a whole".to_string()
+    } else {
+        format!("the catalogue also lists {}", missing.join(", "))
+    })
+}
+
 /// What an archive with X68000 disks is according to a TOSEC catalogue, and
 /// the member that stands for it. TOSEC lists every disk as an entry of its
 /// own, so the disks are counted here. `None`: nothing can be said, or the
@@ -324,6 +380,8 @@ pub(crate) fn judge_archive<'a>(
     }
     let mut games: BTreeMap<GameDisks, BTreeSet<u32>> = BTreeMap::new();
     let mut first: Option<(u32, &DatArchiveMemberAudit)> = None;
+    // Entries this archive holds only part of, with what is missing.
+    let mut short: BTreeMap<&str, String> = BTreeMap::new();
     let mut likely = Vec::new();
     let mut unlisted = Vec::new();
     for member in &archive.members {
@@ -345,6 +403,9 @@ pub(crate) fn judge_archive<'a>(
                 if matches!(verdict, AuditVerdict::Probable { .. }) {
                     likely.push(name);
                 }
+                if let Some(missing) = missing_files(outcome, archive, game_name) {
+                    short.insert(game_name, missing);
+                }
                 if first.is_none_or(|(known, _)| number < known) {
                     first = Some((number, member));
                 }
@@ -356,17 +417,17 @@ pub(crate) fn judge_archive<'a>(
             (
                 ArchiveMemberStatus::HashComplete,
                 Some(AuditVerdict::NotInDat | AuditVerdict::NoUsableEvidence),
-            ) => {
-                if !super::library_identity_projection::is_ancillary_name(name) {
-                    unlisted.push(name);
-                }
+            ) if super::library_identity_projection::is_ancillary_name(name) => {}
+            (ArchiveMemberStatus::HashComplete, Some(AuditVerdict::NotInDat)) => {
+                unlisted.push(name);
             }
+            // Also a disk that could not be read again: nothing is concluded.
             _ => return None,
         }
     }
     let (_, member) = first?;
     let whole = |(game, disks): (&GameDisks, &BTreeSet<u32>)| disks.len() == game.of as usize;
-    if unlisted.is_empty() && games.iter().all(whole) {
+    if unlisted.is_empty() && short.is_empty() && games.iter().all(whole) {
         if games.len() > 1 {
             return None;
         }
@@ -385,6 +446,7 @@ pub(crate) fn judge_archive<'a>(
     }
     let mut parts: Vec<String> = games
         .iter()
+        .filter(|(game, _)| !short.contains_key(game.title.as_str()))
         .map(|(game, disks)| {
             let here: Vec<u32> = disks.iter().copied().collect();
             let missing: Vec<u32> = (1..=game.of).filter(|n| !disks.contains(n)).collect();
@@ -401,6 +463,11 @@ pub(crate) fn judge_archive<'a>(
             }
         })
         .collect();
+    parts.extend(
+        short
+            .iter()
+            .map(|(game, missing)| format!("{game}: {missing}")),
+    );
     if !likely.is_empty() {
         parts.push(format!("only likely: {}", likely.join(", ")));
     }
@@ -414,6 +481,15 @@ pub(crate) fn judge_archive<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_x68000_answers_are_remembered_under_another_digest() {
+        assert_eq!(answer_digest("Game Boy", "abc"), "abc");
+        let digest = answer_digest(PLATFORM, "abc");
+        assert_ne!(digest, "abc");
+        assert_ne!(digest, answer_digest(PLATFORM, "abd"));
+        assert_eq!(digest.len(), 64);
+    }
 
     #[test]
     fn the_header_changes_every_crc_the_same_way() {
@@ -430,6 +506,41 @@ mod tests {
             let dim = u32::from_str_radix(&dim.finish_hex(), 16).unwrap();
             assert_eq!(raw ^ dim, CRC_CHANGE);
         }
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_read_again_is_no_answer() {
+        let disk = vec![7_u8; RAW_SIZE as usize];
+        let crc = |parts: &[&[u8]]| {
+            let mut crc = Crc32::new();
+            parts.iter().for_each(|part| crc.update(part));
+            crc.finish_hex()
+        };
+        let list = tempfile::NamedTempFile::new().unwrap();
+        let size = RAW_SIZE + HEADER_SIZE as u64;
+        let dim = crc(&[&header(), &disk]);
+        std::fs::write(
+            list.path(),
+            format!(
+                "<datafile><header><name>X</name></header><game name=\"G\">\
+                 <rom name=\"G.dim\" size=\"{size}\" crc=\"{dim}\"/></game></datafile>"
+            ),
+        )
+        .unwrap();
+        let parsed = crate::dat::parsers::parse_dat_file(
+            list.path(),
+            crate::dat::limits::DatLimits::default(),
+        )
+        .unwrap();
+        let index = DatIndex::build(&parsed.dat);
+        let raw = crc(&[&disk]);
+        let found = compare(Path::new("G.hdm"), RAW_SIZE, &raw, &index, |_| false);
+        assert!(matches!(found, Some((AuditVerdict::NoUsableEvidence, _))));
+        // Cut short: not the disk either.
+        let found = compare(Path::new("G.hdm"), RAW_SIZE, &raw, &index, |hashes| {
+            hashes.write_all(&disk[1..]).is_ok()
+        });
+        assert!(matches!(found, Some((AuditVerdict::NoUsableEvidence, _))));
     }
 
     #[test]

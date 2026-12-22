@@ -486,6 +486,7 @@ mod candidate_name_tests {
                 Vec::new()
             },
             audit_file: Some(FileFingerprint::observe(&path).expect("fingerprint")),
+            raw_disks_as_dim: false,
         };
         database
             .persist_library_dat_identity(archive_id, &persisted)

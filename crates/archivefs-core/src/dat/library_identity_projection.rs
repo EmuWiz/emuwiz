@@ -253,6 +253,7 @@ pub fn project_dat_audit_for_library_identity(
             Vec::new()
         };
         persisted.disc_members = disc_members;
+        persisted.raw_disks_as_dim = super::dim_contents::is_x68000(outcome.platform.as_deref());
         persisted.audit_file = outcome
             .known_hashes
             .get(&entry.local_path)
@@ -449,6 +450,7 @@ fn project_archive_members_onto_parents(
             algorithm,
         });
         identity.audited_hashes = outer;
+        identity.raw_disks_as_dim = super::dim_contents::is_x68000(outcome.platform.as_deref());
         identity.audit_file = outcome
             .known_hashes
             .get(&local_path)

@@ -786,7 +786,7 @@ pub fn run_dat_audit_with_targets(
     let population = hashed.population;
     let scan = hashed.scan;
     let known = hashed.known;
-    let unhashed = hashed.unhashed;
+    let mut unhashed = hashed.unhashed;
     let bytes_hashed = hashed.bytes_hashed;
     let fingerprints = hashed.fingerprints;
 
@@ -850,7 +850,7 @@ pub fn run_dat_audit_with_targets(
         trusted,
         cancel,
     );
-    match_raw_disks_with_dim_images(
+    unhashed.extend(match_raw_disks_with_dim_images(
         &mut report.entries,
         &known,
         &fingerprints,
@@ -858,7 +858,7 @@ pub fn run_dat_audit_with_targets(
         request.platform.as_deref(),
         trusted,
         cancel,
-    );
+    ));
     if cancelled(cancel) {
         return Err(DatAuditError::Cancelled);
     }
@@ -943,6 +943,7 @@ pub fn run_dat_audit_with_targets(
         request.platform.as_deref(),
         trusted,
         cancel,
+        &mut unhashed,
     ));
     if cancelled(cancel) {
         return Err(DatAuditError::Cancelled);
@@ -1218,10 +1219,11 @@ fn match_raw_disks_with_dim_images(
     platform: Option<&str>,
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
-) {
-    use crate::dat::dim_contents::{compare, is_x68000, raw_disk_name, read_file};
+) -> Vec<UnhashedFile> {
+    use crate::dat::dim_contents::{compare, is_x68000, not_read_again, raw_disk_name, read_file};
+    let mut unread = Vec::new();
     if !is_x68000(platform) {
-        return;
+        return unread;
     }
     let known: std::collections::HashMap<&str, &KnownFileEvidence> = known
         .iter()
@@ -1229,7 +1231,7 @@ fn match_raw_disks_with_dim_images(
         .collect();
     for entry in entries.iter_mut() {
         if cancelled(cancel) {
-            return;
+            return unread;
         }
         let path = Path::new(&entry.local_path);
         if !matches!(entry.verdict, AuditVerdict::NotInDat) || !raw_disk_name(path) {
@@ -1247,23 +1249,29 @@ fn match_raw_disks_with_dim_images(
         if let Some((verdict, _)) = compare(path, size, crc32, index, |hashes| {
             read_file(path, trusted, cancel, fingerprint, hashes)
         }) {
+            if matches!(verdict, AuditVerdict::NoUsableEvidence) {
+                unread.push(not_read_again(path));
+            }
             entry.verdict = verdict;
         }
     }
+    unread
 }
 
 /// The same for the disks inside ZIP archives, streamed in memory. Returns
-/// the archives whose members changed.
+/// the archives whose members changed; `unread` gets the ones with a disk that
+/// could not be read again.
 fn match_zipped_raw_disks_with_dim_images(
     archives: &mut [DatArchiveAudit],
     index: &DatIndex,
     platform: Option<&str>,
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
+    unread: &mut Vec<UnhashedFile>,
 ) -> std::collections::HashSet<PathBuf> {
     use crate::dat::archive::limits::ArchiveLimits;
     use crate::dat::archive::zip::{ZipMemberRequest, stream_zip_member_into};
-    use crate::dat::dim_contents::{compare, is_x68000};
+    use crate::dat::dim_contents::{compare, is_x68000, not_read_again};
     let mut changed = std::collections::HashSet::new();
     if !is_x68000(platform) {
         return changed;
@@ -1309,6 +1317,12 @@ fn match_zipped_raw_disks_with_dim_images(
                 .is_ok()
             });
             if let Some((verdict, evidence)) = found {
+                if matches!(verdict, AuditVerdict::NoUsableEvidence) {
+                    let failed = not_read_again(&archive.archive_path);
+                    if !unread.contains(&failed) {
+                        unread.push(failed);
+                    }
+                }
                 member.matched_refs = matched_refs_for_verdict(&verdict, &evidence, index);
                 member.verdict = Some(verdict);
                 changed.insert(archive.archive_path.clone());
