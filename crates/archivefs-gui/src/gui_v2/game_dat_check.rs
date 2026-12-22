@@ -101,7 +101,7 @@ pub(super) enum Stage {
 }
 
 enum Message {
-    Catalogues(Result<Loaded, String>),
+    Catalogues(Result<Box<Loaded>, String>),
     Preview(Result<Box<VerificationPreview>, String>),
     Progress(String),
     Done(Result<(VerificationTotals, Option<&'static str>), String>),
@@ -393,7 +393,7 @@ impl State {
                 let rows = list_installed_catalogues(inputs.inventory.inputs());
                 let matches = header_matches(&inputs);
                 let unused = unused_catalogue(&inputs.inventory, &platform);
-                (inputs, rows, matches, unused)
+                Box::new((inputs, rows, matches, unused))
             });
             let _ = sender.send(Message::Catalogues(result));
         });
@@ -603,7 +603,8 @@ impl State {
                 Message::Catalogues(result) => {
                     self.receiver = None;
                     match result {
-                        Ok((inputs, rows, matches, unused)) => {
+                        Ok(loaded) => {
+                            let (inputs, rows, matches, unused) = *loaded;
                             let platform = self
                                 .target
                                 .as_ref()

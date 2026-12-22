@@ -170,10 +170,11 @@ fn check(context: &egui::Context, app: &mut App, lists: &[Listed]) {
             .0
             .to_health(&entry.path, entry.kind);
         entry.enabled = *enabled;
-        if *file == DELETED {
-            std::fs::remove_file(&entry.path).unwrap();
-        }
+        let written = entry.path.clone();
         registry.add(entry).unwrap();
+        if *file == DELETED {
+            std::fs::remove_file(written).unwrap();
+        }
     }
     let inputs = Inputs {
         database: folder.path().join("library.sqlite3"),
