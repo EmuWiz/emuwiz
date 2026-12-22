@@ -2123,6 +2123,7 @@ mod chosen_installation_tests {
         let fallback = paths(&roots);
         choose(None);
         assert_eq!(chosen, vec![programs[1].clone()]);
-        assert_eq!(fallback, before);
+        // A chosen copy that has gone never lets another copy start.
+        assert!(fallback.is_empty(), "{fallback:?}");
     }
 }

@@ -23,6 +23,7 @@
 pub(crate) mod amiga_adf;
 pub(crate) mod amstrad_cpc;
 pub(crate) mod answers;
+pub(crate) mod chosen_copy;
 pub(crate) mod archive_member;
 pub(crate) mod azahar_homebrew;
 pub(crate) mod beebjit;

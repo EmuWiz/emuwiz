@@ -7,7 +7,7 @@
 //! disagree. It records a program path or a Flatpak app id only; no emulator
 //! setting, save or game file is touched by choosing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -121,7 +121,16 @@ pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
 /// [`prefer_chosen_installation`], or a saved Flatpak choice is ignored.
 #[must_use]
 pub fn prefer_chosen<T>(emulator_id: &str, items: Vec<T>, path_of: impl Fn(&T) -> &Path) -> Vec<T> {
-    prefer_chosen_installation(emulator_id, items, |item| Found::Program(path_of(item)))
+    let Some(chosen) = chosen_program(emulator_id) else {
+        return items;
+    };
+    if !items.iter().any(|item| path_of(item) == chosen) {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|item| path_of(item) == chosen)
+        .collect()
 }
 
 /// How a finder identifies one installation it found.
@@ -145,8 +154,13 @@ impl Choice {
 
 /// [`prefer_chosen`] for finders that report Flatpaks too: a saved Flatpak
 /// choice keeps only that Flatpak, a saved program keeps only that program.
-/// The fallback is the same: with no choice, or a choice no longer among
-/// `items`, every item is returned and the adapter's own rules apply.
+/// With no choice every item is returned and the adapter's own rules apply.
+///
+/// A saved choice that is not among `items` (the program was removed, or the
+/// `flatpak` program is missing) returns nothing: Play refuses instead of
+/// silently starting a different copy, which may keep different saves and
+/// settings. Emulator Setup then says the chosen installation can no longer
+/// be found and offers to choose again or forget the choice.
 #[must_use]
 pub fn prefer_chosen_installation<T>(
     emulator_id: &str,
@@ -154,15 +168,41 @@ pub fn prefer_chosen_installation<T>(
     found: impl Fn(&T) -> Found<'_>,
 ) -> Vec<T> {
     let Some(chosen) = get(emulator_id) else {
+        note_missing(emulator_id, false);
         return items;
     };
-    if !items.iter().any(|item| chosen.is(found(item))) {
-        return items;
-    }
-    items
+    let kept: Vec<T> = items
         .into_iter()
         .filter(|item| chosen.is(found(item)))
-        .collect()
+        .collect();
+    note_missing(emulator_id, kept.is_empty());
+    kept
+}
+
+/// Emulators whose saved choice matched none of the installations their
+/// finder found in its latest search.
+static CHOSEN_MISSING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn note_missing(emulator_id: &str, missing: bool) {
+    let mut set = CHOSEN_MISSING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if missing {
+        set.insert(key(emulator_id));
+    } else {
+        set.remove(&key(emulator_id));
+    }
+}
+
+/// Whether `emulator_id`'s finder, in its latest search, found none of the
+/// installation the player chose. Play then refuses rather than start a
+/// different copy, and says this is the reason.
+#[must_use]
+pub fn chosen_installation_missing(emulator_id: &str) -> bool {
+    CHOSEN_MISSING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&key(emulator_id))
 }
 
 /// A finder's [`Found`] for an installation described by `launch`.
@@ -359,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flatpak_choice_keeps_only_that_flatpak_and_a_missing_one_keeps_all() {
+    fn a_flatpak_choice_keeps_only_that_flatpak_and_a_missing_one_keeps_nothing() {
         let _guard = test_guard();
         let items = [
             Found::Program(Path::new("/usr/bin/pcsx2")),
@@ -373,8 +413,6 @@ mod tests {
             }),
         );
         let kept = prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item);
-        // The older path-only filter cannot see a Flatpak choice.
-        let path_only = prefer_chosen("PCSX2", vec![Path::new("/usr/bin/pcsx2")], |path| path);
         set_in_memory_for_test(
             "PCSX2",
             Some(Choice::Flatpak {
@@ -382,10 +420,15 @@ mod tests {
             }),
         );
         let gone = prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item);
+        let gone_noted = chosen_installation_missing("pcsx2");
         set_in_memory_for_test("PCSX2", None);
+        let unchosen = prefer_chosen_installation("PCSX2", items.to_vec(), |item| *item);
         assert_eq!(kept, vec![Found::Flatpak("net.pcsx2.PCSX2")]);
-        assert_eq!(path_only.len(), 1);
-        assert_eq!(gone, items.to_vec());
+        // A chosen copy that has gone never lets another copy start.
+        assert!(gone.is_empty());
+        assert!(gone_noted);
+        assert!(!chosen_installation_missing("pcsx2"));
+        assert_eq!(unchosen, items.to_vec());
     }
 
     #[test]

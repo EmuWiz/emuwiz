@@ -2024,6 +2024,71 @@ mod tests {
             .unwrap()
     }
 
+    /// The owner's machine: RPCS3 saved as the Flatpak in Emulator Setup,
+    /// with a native copy also installed. Only the Flatpak profile may bind;
+    /// a saved program that is gone lets neither copy start.
+    #[test]
+    fn a_saved_flatpak_choice_binds_only_the_flatpak_profile() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        // User Flatpak: deployed app, `flatpak` program on PATH, settings.
+        let (roots, flatpak) = flatpak_fixture(dir.path(), true);
+        // Native copy in a searched folder, and its settings folder.
+        let native = dir.path().join(".local/bin/rpcs3");
+        write_file(&native, b"native executable");
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let native_config = roots.xdg_config_home.join("rpcs3");
+        write_file(&native_config.join("config.yml"), b"Core:\n");
+        let bindings = |roots: &Rpcs3ProfileDiscoveryRoots| {
+            let profiles = discover_rpcs3_profiles(roots).profiles;
+            let bind = |kind: Rpcs3InstallationType, path: Option<&Path>| {
+                let profile = profiles
+                    .iter()
+                    .find(|profile| {
+                        profile.installation_type == kind
+                            && path.is_none_or(|path| profile.configuration_path == path)
+                    })
+                    .expect("profile discovered");
+                resolve_rpcs3_native_launch_binding(profile)
+            };
+            (
+                bind(Rpcs3InstallationType::FlatpakUser, None),
+                bind(Rpcs3InstallationType::Native, Some(native_config.as_path())),
+            )
+        };
+
+        set_in_memory_for_test(
+            "RPCS3",
+            Some(Choice::Flatpak {
+                app_id: FLATPAK_APP_ID.into(),
+            }),
+        );
+        let (flatpak_chosen, native_when_flatpak_chosen) = bindings(&roots);
+        set_in_memory_for_test(
+            "RPCS3",
+            Some(Choice::Path {
+                path: dir.path().join("gone/rpcs3"),
+            }),
+        );
+        let (flatpak_when_gone, native_when_gone) = bindings(&roots);
+        set_in_memory_for_test("RPCS3", None);
+
+        let binding = flatpak_chosen.expect("the saved Flatpak binds");
+        assert_eq!(binding.executable, flatpak);
+        assert!(matches!(
+            binding.installation,
+            crate::launch::installation::LaunchInstallation::Flatpak { .. }
+        ));
+        assert!(
+            native_when_flatpak_chosen.is_err(),
+            "the native copy must not bind: {native_when_flatpak_chosen:?}"
+        );
+        assert!(flatpak_when_gone.is_err(), "{flatpak_when_gone:?}");
+        assert!(native_when_gone.is_err(), "{native_when_gone:?}");
+    }
+
     #[test]
     fn flatpak_profile_without_a_flatpak_executable_is_blocked_not_guessed() {
         let dir = tempfile::tempdir().unwrap();
@@ -3347,6 +3412,7 @@ mod chosen_installation_tests {
         let fallback = paths(&roots);
         choose(None);
         assert_eq!(chosen, vec![programs[1].clone()]);
-        assert_eq!(fallback, before);
+        // A chosen copy that has gone never lets another copy start.
+        assert!(fallback.is_empty(), "{fallback:?}");
     }
 }
