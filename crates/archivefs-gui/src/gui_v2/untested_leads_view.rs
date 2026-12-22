@@ -25,8 +25,10 @@ use super::library::Game;
 /// What the installed list says about one game.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Lead {
-    /// No list is installed (or it cannot be read): nothing is known about this game.
+    /// No list is installed: nothing is known about this game.
     NoList,
+    /// A list is installed but could not be read: nothing is known about this game.
+    Unreadable,
     /// A list is installed and has nothing for this game.
     NoMatch,
     /// A list is installed and has `sets` file(s) with `cheats` codes for it.
@@ -35,6 +37,8 @@ pub(super) enum Lead {
         cheats: usize,
         /// A set declares this game's own fingerprint. Never true for a name match.
         exact: bool,
+        /// The list of matches hit its size limit, so there may be more.
+        at_least: bool,
     },
 }
 
@@ -42,11 +46,14 @@ pub(super) enum Lead {
 pub(super) fn lead_line(lead: &Lead) -> String {
     match lead {
         Lead::NoList => "A public list of cheat codes (libretro, CC BY-SA 4.0) can be downloaded in Cheats & Mods. Until it is, EmuWiz cannot say whether it has codes for this game.".to_string(),
+        Lead::Unreadable => "The public cheat list (libretro, CC BY-SA 4.0) is installed but could not be read, so EmuWiz cannot say whether it has codes for this game. Check it in Cheats & Mods.".to_string(),
         Lead::NoMatch => "The installed public cheat list (libretro, CC BY-SA 4.0) has no codes for this game.".to_string(),
-        Lead::Found { sets, cheats, exact } => format!(
-            "Untested lead: the public cheat list (libretro, CC BY-SA 4.0) has {cheats} code{} for this game in {sets} file{}. Not tested by EmuWiz.{}",
-            if *cheats == 1 { "" } else { "s" },
-            if *sets == 1 { "" } else { "s" },
+        Lead::Found { sets, cheats, exact, at_least } => format!(
+            "Untested lead: the public cheat list (libretro, CC BY-SA 4.0) has {}{cheats} code{} for this game in {}{sets} file{}. Not tested by EmuWiz.{}",
+            if *at_least { "at least " } else { "" },
+            if *cheats == 1 && !*at_least { "" } else { "s" },
+            if *at_least { "at least " } else { "" },
+            if *sets == 1 && !*at_least { "" } else { "s" },
             if *exact {
                 " The file names this game's own fingerprint."
             } else {
@@ -82,6 +89,7 @@ pub(super) fn look_in(catalogue_root: &Path, archive: &CheatCandidateArchive) ->
             sets,
             cheats,
             exact,
+            at_least: list.truncated,
         }
     }
 }
@@ -90,7 +98,7 @@ pub(super) fn look_in(catalogue_root: &Path, archive: &CheatCandidateArchive) ->
 pub(super) fn look(cache_root: &Path, archive: &CheatCandidateArchive) -> Lead {
     for source in trusted_retroarch_cheat_sources() {
         let Ok(inspection) = inspect_retroarch_cheat_source(&source.source_id, cache_root) else {
-            return Lead::NoList;
+            return Lead::Unreadable;
         };
         let Some(path) = inspection
             .current_catalogue_path
@@ -99,7 +107,7 @@ pub(super) fn look(cache_root: &Path, archive: &CheatCandidateArchive) -> Lead {
             continue;
         };
         if path.lossy {
-            return Lead::NoList;
+            return Lead::Unreadable;
         }
         return look_in(Path::new(&path.display), archive);
     }
@@ -154,7 +162,7 @@ impl UntestedLeads {
                     Some(*id)
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.known.insert(*id, Lead::NoList);
+                    self.known.insert(*id, Lead::Unreadable);
                     Some(*id)
                 }
                 Err(TryRecvError::Empty) => None,
