@@ -817,6 +817,146 @@ fn copies_go_to_emuwiz_own_folder_unless_another_is_chosen() {
     assert!(!f.folder.join("copies").exists());
 }
 
+/// A library of its own: the game folders in `sources`, and no games yet.
+fn library_of(root: &Path, sources: &[&Path]) -> (PathBuf, PathBuf) {
+    let (config, database) = (root.join("config.toml"), root.join("library.sqlite3"));
+    fs::create_dir_all(root.join("mount")).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "source_folders = []\nmount_root = \"{}\"\nratarmount_bin = \"ratarmount\"\n",
+            root.join("mount").display()
+        ),
+    )
+    .unwrap();
+    for source in sources {
+        archivefs_core::add_source_folder_at(&config, &database, source).unwrap();
+    }
+    (config, database)
+}
+
+fn game_folders(config: &Path) -> Vec<PathBuf> {
+    archivefs_core::load_source_folder_configs_from(config)
+        .unwrap()
+        .into_iter()
+        .map(|source| source.path)
+        .collect()
+}
+
+fn listed(database: &Path) -> Vec<PathBuf> {
+    archivefs_core::Database::open_read_only(database)
+        .unwrap()
+        .load_archives()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.absolute_path)
+        .collect()
+}
+
+fn put_copy(f: &Saturn, folder: &Path) -> PathBuf {
+    let copy = folder.join("Game - patched");
+    fs::create_dir_all(&copy).unwrap();
+    for name in ["game.cue", "data.bin", "audio.bin"] {
+        fs::copy(f.folder.join(name), copy.join(name)).unwrap();
+    }
+    copy
+}
+
+/// A copy put inside a game folder uses that game folder, also when that
+/// folder is a link: adding it again would list every game in it twice.
+#[test]
+fn a_folder_inside_a_game_folder_is_not_added_again() {
+    let f = saturn();
+    let root = fs::canonicalize(f.temp.path()).unwrap();
+    let games = root.join("games");
+    let copy = put_copy(&f, &games.join("Saturn"));
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&games, &link).unwrap();
+    let (config, database) = library_of(&root.join("profile"), &[&games]);
+    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
+    let before = listed(&database);
+    assert!(!before.is_empty());
+
+    assert_eq!(
+        place::update_library_at(&config, &database, &copy),
+        LibraryUpdate::Later
+    );
+    assert_eq!(game_folders(&config), [games.clone()]);
+    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
+    assert_eq!(listed(&database), before, "one row per game");
+
+    // The same when the game folder is written as a link to it.
+    fs::write(
+        &config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace(games.to_str().unwrap(), link.to_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(game_folders(&config), [link.clone()]);
+    assert_eq!(
+        place::update_library_at(&config, &database, &copy),
+        LibraryUpdate::Later
+    );
+    assert_eq!(game_folders(&config), [link]);
+}
+
+/// "games2" is not inside "games", and only the system's folder is added, not
+/// the whole folder that was chosen. A folder that holds a game folder is not.
+#[test]
+fn only_a_folder_new_to_the_library_is_added() {
+    let f = saturn();
+    let root = fs::canonicalize(f.temp.path()).unwrap();
+    let games = root.join("games");
+    fs::create_dir_all(&games).unwrap();
+    let copy = put_copy(&f, &root.join("games2/Saturn"));
+    let (config, database) = library_of(&root.join("profile"), &[&games]);
+    assert_eq!(
+        place::update_library_at(&config, &database, &copy),
+        LibraryUpdate::Read
+    );
+    let added = root.join("games2/Saturn");
+    assert_eq!(game_folders(&config), [games, added.clone()]);
+    assert!(listed(&database).iter().any(|row| row.starts_with(&copy)));
+
+    let outer = put_copy(&f, &root.join("games2"));
+    let update = place::update_library_at(&config, &database, &outer);
+    assert_eq!(update, LibraryUpdate::NotAdded(root.join("games2")));
+    assert_eq!(game_folders(&config).len(), 2);
+    assert!(
+        library_note(Action::Publish, Some(&update))
+            .unwrap()
+            .contains("twice")
+    );
+}
+
+/// After EmuWiz was closed, copies in a folder chosen earlier are still found.
+#[test]
+fn a_folder_chosen_earlier_is_searched_after_a_restart() {
+    let _data = archivefs_core::test_environment::isolate_test_data();
+    let f = saturn();
+    let chosen = fs::canonicalize(f.temp.path()).unwrap().join("elsewhere");
+    let mut place = Place {
+        system: Some("Saturn"),
+        ..beside(&f.home(), &f.folder)
+    };
+    place.chosen = Some(chosen.clone());
+    assert_eq!(place.prepare().unwrap(), chosen.join("Saturn"));
+    place.prepare().unwrap();
+    place.chosen = None;
+    let searched = place.searched();
+    let found = searched.iter().filter(|at| **at == chosen.join("Saturn"));
+    assert_eq!(found.count(), 1, "{searched:?}");
+}
+
+#[test]
+fn undo_says_when_the_library_list_is_not_up_to_date_yet() {
+    let said = library_note(Action::Undo, Some(&LibraryUpdate::Later)).unwrap();
+    assert!(said.contains("Search for Games"), "{said}");
+    assert_eq!(library_note(Action::Undo, Some(&LibraryUpdate::Read)), None);
+    assert_eq!(library_note(Action::Undo, None), None);
+}
+
 /// A drive that stops answering must not hold the page: Cancel frees it at
 /// once, a new check can start, and the old answer is dropped.
 #[test]

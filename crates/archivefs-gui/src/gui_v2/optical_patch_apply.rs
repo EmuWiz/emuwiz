@@ -20,7 +20,7 @@ mod gdi;
 mod place;
 mod saturn;
 
-use place::Place;
+use place::{LibraryUpdate, Place};
 
 pub(super) use gdi::{applies as gdi_applies, show as show_gdi};
 pub(super) use saturn::{applies as saturn_applies, show as show_saturn};
@@ -252,9 +252,9 @@ enum Action {
     Publish,
 }
 
-const UNDONE: &str = "Undone: the patched copy is no longer in the library. EmuWiz keeps it, \
-                      so you can put it back. The original is unchanged.";
-const PUBLISHED: &str = "Done: the patched copy is in the library again.";
+const UNDONE: &str = "Undone: the patched copy is out of your games. EmuWiz keeps it, so you can \
+                      put it back. The original is unchanged.";
+const PUBLISHED: &str = "Done: the patched copy is back in your games.";
 const NOTHING_CHANGED: &str = "Nothing was changed.";
 
 fn run(action: Action, journal: &Path) -> Result<String, String> {
@@ -345,11 +345,41 @@ fn all_records(place: &Place) -> History {
 }
 
 /// After a copy appeared or went: the library, then this disc's records.
-fn settle(ctx: &egui::Context, place: &Place, destination: Option<&Path>) -> History {
-    if destination.is_some_and(|destination| place.update_library(destination)) {
+/// `None` when nothing appeared or went.
+fn settle(
+    ctx: &egui::Context,
+    place: &Place,
+    destination: Option<&Path>,
+) -> (History, Option<LibraryUpdate>) {
+    let update = destination.map(|destination| place.update_library(destination));
+    if update == Some(LibraryUpdate::Read) {
         ctx.data_mut(|data| data.insert_temp(reload_request_id(), true));
     }
-    all_records(place)
+    (all_records(place), update)
+}
+
+fn not_added(folder: &Path) -> String {
+    format!(
+        "The copy does not show up in your library: {} holds one of your game folders, and \
+         adding it would list those games twice. Choose another folder for the next copy.",
+        folder.display()
+    )
+}
+
+/// What the library list shows after Undo or putting a copy back, when it
+/// could not be brought up to date at once.
+fn library_note(action: Action, update: Option<&LibraryUpdate>) -> Option<String> {
+    match (update?, action) {
+        (LibraryUpdate::Read, _) => None,
+        (LibraryUpdate::Later, Action::Undo) => {
+            Some("The library still lists it until your next Search for Games.".into())
+        }
+        (LibraryUpdate::Later, Action::Publish) => {
+            Some("The library lists it after your next Search for Games.".into())
+        }
+        (LibraryUpdate::NotAdded(_), Action::Undo) => None,
+        (LibraryUpdate::NotAdded(folder), Action::Publish) => Some(not_added(folder)),
+    }
 }
 
 impl Workflow {
@@ -690,9 +720,16 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
     if let Some(reviewed) = apply_now {
         let (shared, place) = (shared.clone(), place.clone());
         crate::gui_v2::backend::spawn_worker(move || {
-            let result = apply(&reviewed);
+            let mut result = apply(&reviewed);
             let made = result.as_ref().ok().map(|done| done.destination.as_path());
-            let found = settle(&ctx, &place, made);
+            let (found, update) = settle(&ctx, &place, made);
+            if let (Ok(done), Some(LibraryUpdate::NotAdded(folder))) = (&mut result, &update) {
+                let said = not_added(folder);
+                done.note = Some(match done.note.take() {
+                    Some(note) => format!("{note} {said}"),
+                    None => said,
+                });
+            }
             shared.lock().unwrap().finish_apply(result, found);
             ctx.request_repaint();
         });
@@ -700,13 +737,17 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
         let (shared, place) = (shared.clone(), place.clone());
         crate::gui_v2::backend::spawn_worker(move || {
             let result = run(action, &journal);
-            let found = settle(
+            let (found, update) = settle(
                 &ctx,
                 &place,
                 result.is_ok().then_some(destination.as_path()),
             );
             let mut state = shared.lock().unwrap();
-            state.note = Some(result.unwrap_or_else(|error| error));
+            let said = result.unwrap_or_else(|error| error);
+            state.note = Some(match library_note(action, update.as_ref()) {
+                Some(note) => format!("{said} {note}"),
+                None => said,
+            });
             state.pending = None;
             state.pending_confirmed = false;
             state.applied = None;

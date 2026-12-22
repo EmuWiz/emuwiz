@@ -188,6 +188,28 @@ fn all_supported_formats_preserve_audio_layout_and_sources() {
         );
     }
 }
+/// An IPS patch for a disc that is patched already writes the bytes that are
+/// there: no second copy is made of it.
+#[test]
+fn a_patch_that_changes_nothing_makes_no_copy() {
+    let (_temp, initial, destination) = fixture();
+    let source = fs::read(initial.source.join("data.bin")).unwrap();
+    fs::write(
+        &initial.patch,
+        patch_bytes("ips", &source, 30000, source[30000]),
+    )
+    .unwrap();
+    let plan = review_saturn_patch(
+        &initial.patch,
+        &destination,
+        &binding(&initial.manifest, &initial.patch),
+    )
+    .unwrap();
+    let error = plan.prepare().err().unwrap().to_string();
+    assert!(error.contains("This patch changes nothing"), "{error}");
+    assert!(!destination.exists());
+    assert!(nothing_staged_beside(&destination));
+}
 #[test]
 fn shared_recovery_collision_undo_republish_and_corruption() {
     let (_temp, plan, destination) = fixture();

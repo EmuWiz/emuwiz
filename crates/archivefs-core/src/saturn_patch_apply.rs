@@ -273,6 +273,11 @@ impl SaturnPatchPlan {
             return Err(refuse("patched component length changes optical layout"));
         }
         let content = Content::bytes(&output.bytes);
+        if content == *self.original.file(&self.target)? {
+            return Err(refuse(
+                "This patch changes nothing; the disc may already be patched",
+            ));
+        }
         fs::write(staging.join(&self.target), output.bytes)?;
         fs::rename(staging.join(&self.cue), staging.join(&self.output_cue))?;
         Ok(content)
