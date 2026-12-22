@@ -278,3 +278,12 @@ fn actual_import_results_preview_cancel_confirm_and_result_journey_preserves_rom
     assert_eq!(std::fs::read(root.join("new.z80")).unwrap(), new);
     assert_eq!(std::fs::read(root.join("existing.z80")).unwrap(), bytes);
 }
+
+#[test]
+fn import_history_before_any_scan_is_empty_but_a_lost_library_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("library.sqlite3");
+    assert_eq!(read_history(&database, 0).unwrap().len(), 0);
+    std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+    assert!(read_history(&database, 0).is_err());
+}

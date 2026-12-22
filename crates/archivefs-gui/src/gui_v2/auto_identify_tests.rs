@@ -744,6 +744,45 @@ fn pause_says_pausing_until_the_pass_and_the_count_have_really_stopped() {
 }
 
 #[test]
+fn a_profile_that_has_not_scanned_is_not_a_problem_but_a_lost_library_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("library.sqlite3");
+    let error = "database error: library database does not exist at /x/library.sqlite3";
+    assert!(never_scanned_at(error, &database));
+    // Any other error stays an error.
+    assert!(!never_scanned_at("database error: disk is full", &database));
+    // A library that may have existed keeps the warning.
+    std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+    assert!(!never_scanned_at(error, &database));
+}
+
+#[test]
+fn nothing_scanned_goes_away_once_a_count_or_a_pass_succeeds() {
+    let now = Instant::now();
+    let mut state = State {
+        nothing_scanned: true,
+        ..State::default()
+    };
+    assert!(state.status_line().starts_with("Nothing is scanned yet"));
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.nothing_scanned {
+        assert!(Instant::now() < deadline, "a good count never cleared it");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(!state.status_line().starts_with("Nothing is scanned yet"));
+
+    let mut pass = State {
+        nothing_scanned: true,
+        ..State::default()
+    };
+    pass.finish(now, Ok(AutoPassReport::default()));
+    assert!(!pass.nothing_scanned);
+    assert!(!pass.status_line().starts_with("Nothing is scanned yet"));
+}
+
+#[test]
 fn the_person_can_identify_beside_a_running_game_until_it_ends() {
     let now = Instant::now();
     let mut state = State::default();

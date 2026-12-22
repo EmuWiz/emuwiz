@@ -544,7 +544,7 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
             ReadinessPresentationState::NeedsSystem,
             &format!("The {system} system is only a guess from the folder"),
             &format!(
-                "EmuWiz only knows the system from the folder this file is in, and the file format is shared with other systems, so Play is not offered on that guess alone. Try anyway starts it once as {system} (or another compatible system) with a warning and saves nothing. To make it lasting, change the system permanently on Review identity. Catalogue (DAT) verification is not required."
+                "EmuWiz only knows the system from the folder this file is in, and the file format is shared with other systems, so Play is not offered on that guess alone. If every game in this folder is for {system}, open the Launch page and say so once: the whole folder then plays with one click. Or Try anyway starts just this game once as {system} (or another compatible system) with a warning and saves nothing. To make it lasting for this game, change the system permanently on Review identity. Catalogue (DAT) verification is not required."
             ),
             IdentitySummary::NeedsReview,
             SourceSummary::RecheckNeeded,

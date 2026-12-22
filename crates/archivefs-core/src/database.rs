@@ -27743,6 +27743,19 @@ mod library_absence_tests {
     }
 
     #[test]
+    fn source_views_before_any_setup_are_empty_but_a_lost_library_still_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let database = dir.path().join("library.sqlite3");
+        let views = crate::list_source_folder_views_at(&config, &database)
+            .expect("a profile that is not set up yet has no sources");
+        assert!(views.is_empty());
+        // The same missing file beside leftovers of a library is a real error.
+        std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+        assert!(crate::list_source_folder_views_at(&config, &database).is_err());
+    }
+
+    #[test]
     fn a_library_that_is_there_is_present() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.sqlite3");
