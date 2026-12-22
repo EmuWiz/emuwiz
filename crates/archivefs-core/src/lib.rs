@@ -3787,6 +3787,16 @@ pub fn list_source_folder_views_at(
     config_path: &Path,
     database_path: &Path,
 ) -> Result<Vec<SourceFolderView>> {
+    // A profile that has neither a settings file nor a library has not been
+    // set up yet: no sources, not a failure. A missing file beside an
+    // existing (or possibly lost) library keeps the real error.
+    if matches!(
+        fs::symlink_metadata(config_path),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    ) && library_absence(database_path) == LibraryAbsence::NeverCreated
+    {
+        return Ok(Vec::new());
+    }
     let sources = load_source_folder_configs_from(config_path)?;
     let database = Database::open_read_only(database_path)?;
     let records = database.list_source_folders()?;

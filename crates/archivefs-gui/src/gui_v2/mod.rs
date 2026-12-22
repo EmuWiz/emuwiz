@@ -1505,6 +1505,26 @@ impl App {
             self.saves_states.snapshots.local_copy.job = None;
         }
     }
+    /// Looks again at Xbox drives that were open, keeping the list shown.
+    /// Every such re-check reuses one Activity entry.
+    fn start_xbox_recheck(&mut self) {
+        const LABEL: &str = "Checking an Xbox drive that was open";
+        let xbox = &self.saves_states.xbox;
+        if xbox.job.is_some() {
+            return;
+        }
+        let id = match xbox.recheck_entry {
+            Some(id) if self.activity.reopen(id, LABEL) => id,
+            _ => self
+                .activity
+                .queue(LABEL, Route::Section(Section::Saves), false),
+        };
+        self.saves_states.xbox.recheck_entry = Some(id);
+        self.saves_states.xbox.job = Some(id);
+        if !self.send(id, Command::XboxSaves(Box::new(xbox_saves::Job::Read))) {
+            self.saves_states.xbox.job = None;
+        }
+    }
     fn start_single_file_restore(&mut self, label: &'static str, job: single_file_restore::Job) {
         if self.saves_states.single_file.job.is_some() {
             return;
@@ -3036,6 +3056,10 @@ impl App {
                                     // an Undo): the folder preview and any error
                                     // it showed are read again, ticks kept.
                                     self.folder_systems.loaded = false;
+                                    // A read that is running now started before
+                                    // this change: it is read again when it ends.
+                                    self.folder_systems.library_changed_during_read =
+                                        self.folder_systems.job.is_some();
                                 }
                                 Payload::Filter {
                                     indices,
@@ -3233,7 +3257,11 @@ impl App {
                                     let note = found.note.clone().unwrap_or_else(|| {
                                         "Read the folder systems. Nothing was changed.".into()
                                     });
-                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    let settled = match &found.stopped_part_way {
+                                        Some(error) => activity::Settled::Failed(error.clone()),
+                                        None => activity::Settled::Done,
+                                    };
+                                    self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
                                 Payload::LibraryFolders(found) => {

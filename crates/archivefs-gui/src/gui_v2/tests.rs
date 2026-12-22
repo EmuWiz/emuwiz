@@ -8,6 +8,8 @@ mod cheat_finder_slot;
 mod database_recovery;
 #[path = "tests/first_start_preferences.rs"]
 mod first_start_preferences;
+#[path = "tests/folder_systems_reload.rs"]
+mod folder_systems_reload;
 #[path = "tests/launch_refusal.rs"]
 mod launch_refusal;
 #[path = "tests/scheduled_maintenance.rs"]
@@ -2749,10 +2751,8 @@ fn a_finished_upgrade_reload_waits_for_a_load_already_in_flight() {
     app.load_job = Some(99);
     app.tools.database.library_changed = true;
     let _ = frame(&context, &mut app, [1280.0, 900.0]);
-    assert!(
-        app.tools.database.library_changed,
-        "the reload is kept, not dropped"
-    );
+    // Taken at once and kept as the app's own request until a load can run.
+    assert!(app.library_reload_wanted, "the reload is kept, not dropped");
     assert_eq!(app.load_job, Some(99));
     app.load_job = None;
     let _ = frame(&context, &mut app, [1280.0, 900.0]);
@@ -2760,6 +2760,10 @@ fn a_finished_upgrade_reload_waits_for_a_load_already_in_flight() {
     assert!(
         app.load_job.is_some(),
         "the reload ran once the other load ended"
+    );
+    assert!(
+        !app.library_reload_wanted,
+        "nothing is left waiting: one request, one load"
     );
 }
 
@@ -11732,6 +11736,7 @@ fn the_history_page_lists_retroarch_cheat_files_with_undo() {
         applies_on_load: None,
         cores: Vec::new(),
         reads_folder: |_, _| Ok(()),
+        own_name: |_| Err("not asked".into()),
         data_dir: dir.path().join("data"),
         target_root: Ok(dir.path().join("cheats")),
         idle: |_| Ok(()),

@@ -81,7 +81,7 @@ impl Rig {
         all.into_iter().find(|r| r.run_id == run).unwrap()
     }
     fn undo(&self, run: &str) -> Result<String, String> {
-        undo(&self.data, run, &self.target.cheat_root, &|_| Ok(()))
+        undo(&self.data, run, &|_| Ok(()))
     }
     fn text(&self) -> String {
         std::fs::read_to_string(&self.dest).unwrap()
@@ -291,7 +291,7 @@ fn a_change_at_the_last_moment_stops_the_undo() {
     let saved = as_retroarch_saves_it(&r.text());
     std::fs::write(&r.dest, &saved).unwrap();
     let asked = std::cell::Cell::new(0);
-    let no = undo(&r.data, "run-1", &r.target.cheat_root, &|_| {
+    let no = undo(&r.data, "run-1", &|_| {
         asked.set(asked.get() + 1);
         if asked.get() == 2 {
             std::fs::write(&r.dest, format!("{saved}# new\n")).unwrap();
@@ -379,13 +379,11 @@ fn a_hand_added_cheat_is_never_discarded() {
 }
 
 #[test]
-fn another_retroarch_folder_or_a_missing_backup_is_refused() {
+fn an_altered_backup_is_refused() {
     let r = rig();
     r.export("run-1", 5, &[time()]);
     r.export("run-2", 6, &[time(), tribe()]);
     let before = r.text();
-    let no = undo(&r.data, "run-2", Path::new("/elsewhere"), &|_| Ok(())).unwrap_err();
-    assert!(no.contains("cheat folder is now"), "{no}");
     let dir = r.data.join("cheat-install-backups");
     for f in std::fs::read_dir(&dir).unwrap().flatten() {
         std::fs::write(f.path(), "tampered").unwrap();
@@ -404,10 +402,10 @@ fn undo_waits_for_retroarch_to_close() {
     let r = rig();
     r.export("run-1", 5, &[time()]);
     let before = r.text();
-    let root = r.target.cheat_root.clone();
     for seen_at in [1, 2] {
         let asked = std::cell::Cell::new(0);
-        let no = undo(&r.data, "run-1", &root, &|_| {
+        let no = undo(&r.data, "run-1", &|folder| {
+            assert_eq!(folder, r.target.cheat_root);
             asked.set(asked.get() + 1);
             if asked.get() >= seen_at {
                 Err("RetroArch is running".into())
@@ -423,7 +421,7 @@ fn undo_waits_for_retroarch_to_close() {
     }
     // Started only after the change: done, and said.
     let asked = std::cell::Cell::new(0);
-    let said = undo(&r.data, "run-1", &root, &|_| {
+    let said = undo(&r.data, "run-1", &|_| {
         asked.set(asked.get() + 1);
         if asked.get() == 3 {
             Err("x".into())

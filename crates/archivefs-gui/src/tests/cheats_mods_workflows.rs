@@ -872,7 +872,6 @@ fn toggling_a_dolphin_code_invalidates_a_stale_preview() {
                 archivefs_core::patch_manager::PreviewBlockerKind::SourceMissing,
             ),
         )),
-        materialized: None,
         generated: None,
         dolphin_generated: None,
         xenia_generated: None,
@@ -1220,7 +1219,6 @@ fn preview_result_is_rejected_after_profile_source_or_page_changes() {
                     archivefs_core::patch_manager::PreviewBlockerKind::SourceMissing,
                 ),
             )),
-            materialized: None,
             generated: None,
             dolphin_generated: None,
             xenia_generated: None,
@@ -2617,94 +2615,6 @@ fn sources_shows_streaming_bytes_percentage_retry_and_retained_snapshot_wording(
     assert!(rendered_text_contains(&output, "Retrying after 5 seconds"));
 }
 
-#[test]
-fn excluded_retroarch_match_has_precise_gui_state() {
-    let mut app = app_with_cheats_mods_context();
-    let workflow = app.cheat_workflow.as_mut().unwrap();
-    let key = cheat_preview_key(workflow);
-    workflow.preview = CheatStepResource::Ready(CheatPreviewResponse {
-        key,
-        outcome: CheatPreviewOutcome::Failed(CheatPreviewFailure::Materialization(
-            RetroArchMaterializationError {
-                kind: RetroArchMaterializationErrorKind::MatchingEntryExcluded,
-                path: Some(PathBuf::from("/snapshot/Alien 3.cht")),
-                detail: "matching catalogue file was excluded because it could not be parsed"
-                    .into(),
-            },
-        )),
-        materialized: None,
-        generated: None,
-        dolphin_generated: None,
-        xenia_generated: None,
-        pcsx2_generated: None,
-        gamecube_gamehacking_generated: None,
-        bsfree_gamecube_generated: None,
-
-        bsfree_wii_generated: None,
-
-        duckstation_generated: None,
-    });
-    let ctx = egui::Context::default();
-    let mut clipboard = InMemoryClipboard::default();
-    let output = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let _ = show_shared_cheat_preview(ui, workflow, &mut clipboard);
-        });
-    });
-    assert!(rendered_text_contains(
-        &output,
-        "Matching catalogue entry excluded"
-    ));
-    assert!(rendered_text_contains(&output, "could not be parsed"));
-    assert!(!rendered_text_contains(&output, "No matching cheat found"));
-}
-
-#[test]
-fn no_eligible_match_is_reported_honestly_with_no_installation_ready_wording() {
-    let mut app = app_with_cheats_mods_context();
-    let workflow = app.cheat_workflow.as_mut().unwrap();
-    let key = cheat_preview_key(workflow);
-    workflow.preview = CheatStepResource::Ready(CheatPreviewResponse {
-        key,
-        outcome: CheatPreviewOutcome::Failed(CheatPreviewFailure::Materialization(
-            RetroArchMaterializationError {
-                kind: RetroArchMaterializationErrorKind::NoEligibleMatch,
-                path: None,
-                detail: "no exact or approved strong match".into(),
-            },
-        )),
-        materialized: None,
-        generated: None,
-        dolphin_generated: None,
-        xenia_generated: None,
-        pcsx2_generated: None,
-        gamecube_gamehacking_generated: None,
-        bsfree_gamecube_generated: None,
-
-        bsfree_wii_generated: None,
-
-        duckstation_generated: None,
-    });
-    let ctx = egui::Context::default();
-    let mut clipboard = InMemoryClipboard::default();
-    let output = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let _ = show_shared_cheat_preview(ui, workflow, &mut clipboard);
-        });
-    });
-    assert!(rendered_text_contains(
-        &output,
-        "No cheats found for this game"
-    ));
-    assert!(rendered_text_contains(&output, "Try another cheat source"));
-    for forbidden in ["Install now", "Ready to install", "Apply now"] {
-        assert!(
-            !rendered_text_contains(&output, forbidden),
-            "an unmatched archive must never show an installation-ready action or badge"
-        );
-    }
-}
-
 /// Phase 6: builds one real `SharedPreviewEntry` with a given match
 /// strength/proposed action, for testing `show_shared_cheat_preview`'s
 /// actual rendered output rather than source-scanning it - this function
@@ -2756,7 +2666,6 @@ fn render_shared_cheat_preview_for(entry: SharedPreviewEntry) -> egui::FullOutpu
     workflow.preview = CheatStepResource::Ready(CheatPreviewResponse {
         key,
         outcome: CheatPreviewOutcome::Ready(preview_report_with_one_entry(entry)),
-        materialized: None,
         generated: None,
         dolphin_generated: None,
         xenia_generated: None,

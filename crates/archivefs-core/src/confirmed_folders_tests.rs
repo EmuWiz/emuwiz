@@ -271,7 +271,10 @@ fn bulk_preview_lists_folder_systems_with_exclusions_and_conflicts() {
         .iter()
         .find(|c| c.folder == lib.root.join("C64") && c.platform == C64)
         .unwrap();
-    assert_eq!((c64.games, c64.left_out, c64.conflicts), (3, 1, 1));
+    // Stray.tap would change to this system if the folder were confirmed, so it
+    // counts in games and, because its folder names another system, in mixed
+    // (which keeps the folder from being offered in bulk).
+    assert_eq!((c64.games, c64.left_out, c64.conflicts), (4, 1, 1));
     // Stray.tap's folder guess is another system; the nested C128 folder
     // is its own candidate and does not count.
     assert_eq!(c64.mixed, 1, "{preview:#?}");
@@ -598,4 +601,126 @@ fn a_failing_batch_is_rolled_back_whole() {
         lib.db.confirm_folder_platform(id, C64).unwrap(),
         ConfirmOutcome::Confirmed
     );
+}
+
+#[test]
+fn the_preview_and_the_confirmation_use_one_rule_for_games_that_already_have_a_system() {
+    use crate::database::{ARCHIVE_MEMBER_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE};
+    let mut lib = Lib::new();
+    // The folder is offered because its name suggests the system.
+    lib.game("C64/Plain.tap", Some((C64, "folder_alias")));
+    // Read from the file's own content, inside an archive: stays.
+    let inside = lib.game(
+        "C64/Inside.tap",
+        Some(("ZX Spectrum", ARCHIVE_MEMBER_PLATFORM_SOURCE)),
+    );
+    // Only a guess from the path: changes to the confirmed system.
+    let guess = lib.game(
+        "C64/Guess.tap",
+        Some(("ZX Spectrum", "heuristic-path-detector")),
+    );
+    // Another folder's confirmation: replaced by the nearer folder.
+    let other = lib.game("C64/Other.tap", Some((C128, CONFIRMED_FOLDER_SOURCE)));
+    let folder = lib.root.join("C64");
+
+    let shown = preview(&lib.db, &lib.store).unwrap();
+    let c64 = shown
+        .iter()
+        .find(|c| c.folder == folder && c.platform == C64)
+        .unwrap();
+    assert_eq!((c64.conflicts, c64.replaced), (1, 2), "{shown:#?}");
+
+    let done = confirm(&mut lib.db, &lib.store, &[(folder, C64.into())]).unwrap();
+    // The confirmation did exactly what the preview said.
+    assert_eq!(done.conflicts.len(), 1);
+    assert_eq!(done.conflicts[0].path, lib.root.join("C64/Inside.tap"));
+    assert_eq!(done.confirmed, 3);
+    assert_eq!(
+        lib.current(inside),
+        pair("ZX Spectrum", ARCHIVE_MEMBER_PLATFORM_SOURCE)
+    );
+    assert_eq!(lib.current(guess), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    assert_eq!(lib.current(other), pair(C64, CONFIRMED_FOLDER_SOURCE));
+}
+
+#[test]
+fn confirming_a_parent_never_overwrites_a_subfolder_confirmed_separately_either_way_round() {
+    use crate::database::CONFIRMED_FOLDER_SOURCE;
+    let outer_name = "Commodore";
+    for subfolder_first in [true, false] {
+        let mut lib = Lib::new();
+        let parent_game = lib.game(&format!("{outer_name}/Game.tap"), None);
+        let sub_game = lib.game(&format!("{outer_name}/C128/Disk.prg"), None);
+        let outer = lib.root.join(outer_name);
+        let inner = outer.join("C128");
+        let steps = [(inner.clone(), C128), (outer.clone(), C64)];
+        let order: Vec<_> = if subfolder_first {
+            steps.to_vec()
+        } else {
+            steps.iter().rev().cloned().collect()
+        };
+        for (folder, system) in &order {
+            confirm(
+                &mut lib.db,
+                &lib.store,
+                &[(folder.clone(), (*system).into())],
+            )
+            .unwrap();
+        }
+        // The nearest confirmed folder wins, whichever was confirmed last.
+        assert_eq!(
+            lib.current(sub_game),
+            pair(C128, CONFIRMED_FOLDER_SOURCE),
+            "subfolder_first={subfolder_first}"
+        );
+        assert_eq!(lib.current(parent_game), pair(C64, CONFIRMED_FOLDER_SOURCE));
+        // Undoing the parent leaves the subfolder's own choice alone.
+        undo(&mut lib.db, &lib.store, std::slice::from_ref(&outer)).unwrap();
+        assert_eq!(lib.current(sub_game), pair(C128, CONFIRMED_FOLDER_SOURCE));
+        assert_eq!(lib.current(parent_game), None);
+        // Undoing the subfolder then takes its game back.
+        undo(&mut lib.db, &lib.store, &[inner]).unwrap();
+        assert_eq!(lib.current(sub_game), None);
+    }
+}
+
+#[test]
+fn the_preview_totals_equal_what_the_confirmation_does_nested_folders_included() {
+    use crate::database::CONFIRMED_FOLDER_SOURCE;
+    let mut lib = Lib::new();
+    // A folder with games of every kind: its own system from the folder name,
+    // no system, the same system from a path guess, another system from a
+    // path guess, another folder's confirmation, a file of another format.
+    lib.game("C64/Named.tap", Some((C64, "folder_alias")));
+    lib.game("C64/None.tap", None);
+    lib.game("C64/SameGuess.tap", Some((C64, "heuristic-path-detector")));
+    lib.game(
+        "C64/OtherGuess.tap",
+        Some(("ZX Spectrum", "heuristic-path-detector")),
+    );
+    lib.game("C64/Elsewhere.tap", Some((C128, CONFIRMED_FOLDER_SOURCE)));
+    lib.game("C64/Wrong.adf", None);
+    // A subfolder already confirmed as another system: its games are not
+    // this folder's, so the preview must not count them.
+    lib.game("C64/C128/Inner.d71", Some((C128, CONFIRMED_FOLDER_SOURCE)));
+    lib.game(
+        "C64/C128/InnerGuess.d71",
+        Some((C128, "heuristic-path-detector")),
+    );
+    let outer = lib.root.join("C64");
+    let inner = outer.join("C128");
+    confirm(&mut lib.db, &lib.store, &[(inner, C128.into())]).unwrap();
+
+    let shown = preview(&lib.db, &lib.store).unwrap();
+    let c64 = shown
+        .iter()
+        .find(|c| c.folder == outer && c.platform == C64)
+        .unwrap_or_else(|| panic!("{shown:#?}"))
+        .clone();
+
+    let done = confirm(&mut lib.db, &lib.store, &[(outer, C64.into())]).unwrap();
+    assert_eq!(c64.games, done.confirmed, "{c64:#?}\n{done:#?}");
+    assert!(c64.replaced <= c64.games);
+    assert_eq!(c64.left_out, done.left_out.len());
+    assert_eq!(c64.conflicts, done.conflicts.len() + done.own_choice);
 }
