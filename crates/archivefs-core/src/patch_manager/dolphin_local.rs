@@ -78,6 +78,9 @@ pub enum DolphinProfileBlockerKind {
     Unreadable,
     MissingDolphinEvidence,
     ProfileLimitReached,
+    /// Play starts another Dolphin (or cannot say which one), so nothing
+    /// is written here: cheats go only into the copy Play uses.
+    NotPlayCopy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -145,6 +148,45 @@ pub struct DolphinProfileDiscoveryRoots {
     /// Optional selected executable used to prefer its process/profile over
     /// unrelated simultaneously running Dolphin installations.
     pub selected_executable: Option<PathBuf>,
+    /// The folders of the Dolphin Play starts, from Play's own launch
+    /// binding (the copy chosen in Emulator Setup). Cheats may go only
+    /// there, and an AppImage's `User/` folder is found only this way.
+    pub play_copy: Option<DolphinPlayCopyFolders>,
+}
+
+/// Where the Dolphin Play starts keeps its settings and game data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DolphinPlayCopyFolders {
+    /// The folder holding `Dolphin.ini` (`User/Config` for an AppImage).
+    pub settings: PathBuf,
+    /// The folder holding `GameSettings`, `GC` and `Wii` (an AppImage's
+    /// `User/` folder, or `~/.local/share/dolphin-emu` for a native copy).
+    pub data: PathBuf,
+    pub executable: PathBuf,
+    pub installation_type: DolphinInstallationType,
+}
+
+impl DolphinPlayCopyFolders {
+    /// The folders of `profile`, which Play's binding starts with
+    /// `executable`.
+    pub fn of(profile: &DolphinLocalProfile, executable: PathBuf) -> Self {
+        Self {
+            settings: profile
+                .dolphin_ini_path
+                .parent()
+                .map_or_else(|| profile.configuration_root.clone(), Path::to_path_buf),
+            data: profile.data_root.clone(),
+            executable,
+            installation_type: match profile.installation_type {
+                DolphinLocalInstallationType::Native => DolphinInstallationType::Native,
+                DolphinLocalInstallationType::FlatpakUser => DolphinInstallationType::FlatpakUser,
+                DolphinLocalInstallationType::AppImage => DolphinInstallationType::AppImage,
+                DolphinLocalInstallationType::Portable | DolphinLocalInstallationType::Explicit => {
+                    DolphinInstallationType::Explicit
+                }
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +216,7 @@ impl DolphinProfileDiscoveryRoots {
             running_commands: discover_running_dolphin_commands(),
             selected_launch_commands: Vec::new(),
             selected_executable: None,
+            play_copy: None,
         })
     }
 }
@@ -453,6 +496,27 @@ pub fn discover_dolphin_profiles(
                 "Selected Dolphin launch command",
             ));
         }
+    }
+    if let Some(play) = &roots.play_copy {
+        candidates.push(ProfileCandidate {
+            installation_type: play.installation_type,
+            scope: if play.installation_type == DolphinInstallationType::Native {
+                DolphinProfileScope::User
+            } else {
+                DolphinProfileScope::Explicit
+            },
+            configuration_root: play.settings.clone(),
+            path: play.data.clone(),
+            provenance: format!(
+                "The Dolphin Play starts (chosen in Emulator Setup): {}",
+                play.executable.display()
+            ),
+            report_missing: true,
+            executable: Some(play.executable.clone()),
+            explicit_profile: true,
+            confidence: EmulatorProfileConfidence::SelectedLaunch,
+            priority: 450,
+        });
     }
     candidates.extend(
         roots
@@ -3217,6 +3281,7 @@ mod tests {
             running_commands: Vec::new(),
             selected_launch_commands: Vec::new(),
             selected_executable: None,
+            play_copy: None,
         }
     }
 

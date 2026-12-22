@@ -18,6 +18,7 @@
 mod actions;
 pub(crate) mod adf_trainer;
 mod controller;
+pub(crate) mod dolphin;
 mod duckstation;
 pub(crate) mod duckstation_environment;
 pub(crate) mod flycast;

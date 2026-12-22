@@ -2887,6 +2887,18 @@ impl UserCheatImportPageState {
             };
             return;
         }
+        // Only into the folder the Dolphin Play starts uses (an AppImage's
+        // `User/` folder), asked again right before writing.
+        let find = crate::cheats_mods::dolphin::dolphin_cheat_play_copy_finder();
+        if let Err(message) =
+            crate::cheats_mods::dolphin::writes_into_play_copy(&configuration_path, find.as_ref())
+        {
+            self.local_dolphin_install = LocalDolphinInstallStage::Blocked {
+                source_path,
+                message,
+            };
+            return;
+        }
         let history_root = match default_shared_history_root() {
             Ok(root) => root,
             Err(error) => {
