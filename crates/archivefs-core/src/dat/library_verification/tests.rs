@@ -29,6 +29,19 @@ impl Fixture {
         let hash = "3841bbf35b3033e9f06b30c4d6f9d9127a8288b3";
         std::fs::write(&self.dat, format!("<datafile><header><name>{header}</name><description>{header}</description><version>synthetic-1</version><author>TOSEC</author></header><game name=\"Synthetic\"><rom name=\"Synthetic.tap\" size=\"23\" sha1=\"{hash}\"/></game></datafile>")).unwrap();
     }
+    /// Marks the record as one a scan found gone from its place, the way an
+    /// old location looks. Test-only: production marks it through the guarded
+    /// scan path.
+    fn mark_missing(&self, id: i64) {
+        rusqlite::Connection::open(&self.db)
+            .unwrap()
+            .execute(
+                "UPDATE archives SET last_verified_missing_at = '2026-09-22T16:18:04Z' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+    }
+
     fn add(&self, id: i64, name: &str, body: Option<&[u8]>, platform: Option<&str>) {
         let path = self.root.join(name);
         if let Some(body) = body {

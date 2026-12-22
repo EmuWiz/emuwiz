@@ -7,7 +7,7 @@
 //! binding. Package managers and Flatpak are queried only for bounded,
 //! read-only ownership evidence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -906,29 +906,11 @@ pub fn inspect_emulator_lifecycle(
 /// A deliberately bounded parser for `flatpak list --app` output. The command
 /// runner is injectable so tests never depend on Flatpak being installed.
 pub fn parse_flatpak_list(output: &str) -> Vec<FlatpakInstallation> {
-    let known: BTreeSet<&str> = [
-        "org.libretro.RetroArch",
-        "net.pcsx2.PCSX2",
-        "org.DolphinEmu.dolphin-emu",
-        "org.flycast.Flycast",
-        "app.xemu.xemu",
-        "org.ppsspp.PPSSPP",
-        "org.duckstation.DuckStation",
-        "net.rpcs3.RPCS3",
-        "info.cemu.Cemu",
-        "io.github.ryubing.Ryujinx",
-        "com.xenia_project.Xenia",
-    ]
-    .into_iter()
-    .collect();
+    let known = |id: &str| flatpak_emulator_id(id).is_some();
     let mut apps = Vec::new();
     for line in output.lines().take(256) {
         let fields: Vec<_> = line.split('\t').collect();
-        let Some(app_id) = fields
-            .first()
-            .map(|s| s.trim())
-            .filter(|id| known.contains(*id))
-        else {
+        let Some(app_id) = fields.first().map(|s| s.trim()).filter(|id| known(id)) else {
             continue;
         };
         apps.push(FlatpakInstallation {
@@ -1087,7 +1069,8 @@ pub fn inspect_discovered_emulator_lifecycles() -> Vec<EmulatorLifecycleProjecti
 pub fn inspect_discovered_emulator_lifecycles_with_selections(
     selected_bindings: BTreeMap<EmulatorId, ExactBinding>,
 ) -> Vec<EmulatorLifecycleProjection> {
-    let inventory = crate::emulator_inventory::discover_installed_emulators();
+    let mut inventory = crate::emulator_inventory::discover_installed_emulators();
+    crate::emulator_resolve::enrich_inventory(&mut inventory);
     let native_retroarch =
         crate::emulator_environment::retroarch::native_retroarch_executables_on_path(
             &crate::emulator_environment::HostReadOnlyFilesystem,
@@ -1105,6 +1088,15 @@ pub fn inspect_discovered_emulator_lifecycles_with_selections(
     let raw_version_output = inventory
         .installations
         .iter()
+        .filter(|installation| {
+            !matches!(
+                installation.version_source,
+                VersionSource::PackageMetadata | VersionSource::FileName
+            ) && matches!(
+                installation.installation_type,
+                InstallationType::Unknown | InstallationType::Manual
+            )
+        })
         .filter_map(|installation| {
             crate::emulator_inventory::probe_version_output(
                 &installation.executable_path,
@@ -1130,7 +1122,7 @@ pub fn inspect_discovered_emulator_lifecycles_with_selections(
     })
 }
 
-fn bounded_command(command: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn bounded_command(command: &str, args: &[&str]) -> Result<String, String> {
     let mut child = Command::new(command)
         .args(args)
         .stdout(Stdio::piped())

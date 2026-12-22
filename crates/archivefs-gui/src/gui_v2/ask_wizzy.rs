@@ -425,6 +425,9 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
     }
 }
 
+/// Ways to try again, shown one per line: each is a separate thing to do.
+const SEARCH_FALLBACK: &str = "cheat-assistant.search-fallback";
+
 /// The topics of Mr Wizzy's sourced facts that fit a page, with their
 /// plain labels. Pages with none show no such section.
 fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
@@ -437,6 +440,7 @@ fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
         ],
         Some("cheats" | "mods") => &[
             ("cheat-finder", "Finding cheats yourself"),
+            (SEARCH_FALLBACK, "My search found nothing"),
             ("cheats-safety", "Are cheats safe?"),
             ("cheats-install", "Installing cheats"),
         ],
@@ -446,6 +450,15 @@ fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
         Some("save-centre" | "memory-cards") => &[("saves-and-cards", "Saves and memory cards")],
         Some("rosetta-museum") => &[("museum", "The Museum")],
         _ => &[],
+    }
+}
+
+/// The game whose page is open, if any. Ask Mr Wizzy answers "why won't this
+/// game start?" for that game only.
+fn open_game(route: &Route) -> Option<i64> {
+    match route {
+        Route::Game(id) | Route::BrowsePlayGame(id) => Some(*id),
+        _ => None,
     }
 }
 
@@ -479,7 +492,13 @@ fn facts_section(ui: &mut egui::Ui, page: Option<&str>, current: &Route) -> Opti
         ..Default::default()
     };
     let answer = facts::answer(&topic, &ctx);
-    ui.label(&answer.text);
+    if topic == SEARCH_FALLBACK {
+        for fact in &answer.facts {
+            ui.label(format!("• {}", fact.statement));
+        }
+    } else {
+        ui.label(&answer.text);
+    }
     if !answer.facts.is_empty() {
         ui.collapsing("Where this comes from", |ui| {
             for fact in &answer.facts {
@@ -692,6 +711,12 @@ impl App {
                         if let Some(route) = facts_section(ui, page, &current) {
                             go = Some(route);
                         }
+                        if let Some(game) = open_game(&current) {
+                            ui.separator();
+                            ui.strong("Why won't this game start?");
+                            ui.small("This is what EmuWiz already knows about this game.");
+                            self.show_game_doctor_open(ui, game);
+                        }
                         if let Some(provider) = &provider {
                             ai_section(ui, provider, page_label, &ai_box);
                         } else if ai_known_missing {
@@ -725,6 +750,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_question_is_offered_only_on_a_game_page() {
+        assert_eq!(open_game(&Route::Game(7)), Some(7));
+        assert_eq!(open_game(&Route::BrowsePlayGame(9)), Some(9));
+        assert_eq!(open_game(&Route::Home), None);
+        assert_eq!(open_game(&Route::RenameGames), None);
+    }
 
     #[test]
     fn every_button_lands_on_a_real_page() {
@@ -810,7 +843,9 @@ mod tests {
                 assert!(!answer.text.is_empty(), "{topic}");
                 // Nothing is claimed without a source.
                 assert!(answer.facts.iter().all(|f| !f.source.is_empty()));
-                for next in &answer.next {
+                // A step button runs a Finder search, which is not wired yet; the
+                // page shows no button for it.
+                for next in answer.next.iter().filter(|next| next.op.is_none()) {
                     let route = match &next.target {
                         facts::Target::Nav(id) => {
                             nav_groups::entry(id).and_then(|entry| entry.route())

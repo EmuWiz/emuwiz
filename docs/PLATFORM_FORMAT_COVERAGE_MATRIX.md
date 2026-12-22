@@ -16,7 +16,7 @@ GENERATED from the live registries by `archivefs_core::format_coverage_matrix` -
 | Measure | Count |
 |---|---:|
 | Registered platforms | 93 |
-| PLATFORM × EXTENSION rows | 466 |
+| PLATFORM × EXTENSION rows | 467 |
 | Strong claims | 109 |
 | Strong claims the plain scan does not store | 4 |
 | Platforms with no Library route at all | 0 |
@@ -219,7 +219,7 @@ None.
 | Fujitsu FM Towns | `.bin` | weak (shared) | stored (needs corroboration) | - | content | ambiguous | - | - | 3DO, AmigaCD32, AmstradGX4000, Atari 8-bit, Atari Jaguar, Atari Lynx, Atari2600, Atari5200, Atari7800, CasioLoopy, ColecoVision, Commodore 64, Commodore CDTV, Dreamcast, Game Boy, Game Boy Advance, Game Boy Color, GameGear, Intellivision, MasterSystem, MegaDrive, N64, NES, Neo Geo CD, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo64, Nintendo DS, PC Engine, PC Engine CD, PC-FX, PS2, PSX, Philips CD-i, SNES, Saturn, Sega 32X, Sega CD, Sega Pico, TurboGrafx-16, Vectrex, Videopac, Virtual Boy, Watara Supervision, WonderSwan, WonderSwan Color | standalone (exact) | none |
 | Fujitsu FM Towns | `.chd` | weak (shared) | stored (extension) | Disc image | content | ambiguous | - | - | 3DO, AmigaCD32, Arcade, Commodore CDTV, Dreamcast, MegaDrive, Neo Geo CD, NeoGeo, PC Engine, PC Engine CD, PC-FX, PS2, PSP, PSX, Philips CD-i, Saturn, Sega CD | standalone (exact) | none |
 | Fujitsu FM Towns | `.img` | weak (shared) | stored (extension) | Computer disk image | content | ambiguous | - | - | 3DO, Apple II, DOS, Enterprise, Macintosh, NEC PC-9801, Neo Geo CD, PC Engine CD, PC-98, PC-FX, PS2, PSX, Philips CD-i, Saturn, Sega CD | standalone (exact) | none |
-| Fujitsu FM Towns | `.d88` | weak | stored (extension) | Computer disk image | content | ambiguous | - | NEC PC-8801, NEC PC-9801, PC-98 | - | standalone (exact) | none |
+| Fujitsu FM Towns | `.d88` | weak | stored (extension) | Computer disk image | content | ambiguous | - | NEC PC-8801, NEC PC-9801, PC-98 | Sharp X68000 | standalone (exact) | none |
 | GCE Vectrex | `.vec` | strong | stored (extension) | ROM cartridge | content | Vectrex (probable) | Vectrex | - | - | none reviewed | none |
 | GCE Vectrex | `.bin` | weak (shared) | stored (needs corroboration) | - | content | ambiguous | - | - | 3DO, AmigaCD32, AmstradGX4000, Atari 8-bit, Atari Jaguar, Atari Lynx, Atari2600, Atari5200, Atari7800, CasioLoopy, ColecoVision, Commodore 64, Commodore CDTV, Dreamcast, FM Towns, Game Boy, Game Boy Advance, Game Boy Color, GameGear, Intellivision, MasterSystem, MegaDrive, N64, NES, Neo Geo CD, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo64, Nintendo DS, PC Engine, PC Engine CD, PC-FX, PS2, PSX, Philips CD-i, SNES, Saturn, Sega 32X, Sega CD, Sega Pico, TurboGrafx-16, Videopac, Virtual Boy, Watara Supervision, WonderSwan, WonderSwan Color | none reviewed | none |
 | GCE Vectrex | `.rom` | weak (shared) | NOT STORED | - | content | ambiguous | - | - | Atari 8-bit, Atari Jaguar, Atari2600, Atari5200, Atari7800, ColecoVision, Enterprise, GameGear, Intellivision, MSX, MSX2, MasterSystem, N64, NES, SNES, Thomson MO, Thomson TO | none reviewed | none |
@@ -256,12 +256,12 @@ None.
 | MSX2 | `.dsk` | weak (shared) | stored (extension) | Computer disk image | content | ambiguous | - | - | Acorn Atom, Acorn Electron, Amstrad CPC, Apple II, AtariST, BBC Micro, Enterprise, MSX, Macintosh, NEC PC-8801, NEC PC-9801, Oric, PC-98, Sharp X68000, ZX Spectrum | standalone (exact) | none |
 | MSX2 | `.cas` | weak (shared) | stored (extension) | Cassette/tape image | - | ambiguous | - | - | Atari 8-bit, Commodore 64, MSX, VIC-20 | standalone (exact) | none |
 | MSX2 | `.zip` | weak (shared) | stored (extension) | - | - | ambiguous | - | - | Acorn Atom, Acorn Risc PC, Amiga, Apple II, Arcade, Atari2600, Atari5200, Atari7800, AtariST, ColecoVision, Commodore 64, DOS, Game Boy, Game Boy Advance, Game Boy Color, GameCube, GameGear, Intellivision, J2ME, MSX, Macintosh, MasterSystem, MegaDrive, N64, NES, NGage, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo, NeoGeo64, Nintendo 3DS, Nintendo DS, PC, PC Engine, PC-98, PS2, PS3, PSP, PSX, Palm OS, PlayStation Vita, SNES, ScummVM, Sega 32X, Sega Pico, Sharp X68000, Switch, TurboGrafx-16, Vectrex, Virtual Boy, Watara Supervision, Wii, WiiU, WonderSwan, WonderSwan Color, Xbox, Xbox360, ZX Spectrum | standalone (exact) | none |
-| NEC PC-8801 | `.d88` | strong | stored (extension) | Computer disk image | content | ambiguous | - | NEC PC-9801, PC-98 | FM Towns | none reviewed | none |
+| NEC PC-8801 | `.d88` | strong | stored (extension) | Computer disk image | content | ambiguous | - | NEC PC-9801, PC-98 | FM Towns, Sharp X68000 | none reviewed | none |
 | NEC PC-8801 | `.dsk` | weak (shared) | stored (extension) | Computer disk image | content | ambiguous | - | - | Acorn Atom, Acorn Electron, Amstrad CPC, Apple II, AtariST, BBC Micro, Enterprise, MSX, MSX2, Macintosh, NEC PC-9801, Oric, PC-98, Sharp X68000, ZX Spectrum | none reviewed | none |
 | NEC PC-8801 | `.cmt` | weak | NOT STORED | - | - | unknown | - | - | - | none reviewed | none |
 | NEC PC-8801 | `.t88` | weak | NOT STORED | - | - | unknown | - | - | - | none reviewed | none |
 | NEC PC-98 | `.fdi` | strong | stored (extension) | Computer disk image | content | NEC PC-9801 (probable) | - | NEC PC-9801 | - | none reviewed | none |
-| NEC PC-98 | `.d88` | strong | stored (extension) | Computer disk image | content | ambiguous | - | NEC PC-8801, NEC PC-9801 | FM Towns | none reviewed | none |
+| NEC PC-98 | `.d88` | strong | stored (extension) | Computer disk image | content | ambiguous | - | NEC PC-8801, NEC PC-9801 | FM Towns, Sharp X68000 | none reviewed | none |
 | NEC PC-98 | `.hdi` | strong | stored (extension) | Computer disk image | content | NEC PC-9801 (probable) | - | NEC PC-9801 | - | none reviewed | none |
 | NEC PC-98 | `.nhd` | strong | stored (extension) | Computer disk image | content | PC-98 (probable) | - | - | - | none reviewed | none |
 | NEC PC-98 | `.thd` | strong | stored (extension) | Computer disk image | content | PC-98 (probable) | - | - | - | none reviewed | none |
@@ -271,7 +271,7 @@ None.
 | NEC PC-98 | `.img` | weak (shared) | stored (extension) | Computer disk image | content | ambiguous | - | - | 3DO, Apple II, DOS, Enterprise, FM Towns, Macintosh, NEC PC-9801, Neo Geo CD, PC Engine CD, PC-FX, PS2, PSX, Philips CD-i, Saturn, Sega CD | none reviewed | none |
 | NEC PC-98 | `.zip` | weak (shared) | stored (extension) | - | - | ambiguous | - | - | Acorn Atom, Acorn Risc PC, Amiga, Apple II, Arcade, Atari2600, Atari5200, Atari7800, AtariST, ColecoVision, Commodore 64, DOS, Game Boy, Game Boy Advance, Game Boy Color, GameCube, GameGear, Intellivision, J2ME, MSX, MSX2, Macintosh, MasterSystem, MegaDrive, N64, NES, NGage, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo, NeoGeo64, Nintendo 3DS, Nintendo DS, PC, PC Engine, PS2, PS3, PSP, PSX, Palm OS, PlayStation Vita, SNES, ScummVM, Sega 32X, Sega Pico, Sharp X68000, Switch, TurboGrafx-16, Vectrex, Virtual Boy, Watara Supervision, Wii, WiiU, WonderSwan, WonderSwan Color, Xbox, Xbox360, ZX Spectrum | none reviewed | none |
 | NEC PC-9801 | `.fdi` | strong | stored (extension) | Computer disk image | content | NEC PC-9801 (probable) | - | PC-98 | - | none reviewed | none |
-| NEC PC-9801 | `.d88` | strong | stored (extension) | Computer disk image | content | ambiguous | - | NEC PC-8801, PC-98 | FM Towns | none reviewed | none |
+| NEC PC-9801 | `.d88` | strong | stored (extension) | Computer disk image | content | ambiguous | - | NEC PC-8801, PC-98 | FM Towns, Sharp X68000 | none reviewed | none |
 | NEC PC-9801 | `.hdi` | strong | stored (extension) | Computer disk image | content | NEC PC-9801 (probable) | - | PC-98 | - | none reviewed | none |
 | NEC PC-9801 | `.dsk` | weak (shared) | stored (extension) | Computer disk image | content | ambiguous | - | - | Acorn Atom, Acorn Electron, Amstrad CPC, Apple II, AtariST, BBC Micro, Enterprise, MSX, MSX2, Macintosh, NEC PC-8801, Oric, PC-98, Sharp X68000, ZX Spectrum | none reviewed | none |
 | NEC PC-9801 | `.fdd` | weak | NOT STORED | - | - | ambiguous | - | - | PC-98 | none reviewed | none |
@@ -455,6 +455,7 @@ None.
 | Sharp X68000 | `.dsk` | weak (shared) | stored (extension) | Computer disk image | content | ambiguous | - | - | Acorn Atom, Acorn Electron, Amstrad CPC, Apple II, AtariST, BBC Micro, Enterprise, MSX, MSX2, Macintosh, NEC PC-8801, NEC PC-9801, Oric, PC-98, ZX Spectrum | none reviewed | synthetic-validated |
 | Sharp X68000 | `.hdf` | weak | stored (structural gate) | - | - | ambiguous | - | - | Amiga | none reviewed | synthetic-validated |
 | Sharp X68000 | `.hdm` | weak | NOT STORED | - | - | ambiguous | - | - | PC-98 | none reviewed | synthetic-validated |
+| Sharp X68000 | `.d88` | weak | stored (extension) | Computer disk image | content | ambiguous | - | NEC PC-8801, NEC PC-9801, PC-98 | FM Towns | none reviewed | synthetic-validated |
 | Sharp X68000 | `.zip` | weak (shared) | stored (extension) | - | - | ambiguous | - | - | Acorn Atom, Acorn Risc PC, Amiga, Apple II, Arcade, Atari2600, Atari5200, Atari7800, AtariST, ColecoVision, Commodore 64, DOS, Game Boy, Game Boy Advance, Game Boy Color, GameCube, GameGear, Intellivision, J2ME, MSX, MSX2, Macintosh, MasterSystem, MegaDrive, N64, NES, NGage, Neo Geo Pocket, Neo Geo Pocket Color, NeoGeo, NeoGeo64, Nintendo 3DS, Nintendo DS, PC, PC Engine, PC-98, PS2, PS3, PSP, PSX, Palm OS, PlayStation Vita, SNES, ScummVM, Sega 32X, Sega Pico, Switch, TurboGrafx-16, Vectrex, Virtual Boy, Watara Supervision, Wii, WiiU, WonderSwan, WonderSwan Color, Xbox, Xbox360, ZX Spectrum | none reviewed | synthetic-validated |
 | Sony PlayStation | `.pbp` | strong | stored (extension) | Disc image | content | ambiguous | - | PSP | - | standalone (exact) | real-validated |
 | Sony PlayStation | `.ecm` | strong | NOT STORED (deferred) | - | content | PSX (probable) | - | - | - | standalone (exact) | real-validated |

@@ -77,8 +77,9 @@ impl State {
             ui.horizontal(|ui| {
                 ui.label("Library folder or file:");
                 ui.text_edit_singleline(&mut self.root);
-                if ui.button("Browse…").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                let pick_clicked = ui.button("Browse…").clicked();
+                if let Some(path) =
+                    crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
                 {
                     self.root = path.display().to_string();
                 }

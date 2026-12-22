@@ -22,6 +22,148 @@ pub(super) struct State {
     started: bool,
     job: Option<u64>,
     receiver: Option<Receiver<Outcomes>>,
+    /// The background check of the registered TOSEC packs, run beside it.
+    packs: Option<Receiver<PackCheck>>,
+    /// Compatible catalogues added automatically, run after the pack check.
+    catalogues: Option<Receiver<CatalogueRun>>,
+}
+
+type CatalogueRun = Result<archivefs_core::dat::auto_catalogues::RunReport, String>;
+
+/// The real run: the eligible libretro lists for the systems in the library,
+/// downloaded one at a time at low priority and added only when the formats
+/// they list overlap the formats of the person's files. Does nothing when the
+/// person has switched the setting off.
+fn production_auto_catalogues() -> CatalogueRun {
+    use archivefs_core::dat::auto_catalogues::{self, AutoState};
+    archivefs_core::dat::auto_identify::lower_this_thread_priority();
+    let state_path = auto_catalogues::default_state_path().map_err(|e| e.to_string())?;
+    if !AutoState::load(&state_path)
+        .map_err(|e| e.to_string())?
+        .enabled
+    {
+        return Ok(Default::default());
+    }
+    let database = archivefs_core::default_database_path()
+        .ok()
+        .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+        .ok_or_else(|| "the library could not be opened".to_string())?;
+    let owned_platforms: std::collections::BTreeSet<String> = database
+        .library_platform_counts()
+        .map_err(|e| e.to_string())?
+        .into_keys()
+        .collect();
+    let config = archivefs_core::dat::sources::default_dat_sources_config_path()
+        .map_err(|e| e.to_string())?;
+    let registry = config.with_file_name("custom_dat_sources.json");
+    let root = archivefs_core::dat::updates::managed_dat_root()
+        .map_err(|e| e.to_string())?
+        .join("custom");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(auto_catalogues::run(
+        &state_path,
+        &registry,
+        &root,
+        &owned_platforms,
+        &|platform| auto_catalogues::owned_formats(&database, platform),
+        &archivefs_core::identity_source::net_policy::SystemResolver,
+        &archivefs_core::identity_source::managed_snapshot::HttpsManagedSourceTransport::default(),
+        now,
+    ))
+}
+
+/// The Activity line for one list added automatically.
+pub(super) fn added_text(added: &archivefs_core::dat::auto_catalogues::AutoAdded) -> String {
+    format!(
+        "Added the {} catalogue ({}, from libretro-database): {} entries, {}. Undo it under Add compatible catalogues automatically on the DATs page.",
+        added.label,
+        added.provider,
+        added.entries,
+        added
+            .formats
+            .iter()
+            .map(|f| format!(".{f}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+/// What the pack check's worker hands back.
+type PackCheck =
+    Result<archivefs_core::dat::tosec_release_pack::background::PackCheckReport, String>;
+
+/// The real pack check: the registered packs against their folders, for the
+/// systems in the library, at low priority. Reads no game and no DAT of an
+/// unchanged pack.
+fn production_pack_check() -> PackCheck {
+    use archivefs_core::dat::tosec_release_pack::{
+        background::check_registered_packs, default_tosec_packs_path, load_tosec_packs,
+    };
+    archivefs_core::dat::auto_identify::lower_this_thread_priority();
+    let packs_path = default_tosec_packs_path().map_err(|e| e.to_string())?;
+    let packs = load_tosec_packs(&packs_path).map_err(|e| e.to_string())?;
+    if packs.is_empty() {
+        return Ok(Default::default());
+    }
+    let owned: std::collections::BTreeSet<String> = archivefs_core::default_database_path()
+        .ok()
+        .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
+        .and_then(|db| db.library_platform_counts().ok())
+        .map(|counts| counts.into_keys().collect())
+        .unwrap_or_default();
+    let stamps = packs_path.with_file_name("tosec_pack_check.json");
+    Ok(check_registered_packs(&packs, &stamps, &owned))
+}
+
+/// The one line Activity shows for a pack check that found something.
+pub(super) fn pack_check_summary(
+    report: &archivefs_core::dat::tosec_release_pack::background::PackCheckReport,
+    applied: &Result<usize, String>,
+) -> String {
+    let offered: usize = report.offers.iter().map(|(_, offers)| offers.len()).sum();
+    let mut parts = Vec::new();
+    let adopted = matches!(applied, Ok(count) if *count > 0);
+    if let Ok(applied) = applied
+        && adopted
+    {
+        parts.push(format!(
+            "{applied} TOSEC pack list(s) brought up to date with the folder"
+        ));
+    }
+    if let Err(error) = applied {
+        parts.push(format!(
+            "The TOSEC pack list has changed, but could not be updated ({error}). Use Refresh catalogues under DATs & Verification"
+        ));
+    }
+    if adopted {
+        for done in &report.refreshes {
+            parts.extend(done.ticks.notes());
+        }
+    }
+    if offered > 0 && adopted {
+        parts.push(format!(
+            "{offered} of the new catalogue(s) are for systems in your library"
+        ));
+    } else if offered > 0 {
+        parts.push(format!(
+            "{offered} new catalogue(s) for your library are in your TOSEC pack: open DATs & Verification and use Refresh catalogues to see what each can verify"
+        ));
+    }
+    if !report.problems.is_empty() {
+        parts.push(format!(
+            "{} pack(s) could not be checked in full: {}",
+            report.problems.len(),
+            report.problems.join(" ")
+        ));
+    }
+    if parts.is_empty() {
+        // The list changed again while it was being read.
+        parts.push("The TOSEC packs were checked; nothing was changed".into());
+    }
+    format!("{}.", parts.join("; "))
 }
 
 /// What a finished run says in Activity: (summary, technical detail,
@@ -143,8 +285,21 @@ impl super::App {
             // Tests never reach the network or the person's catalogues.
             if !cfg!(test) {
                 self.start_dat_auto_update(production_run);
+                let (sender, receiver) = mpsc::channel();
+                self.dat_auto_update.packs = Some(receiver);
+                super::backend::spawn_worker(move || {
+                    let _ = sender.send(production_pack_check());
+                });
+                let (sender, receiver) = mpsc::channel();
+                self.dat_auto_update.catalogues = Some(receiver);
+                super::backend::spawn_worker(move || {
+                    let _ = sender.send(production_auto_catalogues());
+                });
             }
         }
+        self.poll_pack_check();
+        self.poll_pack_notes();
+        self.poll_auto_catalogues();
         let Some(receiver) = &self.dat_auto_update.receiver else {
             return false;
         };
@@ -186,5 +341,105 @@ impl super::App {
         super::backend::spawn_worker(move || {
             let _ = sender.send(run());
         });
+    }
+
+    /// Takes the pack check's answer: refreshed lists are adopted (into the
+    /// open DAT page, or the saved file when the page is not open), offers
+    /// are announced. Nothing is ticked or added, no result is touched.
+    fn poll_pack_check(&mut self) {
+        let Some(receiver) = &self.dat_auto_update.packs else {
+            return;
+        };
+        let report = match receiver.try_recv() {
+            Ok(report) => report,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the pack check stopped unexpectedly".into()),
+        };
+        self.dat_auto_update.packs = None;
+        let Ok(report) = report else { return };
+        if report.is_quiet() {
+            return;
+        }
+        let applied = if report.refreshes.is_empty() {
+            Ok(0)
+        } else if let Some(workflows) = self.native_workflows.as_mut() {
+            match workflows.app.sources_ui.dat_sources_page.as_mut() {
+                Some(page) => page.apply_background_pack_refreshes(&report.refreshes),
+                None => archivefs_core::dat::tosec_release_pack::default_tosec_packs_path()
+                    .and_then(|path| {
+                        archivefs_core::dat::tosec_release_pack::background::apply_refreshes_to_file(
+                            &path,
+                            &report.refreshes,
+                        )
+                    })
+                    .map_err(|error| error.to_string()),
+            }
+        } else {
+            Ok(0)
+        };
+        let job = self.activity.queue(
+            "TOSEC catalogue packs",
+            super::routes::Route::Section(super::routes::Section::Setup),
+            false,
+        );
+        self.activity.start(job);
+        self.activity
+            .finish(job, pack_check_summary(&report, &applied), None);
+    }
+
+    /// Shows in Activity what a pack import or refresh on the DAT page did to
+    /// the person's choices, so it is still there after the page moves on.
+    fn poll_pack_notes(&mut self) {
+        let Some(page) = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_mut())
+        else {
+            return;
+        };
+        for note in page.take_activity_notes() {
+            let job = self.activity.queue(
+                "TOSEC catalogue packs",
+                super::routes::Route::Section(super::routes::Section::Setup),
+                false,
+            );
+            self.activity.start(job);
+            self.activity.finish(job, note, None);
+        }
+    }
+
+    /// Takes the automatic catalogue run's answer: each list it registered
+    /// joins the catalogue list and is reported in Activity.
+    fn poll_auto_catalogues(&mut self) {
+        let Some(receiver) = &self.dat_auto_update.catalogues else {
+            return;
+        };
+        let report = match receiver.try_recv() {
+            Ok(report) => report,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("the catalogue worker stopped".into()),
+        };
+        self.dat_auto_update.catalogues = None;
+        let Ok(report) = report else { return };
+        if report.added.is_empty() {
+            return;
+        }
+        let paths: Vec<std::path::PathBuf> =
+            report.added.iter().map(|a| a.dat_path.clone()).collect();
+        if let Some(workflows) = self.native_workflows.as_mut() {
+            let _ = workflows.app.ensure_dat_sources_page_loaded();
+            if let Some(page) = workflows.app.sources_ui.dat_sources_page.as_mut() {
+                page.adopt_auto_added(&paths);
+            }
+        }
+        for added in &report.added {
+            let job = self.activity.queue(
+                "Catalogue added automatically",
+                super::routes::Route::Section(super::routes::Section::Setup),
+                false,
+            );
+            self.activity.start(job);
+            self.activity.finish(job, added_text(added), None);
+        }
     }
 }

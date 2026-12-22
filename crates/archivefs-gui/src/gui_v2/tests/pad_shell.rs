@@ -785,6 +785,8 @@ mod picker_journey {
         app: App,
         taken: Vec<std::path::PathBuf>,
         behind_clicks: u32,
+        browse: egui::Rect,
+        browsed: Vec<std::path::PathBuf>,
     }
 
     fn slot() -> egui::Id {
@@ -800,16 +802,33 @@ mod picker_journey {
                 app,
                 taken: Vec::new(),
                 behind_clicks: 0,
+                browse: egui::Rect::NOTHING,
+                browsed: Vec::new(),
             };
             rig.frame();
-            picker::set_controller_in_use(&rig.context, true);
+            picker::set_pressed_by_pad(&rig.context, true);
             rig
         }
 
         fn frame(&mut self) {
+            self.frame_with(Vec::new());
+        }
+
+        fn frame_with(&mut self, events: Vec<egui::Event>) {
             let (app, taken, clicks) = (&mut self.app, &mut self.taken, &mut self.behind_clicks);
-            run_ui_frame(&self.context, Vec::new(), |context| {
+            let (browse, browsed) = (&mut self.browse, &mut self.browsed);
+            run_ui_frame(&self.context, events, |context| {
                 app.show(context);
+                egui::Area::new(egui::Id::new("browse"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(900.0, 500.0))
+                    .show(context, |ui| {
+                        let button = ui.button("Browse…");
+                        *browse = button.rect;
+                        browsed.extend(
+                            picker::Dialog::new().pick_folder_if(ui.ctx(), button.clicked()),
+                        );
+                    });
                 egui::Area::new(egui::Id::new("behind")).show(context, |ui| {
                     if ui.button("Behind the picker").clicked() {
                         *clicks += 1;
@@ -819,6 +838,23 @@ mod picker_journey {
                     taken.push(path);
                 }
             });
+            // The list is read on a worker thread.
+            while picker::reading(&self.context) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        fn mouse_click(&mut self) {
+            let pos = self.browse.center();
+            self.frame_with(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame_with(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
         }
 
         fn press(&mut self, control: Control) {
@@ -899,6 +935,63 @@ mod picker_journey {
         rig.press(DOWN);
         rig.press(A);
         assert_eq!(rig.taken, vec![dir.path().join("Games").join("a.iso")]);
+    }
+
+    #[test]
+    fn a_mouse_click_opens_the_system_window_although_a_controller_is_in_use() {
+        let _one = picker::tests::one_at_a_time();
+        let mut rig = Rig::new();
+        // The controller is connected and was used just before.
+        rig.press(DOWN);
+        let answer = picker::tests::open_dialog();
+        rig.mouse_click();
+        assert!(!picker::open(&rig.context), "the in-app list opened");
+        picker::tests::wait_until_asked();
+        answer.send(vec!["/from-window".into()]).unwrap();
+        picker::tests::settle(&rig.context);
+        rig.frame();
+        assert_eq!(rig.browsed, vec![std::path::PathBuf::from("/from-window")]);
+    }
+
+    #[test]
+    fn a_controller_press_opens_the_list_also_through_its_virtual_mouse() {
+        let _one = picker::tests::one_at_a_time();
+        let mut rig = Rig::new();
+        // A real click elsewhere came first.
+        let away = egui::pos2(5.0, 895.0);
+        for pressed in [true, false] {
+            rig.frame_with(vec![egui::Event::PointerButton {
+                pos: away,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let pos = rig.browse.center();
+        // R3 puts the virtual pointer where the mouse is.
+        rig.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        rig.press(Control::Button(Button::RightStick));
+        rig.press(A);
+        assert!(picker::open(&rig.context), "the in-app list did not open");
+    }
+
+    #[test]
+    fn hidden_folders_can_be_shown_and_opened_with_the_controller() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".config")).unwrap();
+        std::fs::write(dir.path().join(".config").join("a.iso"), b"x").unwrap();
+        let mut rig = Rig::new();
+        rig.open(request_at(dir.path(), false));
+        // "Up one folder", "Show hidden items (1)".
+        rig.press(DOWN);
+        rig.press(A);
+        // "Up one folder", "Leave out hidden items", ".config".
+        rig.press(DOWN);
+        rig.press(DOWN);
+        rig.press(A);
+        rig.press(DOWN);
+        rig.press(A);
+        assert_eq!(rig.taken, vec![dir.path().join(".config").join("a.iso")]);
     }
 
     #[test]

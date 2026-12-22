@@ -66,6 +66,28 @@ fn checking_moves_games_out_of_ready_and_the_parts_still_add_up() {
 }
 
 #[test]
+fn a_game_whose_file_left_its_place_is_an_old_location_not_an_unchecked_game() {
+    // Game 3 was marked missing by a scan (its file moved on): it has no
+    // result, but it is not a game that still needs checking.
+    let f = library();
+    let before = counts(&f);
+    assert_eq!(before.file_moved, 0);
+    assert_eq!(before.ready_to_check, 3);
+    f.mark_missing(3);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.current_games, 5, "nothing is deleted or merged");
+    assert_eq!(c.file_moved, 1);
+    assert_eq!(c.ready_to_check, 2, "it is no longer queued to be read");
+    assert_eq!(
+        c.unchecked(),
+        before.unchecked() - 1,
+        "it is not counted as unchecked"
+    );
+    assert_eq!(c.by_system["ZX Spectrum"].file_moved, 1);
+}
+
+#[test]
 fn archive_records_are_current_games_plus_historical_records() {
     let f = library();
     let c = counts(&f);

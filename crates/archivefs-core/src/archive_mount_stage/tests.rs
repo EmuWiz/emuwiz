@@ -444,3 +444,28 @@ fn a_refused_or_unmountable_archive_leaves_nothing_behind() {
     assert!(matches!(run(true, "true"), StageZipError::Refused(_)));
     assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn without_ratarmount_a_7z_cartridge_is_unpacked_by_the_staging_engine() {
+    if !tools_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("Game.7z");
+    write_7z(&archive, &[("Game.sfc", &[3u8; 4096])]);
+    let before = fs::read(&archive).unwrap();
+
+    let staged = stage_unpacked(&archive, "SNES", |_| true).unwrap();
+    assert!(!staged.is_mounted());
+    assert!(crate::zip_cartridge_stage::is_staged_copy(staged.path()));
+    assert_eq!(fs::read(staged.path()).unwrap(), [3u8; 4096]);
+    let folder = staged.path().parent().unwrap().to_path_buf();
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    drop(staged);
+    assert!(!folder.exists());
+    assert_eq!(fs::read(&archive).unwrap(), before);
+    assert!(matches!(
+        stage_unpacked(&archive, "SNES", |_| false),
+        Err(StageZipError::NotAccepted)
+    ));
+}

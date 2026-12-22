@@ -1,0 +1,250 @@
+//! Says what the window was doing when it stopped drawing.
+//!
+//! Owner 2026-12-18: EmuWiz froze and nothing recorded why. A small thread
+//! watches each frame; one that takes more than a few seconds writes a line to
+//! stderr (the session log) with how much the drawing thread read and worked,
+//! the page, and what the person last did. No file names are written. A second
+//! line says how long the frame took once it ends. It never touches the
+//! drawing thread: no signals, no locks held across work.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A frame slower than this is reported.
+const STALL: Duration = Duration::from_secs(3);
+const SAMPLE: Duration = Duration::from_millis(500);
+
+/// The drawing thread's own counters, as the kernel keeps them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Counters {
+    pub read_bytes: u64,
+    pub cpu_ticks: u64,
+}
+
+#[derive(Default)]
+struct Frame {
+    number: u64,
+    started: Option<Instant>,
+    page: String,
+    action: Option<(Instant, String)>,
+    reported: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    frame: Mutex<Frame>,
+}
+
+type Sink = Arc<dyn Fn(String) + Send + Sync>;
+type Probe = Arc<dyn Fn() -> (Counters, String) + Send + Sync>;
+
+pub(super) struct FrameWatch {
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    stall: Duration,
+    sink: Sink,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Counters and kernel wait channel of thread `tid` of this process.
+fn kernel_probe(tid: i32) -> (Counters, String) {
+    let base = format!("/proc/self/task/{tid}");
+    let read = |name: &str| std::fs::read_to_string(format!("{base}/{name}")).unwrap_or_default();
+    let read_bytes = read("io")
+        .lines()
+        .find_map(|line| line.strip_prefix("rchar: "))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    // Fields 14 and 15 (user and system time), counted after the name, which
+    // may itself hold spaces.
+    let stat = read("stat");
+    let cpu_ticks = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| {
+            rest.split_whitespace()
+                .skip(11)
+                .take(2)
+                .filter_map(|value| value.parse::<u64>().ok())
+                .sum()
+        })
+        .unwrap_or(0);
+    (
+        Counters {
+            read_bytes,
+            cpu_ticks,
+        },
+        read("wchan"),
+    )
+}
+
+impl FrameWatch {
+    /// Watches the calling thread, reporting to the session log.
+    pub(super) fn of_this_thread() -> Self {
+        // SAFETY: gettid takes no arguments and cannot fail.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+        Self::start(
+            STALL,
+            SAMPLE,
+            Arc::new(move || kernel_probe(tid)),
+            Arc::new(|line| eprintln!("EmuWiz: {line}")),
+        )
+    }
+
+    fn start(stall: Duration, every: Duration, probe: Probe, sink: Sink) -> Self {
+        let shared = Arc::new(Shared::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, stopped, out) = (shared.clone(), stop.clone(), sink.clone());
+        let _ = std::thread::Builder::new()
+            .name("frame-watch".into())
+            .spawn(move || {
+                // The counters as they were before the frame being timed.
+                let mut before = (0, Instant::now(), probe().0);
+                while !stopped.load(Ordering::Relaxed) {
+                    std::thread::sleep(every);
+                    let (number, started) = {
+                        let frame = lock(&seen.frame);
+                        (frame.number, frame.started)
+                    };
+                    let Some(started) = started else {
+                        before = (number, Instant::now(), probe().0);
+                        continue;
+                    };
+                    if before.0 != number && started.elapsed() < stall {
+                        before = (number, Instant::now(), probe().0);
+                    }
+                    if started.elapsed() < stall {
+                        continue;
+                    }
+                    let (now, waiting) = probe();
+                    let mut frame = lock(&seen.frame);
+                    if frame.number != number || frame.reported || frame.started.is_none() {
+                        continue;
+                    }
+                    frame.reported = true;
+                    let action = frame.action.as_ref().map_or_else(
+                        || "none".to_string(),
+                        |(at, what)| format!("{what}, {} s ago", at.elapsed().as_secs()),
+                    );
+                    out(format!(
+                        "the window has not drawn for {} s. Page: {}. Last action: {action}. \
+                         Drawing thread since {} s ago: read {} MB, used {} CPU ticks, \
+                         waiting in {}.",
+                        started.elapsed().as_secs(),
+                        frame.page,
+                        before.1.elapsed().as_secs(),
+                        now.read_bytes.saturating_sub(before.2.read_bytes) / (1024 * 1024),
+                        now.cpu_ticks.saturating_sub(before.2.cpu_ticks),
+                        if waiting.is_empty() || waiting == "0" {
+                            "nothing (running)"
+                        } else {
+                            &waiting
+                        },
+                    ));
+                }
+            });
+        Self {
+            shared,
+            stop,
+            stall,
+            sink,
+        }
+    }
+
+    pub(super) fn begin(&self, page: impl FnOnce() -> String, action: Option<&str>) {
+        let page = page();
+        let mut frame = lock(&self.shared.frame);
+        frame.number += 1;
+        frame.started = Some(Instant::now());
+        if let Some(action) = action {
+            frame.action = Some((Instant::now(), format!("{action} on {page}")));
+        }
+        frame.page = page;
+        frame.reported = false;
+    }
+
+    pub(super) fn end(&self) {
+        let mut frame = lock(&self.shared.frame);
+        if let Some(started) = frame.started.take()
+            && started.elapsed() >= self.stall
+        {
+            (self.sink)(format!(
+                "that frame took {:.1} s in all (page {}).",
+                started.elapsed().as_secs_f32(),
+                frame.page
+            ));
+        }
+    }
+}
+
+impl Drop for FrameWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn watched() -> (FrameWatch, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = lines.clone();
+        let reads = std::sync::atomic::AtomicU64::new(0);
+        let watch = FrameWatch::start(
+            Duration::from_millis(100),
+            Duration::from_millis(10),
+            Arc::new(move || {
+                let n = reads.fetch_add(1, Ordering::Relaxed);
+                (
+                    Counters {
+                        read_bytes: n * 1024 * 1024,
+                        cpu_ticks: n,
+                    },
+                    "folio_wait".into(),
+                )
+            }),
+            Arc::new(move |line| lock(&kept).push(line)),
+        );
+        (watch, lines)
+    }
+
+    #[test]
+    fn a_stalled_frame_is_reported_once_with_page_and_action() {
+        let (watch, lines) = watched();
+        watch.begin(|| "Games".into(), Some("click"));
+        std::thread::sleep(Duration::from_millis(400));
+        watch.end();
+        let lines = lock(&lines);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("Page: Games"), "{lines:?}");
+        assert!(lines[0].contains("click on Games"), "{lines:?}");
+        assert!(lines[0].contains("folio_wait"), "{lines:?}");
+        assert!(lines[1].contains("in all"), "{lines:?}");
+    }
+
+    #[test]
+    fn quick_frames_and_idle_time_say_nothing() {
+        let (watch, lines) = watched();
+        for _ in 0..5 {
+            watch.begin(|| "Home".into(), None);
+            watch.end();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(lock(&lines).is_empty());
+    }
+
+    #[test]
+    fn the_real_probe_reads_this_thread() {
+        // SAFETY: gettid takes no arguments and cannot fail.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+        let before = kernel_probe(tid).0;
+        let bytes = std::fs::read("/proc/self/status").unwrap();
+        assert!(kernel_probe(tid).0.read_bytes >= before.read_bytes + bytes.len() as u64 / 2);
+    }
+}

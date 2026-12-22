@@ -11,11 +11,15 @@
 //! hard resource ceilings: next-header size, file/folder/coder/pack-stream
 //! counts, LZMA/LZMA2 dictionary declarations, per-folder solid-decode budget,
 //! decompression ratio, and the cumulative logical-byte budget. Archives that
-//! declare hostile values — including any archive with an **encoded header**
-//! (whose expansion cannot be bounded) — are refused **before** any large
-//! allocation inside `sevenz-rust2`, and cancellation is checked during the
-//! probe. The probe is deliberately not a complete decoder; it extracts only
-//! the resource-relevant facts.
+//! declare hostile values are refused **before** any large allocation inside
+//! `sevenz-rust2`, and cancellation is checked during the probe. An **encoded
+//! header** (7-Zip's default: the real header is stored LZMA/LZMA2-packed) is
+//! decoded by the probe itself under hard caps (packed size, unpacked size,
+//! dictionary, expansion ratio, time; output limited while decoding; CRC
+//! checked; one layer only; encrypted or exotic forms refused) and the
+//! decoded bytes are then limit-checked like a plain header. The probe is
+//! deliberately not a complete decoder; it extracts only the
+//! resource-relevant facts.
 //!
 //! After preflight passes, `ArchiveReader::new` runs with every
 //! attacker-controlled allocation already bounded by the configured limits
@@ -135,6 +139,8 @@ struct MemberMeta {
     name: String,
     logical_size: u64,
     is_nested: bool,
+    /// A symbolic link or reparse point (never staged as a regular file).
+    is_link: bool,
 }
 
 /// A bounded, read-only `.7z` archive source.
@@ -160,6 +166,12 @@ impl SevenZArchiveSource {
     /// Returns bounded member metadata without decoding member bytes.  This
     /// is used by universal ingestion to expose archive-member provenance;
     /// the same preflight and structural limits as verification still apply.
+    /// Whether member `index` (as listed by [`Self::member_metadata`]) is a
+    /// symbolic link.
+    pub fn member_is_link(&self, index: usize) -> bool {
+        self.members.get(index).is_some_and(|member| member.is_link)
+    }
+
     pub fn member_metadata(&self) -> impl Iterator<Item = (&str, u64)> {
         self.members
             .iter()
@@ -191,6 +203,10 @@ impl SevenZArchiveSource {
         let len = safe.len();
         let mut file = safe.into_file();
 
+        // What the preflight is about to see; compared again once the upstream
+        // reader has read the header on its own.
+        let snapshot = FileSnapshot::of_file(&file);
+
         // Hard resource limits BEFORE sevenz-rust2 sees the archive.
         preflight_sevenz(&mut file, len, &limits, cancel).map_err(map_preflight_refusal)?;
 
@@ -207,6 +223,15 @@ impl SevenZArchiveSource {
         let reader = construct_reader(file);
         let reader = reader.map_err(|error| classify_error(&error))?;
 
+        // The upstream reader read the header separately from the preflight.
+        // If the file changed in between, the checked header is not the one
+        // that was parsed: refuse.
+        if snapshot != FileSnapshot::of_path(path) {
+            return Err(ArchiveMemberSourceError::Corrupt {
+                detail: "the archive changed while it was being opened".to_string(),
+            });
+        }
+
         let members = collect_members(reader.archive());
         if members.len() > limits.max_members {
             return Err(ArchiveMemberSourceError::RefusedLimits {
@@ -221,6 +246,25 @@ impl SevenZArchiveSource {
             members,
             limits,
         })
+    }
+}
+
+/// Size and modification time of the archive, used to notice a change between
+/// the preflight and the upstream header read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSnapshot(Option<(u64, Option<std::time::SystemTime>)>);
+
+impl FileSnapshot {
+    fn from_metadata(meta: std::io::Result<std::fs::Metadata>) -> Self {
+        Self(meta.ok().map(|meta| (meta.len(), meta.modified().ok())))
+    }
+
+    fn of_file(file: &std::fs::File) -> Self {
+        Self::from_metadata(file.metadata())
+    }
+
+    fn of_path(path: &Path) -> Self {
+        Self::from_metadata(std::fs::metadata(path))
     }
 }
 
@@ -254,9 +298,22 @@ fn construct_reader(file: std::fs::File) -> Result<ArchiveReader<std::fs::File>,
 fn map_preflight_refusal(refusal: PreflightRefusal) -> ArchiveMemberSourceError {
     match refusal {
         PreflightRefusal::Cancelled => ArchiveMemberSourceError::Cancelled,
-        PreflightRefusal::EncodedHeader => ArchiveMemberSourceError::Unsupported {
-            detail: "encoded 7z header is not supported (its expansion cannot be bounded)"
-                .to_string(),
+        PreflightRefusal::EncodedHeaderUnsupported {
+            detail: "encrypted",
+        } => ArchiveMemberSourceError::Encrypted,
+        PreflightRefusal::EncodedHeaderUnsupported { detail } => {
+            ArchiveMemberSourceError::Unsupported {
+                detail: format!("7z header form not supported: {detail}"),
+            }
+        }
+        PreflightRefusal::EncodedHeaderTooLarge { .. }
+        | PreflightRefusal::HeaderDecodeTimeExceeded { .. } => {
+            ArchiveMemberSourceError::RefusedLimits {
+                reason: refusal_reason(&refusal),
+            }
+        }
+        PreflightRefusal::HeaderDecodeFailed { detail } => ArchiveMemberSourceError::Corrupt {
+            detail: detail.to_string(),
         },
         PreflightRefusal::NextHeaderTooLarge { .. }
         | PreflightRefusal::TooManyFiles { .. }
@@ -300,8 +357,11 @@ fn refusal_reason(refusal: &PreflightRefusal) -> &'static str {
         PreflightRefusal::LogicalBytesExceeded { .. } => "total logical budget",
         PreflightRefusal::MemberCountExceeded { .. } => "member count",
         PreflightRefusal::ArithmeticOverflow => "arithmetic overflow",
+        PreflightRefusal::EncodedHeaderTooLarge { what, .. } => what,
+        PreflightRefusal::HeaderDecodeTimeExceeded { .. } => "header decode time",
         PreflightRefusal::Cancelled
-        | PreflightRefusal::EncodedHeader
+        | PreflightRefusal::EncodedHeaderUnsupported { .. }
+        | PreflightRefusal::HeaderDecodeFailed { .. }
         | PreflightRefusal::BadSignature
         | PreflightRefusal::UnsupportedVersion { .. }
         | PreflightRefusal::Truncated
@@ -866,6 +926,123 @@ impl SevenZArchiveSource {
         let truncated = stop || results.len() < members.len();
         (results, truncated)
     }
+
+    /// Streams the bytes of ONE member (by its position in
+    /// [`Self::member_metadata`]) to `sink`, in order, without ever
+    /// holding the whole member in memory.
+    ///
+    /// The same bounds as every other pass over this archive: the preflight
+    /// and structural limits already ran in [`Self::open`]; the member's own
+    /// declared size must not exceed `max_bytes` or the archive's per-member
+    /// limit (refused before decoding it); members before it are decoded and
+    /// discarded (a solid block cannot be entered otherwise) within the
+    /// archive's cumulative logical-byte budget; the target is cut off if it
+    /// produces more than it declared. `cancel` is checked per chunk. The
+    /// archive file is only ever read. Returns the number of bytes written.
+    pub fn stream_member(
+        &mut self,
+        index: usize,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> Result<u64, MemberStreamError> {
+        let Some(target) = self.members.get(index).cloned() else {
+            return Err(MemberStreamError::Io(
+                "that member is not in this archive".to_string(),
+            ));
+        };
+        let limit = max_bytes.min(self.limits.max_member_logical_bytes);
+        if target.is_nested || target.logical_size > limit {
+            return Err(MemberStreamError::TooLarge { limit });
+        }
+        let members: Vec<MemberMeta> = self.members.clone();
+        let budget = self.limits.max_archive_logical_bytes;
+        let mut cursor: usize = 0;
+        let mut consumed: u64 = 0;
+        let mut written: Option<u64> = None;
+        let mut failure: Option<MemberStreamError> = None;
+
+        let result = self.reader.for_each_entries(|entry, stream| {
+            let Some(meta) = members.get(cursor) else {
+                return Ok(true);
+            };
+            if meta.name != entry.name() {
+                failure = Some(MemberStreamError::Io(format!(
+                    "member order mismatch at index {cursor}"
+                )));
+                return Ok(false);
+            }
+            let here = cursor;
+            cursor += 1;
+            let Some(after) = consumed.checked_add(meta.logical_size) else {
+                failure = Some(MemberStreamError::TooLarge { limit: budget });
+                return Ok(false);
+            };
+            if after > budget {
+                failure = Some(MemberStreamError::TooLarge { limit: budget });
+                return Ok(false);
+            }
+            consumed = after;
+            if here < index {
+                // Keep a solid block aligned: decode and discard.
+                if let Err(error) = drain_member(stream, meta.logical_size, cancel) {
+                    failure = Some(error);
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            let mut buffer = vec![0_u8; ARCHIVE_HASH_CHUNK_BYTES];
+            let mut total: u64 = 0;
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    failure = Some(MemberStreamError::Cancelled);
+                    return Ok(false);
+                }
+                let read = match stream.read(&mut buffer) {
+                    Ok(read) => read,
+                    Err(error) => {
+                        failure = Some(MemberStreamError::Io(error.kind().to_string()));
+                        return Ok(false);
+                    }
+                };
+                if read == 0 {
+                    break;
+                }
+                total = total.saturating_add(read as u64);
+                if total > meta.logical_size {
+                    // More than the archive declared: refuse, write no more.
+                    failure = Some(MemberStreamError::TooLarge {
+                        limit: meta.logical_size,
+                    });
+                    return Ok(false);
+                }
+                if let Err(error) = sink(&buffer[..read]) {
+                    failure = Some(MemberStreamError::Io(error.kind().to_string()));
+                    return Ok(false);
+                }
+            }
+            written = Some(total);
+            // Stop here: nothing after the target is decoded.
+            Ok(false)
+        });
+
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        match (result, written) {
+            (_, Some(total)) if total == target.logical_size => Ok(total),
+            (_, Some(_)) => Err(MemberStreamError::Io(
+                "the member ended before its declared size".to_string(),
+            )),
+            (Err(error), None) => Err(MemberStreamError::Io(format!(
+                "{:?}",
+                classify_error(&error)
+            ))),
+            (Ok(()), None) => Err(MemberStreamError::Io(
+                "the member was not found while reading".to_string(),
+            )),
+        }
+    }
 }
 
 /// Maps a mid-drain stream failure onto a
@@ -1056,8 +1233,19 @@ fn collect_members(archive: &Archive) -> Vec<MemberMeta> {
             name: file.name.clone(),
             logical_size: file.size,
             is_nested: is_nested_name(&file.name),
+            is_link: is_link_attributes(file.has_windows_attributes, file.windows_attributes),
         })
         .collect()
+}
+
+/// Whether 7z attributes mark a symlink: the Windows reparse-point bit, or
+/// the Unix extension (`0x8000` flag, mode in the high 16 bits) saying so.
+fn is_link_attributes(present: bool, attributes: u32) -> bool {
+    const REPARSE_POINT: u32 = 0x400;
+    const UNIX_EXTENSION: u32 = 0x8000;
+    present
+        && (attributes & REPARSE_POINT != 0
+            || (attributes & UNIX_EXTENSION != 0 && (attributes >> 16) & 0o170_000 == 0o120_000))
 }
 
 /// Whether a member name looks like a nested archive (by extension only).
@@ -1236,6 +1424,25 @@ mod tests {
     //! a temp directory; no copyrighted data and no external tools are used.
 
     use super::*;
+
+    #[test]
+    fn file_snapshot_notices_a_changed_or_missing_file() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.7z");
+        std::fs::write(&path, b"abc").unwrap();
+        let before = FileSnapshot::of_path(&path);
+        assert_eq!(before, FileSnapshot::of_path(&path));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"more").unwrap();
+        drop(file);
+        assert_ne!(before, FileSnapshot::of_path(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert_ne!(before, FileSnapshot::of_path(&path));
+    }
     use crate::safe_read::TrustedRoots;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2171,7 +2378,7 @@ mod tests {
     }
 
     #[test]
-    fn encoded_header_is_refused() {
+    fn a_garbage_encoded_header_is_refused_as_malformed() {
         let dir = tempdir().unwrap();
         let mut h = Vec::new();
         h.push(0x17); // K_ENCODED_HEADER
@@ -2179,15 +2386,18 @@ mod tests {
         let path = write_archive_bytes(dir.path(), "encoded.7z", &[], &h);
         let before = reader_new_calls();
         let err = preflight(&path, &ArchiveLimits::default()).unwrap_err();
-        assert_eq!(
-            err,
-            crate::dat::archive::sevenz_preflight::PreflightRefusal::EncodedHeader
+        assert!(
+            matches!(
+                err,
+                crate::dat::archive::sevenz_preflight::PreflightRefusal::Malformed { .. }
+            ),
+            "{err:?}"
         );
         assert_eq!(reader_new_calls(), before);
     }
 
     #[test]
-    fn encoded_header_archive_open_is_unsupported() {
+    fn a_garbage_encoded_header_archive_open_is_corrupt() {
         let dir = tempdir().unwrap();
         let mut h = Vec::new();
         h.push(0x17);
@@ -2197,7 +2407,10 @@ mod tests {
         let err =
             SevenZArchiveSource::open(&path, &trusted, ArchiveLimits::default(), &TEST_NO_CANCEL)
                 .unwrap_err();
-        assert!(matches!(err, ArchiveMemberSourceError::Unsupported { .. }));
+        assert!(
+            matches!(err, ArchiveMemberSourceError::Corrupt { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -2522,7 +2735,9 @@ mod tests {
 
         assert_eq!(
             preflight(&archive_path, &ArchiveLimits::default()).unwrap_err(),
-            crate::dat::archive::sevenz_preflight::PreflightRefusal::EncodedHeader
+            crate::dat::archive::sevenz_preflight::PreflightRefusal::EncodedHeaderUnsupported {
+                detail: "encrypted"
+            }
         );
 
         let trusted = trusted_for(dir.path());
@@ -2535,7 +2750,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, ArchiveMemberSourceError::Unsupported { .. }),
+            matches!(err, ArchiveMemberSourceError::Encrypted),
             "unexpected error: {err:?}"
         );
         assert_eq!(
@@ -3941,5 +4156,22 @@ mod tests {
 
             assert_eq!(results_a, results_b);
         }
+    }
+}
+
+#[cfg(test)]
+mod link_attribute_tests {
+    use super::is_link_attributes;
+
+    #[test]
+    fn symlink_and_reparse_attributes_are_links_and_plain_files_are_not() {
+        // Unix extension: flag 0x8000, mode S_IFLNK (0o120000) in the high half.
+        assert!(is_link_attributes(true, (0o120_777 << 16) | 0x8000));
+        // Windows reparse point.
+        assert!(is_link_attributes(true, 0x400));
+        // A regular file (S_IFREG) and no attributes at all.
+        assert!(!is_link_attributes(true, (0o100_644 << 16) | 0x8000));
+        assert!(!is_link_attributes(true, 0x20));
+        assert!(!is_link_attributes(false, (0o120_777 << 16) | 0x8000));
     }
 }

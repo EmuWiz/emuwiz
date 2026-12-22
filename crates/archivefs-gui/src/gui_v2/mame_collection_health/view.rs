@@ -31,7 +31,8 @@ pub(super) fn show(ui: &mut egui::Ui, page: &mut HealthPage) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Collection folder");
             if ui.add(egui::TextEdit::singleline(&mut page.root).desired_width(ui.available_width().min(300.0)).hint_text("Choose a folder containing ZIP sets or machine folders")).changed() { page.invalidate_inputs(); }
-            if ui.button("Choose folder…").clicked() && let Some(path) = rfd::FileDialog::new().pick_folder() { page.root = path.to_string_lossy().into(); page.invalidate_inputs(); }
+            let pick_clicked = ui.button("Choose folder…").clicked();
+if let Some(path) = crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked) { page.root = path.to_string_lossy().into(); page.invalidate_inputs(); }
         });
         if let Some(reference) = &page.selected { ui.label(format!("Selected catalogue: {}", text(&reference.token()))); }
         else { ui.label("No MAME arcade catalogue selected."); }

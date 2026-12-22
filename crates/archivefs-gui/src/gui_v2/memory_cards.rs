@@ -72,6 +72,8 @@ pub(super) struct Gist {
     pub free: Option<String>,
     /// When the card file was last written, `YYYY-MM-DD`.
     pub changed: Option<String>,
+    /// What the saves say about their games, for the cover pictures.
+    pub games: Vec<super::card_art::Wanted>,
 }
 
 /// Most cards read for their tile; more than this stay plain tiles.
@@ -94,9 +96,11 @@ fn gist_of(found: &FoundCard) -> Gist {
             title: report.saves.iter().find_map(|save| save.title.clone()),
             free: report.free_space,
             changed,
+            games: super::card_art::for_card(&found.path, &report.saves),
         },
         Err(_) => Gist {
             changed,
+            games: super::card_art::for_card(&found.path, &[]),
             ..Gist::default()
         },
     }
@@ -105,6 +109,9 @@ fn gist_of(found: &FoundCard) -> Gist {
 #[derive(Default)]
 pub(super) struct State {
     gists: HashMap<PathBuf, Gist>,
+    art: super::card_art::ArtIndex,
+    /// The library `art` was built from.
+    art_library: std::sync::Weak<super::library::Library>,
     /// Show only cards of this console (`None`: all).
     filter: Option<super::card_picture::CardLook>,
     /// `None` until first use: then the folders under EmuWiz's data folder.
@@ -171,6 +178,14 @@ impl State {
             let _ = sender.send(work());
             ctx.request_repaint();
         });
+    }
+
+    /// Takes the games for cover pictures when the library changes.
+    pub(super) fn follow(&mut self, library: &super::SharedLibrary) {
+        if !std::ptr::eq(self.art_library.as_ptr(), std::sync::Arc::as_ptr(library)) {
+            self.art_library = std::sync::Arc::downgrade(library);
+            self.art = super::card_art::ArtIndex::new(&library.games);
+        }
     }
 
     pub(super) fn poll(&mut self) {
@@ -442,7 +457,11 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    mut artwork: Option<&mut super::artwork::Artwork>,
+) {
     state.poll();
     if !state.started {
         state.started = true;
@@ -456,11 +475,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
         if page_kit::secondary_button(ui, "Look again").clicked() && idle {
             state.refresh(ui.ctx());
         }
-        if page_kit::secondary_button(ui, "Open a card file…").clicked()
-            && idle
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose a PS1 or PS2 memory card, or a Dreamcast VMU file")
-                .pick_file()
+        let pick_clicked = page_kit::secondary_button(ui, "Open a card file…").clicked() && idle;
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .set_title("Choose a PS1 or PS2 memory card, or a Dreamcast VMU file")
+            .pick_file_if(ui.ctx(), pick_clicked)
         {
             state.open(ui.ctx(), path);
         }
@@ -487,30 +505,32 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     }
 
     let mut open = None;
-    page_kit::section_title(ui, &format!("Cards found ({})", state.cards.len()));
-    if state.cards.is_empty() && idle {
+    let total = state.cards.len() + state.seen.len();
+    page_kit::section_title(ui, &format!("Cards found ({total})"));
+    if total == 0 && idle {
         ui.label(
             "No memory cards were found in the save folders of PCSX2, DuckStation, \
              RetroArch, RPCS3 or Flycast. Use “Open a card file…” for a card kept \
              elsewhere.",
         );
     }
-    if !state.cards.is_empty() {
+    if total > 0 {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut state.list_view, false, "Tiles");
             ui.selectable_value(&mut state.list_view, true, "List");
             ui.separator();
-            ui.selectable_value(
-                &mut state.filter,
-                None,
-                format!("All ({})", state.cards.len()),
-            );
+            ui.selectable_value(&mut state.filter, None, format!("All ({total})"));
             for look in CONSOLE_FILTERS {
                 let count = state
                     .cards
                     .iter()
                     .filter(|found| super::card_picture::CardLook::of(found.format) == look)
-                    .count();
+                    .count()
+                    + state
+                        .seen
+                        .iter()
+                        .filter(|card| seen_look(card) == look)
+                        .count();
                 if count > 0 {
                     ui.selectable_value(
                         &mut state.filter,
@@ -529,14 +549,30 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             filter.is_none_or(|look| super::card_picture::CardLook::of(found.format) == look)
         })
         .collect();
+    let seen: Vec<_> = state
+        .seen
+        .iter()
+        .filter(|card| filter.is_none_or(|look| seen_look(card) == look))
+        .collect();
     if !state.list_view {
         let selected_path = state.selected.clone();
-        let gists = &state.gists;
-        page_kit::card_grid(ui, "memory-card-tiles", 200.0, shown.len(), |ui, index| {
-            let found = shown[index];
-            let selected = selected_path.as_ref() == Some(&found.path);
-            if card_tile(ui, found, gists.get(&found.path), selected) && idle {
-                open = Some(found.path.clone());
+        let (gists, art) = (&state.gists, &state.art);
+        let count = shown.len() + seen.len();
+        page_kit::card_grid(ui, "memory-card-tiles", 220.0, count, |ui, index| {
+            if let Some(found) = shown.get(index) {
+                let selected = selected_path.as_ref() == Some(&found.path);
+                let gist = gists.get(&found.path);
+                let covers = gist.map_or_else(Vec::new, |gist| {
+                    art.find(super::card_picture::CardLook::of(found.format), &gist.games)
+                });
+                let artwork = artwork.as_deref_mut();
+                if card_tile(ui, found, gist, selected, &covers, artwork) && idle {
+                    open = Some(found.path.clone());
+                }
+            } else {
+                let card = seen[index - shown.len()];
+                let covers = art.find(seen_look(card), &super::card_art::for_seen(card));
+                seen_tile(ui, card, &covers, artwork.as_deref_mut());
             }
         });
     }
@@ -594,7 +630,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             });
         });
     }
-    for card in state.seen.iter().filter(|_| filter.is_none()) {
+    for &card in seen.iter().filter(|_| state.list_view) {
         let name = card
             .path
             .file_stem()
@@ -610,12 +646,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                     date: "",
                     actions: &[],
                     icon: Some(&|painter, rect, _| {
-                        use archivefs_core::memory_card_manager::seen_cards::SeenDevice;
-                        let look = match card.device {
-                            SeenDevice::N64Pak { .. } => super::card_picture::CardLook::N64Pak,
-                            _ => super::card_picture::CardLook::GameCube,
-                        };
-                        super::card_picture::paint(painter, rect, look)
+                        super::card_picture::paint(painter, rect, seen_look(card))
                     }),
                 },
             );
@@ -789,10 +820,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                                 .hint_text("Save file to add")
                                 .desired_width(360.0),
                         );
-                        if action_button(ui, "Choose…", ActionStyle::Quiet, idle).clicked()
-                            && let Some(file) = rfd::FileDialog::new()
-                                .set_title("Choose a save file")
-                                .pick_file()
+                        let pick_clicked =
+                            action_button(ui, "Choose…", ActionStyle::Quiet, idle).clicked();
+                        if let Some(file) = crate::ui::picker::Dialog::new()
+                            .of(&state.selected)
+                            .set_title("Choose a save file")
+                            .pick_file_if(ui.ctx(), pick_clicked)
                         {
                             state.import_file = file.display().to_string();
                         }
@@ -892,10 +925,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
 }
 
 /// The consoles the filter offers, in the order shown.
-const CONSOLE_FILTERS: [super::card_picture::CardLook; 3] = [
+const CONSOLE_FILTERS: [super::card_picture::CardLook; 5] = [
     super::card_picture::CardLook::Ps1,
     super::card_picture::CardLook::Ps2,
     super::card_picture::CardLook::Vmu,
+    super::card_picture::CardLook::GameCube,
+    super::card_picture::CardLook::N64Pak,
 ];
 
 fn console_name(look: super::card_picture::CardLook) -> &'static str {
@@ -904,14 +939,136 @@ fn console_name(look: super::card_picture::CardLook) -> &'static str {
         CardLook::Ps1 => "PlayStation",
         CardLook::Ps2 => "PlayStation 2",
         CardLook::Vmu => "Dreamcast",
+        CardLook::GameCube => "GameCube",
+        CardLook::N64Pak => "Nintendo 64",
         _ => "Other",
     }
+}
+
+fn seen_look(
+    card: &archivefs_core::memory_card_manager::seen_cards::SeenCard,
+) -> super::card_picture::CardLook {
+    use archivefs_core::memory_card_manager::seen_cards::SeenDevice;
+    match card.device {
+        SeenDevice::N64Pak { .. } => super::card_picture::CardLook::N64Pak,
+        _ => super::card_picture::CardLook::GameCube,
+    }
+}
+
+/// The card's picture with the covers of the games on it beside it.
+fn tile_art(
+    ui: &mut egui::Ui,
+    look: super::card_picture::CardLook,
+    covers: &[super::card_art::Match],
+    artwork: Option<&mut super::artwork::Artwork>,
+) {
+    use super::artwork::Picture;
+    const CARD: f32 = 96.0;
+    const COVER: egui::Vec2 = egui::vec2(54.0, 76.0);
+    const GAP: f32 = 6.0;
+    let (row, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), CARD), egui::Sense::hover());
+    let mut pictures = Vec::new();
+    if let Some(artwork) = artwork
+        && ui.is_rect_visible(row)
+    {
+        for cover in covers {
+            let key = artwork.request_local(cover.game, super::media_sources::Kind::Cover);
+            match artwork.pictures.get(&key) {
+                Some(Picture::Ready { texture, .. }) => {
+                    pictures.push((cover, Some((texture.id(), texture.size_vec2()))));
+                }
+                Some(Picture::Missing) => {}
+                _ => pictures.push((cover, None)),
+            }
+        }
+    }
+    let width = CARD + pictures.len() as f32 * (COVER.x + GAP);
+    let mut left = row.center().x - width / 2.0;
+    let card = egui::Rect::from_min_size(egui::pos2(left, row.top()), egui::Vec2::splat(CARD));
+    super::card_picture::paint(ui.painter(), card, look);
+    ui.interact(card, ui.next_auto_id(), egui::Sense::hover())
+        .on_hover_text(look.label());
+    left += CARD + GAP;
+    for (cover, texture) in pictures {
+        let rect =
+            egui::Rect::from_min_size(egui::pos2(left, row.center().y - COVER.y / 2.0), COVER);
+        left += COVER.x + GAP;
+        ui.painter()
+            .rect_filled(rect, 4.0, crate::ui::theme::deep_fill(ui));
+        if let Some((texture, natural)) = texture {
+            let factor = (COVER.x / natural.x).min(COVER.y / natural.y);
+            ui.painter().image(
+                texture,
+                egui::Rect::from_center_size(rect.center(), natural * factor),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+        let how = if cover.by_name {
+            format!("{} (picture chosen by name)", cover.title)
+        } else {
+            cover.title.clone()
+        };
+        ui.interact(
+            rect,
+            ui.id().with(("cover", cover.game)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(how);
+    }
+}
+
+/// A card EmuWiz can list but not open yet, as a tile like the others.
+fn seen_tile(
+    ui: &mut egui::Ui,
+    card: &archivefs_core::memory_card_manager::seen_cards::SeenCard,
+    covers: &[super::card_art::Match],
+    artwork: Option<&mut super::artwork::Artwork>,
+) {
+    let look = seen_look(card);
+    let name = card
+        .path
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    ui.vertical_centered(|ui| {
+        tile_art(ui, look, covers, artwork);
+        ui.add(egui::Label::new(egui::RichText::new(&name).strong()).truncate())
+            .on_hover_text(card.path.display().to_string());
+        ui.weak(format!("{} · {}", console_name(look), card.emulator));
+        let saves = match card.lines.len() {
+            1 => "1 save".to_string(),
+            count => format!("{count} saves"),
+        };
+        ui.weak(format!("{saves} · {}", size_text(card.size_bytes)));
+        ui.add(egui::Label::new(
+            egui::RichText::new("Cannot be opened yet").small().weak(),
+        ))
+        .on_hover_text(card.device.plan());
+        if !card.lines.is_empty() {
+            ui.push_id(&card.path, |ui| {
+                ui.collapsing("Saves on it", |ui| {
+                    for line in &card.lines {
+                        ui.label(line);
+                    }
+                });
+            });
+        }
+    });
 }
 
 /// One card as a tile (inside a [`page_kit::card_grid`] cell): its picture,
 /// the game it holds, the console and what is on it, and an Open button.
 /// Returns true when Open was clicked.
-fn card_tile(ui: &mut egui::Ui, found: &FoundCard, gist: Option<&Gist>, selected: bool) -> bool {
+fn card_tile(
+    ui: &mut egui::Ui,
+    found: &FoundCard,
+    gist: Option<&Gist>,
+    selected: bool,
+    covers: &[super::card_art::Match],
+    artwork: Option<&mut super::artwork::Artwork>,
+) -> bool {
     let file = found
         .path
         .file_stem()
@@ -929,10 +1086,7 @@ fn card_tile(ui: &mut egui::Ui, found: &FoundCard, gist: Option<&Gist>, selected
     };
     let mut open = false;
     ui.vertical_centered(|ui| {
-        let (rect, response) =
-            ui.allocate_exact_size(egui::Vec2::splat(72.0), egui::Sense::hover());
-        super::card_picture::paint(ui.painter(), rect, look);
-        response.on_hover_text(look.label());
+        tile_art(ui, look, covers, artwork);
         ui.add(egui::Label::new(egui::RichText::new(&heading).strong()).truncate())
             .on_hover_text(found.path.display().to_string());
         ui.weak(format!(

@@ -373,6 +373,8 @@ fn managed_snapshot_refuses_oversized_dat_before_import() {
         }],
         skipped: Vec::new(),
         scan_complete: true,
+        unreadable: Vec::new(),
+        unreadable_dats: Vec::new(),
     };
     let (_store_root, store) = managed_store();
     let mut selections = BTreeSet::new();
@@ -630,6 +632,9 @@ fn persisted_from_inventory(inventory: &TosecPackInventory) -> PersistedTosecPac
         imported_unix_seconds: 1_700_000_000,
         // Conservative default: importing enables nothing.
         selections: BTreeSet::new(),
+        ticked_dats: Default::default(),
+        away_dats: Default::default(),
+        news: Vec::new(),
         dats: inventory.dats.clone(),
     }
 }
@@ -2060,4 +2065,690 @@ fn a_corrected_inventory_does_not_rewrite_persisted_classification_or_evidence()
     assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     assert_eq!(load_tosec_packs(&config).unwrap(), vec![legacy]);
     assert_eq!(std::fs::read(config).unwrap(), config_bytes);
+}
+
+mod pack_offers {
+    use super::*;
+    use crate::dat::tosec_release_pack::suggest::{
+        catalogue_coverage, catalogue_format, new_offers,
+    };
+
+    fn dat_named(name: &str) -> TosecPackDat {
+        let class = classify_tosec_catalogue_name(name);
+        TosecPackDat {
+            relative_path: PathBuf::from(format!("{name}.dat")),
+            raw_catalogue_name: name.to_string(),
+            system: class.system,
+            category: class.category,
+            media: class.media,
+            raw_category_label: class.raw_category_label,
+            classification_confident: class.confident,
+            content_sha256: None,
+        }
+    }
+
+    fn pack(
+        dats: Vec<TosecPackDat>,
+        selections: BTreeSet<TosecSelectionKey>,
+    ) -> PersistedTosecPack {
+        PersistedTosecPack {
+            pack_id: "TOSEC-test".into(),
+            root_path: PathBuf::from("/nowhere"),
+            imported_unix_seconds: 0,
+            selections,
+            ticked_dats: Default::default(),
+            away_dats: Default::default(),
+            news: Vec::new(),
+            dats,
+        }
+    }
+
+    #[test]
+    fn the_format_is_the_bracketed_part_of_the_catalogue_name() {
+        assert_eq!(
+            catalogue_format("Sharp X68000 - Games - [DIM] (TOSEC-v2014-05-13_CM)").as_deref(),
+            Some("DIM")
+        );
+        assert_eq!(
+            catalogue_format("Dragon Data Dragon - Games - [CAS] (TOSEC-v2024-01-15_CM)")
+                .as_deref(),
+            Some("CAS")
+        );
+        assert_eq!(
+            catalogue_format("Sharp X68000 - Demos (TOSEC-v2024-01-15_CM)"),
+            None
+        );
+    }
+
+    /// The saved list was taken before the pack folder grew (the owner's was
+    /// cut off at 2,000 of 3,111 DATs and so never held the X68000 DIM list).
+    /// Re-reading the folder offers the games of the systems in the library
+    /// that the saved list did not know, never ones it already had, and never
+    /// ones for systems the person does not own.
+    #[test]
+    fn a_re_read_pack_offers_only_new_game_catalogues_for_owned_systems() {
+        let flux = dat_named("Sharp X68000 - Games - [HFE] (TOSEC-v2023-06-14_CM)");
+        let dim = dat_named("Sharp X68000 - Games - [DIM] (TOSEC-v2014-05-13_CM)");
+        let dragon = dat_named("Dragon Data Dragon - Games - [CAS] (TOSEC-v2024-01-15_CM)");
+        let apps = dat_named("Sharp X68000 - Applications (TOSEC-v2014-05-13_CM)");
+        let other = dat_named("Sinclair ZX Spectrum - Games - [TAP] (TOSEC-v2020-01-01_CM)");
+        let saved = pack(vec![flux.clone()], BTreeSet::from([flux.selection_key()]));
+        let fresh = vec![
+            flux.clone(),
+            dim.clone(),
+            dragon.clone(),
+            apps.clone(),
+            other.clone(),
+        ];
+        let owned: BTreeSet<String> = ["Sharp X68000", "Dragon / Tandy CoCo"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let offers = new_offers(&saved, &fresh, &owned);
+        let names: Vec<(&str, Option<&str>, bool)> = offers
+            .iter()
+            .map(|o| (o.system.as_str(), o.format.as_deref(), o.already_ticked))
+            .collect();
+        // Only what the saved list did not know, only owned systems, games
+        // only; "already ticked" says whether the group was already chosen.
+        assert_eq!(
+            names,
+            vec![
+                (
+                    "Dragon Data Dragon",
+                    Some("CAS"),
+                    saved.selections.contains(&dragon.selection_key())
+                ),
+                (
+                    "Sharp X68000",
+                    Some("DIM"),
+                    saved.selections.contains(&dim.selection_key())
+                ),
+            ]
+        );
+        // Nothing owned: nothing offered.
+        assert!(new_offers(&saved, &fresh, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn coverage_counts_entries_and_the_formats_they_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x68k.dat");
+        std::fs::write(
+            &path,
+            "clrmamepro (\n\tname \"Sharp - X68000\"\n\tversion \"1\"\n)\n\
+             game (\n\tname \"A\"\n\trom ( name \"A.dim\" size 4 crc 00000001 sha1 0000000000000000000000000000000000000001 )\n)\n\
+             game (\n\tname \"B\"\n\trom ( name \"B.dim\" size 4 crc 00000002 sha1 0000000000000000000000000000000000000002 )\n)\n\
+             game (\n\tname \"C\"\n\trom ( name \"C.img\" size 4 crc 00000003 sha1 0000000000000000000000000000000000000003 )\n)\n",
+        )
+        .unwrap();
+        let coverage = catalogue_coverage(&path).expect("readable");
+        assert_eq!(coverage.entries, 3);
+        assert_eq!(coverage.formats_text(5), ".dim x 2, .img x 1");
+        assert!(catalogue_coverage(&dir.path().join("missing.dat")).is_none());
+    }
+}
+
+#[test]
+fn an_offer_says_what_it_can_verify_and_how_to_use_it() {
+    use crate::dat::tosec_release_pack::suggest::{CatalogueCoverage, PackOffer, offer_summary};
+    let offer = PackOffer {
+        system: "Sharp X68000".into(),
+        catalogue: "Sharp X68000 - Games - [DIM] (TOSEC-v2014-05-13_CM)".into(),
+        format: Some("DIM".into()),
+        relative_path: PathBuf::from("x.dat"),
+        already_ticked: false,
+    };
+    let coverage = CatalogueCoverage {
+        entries: 3_150,
+        files_by_format: [("dim".to_string(), 3_026), ("img".to_string(), 24)].into(),
+    };
+    let line = offer_summary(&offer, Some(&coverage));
+    assert!(line.contains("Sharp X68000 games [DIM]"), "{line}");
+    assert!(
+        line.contains("3150 entries (.dim x 3026, .img x 24)"),
+        "{line}"
+    );
+    assert!(
+        line.contains("only files of those formats can be verified"),
+        "{line}"
+    );
+    assert!(line.contains("tick its group below"), "{line}");
+    assert!(offer_summary(&offer, None).contains("entry counts unavailable"));
+}
+
+mod background_check {
+    use super::*;
+    use crate::dat::tosec_release_pack::background::{
+        apply_refreshes_to_file, check_registered_packs,
+    };
+
+    const X68K: &str = "Sharp X68000 - Games - [DIM] (TOSEC-v2014-05-13_CM)";
+
+    fn saved_from(fixture: &PackFixture) -> PersistedTosecPack {
+        let inventory = inventory_release_pack(&fixture.pack_root).unwrap();
+        PersistedTosecPack {
+            pack_id: inventory.pack_id,
+            root_path: inventory.pack_root,
+            imported_unix_seconds: 0,
+            selections: BTreeSet::new(),
+            ticked_dats: Default::default(),
+            away_dats: Default::default(),
+            news: Vec::new(),
+            dats: inventory.dats,
+        }
+    }
+
+    fn owned_x68k() -> BTreeSet<String> {
+        BTreeSet::from(["Sharp X68000".to_string()])
+    }
+
+    /// A pack saved before it was complete (the old 2,000 cap) is re-read and
+    /// the X68000 catalogue it was missing is offered, once; the second
+    /// check finds the stamp unchanged and reads nothing.
+    #[test]
+    fn a_pack_saved_short_is_completed_and_offers_the_missing_catalogue_once() {
+        let fixture = PackFixture::standard();
+        let saved = saved_from(&fixture);
+        let short = saved.dats.len();
+        fixture.write_dat(
+            &["Sharp X68000", &format!("{X68K}.dat")],
+            &dat_xml("Sharp X68000 - Games - [DIM]", X68K, "2014-05-13"),
+        );
+        let stamps = fixture.pack_root.parent().unwrap().join("stamps.json");
+
+        let first = check_registered_packs(std::slice::from_ref(&saved), &stamps, &owned_x68k());
+        assert_eq!(first.refreshes.len(), 1);
+        assert_eq!(first.refreshes[0].after, short + 1);
+        assert_eq!(first.offers.len(), 1);
+        assert_eq!(first.offers[0].1[0].format.as_deref(), Some("DIM"));
+
+        // The list was adopted: nothing is left to refresh or offer, and the
+        // folder is not read again.
+        let adopted = first.refreshes[0].pack.clone();
+        let second = check_registered_packs(std::slice::from_ref(&adopted), &stamps, &owned_x68k());
+        assert!(second.is_quiet(), "{second:?}");
+        assert_eq!(second.unchanged, 1);
+    }
+
+    /// Selections the person ticked survive, and a list changed meanwhile is
+    /// not overwritten by the stale check.
+    #[test]
+    fn applying_keeps_selections_and_never_overwrites_a_list_changed_meanwhile() {
+        let fixture = PackFixture::standard();
+        let mut saved = saved_from(&fixture);
+        let ticked = saved.dats[0].selection_key();
+        saved.selections.insert(ticked.clone());
+        fixture.write_dat(
+            &["Sharp X68000", &format!("{X68K}.dat")],
+            &dat_xml("Sharp X68000 - Games - [DIM]", X68K, "2014-05-13"),
+        );
+        let stamps = fixture.pack_root.parent().unwrap().join("stamps.json");
+        let report = check_registered_packs(std::slice::from_ref(&saved), &stamps, &owned_x68k());
+        let packs_file = fixture.pack_root.parent().unwrap().join("packs.json");
+
+        save_tosec_packs(&packs_file, std::slice::from_ref(&saved)).unwrap();
+        assert_eq!(
+            apply_refreshes_to_file(&packs_file, &report.refreshes).unwrap(),
+            1
+        );
+        let after = load_tosec_packs(&packs_file).unwrap();
+        assert_eq!(after[0].dats.len(), saved.dats.len() + 1);
+        assert!(after[0].selections.contains(&ticked));
+
+        // The file now holds a different list than the check started from.
+        assert_eq!(
+            apply_refreshes_to_file(&packs_file, &report.refreshes).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_is_left_alone() {
+        let fixture = PackFixture::standard();
+        let mut saved = saved_from(&fixture);
+        saved.root_path = PathBuf::from("/nowhere/not-mounted");
+        let stamps = fixture.pack_root.parent().unwrap().join("stamps.json");
+        let report = check_registered_packs(&[saved], &stamps, &owned_x68k());
+        assert!(report.is_quiet());
+    }
+}
+
+#[test]
+fn an_updated_pack_replaces_the_older_packs_registrations_and_keeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("dat_sources.toml");
+    let entry = |id: &str, name: &str, pack: &str, enabled: bool| {
+        format!(
+            "[[sources]]\nid = \"{id}\"\ndisplay_name = \"{name}\"\npath = \"/x/{id}.dat\"\nkind = \"file\"\nenabled = {enabled}\npriority = 77\nplatform = \"Apple II\"\n\n[sources.ownership.imported_tosec_release_pack]\npack_id = \"{pack}\"\nrelative_path = \"{id}.dat\"\n\n"
+        )
+    };
+    let user = "[[sources]]\nid = \"mine\"\ndisplay_name = \"Apple II - Games (TOSEC-v2020-01-01_CM)\"\npath = \"/y/mine.dat\"\nkind = \"file\"\nenabled = true\n\n";
+    let text = format!(
+        "{}{}{}{}{}",
+        entry(
+            "old-a",
+            "Apple II - Games - [DSK] (TOSEC-v2020-01-01_CM)",
+            "old",
+            false
+        ),
+        entry(
+            "old-b",
+            "Apple II - Utilities (TOSEC-v2020-01-01_CM)",
+            "old",
+            true
+        ),
+        entry(
+            "new-a",
+            "Apple II - Games - [DSK] (TOSEC-v2025-03-13_CM)",
+            "new",
+            true
+        ),
+        entry(
+            "other",
+            "Apple II - Games - [DSK] (TOSEC-v2025-03-13_CM)",
+            "unrelated",
+            true
+        ),
+        user,
+    );
+    std::fs::write(&registry, text).unwrap();
+    let old: BTreeSet<String> = ["old".to_string()].into();
+    let outcome = supersede_in_registry(&registry, "new", &old, 42).unwrap();
+    assert_eq!((outcome.replaced, outcome.kept), (1, 1), "{outcome:?}");
+    let backup = outcome.backup.expect("a copy is kept for Undo");
+    assert!(std::fs::read_to_string(&backup).unwrap().contains("old-a"));
+    let (after, _) = crate::dat::sources::load_dat_sources_config_with_revision(&registry).unwrap();
+    let ids: Vec<&str> = after
+        .sources
+        .iter()
+        .flatten()
+        .map(|e| e.id.as_str())
+        .collect();
+    // The matching older entry is gone; the one the new pack lacks, the
+    // other workflow's entry and the user's own source are untouched.
+    assert_eq!(ids, ["old-b", "new-a", "other", "mine"]);
+    let new_a = after
+        .sources
+        .iter()
+        .flatten()
+        .find(|e| e.id == "new-a")
+        .unwrap();
+    assert_eq!(
+        new_a.enabled,
+        Some(false),
+        "the user's off switch carries over"
+    );
+    assert_eq!(new_a.priority, Some(77));
+}
+
+#[test]
+fn undoing_a_pack_update_restores_the_old_entries_and_their_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("dat_sources.toml");
+    let entry = |id: &str, name: &str, pack: &str, enabled: bool| {
+        format!(
+            "[[sources]]\nid = \"{id}\"\ndisplay_name = \"{name}\"\npath = \"/x/{id}.dat\"\nkind = \"file\"\nenabled = {enabled}\npriority = 77\n\n[sources.ownership.imported_tosec_release_pack]\npack_id = \"{pack}\"\nrelative_path = \"{id}.dat\"\n\n"
+        )
+    };
+    let user = "[[sources]]\nid = \"mine\"\ndisplay_name = \"Mine\"\npath = \"/y/mine.dat\"\nkind = \"file\"\nenabled = true\n\n";
+    std::fs::write(
+        &registry,
+        format!(
+            "{}{}{}",
+            entry(
+                "old-a",
+                "Apple II - Games (TOSEC-v2020-01-01_CM)",
+                "old",
+                false
+            ),
+            entry(
+                "new-a",
+                "Apple II - Games (TOSEC-v2025-03-13_CM)",
+                "new",
+                true
+            ),
+            user
+        ),
+    )
+    .unwrap();
+    let old: BTreeSet<String> = ["old".to_string()].into();
+    let outcome = supersede_in_registry(&registry, "new", &old, 42).unwrap();
+    let copy = outcome.backup.unwrap();
+    let journal = PackUpdateJournal {
+        new_pack_id: "new".into(),
+        older_packs: Vec::new(),
+        registry_copy: copy,
+        created_unix_seconds: 42,
+    };
+    write_pack_update_journal(&journal).unwrap();
+    // The user adds an unrelated source after the update; undo must keep it.
+    let mut text = std::fs::read_to_string(&registry).unwrap();
+    text.push_str("[[sources]]\nid = \"later\"\ndisplay_name = \"Later\"\npath = \"/z/later.dat\"\nkind = \"file\"\nenabled = true\n\n");
+    std::fs::write(&registry, text).unwrap();
+
+    let (path, found) = latest_pack_update_journal(&registry).expect("journal found");
+    assert_eq!(found.new_pack_id, "new");
+    let undo = undo_pack_update(&registry, &path, 99).unwrap();
+    assert_eq!((undo.restored_entries, undo.removed_entries), (1, 1));
+    let (after, _) = crate::dat::sources::load_dat_sources_config_with_revision(&registry).unwrap();
+    let ids: Vec<&str> = after
+        .sources
+        .iter()
+        .flatten()
+        .map(|e| e.id.as_str())
+        .collect();
+    assert!(ids.contains(&"old-a") && ids.contains(&"mine") && ids.contains(&"later"));
+    assert!(!ids.contains(&"new-a"));
+    let old_a = after
+        .sources
+        .iter()
+        .flatten()
+        .find(|e| e.id == "old-a")
+        .unwrap();
+    assert_eq!(old_a.enabled, Some(false), "the old choice comes back");
+    assert!(
+        latest_pack_update_journal(&registry).is_none(),
+        "a used journal is not offered again"
+    );
+}
+
+/// Exactly the fields dev.10.3 (c37d91c2) reads, with its derive: it must read
+/// a file written now, and a file it wrote must be read now.
+#[test]
+fn the_saved_pack_file_is_read_by_the_version_before_and_after_single_ticks() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Dev103Pack {
+        pack_id: String,
+        root_path: PathBuf,
+        imported_unix_seconds: u64,
+        selections: BTreeSet<TosecSelectionKey>,
+        dats: Vec<TosecPackDat>,
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("tosec_release_packs.json");
+    let mut pack = PersistedTosecPack {
+        pack_id: "TOSEC-1".into(),
+        root_path: temp.path().to_path_buf(),
+        imported_unix_seconds: 1,
+        selections: BTreeSet::new(),
+        ticked_dats: BTreeSet::new(),
+        away_dats: Default::default(),
+        news: Vec::new(),
+        dats: Vec::new(),
+    };
+    save_tosec_packs(&path, std::slice::from_ref(&pack)).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("ticked_dats") && !text.contains("away_dats"));
+    let older: Vec<Dev103Pack> = serde_json::from_str(&text).unwrap();
+    std::fs::write(&path, serde_json::to_string(&older).unwrap()).unwrap();
+    assert_eq!(load_tosec_packs(&path).unwrap(), vec![pack.clone()]);
+
+    // A tick for a catalogue that is not in the list loads with the rest.
+    pack.ticked_dats = [PathBuf::from("TOSEC/one.dat")].into();
+    pack.away_dats = vec![AwayDat {
+        dat: TosecPackDat {
+            relative_path: PathBuf::from("TOSEC/two.dat"),
+            raw_catalogue_name: "two".into(),
+            system: "two".into(),
+            category: TosecFriendlyCategory::Games,
+            media: TosecMediaType::Other,
+            raw_category_label: String::new(),
+            classification_confident: false,
+            content_sha256: None,
+        },
+        on: true,
+    }];
+    save_tosec_packs(&path, std::slice::from_ref(&pack)).unwrap();
+    assert_eq!(load_tosec_packs(&path).unwrap(), vec![pack]);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let older: Vec<Dev103Pack> = serde_json::from_str(&text).unwrap();
+    assert_eq!(older[0].pack_id, "TOSEC-1");
+}
+
+/// A catalogue ticked by itself is staged, activated and registered; the one
+/// left off in the same pack is not.
+#[test]
+fn a_single_tick_reaches_the_active_snapshot() {
+    let (fixture, inventory, _) = managed_fixture();
+    let ticked = find_dat(&inventory, "Amiga - Games - Floppy");
+    let pack = PersistedTosecPack {
+        pack_id: inventory.pack_id.clone(),
+        root_path: inventory.pack_root.clone(),
+        imported_unix_seconds: 1,
+        selections: BTreeSet::new(),
+        ticked_dats: [ticked.relative_path.clone()].into(),
+        away_dats: Vec::new(),
+        news: Vec::new(),
+        dats: inventory.dats.clone(),
+    };
+    let (_store_root, store) = managed_store();
+    let candidate = store.stage_saved_pack(&pack, 123).unwrap();
+    store.activate(&candidate, None).unwrap();
+    let active = store.active_snapshot().unwrap().unwrap();
+    let names: Vec<_> = active.dats.iter().map(|dat| &dat.0.relative_path).collect();
+    assert_eq!(names, [&ticked.relative_path]);
+    let registry = fixture.pack_root.parent().unwrap().join("dat_sources.toml");
+    let outcome = store
+        .register_active_snapshot_to_registry(&registry, 124)
+        .unwrap();
+    assert_eq!(outcome.registered.len(), 1);
+}
+
+/// One DAT that is not a DAT is left out by name; the rest is staged.
+#[test]
+fn a_malformed_catalogue_does_not_block_the_rest_of_the_pack() {
+    let fixture = PackFixture::standard();
+    let bad = "Amiga - Games - Broken (TOSEC-v2021-01-09).dat";
+    std::fs::write(fixture.pack_root.join(bad), "not a DAT at all").unwrap();
+    let inventory = inventory_release_pack(&fixture.pack_root).unwrap();
+    assert_eq!(inventory.incomplete_reason(), None);
+    let group = |leaf: &str| find_dat(&inventory, leaf).selection_key();
+    let (_store_root, store) = managed_store();
+    let both = [group("Amiga - Games - Floppy"), group("Broken")].into();
+    let candidate = store.stage_release_pack(&inventory, &both, 1).unwrap();
+    assert_eq!(candidate.unusable.len(), 1);
+    assert_eq!(candidate.unusable[0].relative_path, Path::new(bad));
+    assert!(candidate.unusable[0].text().contains("left out"));
+    assert!(!candidate.snapshot.dats.is_empty());
+    let named = |dat: &(TosecManagedDat, Vec<u8>)| dat.0.relative_path == Path::new(bad);
+    assert!(!candidate.snapshot.dats.iter().any(named));
+}
+
+/// A catalogue in use whose new file is damaged: its working copy stays in
+/// use. One whose entry points at the damaged file itself is announced first.
+#[test]
+fn a_damaged_new_file_does_not_drop_the_working_version_in_use() {
+    let (fixture, inventory, selections) = managed_fixture();
+    let (_store_root, store) = managed_store();
+    let registry = fixture.pack_root.parent().unwrap().join("dat_sources.toml");
+    let first = store
+        .stage_release_pack(&inventory, &selections, 1)
+        .unwrap();
+    store.activate(&first, None).unwrap();
+    store
+        .register_active_snapshot_to_registry(&registry, 2)
+        .unwrap();
+    let entries = || {
+        crate::dat::sources::load_dat_sources_config_with_revision(&registry)
+            .unwrap()
+            .0
+            .sources
+            .unwrap_or_default()
+    };
+    let in_use = entries();
+    assert_eq!(in_use.len(), 1);
+
+    // Its file is damaged, and another catalogue is ticked as well.
+    let floppy = find_dat(&inventory, "Amiga - Games - Floppy")
+        .relative_path
+        .clone();
+    std::fs::write(fixture.pack_root.join(&floppy), "damaged").unwrap();
+    let mut both = selections.clone();
+    both.insert(find_dat(&inventory, "ZX Spectrum - Demos").selection_key());
+    let fresh = inventory_release_pack(&fixture.pack_root).unwrap();
+    let mut second = store.stage_release_pack(&fresh, &both, 3).unwrap();
+    second.look_up_catalogues_in_use(&registry).unwrap();
+    assert_eq!(second.unusable[0].in_use, InUse::Working);
+    let text = second.unusable[0].text();
+    assert!(text.contains("kept the previous version"), "{text}");
+    let active = store.active_record().unwrap().unwrap().sha256;
+    store.activate(&second, Some(&active)).unwrap();
+    let outcome = store
+        .register_active_snapshot_keeping(&registry, 4, &second.unusable)
+        .unwrap();
+    assert!(outcome.removed.is_empty());
+    let now = entries();
+    assert_eq!(now.len(), 2);
+    assert!(now.contains(&in_use[0]), "the working entry is unchanged");
+
+    // The copy in use is damaged too: nothing to keep, and it is said.
+    std::fs::write(&in_use[0].path, "damaged").unwrap();
+    second.look_up_catalogues_in_use(&registry).unwrap();
+    assert_eq!(second.unusable[0].in_use, InUse::Damaged);
+    assert!(
+        second.unusable[0]
+            .text()
+            .contains("no working version to keep")
+    );
+    // However many others there are, the one that is removed is named, first.
+    let mut many = second.clone();
+    for n in 0..12 {
+        many.unusable.insert(
+            0,
+            UnusableDat {
+                relative_path: PathBuf::from(format!("other{n}.dat")),
+                reason: "damaged".into(),
+                in_use: InUse::No,
+            },
+        );
+    }
+    let text = many.unusable_text();
+    assert!(text.contains("no working version to keep"), "{text}");
+    assert!(text.find("Amiga") < text.find("other"), "{text}");
+    assert!(text.contains("; and 2 more"), "{text}");
+
+    // Unticked by the person: it goes, whatever its file is like.
+    let outcome = store
+        .register_active_snapshot_keeping(&registry, 5, &[])
+        .unwrap();
+    assert_eq!(outcome.removed.len(), 1);
+}
+
+/// Acceptance harness, never run by CI: runs the startup pack check on a COPY
+/// of a saved pack file (`EMUWIZ_ACCEPTANCE_PACKS`) against the real folders
+/// and compares, catalogue by catalogue, what was on and off with what is
+/// after: as saved, and with every third group turned off first, since a pack
+/// that is all on cannot show something wrongly turned on. Also a start with
+/// the pack's folder empty. Reads only; it writes in a temporary folder.
+#[test]
+#[ignore = "acceptance harness: run by hand against a copy"]
+fn acceptance_ticks_after_the_startup_check() {
+    let Ok(path) = std::env::var("EMUWIZ_ACCEPTANCE_PACKS") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let empty = temp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let stamps = temp.path().join("stamps.json");
+    let start = |pack: &PersistedTosecPack| {
+        let _ = std::fs::remove_file(&stamps);
+        let owned = BTreeSet::new();
+        background::check_registered_packs(std::slice::from_ref(pack), &stamps, &owned)
+    };
+    let paths = |pack: &PersistedTosecPack, on: bool| -> BTreeSet<PathBuf> {
+        pack.dats
+            .iter()
+            .filter(|dat| pack.is_ticked(dat) == on)
+            .map(|dat| dat.relative_path.clone())
+            .collect()
+    };
+    for saved in load_tosec_packs(Path::new(&path)).unwrap() {
+        let mut some_off = saved.clone();
+        for key in saved.selections.iter().step_by(3) {
+            some_off.set_group(key, false);
+        }
+        for (what, before) in [("AS SAVED", saved), ("EVERY THIRD GROUP OFF", some_off)] {
+            let mut offline = before.clone();
+            offline.root_path = empty.clone();
+            let report = start(&offline);
+            assert!(report.refreshes.is_empty() && report.problems.len() == 1);
+            println!("{what}\tempty folder\trefused, nothing changed");
+
+            let report = start(&before);
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            let mut after = before.clone();
+            for done in &report.refreshes {
+                assert!(done.apply_to(&mut after));
+            }
+            let after_notes: Vec<String> = report
+                .refreshes
+                .iter()
+                .flat_map(|r| r.ticks.notes())
+                .collect();
+            let present: BTreeSet<PathBuf> =
+                after.dats.iter().map(|d| d.relative_path.clone()).collect();
+            let here = |set: BTreeSet<PathBuf>| -> BTreeSet<PathBuf> {
+                set.intersection(&present).cloned().collect()
+            };
+            let (was_on, was_off) = (here(paths(&before, true)), here(paths(&before, false)));
+            let now = paths(&after, true);
+            // The rule up to dev.10.3 and main 57084872: a tick lived by its
+            // group's name.
+            let old_rule: BTreeSet<PathBuf> = after
+                .dats
+                .iter()
+                .filter(|d| before.selections.contains(&d.selection_key()))
+                .map(|d| d.relative_path.clone())
+                .collect();
+            println!(
+                "{what}\tfirst start\t{}\tcatalogues {} -> {}\twere on {}\tstill on {}\tLOST {}\twere off {}\tTURNED ON {}\tnew and on {}\told rule: lost {}, turned on {}\tgroups partly on {}",
+                before.pack_id,
+                before.dats.len(),
+                after.dats.len(),
+                was_on.len(),
+                was_on.intersection(&now).count(),
+                was_on.difference(&now).count(),
+                was_off.len(),
+                was_off.intersection(&now).count(),
+                now.difference(&was_on).count(),
+                was_on.difference(&old_rule).count(),
+                was_off.intersection(&old_rule).count(),
+                report
+                    .refreshes
+                    .iter()
+                    .map(|r| r.ticks.mixed.len())
+                    .sum::<usize>(),
+            );
+            let bytes = |set: &BTreeSet<PathBuf>| -> u64 {
+                let size =
+                    |path: &PathBuf| std::fs::metadata(after.root_path.join(path)).unwrap().len();
+                set.iter().map(size).sum()
+            };
+            println!(
+                "{what}\tstaging size\tbefore {}\tnow {} in {} catalogues\tlimit {MAX_TOSEC_SNAPSHOT_DAT_BYTES}",
+                bytes(&was_on),
+                bytes(&now),
+                now.len()
+            );
+            for ticks in report.refreshes.iter().map(|r| &r.ticks) {
+                println!(
+                    "{what}\tnew\tticked {}\tof them in a group ticked under another name {}\tnot ticked {}\tbeside partly-on {}",
+                    ticks.new_on.values().sum::<usize>(),
+                    ticks.new_on_regrouped,
+                    ticks.new_off,
+                    ticks.new_beside.len()
+                );
+            }
+            assert!(was_on.is_subset(&now), "every ticked catalogue stays on");
+            assert!(was_off.is_disjoint(&now), "nothing left off is turned on");
+
+            let report = start(&after);
+            assert!(report.refreshes.is_empty() && report.problems.is_empty());
+            println!("{what}\tsecond start\tno change");
+            for note in after_notes {
+                println!("{what}\tSAID\t{note}");
+            }
+        }
+    }
 }

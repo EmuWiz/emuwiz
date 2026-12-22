@@ -168,6 +168,9 @@ pub(crate) const TOSEC_PRIMARY_PLATFORMS: &[&str] = &[
     "Oric",
     "NEC PC-8801",
     "Sharp X68000",
+    // The Dragon 32/64 games (CAS, VDK, DSK...) are listed by TOSEC's
+    // "Dragon Data Dragon" system; the CoCo cassettes share the platform.
+    "Dragon / Tandy CoCo",
     // Reviewed 2026-12 (0.10.3): TOSEC publishes real system groups for each.
     "Acorn Atom",
     "Acorn Risc PC",
@@ -608,14 +611,7 @@ mod tests {
     fn unreviewed_classic_platforms_stay_fail_closed_despite_tosec_existing() {
         // TOSEC publishes systems for several of these; availability is not
         // authority, so each needs its own review before it can be mapped.
-        for platform in [
-            "PC",
-            "Dragon / Tandy CoCo",
-            "Thomson MO",
-            "Thomson TO",
-            "Enterprise",
-            "FM Towns",
-        ] {
+        for platform in ["PC", "Thomson MO", "Thomson TO", "Enterprise", "FM Towns"] {
             assert!(
                 matches!(
                     expected_authoritative_coverage(Some(platform)),
@@ -638,6 +634,7 @@ mod tests {
             "Oric",
             "NEC PC-8801",
             "Sharp X68000",
+            "Dragon / Tandy CoCo",
             "Acorn Atom",
             "Acorn Risc PC",
             "PC-98",

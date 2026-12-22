@@ -36,6 +36,10 @@ pub(super) struct PadShell {
     /// The last input was the controller, not the mouse: only then is an open
     /// dialog made modal for focus, so mouse use behind it is unchanged.
     pad_mode: bool,
+    /// The last press was A on the controller (its virtual mouse included),
+    /// not a mouse button or a key. Only then does a file pick use the in-app
+    /// list; a controller that is merely connected changes nothing.
+    pressed_by_pad: bool,
     /// Test oracle: scan controls in reading order, the only moves egui names.
     #[cfg(test)]
     pub(super) reading_order: bool,
@@ -240,9 +244,6 @@ impl App {
             shell.reader = (!cfg!(test)).then(|| Reader::start(context.clone()));
         }
         let (now, focused) = context.input(|i| (i.time, i.focused));
-        if let Some(reader) = &shell.reader {
-            crate::ui::picker::set_controller_in_use(context, reader.status().connected());
-        }
         // Unfocused (an emulator is running, say): read nothing and repaint
         // nothing, so a running game's input never reaches EmuWiz.
         if let Some(reader) = &shell.reader {
@@ -256,6 +257,23 @@ impl App {
             .unwrap_or_default();
         #[cfg(test)]
         events.append(&mut shell.injected);
+        if pad_mouse::pressed_without_pad(context)
+            || events.iter().any(|e| matches!(e, PadEvent::Reset { .. }))
+        {
+            shell.pressed_by_pad = false;
+        }
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                PadEvent::Pressed {
+                    control: Control::Button(Button::South),
+                    ..
+                }
+            )
+        }) {
+            shell.pressed_by_pad = true;
+        }
+        crate::ui::picker::set_pressed_by_pad(context, shell.pressed_by_pad);
         let events = shell.mouse_filter(context, events, now, focused);
         let pointer_used = context.input(|i| {
             i.pointer.is_moving()

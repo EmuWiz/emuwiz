@@ -86,6 +86,7 @@ mod database;
 pub mod diagnostics;
 pub mod dragon_coco_tape;
 pub mod emulator_archive_support;
+pub mod emulator_candidates;
 pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
@@ -95,6 +96,7 @@ pub mod emulator_inventory;
 pub mod emulator_lifecycle;
 pub mod emulator_profile_resolver;
 pub mod emulator_recommendation;
+pub mod emulator_resolve;
 pub mod emulator_update;
 pub mod emulator_update_centre;
 /// Emulator-neutral list of the enhancements one game can have.
@@ -212,6 +214,7 @@ pub mod whdload_options;
 pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
+pub use database::library_titles;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
@@ -273,7 +276,10 @@ pub use database::{
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
-pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
+pub use database::{
+    VerifiedLibraryBackup, create_verified_library_backup,
+    create_verified_library_backup_unless_stopped,
+};
 
 mod inspector;
 pub use inspector::{
@@ -284,6 +290,7 @@ pub use inspector::{
 
 pub mod archive_member;
 pub mod archive_member_resolver;
+pub mod archive_member_stage;
 pub mod archive_workflow;
 /// Mr Wizzy's sourced knowledge index and grounded answers.
 pub mod facts;
@@ -386,6 +393,7 @@ pub mod registry_parity;
 /// provides a read-only audit that compares known hashes against the catalogue.
 /// Stage 1A: core model, parsers, indexes, and audit - no persistence or GUI.
 pub mod dat;
+pub mod drive_gate;
 pub mod exit_hold;
 
 /// One per Game: editions of one game and the one to show first. Read-only.

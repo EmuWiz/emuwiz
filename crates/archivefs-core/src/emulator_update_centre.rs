@@ -135,6 +135,12 @@ pub fn auto_unavailable_reason(installation: &EmulatorInstallation) -> Option<St
                      tell which file to fetch.",
                     installation.emulator.label()
                 ))
+            } else if download_page(installation.emulator).is_none() {
+                Some(format!(
+                    "EmuWiz can see {}'s newest release but has no verified recipe for \
+                     installing it yet, so it will not replace the program itself.",
+                    installation.emulator.label()
+                ))
             } else if InstallMethod::of(installation) == InstallMethod::Custom
                 && installation.channel == BuildChannel::Custom
             {
@@ -208,10 +214,8 @@ pub fn rows_with_prefs<P: UpdateMetadataProvider>(
         .map(|installation| {
             let id = installation.executable_path.to_string_lossy();
             let channel = prefs.effective(&id, installation.channel);
-            let result = compare_installation(
-                installation,
-                provider.latest(installation.emulator, channel),
-            );
+            let result =
+                compare_installation(installation, provider.latest_for(installation, channel));
             let mut row = row_for(installation, result);
             row.channel_pref = channel;
             row
@@ -223,7 +227,8 @@ pub fn rows_with_prefs<P: UpdateMetadataProvider>(
 /// feeds). Blocking: run on a worker thread.
 #[must_use]
 pub fn check_all() -> Vec<UpdateCentreRow> {
-    let inventory = crate::emulator_inventory::discover_installed_emulators_read_only();
+    let mut inventory = crate::emulator_inventory::discover_installed_emulators_read_only();
+    crate::emulator_resolve::enrich_inventory(&mut inventory);
     rows_with(
         &inventory.installations,
         &mut OfficialMetadataProvider::default(),

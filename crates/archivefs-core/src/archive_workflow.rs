@@ -596,7 +596,8 @@ pub fn validate_member_path(name: &str) -> Result<PathBuf, ArchiveEligibility> {
         member_path::MemberNameRefusal::ControlCharacter
         | member_path::MemberNameRefusal::Backslash
         | member_path::MemberNameRefusal::WildcardCharacter
-        | member_path::MemberNameRefusal::LeadingDash => ArchiveEligibility::UnsafeMember,
+        | member_path::MemberNameRefusal::LeadingDash
+        | member_path::MemberNameRefusal::LeadingAt => ArchiveEligibility::UnsafeMember,
     })
 }
 

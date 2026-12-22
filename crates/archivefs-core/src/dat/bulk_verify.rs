@@ -292,12 +292,15 @@ fn waiting_verdict(wait: &FirstMatchWait) -> GameVerdict {
         FirstMatchWait::NoCatalogue => GameVerdict::NeedsCatalogue {
             reason: "no catalogue is installed for this game's system".into(),
         },
+        FirstMatchWait::KindNotListed => GameVerdict::NeedsCatalogue {
+            reason: "the catalogues installed for this game's system do not list this kind of file, so it was not read".into(),
+        },
         FirstMatchWait::CatalogueUnusable(why) => GameVerdict::NeedsCatalogue {
             reason: format!("a catalogue for this system cannot be used: {why}"),
         },
         FirstMatchWait::NeedsChoice { .. } => GameVerdict::NeedsChoice,
         FirstMatchWait::FileUnavailable => GameVerdict::NotChecked {
-            reason: "the file is missing or its storage is not connected".into(),
+            reason: "its file is no longer at this place: it moved or its storage is not connected (an old location; Clean Up Library can tidy these)".into(),
         },
         FirstMatchWait::RemoteStorage => GameVerdict::NotChecked {
             reason: "the file is on network storage and was not read".into(),
@@ -314,7 +317,7 @@ fn blocked_verdict(block: ReauditBlock) -> GameVerdict {
             reason: "its system is not known yet, so no catalogue can be chosen".into(),
         },
         ReauditBlock::FileUnavailable => GameVerdict::NotChecked {
-            reason: "the file is missing or its storage is not connected".into(),
+            reason: "its file is no longer at this place: it moved or its storage is not connected (an old location; Clean Up Library can tidy these)".into(),
         },
         ReauditBlock::RemoteStorage => GameVerdict::NotChecked {
             reason: "the file is on network storage and was not read".into(),
@@ -322,5 +325,28 @@ fn blocked_verdict(block: ReauditBlock) -> GameVerdict {
         ReauditBlock::LeftOutOfThisRun | ReauditBlock::DoesNotApply => GameVerdict::NotChecked {
             reason: "it was left out of this run".into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::*;
+
+    /// A system whose installed lists name flux dumps only must not be told
+    /// "no catalogue is installed": one is, it just does not list this kind
+    /// of file. A system with no catalogue at all keeps its own wording.
+    #[test]
+    fn a_kind_no_installed_list_covers_is_not_called_a_missing_catalogue() {
+        let reason = |wait| match waiting_verdict(&wait) {
+            GameVerdict::NeedsCatalogue { reason } => reason,
+            other => panic!("{other:?}"),
+        };
+        let kind = reason(FirstMatchWait::KindNotListed);
+        assert!(kind.contains("do not list this kind of file"), "{kind}");
+        assert!(!kind.contains("no catalogue is installed"), "{kind}");
+        assert_eq!(
+            reason(FirstMatchWait::NoCatalogue),
+            "no catalogue is installed for this game's system"
+        );
     }
 }

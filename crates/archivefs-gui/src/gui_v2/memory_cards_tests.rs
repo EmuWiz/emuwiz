@@ -184,7 +184,7 @@ fn page_shows_the_card_its_saves_and_the_actions() {
             ..Default::default()
         },
         |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut scene.state));
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut scene.state, None));
         },
     );
     fn text(shape: &egui::epaint::Shape, output: &mut String) {
@@ -250,7 +250,7 @@ fn tile_positions(scene: &mut Scene, width: f32) -> (Vec<(String, egui::Pos2)>, 
             ..Default::default()
         },
         |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut scene.state));
+            egui::CentralPanel::default().show(ctx, |ui| show(ui, &mut scene.state, None));
         },
     );
     let mut found = Vec::new();

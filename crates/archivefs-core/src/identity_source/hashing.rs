@@ -444,6 +444,36 @@ impl LocalHashCache {
     }
 }
 
+thread_local! {
+    static INTERFACE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+static INTERFACE_THREAD_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Marks the calling thread as the one that draws the window. Hashing a whole
+/// file there freezes EmuWiz while a drive is slow, so it is reported.
+pub fn mark_interface_thread() {
+    INTERFACE_THREAD.with(|marked| marked.set(true));
+}
+
+/// How many whole-file reads were started on a marked interface thread.
+pub fn interface_thread_reads() -> u64 {
+    INTERFACE_THREAD_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The first such read writes one line and the call path to stderr (no file
+/// names), so a freeze on a person's machine names the code that caused it.
+fn note_interface_thread_read() {
+    if !INTERFACE_THREAD.with(std::cell::Cell::get) {
+        return;
+    }
+    if INTERFACE_THREAD_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        eprintln!(
+            "EmuWiz: a file was read on the interface thread, which can freeze the window:\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+    }
+}
+
 /// Computes all three hashes in one pass.
 ///
 /// One pass rather than three: the file is read once and fed to every digest, so
@@ -486,6 +516,7 @@ pub fn hash_file_reporting(
     cancel: Option<&AtomicBool>,
     on_progress: &dyn Fn(HashProgress),
 ) -> Result<LocalHashes, HashRefusal> {
+    note_interface_thread_read();
     use md5::Md5;
     use sha1::Sha1;
     use sha1::digest::Digest;
@@ -809,3 +840,6 @@ mod crc32_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod interface_thread_tests;

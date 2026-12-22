@@ -375,6 +375,7 @@ fn wait_text(wait: &FirstMatchWait) -> String {
     match wait {
         FirstMatchWait::SystemUnknown => "the game has no known system".into(),
         FirstMatchWait::NoCatalogue => "no usable catalogue for the system (none installed, disabled, not validated, or changed since it was validated)".into(),
+        FirstMatchWait::KindNotListed => "the installed catalogues for the system do not list this kind of file, so it was not read".into(),
         FirstMatchWait::NeedsChoice { catalogues } => format!(
             "several catalogues fit ({}); choose one in Check Games",
             catalogues.join(", ")
@@ -765,6 +766,7 @@ fn run_first_time(
             include_remote,
             games: None,
             archive_mounts: false,
+            stop: None,
         },
     )?;
     if let Some(limit) = limit {

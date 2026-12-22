@@ -444,10 +444,9 @@ impl KnownView {
             }
         }
         self.thumbs.show_enlarged(ui.ctx());
-        if choose
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Discoveries list", &["json"])
-                .pick_file()
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .add_filter("Discoveries list", &["json"])
+            .pick_file_if(ui.ctx(), choose)
         {
             self.load = start_load(ui.ctx(), Some(path));
         }

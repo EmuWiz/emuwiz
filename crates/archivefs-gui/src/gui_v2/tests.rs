@@ -122,6 +122,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         artwork: Artwork::with_indexer(context.clone(), None, Arc::new(|_| MediaIndex::default())),
         imagery: super::imagery::Imagery::default(),
         load_job: None,
+        frame_watch: None,
         scan_job: None,
         artwork_job: None,
         artwork_totals: super::activity::ArtworkTotals::default(),
@@ -191,6 +192,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         database_recovery: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
+        title_history: Default::default(),
         link_repair_history: Default::default(),
         recently_played: Default::default(),
         play_history: Default::default(),
@@ -3783,6 +3785,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             beginner_hints_enabled: true,
             amiga_display: Default::default(),
             auto_identify: true,
+            auto_identify_remote: false,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
             document_reading: std::collections::BTreeMap::new(),
@@ -6618,7 +6621,7 @@ fn problems_page_guidance_follows_the_loaded_summary() {
     assert!(again.iter().any(|v| v.contains("finding(s) to look at")));
 }
 
-fn lifecycle_fixture(
+pub(super) fn lifecycle_fixture(
     id: &str,
     state: archivefs_core::emulator_lifecycle::LifecycleState,
     installations: usize,

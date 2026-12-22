@@ -1282,7 +1282,11 @@ fn redirect_set_as(
     // one disk would find the last game's disk in the second drive and could
     // save onto it. It gets a blank disk of its own there instead.
     let spare = tempfile::tempdir().map_err(|e| format!("no temporary folder: {e}"))?;
-    if staged.len() == 1 && note.system == floppy_set_stage::X68000 {
+    // A hard-disk game starts from its image; a floppy beside it is not wanted.
+    if staged.len() == 1
+        && note.system == floppy_set_stage::X68000
+        && !has_extension(&staged[0].1, "hdf")
+    {
         let path = spare.path().join(BLANK_DISK);
         let bytes = vec![0xE5u8; BLANK_DISK_BYTES];
         create_new(&path, &bytes).map_err(|e| format!("cannot make a blank disk: {e}"))?;
@@ -1693,12 +1697,63 @@ mod tests {
     }
 
     #[test]
+    fn of_several_roms_only_the_one_named_like_the_zip_is_chosen() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let path = dir.path().join(name);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for member in ["F-18 Hornet (USA).a78", "F-18 Hornet [b1].a78"] {
+                zip.start_file(member, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(member.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+        let named = make("F-18 Hornet (USA).zip");
+        assert_eq!(
+            crate::zip_cartridge_stage::zip_cartridge_member_fits(&named, "Atari7800"),
+            Some(true)
+        );
+        let staged = stage_zip_cartridge_for_launch(&named, "Atari7800").unwrap();
+        assert_eq!(staged.path().file_name().unwrap(), "F-18 Hornet (USA).a78");
+        // With no member of that name, nothing is chosen.
+        let other = make("F-18 Hornet.zip");
+        assert_eq!(
+            crate::zip_cartridge_stage::zip_cartridge_member_fits(&other, "Atari7800"),
+            Some(false)
+        );
+        assert!(stage_zip_cartridge_for_launch(&other, "Atari7800").is_err());
+    }
+    #[test]
     fn a_loose_game_is_never_redirected() {
         assert!(!applies("MSX", Path::new("/library/msx/Game.rom")));
         assert!(!applies(
             "SNES",
             &std::env::temp_dir().join("emuwiz-zip-rom-x/Game.sfc")
         ));
+    }
+
+    #[test]
+    fn a_zipped_x68000_hard_disk_game_starts_from_its_own_kept_image() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Game [HD].zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+        zip.start_file("Game.hdf", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&[7u8; 4096]).unwrap();
+        zip.finish().unwrap();
+        let before = fs::read(&source).unwrap();
+
+        let started = launch_set(&dir.path().join("kept"), &source);
+        // The image itself, with no playlist and no blank floppy beside it.
+        assert_eq!(started.file_name().unwrap(), "Game.hdf");
+        fs::write(&started, [9u8; 4096]).unwrap();
+        assert_eq!(launch_set(&dir.path().join("kept"), &source), started);
+        assert_eq!(fs::read(&started).unwrap(), [9u8; 4096]);
+        assert_eq!(fs::read(&source).unwrap(), before);
     }
 
     fn launch_set(root: &Path, source: &Path) -> PathBuf {
@@ -2419,16 +2474,16 @@ mod tests {
         }
         writer.finish().unwrap();
         let before = fs::read(&source).unwrap();
-        // This writer packs the directory of several files, as 7-Zip does: no
-        // answer, which Play may still be offered on.
+        // This writer packs the directory of several files, as 7-Zip does; it
+        // is decoded within its bounds and answered.
         let fits = |path: &Path| zip_cartridge_member_fits(path, "NEC PC-8801");
-        assert_eq!(fits(&source), None);
+        assert_eq!(fits(&source), Some(true));
         assert!(crate::zip_cartridge_stage::zip_cartridge_may_fit(
             &source,
             "NEC PC-8801"
         ));
         assert_eq!(zip_cartridge_member_fits(&source, "Sharp X68000"), None);
-        // One whose directory can be read is answered.
+        // So is one of a single file, either way.
         for (name, answer) in [("Solo.d88", true), ("Solo.txt", false)] {
             let path = dir.path().join(format!("{name}.7z"));
             let mut writer = ArchiveWriter::create(&path).unwrap();

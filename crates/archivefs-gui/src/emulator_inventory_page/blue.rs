@@ -274,7 +274,8 @@ impl EmulatorInventoryPageState {
         };
         match roots {
             Ok(roots) => {
-                let inventory = emulator_inventory::discover_installed_emulators_read_only();
+                let mut inventory = emulator_inventory::discover_installed_emulators_read_only();
+                archivefs_core::emulator_resolve::enrich_inventory(&mut inventory);
                 self.records = discover_records(&inventory, &roots);
             }
             Err(e) => {

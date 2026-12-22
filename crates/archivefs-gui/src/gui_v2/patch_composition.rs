@@ -209,6 +209,9 @@ impl State {
         self.confirmed = false;
     }
     fn start(&mut self, work: impl FnOnce() -> Outcome + Send + 'static, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
         let (sender, receiver) = mpsc::channel();
         self.job = Some(receiver);
         let ctx = ctx.clone();
@@ -325,12 +328,14 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, game: Option<&Game>) {
         ui.spinner();
         ui.label("Working. Once writing starts, close or navigation cannot cancel it safely; check recovery if interrupted.");
     }
-    if ui
+    let pick_clicked = ui
         .add_enabled(state.job.is_none(), egui::Button::new("Choose patch ZIP…"))
-        .clicked()
-        && let Some(path) = rfd::FileDialog::new()
-            .add_filter("ZIP package", &["zip"])
-            .pick_file()
+        .clicked();
+    if let Some(path) = crate::ui::picker::Dialog::new()
+        .of(&selected)
+        .unless(state.job.is_some())
+        .add_filter("ZIP package", &["zip"])
+        .pick_file_if(ui.ctx(), pick_clicked)
     {
         state.package = Some(path.clone());
         state.inspection = None;

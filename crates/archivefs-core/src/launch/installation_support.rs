@@ -235,9 +235,11 @@ pub fn assess_from_environment_with_confirmed(confirmed_ppsspp: &[PathBuf]) -> L
         .unwrap_or_default()
 }
 
+/// Every AppImage, portable folder program and loose program the launch
+/// resolver knows how to find under the player's home. Filesystem reads only.
 #[must_use]
-pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
-    let mut out = LaunchAssessment::default();
+pub fn discover_known_programs(known: &KnownInstallRoots) -> Vec<KnownAppImage> {
+    let mut found: Vec<KnownAppImage> = Vec::new();
     for def in [
         &PCSX2,
         &DUCKSTATION,
@@ -247,11 +249,11 @@ pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
         &RPCS3,
         &FLYCAST,
     ] {
-        out.appimages.extend(appimages_of(def, &roots.known));
+        found.extend(appimages_of(def, known));
     }
     for (id, folder, program) in FOLDER_PROGRAMS {
-        if let Some(path) = discover_folder_program(folder, program, &roots.known) {
-            out.appimages.push(KnownAppImage {
+        if let Some(path) = discover_folder_program(folder, program, known) {
+            found.push(KnownAppImage {
                 emulator_id: id,
                 path,
                 portable_marker: None,
@@ -259,8 +261,8 @@ pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
         }
     }
     for (id, file) in LOOSE_PROGRAMS {
-        if let Some(path) = discover_loose_program(file, &roots.known) {
-            out.appimages.push(KnownAppImage {
+        if let Some(path) = discover_loose_program(file, known) {
+            found.push(KnownAppImage {
                 emulator_id: id,
                 path,
                 portable_marker: None,
@@ -268,8 +270,17 @@ pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
         }
     }
     for def in LISTED_ONLY {
-        out.appimages.extend(appimages_of(def, &roots.known));
+        found.extend(appimages_of(def, known));
     }
+    found
+}
+
+#[must_use]
+pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
+    let mut out = LaunchAssessment {
+        appimages: discover_known_programs(&roots.known),
+        ..LaunchAssessment::default()
+    };
     if let Ok(discovery) = discover_pcsx2_profiles(&roots.pcsx2) {
         out.assessed.push(PCSX2.id);
         for profile in discovery.profiles.iter().filter(|p| p.eligible) {

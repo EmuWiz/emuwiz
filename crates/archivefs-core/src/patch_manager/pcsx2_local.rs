@@ -695,6 +695,18 @@ fn blocked_profile(
 /// least as trustworthy as a `PATH` match for the one installation type
 /// this binding ever authorizes.
 fn discover_pcsx2_local_executables(roots: &Pcsx2ProfileDiscoveryRoots) -> Vec<Pcsx2Executable> {
+    // The installation chosen in Emulator Setup wins over every other one
+    // found, so the launch never has two candidates to choose between.
+    crate::emulator_install_choice::prefer_chosen(
+        "PCSX2",
+        discover_pcsx2_local_executables_all(roots),
+        |executable| &executable.path,
+    )
+}
+
+fn discover_pcsx2_local_executables_all(
+    roots: &Pcsx2ProfileDiscoveryRoots,
+) -> Vec<Pcsx2Executable> {
     let mut paths = roots.explicit_executables.clone();
     let path_directories = roots
         .path_override
@@ -3983,5 +3995,56 @@ mod tests {
             binding.user_directory_mode,
             Pcsx2UserDirectoryMode::ExplicitDataPath(root)
         );
+    }
+}
+
+#[cfg(test)]
+mod chosen_installation_tests {
+    use super::*;
+    use std::fs;
+
+    /// With two installations found, the one the player chose in Emulator
+    /// Setup is the only executable the launch is built for.
+    #[test]
+    fn the_chosen_installation_alone_is_offered_for_launch() {
+        let _guard = crate::emulator_install_choice::test_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let mut programs = Vec::new();
+        for name in ["first", "second"] {
+            let folder = directory.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let program = folder.join("pcsx2-qt");
+            fs::write(&program, b"x").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            programs.push(program);
+        }
+        let mut roots = Pcsx2ProfileDiscoveryRoots::from_environment().unwrap();
+        roots.path_override = Some(Vec::new());
+        roots.explicit_executables = programs.clone();
+        let paths = |roots: &Pcsx2ProfileDiscoveryRoots| -> Vec<PathBuf> {
+            discover_pcsx2_local_executables(roots)
+                .into_iter()
+                .map(|executable| executable.path)
+                .collect()
+        };
+        let choose = |program: Option<PathBuf>| {
+            crate::emulator_install_choice::set_in_memory_for_test(
+                "PCSX2",
+                program.map(|path| crate::emulator_install_choice::Choice::Path { path }),
+            );
+        };
+        let before = paths(&roots);
+        assert!(programs.iter().all(|program| before.contains(program)));
+        choose(Some(programs[1].clone()));
+        let chosen = paths(&roots);
+        choose(Some(directory.path().join("gone")));
+        let fallback = paths(&roots);
+        choose(None);
+        assert_eq!(chosen, vec![programs[1].clone()]);
+        assert_eq!(fallback, before);
     }
 }

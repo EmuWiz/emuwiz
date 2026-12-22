@@ -1,4 +1,6 @@
-"""The desktop-entry templates place EmuWiz under Games/Emulator, not Accessories."""
+"""The desktop-entry templates place EmuWiz under Games only.
+
+XFCE's System menu also lists the Emulator category, so declaring it showed one launcher twice."""
 import shutil
 import subprocess
 import tempfile
@@ -22,10 +24,10 @@ def entry(path):
 
 
 class DesktopEntryCategories(unittest.TestCase):
-    def test_categories_are_games_and_emulator(self):
+    def test_categories_are_games_only(self):
         for path in TEMPLATES:
             with self.subTest(path=path.name):
-                self.assertEqual(entry(path)["Categories"], "Game;Emulator;")
+                self.assertEqual(entry(path)["Categories"], "Game;")
 
     def test_other_launcher_properties_are_preserved(self):
         for path in TEMPLATES:

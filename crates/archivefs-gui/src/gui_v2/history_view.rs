@@ -1797,6 +1797,7 @@ pub(super) fn fingerprint(sources: &HistorySources<'_>, library_games: usize) ->
 
 impl super::App {
     pub(super) fn history(&mut self, ui: &mut egui::Ui) {
+        super::library_cleanup_ui::history_section(ui);
         self.organisation
             .r2
             .show(ui, self.canonical_organisation.r2_selection(), true);
@@ -2018,6 +2019,10 @@ impl super::App {
         }
         if refresh {
             self.duckstation_history.ensure_fresh(ui.ctx(), true);
+        }
+
+        if scoped_game.is_none() && self.title_history.show(ui, None) {
+            self.game_rename.reload_pending = true;
         }
 
         // RetroArch cheat files (Cheat Finder): Undo runs here, through the
