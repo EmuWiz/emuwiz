@@ -612,6 +612,7 @@ pub fn run(args: Vec<String>) -> Outcome {
         let parent = scratch_parent(parent, default_scratch_parent)?;
         catch_stop_signals();
         say("Starting RPCS3 with the game. This takes up to a minute.");
+        say("Most values found in PS3 games only last for this session.");
         let run = rpcs3_session::player::start_for_player(
             content,
             parent,

@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 use archivefs_core::cheat_finder::rpcs3_session::player::{Look, Rpcs3Start};
 
+/// Said before the player starts searching, never only after a find.
+pub(super) const SESSION_ONLY: &str = "Most values found in PS3 games only last for this session.";
+
 /// Said before the start, never only after it.
 pub(super) const WITHOUT_SAVES: &str =
     "This session starts without your saves, and progress made in it isn't kept.";
@@ -92,6 +95,13 @@ mod tests {
             title_id: "NPEB00526".into(),
             has_saves,
         })
+    }
+
+    #[test]
+    fn the_session_only_limit_is_said_before_searching() {
+        assert!(
+            SESSION_ONLY.starts_with("Most values found in PS3 games only last for this session")
+        );
     }
 
     #[test]
