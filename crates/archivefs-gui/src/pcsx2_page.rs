@@ -56,11 +56,12 @@ use archivefs_core::memory_card_inventory::{
 use archivefs_core::patch_manager::{
     Pcsx2BiosVerification, Pcsx2GameInspection, Pcsx2GameRequest, Pcsx2InstallationType,
     Pcsx2MemcardKind, Pcsx2MemcardSlot, Pcsx2MemcardSlotSource, Pcsx2MemcardSlotState,
-    Pcsx2MemcardSlots, Pcsx2ProfileDiscoveryRoots, Pcsx2SerialMapping, discover_pcsx2_profiles,
-    inspect_pcsx2_game,
+    Pcsx2MemcardSlots, Pcsx2Profile, Pcsx2ProfileDiscoveryRoots, Pcsx2SerialMapping,
+    discover_pcsx2_profiles, inspect_pcsx2_game,
 };
 use eframe::egui;
 
+use crate::emulator_setup::play_copy::{self, PlayCopy, SavedChoice};
 use crate::ui::components as widgets;
 
 // ---------------------------------------------------------------------
@@ -71,16 +72,43 @@ use crate::ui::components as widgets;
 pub(crate) struct Pcsx2FoundProfile {
     pub(crate) configuration_path: PathBuf,
     pub(crate) installation_type: Pcsx2InstallationType,
+    /// What makes it the copy Play uses; a restore rechecks it.
+    pub(crate) play_copy: play_copy::SameCopy,
+}
+
+/// Another copy of PCSX2, not the one Play uses, that has memory cards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OtherCopyCards {
+    pub(crate) display: String,
+    pub(crate) folder: PathBuf,
+}
+
+impl OtherCopyCards {
+    pub(crate) fn sentence(&self) -> String {
+        format!(
+            "Another PCSX2 copy ({}) has memory cards in {}; Play does not use it.",
+            self.display,
+            self.folder.display()
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Pcsx2StatusOutcome {
-    /// No eligible PCSX2 profile was found in any documented location.
+    /// No PCSX2 Play could start was found in any documented location.
     NotFound,
+    /// Not exactly one copy is the one Play starts (several and none
+    /// chosen, the chosen one cannot be used, or the saved choices could
+    /// not be read): nothing is shown or changed for a copy Play would not
+    /// use. Never `Exact` or `NotFound`.
+    NotDecided(PlayCopy<()>),
     Found {
         profile: Pcsx2FoundProfile,
         inspection: Box<Pcsx2GameInspection>,
         memory_cards: Vec<MemoryCardInventory>,
+        /// Other copies with memory cards, so their saves are not lost
+        /// from sight; Play does not use them.
+        other_copies: Vec<OtherCopyCards>,
     },
 }
 
@@ -95,19 +123,20 @@ pub(crate) fn gather_pcsx2_status(
     verified_ps2_serial: Option<String>,
     verified_executable_crc: Option<String>,
 ) -> Pcsx2StatusOutcome {
-    let Ok(roots) = Pcsx2ProfileDiscoveryRoots::from_environment() else {
-        return Pcsx2StatusOutcome::NotFound;
+    // Play's own roots and the saved choice: the one settings folder Play
+    // starts, or why there is none.
+    let saved = SavedChoice::current("pcsx2");
+    let roots = match play_copy::pcsx2_play_roots(&play_copy::managed_appimages("PCSX2")) {
+        Ok(roots) => roots,
+        Err(_) => {
+            return outcome_without_copy(play_copy::decide::<Pcsx2Profile>(Vec::new(), 0, &saved));
+        }
     };
-    let Ok(discovery) = discover_pcsx2_profiles(&roots) else {
-        return Pcsx2StatusOutcome::NotFound;
+    let (profile, same_copy) = match play_copy::pcsx2_play_copy(&roots, &saved) {
+        PlayCopy::Exact(profile, same_copy) => (profile, same_copy),
+        other => return outcome_without_copy(other),
     };
-    let Some(profile) = discovery
-        .profiles
-        .into_iter()
-        .find(|profile| profile.eligible)
-    else {
-        return Pcsx2StatusOutcome::NotFound;
-    };
+    let other_copies = other_copies_with_cards(&roots, &profile.configuration_path);
     let request = Pcsx2GameRequest {
         verified_ps2_serial,
         verified_executable_crc,
@@ -131,10 +160,60 @@ pub(crate) fn gather_pcsx2_status(
         profile: Pcsx2FoundProfile {
             configuration_path: profile.configuration_path,
             installation_type: profile.installation_type,
+            play_copy: same_copy,
         },
         inspection: Box::new(inspection),
         memory_cards,
+        other_copies,
     }
+}
+
+fn outcome_without_copy<P>(answer: PlayCopy<P>) -> Pcsx2StatusOutcome {
+    match answer {
+        PlayCopy::NotFound | PlayCopy::Exact(..) => Pcsx2StatusOutcome::NotFound,
+        other => Pcsx2StatusOutcome::NotDecided(other.without_profile()),
+    }
+}
+
+/// Every other PCSX2 copy (found with the saved choice ignored) whose
+/// settings name or hold a memory card. Read-only.
+fn other_copies_with_cards(
+    roots: &Pcsx2ProfileDiscoveryRoots,
+    play_folder: &Path,
+) -> Vec<OtherCopyCards> {
+    let profiles = archivefs_core::emulator_install_choice::without_choice(|| {
+        discover_pcsx2_profiles(roots)
+            .map(|discovery| discovery.profiles)
+            .unwrap_or_default()
+    });
+    profiles
+        .into_iter()
+        .filter(|profile| profile.configuration_path != play_folder)
+        .filter_map(|profile| {
+            let inspection = inspect_pcsx2_game(&profile, &Pcsx2GameRequest::default());
+            let card = inspection
+                .memcard_slots
+                .assigned_card_files()
+                .find(|path| path.is_file())
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    inspection
+                        .memcards
+                        .iter()
+                        .find(|card| card.present)
+                        .map(|card| card.path.clone())
+                })?;
+            let folder = inspection
+                .memcard_slots
+                .folder
+                .clone()
+                .or_else(|| card.parent().map(Path::to_path_buf))?;
+            Some(OtherCopyCards {
+                display: installation_type_label(profile.installation_type).to_string(),
+                folder,
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -168,6 +247,8 @@ pub(crate) enum Pcsx2StatusAction {
     Load,
     ChooseMemoryCard(PathBuf),
     UsePcsx2MemoryCard,
+    /// Go to Emulator Setup to choose which PCSX2 Play uses.
+    OpenEmulatorSetup,
 }
 
 #[derive(Default)]
@@ -280,12 +361,30 @@ pub(crate) fn show_save_vault_landing(
     {
         action = Some(Pcsx2StatusAction::Load);
     }
-    if let Pcsx2StatusState::Ready {
-        outcome: Pcsx2StatusOutcome::Found { profile, .. },
-        ..
-    } = state
-    {
-        widgets::path_value(ui, "Inspected PCSX2 profile", &profile.configuration_path);
+    let mut play_folder = None;
+    match state {
+        Pcsx2StatusState::Ready {
+            outcome:
+                Pcsx2StatusOutcome::Found {
+                    profile,
+                    other_copies,
+                    ..
+                },
+            ..
+        } => {
+            widgets::path_value(ui, "Inspected PCSX2 profile", &profile.configuration_path);
+            for other in other_copies {
+                ui.label(other.sentence());
+            }
+            play_folder = Some(&profile.play_copy);
+        }
+        Pcsx2StatusState::Ready {
+            outcome: Pcsx2StatusOutcome::NotDecided(answer),
+            ..
+        } if play_copy::show_unanswered(ui, "PCSX2", answer) => {
+            action = Some(Pcsx2StatusAction::OpenEmulatorSetup);
+        }
+        _ => {}
     }
     let cards = match state {
         Pcsx2StatusState::Ready {
@@ -312,7 +411,7 @@ pub(crate) fn show_save_vault_landing(
         return action;
     }
     ui.add_enabled_ui(!background::busy(ui.ctx()), |ui| {
-        show_save_vault(ui, advanced_mode, cards, save_vault)
+        show_save_vault(ui, advanced_mode, cards, play_folder, save_vault)
     })
     .inner
     .or(action)
@@ -371,8 +470,15 @@ fn show_outcome(
         profile,
         inspection,
         memory_cards,
+        other_copies,
     } = outcome
     else {
+        if let Pcsx2StatusOutcome::NotDecided(answer) = outcome {
+            // Several copies, an unusable choice and unreadable choices each
+            // say their own thing; none shows any copy's saves.
+            return play_copy::show_unanswered(ui, "PCSX2", answer)
+                .then_some(Pcsx2StatusAction::OpenEmulatorSetup);
+        }
         widgets::empty_state(
             ui,
             "PCSX2 not found",
@@ -389,6 +495,9 @@ fn show_outcome(
         ui.label(format!("BIOS: {bios_headline}"));
         let _ = bios_tone;
         show_memcard_slots(ui, advanced_mode, &inspection.memcard_slots);
+        for other in other_copies {
+            ui.label(other.sentence());
+        }
 
         if verified_ps2_serial.is_none() {
             ui.label(
@@ -494,7 +603,13 @@ fn show_outcome(
             },
         );
     });
-    show_save_vault(ui, advanced_mode, memory_cards, save_vault)
+    show_save_vault(
+        ui,
+        advanced_mode,
+        memory_cards,
+        Some(&profile.play_copy),
+        save_vault,
+    )
 }
 
 /// One plain-language line for a PCSX2 memory-card slot.
@@ -562,10 +677,14 @@ fn show_memcard_slots(ui: &mut egui::Ui, advanced_mode: bool, slots: &Pcsx2Memca
     }
 }
 
+/// `play_folder`: the PCSX2 Play uses, whose settings folder the PCSX2
+/// cards belong to; a restore into one of them first checks that Play still
+/// uses that copy.
 fn show_save_vault(
     ui: &mut egui::Ui,
     advanced_mode: bool,
     pcsx2_cards: &[MemoryCardInventory],
+    play_folder: Option<&play_copy::SameCopy>,
     save_vault: &mut Pcsx2SaveVaultState,
 ) -> Option<Pcsx2StatusAction> {
     let mut source_action = None;
@@ -598,7 +717,7 @@ fn show_save_vault(
         match save_vault.source {
             Pcsx2SaveCardSource::Pcsx2 => {
                 ui.label("Source origin: PCSX2 configuration (inspection only)");
-                show_memory_card_contents(ui, advanced_mode, pcsx2_cards);
+                show_memory_card_contents(ui, advanced_mode, pcsx2_cards, play_folder);
             }
             Pcsx2SaveCardSource::Manual => {
                 let Some(path) = save_vault.manual_path.as_ref() else {
@@ -614,9 +733,12 @@ fn show_save_vault(
                     });
                 } else if let Some(result) = &save_vault.manual_inventory {
                     match result {
-                        Ok(card) => {
-                            show_memory_card_contents(ui, advanced_mode, std::slice::from_ref(card))
-                        }
+                        Ok(card) => show_memory_card_contents(
+                            ui,
+                            advanced_mode,
+                            std::slice::from_ref(card),
+                            None,
+                        ),
                         Err(error) => {
                             widgets::empty_state(ui, "Memory card could not be read", error, None);
                         }
@@ -780,6 +902,32 @@ fn psu_export_dialog_id() -> egui::Id {
 
 fn psu_restore_dialog_id() -> egui::Id {
     egui::Id::new("ps2_memory_card_psu_restore")
+}
+
+/// The PCSX2 settings folder a restore preview was made for (`None` for a
+/// card the player picked by hand).
+#[derive(Clone)]
+struct PlannedPlayFolder(Option<play_copy::SameCopy>);
+
+fn restore_play_folder_id() -> egui::Id {
+    egui::Id::new("ps2_memory_card_psu_restore_play_folder")
+}
+
+/// Right before a restore writes into a PCSX2 card: Play must still use the
+/// settings folder the preview was made for. A hand-picked card has none.
+/// Runs on the restore worker.
+fn play_copy_unchanged(planned: Option<&play_copy::SameCopy>) -> Result<(), String> {
+    let Some(planned) = planned else {
+        return Ok(());
+    };
+    restore_target_unchanged(planned, &play_copy::pcsx2_play_copy_now())
+}
+
+fn restore_target_unchanged(
+    planned: &play_copy::SameCopy,
+    now: &PlayCopy<Pcsx2Profile>,
+) -> Result<(), String> {
+    play_copy::still_the_copy("PCSX2", planned, now)
 }
 
 fn safe_export_filename(file: &Ps2DirectoryEntry) -> (String, bool) {
@@ -1179,10 +1327,16 @@ fn show_psu_restore_dialog(ui: &mut egui::Ui, advanced_mode: bool) {
                 ui.horizontal(|ui| {
                     if widgets::action_button(ui, "Create backup and restore", widgets::ActionStyle::Primary, true).clicked() {
                         let plan = plan.clone();
+                        let planned = ui
+                            .data_mut(|data| data.get_temp::<PlannedPlayFolder>(restore_play_folder_id()))
+                            .and_then(|planned| planned.0);
                         close = background::start(ui.ctx(), "Creating verified backup and restoring save", move || background::Outcome::Restore(
-                            match restore_recovery::process_gate(&plan.source_card_path, &plan.save_display_name).and_then(|()| default_ps2_restore_guard_options()).and_then(|options| apply_ps2_psu_restore_guarded(&plan, &ProcScanQuiescence::new(), &options)) {
-                                Ok(done) => PsuRestoreDialogState::Success(Box::new(done)),
-                                Err(error) => PsuRestoreDialogState::Refused(psu_restore_error_message(&error)),
+                            match play_copy_unchanged(planned.as_ref()) {
+                                Err(sentence) => PsuRestoreDialogState::Refused(sentence),
+                                Ok(()) => match restore_recovery::process_gate(&plan.source_card_path, &plan.save_display_name).and_then(|()| default_ps2_restore_guard_options()).and_then(|options| apply_ps2_psu_restore_guarded(&plan, &ProcScanQuiescence::new(), &options)) {
+                                    Ok(done) => PsuRestoreDialogState::Success(Box::new(done)),
+                                    Err(error) => PsuRestoreDialogState::Refused(psu_restore_error_message(&error)),
+                                },
                             }
                         ));
                     }
@@ -1261,6 +1415,7 @@ fn show_memory_card_contents(
     ui: &mut egui::Ui,
     advanced_mode: bool,
     memory_cards: &[MemoryCardInventory],
+    play_folder: Option<&play_copy::SameCopy>,
 ) {
     background::status(ui);
     widgets::section_header(
@@ -1325,6 +1480,11 @@ fn show_memory_card_contents(
                             .data_mut(|data| data.remove_temp::<PathBuf>(source_id))
                     {
                         let card = card.clone();
+                        // The restore re-checks this before it writes.
+                        let planned = play_folder.cloned();
+                        ui.data_mut(|data| {
+                            data.insert_temp(restore_play_folder_id(), PlannedPlayFolder(planned));
+                        });
                         background::start(ui.ctx(), "Preparing restore preview", move || {
                             background::Outcome::Restore(
                                 match plan_ps2_psu_restore(&card, &source_psu, &backup_path, false)
@@ -1622,9 +1782,11 @@ mod tests {
             profile: Pcsx2FoundProfile {
                 configuration_path: PathBuf::from("/config/pcsx2"),
                 installation_type: Pcsx2InstallationType::Native,
+                play_copy: copy_at("/config/pcsx2"),
             },
             inspection: Box::new(inspection),
             memory_cards: Vec::new(),
+            other_copies: Vec::new(),
         }
     }
 
@@ -1722,6 +1884,138 @@ mod tests {
         };
         let output = run_panel(false, None, &state);
         assert!(rendered_text_contains(&output, "PCSX2 not found"));
+    }
+
+    #[test]
+    fn several_copies_an_unusable_choice_and_unreadable_choices_each_say_their_own_thing() {
+        let cases = [
+            (
+                PlayCopy::ChooseOne { copies: 2 },
+                "More than one PCSX2 is set up. Choose the one Play uses in Emulator Setup.",
+            ),
+            (
+                PlayCopy::ChosenUnusable {
+                    reason: "it can't be found".into(),
+                },
+                "The PCSX2 you chose can't be used: it can't be found. Open Emulator Setup to choose again.",
+            ),
+            (
+                PlayCopy::ChoicesUnreadable {
+                    kept_copy: PathBuf::from("/kept/emulator_install_choice.json.unreadable"),
+                },
+                "so it will not guess which PCSX2 to use. Open Emulator Setup.",
+            ),
+        ];
+        for (answer, sentence) in cases {
+            let state = Pcsx2StatusState::Ready {
+                generation: 1,
+                outcome: Pcsx2StatusOutcome::NotDecided(answer),
+            };
+            let output = run_panel(false, None, &state);
+            assert!(rendered_text_contains(&output, sentence), "{sentence}");
+            assert!(rendered_text_contains(&output, "Open Emulator Setup"));
+            assert!(!rendered_text_contains(&output, "PCSX2 not found"));
+            assert!(!rendered_text_contains(&output, "Emulator detected"));
+        }
+    }
+
+    #[test]
+    fn another_copy_with_memory_cards_is_named_and_marked_as_not_used_by_play() {
+        let mut outcome = found_outcome(empty_inspection());
+        if let Pcsx2StatusOutcome::Found { other_copies, .. } = &mut outcome {
+            other_copies.push(OtherCopyCards {
+                display: "Flatpak (user)".into(),
+                folder: PathBuf::from("/flatpak/PCSX2/memcards"),
+            });
+        }
+        let state = Pcsx2StatusState::Ready {
+            generation: 1,
+            outcome,
+        };
+        let output = run_panel(false, None, &state);
+        assert!(rendered_text_contains(
+            &output,
+            "Another PCSX2 copy (Flatpak (user)) has memory cards in /flatpak/PCSX2/memcards; Play does not use it."
+        ));
+    }
+
+    /// A discovered PCSX2 settings folder (synthetic, in a temporary
+    /// folder), then labelled `folder`: only the folder is compared.
+    fn profile_at(folder: &str) -> Pcsx2Profile {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let portable = root.join("portable");
+        std::fs::create_dir_all(portable.join("inis")).unwrap();
+        let mut profile = archivefs_core::emulator_install_choice::without_choice(|| {
+            discover_pcsx2_profiles(&Pcsx2ProfileDiscoveryRoots {
+                home: root.join("home"),
+                xdg_config_home: root.join("config"),
+                xdg_data_home: root.join("data"),
+                documents_home: root.join("docs"),
+                flatpak_system_root: root.join("flatpak"),
+                appimage_directory: None,
+                portable_configuration_roots: vec![portable.clone()],
+                explicit_executables: Vec::new(),
+                path_override: Some(Vec::new()),
+            })
+            .ok()
+            .and_then(|discovery| {
+                discovery
+                    .profiles
+                    .into_iter()
+                    .find(|profile| profile.configuration_path == portable)
+            })
+        })
+        .expect("the portable settings folder is discovered");
+        profile.configuration_path = PathBuf::from(folder);
+        profile
+    }
+
+    fn copy_at(folder: &str) -> play_copy::SameCopy {
+        play_copy::SameCopy {
+            folder: PathBuf::from(folder),
+            program: PathBuf::from("/usr/bin/pcsx2-qt"),
+            launch: archivefs_core::launch::installation::LaunchInstallation::Native,
+            data: None,
+        }
+    }
+
+    fn exact_at(folder: &str) -> PlayCopy<Pcsx2Profile> {
+        PlayCopy::Exact(profile_at(folder), copy_at(folder))
+    }
+
+    #[test]
+    fn a_restore_refuses_when_play_s_pcsx2_changed_since_the_preview() {
+        let planned = copy_at("/native/PCSX2");
+        // The same copy: the restore goes ahead.
+        assert_eq!(
+            restore_target_unchanged(&planned, &exact_at("/native/PCSX2")),
+            Ok(())
+        );
+        // Another copy, or no single copy: nothing is written.
+        let expected = "The PCSX2 Play uses changed since this page was opened. Nothing was changed. Look again.";
+        assert_eq!(
+            restore_target_unchanged(&planned, &exact_at("/flatpak/PCSX2")),
+            Err(expected.to_string())
+        );
+        // The same folder started by another program is another copy.
+        let other_program = play_copy::SameCopy {
+            program: PathBuf::from("/opt/pcsx2/pcsx2-qt"),
+            ..copy_at("/native/PCSX2")
+        };
+        assert_eq!(
+            restore_target_unchanged(
+                &planned,
+                &PlayCopy::Exact(profile_at("/native/PCSX2"), other_program)
+            ),
+            Err(expected.to_string())
+        );
+        assert_eq!(
+            restore_target_unchanged(&planned, &PlayCopy::ChooseOne { copies: 2 }),
+            Err(expected.to_string())
+        );
+        // A hand-picked card has no PCSX2 copy to check.
+        assert_eq!(play_copy_unchanged(None), Ok(()));
     }
 
     #[test]
@@ -1876,12 +2170,12 @@ mod tests {
         let card = sample_ps2_card();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_memory_card_contents(ui, true, std::slice::from_ref(&card));
+                show_memory_card_contents(ui, true, std::slice::from_ref(&card), None);
             });
         });
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_memory_card_contents(ui, true, std::slice::from_ref(&card));
+                show_memory_card_contents(ui, true, std::slice::from_ref(&card), None);
             });
         });
         assert!(rendered_text_contains(&output, "PS2 Memory Card"));
@@ -1906,12 +2200,12 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_memory_card_contents(ui, false, std::slice::from_ref(&card));
+                show_memory_card_contents(ui, false, std::slice::from_ref(&card), None);
             });
         });
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_memory_card_contents(ui, false, std::slice::from_ref(&card));
+                show_memory_card_contents(ui, false, std::slice::from_ref(&card), None);
             });
         });
         assert!(rendered_text_contains(
@@ -1934,7 +2228,7 @@ mod tests {
         let ctx = egui::Context::default();
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_memory_card_contents(ui, false, std::slice::from_ref(&card));
+                show_memory_card_contents(ui, false, std::slice::from_ref(&card), None);
             });
         });
         assert!(rendered_text_contains(&output, "Save Vault"));
@@ -1988,7 +2282,7 @@ mod tests {
         let ctx = egui::Context::default();
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_memory_card_contents(ui, false, std::slice::from_ref(&card));
+                show_memory_card_contents(ui, false, std::slice::from_ref(&card), None);
             });
         });
         assert!(!rendered_text_contains(&output, "Export File"));
@@ -2150,12 +2444,12 @@ mod tests {
         let card = sample_ps2_card();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_memory_card_contents(ui, true, std::slice::from_ref(&card));
+                show_memory_card_contents(ui, true, std::slice::from_ref(&card), None);
             });
         });
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_memory_card_contents(ui, true, std::slice::from_ref(&card));
+                show_memory_card_contents(ui, true, std::slice::from_ref(&card), None);
             });
         });
         assert!(rendered_text_contains(&output, "Memory Card Contents"));

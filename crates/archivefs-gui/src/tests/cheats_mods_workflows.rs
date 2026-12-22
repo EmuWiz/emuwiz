@@ -3803,3 +3803,100 @@ fn consumed_staging_job_is_detected_for_every_adapter_base_and_nothing_else() {
         &managed.path().join("other/job-1-0-0")
     ));
 }
+
+/// Two PCSX2 copies, both usable: the cheat picker defaults to the one Play
+/// uses (here the Flatpak, listed second), where before it waited for an
+/// explicit pick from the separate scan. When Play has no one copy the
+/// picker is replaced by "Choose which PCSX2 Play uses", and nothing stays
+/// picked. Play's answer comes from the test hook, never the real lookup.
+#[test]
+fn pcsx2_cheat_picker_defaults_to_the_copy_play_uses() {
+    use crate::cheats_mods::{Pcsx2CheatPlayCopy, set_pcsx2_cheat_play_copy_for_test};
+    use crate::emulator_setup::play_copy::{PlayCopy, SameCopy};
+    use archivefs_core::launch::installation::LaunchInstallation;
+    let native = pcsx2_profile_fixture();
+    let mut flatpak = pcsx2_profile_fixture();
+    flatpak.profile_id = "pcsx2-flatpak-test".to_string();
+    flatpak.installation_type = Pcsx2InstallationType::FlatpakUser;
+    flatpak.configuration_path = PathBuf::from("/isolated/flatpak/PCSX2");
+    for directory in &mut flatpak.patch_directories {
+        let name = directory.path.file_name().unwrap().to_owned();
+        directory.path = flatpak.configuration_path.join(name);
+    }
+    let profiles = Pcsx2ProfilesState::Ready(Pcsx2ProfileDiscovery {
+        profiles: vec![native.clone(), flatpak.clone()],
+        warnings: Vec::new(),
+        complete: true,
+    });
+    let mut app = app_with_cheats_mods_context();
+    let workflow = app.cheat_workflow.as_mut().unwrap();
+    workflow.platform = Some("PS2".to_string());
+    workflow.adapter = CheatEmulatorAdapter::Pcsx2;
+    workflow.selected_pcsx2_profile_id = None;
+    let mut clipboard = InMemoryClipboard::default();
+    let ctx = egui::Context::default();
+    let mut render = |workflow: &mut CheatWorkflowState| {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_pcsx2_workflow(ui, workflow, &profiles, &mut clipboard);
+            });
+        })
+    };
+    // Render until Play's answer (found on a worker) has been used.
+    let mut render_until =
+        |workflow: &mut CheatWorkflowState,
+         done: &dyn Fn(&CheatWorkflowState, &egui::FullOutput) -> bool| {
+            for _ in 0..1000 {
+                let output = render(workflow);
+                if done(workflow, &output) {
+                    return output;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("Play's answer was never shown");
+        };
+
+    // Without Play's answer (the old picker): two usable copies, none picked.
+    set_pcsx2_cheat_play_copy_for_test(None);
+    let _ = render_until(workflow, &|workflow, _| {
+        workflow.selected_pcsx2_profile_id.is_none()
+    });
+
+    let play_uses = SameCopy {
+        folder: flatpak.configuration_path.clone(),
+        program: PathBuf::from("/usr/bin/flatpak"),
+        launch: LaunchInstallation::Flatpak {
+            app_id: "net.pcsx2.PCSX2".into(),
+        },
+        data: None,
+    };
+    let exact: Pcsx2CheatPlayCopy = {
+        let flatpak = flatpak.clone();
+        std::sync::Arc::new(move || PlayCopy::Exact(flatpak.clone(), play_uses.clone()))
+    };
+    set_pcsx2_cheat_play_copy_for_test(Some(exact));
+    let output = render_until(workflow, &|workflow, _| {
+        workflow.selected_pcsx2_profile_id.is_some()
+    });
+    assert_eq!(
+        workflow.selected_pcsx2_profile_id.as_deref(),
+        Some("pcsx2-flatpak-test")
+    );
+    assert!(!rendered_text_contains(
+        &output,
+        "Choose which PCSX2 Play uses"
+    ));
+
+    // Play has no one copy: no picker, nothing picked, Emulator Setup offered.
+    let none_chosen: Pcsx2CheatPlayCopy = std::sync::Arc::new(|| PlayCopy::ChooseOne { copies: 2 });
+    set_pcsx2_cheat_play_copy_for_test(Some(none_chosen));
+    workflow.pcsx2_play_copy = Default::default();
+    workflow.selected_pcsx2_profile_id = Some(native.profile_id.clone());
+    let output = render_until(workflow, &|_, output| {
+        rendered_text_contains(output, "Choose which PCSX2 Play uses")
+    });
+    set_pcsx2_cheat_play_copy_for_test(None);
+    assert!(workflow.selected_pcsx2_profile_id.is_none());
+    assert!(rendered_text_contains(&output, "Open Emulator Setup"));
+    assert!(!rendered_text_contains(&output, "Ready for cheat setup"));
+}

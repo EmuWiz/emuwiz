@@ -4300,3 +4300,7 @@ mod tests {
         );
     }
 }
+
+/// Real apt and dpkg, run only in a disposable container (see the module).
+#[cfg(test)]
+mod real_apt_proof;

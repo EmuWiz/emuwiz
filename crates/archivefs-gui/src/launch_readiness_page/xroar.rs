@@ -281,10 +281,11 @@ mod tests {
     }
 
     fn fake_xroar(dir: &Path, exit_code: i32) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("xroar");
-        std::fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::launch_readiness_page::script_for_tests::write_executable(
+            &path,
+            format!("#!/bin/sh\nexit {exit_code}\n"),
+        );
         path
     }
 

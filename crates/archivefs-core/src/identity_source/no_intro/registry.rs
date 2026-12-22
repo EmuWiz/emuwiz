@@ -244,6 +244,60 @@ pub fn pack_catalogue_display_name(
     }
 }
 
+/// Carries what the person decided about a pack catalogue over to `entry`, the
+/// same catalogue from a newly imported pack: the system they chose (or one
+/// saved with no record of who set it), that they undid or cleared one, and
+/// that they switched it off. `replaced` are the pack entries being replaced;
+/// `left_off` are the ids EmuWiz left off by itself, which is no decision.
+///
+/// The same catalogue is the one with the same registry name, otherwise the
+/// one with the same system name (its release label may differ). When several
+/// fit and they were set differently, nothing is carried over on a guess.
+/// Systems set from a recognised header are not carried over: the new file's
+/// own header decides those again.
+pub fn carry_over_pack_choices(
+    entry: &mut DatSourceEntry,
+    replaced: &[DatSourceEntry],
+    left_off: &std::collections::BTreeSet<String>,
+) {
+    use crate::dat::sources::PlatformProvenance;
+    let mut same: Vec<&DatSourceEntry> = replaced
+        .iter()
+        .filter(|old| old.display_name == entry.display_name)
+        .collect();
+    if same.is_empty() {
+        let system = system_name_of(&entry.display_name);
+        same = replaced
+            .iter()
+            .filter(|old| system_name_of(&old.display_name) == system)
+            .collect();
+    }
+    let choice = |old: &DatSourceEntry| {
+        let kept = matches!(
+            old.platform_provenance(),
+            PlatformProvenance::ChosenByPerson | PlatformProvenance::Unrecorded
+        );
+        (
+            old.platform.clone().filter(|_| kept),
+            old.platform_provenance() == PlatformProvenance::ChosenByPerson,
+            old.automatic_system_declined,
+        )
+    };
+    let switched_off = |old: &DatSourceEntry| !old.enabled && !left_off.contains(&old.id);
+    let Some((first, rest)) = same.split_first() else {
+        return;
+    };
+    if rest.iter().all(|old| choice(old) == choice(first)) {
+        let (platform, by_person, declined) = choice(first);
+        entry.platform = platform;
+        entry.platform_chosen_by_person = by_person;
+        entry.automatic_system_declined = declined;
+    }
+    if same.iter().all(|old| switched_off(old)) {
+        entry.enabled = false;
+    }
+}
+
 /// Whether a pack catalogue belongs to a system the library holds. Only a
 /// catalogue recognised as being for a system the library does NOT hold is
 /// unwanted: an unrecognised or multi-system one, or an empty library, always
