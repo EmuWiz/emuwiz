@@ -252,8 +252,9 @@ impl State {
                     if record.state == UndoState::Available {
                         if self.confirm.as_deref() == Some(&record.run_id) {
                             ui.label(if record.switched.is_some() {
-                                "Switch this cheat back? Everything else in the file stays. Close \
-                                 RetroArch first."
+                                "Switch this cheat back? If you have switched it yourself since, \
+                                 your own choice is changed too. Everything else in the file \
+                                 stays. Close RetroArch first."
                             } else if record.back_again {
                                 "Take this cheat out again? If you added it yourself, that is the \
                                  one that goes. Close RetroArch first."

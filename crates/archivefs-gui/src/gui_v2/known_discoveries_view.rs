@@ -370,6 +370,7 @@ impl KnownView {
             }
             whole = kit::secondary_button(ui, "Show the whole Museum").clicked();
         });
+        self.code.say_gone(ui, &game.archive.absolute_path);
         self.show_with(ui, Some(&game), false);
         if !whole {
             self.museum_game = Some(game);
@@ -389,8 +390,8 @@ impl KnownView {
             egui::RichText::new(
                 "Hidden developer features, menus, passwords and codes. Each entry says how far it is \
                  established: Verified (tested), Research finding, Unresolved lead, or Known, not \
-                 tested. Nothing here is turned on or installed by EmuWiz: read it, copy it and try \
-                 it yourself, with your saves backed up.",
+                 tested. Nothing in your emulators is changed until you agree to it, and EmuWiz shows \
+                 you the change first. Back up your saves before you try one in your own game.",
             )
             .size(kit::BODY)
             .color(blue::SECONDARY_TEXT),
@@ -550,6 +551,7 @@ impl KnownView {
                     copies: copies.as_deref(),
                     want: &mut want,
                     code: &mut self.code,
+                    page_game: Some(&game.archive.absolute_path),
                 };
                 for (entry, fit, gap) in &self.for_game {
                     row(ui, entry, Some(*fit), gap.as_ref(), &mut env);
@@ -656,6 +658,7 @@ impl KnownView {
                     copies: copies.as_deref(),
                     want: &mut want,
                     code: &mut self.code,
+                    page_game: None,
                 };
                 for entry in &featured {
                     row(ui, entry, None, None, &mut env);
@@ -684,6 +687,7 @@ impl KnownView {
             copies: copies.as_deref(),
             want: &mut want,
             code: &mut self.code,
+            page_game: None,
         };
         for entry in &self.found {
             row(ui, entry, None, None, &mut env);
@@ -1257,6 +1261,8 @@ struct RowEnv<'a> {
     want: &'a mut Want,
     /// The code being added to RetroArch, if one is.
     code: &'a mut apply_code::CodeApply,
+    /// The game whose page this is, when it is one game's page.
+    page_game: Option<&'a Path>,
 }
 
 fn safe_id(id: &str) -> bool {
@@ -1423,6 +1429,7 @@ mod tests {
                             copies: None,
                             want: &mut want,
                             code: &mut Default::default(),
+                            page_game: None,
                         };
                         for entry in list.search("", 10) {
                             row(ui, entry, None, None, &mut env);

@@ -397,6 +397,19 @@ pub fn apply(
     write(plan, change, evidence, data_dir, idle)
 }
 
+/// Asked right after [`apply`] or [`switch`], as Undo does: what to tell the
+/// player when RetroArch may have been started meanwhile.
+pub fn started_meanwhile(
+    plan: &CodePlan,
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Option<String> {
+    idle(&plan.cheat_root).err().map(|_| {
+        "RetroArch may have been started while this was saved. It can write its own version back \
+         when it closes, so close it and check the cheat here again before you rely on it."
+            .to_string()
+    })
+}
+
 fn write(
     plan: &CodePlan,
     change: FileChange,
@@ -857,6 +870,61 @@ mod tests {
         assert_eq!(std::fs::read_to_string(backup).unwrap(), before);
         assert!(undo(&b, &run).is_err());
         assert_eq!(std::fs::read_to_string(&b.file).unwrap(), edited);
+        // An altered backup is not called the file from before.
+        std::fs::write(backup, "altered").unwrap();
+        let record = native_undo::records(&b.data).0.remove(0);
+        let named = record.why.last().unwrap();
+        assert!(named.contains("could not confirm"), "{record:?}");
+        assert!(!record.why.iter().any(|w| w.contains("The file as it was")));
+    }
+
+    /// A switch asks twice whether RetroArch is closed, and writes only to the
+    /// file that was shown. "Cannot tell" counts as not closed.
+    #[test]
+    fn a_switch_is_refused_unless_retroarch_is_closed_and_the_file_unchanged() {
+        let b = bench();
+        std::fs::create_dir_all(b.file.parent().unwrap()).unwrap();
+        let before = format!(
+            "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"{CODE}\"\ncheat0_enable = false\n"
+        );
+        std::fs::write(&b.file, &before).unwrap();
+        let p = make(&b).unwrap();
+        for why in ["RetroArch is running", "EmuWiz cannot tell"] {
+            for seen_at in [1, 2] {
+                let asked = std::cell::Cell::new(0);
+                let no = switch(&p, &b.data, &|_| {
+                    asked.set(asked.get() + 1);
+                    if asked.get() >= seen_at {
+                        Err(why.into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+                assert!(no.contains(why), "{no}");
+                assert_eq!(asked.get(), seen_at);
+                assert_eq!(std::fs::read_to_string(&b.file).unwrap(), before);
+            }
+        }
+        let changed = format!("{before}# mine\n");
+        std::fs::write(&b.file, &changed).unwrap();
+        assert!(switch(&p, &b.data, &|_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(&b.file).unwrap(), changed);
+
+        // Started only afterwards: done, and said.
+        let p = make(&b).unwrap();
+        let run = switch(&p, &b.data, &|_| Ok(())).unwrap();
+        assert_eq!(started_meanwhile(&p, &|_| Ok(())), None);
+        assert!(started_meanwhile(&p, &|_| Err("running".into())).is_some());
+        // Undo with another cheat folder changes nothing in either.
+        let on = std::fs::read_to_string(&b.file).unwrap();
+        let other = b.root.with_file_name("other-cheats");
+        std::fs::create_dir(&other).unwrap();
+        assert!(native_undo::undo(&b.data, &run, &other, &|_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(&b.file).unwrap(), on);
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+        undo(&b, &run).unwrap();
+        assert_eq!(std::fs::read_to_string(&b.file).unwrap(), changed);
     }
 
     /// Compound codes work only whole, so they are written exactly.

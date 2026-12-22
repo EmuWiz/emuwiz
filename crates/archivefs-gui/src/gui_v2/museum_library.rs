@@ -380,8 +380,9 @@ impl App {
         let game = (self.library.games.iter())
             .find(|game| game.archive.absolute_path == file)
             .map(|game| game.archive.id);
-        if let Some(id) = game {
-            self.card_play(context, id);
+        match game {
+            Some(id) => self.card_play(context, id),
+            None => self.cheats_centre.known.code.game_gone(file),
         }
     }
 

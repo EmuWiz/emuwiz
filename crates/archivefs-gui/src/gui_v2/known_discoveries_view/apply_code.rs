@@ -13,7 +13,7 @@ use archivefs_core::patch_manager::{KnownDiscovery, KnownFit};
 use eframe::egui;
 
 use super::super::history_retroarch_cheats::Source;
-use super::super::museum_copies::{Offer, explorable};
+use super::super::museum_copies::{Offer, OwnGame, explorable};
 use super::super::museum_explore::open_game;
 use super::RowEnv;
 use crate::ui::page_kit as kit;
@@ -28,11 +28,18 @@ enum Step {
     Checking(Answer<(CodePlan, Option<bool>)>),
     /// Shown to the player, waiting for a yes.
     Ready(Box<CodePlan>),
-    Writing(Box<CodePlan>, Answer<String>),
-    /// Written by this run, which Undo needs.
-    Added(Box<CodePlan>, String),
+    Writing(Box<CodePlan>, Answer<Written>),
+    /// Written by this run.
+    Added(Box<CodePlan>, Written),
     Undoing(Answer<String>),
     Said(Result<String, String>),
+}
+
+struct Written {
+    /// What Undo needs.
+    run: String,
+    /// RetroArch may have been started meanwhile.
+    warning: Option<String>,
 }
 
 struct Pressed {
@@ -62,6 +69,8 @@ pub(in crate::gui_v2) struct CodeApply {
     file: PathBuf,
     /// A Play button was pressed: for this file, or for the page's own game.
     play: Option<Option<PathBuf>>,
+    /// Play was pressed for this file, but it is not in the library any more.
+    gone: Option<PathBuf>,
     #[cfg(test)]
     test_source: Option<Source>,
 }
@@ -126,7 +135,7 @@ impl CodeApply {
                 Err(TryRecvError::Disconnected) => Step::Said(stopped()),
             },
             Step::Writing(plan, answer) => match answer.try_recv() {
-                Ok(Ok(run)) => Step::Added(plan, run),
+                Ok(Ok(written)) => Step::Added(plan, written),
                 Ok(Err(why)) => Step::Said(Err(why)),
                 Err(TryRecvError::Empty) => Step::Writing(plan, answer),
                 Err(TryRecvError::Disconnected) => Step::Said(stopped()),
@@ -163,7 +172,37 @@ impl CodeApply {
 
     /// The game a Play button was just pressed for.
     pub(in crate::gui_v2) fn take_play(&mut self) -> Option<PathBuf> {
-        self.play.take().flatten()
+        let file = self.play.take().flatten();
+        if file.is_some() {
+            self.gone = None;
+        }
+        file
+    }
+
+    pub(in crate::gui_v2) fn game_gone(&mut self, file: PathBuf) {
+        self.gone = Some(file);
+    }
+
+    /// Under a Play button for `file`: why pressing it started nothing.
+    pub(super) fn say_gone(&self, ui: &mut egui::Ui, file: &Path) {
+        if self.gone.as_deref() == Some(file) {
+            ui.label(
+                egui::RichText::new(
+                    "This game is not in your library any more, so it was not started. Check \
+                     that its drive is connected, then scan its folder again.",
+                )
+                .size(kit::BODY)
+                .color(ui.visuals().error_fg_color),
+            );
+        }
+    }
+
+    /// Whether what is being done with `entry` belongs on this page: on one
+    /// game's page, only when it is that very copy.
+    fn shown_on(&self, entry: &KnownDiscovery, page_game: Option<&Path>) -> bool {
+        self.entry == entry.id
+            && !matches!(self.step, Step::Idle)
+            && page_game.is_none_or(|game| game == self.file)
     }
 
     /// Whether to hold a pressed button while EmuWiz is still looking for the
@@ -210,7 +249,9 @@ impl CodeApply {
                 Now::Already { .. } => code_export::switch,
                 _ => code_export::apply,
             };
-            work(&checked, &source.data_dir, &source.idle)
+            let run = work(&checked, &source.data_dir, &source.idle)?;
+            let warning = code_export::started_meanwhile(&checked, &source.idle);
+            Ok(Written { run, warning })
         });
         self.step = Step::Writing(plan, answer);
     }
@@ -256,20 +297,22 @@ pub(super) fn play_section(
     own.sort_by_key(|game| !game.exact);
     let more = own.len().saturating_sub(SHOWN);
     own.truncate(SHOWN);
+    let label = |game: &OwnGame| {
+        let folder = game.file.parent().and_then(Path::file_name);
+        match folder {
+            Some(folder) if own.iter().filter(|o| o.title == game.title).count() > 1 => {
+                format!("Play {} ({})", game.title, folder.to_string_lossy())
+            }
+            _ => format!("Play {}", game.title),
+        }
+    };
     ui.push_id(("play-own", &entry.id), |ui| {
         ui.horizontal_wrapped(|ui| {
             if fit.is_some() && kit::secondary_button(ui, "Play").clicked() {
                 env.code.play = Some(None);
             }
             for game in &own {
-                let folder = game.file.parent().and_then(Path::file_name);
-                let label = match folder {
-                    Some(folder) if own.iter().filter(|o| o.title == game.title).count() > 1 => {
-                        format!("Play {} ({})", game.title, folder.to_string_lossy())
-                    }
-                    _ => format!("Play {}", game.title),
-                };
-                let pressed = kit::secondary_button(ui, &label)
+                let pressed = kit::secondary_button(ui, &label(game))
                     .on_hover_text(game.file.display().to_string())
                     .clicked();
                 if pressed {
@@ -285,7 +328,26 @@ pub(super) fn play_section(
     if more > 0 {
         small(ui, format!("You have {more} more in your library."));
     }
-    if !exact {
+    for file in own.iter().map(|g| g.file.as_path()).chain(env.page_game) {
+        env.code.say_gone(ui, file);
+    }
+    if own.iter().any(|game| game.exact) && !exact {
+        // Some are and some are not: say which button starts which.
+        for game in &own {
+            small(
+                ui,
+                format!(
+                    "{}: {}",
+                    label(game),
+                    if game.exact {
+                        "exactly the version this was made for."
+                    } else {
+                        "not confirmed to be the version this was made for, so it may not work."
+                    }
+                ),
+            );
+        }
+    } else if !exact {
         small(
             ui,
             "Your version is not confirmed to be the one this was made for, so it may not work \
@@ -318,15 +380,16 @@ pub(super) fn section(
     if !explorable(entry) {
         return;
     }
-    if env.code.entry == entry.id && !matches!(env.code.step, Step::Idle) {
+    if env.code.shown_on(entry, env.page_game) {
+        if env.page_game.is_none() {
+            small(ui, format!("Your game: {}", env.code.file.display()));
+        }
         return progress(ui, env.code);
     }
-    if env
-        .code
-        .pressed
-        .as_ref()
-        .is_some_and(|p| p.entry.id == entry.id)
-    {
+    if env.code.pressed.as_ref().is_some_and(|p| {
+        p.entry.id == entry.id
+            && (p.copy.is_none() || env.page_game.is_none() || p.copy.as_deref() == env.page_game)
+    }) {
         return body(ui, "Finding out which emulator you play this game in…");
     }
     // The same copies Explore would open, and one not identified yet: its
@@ -495,7 +558,7 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                 code.step = Step::Ready(plan);
             }
         }
-        Step::Added(plan, run) => {
+        Step::Added(plan, written) => {
             let on = plan.switch_to.unwrap_or(plan.enabled);
             let state = if on { "on" } else { "off" };
             body(
@@ -507,12 +570,20 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                 },
             );
             small(ui, format!("File: {}", plan.destination.display()));
+            if let Some(warning) = &written.warning {
+                ui.label(
+                    egui::RichText::new(warning)
+                        .size(kit::BODY)
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
             how_to_use(ui, &plan, on, by_itself);
             small(
                 ui,
                 if plan.switch_to.is_some() {
                     "Undo also works after you have played: it switches only this cheat back and \
-                     keeps everything else. It is in History too."
+                     keeps everything else. If you have switched it yourself since, your own \
+                     choice is changed too. It is in History too."
                 } else {
                     "Undo also works after you have played: it takes out only this cheat and \
                      keeps everything else. It is in History too."
@@ -526,10 +597,12 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                 undo = kit::secondary_button(ui, "Undo").clicked();
                 done = kit::secondary_button(ui, "Done").clicked();
             });
+            let file = code.file.clone();
+            code.say_gone(ui, &file);
             if undo {
-                code.undo(&ctx, run);
+                code.undo(&ctx, written.run);
             } else if !done {
-                code.step = Step::Added(plan, run);
+                code.step = Step::Added(plan, written);
             }
         }
         Step::Said(said) => {
@@ -582,6 +655,7 @@ fn how_to_use(ui: &mut egui::Ui, plan: &CodePlan, on: bool, by_itself: Option<bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui_v2::museum_copies::Copies;
     use archivefs_core::patch_manager::parse_known_discoveries;
     use sha1::{Digest as _, Sha1};
 
@@ -594,6 +668,20 @@ mod tests {
         entry: &KnownDiscovery,
         code: &mut CodeApply,
         press: Option<&str>,
+    ) -> Vec<String> {
+        // The page of the copy it was started for.
+        let page = code.file.clone();
+        let page = (!page.as_os_str().is_empty()).then_some(page.as_path());
+        draw_env((page, None), code, press, |ui, env| {
+            section(ui, entry, Some(fit), env)
+        })
+    }
+
+    fn draw_env(
+        (page_game, copies): (Option<&Path>, Option<&Copies>),
+        code: &mut CodeApply,
+        press: Option<&str>,
+        show: impl Fn(&mut egui::Ui, &mut RowEnv<'_>),
     ) -> Vec<String> {
         let context = egui::Context::default();
         let mut texts = Vec::new();
@@ -615,11 +703,12 @@ mod tests {
                             thumbs: &mut Default::default(),
                             folder: None,
                             explore: &mut Default::default(),
-                            copies: None,
+                            copies,
                             want: &mut None,
                             code,
+                            page_game,
                         };
-                        section(ui, entry, Some(fit), &mut env);
+                        show(ui, &mut env);
                     });
                 },
             );
@@ -822,6 +911,90 @@ mod tests {
         let texts = draw(&entry, &mut code, None);
         assert!(texts.iter().any(|t| t.contains("not used")), "{texts:?}");
         assert!(!file.exists());
+    }
+
+    /// Started for one copy, the same exhibit on another copy's page shows its
+    /// own buttons, not the first copy's change.
+    #[test]
+    fn another_copys_page_never_shows_this_copys_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        code.start_pressed(&egui::Context::default(), || PlaysIn::NotKnown);
+        wait(&mut code);
+        let other = dir.path().join("other/Zed (USA).md");
+        let on = |page: &Path, code: &mut CodeApply| {
+            draw_env((Some(page), None), code, None, |ui, env| {
+                section(ui, &entry, Some(KnownFit::Exact), env)
+            })
+        };
+        let texts = on(&other, &mut code);
+        assert!(texts.iter().any(|t| t == "Add cheat"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Yes, add it"), "{texts:?}");
+        let texts = on(&game, &mut code);
+        assert!(texts.iter().any(|t| t == "Yes, add it"), "{texts:?}");
+        assert!(!file.exists());
+    }
+
+    /// RetroArch started just after the change: the player is told.
+    #[test]
+    fn a_retroarch_started_meanwhile_is_said_after_adding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        code.test_source.as_mut().unwrap().idle = |_| {
+            if ASKED.fetch_add(1, Ordering::SeqCst) < 2 {
+                Ok(())
+            } else {
+                Err("RetroArch is running".into())
+            }
+        };
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        let folder = dir.path().join("cheats");
+        code.start_pressed(&egui::Context::default(), || {
+            PlaysIn::Core("genesis_plus_gx".into(), Some(folder))
+        });
+        wait(&mut code);
+        draw(&entry, &mut code, Some("Yes, add it"));
+        wait(&mut code);
+        assert!(file.exists());
+        let texts = draw(&entry, &mut code, None);
+        assert!(
+            texts.iter().any(|t| t.contains("may have been started")),
+            "{texts:?}"
+        );
+    }
+
+    /// Play is offered for the player's own version only, says when it is not
+    /// confirmed, and says so when the game has left the library.
+    #[test]
+    fn play_is_honest_about_the_version_and_a_missing_game() {
+        let entry = entry("verified");
+        let game = Path::new("/games/Zed (USA).md");
+        let mut code = CodeApply::default();
+        let play = |fit, code: &mut CodeApply, press| {
+            draw_env((Some(game), None), code, press, |ui, env| {
+                play_section(ui, &entry, Some(fit), env)
+            })
+        };
+        let other = play(KnownFit::Other, &mut code, None);
+        assert!(!other.iter().any(|t| t.contains("Play")), "{other:?}");
+        let unsure = |texts: &[String]| texts.iter().any(|t| t.contains("not confirmed"));
+        assert!(unsure(&play(KnownFit::Unchecked, &mut code, None)));
+        assert!(!unsure(&play(KnownFit::Exact, &mut code, Some("Play"))));
+        code.name_copy(Some(game));
+        let file = code.take_play().unwrap();
+        code.game_gone(file);
+        let texts = play(KnownFit::Exact, &mut code, None);
+        assert!(
+            texts.iter().any(|t| t.contains("not in your library")),
+            "{texts:?}"
+        );
     }
 
     #[test]

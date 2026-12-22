@@ -633,6 +633,7 @@ impl KnownView {
                 copies,
                 want: &mut want,
                 code: &mut self.code,
+                page_game: None,
             };
             match &entry.restoration {
                 Some(it) => super::restoration::page(ui, entry, it, None, &mut env),

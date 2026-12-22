@@ -353,7 +353,7 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
     let mut out: Vec<CheatFileRecord> = Vec::new();
     let mut now: Vec<Option<Sides>> = Vec::new();
     // The untouched copy of each file from before its change.
-    let mut kept: Vec<Option<String>> = Vec::new();
+    let mut kept: Vec<Option<(String, bool)>> = Vec::new();
     // Runs whose cheats a later Undo took out, unless that was undone too.
     let mut taken_out: Vec<String> = Vec::new();
     // The same, only for an Undo recorded as finished.
@@ -383,6 +383,8 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             (_, false) => Some(b"cheats = 0\n".to_vec()),
             _ => None,
         };
+        // Only a backup with the recorded checksum is called the old file.
+        let proven = before.is_some();
         let mut switched = None;
         if let (Some(before), Some(new)) = (&before, &copy) {
             did = describe_change(before, new).lines;
@@ -453,7 +455,7 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
         kept.push(
             (e.backup_path.as_ref())
                 .filter(|b| update && !b.lossy && Path::new(&b.display).is_file())
-                .map(|b| b.display.clone()),
+                .map(|b| (b.display.clone(), proven)),
         );
         out.push(CheatFileRecord {
             run_id: j.run_id.clone(),
@@ -577,12 +579,19 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             None => out[i].why = refusal(None, ""),
         }
         if out[i].state == UndoState::Refused
-            && let Some(backup) = &kept[i]
+            && let Some((backup, proven)) = &kept[i]
         {
-            out[i].why.push(format!(
-                "The file as it was before this change is kept here, if you want to go back to \
-                 it yourself: {backup}"
-            ));
+            out[i].why.push(if *proven {
+                format!(
+                    "The file as it was before this change is kept here, if you want to go back \
+                     to it yourself: {backup}"
+                )
+            } else {
+                format!(
+                    "There is a backup here, but EmuWiz could not confirm that it is the file \
+                     from before this change, so look at it before you use it: {backup}"
+                )
+            });
         }
     }
     // Times are whole seconds; run ids carry the order within one.
