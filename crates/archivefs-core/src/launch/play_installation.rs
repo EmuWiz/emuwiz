@@ -280,6 +280,60 @@ fn mark_shared(answers: &mut [(String, PlayInstallation)]) {
     }
 }
 
+/// The installation Play starts for `emulator`, for a panel that has no
+/// game (and so no launch candidate): the one copy a program binds to,
+/// with Play's saved-choice rules. Several copies and no choice is
+/// `Ambiguous` (Play would ask); a chosen copy that cannot be used is
+/// `Gone`, with the reason. Blocking filesystem work: call from a worker.
+#[must_use]
+pub fn installation_play_uses(emulator: &str) -> PlayInstallation {
+    match emulator.to_ascii_lowercase().as_str() {
+        "pcsx2" => match pcsx2_roots() {
+            Ok(roots) => pcsx2_play_uses(&roots),
+            Err(error) => gone("pcsx2", error),
+        },
+        other => PlayInstallation::NotYetShared {
+            emulator: other.to_string(),
+        },
+    }
+}
+
+pub(crate) fn pcsx2_play_uses(roots: &Pcsx2ProfileDiscoveryRoots) -> PlayInstallation {
+    let Ok(discovery) = discover_pcsx2_profiles(roots) else {
+        return gone("pcsx2", "PCSX2's settings could not be read");
+    };
+    let bound: Vec<String> = discovery
+        .profiles
+        .iter()
+        .filter(|profile| resolve_pcsx2_native_launch_binding(profile, roots).is_ok())
+        .map(|profile| profile.profile_id.clone())
+        .collect();
+    match bound.as_slice() {
+        [one] => pcsx2(one, roots),
+        [] => gone("pcsx2", why_nothing_starts("PCSX2")),
+        _ => PlayInstallation::Ambiguous {
+            emulator: "pcsx2".into(),
+            reason: "more than one PCSX2 is set up and none is chosen in Emulator Setup".into(),
+        },
+    }
+}
+
+/// Why no copy of `display_name` can be started, in the words the cards use.
+fn why_nothing_starts(display_name: &str) -> String {
+    use crate::emulator_install_choice::ChosenCopyProblem;
+    match emulator_install_choice::chosen_copy_problem(display_name) {
+        Some(ChosenCopyProblem::Gone) => format!("the {display_name} you chose can't be found"),
+        Some(ChosenCopyProblem::PlaceUnavailable { folder }) => format!(
+            "the {display_name} you chose is in {}, which isn't available",
+            folder.display()
+        ),
+        Some(ChosenCopyProblem::NotReady) => {
+            format!("the {display_name} you chose isn't ready to play yet")
+        }
+        None => format!("no copy of {display_name} can be started"),
+    }
+}
+
 fn gone(emulator: &str, what: impl Into<String>) -> PlayInstallation {
     PlayInstallation::Gone {
         emulator: emulator.into(),

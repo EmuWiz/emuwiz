@@ -481,3 +481,37 @@ fn a_listed_copy_is_answered_plainly_while_the_kept_choice_is_missing() {
     assert!(facts.notes.is_empty());
     assert!(!facts.confirm_before_start);
 }
+
+#[test]
+fn a_panel_without_a_game_gets_the_one_copy_play_starts_or_is_asked() {
+    let _guard = test_guard();
+    let machine = machine(true);
+    set_in_memory_for_test("PCSX2", None);
+    let unchosen = pcsx2_play_uses(&machine.roots);
+    set_in_memory_for_test(
+        "PCSX2",
+        Some(Choice::Path {
+            path: machine.native.clone(),
+        }),
+    );
+    let chosen = pcsx2_play_uses(&machine.roots);
+    set_in_memory_for_test(
+        "PCSX2",
+        Some(Choice::Path {
+            path: PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt"),
+        }),
+    );
+    let missing = pcsx2_play_uses(&machine.roots);
+    set_in_memory_for_test("PCSX2", None);
+    // Two copies, nothing chosen: Play would ask, so the panel does too.
+    assert!(
+        matches!(unchosen, PlayInstallation::Ambiguous { .. }),
+        "{unchosen:?}"
+    );
+    assert_eq!(exact(chosen).program, machine.native);
+    // The chosen copy has gone: no other copy is offered in its place.
+    assert!(
+        matches!(missing, PlayInstallation::Gone { .. }),
+        "{missing:?}"
+    );
+}

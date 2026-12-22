@@ -23,11 +23,11 @@
 pub(crate) mod amiga_adf;
 pub(crate) mod amstrad_cpc;
 pub(crate) mod answers;
-pub(crate) mod chosen_copy;
 pub(crate) mod archive_member;
 pub(crate) mod azahar_homebrew;
 pub(crate) mod beebjit;
 pub(crate) mod cemu;
+pub(crate) mod chosen_copy;
 mod controller;
 pub(crate) mod dosbox_folder;
 pub(crate) mod firmware_answers;
