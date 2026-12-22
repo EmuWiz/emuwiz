@@ -3870,6 +3870,28 @@ impl RetroArchLaunchState {
             .into_iter()
             .chain(self.tracked_cheat_tracking_warning())
             .chain(self.tracked_game_boy_bank1_notes())
+            .chain(self.tracked_kept_folder_notes())
+            .collect()
+    }
+
+    /// A folder the game stored files in was kept, not deleted: where it is
+    /// (and, if it is still in the temporary area, that a restart empties
+    /// it). Said once the launch has ended.
+    fn tracked_kept_folder_notes(&self) -> Vec<CheatTrackingNote> {
+        use archivefs_core::launch::cheat_runtime::KEPT_FOLDER_NOTE_START;
+        let Some((_, RetroArchLaunchStage::ExitedCheats { session, .. })) = self.tracked.as_ref()
+        else {
+            return Vec::new();
+        };
+        session
+            .receipt()
+            .notes
+            .iter()
+            .filter(|text| text.starts_with(KEPT_FOLDER_NOTE_START))
+            .map(|text| CheatTrackingNote {
+                text: text.clone(),
+                attention: true,
+            })
             .collect()
     }
 
