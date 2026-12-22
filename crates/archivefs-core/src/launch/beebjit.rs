@@ -672,7 +672,7 @@ fn keep_disc(
             kept.disk.display()
         ));
     }
-    let use_now = match CardWriteLease::acquire(&kept.disk, None) {
+    let use_now = match disc_lease(&kept.disk) {
         CardLeaseAttempt::Held(_) => EmulatorQuiescence::Closed,
         CardLeaseAttempt::Writers => EmulatorQuiescence::CardInUse,
         CardLeaseAttempt::Changed => EmulatorQuiescence::Unknown,
@@ -699,6 +699,27 @@ fn keep_disc(
             "EmuWiz cannot check whether another program has this game's saved disc open, so it was not started: two at once could overwrite each other's saves. The disc is {}",
             kept.disk.display()
         )),
+    }
+}
+
+/// How long a disc that looks open is asked about again before the start is
+/// refused.
+const LEASE_PATIENCE: Duration = Duration::from_millis(500);
+
+/// The lease on the kept disc, waited for a little longer than
+/// [`CardWriteLease::acquire`] does by itself. On a busy computer a process
+/// started just now (by any thread) can keep a copy of a handle that was
+/// already closed for longer than that, until it executes. Only "open
+/// elsewhere" is asked again; a disc that stays open is still refused.
+fn disc_lease(disc: &Path) -> CardLeaseAttempt {
+    let deadline = std::time::Instant::now() + LEASE_PATIENCE;
+    loop {
+        match CardWriteLease::acquire(disc, None) {
+            CardLeaseAttempt::Writers if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            answer => return answer,
+        }
     }
 }
 
