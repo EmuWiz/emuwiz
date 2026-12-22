@@ -1386,7 +1386,12 @@ fn project_plan(
         );
     }
 
-    let candidate = selected.or_else(|| plan.candidates.first());
+    // Nothing is selected: show the blocked copy that gives a real reason,
+    // never an unchosen copy of the same emulator that only says "not
+    // eligible" (its firmware and reason are not the ones Play is stopped by).
+    let candidate = selected
+        .or_else(|| crate::launch_readiness_page::most_specific_blocked(plan))
+        .or_else(|| plan.candidates.first());
     let Some(candidate) = candidate else {
         return checking_summary_with_details(details);
     };
@@ -2526,8 +2531,11 @@ pub(crate) fn show_compact(
     } else {
         (width - gap * (slots - 1) as f32) / slots as f32
     };
-    // Equal height also leaves room for a two-line action label.
-    let action_size = [slot, 64.0];
+    // Equal height also leaves room for a two-line action label. Stacked in
+    // a narrow panel, three buttons of 64 points push Play and Cancel out of
+    // view, so each is 48 (still two lines).
+    let action_height = if stacked { 48.0 } else { 64.0 };
+    let action_size = [slot, action_height];
     let fix_button = |ui: &mut egui::Ui, primary: bool| {
         let fix = view.fix?;
         let mut button = egui::Button::new(egui::RichText::new(action_label(fix)).strong()).wrap();
@@ -2540,7 +2548,7 @@ pub(crate) fn show_compact(
             .then_some(CompactChoice::Action(fix))
     };
     let trailing_button = |ui: &mut egui::Ui, label: &str, width: f32| {
-        ui.add_sized([width, 64.0], egui::Button::new(label).wrap())
+        ui.add_sized([width, action_height], egui::Button::new(label).wrap())
             .clicked()
             .then_some(CompactChoice::Trailing)
     };
@@ -2559,7 +2567,7 @@ pub(crate) fn show_compact(
             } else if stacked {
                 // Stacked: keep the fix button's slot so Play and the
                 // trailing button stay put when a fix appears.
-                ui.allocate_space(egui::vec2(slot, 64.0));
+                ui.allocate_space(egui::vec2(slot, action_height));
             }
             let mut play = egui::Button::new(egui::RichText::new("Play").strong());
             if view.play_enabled && !fix_is_primary {

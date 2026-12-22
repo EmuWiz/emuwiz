@@ -115,6 +115,7 @@ impl Fixture {
             disc_members: Vec::new(),
             disc_member_hashes: Vec::new(),
             audit_file: None,
+            raw_disks_as_dim: false,
         };
         self.database
             .persist_library_dat_identity(archive_id, &persisted)
@@ -355,6 +356,7 @@ fn ambiguous_persisted_evidence_is_never_silently_resolved() {
         disc_members: Vec::new(),
         disc_member_hashes: Vec::new(),
         audit_file: None,
+        raw_disks_as_dim: false,
     };
     fixture
         .database
@@ -423,6 +425,7 @@ fn a_probable_only_verdict_is_not_strong_enough_to_bridge() {
         disc_members: Vec::new(),
         disc_member_hashes: Vec::new(),
         audit_file: None,
+        raw_disks_as_dim: false,
     };
     fixture
         .database

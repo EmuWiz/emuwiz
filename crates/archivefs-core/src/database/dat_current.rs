@@ -456,6 +456,48 @@ impl Database {
             .map_err(|error| db_error("failed to read unlisted DAT result list", error))
     }
 
+    /// Of [`Self::saved_dat_unlisted_sources`], the X68000 results saved
+    /// before raw disks were compared with DIM images, with the digest of the
+    /// catalogue they are about: `(game, catalogue, digest)`.
+    pub(crate) fn unlisted_before_raw_disks_as_dim(
+        &self,
+    ) -> Result<std::collections::HashSet<(i64, String, String)>> {
+        let platforms: Vec<String> = self
+            .connection
+            .prepare("SELECT DISTINCT platform FROM platform_assignments WHERE is_current = 1")
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .map_err(|error| db_error("failed to list the library's systems", error))?;
+        let mut found = std::collections::HashSet::new();
+        for platform in platforms
+            .iter()
+            .filter(|platform| crate::dat::dim_contents::is_x68000(Some(platform)))
+        {
+            let rows: Vec<(i64, String, Option<String>)> = self
+                .connection
+                .prepare(&format!(
+                    "SELECT d.archive_id, d.dat_source_id, \
+                            json_extract(CAST(d.facts_json AS TEXT), '$.source.catalogue_sha256') \
+                     FROM library_dat_identities d JOIN platform_assignments p \
+                       ON p.archive_id = d.archive_id AND p.is_current = 1 \
+                     WHERE p.platform = ?1 AND d.verification_state IN {UNLISTED_STATES} \
+                     AND json_extract(CAST(d.facts_json AS TEXT), '$.raw_disks_as_dim') IS NOT 1"
+                ))
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([platform], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?
+                        .collect()
+                })
+                .map_err(|error| db_error("failed to read older X68000 results", error))?;
+            found.extend(
+                rows.into_iter()
+                    .filter_map(|(game, catalogue, sha)| Some((game, catalogue, sha?))),
+            );
+        }
+        Ok(found)
+    }
+
     /// Every saved DAT row with why it is or is not current. Reads saved rows
     /// and file metadata only: no audit, matching or content hashing.
     pub fn saved_dat_evidence_status(
@@ -823,6 +865,16 @@ impl Database {
             return Ok(());
         }
         let now = now_utc_string();
+        use crate::dat::dim_contents::{PLATFORM, answer_digest};
+        let saved_under =
+            |row: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity| {
+                let sha = row.source.catalogue_sha256.clone()?;
+                Some(if row.raw_disks_as_dim {
+                    answer_digest(PLATFORM, &sha)
+                } else {
+                    sha
+                })
+            };
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -836,7 +888,7 @@ impl Database {
                     |row| {
                         (row.audit_file.is_some() || !row.disc_members.is_empty())
                             && catalogue_sha256.is_some()
-                            && row.source.catalogue_sha256.as_deref() == catalogue_sha256
+                            && saved_under(&row).as_deref() == catalogue_sha256
                     },
                 );
             if saved_by_this_check {
@@ -1279,11 +1331,16 @@ impl CatalogueSet {
     }
 
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
+        let mut set = serde_json::json!({
             "platform": self.platform,
             "catalogues": self.catalogues,
-        }))
-        .unwrap_or_default()
+        });
+        // Raw disks are compared with DIM images now: an answer saved before
+        // that is not the answer the same lists give today.
+        if crate::dat::dim_contents::is_x68000(Some(&self.platform)) {
+            set["raw_disks_as_dim"] = true.into();
+        }
+        serde_json::to_vec(&set).unwrap_or_default()
     }
 
     pub fn sha256(&self) -> String {

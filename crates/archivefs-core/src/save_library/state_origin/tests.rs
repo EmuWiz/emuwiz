@@ -516,3 +516,373 @@ fn only_a_state_emuwiz_saw_written_for_a_game_is_tied_to_it() {
         "a file name is never evidence"
     );
 }
+
+fn sha256_hex_of(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(bytes))
+}
+
+fn sha1_hex_of(bytes: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    hex(&Sha1::digest(bytes))
+}
+
+fn retroarch_inventory(
+    folder: &Path,
+) -> crate::persistent_state_inventory::PersistentStateInventory {
+    use crate::persistent_state_inventory::{
+        PersistentStateRoot, PersistentStateType, inventory_persistent_state,
+    };
+    inventory_persistent_state(&[PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        folder,
+        Some(PersistentStateType::SaveState),
+    )])
+}
+
+/// A run of `content` with key `key`, launched now, plus its build and core.
+fn zelda_run(dir: &Path, content: &Path, key: &str) -> RetroArchRun {
+    let exe = dir.join("retroarch");
+    let core = dir.join("gambatte_libretro.so");
+    fs::write(&exe, b"retroarch build 1").unwrap();
+    fs::write(&core, b"core build 1").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    RetroArchRun {
+        executable: exe,
+        arguments: vec!["-L".into(), core.into(), content.as_os_str().to_owned()],
+        content: content.to_path_buf(),
+        game_key: Some(key.to_uppercase()),
+        made_with_cheats: false,
+        launched_unix_seconds: seconds(SystemTime::now()),
+    }
+}
+
+fn wait_until_free(busy: &std::sync::atomic::AtomicBool) {
+    for _ in 0..200 {
+        if !busy.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the SHA-1 read never finished");
+}
+
+/// ORACLE decision B, reordered by review (B1): a run's last launch and
+/// state records are written without reading the game; the SHA-1 of the
+/// same bytes whose SHA-256 is the key is added afterwards, and then reaches
+/// the game's older states too, so a game known only by its SHA-1 lists
+/// them after one Play.
+#[test]
+fn a_run_is_recorded_first_and_its_sha1_reaches_old_and_new_states_afterwards() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let rom = dir.path().join("Zelda.gb");
+    let bytes = b"zelda rom bytes";
+    fs::write(&rom, bytes).unwrap();
+    let (key, sha1) = (sha256_hex_of(bytes), sha1_hex_of(bytes));
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+    // A state an earlier version recorded: the key only.
+    let older = folder.join("Zelda.state1");
+    fs::write(&older, b"older state").unwrap();
+    record_after_run(
+        &records,
+        std::slice::from_ref(&older),
+        &installed(dir.path()),
+        Some(&key),
+        false,
+        seconds(SystemTime::now()) - 60,
+        now_s(),
+    )
+    .unwrap();
+    let run = zelda_run(dir.path(), &rom, &key);
+    let newer = folder.join("Zelda.state2");
+    fs::write(&newer, b"newer state").unwrap();
+    assert_eq!(
+        record_retroarch_run(&records, &run, &folder, now_s()).unwrap(),
+        1
+    );
+    assert_eq!(
+        last_launch(&records, &key).unwrap().game_sha1,
+        None,
+        "recording reads no game"
+    );
+    assert!(link_game_sha1_in_background(records.clone(), &run, &BUSY));
+    wait_until_free(&BUSY);
+    assert_eq!(
+        last_launch(&records, &key).unwrap().game_sha1.as_deref(),
+        Some(sha1.as_str())
+    );
+    let mut inventory = retroarch_inventory(&folder);
+    attach_recorded_games(&records, &mut inventory);
+    for state in [&older, &newer] {
+        let listed = inventory.records.iter().find(|r| &r.path == state).unwrap();
+        assert_eq!(run_candidate_key(listed), Some(key.as_str()));
+        assert_eq!(
+            run_candidate_sha1(listed).as_deref(),
+            Some(sha1.as_str()),
+            "{}",
+            state.display()
+        );
+    }
+}
+
+/// Review of B (B1): a game file that cannot be read, or whose read never
+/// returns (a hung network drive), still leaves the run's records, and a
+/// hung read never holds up the recording of a later run.
+#[test]
+fn records_exist_when_the_game_cannot_be_read_or_its_read_never_returns() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+    let key = h('e');
+
+    // Unreadable: the file is gone when the run ends.
+    let gone = dir.path().join("Gone.gb");
+    let run = zelda_run(dir.path(), &gone, &key);
+    fs::write(folder.join("Gone.state1"), b"state").unwrap();
+    assert_eq!(
+        record_retroarch_run(&records, &run, &folder, now_s()).unwrap(),
+        1
+    );
+    assert!(last_launch(&records, &key).is_some());
+    assert!(link_game_sha1_in_background(records.clone(), &run, &BUSY));
+    wait_until_free(&BUSY);
+    assert_eq!(last_launch(&records, &key).unwrap().game_sha1, None);
+
+    // Never returns: opening a FIFO with no writer blocks, like a hung drive.
+    let hung = dir.path().join("Hung.gb");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&hung)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hung_key = h('f');
+    let run = zelda_run(dir.path(), &hung, &hung_key);
+    fs::write(folder.join("Hung.state1"), b"hung state").unwrap();
+    assert_eq!(
+        record_retroarch_run(&records, &run, &folder, now_s()).unwrap(),
+        1
+    );
+    assert!(last_launch(&records, &hung_key).is_some());
+    assert!(link_game_sha1_in_background(records.clone(), &run, &BUSY));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        BUSY.load(std::sync::atomic::Ordering::SeqCst),
+        "the read is stuck"
+    );
+
+    // A later run is recorded at once; its SHA-1 read is skipped, not queued.
+    let local = dir.path().join("Local.gb");
+    fs::write(&local, b"local").unwrap();
+    let local_key = sha256_hex_of(b"local");
+    let later = zelda_run(dir.path(), &local, &local_key);
+    fs::write(folder.join("Local.state1"), b"local state").unwrap();
+    assert_eq!(
+        record_retroarch_run(&records, &later, &folder, now_s()).unwrap(),
+        1
+    );
+    assert!(last_launch(&records, &local_key).is_some());
+    assert!(!link_game_sha1_in_background(
+        records.clone(),
+        &later,
+        &BUSY
+    ));
+
+    // Release the stuck read: it ends with no SHA-1 (a FIFO is no file).
+    drop(fs::OpenOptions::new().write(true).open(&hung).unwrap());
+    wait_until_free(&BUSY);
+    assert_eq!(last_launch(&records, &hung_key).unwrap().game_sha1, None);
+}
+
+/// Review of B (F1, F4): a later run that reads no SHA-1 (from a ZIP, whose
+/// key is its ROM's) keeps the one an earlier run read for the same key, and
+/// a different SHA-1 never replaces it.
+#[test]
+fn a_later_run_without_a_sha1_keeps_the_known_one_and_a_zip_gives_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let rom_bytes = b"zelda rom bytes";
+    let key = sha256_hex_of(rom_bytes);
+    let sha1 = sha1_hex_of(rom_bytes);
+    record_last_launch(&records, &key, &origin, now_s()).unwrap();
+    link_game_sha1(&records, &key, &sha1).unwrap();
+
+    // The same game played from a ZIP: the file's SHA-256 is not the key.
+    let zip = dir.path().join("Zelda.zip");
+    fs::write(&zip, b"PK\x03\x04 zip around the rom").unwrap();
+    let run = zelda_run(dir.path(), &zip, &key);
+    assert_eq!(game_sha1_of(&zip, &key, run.launched_unix_seconds), None);
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("Zelda.state1"), b"zip state").unwrap();
+    assert_eq!(
+        record_retroarch_run(&records, &run, &folder, now_s()).unwrap(),
+        1
+    );
+    assert_eq!(
+        last_launch(&records, &key).unwrap().game_sha1.as_deref(),
+        Some(sha1.as_str())
+    );
+
+    link_game_sha1(&records, &key, &"9".repeat(40)).unwrap();
+    assert_eq!(
+        last_launch(&records, &key).unwrap().game_sha1.as_deref(),
+        Some(sha1.as_str()),
+        "a known SHA-1 is never replaced"
+    );
+    assert!(link_game_sha1(&records, &key, "not a sha1").is_err());
+}
+
+/// A file that changed during the run, or one larger than a loose ROM can
+/// be, is never read for a SHA-1.
+#[test]
+fn a_changed_game_file_gives_no_sha1() {
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("Zelda.gb");
+    fs::write(&rom, b"zelda").unwrap();
+    let key = sha256_hex_of(b"zelda");
+    std::thread::sleep(Duration::from_millis(1100));
+    let launched = seconds(SystemTime::now());
+    assert_eq!(
+        game_sha1_of(&rom, &key, launched),
+        Some(sha1_hex_of(b"zelda"))
+    );
+    assert_eq!(game_sha1_of(&rom, "not a key", launched), None);
+    fs::write(&rom, b"zelda").unwrap();
+    assert_eq!(
+        game_sha1_of(&rom, &key, launched),
+        None,
+        "rewritten during the run"
+    );
+    assert_eq!(
+        game_sha1_of(&dir.path().join("missing.gb"), &key, launched),
+        None
+    );
+}
+
+/// dev.10.4 (8874c8e7) and dev.10.5 (f858b014) define the last launch the
+/// same way, with no `deny_unknown_fields`: they read what this version
+/// writes, and this version reads theirs.
+#[test]
+fn a_last_launch_with_a_sha1_stays_readable_by_dev_10_4_and_10_5_and_theirs_here() {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Dev104Launch {
+        format_version: u32,
+        game_key: String,
+        ended_unix_seconds: u64,
+        origin: StateOrigin,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let key = h('e');
+    record_last_launch(&records, &key, &origin, now_s()).unwrap();
+    link_game_sha1(&records, &key, &"a".repeat(40)).unwrap();
+    let written = fs::read(launch_path(&records, &key).unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&written).contains("game_sha1"));
+    let old: Dev104Launch = serde_json::from_slice(&written).unwrap();
+    assert_eq!(old.game_key, key);
+
+    // A launch in the old shape (no SHA-1) loads here, and a run keeps it so.
+    let mut theirs: serde_json::Value = serde_json::from_slice(&written).unwrap();
+    theirs.as_object_mut().unwrap().remove("game_sha1");
+    fs::write(
+        launch_path(&records, &key).unwrap(),
+        serde_json::to_vec(&theirs).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last_launch(&records, &key).unwrap().game_sha1, None);
+    record_last_launch(&records, &key, &origin, now_s()).unwrap();
+    assert_eq!(last_launch(&records, &key).unwrap().game_sha1, None);
+}
+
+/// Review of B (M1): a kept value that is not a valid SHA-1 (cut off, say)
+/// counts as none, so a later read can still add the right one.
+#[test]
+fn a_kept_value_that_is_not_a_sha1_counts_as_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let key = h('e');
+    record_last_launch(&records, &key, &origin, now_s()).unwrap();
+    let path = launch_path(&records, &key).unwrap();
+    let mut damaged: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    damaged["game_sha1"] = serde_json::Value::String("a1b2c3".into());
+    fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+    record_last_launch(&records, &key, &origin, now_s()).unwrap();
+    assert_eq!(last_launch(&records, &key).unwrap().game_sha1, None);
+
+    fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+    link_game_sha1(&records, &key, &"a".repeat(40)).unwrap();
+    assert_eq!(
+        last_launch(&records, &key).unwrap().game_sha1,
+        Some("a".repeat(40))
+    );
+}
+
+/// Review of B (M3): once a valid SHA-1 is kept for the key, a later run
+/// reads nothing of the game. The second run's file would give a different
+/// SHA-1 if it were read; it is not, and the kept one stays.
+#[test]
+fn a_known_sha1_means_the_game_is_not_read_again() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+    let rom = dir.path().join("Zelda.gb");
+    fs::write(&rom, b"zelda rom bytes").unwrap();
+    let key = sha256_hex_of(b"zelda rom bytes");
+    let run = zelda_run(dir.path(), &rom, &key);
+    fs::write(folder.join("Zelda.state1"), b"state").unwrap();
+    record_retroarch_run(&records, &run, &folder, now_s()).unwrap();
+    assert!(link_game_sha1_in_background(records.clone(), &run, &BUSY));
+    wait_until_free(&BUSY);
+    let known = last_launch(&records, &key).unwrap().game_sha1.unwrap();
+
+    // A second run: the path is now a FIFO, so any read would hang.
+    fs::remove_file(&rom).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&rom)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let again = zelda_run(dir.path(), &rom, &key);
+    record_retroarch_run(&records, &again, &folder, now_s()).unwrap();
+    assert!(
+        !link_game_sha1_in_background(records.clone(), &again, &BUSY),
+        "no read is started"
+    );
+    assert!(!BUSY.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(last_launch(&records, &key).unwrap().game_sha1, Some(known));
+}
+
+/// Review of B (M5): the read slot is released when its thread ends without
+/// linking (here the records folder is unusable), so a later game's SHA-1
+/// is still read. The release is a drop guard, so an unwinding panic in the
+/// thread releases it the same way.
+#[test]
+fn the_read_slot_is_released_when_its_thread_ends() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    // A records root that is a file: linking fails inside the thread.
+    let records = dir.path().join("records");
+    fs::write(&records, b"not a folder").unwrap();
+    let rom = dir.path().join("Zelda.gb");
+    fs::write(&rom, b"zelda").unwrap();
+    let run = zelda_run(dir.path(), &rom, &sha256_hex_of(b"zelda"));
+    assert!(link_game_sha1_in_background(records.clone(), &run, &BUSY));
+    wait_until_free(&BUSY);
+    assert!(link_game_sha1_in_background(records, &run, &BUSY));
+    wait_until_free(&BUSY);
+}
