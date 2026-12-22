@@ -1166,6 +1166,25 @@ fn source_requires_dat_identity_stale_mark(
         || before.health.arcade_catalogue_revisions != after.health.arcade_catalogue_revisions
 }
 
+/// The switched-on catalogues and the system each is for: what decides which
+/// lists identification consults.
+fn catalogues_in_use(registry: &DatSourceRegistry) -> Vec<(&str, &Path, Option<&str>)> {
+    let mut lists: Vec<_> = registry
+        .entries()
+        .iter()
+        .filter(|entry| entry.enabled)
+        .map(|entry| {
+            (
+                entry.id.as_str(),
+                entry.path.as_path(),
+                entry.platform.as_deref(),
+            )
+        })
+        .collect();
+    lists.sort_unstable();
+    lists
+}
+
 /// Whether a completed managed-DAT-update job result should stale-mark that
 /// source's prior audit results, and what to mark them with.
 ///
@@ -7198,10 +7217,18 @@ impl DatSourcesPageState {
             })
             .collect::<Vec<_>>();
         let draft = self.draft.clone();
+        let in_use_changed = !stale_sources.is_empty()
+            || catalogues_in_use(&self.saved) != catalogues_in_use(&draft);
         match self.save_checked(&draft) {
             Ok(()) => {
                 self.saved = self.draft.clone();
                 self.save_state = DatSaveState::Saved;
+                if in_use_changed {
+                    // Identification looks again now, not only after the next
+                    // start: a list imported, replaced, switched on or given
+                    // its system may name games no other list does.
+                    self.identity_enrichment_generation += 1;
+                }
                 if let Some(database_path) = self.database_path.clone()
                     && !stale_sources.is_empty()
                 {

@@ -1123,6 +1123,43 @@ fn a_dat_imported_by_hand_is_checked_and_saved_with_no_further_step() {
     assert!(saved.health.current_header().is_some());
 }
 
+/// The after-run of dev.10.4 imported a list and nothing looked at the games
+/// again until EmuWiz was restarted: only pack imports asked for it.
+#[test]
+fn saving_a_changed_set_of_lists_asks_identification_to_look_again() {
+    let fixture = Fixture::new();
+    let dat = fixture.write("no-intro.dat", LOGIQX);
+    let mut page = fixture.page();
+
+    let before = page.identity_enrichment_generation();
+    page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat });
+    run_to_completion(&mut page);
+    let imported = page.identity_enrichment_generation();
+    assert!(imported > before, "an imported list is used at once");
+
+    // Saving with nothing changed asks for nothing.
+    page.apply(DatSourcesPageAction::Save);
+    assert_eq!(page.identity_enrichment_generation(), imported);
+
+    let id = "no-intro".to_string();
+    page.apply(DatSourcesPageAction::SetPlatform {
+        id: id.clone(),
+        platform: Some("Game Boy".to_string()),
+    });
+    assert_eq!(
+        page.identity_enrichment_generation(),
+        imported,
+        "an unsaved edit is not in use yet"
+    );
+    page.apply(DatSourcesPageAction::Save);
+    let assigned = page.identity_enrichment_generation();
+    assert!(assigned > imported, "a system given to a list counts");
+
+    page.apply(DatSourcesPageAction::SetEnabled { id, enabled: false });
+    page.apply(DatSourcesPageAction::Save);
+    assert!(page.identity_enrichment_generation() > assigned);
+}
+
 #[test]
 fn a_hand_imported_dat_that_fails_its_check_is_not_saved() {
     let fixture = Fixture::new();
