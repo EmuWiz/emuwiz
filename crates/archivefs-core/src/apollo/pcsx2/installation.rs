@@ -51,21 +51,24 @@ const CHOOSE: &str = "Choose which PCSX2 to use in Emulator Setup.";
 fn from_answer(answer: shared_answer::PlayInstallation) -> Result<PlayInstallation, String> {
     use shared_answer::PlayInstallation as Answer;
     match answer {
-        Answer::Exact(facts) => Ok(PlayInstallation {
-            profile_id: facts.profile_id,
-            installation_type: match facts.kind {
-                InstallKind::Flatpak {
-                    scope: FlatpakScope::System,
-                    ..
-                } => Pcsx2InstallationType::FlatpakSystem,
-                InstallKind::Flatpak { .. } => Pcsx2InstallationType::FlatpakUser,
-                InstallKind::Portable => Pcsx2InstallationType::Portable,
-                InstallKind::Native | InstallKind::AppImage => Pcsx2InstallationType::Native,
-            },
-            config_dir: facts.settings_folder,
-            executable: facts.program,
-            installation: facts.launch,
-        }),
+        Answer::Exact(facts) => {
+            let facts = *facts;
+            Ok(PlayInstallation {
+                profile_id: facts.profile_id,
+                installation_type: match facts.kind {
+                    InstallKind::Flatpak {
+                        scope: FlatpakScope::System,
+                        ..
+                    } => Pcsx2InstallationType::FlatpakSystem,
+                    InstallKind::Flatpak { .. } => Pcsx2InstallationType::FlatpakUser,
+                    InstallKind::Portable => Pcsx2InstallationType::Portable,
+                    InstallKind::Native | InstallKind::AppImage => Pcsx2InstallationType::Native,
+                },
+                config_dir: facts.settings_folder,
+                executable: facts.program,
+                installation: facts.launch,
+            })
+        }
         Answer::Ambiguous { reason, .. } => Err(format!("{} {CHOOSE}", sentence(&reason))),
         Answer::Gone { what, .. } => Err(format!("{} {CHOOSE}", sentence(&what))),
         Answer::NotYetShared { .. } => Err(format!(
@@ -108,23 +111,21 @@ mod tests {
             overrides: Vec::new(),
             save_folders: Vec::new(),
             core: None,
-            notes: Vec::new(),
-            confirm_before_start: false,
             shared_with: Vec::new(),
         }
     }
 
     #[test]
     fn exact_gives_the_settings_folder_and_program_of_the_copy_play_starts() {
-        let got = from_answer(Answer::Exact(facts(InstallKind::Flatpak {
+        let got = from_answer(Answer::Exact(Box::new(facts(InstallKind::Flatpak {
             app_id: "net.pcsx2.PCSX2".into(),
             scope: FlatpakScope::User,
-        })))
+        }))))
         .unwrap();
         assert!(got.config_dir.ends_with("net.pcsx2.PCSX2/config/PCSX2"));
         assert_eq!(got.installation_type, Pcsx2InstallationType::FlatpakUser);
         assert_eq!(got.label(), "PCSX2 (Flatpak)");
-        let portable = from_answer(Answer::Exact(facts(InstallKind::Portable))).unwrap();
+        let portable = from_answer(Answer::Exact(Box::new(facts(InstallKind::Portable)))).unwrap();
         assert_eq!(portable.installation_type, Pcsx2InstallationType::Portable);
     }
 
