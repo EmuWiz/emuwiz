@@ -1581,6 +1581,67 @@ fn a_system_the_person_cleared_is_not_set_by_itself() {
     );
 }
 
+/// One catalogue that proved itself on a game: only its own system, only as
+/// EmuWiz's finding, and never against what the person did.
+#[test]
+fn a_catalogue_that_verified_a_game_gets_its_system_unless_the_person_decided() {
+    let setup = Setup::new(&[
+        ("gbc", "gbc.dat", "Nintendo - Game Boy Color"),
+        ("gba", "gba.dat", "Nintendo - Game Boy Advance"),
+        ("cleared", "c.dat", "Nintendo - Game Boy Color"),
+        ("mine", "mine.dat", "Nintendo - Game Boy Color"),
+    ]);
+    setup.edit(|registry| {
+        let cleared = registry.get_mut("cleared").unwrap();
+        cleared.set_platform_by_person(Some("Game Boy Color".into()));
+        cleared.set_platform_by_person(None);
+        registry
+            .get_mut("mine")
+            .unwrap()
+            .set_platform_by_person(Some("Game Boy".into()));
+    });
+    let known = setup.registry();
+    let saved = std::fs::read(&setup.config).unwrap();
+    for (id, platform) in [
+        ("cleared", "Game Boy Color"),
+        ("mine", "Game Boy Color"),
+        ("gba", "Game Boy Color"),
+        ("gone", "Game Boy Color"),
+    ] {
+        let set = apply_automatic_match_for(&setup.config, id, platform).unwrap();
+        assert!(set.is_none(), "{id}");
+    }
+    assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
+
+    let change = apply_automatic_match_for(&setup.config, "gbc", "Game Boy Color")
+        .unwrap()
+        .unwrap();
+    let after = setup.registry();
+    let entry = after.get("gbc").unwrap();
+    assert_eq!(entry.platform.as_deref(), Some("Game Boy Color"));
+    assert_eq!(
+        entry.platform_provenance(),
+        PlatformProvenance::AppliedFromRecognition
+    );
+    assert!(last_undoable_apply(&after).is_some(), "it can be undone");
+    assert_eq!(after.get("gba").unwrap().platform, None);
+
+    // A page with the list open takes it up, except where the person chose.
+    let mut page = known.clone();
+    page.take_up(&change);
+    assert_eq!(page.get("gbc"), Some(entry));
+    let mut edited = known;
+    edited
+        .get_mut("gbc")
+        .unwrap()
+        .set_platform_by_person(Some("Game Boy".into()));
+    edited.take_up(&change);
+    assert_eq!(
+        edited.get("gbc").unwrap().platform.as_deref(),
+        Some("Game Boy")
+    );
+}
+
 #[test]
 fn a_catalogue_changed_since_its_check_is_not_set_by_itself() {
     let setup = Setup::new(&[("gbc", "gbc.dat", "Nintendo - Game Boy Color")]);

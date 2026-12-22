@@ -437,23 +437,26 @@ pub(super) fn show_with_inputs(
         ui_state.catalogue_picker.invalidate();
         ui.ctx().request_repaint();
     }
-    let inventory_revision = ui_state.catalogue_picker.revision();
-    let inventory = ui_state.catalogue_picker.snapshot();
-    let managed = ui_state.catalogue_picker.summaries();
-    let inventory_pending =
-        ui_state.catalogue_picker.loading || ui_state.catalogue_picker.error.is_some();
-    let state = &mut ui_state.simple;
     let mut action = None;
     widgets::workflow_header(
         ui,
         "Check My Games",
         "Verify assigned library games against trusted catalogue content hashes. Game files are unchanged.",
     );
+    if let Some(chosen) = super::show_last_import(ui, view, ui_state) {
+        action = Some(chosen);
+    }
+    let inventory_revision = ui_state.catalogue_picker.revision();
+    let inventory = ui_state.catalogue_picker.snapshot();
+    let managed = ui_state.catalogue_picker.summaries();
+    let inventory_pending =
+        ui_state.catalogue_picker.loading || ui_state.catalogue_picker.error.is_some();
+    let state = &mut ui_state.simple;
     if state.verification.busy() {
         state
             .verification
             .show(ui, inventory, database, trusted, false);
-        return None;
+        return action;
     }
     if let Some(running) = &view.running {
         ui.strong(if running.cancellation_requested {
