@@ -1163,28 +1163,11 @@ impl ReadinessSources<'_> {
                         };
                         for profile in &discovery.profiles {
                             let emulator = profile.emulator;
-                            // An emulator's data folder (~/.local/share/amiberry
-                            // beside ~/.config/amiberry) holds no settings and
-                            // is not a second setup.
-                            let with_settings = discovery
-                                .profiles
-                                .iter()
-                                .filter(|other| {
-                                    other.emulator == emulator && other.global_config_path.is_some()
-                                })
-                                .count();
-                            if with_settings > 0 && profile.global_config_path.is_none() {
+                            let setups = discovery.setups(emulator);
+                            if !setups.iter().any(|setup| std::ptr::eq(*setup, profile)) {
                                 continue;
                             }
-                            let candidate_count = if with_settings > 0 {
-                                with_settings
-                            } else {
-                                discovery
-                                    .profiles
-                                    .iter()
-                                    .filter(|other| other.emulator == emulator)
-                                    .count()
-                            };
+                            let candidate_count = setups.len();
                             let inspection =
                                 archivefs_core::patch_manager::inspect_amiga_whdload_game(
                                     profile,
