@@ -129,6 +129,36 @@ fn update_installed(config: &Path, title_id: &str, content: &Path) -> bool {
         && std::fs::symlink_metadata(installed.join("PARAM.SFO")).is_ok_and(|m| m.is_file())
 }
 
+/// Clears this finder's own PS3 session folders that an earlier crash left
+/// behind, under its own session root only, by the same checks as the
+/// `leftovers` command (own marker, no link, no living process using it,
+/// nothing recently changed, no unkept saves). When in doubt a folder stays,
+/// and that is said.
+pub fn clear_own_leftovers(parent: &Path) -> Option<String> {
+    let listing = super::super::leftovers::list_leftovers(parent).ok()?;
+    let own = format!("scratch/home/.var/app/{APP_ID}");
+    let (mut removed, mut kept) = (0usize, 0usize);
+    for found in &listing.leftovers {
+        if !std::fs::symlink_metadata(found.folder.join(&own)).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        match super::super::leftovers::remove_leftover(parent, &found.name, &found.token) {
+            Ok(_) => removed += 1,
+            Err(_) => kept += 1,
+        }
+    }
+    match (removed, kept) {
+        (0, 0) => None,
+        (n, 0) => Some(format!(
+            "EmuWiz cleared {n} folder{} an earlier session left behind.",
+            if n == 1 { "" } else { "s" }
+        )),
+        (n, k) => Some(format!(
+            "EmuWiz cleared {n} and left {k} folder(s) an earlier session left behind: it could not be sure nothing uses them."
+        )),
+    }
+}
+
 /// Said before a start with a window, and while it waits. Measured once, on
 /// one game; EmuWiz does not promise a time.
 pub const FIRST_START_NOTE: &str = "Starting with a window takes several minutes: RPCS3 prepares the game's graphics first (3 to 4 minutes for the one game measured, longer for some). You can stop at any time.";
@@ -347,6 +377,9 @@ pub fn start_for_player(
         &title_id,
         output,
     );
+    if let Some(note) = clear_own_leftovers(&parent) {
+        emulator.add_note(note);
+    }
     let has_saves = emulator.save_choices().contains(&SaveChoice::PlayersCopies);
     let waits = Waits {
         connect: start_wait(output == Output::Silent),
@@ -460,5 +493,16 @@ mod tests {
         );
         assert_eq!(title_id_from_sfo(b"nope"), None);
         assert_eq!(title_id_from_sfo(&sfo("../x")), None);
+    }
+}
+
+#[cfg(test)]
+mod leftover_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_to_clear_says_nothing() {
+        let none = std::env::temp_dir().join(format!("no-sessions-{}", std::process::id()));
+        assert_eq!(clear_own_leftovers(&none), None);
     }
 }

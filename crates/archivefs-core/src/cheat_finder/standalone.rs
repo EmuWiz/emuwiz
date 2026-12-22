@@ -61,6 +61,11 @@ pub fn cancel_start() {
     START_CANCEL.store(true, Ordering::SeqCst);
 }
 
+/// Forgets an earlier Stop. Called just before a new session's lane is made.
+pub fn clear_cancel() {
+    START_CANCEL.store(false, Ordering::SeqCst);
+}
+
 /// The start's latest "not yet", for the page and the command line.
 pub fn start_status() -> Option<StartStatus> {
     START_STATUS.lock().ok().and_then(|s| s.clone())
@@ -191,7 +196,8 @@ pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, Str
     {
         return Err(format!("{name:?} is not a plain file name"));
     }
-    let told = |e: std::io::Error| format!("{}: {e}", source.display());
+    // The file's own name stays out of the words: it may name a licence.
+    let told = |e: std::io::Error| format!("a file could not be copied ({})", e.kind());
     let mut original = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -199,13 +205,10 @@ pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, Str
         .map_err(told)?;
     let before = original.metadata().map_err(told)?;
     if !before.is_file() {
-        return Err(format!("{} is not a plain file", source.display()));
+        return Err("a file to copy is not a plain file".to_string());
     }
     if before.len() > MAX_SAVE_COPY {
-        return Err(format!(
-            "{} is larger than a session copies",
-            source.display()
-        ));
+        return Err("a file to copy is larger than a session copies".to_string());
     }
     let destination = into.join(name);
     let mut copy = std::fs::OpenOptions::new()
@@ -214,7 +217,7 @@ pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, Str
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&destination)
-        .map_err(|e| format!("{}: {e}", destination.display()))?;
+        .map_err(|e| format!("a copied file could not be written ({})", e.kind()))?;
     let copied = std::io::copy(&mut (&mut original).take(MAX_SAVE_COPY + 1), &mut copy)
         .and_then(|n| copy.flush().map(|()| n));
     let after = original.metadata();
@@ -231,7 +234,7 @@ pub fn bring_copy(source: &Path, into: &Path, name: &str) -> Result<PathBuf, Str
             let _ = std::fs::remove_file(&destination);
             Err(match other {
                 Err(e) => told(e),
-                Ok(_) => format!("{} changed while it was copied", source.display()),
+                Ok(_) => "a file changed while it was copied".to_string(),
             })
         }
     }
@@ -287,6 +290,11 @@ pub trait StandaloneEmulator {
     /// After a failed `connect`: the emulator can never become ready, so the
     /// start ends now, with this reason, instead of at the deadline.
     fn gave_up(&self) -> Option<String> {
+        None
+    }
+
+    /// A line added to every failed start: what the player can put right.
+    fn failure_note(&self) -> Option<String> {
         None
     }
 
@@ -569,7 +577,22 @@ fn last_output(root: &Path) -> String {
     let lines: Vec<String> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| line.chars().take(300).collect())
+        // A licence file's name is never shown.
+        .map(|line| {
+            line.split(' ')
+                .map(|word| {
+                    if word.contains(".rap") {
+                        "<licence file>"
+                    } else {
+                        word
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(300)
+                .collect()
+        })
         .collect();
     let tail = &lines[lines.len().saturating_sub(LAST_OUTPUT_LINES)..];
     if tail.is_empty() {
@@ -693,7 +716,11 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         };
         let began = Instant::now();
         let deadline = began + waits.connect;
-        let ended = |scratch: ScratchFolder, child: OwnChild, why: String| {
+        let ended = |scratch: ScratchFolder, child: OwnChild, why: String, note: Option<String>| {
+            let why = match note {
+                Some(note) => format!("{why} {note}"),
+                None => why,
+            };
             drop(child);
             set_start_status(control.status, None);
             control.cancel.store(false, Ordering::SeqCst);
@@ -702,7 +729,7 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         };
         let backend = loop {
             if control.cancel.load(Ordering::SeqCst) {
-                return ended(scratch, child, "The start was stopped.".into());
+                return ended(scratch, child, "The start was stopped.".into(), None);
             }
             if let Ok(Some(status)) = child.child.try_wait() {
                 let said = last_output(&root);
@@ -710,6 +737,7 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
                     scratch,
                     child,
                     format!("the emulator closed by itself ({status}).{said}"),
+                    emulator.failure_note(),
                 );
             }
             match emulator.connect(&root, deadline) {
@@ -720,12 +748,13 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
                         scratch,
                         child,
                         format!("the emulator did not become ready: {why}.{said}"),
+                        None,
                     );
                 }
                 Err(why) => {
                     if let Some(reason) = emulator.gave_up() {
                         let said = last_output(&root);
-                        return ended(scratch, child, format!("{reason} ({why}).{said}"));
+                        return ended(scratch, child, format!("{reason} ({why}).{said}"), None);
                     }
                     set_start_status(
                         control.status,

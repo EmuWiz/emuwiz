@@ -61,6 +61,8 @@ struct Script {
     marks_closing: bool,
     /// After a "not yet", the emulator says it can never be ready.
     gives_up: bool,
+    /// What the player can put right, added to a failed start.
+    note: Option<&'static str>,
     /// A proof script and the answer it must give.
     preflight: Option<(&'static str, &'static str)>,
 }
@@ -74,6 +76,7 @@ impl Script {
             ready_file: "ready",
             marks_closing: false,
             gives_up: false,
+            note: None,
             preflight: None,
         }
     }
@@ -126,6 +129,10 @@ impl StandaloneEmulator for Script {
     fn gave_up(&self) -> Option<String> {
         self.gives_up
             .then(|| "it gave an answer out of step".to_string())
+    }
+
+    fn failure_note(&self) -> Option<String> {
+        self.note.map(str::to_string)
     }
 
     fn progress(&mut self, scratch: &Path) -> Vec<Progress> {
@@ -620,5 +627,29 @@ fn an_emulator_that_gave_up_ends_the_start_at_once_with_its_reason() {
     .unwrap();
     assert!(began.elapsed() < Duration::from_secs(10));
     assert!(said.contains("gave an answer out of step"), "{said}");
+    assert!(empty(tmp.path()));
+}
+
+#[test]
+fn a_failed_start_carries_what_the_player_can_put_right() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let status = std::sync::Mutex::new(None);
+    let mut closing = Script::new("exit 1");
+    closing.ready_file = "never";
+    closing.note = Some("No licence file was found.");
+    let said = controlled(
+        tmp.path(),
+        closing,
+        &cancel,
+        &status,
+        Duration::from_secs(60),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        said.contains("closed by itself") && said.contains("No licence file was found."),
+        "{said}"
+    );
     assert!(empty(tmp.path()));
 }

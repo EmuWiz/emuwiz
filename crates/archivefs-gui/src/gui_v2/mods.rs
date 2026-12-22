@@ -377,6 +377,8 @@ impl ModsPageState {
         }
         self.finder_sessions += 1;
         let session = self.finder_sessions;
+        // A Stop during an earlier start must not end this one.
+        archivefs_core::cheat_finder::standalone::clear_cancel();
         self.finder = Some(lane(session));
         self.finder_stopping = false;
         Ok(session)

@@ -214,3 +214,31 @@ fn only_this_games_licences_are_copied_and_none_found_is_said() {
     assert!(NO_LICENCE.contains("no licence file for this game"));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn the_wait_says_what_it_waits_for_the_question_hint_from_the_first_try_and_the_licence() {
+    let scratch = tree("waiting");
+    // No socket yet: plain words, the clock has started with this first try.
+    let mut e = emulator(Output::AsPlayed);
+    e.no_licence = true;
+    let first = e.connect(&scratch, Instant::now()).err().unwrap();
+    assert!(first.contains("has not opened its debugger yet"), "{first}");
+    assert!(first.contains(NO_LICENCE), "{first}");
+    assert!(!first.contains(QUESTION_HINT), "not yet: {first}");
+    // Ten seconds on, before any game is loaded: the question hint comes.
+    e.waiting_since = Some(Instant::now() - QUESTION_AFTER - Duration::from_secs(1));
+    let later = e.connect(&scratch, Instant::now()).err().unwrap();
+    assert!(later.contains(QUESTION_HINT), "{later}");
+    // A session with no window is never told to look for one.
+    let mut silent = emulator(Output::Silent);
+    silent.waiting_since = Some(Instant::now() - QUESTION_AFTER - Duration::from_secs(1));
+    let said = silent.connect(&scratch, Instant::now()).err().unwrap();
+    assert!(
+        !said.contains(QUESTION_HINT) && !said.contains(NO_LICENCE),
+        "{said}"
+    );
+    // A start that fails for another reason still says the licence.
+    assert_eq!(e.failure_note().as_deref(), Some(NO_LICENCE));
+    assert_eq!(silent.failure_note(), None);
+    std::fs::remove_dir_all(&scratch).unwrap();
+}

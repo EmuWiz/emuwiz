@@ -65,6 +65,10 @@ pub const SOCKET_PATH_MAX: usize = 107;
 const NO_LICENCE: &str = "EmuWiz found no licence file for this game in your RPCS3. A downloaded game cannot start without one; a game from a disc does not need it.";
 /// Every session is offline: the emulator is started without network access.
 pub const OFFLINE_NOTE: &str = "This session is offline.";
+/// After a while with a window: what to do if RPCS3 asks something. EmuWiz
+/// cannot see RPCS3's window and never answers for the player.
+const QUESTION_HINT: &str =
+    "This is normal for several minutes. If RPCS3 shows a question in its window, answer it there";
 const QUESTION_AFTER: Duration = Duration::from_secs(10);
 /// The longest RPCS3 may take over one answer, in either direction. A look,
 /// change or read is several answers; none waits longer than this for one.
@@ -172,6 +176,8 @@ pub struct Rpcs3Emulator {
     pending: Option<Rpcs3Backend<UnixStream>>,
     /// When the first "still starting" answer was given.
     waiting_since: Option<Instant>,
+    /// No licence file for this game was found in the player's RPCS3.
+    no_licence: bool,
     notes: Vec<String>,
 }
 
@@ -184,8 +190,33 @@ impl Rpcs3Emulator {
             output,
             pending: None,
             waiting_since: None,
+            no_licence: false,
             notes: vec![FRAME_NOTE.to_string(), NO_KEEPING.to_string()],
         }
+    }
+
+    /// What the player is waited with: the plain state, then, from the
+    /// first try, their part. The clock starts at the first connect try.
+    fn waiting_words(&mut self, plain: &str) -> String {
+        let waited = self
+            .waiting_since
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        let mut text = plain.to_string();
+        if waited >= QUESTION_AFTER && self.output != Output::Silent {
+            text.push_str(". ");
+            text.push_str(QUESTION_HINT);
+        }
+        if self.no_licence {
+            text.push_str(". ");
+            text.push_str(NO_LICENCE);
+        }
+        text
+    }
+
+    /// Adds a line to what the player must be told about this session.
+    pub fn add_note(&mut self, note: String) {
+        self.notes.push(note);
     }
 
     /// What the player must be told about this session, in plain words.
@@ -446,7 +477,8 @@ impl StandaloneEmulator for Rpcs3Emulator {
             .recursive(true)
             .create(&exdata)
             .map_err(|e| format!("{}: {e}", exdata.display()))?;
-        if self.bring_licences(&exdata)? == 0 {
+        self.no_licence = self.bring_licences(&exdata)? == 0;
+        if self.no_licence {
             self.notes.push(NO_LICENCE.to_string());
         }
         if saves == SaveChoice::PlayersCopies {
@@ -468,11 +500,17 @@ impl StandaloneEmulator for Rpcs3Emulator {
 
     /// Made once; then, until the game is in play with its heap, "not yet".
     /// The connection is kept between tries: closing it would stop RPCS3
-    /// answering.
+    /// answering. Whatever is not yet so is said in plain words, with the
+    /// player's part (a question in RPCS3's window, a missing licence).
     fn connect(&mut self, scratch: &Path, _deadline: Instant) -> Result<Self::Backend, String> {
+        self.waiting_since.get_or_insert_with(Instant::now);
         if self.pending.is_none() {
+            let Ok(stream) = UnixStream::connect(scratch.join(DEBUGGER)) else {
+                return Err(
+                    self.waiting_words("RPCS3 is starting and has not opened its debugger yet")
+                );
+            };
             let told = |e: std::io::Error| format!("RPCS3's debugger: {e}");
-            let stream = UnixStream::connect(scratch.join(DEBUGGER)).map_err(told)?;
             stream.set_read_timeout(Some(ANSWER)).map_err(told)?;
             stream.set_write_timeout(Some(ANSWER)).map_err(told)?;
             let gdb = GdbRemote::connect(stream).map_err(|e| {
@@ -487,25 +525,14 @@ impl StandaloneEmulator for Rpcs3Emulator {
             backend.resume().map_err(|e| e.to_string())?;
             self.pending = Some(backend);
         }
-        let backend = self.pending.as_mut().ok_or("no connection")?;
-        backend.probe().map_err(|e| e.to_string())?;
-        if !backend.regions().iter().any(|r| HEAP.contains(&r.start)) {
-            // RPCS3 can hold a question in its own window (such as the notice
-            // about an unofficial Flatpak build): after a while, say so.
-            let waited = self
-                .waiting_since
-                .get_or_insert_with(Instant::now)
-                .elapsed();
-            return Err(
-                if waited >= QUESTION_AFTER && self.output != Output::Silent {
-                    "the game is still starting. RPCS3 may be asking a question in its window (for \
-                 example about an unofficial Flatpak build): answer it there, it is yours to \
-                 answer"
-                        .into()
-                } else {
-                    "the game is still starting".into()
-                },
-            );
+        let ready = match self.pending.as_mut() {
+            Some(backend) => {
+                backend.probe().is_ok() && backend.regions().iter().any(|r| HEAP.contains(&r.start))
+            }
+            None => false,
+        };
+        if !ready {
+            return Err(self.waiting_words("the game is still starting"));
         }
         let backend = self.pending.take().ok_or("no connection")?;
         Ok(Rpcs3Work::new(
@@ -513,6 +540,11 @@ impl StandaloneEmulator for Rpcs3Emulator {
             &self.title_id,
             &self.flatpak.commit,
         ))
+    }
+
+    /// Said with every start that failed: what the player can fix.
+    fn failure_note(&self) -> Option<String> {
+        self.no_licence.then(|| NO_LICENCE.to_string())
     }
 
     /// The game runs first, then RPCS3 is asked to leave.
