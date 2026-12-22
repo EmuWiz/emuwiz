@@ -20,6 +20,7 @@ mod bezel_history;
 mod bg_readiness;
 mod big_picture;
 mod browse_play;
+pub(crate) mod busy_symbol;
 mod card_restore;
 mod cheat_assistant_kit;
 mod cheat_extras_page;
@@ -270,6 +271,8 @@ use activity::Activity;
 
 pub(super) const DUPLICATE_SCAN_TITLE: &str = "Finding exact duplicate files";
 /// Shown once the artwork index worker has stopped; it cannot restart.
+/// Most worker messages taken in one frame.
+const EVENTS_A_FRAME: usize = 32;
 pub(super) const ARTWORK_STOPPED: &str =
     "Artwork discovery has stopped. Restart EmuWiz to show pictures again.";
 use artwork::Artwork;
@@ -2816,10 +2819,14 @@ impl App {
         let library = self.library.clone();
         self.collections.poll(&library);
         self.one_per_game.poll(&library);
-        for _ in 0..32 {
+        for taken in 1..=EVENTS_A_FRAME {
             let Ok(event) = self.backend.rx.try_recv() else {
                 break;
             };
+            if taken == EVENTS_A_FRAME {
+                // More may be waiting; the next look must not be a slow one.
+                context.request_repaint();
+            }
             match event {
                 Event::Started(id) => self.activity.start(id),
                 Event::Progress { id, progress } => self.activity.update_progress(id, progress),
@@ -3437,12 +3444,14 @@ impl App {
             self.preferences_dirty = None;
             self.send(0, Command::Save(self.saved_preferences()));
         }
-        if self.activity.active() > 0
-            || self.artwork.active() > 0
+        if self.artwork.active() > 0
             || self.filter_dirty.is_some()
             || self.preferences_dirty.is_some()
         {
             context.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(wait) = self.activity.look_again_after() {
+            context.request_repaint_after(wait);
         }
     }
     fn finish_frame(&mut self) {
