@@ -21,6 +21,8 @@ pub(super) struct BatchResult {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct HealthRow {
+    /// The same for one catalogue however the list changes.
+    pub(crate) key: String,
     pub(crate) name: String,
     pub(crate) source_id: Option<ManagedDatSourceId>,
     pub(crate) installed_version: Option<String>,
@@ -225,7 +227,7 @@ impl DatSourcesPageState {
                     .as_deref()
                     .is_some_and(|path| conflicting_paths.contains(&PathBuf::from(path)));
             rows.push(HealthRow {
-                name: row.source_label.clone(), source_id: Some(row.source_id.clone()),
+                key: managed_source_key(&row.source_id), name: row.source_label.clone(), source_id: Some(row.source_id.clone()),
                 installed_version: row.current_revision.clone(), sha256: row.technical.sha256.clone(),
                 last_checked_display: assessment.last_checked.map(format_unix_timestamp).or_else(|| row.last_checked.clone()),
                 plan: plan_update_all(&assessment, supports_check(row), conflict), assessment,
@@ -287,7 +289,7 @@ impl DatSourcesPageState {
                 || entry.ownership.is_emuwiz_managed();
             let assessment = assess_health(None, &CheckHistory::default(), now);
             rows.push(HealthRow {
-                name: entry.display_name.clone(), source_id: None,
+                key: entry.id.clone(), name: entry.display_name.clone(), source_id: None,
                 installed_version: if versions.is_empty() { None } else { Some(versions.into_iter().collect::<Vec<_>>().join(", ")) },
                 sha256: pack_sha256, last_checked_display: None, plan: plan_update_all(&assessment, false, conflict), assessment,
                 explanation: if conflict { "Conflicting catalogue identity, invalid validation, or unresolved managed ownership; review before updating." }
@@ -543,8 +545,8 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         egui::CollapsingHeader::new("Details for each catalogue").default_open(false).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("dat-health-overview").max_height(340.0).show(ui, |ui| {
                 let listed = view.update_health.len();
-                for (index, row) in view.update_health.iter().enumerate() {
-                    long_list::row(ui, listed, index, |ui| {
+                for row in &view.update_health {
+                    long_list::row(ui, listed, row.key.as_str(), |ui| {
                         ui.separator();
                         ui.strong(format!("{} · {}", row.name, row.assessment.health.label()));
                         ui.label(format!("Installed: {} · Available: {} · Last checked: {}",

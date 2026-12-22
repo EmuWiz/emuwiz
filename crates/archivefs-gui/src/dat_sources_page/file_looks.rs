@@ -2,12 +2,13 @@
 //!
 //! Looking at thousands of files in every frame made the page stand still. A
 //! long list is looked at beside the window every few seconds; until a file
-//! has been looked at, the page shows what its last check recorded.
+//! has been looked at, the page shows what its last check recorded. This goes
+//! on whatever page of EmuWiz is open, as others tell about the same files.
 
 use archivefs_core::dat::sources::recognition::{FileNow, Recogniser, Recognition};
 use archivefs_core::dat::sources::{DatSourceEntry, DatSourceRegistry};
 use archivefs_core::source_availability::{Bounded, FileFacts, StorageWatch};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -29,12 +30,16 @@ type Looks = HashMap<PathBuf, Look>;
 #[derive(Default)]
 pub(super) struct FileLooks {
     held: Looks,
+    /// When that look was begun, in seconds of the clock.
+    held_since: u64,
     /// How often something else was seen than before.
     changes: u64,
     /// The list all files of which were asked for.
     asked_for: Option<u64>,
     at: Option<Instant>,
-    looking: Option<Receiver<Looks>>,
+    looking: Option<(u64, Receiver<Looks>)>,
+    /// Somebody was told about the files since the last look was begun.
+    read: Cell<bool>,
     /// The list changed while it was being looked at.
     again: bool,
     recogniser: RefCell<Recogniser>,
@@ -43,6 +48,26 @@ pub(super) struct FileLooks {
 impl FileLooks {
     pub(super) fn changes(&self) -> u64 {
         self.changes
+    }
+
+    pub(super) fn is_looking(&self) -> bool {
+        self.looking.is_some()
+    }
+
+    /// Something of the files is shown, so they are looked at now and then.
+    pub(super) fn is_read(&self) {
+        self.read.set(true);
+    }
+
+    /// The file was checked after it was looked at, so the look is of an older
+    /// one. A check in the future is of a clock that was set back.
+    fn older_than_check(&self, entry: &DatSourceEntry) -> bool {
+        entry
+            .health
+            .last_validated_unix_seconds
+            .is_some_and(|checked| {
+                checked >= self.held_since && checked <= super::now_unix_seconds()
+            })
     }
 
     /// Takes up what was seen, of the list and of the files in `also`, and
@@ -59,30 +84,40 @@ impl FileLooks {
             return false;
         }
         self.again |= changed;
-        if let Some(looking) = &self.looking {
+        if let Some((begun, looking)) = &self.looking {
             match looking.try_recv() {
                 Err(TryRecvError::Empty) => return true,
-                Ok(held) if held != self.held => {
+                Ok(held) => {
+                    if held != self.held
+                        || list
+                            .entries()
+                            .iter()
+                            .any(|entry| self.older_than_check(entry))
+                    {
+                        self.changes += 1;
+                    }
                     self.held = held;
-                    self.changes += 1;
+                    self.held_since = *begun;
                 }
-                Ok(_) => {}
                 Err(TryRecvError::Disconnected) => {}
             }
             self.looking = None;
             self.at = Some(Instant::now());
         }
         let due = self.again
-            || self.at.is_none_or(|at| at.elapsed() >= LOOK_EVERY)
+            || self.at.is_none()
+            || self.read.get() && self.at.is_some_and(|at| at.elapsed() >= LOOK_EVERY)
             || self.asked_for != Some(list.revision()) && !self.knows_all(list);
         if !due {
             return false;
         }
         self.again = false;
+        self.read.set(false);
         self.asked_for = Some(list.revision());
         let listed = list.entries().iter().map(|entry| entry.path.clone());
         let paths: Vec<PathBuf> = listed.chain(also).collect();
         let storage = storage.clone();
+        let begun = super::now_unix_seconds();
         let (answer, looking) = channel();
         let started = std::thread::Builder::new()
             .name("catalogue-file-looks".into())
@@ -98,7 +133,7 @@ impl FileLooks {
             });
         match started {
             Ok(_) => {
-                self.looking = Some(looking);
+                self.looking = Some((begun, looking));
                 true
             }
             Err(_) => {
@@ -114,7 +149,8 @@ impl FileLooks {
             .all(|entry| self.held.contains_key(&entry.path))
     }
 
-    /// `None` until the file has been looked at. Never waits.
+    /// `None` until the file, as it was last checked or later, has been looked
+    /// at. Never waits.
     pub(super) fn look(
         &self,
         storage: &StorageWatch,
@@ -124,7 +160,11 @@ impl FileLooks {
         if !is_long(list) {
             storage.stat_shown(&entry.path, true).known()
         } else {
-            self.held.get(&entry.path).cloned().flatten()
+            self.held
+                .get(&entry.path)
+                .filter(|_| !self.older_than_check(entry))
+                .cloned()
+                .flatten()
         }
     }
 
@@ -171,18 +211,18 @@ mod tests {
             looks.look(&storage, &list, &first).is_none(),
             "nothing is looked at by the window itself"
         );
-        let settle = |looks: &mut FileLooks, changed: bool| {
+        let settle = |looks: &mut FileLooks, list: &DatSourceRegistry, changed: bool| {
             assert!(
-                looks.poll(&storage, &list, Vec::new(), changed),
+                looks.poll(&storage, list, Vec::new(), changed),
                 "a look was started"
             );
-            while looks.poll(&storage, &list, Vec::new(), false) {
+            while looks.poll(&storage, list, Vec::new(), false) {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        settle(&mut looks, false);
+        settle(&mut looks, &list, false);
         assert_eq!(looks.changes(), 1);
-        settle(&mut looks, true);
+        settle(&mut looks, &list, true);
         assert_eq!(looks.changes(), 1, "the same was seen");
         assert!(matches!(
             looks.look(&storage, &list, &first),
@@ -190,7 +230,26 @@ mod tests {
         ));
 
         std::fs::remove_file(&first.path).unwrap();
-        settle(&mut looks, true);
+        settle(&mut looks, &list, true);
         assert_eq!(looks.look(&storage, &list, &first), Some(Bounded::Absent));
+
+        // A check that was made after the look knows better, until the next.
+        let entry = list.get_mut(&first.id).unwrap();
+        entry.health.last_validated_unix_seconds = Some(looks.held_since);
+        let checked = entry.clone();
+        assert_eq!(looks.look(&storage, &list, &checked), None);
+        let changes = looks.changes();
+        while looks.held_since <= checked.health.last_validated_unix_seconds.unwrap() {
+            std::thread::sleep(Duration::from_millis(100));
+            settle(&mut looks, &list, true);
+        }
+        assert!(looks.changes() > changes, "shown, though the same was seen");
+        assert_eq!(looks.look(&storage, &list, &checked), Some(Bounded::Absent));
+
+        // Files nobody is told about are left alone.
+        looks.at = Instant::now().checked_sub(LOOK_EVERY);
+        assert!(!looks.poll(&storage, &list, Vec::new(), false));
+        looks.is_read();
+        assert!(looks.poll(&storage, &list, Vec::new(), false));
     }
 }

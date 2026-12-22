@@ -5,83 +5,113 @@ use super::egui;
 /// Shorter lists are drawn whole.
 const LONG: usize = 50;
 
+/// How high a row was, and what that depended on.
+#[derive(Clone, Copy)]
+struct Height {
+    points: f32,
+    width: f32,
+    text: f32,
+}
+
+/// What is known of a list when one of its rows is drawn.
+#[derive(Clone, Copy, Default)]
+struct List {
+    pass: u64,
+    /// How many rows came before this one, and the last of them.
+    before: usize,
+    previous: Option<egui::Id>,
+    /// Of the row drawn last.
+    height: Option<Height>,
+    /// The row with the keyboard's focus and the one before it.
+    focus: Option<egui::Id>,
+    before_focus: Option<egui::Id>,
+}
+
 /// Lays out and draws `draw` only when the row is in view; otherwise leaves
 /// its room free, so that the scroll bar and every position stay right. A row
 /// that was never in view gets the height of the last one that was drawn.
+///
+/// The keyboard only reaches what is drawn. So the rows next to the view are
+/// drawn too, and the first, the last, the one with the focus and those next
+/// to it wherever they are.
+///
+/// `name` is the row's own, not its place: what is open in it stays open.
 pub(crate) fn row(
     ui: &mut egui::Ui,
     rows: usize,
     name: impl std::hash::Hash,
     draw: impl FnOnce(&mut egui::Ui),
 ) {
-    if rows <= LONG {
-        draw(ui);
-        return;
-    }
     let of_list = ui.id().with("long-list-row");
     let of_row = of_list.with(name);
-    let height = ui.data(|data| {
-        data.get_temp::<f32>(of_row)
-            .or_else(|| data.get_temp::<f32>(of_list))
+    if rows <= LONG {
+        ui.push_id(of_row, draw);
+        return;
+    }
+    let pass = ui.ctx().cumulative_pass_nr();
+    let width = ui.available_width();
+    let text = egui::TextStyle::Body.resolve(ui.style()).size;
+    let (list, own) = ui.data(|data| {
+        (
+            data.get_temp::<List>(of_list),
+            data.get_temp::<Height>(of_row),
+        )
     });
-    if let Some(height) = height {
-        let room = egui::vec2(ui.available_width(), height);
-        if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, room)) {
+    let mut list = list.unwrap_or_default();
+    if list.pass != pass {
+        list.pass = pass;
+        list.before = 0;
+        list.previous = None;
+    }
+    let fits = |height: &Height| height.width == width && height.text == text;
+    let usual = list.height.filter(fits);
+    if let Some(height) = own.filter(fits).or(usual) {
+        let room = egui::vec2(width, height.points);
+        let beside = height.points.max(usual.map_or(0.0, |height| height.points))
+            + ui.spacing().item_spacing.y;
+        let seen =
+            egui::Rect::from_min_size(ui.cursor().min, room).expand2(egui::vec2(0.0, beside));
+        let at_an_end = list.before == 0 || list.before + 1 == rows;
+        let by_focus = ui.memory(|memory| memory.focused()).is_some()
+            && (list.focus == Some(of_row)
+                || list.before_focus == Some(of_row)
+                || list.previous.is_some() && list.previous == list.focus);
+        if !at_an_end && !by_focus && !ui.is_rect_visible(seen) {
             ui.allocate_space(room);
+            list.before += 1;
+            list.previous = Some(of_row);
+            ui.data_mut(|data| data.insert_temp(of_list, list));
             return;
         }
     }
-    let height = ui.push_id(of_row, draw).response.rect.height();
+    let drawn = ui.push_id(of_row, draw).response.rect;
+    let height = Height {
+        points: drawn.height(),
+        width,
+        text,
+    };
+    // Only what was drawn in this pass: where the focus was before the list
+    // was scrolled is another row now.
+    let focus = ui.memory(|memory| memory.focused()).and_then(|focused| {
+        ui.ctx().viewport(|view| {
+            view.this_pass
+                .widgets
+                .get(focused)
+                .map(|widget| widget.rect)
+        })
+    });
+    if focus.is_some_and(|focus| drawn.contains(focus.center())) {
+        list.focus = Some(of_row);
+        list.before_focus = list.previous;
+    }
+    list.height = Some(height);
+    list.before += 1;
+    list.previous = Some(of_row);
     ui.data_mut(|data| {
         data.insert_temp(of_row, height);
-        data.insert_temp(of_list, height);
+        data.insert_temp(of_list, list);
     });
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_rows_in_view_are_drawn_and_the_length_stays_right() {
-        let context = egui::Context::default();
-        let frame = |offset: f32| {
-            let mut drawn = Vec::new();
-            let mut length = 0.0;
-            let _ = context.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(600.0, 400.0),
-                    )),
-                    ..Default::default()
-                },
-                |context| {
-                    egui::CentralPanel::default().show(context, |ui| {
-                        let shown = egui::ScrollArea::vertical()
-                            .vertical_scroll_offset(offset)
-                            .show(ui, |ui| {
-                                for number in 0..3000 {
-                                    row(ui, 3000, number, |ui| {
-                                        drawn.push(number);
-                                        ui.label(format!("row {number}"));
-                                    });
-                                }
-                            });
-                        length = shown.content_size.y;
-                    });
-                },
-            );
-            (drawn, length)
-        };
-        let _ = frame(0.0);
-        let (top, length) = frame(0.0);
-        assert!(top.len() < 60, "{} rows drawn", top.len());
-        assert!(top.contains(&0));
-        let (middle, same) = frame(length / 2.0);
-        assert!(middle.len() < 60 && middle.contains(&1500), "{middle:?}");
-        assert_eq!(length, same);
-        let (end, _) = frame(length);
-        assert!(end.contains(&2999), "{end:?}");
-    }
-}
+mod tests;

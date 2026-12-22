@@ -73,7 +73,7 @@ struct MadeOf {
 }
 
 /// What the page shows about every list.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Kept {
     pub(super) rows: Vec<DatSourceRowView>,
     pub(super) recognition: RecognitionView,
@@ -147,6 +147,7 @@ impl DatSourcesPageState {
     /// Takes what is kept, or makes it when something it is made of changed.
     /// [`Self::give_back`] keeps it for the next picture.
     pub(super) fn take_kept(&self) -> Kept {
+        self.file_looks.is_read();
         let made_of = self.made_of();
         let mut keeper = self.keeper.borrow_mut();
         if made_of.is_some()

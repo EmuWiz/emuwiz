@@ -4409,7 +4409,7 @@ impl DatSourcesPageState {
     /// half an hour, is looked at ten times a second, not at the screen's rate.
     pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
         let reading = self.catalogue_check.is_some() || self.tosec_managed_reading.is_some();
-        if self.is_busy() || reading {
+        if self.is_busy() || reading || self.file_looks.is_looking() {
             context.request_repaint_after(std::time::Duration::from_millis(100));
         } else if changed {
             context.request_repaint();
@@ -4848,6 +4848,11 @@ impl DatSourcesPageState {
     pub(crate) fn poll(&mut self) -> bool {
         let working = self.is_busy();
         let changed = self.poll_work();
+        // Here and not where the page is drawn: other pages tell about the
+        // same files.
+        let also = self.managed_state_files();
+        self.file_looks
+            .poll(&self.storage, &self.draft, also, changed);
         if working && !self.is_busy() {
             self.read_downloads_again();
         }
@@ -9517,6 +9522,8 @@ impl DatSourcesPageState {
         let mame_replacement_available = mame_replacement_contract(entry).is_some();
         // Never waits: a drive that has not answered says nothing yet.
         let look = self.file_looks.look(&self.storage, &self.draft, entry);
+        // Until it is looked at, it is as it was last checked.
+        let there = matches!(look, None | Some(Bounded::Answered(_)));
         let is_no_file = match &look {
             Some(Bounded::Answered(facts)) => !facts.is_file(),
             Some(Bounded::Absent) => true,
@@ -9544,10 +9551,7 @@ impl DatSourcesPageState {
             ) || is_no_file
                 || health_stale);
         DatSourceRowView {
-            arcade_verification: simple::arcade_label(
-                entry,
-                file.is_some() && !is_no_file && !health_stale,
-            ),
+            arcade_verification: simple::arcade_label(entry, there && !is_no_file && !health_stale),
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
             path: entry.path.to_string_lossy().into_owned(),
@@ -10369,6 +10373,9 @@ pub(crate) struct DatSourcesPageUi {
     /// `None` leaves individual card state alone; explicit actions set the
     /// whole list to compact or expanded browsing.
     pub(crate) local_sources_expanded: Option<bool>,
+    /// Counts "Expand all" and "Collapse all". Each starts every row anew, the
+    /// rows out of view too, which are not drawn to be told.
+    local_sources_all_changed: u32,
     pub(crate) managed_sources_expanded: Option<bool>,
     /// Large local DAT registries are platform-first by default. These are
     /// session-only disclosure choices; the registry itself is unchanged.
@@ -10811,9 +10818,11 @@ pub(crate) fn show_dat_sources_page(
         // section it must stay consistent with.
         if ui.button("Expand all").clicked() {
             ui_state.local_sources_expanded = Some(true);
+            ui_state.local_sources_all_changed += 1;
         }
         if ui.button("Collapse all").clicked() {
             ui_state.local_sources_expanded = Some(false);
+            ui_state.local_sources_all_changed += 1;
         }
     });
     if !view.rows.is_empty() {
@@ -10887,7 +10896,8 @@ pub(crate) fn show_dat_sources_page(
             } else {
                 format!("{} · {}", row.display_name, row.kind_label)
             };
-            long_list::row(ui, listed, row.id.as_str(), |ui| {
+            let name = (row.id.as_str(), ui_state.local_sources_all_changed);
+            long_list::row(ui, listed, name, |ui| {
                 egui::CollapsingHeader::new(title)
                     .id_salt(("local-dat-source", row.id.as_str()))
                     .default_open(open)
@@ -17587,14 +17597,6 @@ impl ArchiveFsApp {
             self.needs_attention.invalidate();
         }
         page.look_again(ui.ctx(), dat_changed);
-        let also = page.managed_state_files();
-        if page
-            .file_looks
-            .poll(&page.storage, &page.draft, also, dat_changed)
-        {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
-        }
         if page.no_intro_checking() || page.coverage_loading() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
