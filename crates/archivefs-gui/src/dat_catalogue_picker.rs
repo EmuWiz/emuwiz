@@ -597,13 +597,36 @@ pub(crate) fn checks_finished_for(path: &std::path::Path) -> u64 {
 pub(crate) fn check_unchecked_catalogues_at_startup() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("catalogue-startup-check".into())
             .spawn(|| {
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let _ = check_unchecked_catalogues(&cancel, &mut |_| {});
             });
+        if let Ok(handle) = started {
+            *STARTUP_CHECK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+        }
     });
+}
+
+static STARTUP_CHECK: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// For the library load, on its worker thread: the start-up check of
+/// unchecked catalogues has run (it is started here if nothing started it
+/// yet), so the catalogue list the load reads already holds its verdicts.
+/// Once it has finished this returns at once.
+pub(crate) fn wait_for_startup_catalogue_check() {
+    check_unchecked_catalogues_at_startup();
+    let running = STARTUP_CHECK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(handle) = running {
+        let _ = handle.join();
+    }
 }
 
 pub(crate) fn load_inventory_snapshot() -> archivefs_core::Result<CatalogueInventorySnapshot> {

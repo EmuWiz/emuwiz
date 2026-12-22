@@ -319,6 +319,8 @@ fn the_setup_check_runs_beside_the_queue_and_the_library_load_does_not() {
     };
     assert!(!load.runs_beside_queue());
     assert!(!Command::Restore.runs_beside_queue());
+    // The part that opens the library database stays on the queue.
+    assert!(!Command::DatabaseFacts.runs_beside_queue());
     assert!(!rollback_command().runs_beside_queue());
 }
 
@@ -354,4 +356,55 @@ fn an_older_setup_check_never_replaces_a_newer_one() {
     app.poll(&context);
     assert!(app.environment.is_some());
     assert_eq!(app.environment_job, None);
+}
+
+/// The Setup check no longer opens the library database. When its answer
+/// arrives, the database part is asked for on the queue (after any load,
+/// upgrade, repair or restore queued before it), and its answer completes
+/// what Setup shows.
+#[test]
+fn the_database_part_of_the_setup_check_follows_on_the_queue() {
+    use super::backend::{Backend, Command, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.environment = None;
+    app.environment_job = Some(5);
+    let mut snapshot = super::blue_home_library::snapshot_with_sources();
+    snapshot.database_schema = None;
+    snapshot.database_error = None;
+    snapshot.database_upgrade_required = false;
+    answers
+        .send(Event::Finished {
+            id: 5,
+            outcome: Ok(Payload::Environment(snapshot)),
+        })
+        .unwrap();
+    app.poll(&context);
+    let asked: Vec<_> = seen.try_iter().map(|(_, command)| command).collect();
+    assert!(
+        asked
+            .iter()
+            .any(|command| matches!(command, Command::DatabaseFacts)),
+        "the database part is asked for"
+    );
+    assert!(!Command::DatabaseFacts.runs_beside_queue());
+    answers
+        .send(Event::Finished {
+            id: 0,
+            outcome: Ok(Payload::DatabaseFacts(
+                crate::gui_v2::environment::DatabaseFacts {
+                    schema: Some(3),
+                    error: None,
+                    upgrade_required: true,
+                },
+            )),
+        })
+        .unwrap();
+    app.poll(&context);
+    let shown = app.environment.as_ref().unwrap();
+    assert_eq!(shown.database_schema, Some(3));
+    assert!(shown.database_upgrade_required);
 }

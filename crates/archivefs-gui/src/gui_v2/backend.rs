@@ -173,6 +173,9 @@ pub(super) enum Command {
         resume: Option<archivefs_core::ScanStoppedAt>,
     },
     EnvironmentCheck,
+    /// The Setup page's facts about the library database, on the queue: never
+    /// read beside a load, upgrade, repair or restore of the same file.
+    DatabaseFacts,
     LoadRommLibrary,
     NativeRomm(Box<super::native_workflows::native_romm::Work>),
     RommOperation {
@@ -403,6 +406,7 @@ impl Command {
             Command::ReconcileSupportCheck { .. } => "ReconcileSupportCheck",
             Command::Load { .. } => "Load",
             Command::EnvironmentCheck => "EnvironmentCheck",
+            Command::DatabaseFacts => "DatabaseFacts",
             Command::LoadRommLibrary => "LoadRommLibrary",
             Command::NativeRomm(..) => "NativeRomm",
             Command::RommOperation { .. } => "RommOperation",
@@ -535,6 +539,7 @@ pub(super) enum Payload {
     LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
+    DatabaseFacts(crate::gui_v2::environment::DatabaseFacts),
     /// A confirmed setup action finished; the plain sentence to show.
     SetupCreated(String),
     DoctorSummary(String),
@@ -1218,6 +1223,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             super::missing_review::undoable_receipts(),
         )),
         Command::EnvironmentCheck => Ok(Payload::Environment(crate::gui_v2::environment::gather())),
+        Command::DatabaseFacts => Ok(Payload::DatabaseFacts(
+            crate::gui_v2::environment::DatabaseFacts::read(),
+        )),
         Command::LoadRommLibrary => Ok(Payload::RommLibrary(
             crate::gui_v2::romm_library::load_snapshot()?,
         )),
@@ -1299,6 +1307,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             // What RPCS3 has installed now, before the Library is read:
             // looked at off this thread and waited for a few seconds at most.
             super::installed_look::sync_installed_games(&path);
+            // The Setup check no longer runs first: the catalogue verdicts
+            // it starts are in the list before the list is read.
+            crate::dat_catalogue_picker::wait_for_startup_catalogue_check();
             let mut library = load_library(&path)?;
             library.sources = sources;
             library.scan_warning = scan_warning;

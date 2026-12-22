@@ -2999,6 +2999,11 @@ impl App {
                                     self.setup_actions.summary_job = None;
                                     self.setup_actions.summary = Some(text);
                                 }
+                                Payload::DatabaseFacts(facts) => {
+                                    if let Some(environment) = &mut self.environment {
+                                        environment.set_database(facts);
+                                    }
+                                }
                                 Payload::Environment(_)
                                     if self.environment_job.is_some_and(|job| job != id) =>
                                 {
@@ -3010,6 +3015,9 @@ impl App {
                                     self.environment_job = None;
                                     let fresh = snapshot.is_fresh();
                                     self.environment = Some(snapshot);
+                                    // The database part follows on the queue,
+                                    // after anything already using the file.
+                                    self.send(0, Command::DatabaseFacts);
                                     if fresh && !self.welcome_dismissed && !self.interacted {
                                         self.router.current = Route::Section(Section::Setup);
                                     }
