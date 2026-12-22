@@ -88,6 +88,10 @@ fn load_saved() -> BTreeMap<String, Choice> {
 /// Every saved choice, keyed by lower-case emulator id.
 #[must_use]
 pub fn all() -> BTreeMap<String, Choice> {
+    #[cfg(test)]
+    if let Some(choices) = TEST_CHOICES.with(|choices| choices.borrow().clone()) {
+        return choices;
+    }
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -313,16 +317,25 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// A test's choices belong to its own thread: a choice one test sets (a gone
+// program, say, which now hides every copy) never reaches a test running
+// beside it, and no test reads the real choices file once it has set one.
+#[cfg(test)]
+thread_local! {
+    static TEST_CHOICES: std::cell::RefCell<Option<BTreeMap<String, Choice>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 pub(crate) fn set_in_memory_for_test(emulator_id: &str, choice: Option<Choice>) {
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let choices = cache.get_or_insert_with(BTreeMap::new);
-    match choice {
-        Some(choice) => choices.insert(key(emulator_id), choice),
-        None => choices.remove(&key(emulator_id)),
-    };
+    TEST_CHOICES.with(|choices| {
+        let mut choices = choices.borrow_mut();
+        let choices = choices.get_or_insert_with(BTreeMap::new);
+        match choice {
+            Some(choice) => choices.insert(key(emulator_id), choice),
+            None => choices.remove(&key(emulator_id)),
+        };
+    });
 }
 
 #[cfg(test)]
