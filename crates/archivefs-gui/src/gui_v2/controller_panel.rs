@@ -404,6 +404,23 @@ fn poll(state: &mut ControllerState) {
     }
 }
 
+/// The chip beside the headline, for both emulators: "Ready" once every
+/// button has a controller binding, whatever keyboard lines remain.
+fn chip_label(status: &PadStatus) -> &'static str {
+    match status.verdict {
+        PadVerdict::Controller => "Ready",
+        _ => "Needs setup",
+    }
+}
+
+/// The quiet second line when keyboard lines are still there beside the
+/// controller ones.
+fn keyboard_note(status: &PadStatus) -> Option<&'static str> {
+    status
+        .keyboard_kept
+        .then_some("Your keyboard buttons are kept too.")
+}
+
 fn headline(status: &PadStatus) -> (String, Chip) {
     let devices = |d: &[u32]| {
         d.iter()
@@ -540,15 +557,11 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     let (text, chip) = headline(&view.status);
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(text).strong());
-        page_kit::status_chip(
-            ui,
-            match view.status.verdict {
-                PadVerdict::Controller => "Already set up",
-                _ => "Needs setup",
-            },
-            chip,
-        );
+        page_kit::status_chip(ui, chip_label(&view.status), chip);
     });
+    if let Some(note) = keyboard_note(&view.status) {
+        ui.add(egui::Label::new(egui::RichText::new(note).small().weak()).wrap());
+    }
     overrides_note(ui, view);
     let missing = view.status.missing();
     if !missing.is_empty() && view.status.verdict == PadVerdict::Partial {
@@ -690,6 +703,19 @@ fn earlier_undo(target: Target) -> Vec<controller::Undoable> {
         .unwrap_or_default()
 }
 
+/// A short name for the copy an earlier change belongs to: its program's file
+/// name, else the settings folder's name.
+fn copy_name(earlier: &controller::Undoable) -> String {
+    let path = earlier
+        .program
+        .as_deref()
+        .or_else(|| earlier.ini.parent())
+        .unwrap_or(&earlier.ini);
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| earlier.ini.display().to_string())
+}
+
 /// One button per file with an earlier change, on a copy that is not the one
 /// shown.
 fn undo_earlier(
@@ -704,9 +730,16 @@ fn undo_earlier(
         if ui
             .add_enabled(
                 !state.working,
-                egui::Button::new(format!("Undo on the {} you used before", target.name())),
+                egui::Button::new(format!(
+                    "Undo on the {} you used before ({})",
+                    target.name(),
+                    copy_name(earlier)
+                )),
             )
-            .on_hover_text(earlier.ini.display().to_string())
+            .on_hover_text(format!(
+                "{}\nIf that settings file changed since EmuWiz's change, only the buttons EmuWiz set and nobody has touched since are taken back, and the others are listed.",
+                earlier.ini.display()
+            ))
             .clicked()
         {
             state.working = true;
@@ -1322,6 +1355,29 @@ mod tests {
             undone_text(Target::DuckStation, Some(exact)).unwrap(),
             "Undone: DuckStation's settings are exactly as they were."
         );
+    }
+
+    #[test]
+    fn ready_chip_and_keyboard_note_follow_the_buttons_for_both_emulators() {
+        let status = |verdict, keyboard_kept| PadStatus {
+            pad_type: None,
+            rows: Vec::new(),
+            verdict,
+            devices: vec![0],
+            keyboard_kept,
+        };
+        let both = status(PadVerdict::Controller, true);
+        assert_eq!(chip_label(&both), "Ready");
+        assert_eq!(
+            keyboard_note(&both),
+            Some("Your keyboard buttons are kept too.")
+        );
+        let clean = status(PadVerdict::Controller, false);
+        assert_eq!(chip_label(&clean), "Ready");
+        assert_eq!(keyboard_note(&clean), None);
+        let missing = status(PadVerdict::Partial, false);
+        assert_eq!(chip_label(&missing), "Needs setup");
+        assert_eq!(keyboard_note(&missing), None);
     }
 
     #[test]

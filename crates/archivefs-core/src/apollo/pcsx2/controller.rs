@@ -212,7 +212,8 @@ pub struct PadRow {
 pub enum PadVerdict {
     /// Pad 1 is off, or PCSX2 has no settings file yet.
     NotSetUp,
-    /// Every essential button is bound to a game controller.
+    /// Every essential button has a game-controller binding. Keyboard lines
+    /// may remain beside them ([`PadStatus::keyboard_kept`]).
     Controller,
     /// Every essential button is bound, all of them to the keyboard.
     Keyboard,
@@ -228,6 +229,8 @@ pub struct PadStatus {
     pub verdict: PadVerdict,
     /// Controller numbers the current bindings use (usually one).
     pub devices: Vec<u32>,
+    /// The verdict is `Controller` and keyboard lines are still there too.
+    pub keyboard_kept: bool,
 }
 
 impl PadStatus {
@@ -298,20 +301,28 @@ pub fn analyze_for(spec: &PadSpec, global: Option<&str>) -> Result<PadStatus, St
         .iter()
         .flat_map(|r| r.bindings.iter().map(|b| kind_of(b)))
         .collect();
+    let every_button_has_a_controller = essential.iter().all(|r| {
+        r.bindings
+            .iter()
+            .any(|b| kind_of(b) == BindingKind::Controller)
+    });
     let verdict = if off || kinds.is_empty() {
         PadVerdict::NotSetUp
-    } else if all_bound && kinds.iter().all(|k| *k == BindingKind::Controller) {
+    } else if all_bound && every_button_has_a_controller {
         PadVerdict::Controller
     } else if all_bound && kinds.iter().all(|k| *k == BindingKind::Keyboard) {
         PadVerdict::Keyboard
     } else {
         PadVerdict::Partial
     };
+    let keyboard_kept =
+        verdict == PadVerdict::Controller && kinds.iter().any(|k| *k == BindingKind::Keyboard);
     Ok(PadStatus {
         pad_type,
         rows,
         verdict,
         devices,
+        keyboard_kept,
     })
 }
 

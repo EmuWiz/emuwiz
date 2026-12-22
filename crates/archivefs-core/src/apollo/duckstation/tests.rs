@@ -296,3 +296,55 @@ fn a_games_folder_that_cannot_be_read_is_said_not_counted_as_none() {
     }
     assert!(found.couldnt_check);
 }
+
+#[test]
+fn a_controller_on_every_button_is_set_up_with_keyboard_lines_kept_for_duckstation() {
+    use crate::apollo::pcsx2::controller::{Mode, PadVerdict, analyze_for, plan_for};
+    let text = "[Pad1]\nType = AnalogController\nCross = Keyboard/X\n";
+    let plan = plan_for(&ANALOG, text, 0, Mode::FillMissing).unwrap();
+    assert!(!plan.is_empty());
+    let mut after = String::from(text);
+    for change in plan.iter() {
+        after = after.replacen(
+            "[Pad1]\n",
+            &format!("[Pad1]\n{} = {}\n", change.key, change.after),
+            1,
+        );
+    }
+    let s = analyze_for(&ANALOG, Some(&after)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(s.keyboard_kept);
+}
+
+/// If the settings file changed after Apply, Undo is not byte-exact: it takes
+/// back only the lines EmuWiz set that still hold what it wrote, and names
+/// every line it left alone, so the player sees the conflict.
+#[test]
+fn undo_after_the_file_changed_takes_back_only_untouched_lines_and_names_the_rest() {
+    let original = digital_keyboard();
+    let f = applied(&original, Mode::FillMissing);
+    let after = fs::read_to_string(&f.ini).unwrap();
+    // The player (or DuckStation) re-binds one button EmuWiz had set.
+    let edited: String = after
+        .lines()
+        .map(|l| {
+            if l.starts_with("Square = ") {
+                "Square = Keyboard/Q".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_ne!(edited, after);
+    fs::write(&f.ini, &edited).unwrap();
+    let r = undo_for(spec_for(&original), &f.stores, &f.ini, CLOSED)
+        .unwrap()
+        .unwrap();
+    assert!(!r.restored_exactly);
+    assert_eq!(r.left, vec!["Square".to_string()]);
+    let now = fs::read_to_string(&f.ini).unwrap();
+    assert!(now.contains("Square = Keyboard/Q"));
+    assert!(!now.contains("SDL-0/"));
+}

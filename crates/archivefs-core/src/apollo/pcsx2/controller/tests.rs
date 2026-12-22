@@ -929,3 +929,37 @@ fn a_failed_write_with_a_full_journal_keeps_the_oldest_record_and_its_backup() {
     assert!(oldest_backup.exists(), "the oldest backup must still exist");
     assert_eq!(fs::read_to_string(&ini).unwrap(), now);
 }
+
+/// A pad with a controller binding on every button is "set up" even when the
+/// keyboard lines are still there, and says the keyboard is kept; a button
+/// with no controller binding is not.
+#[test]
+fn a_controller_on_every_button_is_set_up_even_with_keyboard_lines_kept() {
+    let text = no_pad();
+    let f = fx(&text);
+    let filled = plan(&text, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &filled, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    let s = analyze(Some(&after)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(!s.keyboard_kept);
+    // A keyboard line beside the controller one changes the note, not the verdict.
+    let with_keyboard = after.replacen("[Pad1]\n", "[Pad1]\nCross = Keyboard/X\n", 1);
+    let s = analyze(Some(&with_keyboard)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(s.keyboard_kept);
+    // One button with only a keyboard line is not set up.
+    let one_missing: String = after
+        .lines()
+        .map(|l| {
+            if l.starts_with("Triangle = ") {
+                "Triangle = Keyboard/S".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let s = analyze(Some(&one_missing)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Partial);
+}
