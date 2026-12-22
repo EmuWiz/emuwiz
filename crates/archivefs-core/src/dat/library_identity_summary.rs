@@ -738,6 +738,11 @@ pub struct PersistedLibraryDatIdentity {
     /// Native hash-bound outer-file proof. Absent on historical snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_file: Option<crate::identity_source::hashing::FileFingerprint>,
+    /// Raw X68000 disks were compared with the catalogue's DIM images too
+    /// (see [`crate::dat::dim_contents`]). Absent on rows saved before that:
+    /// a "not in this catalogue" among those is read once more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_disks_as_dim: bool,
 }
 
 /// How one disc file recorded at audit time compares with the file now.
@@ -972,6 +977,7 @@ impl PersistedLibraryDatIdentity {
             disc_members: Vec::new(),
             disc_member_hashes: Vec::new(),
             audit_file: None,
+            raw_disks_as_dim: false,
         }
     }
 

@@ -253,6 +253,7 @@ pub fn project_dat_audit_for_library_identity(
             Vec::new()
         };
         persisted.disc_members = disc_members;
+        persisted.raw_disks_as_dim = super::dim_contents::is_x68000(outcome.platform.as_deref());
         persisted.audit_file = outcome
             .known_hashes
             .get(&entry.local_path)
@@ -304,7 +305,7 @@ const ANCILLARY_EXTENSIONS: &[&str] = &[
     "txt", "nfo", "diz", "md", "url", "jpg", "jpeg", "png", "gif", "pdf", "xml", "htm", "html",
 ];
 
-fn is_ancillary_name(name: &str) -> bool {
+pub(super) fn is_ancillary_name(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| {
         ANCILLARY_EXTENSIONS
             .iter()
@@ -376,11 +377,25 @@ fn project_archive_members_onto_parents(
         // machine's whole manifest was verified (a Complete set).
         let narrowed = narrow_named_arcade_archive(outcome, archive);
         let archive = narrowed.as_ref().unwrap_or(archive);
-        let Some(member) = parent_representative_member(outcome, archive) else {
+        // TOSEC lists every disk of an X68000 game as an entry of its own;
+        // the whole archive is judged, also when it is only partly there.
+        let judged = super::dim_contents::judge_archive(outcome, archive);
+        let Some(member) = judged
+            .as_ref()
+            .map(|(member, _)| *member)
+            .or_else(|| parent_representative_member(outcome, archive))
+        else {
             continue;
         };
-        let (Some(verdict), Some(hashes)) = (&member.verdict, &member.evidence.hashes) else {
+        let verdict = judged.as_ref().map(|(_, verdict)| verdict);
+        let (Some(verdict), Some(hashes)) =
+            (verdict.or(member.verdict.as_ref()), &member.evidence.hashes)
+        else {
             continue;
+        };
+        let matched_refs = match verdict {
+            AuditVerdict::Exact { .. } => member.matched_refs.as_slice(),
+            _ => &[],
         };
         let local_path = archive.archive_path.to_string_lossy().into_owned();
         let Some(outer) = outcome
@@ -412,28 +427,30 @@ fn project_archive_members_onto_parents(
         let summary = summarize_library_dat_identity(&LibraryDatIdentityQuery {
             outcome,
             verdict,
-            matched_refs: &member.matched_refs,
+            matched_refs,
             audited_hashes: &member_hashes,
             current_hashes: None,
         });
-        let DatVerificationState::VerifiedSingleMatch { algorithm } = &summary.verification_state
-        else {
-            continue;
+        let algorithm = match &summary.verification_state {
+            DatVerificationState::VerifiedSingleMatch { algorithm } => Some(algorithm.clone()),
+            _ if judged.is_some() => None,
+            _ => continue,
         };
         let mut identity = PersistedLibraryDatIdentity::from_summary(
             &summary,
-            &member.matched_refs,
+            matched_refs,
             &member_hashes,
             audited_at.to_string(),
             completeness,
         );
-        identity.archive_member = Some(ArchiveMemberProvenance {
+        identity.archive_member = algorithm.map(|algorithm| ArchiveMemberProvenance {
             member_name: member.evidence.member_name_display.clone(),
             member_index: member.evidence.index,
             archive_format: archive.format.clone(),
-            algorithm: algorithm.clone(),
+            algorithm,
         });
         identity.audited_hashes = outer;
+        identity.raw_disks_as_dim = super::dim_contents::is_x68000(outcome.platform.as_deref());
         identity.audit_file = outcome
             .known_hashes
             .get(&local_path)

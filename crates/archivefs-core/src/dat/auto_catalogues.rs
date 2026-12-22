@@ -574,7 +574,14 @@ pub fn run(
         }
         let owned = formats_cache
             .entry(platform)
-            .or_insert_with(|| owned_formats_of(platform))
+            .or_insert_with(|| {
+                let owned = owned_formats_of(platform);
+                if super::dim_contents::is_x68000(Some(platform)) {
+                    super::dim_contents::with_dim(owned)
+                } else {
+                    owned
+                }
+            })
             .clone();
         if owned.is_empty() {
             continue;

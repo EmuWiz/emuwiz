@@ -327,12 +327,13 @@ impl ReauditPlan {
         for group in &mut self.groups {
             let sha = catalogues
                 .get(&group.source_id)
-                .and_then(|catalogue| catalogue.sha256.as_deref());
+                .and_then(|catalogue| catalogue.sha256.as_deref())
+                .map(|sha| super::dim_contents::answer_digest(&group.platform, sha));
             let source_id = group.source_id.clone();
             group.items.retain(|item| {
                 match notes
                     .get(&(item.archive_id, source_id.clone()))
-                    .and_then(|note| prior_attempt(note, sha, &item.path, now_unix))
+                    .and_then(|note| prior_attempt(note, sha.as_deref(), &item.path, now_unix))
                 {
                     Some(PriorAttempt::Settled) => settled += 1,
                     Some(PriorAttempt::RetryLater) => later += 1,
@@ -807,6 +808,9 @@ pub fn plan_first_matching_in(
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
     let unlisted = db.saved_dat_unlisted_sources().map_err(|e| e.to_string())?;
+    let before_dim = db
+        .unlisted_before_raw_disks_as_dim()
+        .map_err(|e| e.to_string())?;
     // (game, catalogue): what a previous run that saved nothing found.
     let tried: HashMap<(i64, String), crate::database::DatRecheckAttempt> = db
         .dat_recheck_attempts()
@@ -908,9 +912,12 @@ pub fn plan_first_matching_in(
         // the re-check's job. But "not in this catalogue" from one of several
         // is no answer from the others (one may have been added since), so
         // that game is matched against the whole set; the set's own "listed
-        // in none" record below then stops it being read again.
+        // in none" record below then stops it being read again. The same for
+        // an X68000 "not in this catalogue" from before raw disks were
+        // compared with DIM images: read once more, then it is marked.
         if saved_here.is_some_and(|sources| {
-            sources.contains(&source_id)
+            (sources.contains(&source_id)
+                && !before_dim.contains(&(archive.id, source_id.clone(), catalogue_sha.clone())))
                 || pool.iter().any(|c| {
                     sources.contains(&c.source_id)
                         && !unlisted.contains(&(archive.id, c.source_id.clone()))
@@ -986,7 +993,12 @@ pub fn plan_first_matching_in(
         if let Some(prior) = tried
             .get(&(archive.id, source_id.clone()))
             .and_then(|note| {
-                prior_attempt(note, Some(&catalogue_sha), &archive.absolute_path, now_unix)
+                let digest = if pool.is_empty() {
+                    super::dim_contents::answer_digest(platform, &catalogue_sha)
+                } else {
+                    catalogue_sha.clone()
+                };
+                prior_attempt(note, Some(&digest), &archive.absolute_path, now_unix)
             })
         {
             first.retry.insert(archive.id);
@@ -1104,7 +1116,7 @@ fn catalogues_for(
                 source_id,
                 name,
                 sha256,
-                kinds: rom_kinds(&resolved),
+                kinds: rom_kinds(&resolved, platform),
             });
         }
         Err(CatalogueResolveError::NoCatalogueForPlatform { .. }) => {
@@ -1156,7 +1168,7 @@ fn catalogues_for(
             continue;
         }
         let rank = naming_rank(resolved.ecosystem, &name);
-        let kinds = rom_kinds(&resolved);
+        let kinds = rom_kinds(&resolved, platform);
         pool.push(PoolCatalogue {
             source_id,
             display_name: name,
@@ -1679,6 +1691,8 @@ enum Seen {
     Probable(Option<String>),
     /// Several entries fit, or the evidence conflicts.
     Ambiguous,
+    /// Some of the game's disks match, and which; not the whole game.
+    Partly(String),
     /// A definitive "not in this catalogue", with its proof.
     NoMatch(Box<PersistedLibraryDatIdentity>),
     /// The catalogue was usable and the game was read, or its format is not
@@ -1694,6 +1708,11 @@ impl Seen {
         match identity.verification_state {
             DatVerificationState::VerifiedSingleMatch { .. } => Self::Verified(Box::new(identity)),
             DatVerificationState::Probable => Self::Probable(name),
+            DatVerificationState::Conflicting { detail }
+                if detail.starts_with(super::dim_contents::PARTLY) =>
+            {
+                Self::Partly(detail)
+            }
             DatVerificationState::AmbiguousMultipleCandidates { .. }
             | DatVerificationState::Conflicting { .. } => Self::Ambiguous,
             DatVerificationState::NoMatch => Self::NoMatch(Box::new(identity)),
@@ -1765,6 +1784,7 @@ fn reason_is_definitive(reason: &str) -> bool {
     ]
     .contains(&reason)
         || reason.starts_with(CATALOGUES_DISAGREE)
+        || reason.starts_with(super::dim_contents::PARTLY)
         || reason.ends_with(LISTED_MORE_THAN_ONCE)
         || (reason.starts_with("Not settled by ")
             && reason.ends_with(&format!(": {NO_USABLE_EVIDENCE}")))
@@ -1823,8 +1843,8 @@ enum Settled {
 }
 
 /// The lower-case extensions of the entries a catalogue lists.
-fn rom_kinds(resolved: &ResolvedCatalogue) -> BTreeSet<String> {
-    resolved
+fn rom_kinds(resolved: &ResolvedCatalogue, platform: &str) -> BTreeSet<String> {
+    let kinds = resolved
         .parsed
         .games
         .iter()
@@ -1834,7 +1854,12 @@ fn rom_kinds(resolved: &ResolvedCatalogue) -> BTreeSet<String> {
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
         })
-        .collect()
+        .collect();
+    if super::dim_contents::is_x68000(Some(platform)) {
+        super::dim_contents::with_raw_disks(kinds)
+    } else {
+        kinds
+    }
 }
 
 /// File kinds that hold a whole installed game or a set of disks and that no
@@ -2071,6 +2096,14 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         }
         return Settled::Match(verified);
     }
+    // One list has the whole game when it verified above; otherwise the
+    // first list with a part of it says what is missing.
+    if let Some(detail) = seen.iter().find_map(|s| match s {
+        Seen::Partly(detail) => Some(detail),
+        _ => None,
+    }) {
+        return Settled::Ambiguous(detail.clone());
+    }
     // No catalogue matched. A definitive "listed in none" needs at least one
     // proof-bearing negative, and every negative must be about the same
     // content read from the same file object.
@@ -2175,7 +2208,7 @@ fn same_result(
 /// verified or ambiguous (#501).
 fn seen_for_finding(identity: PersistedLibraryDatIdentity, member_hit: bool) -> Seen {
     match Seen::of(identity) {
-        seen @ (Seen::Verified(_) | Seen::Ambiguous) => seen,
+        seen @ (Seen::Verified(_) | Seen::Ambiguous | Seen::Partly(_)) => seen,
         _ if member_hit => Seen::Ambiguous,
         seen => seen,
     }
@@ -2817,12 +2850,16 @@ fn run_locked(
                     .chain(&outcome.settled_notes)
                     .cloned()
                     .collect();
+                // (A set's own digest already says how it was compared.)
+                let digest = outcome.catalogue_sha256.as_deref().map(|sha| {
+                    if group.pool.is_empty() {
+                        super::dim_contents::answer_digest(&group.platform, sha)
+                    } else {
+                        sha.to_string()
+                    }
+                });
                 let recorded = Database::open_existing(database_path).and_then(|mut db| {
-                    db.record_dat_recheck_attempts(
-                        &group.source_id,
-                        outcome.catalogue_sha256.as_deref(),
-                        &all,
-                    )
+                    db.record_dat_recheck_attempts(&group.source_id, digest.as_deref(), &all)
                 });
                 if let Err(error) = recorded {
                     report.warnings.push(format!(
