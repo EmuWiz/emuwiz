@@ -7233,6 +7233,33 @@ fn flycast_blocker<'a>(
     None
 }
 
+/// The planner's own words when a profile cannot be bound and it keeps no
+/// reason (see `launch/planning.rs`); any other blocker is more specific.
+const PLANNER_GENERIC_NOT_ELIGIBLE: &str = "the discovered profile is not eligible";
+
+/// The sentence for a chosen PCSX2 copy whose BIOS EmuWiz cannot verify.
+pub(crate) const PS2_BIOS_UNCONFIRMED: &str = "EmuWiz can't confirm your PS2 BIOS yet. Add your PS2 BIOS file, or get the PS2 BIOS catalogue, in PCSX2's setup.";
+
+/// The candidates Play would choose from: the remembered choice if there is
+/// one, else the only eligible one, else all of them.
+fn chosen_candidates(plan: &LaunchPlan) -> Vec<&LaunchCandidate> {
+    let with = |preference| {
+        plan.candidates
+            .iter()
+            .filter(|candidate| candidate.preference == preference)
+            .collect::<Vec<_>>()
+    };
+    let remembered = with(CandidatePreference::Remembered);
+    if !remembered.is_empty() {
+        return remembered;
+    }
+    let sole = with(CandidatePreference::SoleEligible);
+    if !sole.is_empty() {
+        return sole;
+    }
+    plan.candidates.iter().collect()
+}
+
 /// The generic reason when nothing more specific explains a missing route.
 pub(crate) const NO_SAFE_CANDIDATE_DETAIL: &str = "No safe emulator launch candidate is available.";
 
@@ -7400,12 +7427,45 @@ fn gamer_blocker_for_plan(
         }
     }
 
-    if let Some(candidate) = plan
-        .candidates
+    // The reason belongs to the copy Play would use: the player's chosen one
+    // (or the only eligible one), never to another copy of the same emulator
+    // that was not chosen.
+    let chosen = chosen_candidates(plan);
+    // A chosen PCSX2 copy with nothing blocking it that still has no launch
+    // request: its BIOS is there but EmuWiz cannot confirm it.
+    if chosen.iter().any(|candidate| {
+        candidate.blockers.is_empty()
+            && matches!(
+                candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "pcsx2",
+                    ..
+                }
+            )
+            && candidate.firmware == archivefs_core::launch::FirmwareReadiness::PresentUnverified
+    }) {
+        return GamerBlocker::for_emulator(
+            GamerBlockerKind::EmulatorSetupIncomplete,
+            "PCSX2",
+            PS2_BIOS_UNCONFIRMED,
+        );
+    }
+    if let Some(candidate) = chosen
         .iter()
         .find(|candidate| !candidate.blockers.is_empty())
+        .copied()
+        .or_else(|| {
+            plan.candidates
+                .iter()
+                .find(|candidate| !candidate.blockers.is_empty())
+        })
     {
-        let blocker = candidate.blockers.first().expect("non-empty blockers");
+        // A specific reason beats the planner's generic "not eligible".
+        let blocker = candidate
+            .blockers
+            .iter()
+            .find(|blocker| blocker.detail != PLANNER_GENERIC_NOT_ELIGIBLE)
+            .unwrap_or_else(|| candidate.blockers.first().expect("non-empty blockers"));
         let emulator = candidate_emulator_name(candidate);
         if matches!(
             blocker.kind,
@@ -9034,6 +9094,8 @@ fn detail_label(ui: &mut egui::Ui, label: &str, value: &str) {
     });
 }
 
+#[cfg(test)]
+mod chosen_copy_reason_tests;
 #[cfg(test)]
 mod mame_start_tests;
 #[cfg(test)]
