@@ -3329,6 +3329,23 @@ impl RetroArchLaunchState {
     }
 }
 
+impl RetroArchLaunchState {
+    /// The launch that just ended, ended by crashing (a fault signal, or the
+    /// exit code a sandbox gives for one), in words. A normal close, a plain
+    /// failing exit code and the player or EmuWiz stopping it are not.
+    pub(crate) fn crash_words(&self) -> Option<String> {
+        let report = match self.tracked.as_ref().map(|(_, stage)| stage) {
+            Some(RetroArchLaunchStage::Exited { process, .. }) => process.exit_report(),
+            Some(RetroArchLaunchStage::ExitedCheats { session, .. }) => {
+                session.process().and_then(|process| process.exit_report())
+            }
+            _ => None,
+        }?;
+        let status = report.status.as_ref().ok()?;
+        archivefs_core::launch::process_spawn::crash_words(status)
+    }
+}
+
 #[cfg(test)]
 impl RetroArchLaunchState {
     /// Hands each ended run to `recorder` instead of recording nothing.
