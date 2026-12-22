@@ -453,3 +453,31 @@ fn the_flatpak_settings_folder_never_answers_with_xemu_kvm_or_its_drive() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn a_listed_copy_is_answered_plainly_while_the_kept_choice_is_missing() {
+    let _guard = test_guard();
+    let machine = machine(false);
+    let native = profile_id(&machine, Pcsx2InstallationType::Native);
+    set_in_memory_for_test(
+        "PCSX2",
+        Some(Choice::Path {
+            path: PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt"),
+        }),
+    );
+    crate::installation_keep::set_for_test(Some(Ok(["pcsx2".to_string()].into())));
+    let for_play = pcsx2(&native, &machine.roots);
+    let listed = super::as_listing(|| pcsx2(&native, &machine.roots));
+    crate::installation_keep::set_for_test(None);
+    set_in_memory_for_test("PCSX2", None);
+    // Play: the kept choice is missing, so nothing else starts by itself.
+    assert!(
+        matches!(for_play, PlayInstallation::Gone { .. }),
+        "{for_play:?}"
+    );
+    // The same copy, listed (to move saves, say): just the facts.
+    let facts = exact(listed);
+    assert_eq!(facts.program, machine.native);
+    assert!(facts.notes.is_empty());
+    assert!(!facts.confirm_before_start);
+}

@@ -47,11 +47,7 @@ pub fn save_at(file: &Path, kept: &BTreeSet<String>) -> std::io::Result<()> {
 /// `Err`: callers must then not switch, exactly as if it were kept.
 pub fn is_kept(emulator_id: &str) -> Result<bool, UnreadableKeep> {
     #[cfg(test)]
-    if let Some(kept) = TEST_KEPT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-    {
+    if let Some(kept) = TEST_KEPT.with(|kept| kept.borrow().clone()) {
         return kept.map(|kept| kept.contains(&emulator_id.to_ascii_lowercase()));
     }
     let Ok(file) = crate::app_dirs::config_path(FILE_NAME) else {
@@ -76,16 +72,17 @@ pub fn set_kept(emulator_id: &str, keep: bool) -> Result<(), UnreadableKeep> {
     save_at(&file, &kept).map_err(|_| UnreadableKeep { file })
 }
 
-/// Tests set the keep list here instead of the real config folder.
+/// Tests set the keep list here instead of the real config folder, for
+/// their own thread only.
 #[cfg(test)]
-pub(crate) static TEST_KEPT: std::sync::Mutex<Option<Result<BTreeSet<String>, UnreadableKeep>>> =
-    std::sync::Mutex::new(None);
+thread_local! {
+    static TEST_KEPT: std::cell::RefCell<Option<Result<BTreeSet<String>, UnreadableKeep>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 pub(crate) fn set_for_test(kept: Option<Result<BTreeSet<String>, UnreadableKeep>>) {
-    *TEST_KEPT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = kept;
+    TEST_KEPT.with(|slot| *slot.borrow_mut() = kept);
 }
 
 #[cfg(test)]

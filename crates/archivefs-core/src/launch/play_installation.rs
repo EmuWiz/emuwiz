@@ -166,6 +166,32 @@ fn xemu_roots() -> Result<XemuProfileDiscoveryRoots, String> {
 /// copy that is not the one Play starts.
 #[must_use]
 pub fn installation_by_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
+    as_listing(|| answer_for_profile(emulator, profile_id))
+}
+
+thread_local! {
+    static LISTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` as an answer about one listed copy, not about the copy Play
+/// starts: the saved-choice rules (a missing-choice note, asking first, a
+/// kept choice) do not apply to it.
+fn as_listing<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LISTING.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(LISTING.with(|flag| flag.replace(true)));
+    work()
+}
+
+fn listing_now() -> bool {
+    LISTING.with(std::cell::Cell::get)
+}
+
+fn answer_for_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
     match emulator.to_ascii_lowercase().as_str() {
         "pcsx2" => match pcsx2_roots() {
             Ok(roots) => pcsx2(profile_id, &roots),
@@ -191,7 +217,13 @@ pub fn installations_of(emulator: &str) -> Vec<(String, PlayInstallation)> {
         "pcsx2" => pcsx2_roots()
             .ok()
             .and_then(|roots| discover_pcsx2_profiles(&roots).ok())
-            .map(|discovery| discovery.profiles.into_iter().map(|p| p.profile_id).collect())
+            .map(|discovery| {
+                discovery
+                    .profiles
+                    .into_iter()
+                    .map(|p| p.profile_id)
+                    .collect()
+            })
             .unwrap_or_default(),
         "xemu" => xemu_roots()
             .map(|roots| {
@@ -262,6 +294,9 @@ fn saved_choice_note(
     program: &std::path::Path,
     launch: &LaunchInstallation,
 ) -> Vec<PlayNote> {
+    if listing_now() {
+        return Vec::new();
+    }
     let Some(saved) = emulator_install_choice::get(choice_key) else {
         return Vec::new();
     };
@@ -318,6 +353,9 @@ fn display_name(
 /// starting another copy, and never offers one at all for a kept choice (or
 /// when the keep list cannot be read) - the player chooses again instead.
 fn finish(mut facts: PlayInstallationFacts) -> PlayInstallation {
+    if listing_now() {
+        return PlayInstallation::Exact(facts);
+    }
     let Some(saved) = facts.notes.iter().find_map(|note| match note {
         PlayNote::SavedChoiceMissing { saved } => Some(saved.clone()),
     }) else {
