@@ -374,6 +374,9 @@ impl ArchiveMemberSource for LhaArchiveSource {
     }
 }
 
+/// One member's bytes, or why they could not be read.
+pub type MemberBytes = Result<Vec<u8>, LhaError>;
+
 /// One archive member's name and declared logical size - enough for a
 /// caller (e.g. WHDLoad archive-member inspection) to decide which member(s)
 /// to bounded-read, without exposing the crate-private [`LhaMember`]
@@ -436,7 +439,7 @@ impl LhaArchiveSource {
         paths: &[&str],
         max_bytes: u64,
         cancel: &AtomicBool,
-        each: &mut dyn FnMut(&str, Result<Vec<u8>, LhaError>) -> Result<(), E>,
+        each: &mut dyn FnMut(&str, MemberBytes) -> Result<(), E>,
     ) -> Result<(), E> {
         let by_path: BTreeMap<&str, usize> = self
             .members
@@ -1538,9 +1541,11 @@ mod tests {
 
     // ---- one pass for many members ----
 
+    type NamedBytes = Vec<(String, Vec<u8>)>;
+
     /// Every file in the archive with its own content, a few of them empty,
     /// and with things between them that are never read.
-    fn package(files: usize) -> (Vec<(String, Vec<u8>)>, Vec<Entry>) {
+    fn package(files: usize) -> (NamedBytes, Vec<Entry>) {
         let mut contents = Vec::new();
         let mut entries = Vec::new();
         for n in 0..files {
