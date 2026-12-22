@@ -43,6 +43,19 @@ pub const START_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
 
 /// The title id in a `PARAM.SFO` file's bytes.
 pub fn title_id_from_sfo(bytes: &[u8]) -> Option<String> {
+    sfo_text(bytes, b"TITLE_ID", |t| {
+        !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// The game's version (`01.00`) in a `PARAM.SFO` file's bytes.
+pub fn app_version_from_sfo(bytes: &[u8]) -> Option<String> {
+    sfo_text(bytes, b"APP_VER", |t| {
+        !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    })
+}
+
+fn sfo_text(bytes: &[u8], wanted: &[u8], plain: impl Fn(&str) -> bool) -> Option<String> {
     let word = |at: usize| -> Option<usize> {
         Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
     };
@@ -55,20 +68,22 @@ pub fn title_id_from_sfo(bytes: &[u8]) -> Option<String> {
         let key_at =
             keys + u16::from_le_bytes(bytes.get(entry..entry + 2)?.try_into().ok()?) as usize;
         let key = bytes.get(key_at..)?.split(|b| *b == 0).next()?;
-        if key == b"TITLE_ID" {
+        if key == wanted {
             let at = data + word(entry + 12)?;
             let value = bytes.get(at..at + 16)?.split(|b| *b == 0).next()?;
             let text = std::str::from_utf8(value).ok()?;
-            return (!text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric()))
-                .then(|| text.to_string());
+            return plain(text).then(|| text.to_string());
         }
     }
     None
 }
 
-/// The title id of the game `content` (its program, or a folder holding
-/// it): read from the `PARAM.SFO` beside it, within a small size.
-pub fn title_id_of(content: &Path) -> Option<String> {
+/// The version of the game `content` (its `PARAM.SFO`).
+pub fn app_version_of(content: &Path) -> Option<String> {
+    param_sfo_of(content).and_then(|bytes| app_version_from_sfo(&bytes))
+}
+
+fn param_sfo_of(content: &Path) -> Option<Vec<u8>> {
     let mut candidates = Vec::new();
     let mut at = Some(content);
     for _ in 0..4 {
@@ -82,25 +97,13 @@ pub fn title_id_of(content: &Path) -> Option<String> {
         (meta.is_file() && meta.len() <= 64 * 1024)
             .then(|| std::fs::read(&file).ok())
             .flatten()
-            .and_then(|bytes| title_id_from_sfo(&bytes))
     })
 }
 
-/// The game's program file: `content` itself, or the `EBOOT.BIN` a game
-/// folder holds. Saved cheats are kept under this file's own checksum, so
-/// they belong to this version of the game.
-pub fn program_of(content: &Path) -> Option<PathBuf> {
-    let meta = std::fs::symlink_metadata(content).ok()?;
-    if meta.is_file() {
-        return Some(content.to_path_buf());
-    }
-    if !meta.is_dir() {
-        return None;
-    }
-    ["PS3_GAME/USRDIR/EBOOT.BIN", "USRDIR/EBOOT.BIN"]
-        .iter()
-        .map(|leaf| content.join(leaf))
-        .find(|file| std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()))
+/// The title id of the game `content` (its program, or a folder holding
+/// it): read from the `PARAM.SFO` beside it, within a small size.
+pub fn title_id_of(content: &Path) -> Option<String> {
+    param_sfo_of(content).and_then(|bytes| title_id_from_sfo(&bytes))
 }
 
 /// What a look at the player's RPCS3 found for one game (read only).
@@ -229,6 +232,8 @@ pub fn start_for_player(
         output,
     );
     let has_saves = emulator.save_choices().contains(&SaveChoice::PlayersCopies);
+    let mut emulator = emulator;
+    emulator.keep_config = Some(config.clone());
     let mut waits = Waits::default();
     waits.connect = START_WAIT;
     StandaloneRun::start(

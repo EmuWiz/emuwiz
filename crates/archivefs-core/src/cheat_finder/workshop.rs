@@ -102,6 +102,9 @@ pub struct Workshop {
     /// Whether the last change at a place was a set or a freeze (what
     /// `save` keeps).
     last_kind: BTreeMap<u32, &'static str>,
+    /// PlayStation 3: saved cheats whose place is in the program's data, so
+    /// that they can be kept for the next start (`address -> width, value`).
+    keep_for_restart: BTreeMap<u32, (u8, u32)>,
     /// W3: for each place last frozen, how many times the game changed it
     /// and the freeze put it back (kept after Unfreeze). A freeze can be
     /// confirmed only once this is above zero.
@@ -849,6 +852,7 @@ impl Workshop {
             frozen: BTreeMap::new(),
             last_tick: None,
             last_kind: BTreeMap::new(),
+            keep_for_restart: BTreeMap::new(),
             put_back: BTreeMap::new(),
             state: None,
             live: None,
@@ -2308,10 +2312,28 @@ values again, close this session and start a new one. {kept}"
         };
         let added = store.add(&key, cheat);
         self.show_added();
+        // PlayStation 3: say, at once and before anything else is tried,
+        // whether this cheat can be kept for the next start.
+        let keep_line = if self.profile_id == super::profiles::RPCS3_PROFILE_ID {
+            use crate::patch_manager::rpcs3_keep::{KeepClass, keep_class, keep_notice};
+            let width = match &value {
+                Value::U8(_) => 1u8,
+                Value::U16 { .. } => 2,
+                Value::U32 { .. } => 4,
+            };
+            let class = keep_class(address, width);
+            if added.is_ok() && class == KeepClass::AfterRestart {
+                self.keep_for_restart
+                    .insert(address, (width, number(&value)));
+            }
+            format!(" {}", keep_notice(class))
+        } else {
+            String::new()
+        };
         match added {
             Ok(()) => ok(
                 format!(
-                    "Saved \"{}\" ({label}; {seen_words}). It is never applied by itself.",
+                    "Saved \"{}\" ({label}; {seen_words}). It is never applied by itself.{keep_line}",
                     name.as_str(),
                 ),
                 json!({"event": "save", "saved": true, "name": name.as_str(),
@@ -2319,6 +2341,15 @@ values again, close this session and start a new one. {kept}"
             ),
             Err(why) => refused("save", &why),
         }
+    }
+
+    /// Saved cheats that can be kept for the next start, when the session
+    /// closes: `(address, width in bytes, value)`.
+    pub fn keeps_for_next_start(&self) -> Vec<(u32, u8, u32)> {
+        self.keep_for_restart
+            .iter()
+            .map(|(address, (width, value))| (*address, *width, *value))
+            .collect()
     }
 
     fn saved(&mut self) -> Result<Reply, String> {
@@ -3795,6 +3826,7 @@ mod tests {
             frozen: BTreeMap::new(),
             last_tick: None,
             last_kind: BTreeMap::new(),
+            keep_for_restart: BTreeMap::new(),
             put_back: BTreeMap::new(),
             state: None,
             live: None,
