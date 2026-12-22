@@ -127,7 +127,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, ExportStopped> {
 /// Moves `from` to `to` only if `to` is free (`RENAME_NOREPLACE`, which
 /// FAT32 and exFAT support too). A filesystem that cannot promise that is
 /// refused rather than risking an overwrite.
-fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = |path: &Path| {
         std::ffi::CString::new(path.as_os_str().as_bytes())

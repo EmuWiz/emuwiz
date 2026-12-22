@@ -658,6 +658,44 @@ fn a_cheat_launch_runs_through_the_state_machine_and_reports_honestly() {
 }
 
 #[test]
+fn game_details_shows_where_a_kept_folder_is_for_this_game_only() {
+    use archivefs_core::launch::cheat_runtime::{KEPT_FOLDER_NOTE_START, kept_folder_note};
+    let world = World::new("Genesis Plus GX");
+    let mut state = state_for(&world, world.choice(CHT, &["Infinite Lives"]));
+    state.start_with_cheats(world.request.clone());
+    run_state(&mut state);
+    let content = world.request.selected_content_path.clone();
+    let kept_notes = |state: &mut RetroArchLaunchState, content: &Path| {
+        state
+            .cheat_notes_for_content(content)
+            .into_iter()
+            .filter(|note| note.text.starts_with(KEPT_FOLDER_NOTE_START))
+            .collect::<Vec<_>>()
+    };
+    // Nothing was kept: no note.
+    assert!(kept_notes(&mut state, &content).is_empty());
+
+    // The ended session kept a folder: its note, with the path, for this game.
+    let kept = world.root.join("kept-cheats-example-system");
+    match state.tracked.as_mut() {
+        Some((_, super::RetroArchLaunchStage::ExitedCheats { session, .. })) => {
+            session.note(kept_folder_note(&kept));
+        }
+        _ => panic!("expected an exited cheat launch"),
+    }
+    let notes = kept_notes(&mut state, &content);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].attention);
+    assert!(
+        notes[0].text.contains(&kept.display().to_string()),
+        "{}",
+        notes[0].text
+    );
+    // Never for another game.
+    assert!(kept_notes(&mut state, &world.root.join("another-game.md")).is_empty());
+}
+
+#[test]
 fn a_cheat_launch_through_a_launcher_is_refused_and_keeps_normal_cleanup() {
     // The fixture RetroArch is a small program that execs a shell, so what is
     // running is not the launched file and Stop must not touch it.

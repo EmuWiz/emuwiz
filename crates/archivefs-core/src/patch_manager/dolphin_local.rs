@@ -1978,7 +1978,7 @@ pub fn discover_dolphin_local_profiles(
             }),
     );
     for image in dolphin_known_appimages(roots) {
-        let (configuration_root, data_root) = appimage_user_root(&image.path).map_or_else(
+        let (configuration_root, data_root) = appimage_user_root(&image).map_or_else(
             || {
                 (
                     roots.xdg_config_home.join("dolphin-emu"),
@@ -2181,11 +2181,7 @@ fn discover_dolphin_local_executables(
     roots: &DolphinLocalDiscoveryRoots,
 ) -> Vec<DolphinExecutable> {
     let mut paths = roots.explicit_executables.clone();
-    paths.extend(
-        dolphin_known_appimages(roots)
-            .into_iter()
-            .map(|image| image.path),
-    );
+    paths.extend(dolphin_known_appimages(roots));
     if let Some(directory) = &roots.appimage_directory {
         paths.extend([
             directory.join("Dolphin.AppImage"),
@@ -2245,18 +2241,34 @@ fn appimage_user_root(image: &Path) -> Option<PathBuf> {
         .find(|root| root.join("Config/Dolphin.ini").is_file())
 }
 
-fn dolphin_known_appimages(
-    roots: &DolphinLocalDiscoveryRoots,
-) -> Vec<crate::launch::installation_known::FoundAppImage> {
+/// The Dolphin AppImages found where EmuWiz looks, and the AppImage chosen
+/// in Emulator Setup wherever it is: a chosen AppImage keeps the AppImage
+/// type and its own `User/` folder, like one found in `~/Applications`.
+fn dolphin_known_appimages(roots: &DolphinLocalDiscoveryRoots) -> Vec<PathBuf> {
     let known = known_install_roots(
         &roots.home,
         &roots.xdg_data_home,
         roots.path_override.as_deref(),
     );
-    crate::launch::installation_known::discover_appimages(
+    let mut images: Vec<PathBuf> = crate::launch::installation_known::discover_appimages(
         &crate::launch::installation_known::DOLPHIN,
         &known,
     )
+    .into_iter()
+    .map(|image| image.path)
+    .collect();
+    images.extend(
+        crate::emulator_install_choice::chosen_programs("Dolphin")
+            .into_iter()
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("appimage"))
+                    && is_regular_file_local(path)
+            }),
+    );
+    images.sort();
+    images.dedup();
+    images
 }
 
 fn known_install_roots(
@@ -4289,6 +4301,71 @@ mod tests {
             DolphinUserDirectoryMode::ExplicitRoot(user_root)
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A Dolphin AppImage with its own `User/` folder (and `portable.txt`)
+    /// chosen in Emulator Setup, in `~/Applications` or in a folder of its
+    /// own, with the Flatpak and an ordinary `~/.config/dolphin-emu` also
+    /// present: Play binds it with the `User/` folder beside it, never the
+    /// ordinary folders or the Flatpak's.
+    #[test]
+    fn a_chosen_dolphin_appimage_keeps_the_user_folder_beside_it() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        for (label, folder) in [
+            ("chosen-portable-known", "home/Applications/Dolphin"),
+            ("chosen-portable-unusual", "games/gamecube/Dolphin"),
+        ] {
+            let root = fixture(label);
+            let mut roots = local_roots(&root);
+            roots.follow_choice = true;
+            let bin = root.join("bin");
+            make_executable(&bin.join("flatpak"));
+            roots.path_override = Some(vec![bin]);
+            make_local_profile(
+                &roots.xdg_config_home.join("dolphin-emu"),
+                &roots.xdg_data_home.join("dolphin-emu"),
+            );
+            let app_id = crate::launch::installation_known::DOLPHIN.flatpak_ids[0];
+            let deployment = roots
+                .xdg_data_home
+                .join("flatpak/app")
+                .join(app_id)
+                .join("current/active/metadata");
+            fs::create_dir_all(deployment.parent().unwrap()).unwrap();
+            fs::write(&deployment, b"[Application]\n").unwrap();
+            let flatpak_home = roots.home.join(".var/app").join(app_id);
+            make_local_profile(
+                &flatpak_home.join("config/dolphin-emu"),
+                &flatpak_home.join("data/dolphin-emu"),
+            );
+            let image = root.join(folder).join("Dolphin.AppImage");
+            make_executable(&image);
+            fs::write(image.parent().unwrap().join("portable.txt"), b"").unwrap();
+            let user_root = image.parent().unwrap().join("User");
+            fs::create_dir_all(user_root.join("Config")).unwrap();
+            fs::write(user_root.join("Config/Dolphin.ini"), b"[Core]\n").unwrap();
+            set_in_memory_for_test(
+                "Dolphin",
+                Some(Choice::Path {
+                    path: image.clone(),
+                }),
+            );
+            let bound: Vec<(PathBuf, DolphinUserDirectoryMode)> =
+                discover_dolphin_local_profiles(&roots)
+                    .profiles
+                    .iter()
+                    .flat_map(|profile| resolve_dolphin_each_copy(profile, &roots))
+                    .map(|binding| (binding.executable, binding.user_directory_mode))
+                    .collect();
+            set_in_memory_for_test("Dolphin", None);
+            assert_eq!(
+                bound,
+                vec![(image, DolphinUserDirectoryMode::ExplicitRoot(user_root))],
+                "{label}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// Only the Dolphin chosen in Emulator Setup starts. The owner's shape:
