@@ -165,6 +165,27 @@ fn one_settings_folder_two_programs_and_none_chosen_asks_which() {
     assert_eq!(answer, PlayCopy::ChooseOne { copies: 2 });
 }
 
+/// Writers that plan from a profile picked on their own page (PCSX2 and
+/// PPSSPP cheats) write only when that profile's folder is Play's.
+#[test]
+fn a_picked_profile_is_written_only_when_it_is_the_copy_play_uses() {
+    let play = exact(native("/n/PCSX2", "/n/pcsx2-qt"));
+    assert_eq!(
+        writes_into_play_copy("PCSX2", Path::new("/n/PCSX2"), &play),
+        Ok(())
+    );
+    let refused = writes_into_play_copy("PCSX2", Path::new("/f/PCSX2"), &play).unwrap_err();
+    assert!(refused.contains("/n/PCSX2"), "{refused}");
+    assert!(refused.contains("nothing was changed"), "{refused}");
+    let undecided: PlayCopy<PathBuf> = PlayCopy::ChooseOne { copies: 2 };
+    assert_eq!(
+        writes_into_play_copy("PCSX2", Path::new("/n/PCSX2"), &undecided).err(),
+        undecided.sentence("PCSX2")
+    );
+    let none: PlayCopy<PathBuf> = PlayCopy::NotFound;
+    assert!(writes_into_play_copy("PCSX2", Path::new("/n/PCSX2"), &none).is_err());
+}
+
 #[test]
 fn a_write_is_refused_when_the_copy_play_uses_changed_since_the_plan() {
     let same = exact(native("/home/a/.config/emu", "/usr/bin/emu"));

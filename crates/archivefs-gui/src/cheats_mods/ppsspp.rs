@@ -167,6 +167,22 @@ impl State {
         })
     }
 }
+/// Which PPSSPP Play uses, asked on the install worker.
+#[cfg(not(test))]
+fn ppsspp_play_copy_for_cheats()
+-> Option<crate::emulator_setup::play_copy::PlayCopy<pm::PpssppProfile>> {
+    Some(crate::emulator_setup::play_copy::ppsspp_play_copy_now(
+        &crate::emulator_setup_overrides::EmulatorPathOverrides::load(),
+    ))
+}
+
+/// Tests have no config isolation, so Play's own lookup is never asked.
+#[cfg(test)]
+fn ppsspp_play_copy_for_cheats()
+-> Option<crate::emulator_setup::play_copy::PlayCopy<pm::PpssppProfile>> {
+    None
+}
+
 fn history_roots() -> Checked<(PathBuf, PathBuf)> {
     super::duckstation_environment::shared_history_roots()
         .ok_or("Shared History roots unavailable".into())
@@ -376,6 +392,15 @@ pub(crate) fn show(
             state.confirmed = false;
             let env = environment.clone().unwrap();
             state.start(ui.ctx(), true, move || {
+                // Right before writing: the cheats go only into the PPSSPP
+                // Play uses.
+                if let Some(now) = ppsspp_play_copy_for_cheats() {
+                    crate::emulator_setup::play_copy::writes_into_play_copy(
+                        "PPSSPP",
+                        &env.roots.xdg_config_home.join("ppsspp"),
+                        &now,
+                    )?;
+                }
                 let (history_root, backup_root) = history_roots()?;
                 let result = install::apply(
                     &env,
