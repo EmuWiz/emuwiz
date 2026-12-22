@@ -1344,7 +1344,7 @@ fn emulator_for(candidate: &LaunchCandidate) -> Option<EmulatorSummary> {
     }
 }
 
-fn human_emulator_name(adapter_id: &str) -> String {
+pub(crate) fn human_emulator_name(adapter_id: &str) -> String {
     match adapter_id {
         "duckstation" => "DuckStation",
         "pcsx2" => "PCSX2",
@@ -1354,6 +1354,7 @@ fn human_emulator_name(adapter_id: &str) -> String {
         "dolphin" => "Dolphin",
         "mame" => "MAME",
         "amiberry" => "Amiberry",
+        "amiberry_cd" => "Amiberry (CD)",
         "fsuae" => "FS-UAE",
         "freej2me" => "FreeJ2ME-Plus",
         "pumpkinos" => "PumpkinOS",
@@ -1947,7 +1948,8 @@ pub(crate) fn show_compact(
         };
         crate::ui::components::status_badge(ui, view.badge, tone);
         if view.spinner {
-            ui.spinner();
+            // A whole-file check can keep this up for minutes.
+            super::busy_symbol::show(ui);
         }
     });
     let mut reason = egui::text::LayoutJob::single_section(

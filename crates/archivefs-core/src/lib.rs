@@ -218,6 +218,8 @@ pub mod uef_tape;
 pub mod verified_game_fixture;
 pub mod vmu_live;
 pub mod whdload_options;
+/// Mr Wizzy's "Which emulator?" wording.
+pub mod wizzy_emulator;
 /// Mr Wizzy's "Where are my saves?" wording.
 pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
@@ -5306,6 +5308,16 @@ impl Archive {
                         identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
                     }
                 }
+                if kind == ArchiveKind::DirectGameImage
+                    && metadata.is_some()
+                    && may_be_xbox_disc(path, &identity)
+                    && let Ok(safe) = scan_links::open_scanned_row(path)
+                    && xbox_boot_evidence::xbox_title_id_in_disc_image(&mut safe.into_file())
+                        .is_some()
+                {
+                    identity.platform = Some(XBOX_PLATFORM.into());
+                    identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+                }
                 // Folder and registry evidence outrank the header; the header
                 // only fills in a platform nothing else could name.
                 if kind == ArchiveKind::DirectGameImage
@@ -5650,6 +5662,24 @@ fn detect_direct_image_header_platform(path: &Path) -> (Option<&'static str>, Ve
         })
         .map(|item| item.platform);
     (platform, report.inspection_problems)
+}
+
+pub(crate) const XBOX_PLATFORM: &str = "Xbox";
+
+/// Whether an `.iso`/`.xiso` is worth one look for an Original Xbox
+/// `default.xbe`: its system is unknown, or "Xbox" only from its folder or
+/// name. A disc in another system's folder is never opened for this.
+pub(crate) fn may_be_xbox_disc(path: &Path, identity: &ArchiveIdentity) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso") || e.eq_ignore_ascii_case("xiso"))
+        && match identity.platform.as_deref() {
+            None => true,
+            Some(platform) => {
+                platform == XBOX_PLATFORM
+                    && identity.platform_provenance != Some(PlatformProvenance::HeaderIdentity)
+            }
+        }
 }
 
 /// Platform for a loose `.gb`/`.gbc` ROM from its own cartridge header: a

@@ -64,6 +64,17 @@ fn nothing_starts_before_the_library_and_preferences_are_ready_or_before_the_del
 }
 
 #[test]
+fn a_pass_that_ends_asks_to_give_its_free_memory_back() {
+    let asked = || crate::gui_v2::free_later::ASKED.with(std::cell::Cell::get);
+    let mut state = State::default();
+    let before = asked();
+    run(&mut state, Instant::now(), |_, _, _| Ok(report(1, 1, 0)));
+    assert_eq!(asked(), before + 1, "finished");
+    run(&mut state, Instant::now(), |_, _, _| Err("stopped".into()));
+    assert_eq!(asked(), before + 2, "stopped or failed");
+}
+
+#[test]
 fn switched_off_or_stopped_for_the_session_it_never_starts() {
     let t0 = Instant::now();
     let later = t0 + FIRST_DELAY * 10;
