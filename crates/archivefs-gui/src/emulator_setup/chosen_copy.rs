@@ -474,18 +474,36 @@ pub(crate) fn would_lead(
 /// option wait for the player's choice (a RetroArch core never becomes
 /// automatic in its place). Otherwise the game keeps the route it has, and
 /// a chosen program that is there but not used for this game says so.
+///
+/// [`would_lead`] sees the plan before Play's later checks (a zipped
+/// cartridge only RetroArch opens, a disc header not read yet, missing
+/// firmware, an emulator's own preflight). When one of those also stops
+/// that emulator, a working copy would not have started the game either,
+/// so nothing is held: the game keeps the route it has, and the emulator's
+/// own entry shows both reasons. Unsure means not held.
 pub(crate) fn explain(plan: &mut LaunchPlan, found: &[Unusable], leads: impl Fn(&str) -> bool) {
     explain_candidates(&mut plan.candidates, found);
-    if let Some(entry) = found.iter().find(|entry| {
-        leads(entry.adapter_id)
-            && plan.candidates.iter().any(|candidate| {
-                matches!(&candidate.target, LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == entry.adapter_id)
-            })
-    }) {
+    if let Some(entry) = found
+        .iter()
+        .find(|entry| leads(entry.adapter_id) && only_the_chosen_copy_stops(plan, entry.adapter_id))
+    {
         archivefs_core::launch::launch_choice::hold_for_new_choice(plan, &entry.sentence);
         return;
     }
     say_not_used(plan, found);
+}
+
+/// Whether some route of `adapter_id` is stopped by nothing but its unusable
+/// chosen copy (its only blocker is "not eligible"), so a working copy would
+/// have started the game.
+fn only_the_chosen_copy_stops(plan: &LaunchPlan, adapter_id: &str) -> bool {
+    plan.candidates.iter().any(|candidate| {
+        matches!(&candidate.target, LaunchTarget::Standalone { adapter_id: found, .. } if *found == adapter_id)
+            && candidate
+                .blockers
+                .iter()
+                .all(|blocker| blocker.kind == LaunchBlockerKind::ProfileIneligible)
+    })
 }
 
 /// [`explain`] for the candidates alone; returns the sentence used when one
@@ -496,8 +514,8 @@ pub(crate) fn explain_candidates(
 ) -> Option<String> {
     let mut used = None;
     for candidate in candidates {
-        let adapter_id: &'static str = match &candidate.target {
-            LaunchTarget::Standalone { adapter_id, .. } => *adapter_id,
+        let adapter_id: &'static str = match candidate.target {
+            LaunchTarget::Standalone { adapter_id, .. } => adapter_id,
             LaunchTarget::RetroArchCore { .. } => continue,
         };
         let Some(entry) = found.iter().find(|entry| entry.adapter_id == adapter_id) else {
@@ -521,7 +539,7 @@ fn route_name(candidate: &LaunchCandidate) -> String {
             .iter()
             .find(|entry| entry.adapter_id == *adapter_id)
             .map_or_else(
-                || (*adapter_id).to_owned(),
+                || adapter_id.to_string(),
                 |entry| entry.display_name.to_owned(),
             ),
     }
@@ -588,9 +606,84 @@ pub(crate) fn not_used_sentence(display_name: &str, what: &str, route: &str) -> 
     )
 }
 
+/// Emulator Setup's line for a chosen copy that is there but that Play
+/// doesn't use for that emulator's systems: "Play uses RetroArch for these
+/// games; your chosen mGBA isn't used for them yet." The per-game card says
+/// the same with [`not_used_sentence`].
+#[must_use]
+pub(crate) fn setup_not_used_sentence(display_name: &str) -> String {
+    format!(
+        "Play uses RetroArch for these games; your chosen {display_name} isn't used for them yet."
+    )
+}
+
+/// For Emulator Setup: the [`setup_not_used_sentence`] when `choice` (a copy
+/// that is there) is one Play doesn't start for `emulator_id`'s systems.
+/// Only mGBA today. Play's mGBA pairs a program only with the settings
+/// folder of its own kind (`patch_manager::mgba_local`): `~/.config/mgba`
+/// goes with a program named `mgba` found on `PATH`, and a chosen program
+/// anywhere else (an AppImage, say) has no folder Play may use, while a
+/// chosen Flatpak can't be started yet. `on_path` says whether a program's
+/// folder is on `PATH`. Pure: reads nothing.
+#[must_use]
+pub(crate) fn chosen_not_used_in_setup(
+    emulator_id: &str,
+    choice: &archivefs_core::emulator_install_choice::Choice,
+    on_path: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    use archivefs_core::emulator_install_choice::Choice;
+    let entry = CHOOSABLE
+        .iter()
+        .find(|entry| entry.choice_id == emulator_id && entry.adapter_id == "mgba")?;
+    let used = match choice {
+        Choice::Flatpak { .. } => false,
+        Choice::Path { path } => {
+            path.file_name().is_some_and(|name| name == "mgba") && on_path(path)
+        }
+    };
+    (!used).then(|| setup_not_used_sentence(entry.display_name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mGBA chosen as an AppImage, a Flatpak, or a program off `PATH`:
+    /// Emulator Setup says Play uses RetroArch for these games. The `mgba`
+    /// on `PATH` (which Play pairs with `~/.config/mgba`) gets no line, and
+    /// no other emulator does.
+    #[test]
+    fn a_chosen_mgba_play_does_not_use_is_named_in_emulator_setup() {
+        use archivefs_core::emulator_install_choice::Choice;
+        const SAID: &str =
+            "Play uses RetroArch for these games; your chosen mGBA isn't used for them yet.";
+        let on_path = |path: &Path| path.parent() == Some(Path::new("/usr/bin"));
+        let appimage = Choice::Path {
+            path: PathBuf::from("/home/player/Applications/mGBA/mGBA.AppImage"),
+        };
+        let flatpak = Choice::Flatpak {
+            app_id: "io.mgba.mGBA".into(),
+        };
+        let off_path = Choice::Path {
+            path: PathBuf::from("/opt/mgba/bin/mgba"),
+        };
+        let qt = Choice::Path {
+            path: PathBuf::from("/usr/bin/mgba-qt"),
+        };
+        let native = Choice::Path {
+            path: PathBuf::from("/usr/bin/mgba"),
+        };
+        for choice in [&appimage, &flatpak, &off_path, &qt] {
+            assert_eq!(
+                chosen_not_used_in_setup("mGBA", choice, on_path).as_deref(),
+                Some(SAID),
+                "{choice:?}"
+            );
+        }
+        assert_eq!(chosen_not_used_in_setup("mGBA", &native, on_path), None);
+        assert_eq!(chosen_not_used_in_setup("PCSX2", &appimage, on_path), None);
+        assert_eq!(chosen_not_used_in_setup("Mesen", &appimage, on_path), None);
+    }
 
     fn input(adapter_id: &'static str, eligible: bool) -> StandaloneProfileInput {
         StandaloneProfileInput {
@@ -819,16 +912,16 @@ mod tests {
                         full_path: EncodedPath::from_path(&PathBuf::from(format!(
                             "/retroarch/cores/{stem}_libretro.so"
                         ))),
-                        core_stem: (*stem).to_string(),
+                        core_stem: stem.to_string(),
                         info: CoreInfoFinding::Found {
                             display_name: None,
                             display_version: None,
                             system_name: None,
                             supported_extensions: Vec::new(),
-                            core_name: Some((*stem).to_string()),
+                            core_name: Some(stem.to_string()),
                             manufacturer: None,
                             categories: None,
-                            database: Some((*database).to_string()),
+                            database: Some(database.to_string()),
                             firmware: Vec::new(),
                         },
                     })
@@ -897,9 +990,7 @@ mod tests {
                 would_lead(&identity, &content, &profiles, environment, &[], adapter)
             })
             .collect();
-        explain(&mut plan, &found, |adapter| {
-            leads.iter().any(|lead| *lead == adapter)
-        });
+        explain(&mut plan, &found, |adapter| leads.contains(&adapter));
         (plan, found)
     }
 
@@ -1194,6 +1285,70 @@ mod tests {
         // A gone copy (not an unplugged drive, not "not ready"): the card
         // offers Choose another and Look again.
         assert!(is_refusal(&said) && !is_not_ready(&said) && !is_place_unavailable(&said));
+    }
+
+    /// The same CHD, but a later check also stops DuckStation (here: a
+    /// zipped copy only RetroArch opens). A working DuckStation would not
+    /// have started it either, so nothing is held; DuckStation's own entry
+    /// shows the gone copy and the other reason.
+    #[test]
+    fn a_gone_duckstation_another_check_also_stops_holds_nothing() {
+        const LATER: &str = "only RetroArch opens this zipped copy";
+        let environment = retroarch(&[("pcsx_rearmed", "Sony - PlayStation")]);
+        let (identity, content) = game("PSX", "/g/game.chd");
+        let found = unusable(
+            &[],
+            |id| (id == "DuckStation").then_some(ChosenCopyProblem::Gone),
+            |id| (id == "DuckStation").then(|| "/apps/DuckStation.AppImage".to_owned()),
+            |_| None,
+        );
+        let mut profiles = Vec::new();
+        add_missing_entries(&mut profiles, &found);
+        assert!(would_lead(
+            &identity,
+            &content,
+            &profiles,
+            &environment,
+            &[],
+            "duckstation"
+        ));
+        let mut plan = archivefs_core::launch::build_launch_plan(
+            &identity,
+            &content,
+            &profiles,
+            &environment,
+            &[],
+        );
+        for candidate in &mut plan.candidates {
+            if matches!(
+                &candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "duckstation",
+                    ..
+                }
+            ) {
+                candidate.readiness = LaunchReadiness::Blocked;
+                candidate
+                    .blockers
+                    .push(archivefs_core::launch::LaunchBlocker::new(
+                        LaunchBlockerKind::ContentNotResolved,
+                        LATER,
+                    ));
+            }
+        }
+        explain(&mut plan, &found, |adapter| adapter == "duckstation");
+        assert!(!held(&plan), "{plan:?}");
+        assert_eq!(
+            detail_of(&plan, "duckstation"),
+            Some(found[0].sentence.clone())
+        );
+        assert!(
+            plan.candidates
+                .iter()
+                .flat_map(|candidate| &candidate.blockers)
+                .any(|blocker| blocker.detail == LATER),
+            "{plan:?}"
+        );
     }
 
     /// An AppImage an update renamed: the gone refusal names the one other

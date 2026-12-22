@@ -186,14 +186,8 @@ pub fn choices_unreadable_sentence(display_name: &str, kept_copy: &Path) -> Stri
 /// one question every finder asks before trusting "nothing chosen".
 #[must_use]
 pub fn choices_unreadable() -> Option<PathBuf> {
-    #[cfg(test)]
-    {
-        if let Some(kept) = TEST_UNREADABLE.with(|kept| kept.borrow().clone()) {
-            return Some(kept);
-        }
-        if TEST_CHOICES.with(|choices| choices.borrow().is_some()) {
-            return None;
-        }
+    if let Some(in_memory) = in_memory_unreadable() {
+        return in_memory;
     }
     let _ = all();
     unreadable_choices_file()
@@ -228,8 +222,7 @@ fn load_saved() -> BTreeMap<String, Choice> {
 /// Every saved choice, keyed by lower-case emulator id.
 #[must_use]
 pub fn all() -> BTreeMap<String, Choice> {
-    #[cfg(test)]
-    if let Some(choices) = TEST_CHOICES.with(|choices| choices.borrow().clone()) {
+    if let Some(choices) = in_memory_choices() {
         return choices;
     }
     let mut cache = CACHE
@@ -472,9 +465,7 @@ pub fn renamed_appimage_among(chosen: &Path, siblings: &[PathBuf]) -> Option<Pat
     }
     let stem = |path: &Path| -> Option<String> {
         let name = path.file_name()?.to_str()?;
-        let end = name
-            .find(|c: char| matches!(c, '-' | '_' | '.' | ' '))
-            .unwrap_or(name.len());
+        let end = name.find(['-', '_', '.', ' ']).unwrap_or(name.len());
         let stem = name[..end].to_ascii_lowercase();
         (!stem.is_empty()).then_some(stem)
     };
@@ -692,6 +683,9 @@ pub fn found_by_launch<'a>(
 
 /// Saves (or, for `None`, clears) the choice for one emulator.
 pub fn set(emulator_id: &str, choice: Option<Choice>) {
+    if set_in_memory_only(emulator_id, &choice) {
+        return;
+    }
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -717,12 +711,10 @@ pub fn set(emulator_id: &str, choice: Option<Choice>) {
 /// replaced whole and flushed first ([`save_at`]); a file that can't be read
 /// is never written over: that is refused with the reason.
 pub fn forget(emulator_id: &str) -> Result<(), String> {
-    #[cfg(test)]
-    if TEST_CHOICES.with(|choices| choices.borrow().is_some()) {
-        if let Some(kept) = TEST_UNREADABLE.with(|kept| kept.borrow().clone()) {
-            return Err(choices_unreadable_sentence(emulator_id, &kept));
-        }
-        set_in_memory_for_test(emulator_id, None);
+    if let Some(kept) = choices_unreadable() {
+        return Err(choices_unreadable_sentence(emulator_id, &kept));
+    }
+    if set_in_memory_only(emulator_id, &None) {
         return Ok(());
     }
     if let Some(kept) = choices_unreadable() {
@@ -766,30 +758,70 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// Test builds (this crate's own tests, and every other crate's tests through
+// the `test-support` feature) never read or write the player's real choices
+// file: a test sees only the choices it set in memory, and none otherwise.
+// Release builds refuse `test-support` (see lib.rs), so Play always reads the
+// real file.
+#[cfg(any(test, feature = "test-support"))]
+fn in_memory_choices() -> Option<BTreeMap<String, Choice>> {
+    Some(TEST_CHOICES.with(|choices| choices.borrow().clone().unwrap_or_default()))
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn in_memory_choices() -> Option<BTreeMap<String, Choice>> {
+    None
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unnecessary_wraps)]
+fn in_memory_unreadable() -> Option<Option<PathBuf>> {
+    Some(TEST_UNREADABLE.with(|kept| kept.borrow().clone()))
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn in_memory_unreadable() -> Option<Option<PathBuf>> {
+    None
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn set_in_memory_only(emulator_id: &str, choice: &Option<Choice>) -> bool {
+    set_in_memory_for_test(emulator_id, choice.clone());
+    true
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn set_in_memory_only(_emulator_id: &str, _choice: &Option<Choice>) -> bool {
+    false
+}
+
 // A test's choices belong to its own thread: a choice one test sets (a gone
 // program, say, which now hides every copy) never reaches a test running
-// beside it, and no test reads the real choices file once it has set one.
-#[cfg(test)]
+// beside it.
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static TEST_CHOICES: std::cell::RefCell<Option<BTreeMap<String, Choice>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 // A test's "the choices file could not be read", on its own thread only.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static TEST_UNREADABLE: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Makes this thread's choices unreadable (`Some(kept copy)`) or readable.
-#[cfg(test)]
-pub(crate) fn set_unreadable_for_test(kept_copy: Option<PathBuf>) {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_unreadable_for_test(kept_copy: Option<PathBuf>) {
     TEST_UNREADABLE.with(|kept| *kept.borrow_mut() = kept_copy);
 }
 
-#[cfg(test)]
-pub(crate) fn set_in_memory_for_test(emulator_id: &str, choice: Option<Choice>) {
+/// Sets (or clears) one choice for this thread's tests only.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_in_memory_for_test(emulator_id: &str, choice: Option<Choice>) {
     TEST_CHOICES.with(|choices| {
         let mut choices = choices.borrow_mut();
         let choices = choices.get_or_insert_with(BTreeMap::new);
@@ -1183,7 +1215,7 @@ mod tests {
         );
         assert_eq!(renamed_appimage_among(gone, &[other_emulator]), None);
         assert_eq!(
-            renamed_appimage_among(Path::new("/apps/RMG/RMG"), &[update.clone()]),
+            renamed_appimage_among(Path::new("/apps/RMG/RMG"), std::slice::from_ref(&update)),
             None
         );
         // Only from the same folder.

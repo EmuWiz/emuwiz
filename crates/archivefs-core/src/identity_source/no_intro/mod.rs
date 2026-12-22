@@ -64,9 +64,9 @@ pub use pack_import::{
     stage_no_intro_pack_at,
 };
 pub use registry::{
-    NoIntroSourceLabel, NoIntroSourceSelection, no_intro_selection_fingerprint,
-    pack_catalogue_display_name, pack_catalogue_wanted, reactivate_owned_pack_catalogues,
-    select_no_intro_source,
+    NoIntroSourceLabel, NoIntroSourceSelection, carry_over_pack_choices,
+    no_intro_selection_fingerprint, pack_catalogue_display_name, pack_catalogue_wanted,
+    reactivate_owned_pack_catalogues, select_no_intro_source,
 };
 pub use status_reporting::{
     ManagedNoIntroCoverageStatus, ManagedNoIntroMemberStatus, ManagedNoIntroPlatformStatus,

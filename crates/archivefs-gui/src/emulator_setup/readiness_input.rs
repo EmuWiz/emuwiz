@@ -2370,7 +2370,7 @@ impl ReadinessSources<'_> {
         }
         // A chosen installation that has gone: say so, never "not eligible".
         crate::emulator_setup::chosen_copy::explain(&mut plan, &chosen_unusable, |adapter_id| {
-            chosen_leads.iter().any(|lead| *lead == adapter_id)
+            chosen_leads.contains(&adapter_id)
         });
         // After the unverified lane's own warning step: an Amiberry try on
         // the library-platform local route gets its "game not identified"

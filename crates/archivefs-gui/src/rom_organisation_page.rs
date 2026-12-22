@@ -63,6 +63,9 @@ pub(crate) struct RomOrganisationPageState {
     /// False until the candidate walk has run. Blue defers the walk from
     /// start-up to the first Preview on the worker (Night Watch S06-02).
     sources_scanned: bool,
+    /// The folders were given by a test and are kept by a rescan.
+    #[cfg(test)]
+    own_source_roots: bool,
     /// The read-only plan, when generated. `generation` is bumped on every
     /// regeneration so a stale review decision can never apply.
     plan: Option<OrganisationPlan>,
@@ -273,6 +276,8 @@ impl RomOrganisationPageState {
             source_roots: Vec::new(),
             source_scan_incomplete: Vec::new(),
             sources_scanned: true,
+            #[cfg(test)]
+            own_source_roots: false,
             plan: None,
             plan_generation: 0,
             advanced_r2_selected: false,
@@ -486,6 +491,8 @@ impl RomOrganisationPageState {
     pub(crate) fn load_deferred() -> Self {
         let mut state = Self {
             sources_scanned: false,
+            #[cfg(test)]
+            own_source_roots: false,
             ..Self::default()
         };
         if let Ok(config) = Config::load_default() {
@@ -662,11 +669,14 @@ impl RomOrganisationPageState {
         self.sources_scanned = true;
     }
 
-    /// Test builder: the folders the next candidate walk reads.
+    /// Test builder: the folders every later candidate walk reads. A rescan
+    /// keeps them: the default configuration is shared by every test in the
+    /// process, and some write one without any folders.
     #[cfg(test)]
     pub(crate) fn with_deferred_source_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.source_roots = roots;
         self.sources_scanned = false;
+        self.own_source_roots = true;
         self
     }
 
@@ -692,6 +702,11 @@ impl RomOrganisationPageState {
     /// Re-reads the configured source folders and re-scans them for
     /// candidate files.
     pub(crate) fn rescan_sources(&mut self) {
+        #[cfg(test)]
+        if self.own_source_roots {
+            self.rescan_sources_with(None);
+            return;
+        }
         self.rescan_sources_with(Config::load_default().ok().as_ref());
     }
 

@@ -11,6 +11,16 @@
 use super::*;
 use archivefs_core::dat::auto_catalogues::{self, AutoState};
 use archivefs_core::dat::pack_detect::{DetectedPack, DetectedPackKind, detect_packs};
+use archivefs_core::dat::tosec_release_pack::attempts;
+use archivefs_core::source_availability::{Bounded, StorageWatch};
+
+/// What the look at a start found: an import to do again, the packs in
+/// Downloads, and what was brought up to date in the saved list.
+pub(super) type FoundAtStart = (
+    Option<attempts::ImportAttempt>,
+    Vec<DetectedPack>,
+    Reconciled,
+);
 
 impl DatSourcesPageState {
     /// Starts the one look at Downloads, when allowed and nothing else runs.
@@ -23,26 +33,32 @@ impl DatSourcesPageState {
         let Ok(state_path) = auto_catalogues::default_state_path() else {
             return;
         };
-        match AutoState::load(&state_path) {
-            Ok(state) if state.enabled => {}
-            _ => return,
-        }
-        let Some(home) = std::env::var_os("HOME") else {
-            return;
-        };
-        let folder = PathBuf::from(home).join("Downloads");
+        let enabled = AutoState::load(&state_path).is_ok_and(|state| state.enabled);
+        let folder = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads"));
+        let packs_path = self.tosec_packs_path.clone();
         let database_path = self.database_path.clone();
         let registry_path = self.config_path.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("catalogue-pack-detect".to_string())
             .spawn(move || {
-                let packs = detect_packs(&folder);
-                // Catalogues left off for want of a system switch on now that
-                // the library holds it.
-                let switched_on =
-                    reactivate_for_library(&state_path, &registry_path, database_path.as_deref());
-                let _ = sender.send((packs, switched_on));
+                tosec_job::clear_interrupted_imports(&packs_path);
+                let again = attempts::due_at_start(&packs_path, |source| {
+                    matches!(
+                        StorageWatch::shared().stat_waiting(source, true),
+                        Bounded::Answered(_)
+                    )
+                });
+                // Also with automatic catalogues off: an unfinished import is
+                // one that was asked for.
+                let (packs, reconciled) = match folder.filter(|_| enabled) {
+                    Some(folder) => (
+                        detect_packs(&folder),
+                        reconcile_catalogues(&state_path, &registry_path, database_path.as_deref()),
+                    ),
+                    None => Default::default(),
+                };
+                let _ = sender.send((again, packs, reconciled));
             });
         if spawned.is_ok() {
             self.pack_detect = Some(receiver);
@@ -51,7 +67,8 @@ impl DatSourcesPageState {
 
     /// Whenever the library changes (a scan finished, a system was assigned),
     /// switches on the catalogues that were left off for a system the library
-    /// now holds. The work runs on its own thread; only the result is applied.
+    /// now holds, and sets the systems that are certain. The work runs on its
+    /// own thread; only the result is applied.
     pub(super) fn poll_pack_reconcile(&mut self) -> bool {
         if let Some(receiver) = self.pack_reconcile.as_ref() {
             return match receiver.try_recv() {
@@ -60,19 +77,13 @@ impl DatSourcesPageState {
                     self.pack_reconcile = None;
                     false
                 }
-                Ok(switched_on) => {
+                Ok(reconciled) => {
                     self.pack_reconcile = None;
-                    if switched_on > 0 && !self.is_dirty() && !self.is_busy() {
-                        self.reload_setup();
-                        self.identity_enrichment_generation += 1;
+                    let took = self.take_reconciled(&reconciled);
+                    if took {
                         self.pack_reconcile_seen = self.identity_enrichment_generation;
-                        self.update_all.pack_notice = Some(format!(
-                            "{switched_on} catalogue(s) were switched on because your library now holds their system."
-                        ));
-                        true
-                    } else {
-                        false
                     }
+                    took
                 }
             };
         }
@@ -93,7 +104,7 @@ impl DatSourcesPageState {
         let spawned = std::thread::Builder::new()
             .name("catalogue-pack-reconcile".to_string())
             .spawn(move || {
-                let _ = sender.send(reactivate_for_library(
+                let _ = sender.send(reconcile_catalogues(
                     &state_path,
                     &registry_path,
                     database_path.as_deref(),
@@ -103,6 +114,43 @@ impl DatSourcesPageState {
             self.pack_reconcile = Some(receiver);
         }
         false
+    }
+
+    /// Shows what a reconcile changed in the saved list, and lets
+    /// identification look at the games again. Unsaved edits are never
+    /// dropped for it: they keep the page as it is.
+    pub(super) fn take_reconciled(&mut self, reconciled: &Reconciled) -> bool {
+        let Some(notice) = reconciled.notice() else {
+            return false;
+        };
+        if self.is_dirty() || self.is_busy() {
+            return false;
+        }
+        let signalled = self.identity_enrichment_generation;
+        self.reload_setup();
+        self.signal_identification_since(signalled);
+        self.update_all.pack_notice = Some(notice);
+        true
+    }
+
+    /// After the check of a pack just imported: saves what it recorded, so
+    /// the reconcile can set the systems that are certain. Anything the person
+    /// changed meanwhile is theirs to save; then nothing is saved here.
+    pub(super) fn finish_pack_checks(&mut self) {
+        if !std::mem::take(&mut self.pack_checks_autosave) {
+            return;
+        }
+        let mut checked = self.saved.clone();
+        for entry in self.draft.entries() {
+            if let Some(saved) = checked.get_mut(&entry.id) {
+                saved.health = entry.health.clone();
+            }
+        }
+        if checked.to_config() == self.draft.to_config() {
+            let signalled = self.identity_enrichment_generation;
+            self.save();
+            self.signal_identification_since(signalled);
+        }
     }
 
     /// Records catalogues left off for a system the library lacks, and says so.
@@ -127,7 +175,7 @@ impl DatSourcesPageState {
         let Some(receiver) = self.pack_detect.as_ref() else {
             return false;
         };
-        let (found, switched_on) = match receiver.try_recv() {
+        let (again, found, reconciled) = match receiver.try_recv() {
             Ok(found) => found,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -136,19 +184,52 @@ impl DatSourcesPageState {
             }
         };
         self.pack_detect = None;
-        if switched_on > 0 && !self.is_dirty() && !self.is_busy() {
-            self.reload_setup();
-            self.identity_enrichment_generation += 1;
-            self.update_all.pack_notice = Some(format!(
-                "{switched_on} catalogue(s) were switched on because your library now holds their system."
-            ));
-        }
+        let took = self.take_reconciled(&reconciled) | self.import_again(again);
         if self.is_busy() {
             // Try again on the next poll with the same answer.
             self.pack_detect_pending = found;
-            return switched_on > 0;
+            return took;
         }
-        self.act_on_detected_packs(found) || switched_on > 0
+        self.act_on_detected_packs(found) || took
+    }
+
+    /// At a start: does an import again that did not finish. Once for each
+    /// start, because this runs once.
+    pub(super) fn import_again(&mut self, again: Option<attempts::ImportAttempt>) -> bool {
+        let Some(again) = again.filter(|_| !self.is_busy()) else {
+            return false;
+        };
+        if again.pack_id.is_some() {
+            // Its pack is there; the file it came from is not needed again.
+            let _ = attempts::begin(
+                &self.tosec_packs_path,
+                &again.source,
+                again.file_key.clone(),
+                again.one_step,
+                true,
+            );
+            self.update_all.importing = Some(again.source.clone());
+            if self.prepare_registered() {
+                // The download is in the list already: never read it again.
+                self.remember_downloads(again.file_key.into_iter().collect());
+                return true;
+            }
+            self.update_all.importing = None;
+        }
+        self.start_pack_read(again.source.clone(), again.one_step, true);
+        if self.tosec_job.is_none() {
+            return false;
+        }
+        self.update_all.importing_download = again.file_key;
+        self.update_all.pack_notice = Some(format!(
+            "The import of \u{201c}{}\u{201d} did not finish last time. Importing it again now.",
+            again
+                .source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ));
+        true
     }
 
     /// Acts on one TOSEC and one No-Intro pack at most, newest first, and
@@ -165,7 +246,14 @@ impl DatSourcesPageState {
         let (mut did_tosec, mut did_no_intro) = (false, false);
         for pack in found {
             let key = pack.seen_key();
-            if state.packs_seen.contains(&key) {
+            // An import of this very file that did not finish has rules of its
+            // own for starting again.
+            let noted = self
+                .update_all
+                .attempts
+                .iter()
+                .any(|one| one.file_key.as_deref() == Some(key.as_str()));
+            if noted || state.packs_seen.contains(&key) {
                 continue;
             }
             match pack.kind {
@@ -175,7 +263,14 @@ impl DatSourcesPageState {
                         "Found a TOSEC catalogue pack in Downloads ({} catalogues). Importing it now.",
                         pack.dat_count
                     ));
-                    self.start_pack_import(pack.path.clone());
+                    self.start_pack_read(pack.path.clone(), true, true);
+                    acted = true;
+                    // Noted as seen when the import has finished, so that one
+                    // that was interrupted starts again.
+                    if self.tosec_job.is_some() {
+                        self.update_all.importing_download = Some(key);
+                    }
+                    continue;
                 }
                 DetectedPackKind::NoIntro if !did_no_intro => {
                     did_no_intro = true;
@@ -192,21 +287,103 @@ impl DatSourcesPageState {
             seen_now.push(key);
             acted = true;
         }
-        if acted
-            && let Err(error) = AutoState::update(&state_path, |fresh| {
-                fresh.packs_seen.extend(seen_now);
+        self.remember_downloads(seen_now);
+        acted
+    }
+
+    /// The import of a download found by itself has finished.
+    pub(super) fn remember_imported_download(&mut self) {
+        let done = self.update_all.importing_download.take();
+        self.remember_downloads(done.into_iter().collect());
+    }
+
+    /// `false`: that could not be saved, and the page says so.
+    pub(super) fn remember_downloads(&mut self, keys: Vec<String>) -> bool {
+        if keys.is_empty() {
+            return true;
+        }
+        let saved = auto_catalogues::default_state_path().and_then(|path| {
+            AutoState::update(&path, |fresh| {
+                fresh.packs_seen.extend(keys);
                 fresh.packs_seen.dedup();
                 let excess = fresh.packs_seen.len().saturating_sub(200);
                 fresh.packs_seen.drain(..excess);
             })
-        {
+        });
+        if let Err(error) = &saved {
             self.tosec_action_error = Some(error.to_string());
         }
-        acted
+        saved.is_ok()
     }
 }
 
-/// Runs the reconcile for the saved state; returns how many were switched on.
+/// What one reconcile changed in the saved catalogue list.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Reconciled {
+    pub(super) switched_on: usize,
+    pub(super) systems_set: usize,
+}
+
+impl Reconciled {
+    fn notice(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.switched_on > 0 {
+            parts.push(format!(
+                "{} catalogue(s) were switched on because your library now holds their system.",
+                self.switched_on
+            ));
+        }
+        if self.systems_set > 0 {
+            parts.push(format!(
+                "EmuWiz set the system for {} catalogue(s) that name it clearly. You can undo this in the catalogue list.",
+                self.systems_set
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+/// The ids of the pack catalogues EmuWiz left off by itself.
+pub(super) fn left_off_pack_ids() -> std::collections::BTreeSet<String> {
+    // Page tests must never read the real settings.
+    if cfg!(test) {
+        return Default::default();
+    }
+    auto_catalogues::default_state_path()
+        .ok()
+        .and_then(|path| AutoState::load(&path).ok())
+        .map(|state| state.inactive_pack_ids.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Brings the saved catalogue list up to date without anybody asking:
+/// catalogues left off for want of a system switch on once the library holds
+/// it, then the systems that are certain are set (undoable, and only while
+/// "Add compatible catalogues automatically" is on).
+pub(super) fn reconcile_catalogues(
+    state_path: &Path,
+    registry_path: &Path,
+    database_path: Option<&Path>,
+) -> Reconciled {
+    let switched_on = reactivate_for_library(state_path, registry_path, database_path);
+    let automatic = AutoState::load(state_path).is_ok_and(|state| state.enabled);
+    let systems_set = if automatic && registry_path.exists() {
+        // A refusal (the list changed meanwhile) changes nothing; the next
+        // reconcile looks again.
+        archivefs_core::dat::sources::recognition::apply_automatic_matches(registry_path)
+            .ok()
+            .flatten()
+            .map_or(0, |applied| applied.applied.len())
+    } else {
+        0
+    };
+    Reconciled {
+        switched_on,
+        systems_set,
+    }
+}
+
+/// Switches left-off catalogues on; returns how many.
 fn reactivate_for_library(
     state_path: &Path,
     registry_path: &Path,

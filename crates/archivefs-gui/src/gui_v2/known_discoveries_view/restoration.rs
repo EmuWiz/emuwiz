@@ -460,6 +460,7 @@ mod tests {
                         explore: &mut Default::default(),
                         copies: None,
                         want: &mut None,
+                        code: &mut Default::default(),
                     };
                     super::rooms(ui, &entry, &it, &mut env);
                 });
