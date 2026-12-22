@@ -134,6 +134,9 @@ impl Listing {
     }
 }
 
+const CHANGED_MEANWHILE: &str = "The files of this saved disk changed while EmuWiz was looking \
+     at them. Nothing was changed. Close the emulator, then try again";
+
 /// Lists every file under `folder` with its size, the count and the total.
 /// Reads names and sizes only. Refuses a folder with more than [`MAX_FILES`]
 /// files, or one that holds anything but files and folders (a link, a
@@ -574,6 +577,13 @@ fn move_aside(
             "cannot record the earlier saved disk: {e}. Nothing was changed"
         ))
     })?;
+    #[cfg(test)]
+    tests::before_second_look(folder);
+    // Waiting for the leases takes time, and a lease covers only a file that
+    // was listed: one added or removed since would move without its record.
+    if files_of(folder).map_err(&give_up)? != listing {
+        return Err(give_up(CHANGED_MEANWHILE.into()));
+    }
     if !leases.iter().all(CardWriteLease::intact) {
         return Err(give_up(IN_USE.into()));
     }

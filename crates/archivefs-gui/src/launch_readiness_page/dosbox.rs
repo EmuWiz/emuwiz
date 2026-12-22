@@ -75,6 +75,10 @@ pub(crate) struct LinkedReady {
     pub(crate) sizes: Vec<(PathBuf, u64)>,
     /// Unfinished copies left by a copy that was interrupted, with sizes.
     pub(crate) unfinished: Vec<(PathBuf, u64)>,
+    /// What is left of removals that did not end, with sizes.
+    pub(crate) removals: Vec<(PathBuf, u64)>,
+    /// A "Use this one again" that was stopped halfway.
+    pub(crate) interrupted: Option<archivefs_core::launch::dosbox_overlay::InterruptedUseAgain>,
 }
 
 /// How a linked game's changes are kept apart from its original folder.
@@ -262,16 +266,24 @@ pub(crate) fn check_dosbox_game_in(
                         })
                         .collect()
                 });
-                let unfinished = changes.as_ref().map_or_else(Vec::new, |changes| {
-                    changes
-                        .unfinished_copies()
+                let sized = |folders: Vec<PathBuf>| {
+                    folders
                         .into_iter()
-                        .map(|partial| {
-                            let bytes = bytes_in(&partial);
-                            (partial, bytes)
+                        .map(|folder| {
+                            let bytes = bytes_in(&folder);
+                            (folder, bytes)
                         })
-                        .collect()
-                });
+                        .collect::<Vec<_>>()
+                };
+                let unfinished = changes
+                    .as_ref()
+                    .map_or_else(Vec::new, |changes| sized(changes.unfinished_copies()));
+                let removals = changes
+                    .as_ref()
+                    .map_or_else(Vec::new, |changes| sized(changes.unfinished_removals()));
+                let interrupted = changes
+                    .as_ref()
+                    .and_then(|changes| changes.interrupted_use_again());
                 linked_ready = Some(LinkedReady {
                     game,
                     changes,
@@ -279,6 +291,8 @@ pub(crate) fn check_dosbox_game_in(
                     kept_by,
                     sizes,
                     unfinished,
+                    removals,
+                    interrupted,
                 });
             }
             Err(reason) => reasons.push(reason),
@@ -511,6 +525,9 @@ pub(crate) struct Panel {
     /// Reset, Use again, Keep or Remove being carried out. It goes on when
     /// another game is shown: what it moves must not be left half done.
     kept_job: Option<kept_changes::KeptJob>,
+    /// What such an action did, by the game it was for, until that game is
+    /// shown: it may end while another one is on screen.
+    outcomes: std::collections::BTreeMap<PathBuf, String>,
 }
 
 impl Panel {
@@ -589,13 +606,20 @@ impl Panel {
         self.approval.is_some()
     }
 
+    /// Whether this game must wait for the action being carried out. Two
+    /// library rows can lead to one real folder and so to the same kept
+    /// changes; no linked game starts while any are being moved.
+    fn waits(&self, ready: &DosBoxReady) -> bool {
+        ready.linked.is_some() && self.kept_job.is_some()
+    }
+
     fn request(&self) -> Option<StandaloneLaunchRequest> {
         let (Some(DosBoxCheck::Ready(ready)), Some(approval), Some((path, _))) =
             (&self.result, &self.approval, &self.key)
         else {
             return None;
         };
-        if self.focus.as_ref().is_some_and(|focused| focused != path) {
+        if self.focus.as_ref().is_some_and(|focused| focused != path) || self.waits(ready) {
             return None;
         }
         Some(launch_request(ready, approval))
@@ -618,10 +642,14 @@ pub(super) fn show(
         if let Some(job) = &state.dosbox.kept_job {
             let for_this_game = job.is_for(&path);
             if let Some(outcome) = job.finished() {
+                let game = job.game().to_path_buf();
+                state.dosbox.outcomes.insert(game, outcome);
                 state.dosbox.kept_job = None;
-                if for_this_game {
-                    state.dosbox.reset_note = Some(outcome);
-                    // Checked again below: what is kept has changed.
+                // Checked again below, also when another linked game is on
+                // screen: it may be a second row of the same folder.
+                if !matches!(&state.dosbox.result,
+                    Some(DosBoxCheck::Ready(ready)) if ready.linked.is_none())
+                {
                     state.dosbox.key = None;
                 }
             } else if for_this_game {
@@ -632,6 +660,14 @@ pub(super) fn show(
                 });
                 return;
             }
+        }
+        if let Some(outcome) = state.dosbox.outcomes.remove(&path) {
+            state.dosbox.reset_note = Some(outcome);
+        }
+        // Above the check's answer, whatever that is: also when the check
+        // that follows is refused.
+        if let Some(note) = &state.dosbox.reset_note {
+            ui.label(note);
         }
         let key = (path, identity.clone());
         let launching = state.is_active();
@@ -725,8 +761,8 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
                 }
                 KeptBy::CopyOffered(_) => {}
             }
-            if let Some(note) = &state.dosbox.reset_note {
-                ui.label(note);
+            if let Some(stopped) = &linked.interrupted {
+                ui.label(interrupted_words(stopped));
             }
         }
     }
@@ -773,6 +809,9 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
                 widgets::StatusTone::Blocked,
             );
             check_again = ui.button("Check again").clicked();
+        }
+        _ if state.dosbox.waits(ready) => {
+            ui.label(WAITS_FOR_KEPT_CHANGES);
         }
         None => {
             ui.label(
@@ -867,6 +906,10 @@ fn show_copy_offer(
         }
         return false;
     }
+    if state.dosbox.waits(ready) {
+        ui.label(WAITS_FOR_KEPT_CHANGES);
+        return false;
+    }
     ui.label(offer.sentence());
     ui.label(
         "What the game saves or changes then goes into that copy and is there again next time.",
@@ -902,6 +945,8 @@ fn show_copy_offer(
 pub(crate) enum Removal {
     Earlier(PathBuf),
     Unfinished(PathBuf),
+    /// What is left of a removal that did not end.
+    Finish(PathBuf),
 }
 
 /// "Earlier saved disks" with their sizes, unfinished copies, and the
@@ -953,7 +998,38 @@ fn show_kept_storage(
             }
         });
     }
+    for (left, bytes) in &linked.removals {
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "A removal you confirmed for this game did not finish. What is left still uses {}.",
+                archivefs_core::launch::dosbox_folder_copy::size_words(*bytes)
+            ));
+            if ui
+                .button("Finish removing…")
+                .on_hover_text(left.display().to_string())
+                .clicked()
+            {
+                state.dosbox.confirm_remove = Some(Removal::Finish(left.clone()));
+            }
+        });
+    }
     match state.dosbox.confirm_remove.clone() {
+        Some(Removal::Finish(path)) => {
+            match linked.removals.iter().find(|(found, _)| *found == path) {
+                None => state.dosbox.confirm_remove = None,
+                Some((_, bytes)) => {
+                    let question = finish_removal_question(&game, &path, *bytes);
+                    match kept_disk::confirm_removal(ui.ctx(), &question, FINISH_REMOVAL_LABEL) {
+                        Some(true) => {
+                            state.dosbox.confirm_remove = None;
+                            asked = Some(KeptAction::FinishRemoval(path));
+                        }
+                        Some(false) => state.dosbox.confirm_remove = None,
+                        None => {}
+                    }
+                }
+            }
+        }
         Some(Removal::Earlier(path)) => match earlier.iter().find(|row| row.path == path) {
             None => state.dosbox.confirm_remove = None,
             Some(row) => {
@@ -1026,6 +1102,43 @@ fn freed(bytes: u64) -> String {
         archivefs_core::launch::dosbox_folder_copy::size_words(bytes)
     )
 }
+
+const FINISH_REMOVAL_LABEL: &str = "Finish removing";
+
+fn finish_removal_question(game: &str, left: &Path, bytes: u64) -> (String, String) {
+    (
+        format!("Finish removing what is left for {game}?"),
+        format!(
+            "You asked EmuWiz to remove this before, and it did not finish. What is left ({}) \
+             is in {}. It may be incomplete, and removing it cannot be undone. The original \
+             game, your current changes and the other earlier saved disks are not affected.",
+            archivefs_core::launch::dosbox_folder_copy::size_words(bytes),
+            left.display()
+        ),
+    )
+}
+
+/// Says that nothing is in use after a "Use this one again" that was stopped
+/// halfway, and where both sets are.
+fn interrupted_words(
+    stopped: &archivefs_core::launch::dosbox_overlay::InterruptedUseAgain,
+) -> String {
+    let mut words = format!(
+        "Bringing back earlier changes did not finish, so none of this game's changes are in use \
+         now. Nothing was deleted. The ones you chose are in: {}.",
+        stopped.chosen.display()
+    );
+    for aside in &stopped.moved_aside {
+        words.push_str(&format!(
+            " The ones used before are in: {}.",
+            aside.display()
+        ));
+    }
+    words.push_str(" Choose the ones you want under Earlier saved disks before you play.");
+    words
+}
+
+pub(crate) const WAITS_FOR_KEPT_CHANGES: &str = "EmuWiz is still working on the kept changes of a linked DOS game, which may be this one under another name. This game can be started as soon as that is done.";
 
 mod copy;
 mod kept_changes;
