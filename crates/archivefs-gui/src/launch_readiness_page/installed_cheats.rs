@@ -26,28 +26,102 @@ pub(crate) enum Offer {
     Ordinary(String),
 }
 
-/// Read only. Any doubt is an ordinary Play, never an error.
-pub(crate) fn offer(request: &RetroArchLaunchRequest, history_root: &Path) -> Offer {
-    if !archivefs_core::cheat_finder::native_export::has_rule_for_core(&request.core_stem)
-        || archivefs_core::archive_mount_stage::is_staged_request(
-            &request.selected_content_path,
-            &request.expected_platform_id,
-        )
-    {
-        return Offer::Nothing;
-    }
-    offer_from(
-        request,
-        written_cht_for_game(&request.selected_content_path, history_root),
-    )
+/// What EmuWiz knows about the cheats switched on in the file it wrote for a
+/// game: read on a worker (it fingerprints the game file), shown on the game's
+/// page before Play and used by Play.
+#[derive(Debug, Clone)]
+pub(crate) struct InstalledState {
+    pub(crate) written: WrittenCht,
+    /// The cheats switched on in that file.
+    pub(crate) on: Vec<String>,
 }
 
-/// [`offer`] once it is known what EmuWiz wrote for the game.
-pub(super) fn offer_from(request: &RetroArchLaunchRequest, written: WrittenCht) -> Offer {
+/// An archive is played through its own staged route, never this one.
+fn is_archive(game: &Path) -> bool {
+    game.extension().is_some_and(|e| {
+        ["zip", "7z", "rar", "chd"]
+            .iter()
+            .any(|a| e.eq_ignore_ascii_case(a))
+    })
+}
+
+/// Never on the window's thread.
+pub(crate) fn state(game: &Path, history_root: &Path) -> InstalledState {
+    let written = if is_archive(game) {
+        WrittenCht::None
+    } else {
+        written_cht_for_game(game, history_root)
+    };
+    let file = match &written {
+        WrittenCht::Ours(file) | WrittenCht::Earlier(file) | WrittenCht::Unusable { file, .. } => {
+            Some(file)
+        }
+        WrittenCht::None => None,
+    };
+    let on = file
+        .and_then(|file| archivefs_core::cheat_finder::cht_add::cheats_in_file(file).ok())
+        .map(|cheats| {
+            cheats
+                .into_iter()
+                .filter(|c| c.enabled)
+                .map(|c| c.description)
+                .collect()
+        })
+        .unwrap_or_default();
+    InstalledState { written, on }
+}
+
+/// What the game's page says before Play, and what the button there does.
+pub(crate) fn card_words(state: &InstalledState) -> Option<(String, CardButton)> {
+    if state.on.is_empty() {
+        return None;
+    }
+    let n = state.on.len();
+    let many = if n == 1 { "cheat" } else { "cheats" };
+    let names = state.on.join(", ");
+    match &state.written {
+        WrittenCht::Ours(_) => Some((
+            format!(
+                "In RetroArch, Play starts this game with {n} {many} on: {names} (from Cheats & Mods)."
+            ),
+            CardButton::PlayWithoutCheats,
+        )),
+        WrittenCht::Earlier(_) => Some((
+            format!(
+                "{n} {many} ({names}) were saved with an earlier version. Use them for this game?"
+            ),
+            CardButton::UseForThisGame,
+        )),
+        WrittenCht::Unusable { why, .. } => Some((
+            format!("{n} {many} ({names}) are saved, but Play does not use them: {why}."),
+            CardButton::None,
+        )),
+        WrittenCht::None => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardButton {
+    None,
+    PlayWithoutCheats,
+    UseForThisGame,
+}
+
+/// What a plain Play does, once it is known what EmuWiz wrote for the game.
+/// Read only; any doubt is an ordinary Play, never an error.
+pub(crate) fn offer_from(request: &RetroArchLaunchRequest, written: WrittenCht) -> Offer {
     let content = &request.selected_content_path;
     let file = match written {
         WrittenCht::Ours(file) => file,
         WrittenCht::None => return Offer::Nothing,
+        // The game's page asks once; this Play stays ordinary.
+        WrittenCht::Earlier(file) => {
+            return decide_unusable(
+                request,
+                &file,
+                "they were saved with an earlier version of EmuWiz; confirm on the game's page that they are for this game",
+            );
+        }
         WrittenCht::Unusable { file, why } => return decide_unusable(request, &file, &why),
     };
     let mut choice = match Choice::load(request, &file) {

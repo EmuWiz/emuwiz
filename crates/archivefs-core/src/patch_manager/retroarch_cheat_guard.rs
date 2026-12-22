@@ -71,12 +71,16 @@ fn written_by_emuwiz(destination: &Path, digest: &str, history_root: &Path) -> b
     })
 }
 
-/// Why a plain Play does not use the cheat file EmuWiz wrote for a game.
+/// What a plain Play may do with the cheat file EmuWiz wrote for a game.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WrittenCht {
-    /// EmuWiz's own record names this game, and the file is still exactly what
-    /// EmuWiz last wrote there.
+    /// EmuWiz's record ties this file to the exact contents of this game, and
+    /// the file is still exactly what EmuWiz last wrote there.
     Ours(std::path::PathBuf),
+    /// Written by a version that did not record the game's contents. The file
+    /// is unchanged, but nothing proves which game it was chosen for: the
+    /// player is asked once ([`tie_to_current_contents`]).
+    Earlier(std::path::PathBuf),
     /// EmuWiz wrote no cheat file for this game (nothing to say).
     None,
     /// EmuWiz did write one, but it cannot be used as it is: the words say why.
@@ -86,15 +90,81 @@ pub enum WrittenCht {
     },
 }
 
-/// The RetroArch cheat file that Cheats & Mods wrote for exactly `game`, when
-/// it is still byte for byte what EmuWiz last wrote there. The record names
-/// the game file (path), not its checksum, so a game file changed after the
-/// write (newer than the record) is refused: the cheats were chosen for what
-/// the file was then.
+/// The largest game file whose contents are fingerprinted (the cartridge
+/// machines with cheat rules are all far smaller).
+const MAX_GAME_BYTES: u64 = 8 * 1024 * 1024;
+
+/// SHA-256 of a plain game file's contents. Reads the file: never call it on
+/// the window's thread.
 #[must_use]
-pub fn written_cht_for_game(game: &Path, history_root: &Path) -> WrittenCht {
+pub fn game_fingerprint(game: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(game).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_GAME_BYTES {
+        return None;
+    }
+    std::fs::read(game).ok().map(|bytes| sha_hex(&bytes))
+}
+
+/// Where the records that tie a written cheat file to a game's contents are
+/// kept: beside the history, never inside it, so every version reads the
+/// history as before.
+fn bindings_dir(history_root: &Path) -> Option<std::path::PathBuf> {
+    Some(history_root.parent()?.join("retroarch-cheat-bindings"))
+}
+
+fn binding_path(history_root: &Path, operation_id: &str) -> Option<std::path::PathBuf> {
+    let safe = operation_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !operation_id.is_empty();
+    safe.then(|| bindings_dir(history_root).map(|d| d.join(format!("{operation_id}.json"))))
+        .flatten()
+}
+
+fn write_binding(
+    history_root: &Path,
+    operation_id: &str,
+    game_sha256: &str,
+    cht_sha256: &str,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let path = binding_path(history_root, operation_id).ok_or("no place for the record")?;
+    let dir = path.parent().ok_or("no place for the record")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let text = serde_json::json!({
+        "operation_id": operation_id,
+        "game_sha256": game_sha256,
+        "cht_sha256": cht_sha256,
+    })
+    .to_string();
+    let temporary = dir.join(format!(".{operation_id}.tmp"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|e| e.to_string())?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    std::fs::rename(&temporary, &path).map_err(|e| e.to_string())
+}
+
+fn read_binding(history_root: &Path, operation_id: &str) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(binding_path(history_root, operation_id)?).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some((
+        value.get("game_sha256")?.as_str()?.to_string(),
+        value.get("cht_sha256")?.as_str()?.to_string(),
+    ))
+}
+
+/// The newest RetroArch `.cht` written for exactly this game file, from the
+/// history: (journal id, file, digest EmuWiz recorded).
+fn newest_written(
+    game: &Path,
+    history_root: &Path,
+) -> Option<(String, std::path::PathBuf, Option<String>)> {
     let history = discover_shared_apply_history(history_root);
-    let mut newest: Option<(u64, std::path::PathBuf, Option<String>)> = None;
+    let mut newest: Option<(u64, String, std::path::PathBuf, Option<String>)> = None;
     for (_, journal) in &history.journals {
         if journal.context.adapter != PreviewAdapter::RetroArch
             || journal
@@ -128,42 +198,98 @@ pub fn written_cht_for_game(game: &Path, history_root: &Path) -> WrittenCht {
             {
                 newest = Some((
                     journal.timestamp_unix_seconds,
+                    journal.operation_id.clone(),
                     file,
                     entry.final_destination_digest.clone(),
                 ));
             }
         }
     }
-    let Some((at, file, digest)) = newest else {
+    newest.map(|(_, id, file, digest)| (id, file, digest))
+}
+
+/// The RetroArch cheat file that Cheats & Mods wrote for exactly `game`. Reads
+/// the game file (to fingerprint it): never on the window's thread.
+#[must_use]
+pub fn written_cht_for_game(game: &Path, history_root: &Path) -> WrittenCht {
+    let Some((id, file, digest)) = newest_written(game, history_root) else {
         return WrittenCht::None;
     };
-    let Ok(bytes) = read_cht(&file) else {
-        return WrittenCht::Unusable {
-            file,
-            why: "EmuWiz's cheat file for this game cannot be read now".into(),
-        };
+    let unusable = |why: &str| WrittenCht::Unusable {
+        file: file.clone(),
+        why: why.into(),
     };
-    if digest.as_deref() != Some(sha_hex(&bytes).as_str()) {
-        return WrittenCht::Unusable {
-            file,
-            why: "this game's cheat file has changed since EmuWiz wrote it, so EmuWiz will not decide for it"
-                .into(),
-        };
+    let Ok(bytes) = read_cht(&file) else {
+        return unusable("EmuWiz's cheat file for this game cannot be read now");
+    };
+    let now = sha_hex(&bytes);
+    if digest.as_deref() != Some(now.as_str()) {
+        return unusable(
+            "this game's cheat file has changed since EmuWiz wrote it, so EmuWiz will not decide for it",
+        );
     }
-    let newer = std::fs::metadata(game).and_then(|m| m.modified()).map(|m| {
-        m.duration_since(std::time::UNIX_EPOCH)
-            .is_ok_and(|d| d.as_secs() > at)
-    });
-    match newer {
-        Ok(false) => WrittenCht::Ours(file),
-        Ok(true) => WrittenCht::Unusable {
-            file,
-            why: "the game file changed after its cheats were chosen".into(),
-        },
-        Err(_) => WrittenCht::Unusable {
-            file,
-            why: "the game file cannot be checked".into(),
-        },
+    let Some((game_sha, cht_sha)) = read_binding(history_root, &id) else {
+        return WrittenCht::Earlier(file);
+    };
+    if cht_sha != now {
+        return unusable("the record of this game's cheat file does not match the file");
+    }
+    match game_fingerprint(game) {
+        Some(sha) if sha == game_sha => WrittenCht::Ours(file),
+        Some(_) => unusable("this is not the game file the cheats were chosen for"),
+        None => unusable("the game file cannot be checked"),
+    }
+}
+
+/// After the player agreed: ties the unchanged cheat file of an earlier version
+/// to the game's contents as they are now. Refused when the file changed.
+pub fn tie_to_current_contents(game: &Path, history_root: &Path) -> Result<(), String> {
+    let (id, file, digest) =
+        newest_written(game, history_root).ok_or("EmuWiz wrote no cheat file for this game")?;
+    let bytes = read_cht(&file).map_err(|e| format!("the cheat file cannot be read: {e}"))?;
+    let now = sha_hex(&bytes);
+    if digest.as_deref() != Some(now.as_str()) {
+        return Err("the cheat file has changed since EmuWiz wrote it".into());
+    }
+    let sha = game_fingerprint(game).ok_or("the game file cannot be checked")?;
+    write_binding(history_root, &id, &sha, &now)
+}
+
+/// Records, for a finished Cheats & Mods write, which game's contents the file
+/// was written for. A failure to record leaves the file an "earlier version"
+/// one (the player is asked once); it never fails the write.
+fn record_bindings(
+    plan: &SharedTransactionPlan,
+    options: &SharedApplyOptions,
+    result: &SharedApplyResult,
+) {
+    if plan.context.adapter != PreviewAdapter::RetroArch {
+        return;
+    }
+    let Ok(game) = plan.context.selected_archive.to_path_buf() else {
+        return;
+    };
+    let Some(game_sha) = game_fingerprint(&game) else {
+        return;
+    };
+    for entry in &result.journal.entries {
+        let wrote = matches!(
+            entry.outcome,
+            SharedApplyOutcome::InstalledNew | SharedApplyOutcome::ReplacedExisting
+        );
+        if let (true, Some(digest), Ok(below)) = (
+            wrote && entry.verification_succeeded,
+            entry.final_destination_digest.as_deref(),
+            entry.plan_entry.destination_relative_path.to_path_buf(),
+        ) && is_cht(&below)
+        {
+            let _ = write_binding(
+                &options.history_root,
+                &result.journal.operation_id,
+                &game_sha,
+                digest,
+            );
+        }
     }
 }
 
@@ -220,7 +346,11 @@ fn apply_with(
             idle(&root)?;
         }
     }
-    Ok(execute_shared_apply(plan, options))
+    let result = execute_shared_apply(plan, options);
+    if !options.dry_run {
+        record_bindings(plan, options, &result);
+    }
+    Ok(result)
 }
 
 /// [`execute_shared_rollback`], refused while RetroArch is running when it

@@ -1015,7 +1015,8 @@ pub use retroarch_bezel::{
 };
 pub use retroarch_cheat_guard::{
     OWN_CHEATS_KEPT, WrittenCht, execute_guarded_cheat_apply, execute_guarded_cheat_rollback,
-    retroarch_cheat_replaceable, retroarch_preview_replaceable, written_cht_for_game,
+    game_fingerprint, retroarch_cheat_replaceable, retroarch_preview_replaceable,
+    tie_to_current_contents, written_cht_for_game,
 };
 pub use retroarch_cheat_library::{
     RETROARCH_CHEAT_LIBRARY_MAX_DEPTH, RETROARCH_CHEAT_LIBRARY_MAX_ENTRIES,

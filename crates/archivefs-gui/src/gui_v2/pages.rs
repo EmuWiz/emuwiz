@@ -3368,6 +3368,42 @@ impl App {
             .native_workflows
             .as_ref()
             .and_then(|workflows| workflows.live_cheats(path));
+        // The cheats switched on in the file Cheats & Mods wrote: how many,
+        // before Play starts, with the way to play without them once.
+        let installed = self
+            .native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.installed_for(ui.ctx(), path).cloned());
+        if let Some((words, button)) = installed
+            .as_ref()
+            .and_then(crate::launch_readiness_page::installed_cheats::card_words)
+        {
+            use crate::launch_readiness_page::installed_cheats::CardButton;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(words);
+                match button {
+                    CardButton::PlayWithoutCheats => {
+                        if ui.small_button("Play without cheats").clicked() {
+                            let route = self
+                                .native_workflows
+                                .as_mut()
+                                .and_then(|w| w.play_without_cheats(ui.ctx(), id));
+                            if let Some(route) = route {
+                                self.go(route);
+                            }
+                        }
+                    }
+                    CardButton::UseForThisGame => {
+                        if ui.small_button("Use them for this game").clicked()
+                            && let Some(w) = self.native_workflows.as_mut()
+                        {
+                            w.use_earlier_cheats(ui.ctx(), path);
+                        }
+                    }
+                    CardButton::None => {}
+                }
+            });
+        }
         match self.game_cheats.show(ui, path, running) {
             Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
                 section: Section::Mods,

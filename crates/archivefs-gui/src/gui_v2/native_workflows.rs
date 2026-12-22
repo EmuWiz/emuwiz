@@ -174,6 +174,9 @@ pub(super) struct NativeWorkflows {
     /// Stage B: the next Play is plain, without the cheats ("Play without
     /// cheats"). Consumed by that Play.
     plain_next: bool,
+    /// The cheats switched on in the file EmuWiz wrote for the game on screen
+    /// (read on a worker; see `launch_readiness_page::installed_cheats`).
+    installed: Option<InstalledEntry>,
     /// The game whose "Play once using …" set the in-memory one-time
     /// emulator choice. It is dropped as soon as that Play has started, was
     /// refused or stopped waiting, so the next Play asks again; nothing of
@@ -860,6 +863,7 @@ impl NativeWorkflows {
             play_check_failed: None,
             copies_changed: None,
             plain_next: false,
+            installed: None,
             play_once_for: None,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
@@ -2203,6 +2207,74 @@ impl NativeWorkflows {
         );
     }
 
+    /// What the file EmuWiz wrote for this game has switched on. `None` while
+    /// a worker reads it (the record and the game file are read there, never on
+    /// the window's thread); asking again later returns it.
+    pub(super) fn installed_for(
+        &mut self,
+        context: &egui::Context,
+        content: &Path,
+    ) -> Option<&launch_readiness_page::installed_cheats::InstalledState> {
+        let stale = self.installed.as_ref().is_some_and(|entry| {
+            entry.content != content
+                || (matches!(entry.slot, InstalledSlot::Ready(_))
+                    && entry.at.elapsed() > std::time::Duration::from_secs(20))
+        });
+        if stale {
+            self.installed = None;
+        }
+        if self.installed.is_none() {
+            self.spawn_installed(context, content, false);
+        }
+        let entry = self.installed.as_mut()?;
+        if let InstalledSlot::Computing(receiver) = &entry.slot {
+            match receiver.try_recv() {
+                Ok(state) => entry.slot = InstalledSlot::Ready(state),
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.installed = None;
+                    return None;
+                }
+            }
+        }
+        match &self.installed.as_ref()?.slot {
+            InstalledSlot::Ready(state) => Some(state),
+            InstalledSlot::Computing(_) => None,
+        }
+    }
+
+    fn spawn_installed(&mut self, context: &egui::Context, content: &Path, tie: bool) {
+        let Ok(history) = archivefs_core::patch_manager::default_shared_history_root() else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        let game = content.to_path_buf();
+        let repaint = context.clone();
+        std::thread::spawn(move || {
+            if tie {
+                // The person said these cheats are for this game: tie them to
+                // the contents as they are now. A refusal shows in the state.
+                let _ = archivefs_core::patch_manager::tie_to_current_contents(&game, &history);
+            }
+            let _ = sender.send(launch_readiness_page::installed_cheats::state(
+                &game, &history,
+            ));
+            repaint.request_repaint();
+        });
+        self.installed = Some(InstalledEntry {
+            content: content.to_path_buf(),
+            at: std::time::Instant::now(),
+            slot: InstalledSlot::Computing(receiver),
+        });
+    }
+
+    /// "Use them for this game": ties an earlier version's cheat file to the
+    /// game's contents, after which Play uses it.
+    pub(super) fn use_earlier_cheats(&mut self, context: &egui::Context, content: &Path) {
+        self.installed = None;
+        self.spawn_installed(context, content, true);
+    }
+
     /// Stage B: Play once without the cheats turned on in Game Details
     /// (offered when the saves cannot be protected or the cheats not used).
     pub(super) fn play_without_cheats(
@@ -2303,6 +2375,30 @@ impl NativeWorkflows {
                 if !self.disc_saves_clear(&context, game_id, asked, &request) {
                     return PlayOutcome::Waiting;
                 }
+                // The cheats switched on in the file EmuWiz wrote for this game
+                // are read on a worker (the game file is fingerprinted there):
+                // Play waits for its answer, and "Play without cheats" does not.
+                let installed = match &*request {
+                    launch_readiness_page::TypedLaunchRequest::RetroArch(r, None)
+                        if !self.plain_next
+                            && archivefs_core::cheat_finder::native_export::has_rule_for_core(
+                                &r.core_stem,
+                            )
+                            && !archivefs_core::archive_mount_stage::is_staged_request(
+                                &r.selected_content_path,
+                                &r.expected_platform_id,
+                            ) =>
+                    {
+                        match self
+                            .installed_for(&context, &r.selected_content_path)
+                            .cloned()
+                        {
+                            Some(found) => Some(found),
+                            None => return PlayOutcome::Waiting,
+                        }
+                    }
+                    _ => None,
+                };
                 self.play_asked = None;
                 // Stage B: cheats saved for this game in Game Details (those
                 // turned on start on, the others can be switched on later):
@@ -2318,17 +2414,17 @@ impl NativeWorkflows {
                     return PlayOutcome::Started;
                 }
                 // A cheat switched on in Cheats & Mods (RetroArch's own cheat
-                // file, written by EmuWiz and unchanged): RetroArch does not
-                // use it at a plain Play, so it goes through the same checked
-                // cheat launch, only with those cheats. Never after "Play
-                // without cheats"; a refusal says why and plain Play stays.
+                // file, written by EmuWiz for this game's exact contents and
+                // unchanged): RetroArch does not use it at a plain Play, so it
+                // goes through the same checked cheat launch, only with those
+                // cheats. Never after "Play without cheats"; a refusal says
+                // why and the plain Play stays.
                 let mut not_used = None;
                 if !plain
                     && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
-                    && let Ok(history) =
-                        archivefs_core::patch_manager::default_shared_history_root()
+                    && let Some(found) = installed.filter(|found| !found.on.is_empty())
                 {
-                    match launch_readiness_page::installed_cheats::offer(r, &history) {
+                    match launch_readiness_page::installed_cheats::offer_from(r, found.written) {
                         launch_readiness_page::installed_cheats::Offer::Use { choice, note } => {
                             self.app.launch_retroarch.start_installed_cheats(
                                 r.clone(),
@@ -8373,6 +8469,18 @@ fn still_checking(kind: launch_readiness_page::GamerBlockerKind) -> bool {
 /// therefore never starts a game by itself.
 fn pending_play_is_live(pending: Option<(i64, u64)>, game: i64, pass: u64) -> bool {
     pending.is_some_and(|(pending_game, seen)| pending_game == game && pass <= seen + 2)
+}
+
+/// The record of one game's cheat file and when it was read.
+struct InstalledEntry {
+    content: PathBuf,
+    at: std::time::Instant,
+    slot: InstalledSlot,
+}
+
+enum InstalledSlot {
+    Computing(mpsc::Receiver<launch_readiness_page::installed_cheats::InstalledState>),
+    Ready(launch_readiness_page::installed_cheats::InstalledState),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

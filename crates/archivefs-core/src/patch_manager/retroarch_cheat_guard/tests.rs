@@ -198,17 +198,10 @@ fn a_running_retroarch_refuses_both_install_and_undo() {
 }
 
 #[test]
-fn only_a_cheat_file_emuwiz_wrote_for_this_game_and_left_unchanged_is_offered() {
+fn only_a_cheat_file_tied_to_this_games_contents_and_left_unchanged_is_offered() {
     let bench = bench(None);
     let game = bench.root.join("Game.zip");
-    fs::write(&game, b"game").unwrap();
-    // Chosen after the game file was last written.
-    fs::File::options()
-        .write(true)
-        .open(&game)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
-        .unwrap();
+    fs::write(&game, b"game one").unwrap();
     let history = bench.root.join("history");
     assert_eq!(written_cht_for_game(&game, &history), WrittenCht::None);
     bench.apply("first", &closed).unwrap();
@@ -221,28 +214,53 @@ fn only_a_cheat_file_emuwiz_wrote_for_this_game_and_left_unchanged_is_offered() 
         written_cht_for_game(&bench.root.join("Other.zip"), &history),
         WrittenCht::None
     );
-    // A game file changed after the write.
-    fs::File::options()
-        .write(true)
-        .open(&game)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000))
-        .unwrap();
+    // Another file moved to the same path, with an older date, is not this game.
+    fs::write(&game, b"game two").unwrap();
     assert!(matches!(
         written_cht_for_game(&game, &history),
-        WrittenCht::Unusable { why, .. } if why.contains("game file changed")
+        WrittenCht::Unusable { why, .. } if why.contains("not the game file")
     ));
-    fs::File::options()
-        .write(true)
-        .open(&game)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
-        .unwrap();
+    fs::write(&game, b"game one").unwrap();
+    assert!(matches!(
+        written_cht_for_game(&game, &history),
+        WrittenCht::Ours(_)
+    ));
     // The player (or RetroArch) changed the cheat file since.
-    let changed = fs::read_to_string(&bench.file).unwrap() + "\n";
-    fs::write(&bench.file, changed).unwrap();
+    let kept = fs::read_to_string(&bench.file).unwrap();
+    fs::write(&bench.file, kept.clone() + "\n").unwrap();
     assert!(matches!(
         written_cht_for_game(&game, &history),
         WrittenCht::Unusable { why, .. } if why.contains("changed since EmuWiz wrote it")
     ));
+    fs::write(&bench.file, kept).unwrap();
+    assert!(matches!(
+        written_cht_for_game(&game, &history),
+        WrittenCht::Ours(_)
+    ));
+}
+
+#[test]
+fn a_file_of_an_earlier_version_is_tied_to_the_game_only_after_the_player_agreed() {
+    let bench = bench(None);
+    let game = bench.root.join("Game.zip");
+    fs::write(&game, b"game one").unwrap();
+    let history = bench.root.join("history");
+    bench.apply("first", &closed).unwrap();
+    // A journal written before the fingerprint existed has no record beside it.
+    fs::remove_dir_all(bench.root.join("retroarch-cheat-bindings")).unwrap();
+    assert_eq!(
+        written_cht_for_game(&game, &history),
+        WrittenCht::Earlier(bench.file.clone())
+    );
+    // The same journal still reads as before: the history holds nothing new.
+    assert!(!discover_shared_apply_history(&history).journals.is_empty());
+    tie_to_current_contents(&game, &history).unwrap();
+    assert_eq!(
+        written_cht_for_game(&game, &history),
+        WrittenCht::Ours(bench.file.clone())
+    );
+    // Refused once the file changed.
+    fs::remove_dir_all(bench.root.join("retroarch-cheat-bindings")).unwrap();
+    fs::write(&bench.file, fs::read_to_string(&bench.file).unwrap() + "\n").unwrap();
+    assert!(tie_to_current_contents(&game, &history).is_err());
 }

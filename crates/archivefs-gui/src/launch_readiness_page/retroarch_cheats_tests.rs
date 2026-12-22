@@ -1166,3 +1166,44 @@ fn a_linked_disc_sheet_stays_on_the_ordinary_route_with_the_reason() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_play() {
+    use super::installed_cheats::{CardButton, InstalledState, Offer, card_words, offer_from};
+    use archivefs_core::patch_manager::WrittenCht;
+    let world = World::new("Genesis Plus GX");
+    let file = world.cheat_file(GAMBATTE_STYLE);
+    match offer_from(&world.request, WrittenCht::Earlier(file.clone())) {
+        Offer::Ordinary(why) => assert!(why.contains("earlier version"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let earlier = InstalledState {
+        written: WrittenCht::Earlier(file.clone()),
+        on: vec!["Infinite Health".into()],
+    };
+    let (words, button) = card_words(&earlier).unwrap();
+    assert!(
+        words.contains("1 cheat (Infinite Health) were saved with an earlier version")
+            && words.ends_with("Use them for this game?"),
+        "{words}"
+    );
+    assert_eq!(button, CardButton::UseForThisGame);
+    let ours = InstalledState {
+        written: WrittenCht::Ours(file),
+        on: vec!["Infinite Health".into(), "Max Ammo".into()],
+    };
+    let (words, button) = card_words(&ours).unwrap();
+    assert!(
+        words.contains("with 2 cheats on: Infinite Health, Max Ammo"),
+        "{words}"
+    );
+    assert_eq!(button, CardButton::PlayWithoutCheats);
+    // Nothing switched on: the page says nothing.
+    assert!(
+        card_words(&InstalledState {
+            written: WrittenCht::None,
+            on: Vec::new()
+        })
+        .is_none()
+    );
+}
