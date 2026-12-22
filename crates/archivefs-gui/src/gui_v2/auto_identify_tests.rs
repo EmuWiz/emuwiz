@@ -744,3 +744,25 @@ fn a_profile_that_has_not_scanned_is_not_a_problem_but_a_lost_library_is() {
     std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
     assert!(!never_scanned_at(error, &database));
 }
+
+#[test]
+fn nothing_scanned_goes_away_once_a_count_or_a_pass_succeeds() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.nothing_scanned = true;
+    assert!(state.status_line().starts_with("Nothing is scanned yet"));
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.nothing_scanned {
+        assert!(Instant::now() < deadline, "a good count never cleared it");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(!state.status_line().starts_with("Nothing is scanned yet"));
+
+    let mut pass = State::default();
+    pass.nothing_scanned = true;
+    pass.finish(now, Ok(AutoPassReport::default()));
+    assert!(!pass.nothing_scanned);
+    assert!(!pass.status_line().starts_with("Nothing is scanned yet"));
+}

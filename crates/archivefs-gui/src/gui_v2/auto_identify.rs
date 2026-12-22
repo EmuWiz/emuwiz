@@ -413,6 +413,8 @@ impl State {
                 self.counts_receiver = None;
             }
             Ok(Ok(counts)) => {
+                // A library that can be counted has been scanned.
+                self.nothing_scanned = false;
                 self.counts = Some(counts);
                 self.counts_error = None;
                 self.counts_receiver = None;
@@ -522,6 +524,7 @@ impl State {
         self.running = None;
         match result {
             Ok(report) => {
+                self.nothing_scanned = false;
                 self.problem = None;
                 self.problem_details = None;
                 if let Some(backup) = &report.backup_taken {
@@ -613,7 +616,7 @@ impl State {
             return format!("Waiting to try again: {problem}");
         }
         if self.nothing_scanned {
-            return "Nothing is scanned yet. This starts by itself once you add a game folder and scan it.".into();
+            return NOTHING_SCANNED_SUMMARY.into();
         }
         if self.waiting_for_other_work {
             if let Some(game) = &self.gaming {
@@ -938,6 +941,10 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
 /// True when `error` is only "there is no library database" and nothing
 /// suggests a library ever existed: a profile that has not scanned yet. Any
 /// other error, or a library that may have gone missing, stays an error.
+/// What is said while the profile has not scanned a game folder.
+pub(super) const NOTHING_SCANNED_SUMMARY: &str =
+    "Nothing is scanned yet. This starts by itself once you add a game folder and scan it.";
+
 fn is_never_scanned(error: &str) -> bool {
     archivefs_core::default_database_path().is_ok_and(|path| never_scanned_at(error, &path))
 }
@@ -1061,6 +1068,8 @@ impl super::App {
                 self.auto_identify.activity_job = None;
                 let summary = if self.auto_identify.stopped_for_session {
                     "Paused. Finished results are kept; resume it from Activity.".to_string()
+                } else if self.auto_identify.nothing_scanned {
+                    NOTHING_SCANNED_SUMMARY.to_string()
                 } else if let Some(problem) = &self.auto_identify.problem {
                     format!("Stopped: {problem}")
                 } else {
