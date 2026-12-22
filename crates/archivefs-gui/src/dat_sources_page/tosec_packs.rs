@@ -7,11 +7,13 @@
 
 use super::{PersistedTosecPack, TosecPackView, tosec_pack_view};
 use archivefs_core::dat::sources::{DatSourceEntry, DatSourcesRevision};
+use archivefs_core::dat::tosec_release_pack::UnusableDat;
 use archivefs_core::dat::tosec_release_pack::change::{PackChange, pack_change};
 use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
 
-type Changes = (String, Option<DatSourcesRevision>, PackChange);
+type Changes = (String, usize, Option<DatSourcesRevision>, PackChange);
 
 #[derive(Default)]
 pub(super) struct TosecPacks {
@@ -37,23 +39,35 @@ impl TosecPacks {
         view
     }
 
-    /// Worked out once for every state of the packs and of the list.
+    /// Worked out once for every state of the packs and of the list, without
+    /// the catalogues that preparing the pack `left_out`.
     pub(super) fn change(
         &self,
         pack_id: &str,
+        left_out: &[UnusableDat],
         list: &[DatSourceEntry],
         revision: &Option<DatSourcesRevision>,
     ) -> Option<PackChange> {
         let mut kept = self.change.borrow_mut();
-        if let Some((of, at, change)) = kept.as_ref()
+        if let Some((of, without, at, change)) = kept.as_ref()
             && of == pack_id
+            && *without == left_out.len()
             && at == revision
         {
             return Some(*change);
         }
         let pack = self.packs.iter().find(|pack| pack.pack_id == pack_id)?;
-        let change = pack_change(pack_id, pack.selected_dats(), list);
-        *kept = Some((pack_id.to_string(), revision.clone(), change));
+        let left: BTreeSet<_> = left_out.iter().map(|dat| &dat.relative_path).collect();
+        let usable = pack
+            .selected_dats()
+            .filter(|dat| !left.contains(&dat.relative_path));
+        let change = pack_change(pack_id, usable, list);
+        *kept = Some((
+            pack_id.to_string(),
+            left_out.len(),
+            revision.clone(),
+            change,
+        ));
         Some(change)
     }
 

@@ -207,6 +207,11 @@ pub(super) struct NativeWorkflows {
     /// The launch input the pages are drawing. Never read by Play or any
     /// other action; see [`launch_input_memo`].
     launch_input_memo: launch_input_memo::LaunchInputMemo,
+    /// The last "why won't it start" answer, held against the very launch
+    /// input it was worked out from: the same input (the memo hands out the
+    /// same one while nothing changed) gives the same answer, and any new
+    /// input is a new look.
+    why_held: std::cell::RefCell<Option<WhyHeld>>,
     /// The interface's context: where background readiness workers count
     /// the answers they hand back, and what a drawn input asks for its next
     /// frame.
@@ -604,6 +609,13 @@ pub(super) struct SavedFileFacts {
     pub file_missing: bool,
 }
 
+/// A held "why won't it start" answer and the launch input it came from.
+struct WhyHeld {
+    game: i64,
+    input: std::rc::Rc<launch_readiness_page::LaunchReadinessInput>,
+    answer: Option<crate::why_wont_start::WhyWontStart>,
+}
+
 /// What the shown game's launch card says about which candidate Play starts.
 pub(super) enum PlaySource {
     /// The launch check has not been drawn or has not finished.
@@ -859,6 +871,7 @@ impl NativeWorkflows {
             rechecking_arcade: false,
             source_refused: false,
             launch_input_memo: Default::default(),
+            why_held: Default::default(),
             context: context.clone(),
             environment_heavy: Default::default(),
             source_job: None,
@@ -1715,6 +1728,37 @@ impl NativeWorkflows {
             &input,
             self.environment_signature(self.launch_input_memo.now()),
         )
+    }
+
+    /// "Why won't this game start?" for the selected game, as the card and
+    /// Play see it. `None` when another game is selected, and also when Play
+    /// can start the game. Worked out once per launch input: the answer is
+    /// held against that input itself, so a change of identity evidence, choice
+    /// or library is a new look, never an old answer.
+    pub(super) fn why_wont_start_answer(
+        &self,
+        game_id: i64,
+        path: &Path,
+    ) -> Option<crate::why_wont_start::WhyWontStart> {
+        if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
+            return None;
+        }
+        let input = self.shown_launch_input().input;
+        if let Some(held) = self.why_held.borrow().as_ref()
+            && held.game == game_id
+            && std::rc::Rc::ptr_eq(&held.input, &input)
+        {
+            return held.answer.clone();
+        }
+        let answer = super::ask_wizzy::why_wont_start_for(
+            &crate::launch_readiness_page::gamer_play_action(&input),
+        );
+        *self.why_held.borrow_mut() = Some(WhyHeld {
+            game: game_id,
+            input,
+            answer: answer.clone(),
+        });
+        answer
     }
 
     /// The Library's selected-game panel: the same projection as Game
@@ -3632,12 +3676,14 @@ impl NativeWorkflows {
         } else {
             let ask = crate::workflow_status_view::show(ui, &status, ui_state);
             let (said, removed) = (page.status_said(), page.just_removed());
-            ask.or(crate::workflow_status_view::show_way_back(
+            let way_back = crate::workflow_status_view::show_way_back(
                 ui,
                 said,
                 removed,
                 page.pack_just_used(),
-            ))
+            );
+            crate::workflow_status_view::show_not_added(ui, page.not_added());
+            ask.or(way_back)
         }?;
         match &ask {
             Ask::Cancel => {
@@ -5928,7 +5974,16 @@ impl NativeWorkflows {
         // Emulator scans, firmware evidence, emulator choices and settings.
         environment.hash(&mut hasher);
         // A MAME answer that was dropped (the set changed): ask MAME again.
-        crate::arcade_mame_probe::answers_dropped().hash(&mut hasher);
+        // Only what the probe takes for a set can have had one (a ZIP, or a
+        // folder named like a set: no extension), so no other game is rebuilt
+        // (and no test sees another test's drop) when some set's answer is
+        // dropped. Decided from the name alone: nothing is read while drawing.
+        if self.selected.as_deref().is_some_and(|path| {
+            path.extension()
+                .is_none_or(|extension| extension.eq_ignore_ascii_case("zip"))
+        }) {
+            crate::arcade_mame_probe::answers_dropped().hash(&mut hasher);
+        }
         // The library: generation, and which loaded snapshots are in use.
         self.app.database_generation.0.hash(&mut hasher);
         self.app

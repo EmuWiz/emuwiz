@@ -10,7 +10,10 @@ fn system_copy(dir: &Path, which: &str, name: &str) -> PathBuf {
         .expect("system program");
     let path = dir.join(name);
     let _ = fs::remove_file(&path);
-    fs::copy(source, &path).unwrap();
+    // Copied by another process: a test starting a program at that moment
+    // would otherwise hold the copy open for writing (ETXTBSY).
+    let copied = Command::new("cp").arg(source).arg(&path).status();
+    assert!(copied.unwrap().success());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     fs::canonicalize(path).unwrap()
 }

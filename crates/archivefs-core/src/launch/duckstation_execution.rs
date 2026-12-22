@@ -762,7 +762,7 @@ impl LaunchedDuckStationProcess {
     /// running. Safe to call every GUI frame.
     pub fn poll(&mut self) -> Option<&ProcessExitReport> {
         if self.watched.poll().is_some() {
-            self.linked_layout.retire();
+            self.linked_layout.retire_in_background();
         }
         self.watched.poll()
     }
