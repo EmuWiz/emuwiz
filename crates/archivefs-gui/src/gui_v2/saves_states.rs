@@ -675,12 +675,13 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         summary(ui, &records);
     }
     if let Some(game) = &selected_game {
-        let targets = records
-            .iter()
-            // Serial matches are display-only: never a snapshot target.
-            .filter(|record| record_belongs_to_game(record, game))
-            .filter_map(|record| super::save_snapshots::snapshot_target(record, game).ok())
-            .collect();
+        let targets = history_targets(
+            &records,
+            game,
+            &app.library.games,
+            &app.saves_states.state_names,
+            &app.saves_states.name_matches,
+        );
         let key = super::save_snapshots::pre_cheat_key(game);
         super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
         snapshot_overview(ui, &app.saves_states.snapshots);
@@ -1507,6 +1508,36 @@ pub(super) fn game_association_listed(
     } else {
         None
     }
+}
+
+/// The saves whose snapshots the page loads for `game`: every save tied to
+/// it, plus each RetroArch save state listed by its file name (owner
+/// 2026-12-02: backed up without identity, always Try restore). Serial
+/// matches are display-only and never a target; a battery save matched only
+/// by name is not one either (its backups are an open owner question).
+pub(super) fn history_targets(
+    records: &[&PersistentStateRecord],
+    game: &Game,
+    library: &[Game],
+    names: &archivefs_core::save_library::state_names::Associations,
+    found: &NameMatches,
+) -> Vec<super::save_snapshots::SnapshotTarget> {
+    records
+        .iter()
+        .filter_map(
+            |record| match game_association_listed(record, game, library, names, found)? {
+                GameAssociation::Confirmed => {
+                    super::save_snapshots::snapshot_target(record, game).ok()
+                }
+                GameAssociation::MatchedByFilename
+                    if record.state_type == PersistentStateType::SaveState =>
+                {
+                    Some(super::save_snapshots::filename_target(record, game))
+                }
+                _ => None,
+            },
+        )
+        .collect()
 }
 
 /// A state named like this game's and written while EmuWiz ran this game

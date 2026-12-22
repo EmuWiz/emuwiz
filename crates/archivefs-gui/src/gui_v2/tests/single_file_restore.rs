@@ -1241,3 +1241,60 @@ fn restoring_a_checked_copy_shows_its_limits_before_anything_is_confirmed() {
     // Nothing is written until the person confirms.
     assert_eq!(std::fs::read(&copy_path).unwrap(), b"CHECKPOINT-TWO-LATER");
 }
+
+/// Owner design 2026-12-02: an existing RetroArch save state listed under a
+/// game only by its file name is backed up without identity (always Try
+/// restore). Its backups panel must load through the page's own history job;
+/// before dev.10.6 the page left it out of that job, so the panel said
+/// "Snapshots have not been checked yet." for ever.
+#[test]
+fn a_save_state_listed_by_its_file_name_has_its_backups_checked_and_can_be_backed_up() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let state = world.dir.path().join("saves/Synthetic.state1");
+    std::fs::write(&state, b"STATE-BYTES").unwrap();
+    let mut record = state_record(PersistentStateType::SaveState, StateEmulator::RetroArch);
+    record.path = state.clone();
+    record.game_identity.clear();
+    let mut app = world.app(&context);
+    app.saves_states.inventory = Some(saves_inventory(vec![record.clone()]));
+    app.saves_states.name_matches.insert(
+        state.clone(),
+        archivefs_core::save_library::state_names::FilenameMatch::Unique(1),
+    );
+    // As when the page first opens for this game: nothing loaded yet.
+    app.saves_states.snapshots.report = None;
+    app.saves_states.snapshots.loaded_for = None;
+
+    let mut strings = Vec::new();
+    for _ in 0..500 {
+        strings = shown(&context, &mut app);
+        app.poll(&context);
+        if app.saves_states.snapshots.history_job.is_none()
+            && app.saves_states.snapshots.report.is_some()
+        {
+            strings = shown(&context, &mut app);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let report = app
+        .saves_states
+        .snapshots
+        .report
+        .as_ref()
+        .expect("history loaded");
+    assert!(
+        report.records.contains_key(&state),
+        "the state's backups were checked: {strings:?}"
+    );
+    assert!(
+        !has(&strings, "Snapshots have not been checked yet."),
+        "{strings:?}"
+    );
+    assert!(
+        has(&strings, "No snapshots of this save yet."),
+        "{strings:?}"
+    );
+    assert!(has(&strings, "Create snapshot"), "{strings:?}");
+}
