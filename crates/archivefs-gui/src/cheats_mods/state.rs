@@ -617,8 +617,6 @@ pub(crate) enum CheatPreviewFailure {
     DuckStationNative(archivefs_core::patch_manager::DuckStationNativeRefusal),
     Shared(SharedPreviewError),
     Materialization(RetroArchMaterializationError),
-    /// Generating, staging, or previewing a selected-cheat install failed.
-    InstallPlan(CheatInstallPlanError),
     /// Generating, staging, or previewing a Dolphin Gecko install failed.
     DolphinInstallPlan(DolphinInstallPlanError),
     /// Generating, staging, or previewing a Xenia patch install failed.
@@ -639,7 +637,6 @@ impl std::fmt::Display for CheatPreviewFailure {
             Self::DuckStationNative(refusal) => formatter.write_str(&refusal.explain()),
             Self::Shared(error) => error.fmt(formatter),
             Self::Materialization(error) => error.fmt(formatter),
-            Self::InstallPlan(error) => error.fmt(formatter),
             Self::DolphinInstallPlan(error) => error.fmt(formatter),
             Self::XeniaInstallPlan(error) => error.fmt(formatter),
             Self::Pcsx2InstallPlan(error) => error.fmt(formatter),

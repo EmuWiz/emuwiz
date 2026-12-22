@@ -8089,22 +8089,6 @@ pub(crate) fn generated_staging_job_root(backup_root: &Path, name: &str) -> Path
     archivefs_core::patch_manager::new_staging_job_root(&base)
 }
 
-/// The private directory generated cheat files are staged into before they
-/// enter the transaction pipeline. Kept beside the other managed roots so
-/// it is never a directory the user browses or an emulator reads.
-/// Every `default_generated_*_staging_root` returns a fresh, job-private
-/// subdirectory of its adapter's staging directory (see
-/// `archivefs_core::patch_manager::new_staging_job_root`), so concurrent or
-/// repeated installs never share a staged path.
-pub(crate) fn default_generated_cheat_staging_root() -> Result<PathBuf, String> {
-    default_shared_backup_root()
-        .map(|root| generated_staging_job_root(&root, "generated-cheats"))
-        .map_err(|error| format!("Staging root unavailable: {}", error.detail))
-}
-
-/// The private directory staged Dolphin GameSettings files are written
-/// into before they enter the transaction pipeline - the Dolphin
-/// equivalent of `default_generated_cheat_staging_root`.
 /// The private directory a local PCSX2 `.pnach` install stages its merged
 /// output into before it enters the transaction pipeline - kept separate
 /// from every other adapter's staging root for the same reason as
@@ -8126,6 +8110,13 @@ pub(crate) fn default_generated_dolphin_local_staging_root() -> Result<PathBuf, 
         .map_err(|error| format!("Staging root unavailable: {}", error.detail))
 }
 
+/// The private directory staged Dolphin GameSettings files are written into
+/// before they enter the transaction pipeline. Kept beside the other managed roots so
+/// it is never a directory the user browses or an emulator reads.
+/// Every `default_generated_*_staging_root` returns a fresh, job-private
+/// subdirectory of its adapter's staging directory (see
+/// `archivefs_core::patch_manager::new_staging_job_root`), so concurrent or
+/// repeated installs never share a staged path.
 pub(crate) fn default_generated_dolphin_staging_root() -> Result<PathBuf, String> {
     default_shared_backup_root()
         .map(|root| generated_staging_job_root(&root, "generated-dolphin"))

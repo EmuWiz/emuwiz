@@ -1002,14 +1002,6 @@ pub(crate) fn show_shared_cheat_preview(
                     widgets::StatusTone::Pending,
                 )
             }
-            CheatPreviewOutcome::Failed(CheatPreviewFailure::InstallPlan(error)) => {
-                widgets::banner(
-                    ui,
-                    "Install preview blocked",
-                    &error.detail,
-                    widgets::StatusTone::Blocked,
-                )
-            }
             CheatPreviewOutcome::NativePlanned => {}
             CheatPreviewOutcome::Failed(error) => widgets::banner(
                 ui,
