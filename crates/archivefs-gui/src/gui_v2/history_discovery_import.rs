@@ -35,6 +35,20 @@ pub(super) struct State {
     details_page: usize,
     changed: bool,
 }
+/// One page of import history. A profile that has not scanned yet has no
+/// library and no imports: an empty page, not an error. A library that may
+/// have existed keeps the real error.
+fn read_history(
+    path: &std::path::Path,
+    offset: usize,
+) -> Result<Vec<DiscoveryImportOperation>, String> {
+    if archivefs_core::library_absence(path) == archivefs_core::LibraryAbsence::NeverCreated {
+        return Ok(Vec::new());
+    }
+    let db = Database::open_read_only(path).map_err(|e| e.to_string())?;
+    Ok(db.discovery_import_history(offset, PAGE)?)
+}
+
 impl State {
     pub(super) fn poll_background(&mut self) -> bool {
         self.poll();
@@ -68,8 +82,7 @@ impl State {
                 Some(p) => p,
                 None => archivefs_core::default_database_path().map_err(|e| e.to_string())?,
             };
-            let db = Database::open_read_only(&path).map_err(|e| e.to_string())?;
-            let ops = db.discovery_import_history(offset, PAGE)?;
+            let ops = read_history(&path, offset)?;
             Ok(Value::Loaded(path, ops))
         });
     }
