@@ -2177,6 +2177,15 @@ fn moved_then_played(cross: bool) -> (Set, Plan, PathBuf) {
 /// drives yet: then the game stays, both files kept, Undo stays offered.
 #[test]
 fn undo_brings_a_save_made_since_the_move_back_with_the_game() {
+    // A carried save the plan points anywhere else is refused unchanged.
+    let (set, plan, first_save) = moved_then_played(false);
+    let mut forged = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap();
+    let elsewhere = set.files[3].with_file_name("Other.srm");
+    forged.companions.last_mut().unwrap().source_path = elsewhere.clone();
+    let state = apply_undo(&set.fx.ctx(), &forged, &plan_digest(&forged));
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    assert!(!exists(&elsewhere) && exists(&first_save) && exists(&set.moved(0)));
+
     let (set, plan, first_save) = moved_then_played(false);
     let undo = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap();
     assert!(
@@ -2211,11 +2220,13 @@ fn undo_brings_a_save_made_since_the_move_back_with_the_game() {
     assert!(exists(&set.moved(0)));
 
     // Moved to another drive: kept, named.
-    let (set, plan, first_save) = moved_then_played(true);
-    let why = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap_err();
-    assert!(why.contains("another drive"), "{why}");
-    assert_eq!(read(&first_save), Some(pattern(8192, 7)));
-    assert!(!exists(&set.files[3]));
+    if needs_cross() {
+        let (set, plan, first_save) = moved_then_played(true);
+        let why = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap_err();
+        assert!(why.contains("another drive"), "{why}");
+        assert_eq!(read(&first_save), Some(pattern(8192, 7)));
+        assert!(!exists(&set.files[3]));
+    }
 }
 
 /// ORACLE point 4: RetroArch is read again when the Undo starts. An Undo

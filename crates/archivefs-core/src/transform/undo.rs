@@ -138,7 +138,35 @@ pub(crate) fn undo_matches_relocation(ctx: &Context<'_>, undo: &Plan) -> Result<
         Some(sum) if !of_complete_sum.is_empty() && sum == *of_complete_sum => {}
         _ => return refuse("the relocation's recorded outcome"),
     }
-    let companions = fwd.companions.len() == undo.companions.len()
+    // Saves made beside the game since the move, which the Undo takes back
+    // with it (owner 2026-12-22): only after every file of the relocation,
+    // only same-drive, each a plain save with no library row or kept
+    // original, from the game's new folder back to its old one under the
+    // same name, and never a file of the relocation itself.
+    let carried = undo
+        .companions
+        .get(fwd.companions.len()..)
+        .unwrap_or_default();
+    let fwd_paths: Vec<&std::path::Path> = fwd
+        .members()
+        .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
+        .collect();
+    let carried_ok = carried.is_empty()
+        || (fwd.strategy == Strategy::AtomicRename
+            && carried.iter().all(|c| {
+                c.role == CompanionRole::Save
+                    && c.catalogue_binding.is_none()
+                    && c.retired_path.is_none()
+                    && c.published_identity.as_ref() == Some(&c.source_identity)
+                    && c.source_path.parent() == fwd.source_path.parent()
+                    && c.destination_path.parent() == fwd.destination_path.parent()
+                    && c.source_path.file_name().is_some()
+                    && c.source_path.file_name() == c.destination_path.file_name()
+                    && !fwd_paths.contains(&c.source_path.as_path())
+                    && !fwd_paths.contains(&c.destination_path.as_path())
+            }));
+    let companions = carried_ok
+        && fwd.companions.len() <= undo.companions.len()
         && fwd
             .companions
             .iter()

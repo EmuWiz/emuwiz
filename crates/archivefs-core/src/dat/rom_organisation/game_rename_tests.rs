@@ -2693,7 +2693,10 @@ fn a_group_undo_carries_on_past_a_step_that_cannot_be_undone_and_says_so() {
         refused.contains("Step 2 of 3 could not be undone"),
         "{refused}"
     );
-    assert!(refused.contains("2 file(s) are back"), "{refused}");
+    assert!(
+        refused.contains("Partly undone: 2 of 3 file(s)"),
+        "{refused}"
+    );
     assert!(refused.contains("1 are still renamed"), "{refused}");
     assert!(dir.join("three_X.nes").exists(), "the later step is back");
     assert!(dir.join("one_X.nes").exists(), "the earlier step is back");
@@ -3088,7 +3091,7 @@ fn one_missing_file_does_not_hold_back_the_rest_of_its_batch() {
     assert!(dir.join("one_X.nes").exists(), "{result:?}");
     assert!(dir.join("three_X.nes").exists(), "{result:?}");
     let why = result.unwrap_err();
-    assert!(why.contains("2 file(s) are back"), "{why}");
+    assert!(why.contains("Partly undone: 2 of 3 file(s)"), "{why}");
     assert!(why.contains("1 file(s) could not be put back"), "{why}");
     assert!(why.contains("two.nes: it was moved or deleted"), "{why}");
     assert!(!why.contains("RolledBack {"), "{why}");
