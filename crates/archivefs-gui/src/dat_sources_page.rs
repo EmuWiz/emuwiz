@@ -881,6 +881,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) coverage_loading: bool,
     pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
+    pub(crate) unfinished_imports:
+        Vec<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
     /// A replace-in-place update can be undone in one step.
     pub(crate) pack_undo_available: bool,
     pub(crate) recommended_preview: bool,
@@ -937,6 +939,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) action_error: Option<String>,
     pub(crate) pending_consequences: Vec<String>,
     pub(crate) running: Option<RunningJobView>,
+    /// A pack import, staging or activation on the catalogue worker.
+    pub(crate) catalogue_work: Option<RunningJobView>,
     /// Any page-owned worker is running, including an explicit managed-DAT
     /// check/update which intentionally has no generic cancellation button.
     pub(crate) background_busy: bool,
@@ -2410,6 +2414,14 @@ pub(crate) fn rename_plan_page_bounds(total: usize, page: usize) -> (usize, usiz
 /// the global preferences by accident.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DatSourcesPageAction {
+    /// Imports a pack whose import did not finish.
+    TryImportAgain {
+        source: PathBuf,
+    },
+    /// Takes such an import off the page.
+    ForgetImport {
+        source: PathBuf,
+    },
     /// Runs the last audit again, reading the files on network or
     /// archive-mounted storage it skipped. `confirmed` is the number of
     /// files and the size the person was shown.
@@ -3677,13 +3689,10 @@ pub(crate) struct DatSourcesPageState {
     mame_replacement_job: Option<RunningMameReplacementJob>,
     /// A TOSEC pack import/staging running on its own worker thread.
     tosec_job: Option<tosec_job::RunningTosecJob>,
+    /// Asks whether a pack's drive answers; only the import worker waits.
+    storage: archivefs_core::source_availability::StorageWatch,
     /// The once-per-session look at Downloads for a freshly downloaded pack.
-    pack_detect: Option<
-        Receiver<(
-            Vec<archivefs_core::dat::pack_detect::DetectedPack>,
-            pack_autodetect::Reconciled,
-        )>,
-    >,
+    pack_detect: Option<Receiver<pack_autodetect::FoundAtStart>>,
     pack_detect_started: bool,
     /// The library change the left-off catalogues were last reconciled for.
     pack_reconcile_seen: u64,
@@ -3983,6 +3992,9 @@ impl DatSourcesPageState {
             managed_job: None,
             update_all: update_all::Coordinator {
                 pack_undo_available,
+                attempts: archivefs_core::dat::tosec_release_pack::attempts::load(
+                    &tosec_packs_path,
+                ),
                 ..Default::default()
             },
             update_health: update_health::Coordinator::default(),
@@ -4038,6 +4050,7 @@ impl DatSourcesPageState {
             job: None,
             mame_replacement_job: None,
             tosec_job: None,
+            storage: archivefs_core::source_availability::StorageWatch::shared().clone(),
             pack_detect: None,
             pack_detect_started: false,
             pack_reconcile_seen: 0,
@@ -5077,6 +5090,8 @@ impl DatSourcesPageState {
             DatSourcesPageAction::ImportTosecPackOneStep { path } => {
                 self.start_pack_import(path);
             }
+            DatSourcesPageAction::TryImportAgain { source } => self.try_import_again(&source),
+            DatSourcesPageAction::ForgetImport { source } => self.forget_import(&source),
             DatSourcesPageAction::RetryManagedDat { source_id } => {
                 self.start_update_all(Some(source_id));
             }
@@ -5134,6 +5149,11 @@ impl DatSourcesPageState {
                     // The visible card flips to "Stopping…" this frame; the job
                     // stays busy until the worker confirms termination.
                     job.cancel_requested = true;
+                } else if let Some(cancel) =
+                    self.tosec_job.as_ref().and_then(|job| job.cancel.as_ref())
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                    self.note_cancel();
                 }
             }
             DatSourcesPageAction::Revert => {
@@ -6373,6 +6393,7 @@ impl DatSourcesPageState {
     fn register_inventory(
         &mut self,
         inventory: archivefs_core::dat::tosec_release_pack::TosecPackInventory,
+        gone: &BTreeSet<String>,
     ) -> Option<RegisteredPack> {
         self.tosec_action_error = None;
         // A partial inventory must never be saved: staging later treats the
@@ -6392,10 +6413,23 @@ impl DatSourcesPageState {
             );
             return None;
         }
+        // The unpacked copy of this very pack was deleted by hand: the new copy
+        // has its place and name, and takes over its entry with the choices.
+        let takes_over = |pack: &PersistedTosecPack| {
+            pack.pack_id == inventory.pack_id
+                && gone.contains(&pack.pack_id)
+                && !matches!(
+                    archivefs_core::dat::tosec_release_pack::suggest::compare_pack_dats(
+                        &inventory.dats,
+                        &pack.dats
+                    ),
+                    archivefs_core::dat::tosec_release_pack::suggest::PackRelation::Unrelated
+                )
+        };
         if self
             .tosec_packs
             .iter()
-            .any(|pack| pack.pack_id == inventory.pack_id)
+            .any(|pack| pack.pack_id == inventory.pack_id && !takes_over(pack))
         {
             self.tosec_action_error = Some(
                 "This TOSEC release pack is already configured. Remove it first before importing a new inventory."
@@ -6416,11 +6450,22 @@ impl DatSourcesPageState {
         newest_first.sort_by_key(|pack| std::cmp::Reverse(pack.imported_unix_seconds));
         for pack in newest_first {
             match compare_pack_dats(&inventory.dats, &pack.dats) {
+                PackRelation::Identical if gone.contains(&pack.pack_id) => {
+                    older.push(pack);
+                    update_note.get_or_insert_with(|| {
+                        let stays = if takes_over(pack) {
+                            ""
+                        } else {
+                            " The older entry stays until you remove it."
+                        };
+                        format!("The same release as a pack whose folder is no longer there, so this copy is used from now on. Your previous choices were kept.{stays}")
+                    });
+                }
                 PackRelation::Identical => {
                     // Not a failure: the pack is already installed.
-                    self.update_all.pack_notice = Some(format!(
-                        "Nothing to update: this is the same release as the pack you already have ({} catalogues, identical content). Your catalogues are unchanged.",
-                        pack.dats.len()
+                    self.update_all.pack_notice = Some(tosec_job::already_have_text(
+                        pack.dats.len(),
+                        pack.imported_unix_seconds,
                     ));
                     return None;
                 }
@@ -6470,6 +6515,7 @@ impl DatSourcesPageState {
         }
         let pack_id = inventory.pack_id.clone();
         let mut next = self.tosec_packs.to_vec();
+        next.retain(|pack| pack.pack_id != pack_id);
         next.push(PersistedTosecPack {
             pack_id: inventory.pack_id,
             root_path: inventory.pack_root,
@@ -8177,6 +8223,7 @@ impl DatSourcesPageState {
             coverage_loading: self.coverage_loading(),
             coverage_unreadable: self.update_all.coverage_unreadable,
             pack_notice: self.update_all.pack_notice.clone(),
+            unfinished_imports: self.unfinished_imports(),
             pack_undo_available: self.update_all.pack_undo_available,
             recommended_preview: self.update_all.confirm_recommended,
             update_health: self.health_rows(
@@ -8270,6 +8317,18 @@ impl DatSourcesPageState {
                     .as_ref()
                     .map(|tracker| tracker.view(job.started_at.elapsed().as_secs())),
                 platform_display: job.platform_display.clone(),
+            }),
+            catalogue_work: self.tosec_job.as_ref().map(|job| {
+                let asked = job.cancel.as_ref();
+                RunningJobView {
+                    source_id: String::new(),
+                    what: "Working on your catalogues",
+                    detail: job.detail.clone(),
+                    cancellable: asked.is_some(),
+                    cancellation_requested: asked.is_some_and(|c| c.load(Ordering::Relaxed)),
+                    progress: None,
+                    platform_display: None,
+                }
             }),
             library_folders: self.library_folders.clone(),
             audit: self
@@ -10368,7 +10427,7 @@ pub(crate) fn show_dat_sources_page(
 
     save_result::show(ui, &view.save_results);
 
-    if let Some(running) = &view.running
+    if let Some(running) = view.running.as_ref().or(view.catalogue_work.as_ref())
         && let Some(job_action) = show_running_job(ui, running)
     {
         action = Some(job_action);
@@ -12798,7 +12857,13 @@ fn show_tosec_release_packs_section(
             widgets::StatusTone::Blocked,
         );
     }
-    if let Some(error) = &view.tosec_action_error {
+    // An import's reason is shown once, with its button, at the top.
+    if let Some(error) = view.tosec_action_error.as_ref().filter(|error| {
+        !view
+            .unfinished_imports
+            .iter()
+            .any(|one| one.reason == **error)
+    }) {
         widgets::banner(
             ui,
             "TOSEC release-pack action could not be completed",

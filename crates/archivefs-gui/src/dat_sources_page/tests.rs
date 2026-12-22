@@ -33,6 +33,7 @@ use archivefs_core::safe_read::TrustedRoots;
 use super::*;
 
 mod cue_bin_order;
+mod interrupted_import;
 mod multidisc_order;
 mod save_results;
 mod tosec_bulk;
@@ -10556,7 +10557,9 @@ fn importing_an_updated_pack_neither_loses_a_choice_nor_turns_one_on() {
     // The one-step import, for someone who has Archimedes games: Games was
     // left off before, so it is not suggested again.
     let inventory = inventory_release_pack(&new).unwrap();
-    let registered = page.register_inventory(inventory).expect("an update");
+    let registered = page
+        .register_inventory(inventory, &Default::default())
+        .expect("an update");
     let owned = ["Acorn Archimedes".to_string()].into();
     page.finish_pack_import(registered, owned, &Default::default(), false);
     let ticked = ticked_names(&page, "new");
@@ -10712,7 +10715,10 @@ fn a_pack_with_no_readable_catalogue_is_not_imported() {
         archivefs_core::dat::tosec_release_pack::inventory_release_pack(&new).unwrap();
     let dats = inventory.dats.drain(..).map(|dat| dat.relative_path);
     inventory.unreadable_dats = dats.collect();
-    assert!(page.register_inventory(inventory).is_none());
+    assert!(
+        page.register_inventory(inventory, &Default::default())
+            .is_none()
+    );
     assert_eq!(page.tosec_packs.len(), before);
     let error = page.tosec_action_error.unwrap();
     assert!(error.contains("Nothing imported"), "{error}");

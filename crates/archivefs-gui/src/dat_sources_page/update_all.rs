@@ -34,6 +34,12 @@ pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
     pub(super) pack_undo_available: bool,
+    /// The download being imported by itself; noted as done when it is.
+    pub(super) importing_download: Option<String>,
+    /// The ZIP or folder being imported.
+    pub(super) importing: Option<PathBuf>,
+    /// Imports that did not finish, as last read from their notes.
+    pub(super) attempts: Vec<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
     /// What imports and refreshes did to the person's choices, for Activity.
     pub(super) activity_notes: Vec<String>,
     pub(super) coverage: Vec<CoverageRow>,
@@ -628,7 +634,7 @@ impl DatSourcesPageState {
         }
         let inventory =
             archivefs_core::dat::tosec_release_pack::inventory_release_pack(&root).unwrap();
-        let Some(registered) = self.register_inventory(inventory) else {
+        let Some(registered) = self.register_inventory(inventory, &BTreeSet::new()) else {
             // Nothing was imported: remove the folder this step just unpacked
             // so a retry is not refused as "already imported".
             if let Some(folder) = extracted {
@@ -637,7 +643,7 @@ impl DatSourcesPageState {
             return;
         };
         let owned = owned_platforms(self.database_path.as_deref());
-        let formats = owned_formats(self.database_path.as_deref(), &owned);
+        let formats = owned_formats(self.database_path.as_deref(), &owned, &Arc::default());
         self.finish_pack_import(registered, owned, &formats, false);
     }
 
@@ -675,9 +681,10 @@ impl DatSourcesPageState {
         let systems: BTreeSet<String> = suggested.iter().map(|k| k.system.clone()).collect();
         pack.selections.extend(suggested.iter().cloned());
         let anything_on = pack.selected_dats().next().is_some();
-        if archivefs_core::dat::tosec_release_pack::save_tosec_packs(&self.tosec_packs_path, &next)
-            .is_err()
+        if let Err(error) =
+            archivefs_core::dat::tosec_release_pack::save_tosec_packs(&self.tosec_packs_path, &next)
         {
+            self.tosec_action_error = Some(format!("Its choices could not be saved ({error})."));
             return;
         }
         self.tosec_packs = next.into();
@@ -848,6 +855,54 @@ fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
 }
 
 /// The compact catalogue overview at the top of the page.
+/// Each import that did not finish: what, why, and the way on.
+fn show_unfinished_imports(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+) -> Option<DatSourcesPageAction> {
+    let mut action = None;
+    for one in &view.unfinished_imports {
+        let name = one.source.file_name().map_or_else(
+            || one.source.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        ui.push_id(("unfinished-import", &one.source), |ui| {
+            ui.strong(format!("Catalogue pack \u{201c}{name}\u{201d}"))
+                .on_hover_text(one.source.display().to_string());
+            ui.label(one.text());
+            ui.horizontal_wrapped(|ui| {
+                if widgets::action_button(
+                    ui,
+                    one.button(),
+                    widgets::ActionStyle::Secondary,
+                    !view.background_busy,
+                )
+                .on_disabled_hover_text("Waits for the catalogue work that is running.")
+                .clicked()
+                {
+                    action = Some(DatSourcesPageAction::TryImportAgain {
+                        source: one.source.clone(),
+                    });
+                }
+                if widgets::action_button(
+                    ui,
+                    "Don\u{2019}t show again",
+                    widgets::ActionStyle::Quiet,
+                    true,
+                )
+                .on_hover_text("Takes it off this page. The file stays where it is.")
+                .clicked()
+                {
+                    action = Some(DatSourcesPageAction::ForgetImport {
+                        source: one.source.clone(),
+                    });
+                }
+            });
+        });
+    }
+    action
+}
+
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let rows = || {
@@ -1016,6 +1071,9 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         if let Some(notice) = &view.pack_notice {
             ui.label(notice);
         }
+        if let Some(asked) = show_unfinished_imports(ui, view) {
+            action = Some(asked);
+        }
         if view.pack_undo_available
             && widgets::action_button(
                 ui,
@@ -1163,11 +1221,17 @@ pub(super) type OwnedFormats = std::collections::BTreeMap<String, BTreeSet<Strin
 /// The formats of the person's files for each owned platform, keyed by its
 /// canonical id (the existing format-aware acquisition rule,
 /// [`archivefs_core::dat::auto_catalogues::owned_formats`]). Reads the
-/// library index only, never a game file's content. Empty without a library.
+/// library index and, of a sample of ZIPs, the names in them, for a limited
+/// time; never a game file's content. A system whose ZIPs did not answer has
+/// no formats, which means "not known". Empty without a library.
 pub(super) fn owned_formats(
     database_path: Option<&Path>,
     owned: &BTreeSet<String>,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
 ) -> OwnedFormats {
+    use archivefs_core::dat::auto_catalogues;
+    let zips =
+        archivefs_core::zip_open::NameReader::new(auto_catalogues::FORMATS_TIME, cancel.clone());
     let mut formats = OwnedFormats::new();
     let Some(db) =
         database_path.and_then(|path| archivefs_core::Database::open_read_only(path).ok())
@@ -1178,9 +1242,10 @@ pub(super) fn owned_formats(
         let canonical = archivefs_core::canonical_platform_for_alias(platform)
             .unwrap_or(platform)
             .to_string();
-        formats.entry(canonical).or_default().extend(
-            archivefs_core::dat::auto_catalogues::owned_formats(&db, platform),
-        );
+        formats
+            .entry(canonical)
+            .or_default()
+            .extend(auto_catalogues::owned_formats(&db, platform, &zips));
     }
     formats
 }
