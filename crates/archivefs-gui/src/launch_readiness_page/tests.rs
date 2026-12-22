@@ -4868,11 +4868,35 @@ fn an_emulator_that_cannot_start_the_game_says_why_on_its_launch_card() {
     let mut whdload_state = AmigaWHDLoadLaunchState::default();
     let choices = launch_choice::LaunchChoiceState::default();
     let mut choice_action = None;
+    let input = LaunchReadinessInput::Plan {
+        plan: plan.clone(),
+        retroarch: None,
+        retroarch_scanned: true,
+        standalone_scans_complete: true,
+        dolphin: None,
+        pcsx2: None,
+        duckstation: None,
+        ppsspp: None,
+        rpcs3: None,
+        xemu: None,
+        xenia: None,
+        melonds: None,
+        cemu: None,
+        flycast: None,
+        xroar: None,
+        azahar: None,
+        vita3k: None,
+        vice: None,
+        amiga_whdload: None,
+        #[cfg(target_os = "linux")]
+        shadps4: None,
+    };
     let ctx = egui::Context::default();
     let output = ctx.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             show_candidate(
                 ui,
+                &input,
                 &plan,
                 &plan.candidates[0],
                 None,

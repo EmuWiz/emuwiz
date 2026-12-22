@@ -395,6 +395,10 @@ pub(crate) fn held_choice_gated(
         .find(|own| !own.is_empty());
     let mut line = if detail.is_empty() {
         format!("Your chosen {display_name} can't start this game.")
+    } else if chosen_copy::is_choices_unreadable_text(detail) {
+        // The saved choices can't be read, so the player may never have
+        // chosen this emulator: say that, never that a chosen copy is gone.
+        detail.to_owned()
     } else {
         chosen_copy::held_sentence(display_name, detail)
     };

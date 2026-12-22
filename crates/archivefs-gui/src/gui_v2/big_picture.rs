@@ -330,6 +330,17 @@ impl BigPicture {
         self.actions.clear();
         self.play_refusal = None;
     }
+
+    /// Once the check Play waited for has answered, "Checking…" gives way to
+    /// what happened: nothing once it started, else where the reason is. It
+    /// runs before anything that skips the Launch step's own Play, so a
+    /// refused "Play once" never leaves "Checking…" above the real reason.
+    fn settle_play_wait(&mut self, pending: bool, started: bool) {
+        if self.play_waiting && !pending {
+            self.play_waiting = false;
+            self.notice = launch_play_notice(started, false);
+        }
+    }
 }
 
 /// The controller on an ordinary page: it moves real keyboard focus, and Select
@@ -1020,14 +1031,6 @@ impl App {
     /// a fresh press or click runs it; the page below shows every check, and
     /// a refusal or a needed choice stays there with nothing started.
     fn big_picture_launch_play(&mut self, ui: &mut egui::Ui, state: &mut BigPicture, id: i64) {
-        if !state.launch_play
-            || self
-                .library
-                .game(id)
-                .is_none_or(|game| game.no_file_launch())
-        {
-            return;
-        }
         let pending = |app: &Self| {
             app.native_workflows
                 .as_ref()
@@ -1038,10 +1041,16 @@ impl App {
                 .as_ref()
                 .is_some_and(|workflows| workflows.launch_in_progress())
         };
-        if state.play_waiting && !pending(self) {
-            // The checks answered: it started, or it was refused below.
-            state.play_waiting = false;
-            state.notice = launch_play_notice(started(self), false);
+        // The checks answered: it started, or it was refused below. Also on
+        // a Launch step with no Play of its own ("Play once" on a held game).
+        state.settle_play_wait(pending(self), started(self));
+        if !state.launch_play
+            || self
+                .library
+                .game(id)
+                .is_none_or(|game| game.no_file_launch())
+        {
+            return;
         }
         let offered = self
             .native_workflows
@@ -2038,6 +2047,36 @@ mod tests {
         state.enter_step(play_once_step(7, None, false).expect("launch step"));
         assert_eq!(state.step, Step::Launch(7));
         assert!(!state.play_waiting);
+    }
+
+    /// "Play once" on a held game: its Launch step has no Play of its own,
+    /// yet once the check answers "Checking…" gives way to the refusal (or
+    /// to nothing once it started), never staying above the real reason.
+    #[test]
+    fn a_refused_play_once_does_not_leave_checking_on_screen() {
+        let mut state = BigPicture::new(None, None);
+        state.enter_step(Step::Game(7));
+        state.actions = vec![
+            GameAction::Held(ReadinessAction::PlayOnceInstead),
+            GameAction::Details,
+        ];
+        state.enter_step(Step::Launch(7));
+        assert!(!state.launch_play, "a held game's Launch step has no Play");
+        state.play_waiting = true;
+        state.notice = launch_play_notice(false, true);
+        state.settle_play_wait(true, false);
+        assert!(state.play_waiting, "still checking");
+        assert_eq!(state.notice, launch_play_notice(false, true));
+        state.settle_play_wait(false, false);
+        assert!(!state.play_waiting);
+        assert_eq!(state.notice.as_ref().map(|n| n.tone), Some(Tone::Warning));
+        state.play_waiting = true;
+        state.notice = launch_play_notice(false, true);
+        state.settle_play_wait(false, true);
+        assert_eq!(
+            state.notice, None,
+            "started: the running strip says the rest"
+        );
     }
 
     #[test]
