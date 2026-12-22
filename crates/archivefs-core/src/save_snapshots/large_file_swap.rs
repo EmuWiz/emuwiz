@@ -954,7 +954,7 @@ pub fn swap_in(
     }
 }
 
-fn is_swap_receipt(receipt: &SaveRestoreReceipt) -> bool {
+pub(super) fn is_swap_receipt(receipt: &SaveRestoreReceipt) -> bool {
     receipt.transaction_id.starts_with(TRANSACTION_PREFIX)
         && receipt.target_binding.artifact_type == SaveArtifactType::Other
         && !receipt.target_was_missing

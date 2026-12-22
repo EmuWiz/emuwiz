@@ -1177,7 +1177,12 @@ fn undo_stays_offered_until_it_has_really_happened() {
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::read(&kept).is_err() {
+    if std::fs::read(&kept).is_ok() {
+        // Root reads any file, so the unreadable backup cannot be made here.
+        eprintln!(
+            "NOT RUN: the unreadable-backup part of this test (the test runs as root, which can read any file)"
+        );
+    } else {
         let why = undo_drive_restore(&receipt, &closed).unwrap_err();
         assert!(why.starts_with("Nothing was changed"), "{why}");
         assert_eq!(first_save_bytes(&j.drive), j.data);
@@ -1290,8 +1295,62 @@ fn an_undo_failing_after_its_rename_says_the_drive_was_changed() {
     UNDO_FAILS_AFTER_RENAME.with(|fail| fail.set(true));
     let why = undo_drive_restore(&done.swap.receipt, &closed).unwrap_err();
     UNDO_FAILS_AFTER_RENAME.with(|fail| fail.set(false));
-    assert!(why.contains("WAS changed"), "{why}");
-    assert!(!why.starts_with("Nothing was changed"), "{why}");
+    assert!(why.starts_with("The Undo WAS done"), "{why}");
+    assert!(!why.contains("Kept before the restore"), "{why}");
     assert_eq!(first_save_bytes(&j.drive), j.played);
     assert!(drive_restores(&j.drive, &j.backups, &j.receipts).is_empty());
+}
+
+/// The disk filling up part way through the restore's copy: nothing on the
+/// drive changes, the half-written copy is removed, and the restore can run
+/// again once there is room.
+#[test]
+fn a_disk_filling_during_the_restore_copy_changes_nothing() {
+    use super::whole_drive::DRIVE_COPY_FAILS_MIDWAY;
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let preview = j.preview(&closed).unwrap();
+    DRIVE_COPY_FAILS_MIDWAY.with(|fail| fail.set(true));
+    let refused = j.restore(&preview, &closed);
+    DRIVE_COPY_FAILS_MIDWAY.with(|fail| fail.set(false));
+    let why = refused.unwrap_err();
+    assert!(why.contains("Nothing was changed"), "{why}");
+    assert_eq!(first_save_bytes(&j.drive), j.played);
+    assert!(drive_restores(&j.drive, &j.backups, &j.receipts).is_empty());
+    assert!(
+        !j.beside_drive()
+            .iter()
+            .any(|n| n.contains("emuwiz-restore")),
+        "{:?}",
+        j.beside_drive()
+    );
+    let preview = j.preview(&closed).unwrap();
+    j.restore(&preview, &closed).unwrap();
+    assert_eq!(first_save_bytes(&j.drive), j.data);
+}
+
+/// The disk filling up part way through Undo's copy: the restored drive
+/// stays as it is, the player is told nothing changed, and Undo is still
+/// offered and works once there is room.
+#[test]
+fn a_disk_filling_during_the_undo_copy_changes_nothing() {
+    use crate::save_snapshots::COPY_FAILS_MIDWAY;
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let preview = j.preview(&closed).unwrap();
+    let done = j.restore(&preview, &closed).unwrap();
+    COPY_FAILS_MIDWAY.with(|fail| fail.set(true));
+    let refused = undo_drive_restore(&done.swap.receipt, &closed);
+    COPY_FAILS_MIDWAY.with(|fail| fail.set(false));
+    let why = refused.unwrap_err();
+    assert!(why.starts_with("Nothing was changed"), "{why}");
+    assert_eq!(first_save_bytes(&j.drive), j.data);
+    assert_eq!(drive_restores(&j.drive, &j.backups, &j.receipts).len(), 1);
+    assert!(
+        !j.beside_drive().iter().any(|n| n.contains("undo")),
+        "{:?}",
+        j.beside_drive()
+    );
+    undo_drive_restore(&done.swap.receipt, &closed).unwrap();
+    assert_eq!(first_save_bytes(&j.drive), j.played);
 }

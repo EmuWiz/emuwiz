@@ -1494,6 +1494,7 @@ fn undo_single_file_restore_inner(
             path: target.clone(),
             detail: error,
         })?;
+        mark_undo_finished(receipt);
         return Ok(newer_kept);
     }
     let backup_root = receipt
@@ -1535,6 +1536,21 @@ fn undo_single_file_restore_inner(
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::Permissions::from_mode(live.permissions().mode() & 0o7777);
         let _ = fs::set_permissions(&stage, mode);
+        // The same group as the file it replaces, where the system allows
+        // it. An exchanged image (an Xbox drive) must end up with the same
+        // owner and group, exactly as its restore requires: refused before
+        // anything changes when that is impossible.
+        use std::os::unix::fs::MetadataExt;
+        let _ = std::os::unix::fs::chown(&stage, None, Some(live.gid()));
+        let owner = |m: &fs::Metadata| (m.uid(), m.gid());
+        let same = fs::symlink_metadata(&stage).is_ok_and(|staged| owner(&staged) == owner(&live));
+        if !same && large_file_swap::is_swap_receipt(receipt) {
+            let _ = fs::remove_file(&stage);
+            return Err(SaveRestoreError::Io {
+                path: target.clone(),
+                detail: "the drive belongs to another user account or group, so EmuWiz cannot put the earlier one back with the same owner".into(),
+            });
+        }
     }
     if !still_safe() {
         let _ = fs::remove_file(&stage);
@@ -1572,6 +1588,7 @@ fn undo_single_file_restore_inner(
             SaveRestoreRefusal::PostWriteVerificationFailed,
         ));
     }
+    mark_undo_finished(receipt);
     Ok(newer_kept)
 }
 
@@ -1584,6 +1601,34 @@ thread_local! {
     /// Test only: the next single-file Undo fails right after its rename.
     pub(crate) static UNDO_FAILS_AFTER_RENAME: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Test only: the next verified copy fails part way, as a full disk does.
+    pub(crate) static COPY_FAILS_MIDWAY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn undo_finished_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
+    receipt.receipt_path.with_extension("undo-finished")
+}
+
+/// Recorded only after an Undo put the earlier save back and it was checked:
+/// unlike the `.undone` marker (written before the save is touched), this one
+/// tells a finished Undo from one that failed. Best effort: the Undo has
+/// already happened, so failing to record it is not reported as a failure.
+fn mark_undo_finished(receipt: &SaveRestoreReceipt) {
+    let marker = undo_finished_marker(receipt);
+    if fs::File::create(&marker)
+        .and_then(|file| file.sync_all())
+        .is_ok()
+        && let Some(parent) = marker.parent()
+    {
+        let _ = sync_parent(parent);
+    }
+}
+
+/// Whether an Undo of this restore really finished (the earlier save was put
+/// back and verified). A later restore that writes this receipt again clears it.
+pub fn single_file_restore_undo_finished(receipt: &SaveRestoreReceipt) -> bool {
+    fs::symlink_metadata(undo_finished_marker(receipt)).is_ok_and(|metadata| metadata.is_file())
 }
 
 fn mark_undone(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
@@ -1760,6 +1805,17 @@ fn copy_and_verify(
             path: destination.to_path_buf(),
             detail: error.to_string(),
         })?;
+    #[cfg(test)]
+    if COPY_FAILS_MIDWAY.with(|fail| fail.replace(false)) {
+        use std::io::Write;
+        let _ = output.write_all(b"partial");
+        drop(output);
+        let _ = fs::remove_file(destination);
+        return Err(SaveRestoreError::Io {
+            path: destination.to_path_buf(),
+            detail: std::io::Error::from_raw_os_error(28).to_string(),
+        });
+    }
     let result = copy_into(
         &mut input,
         &mut output,
@@ -1924,6 +1980,18 @@ fn rollback_after_failed_restore(
 }
 
 fn persist_receipt(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
+    // A restore writing this receipt (again) is not undone, whatever an
+    // earlier Undo of the same record finished.
+    match fs::remove_file(undo_finished_marker(receipt)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(SaveRestoreError::Io {
+                path: undo_finished_marker(receipt),
+                detail: error.to_string(),
+            });
+        }
+    }
     let bytes = serde_json::to_vec_pretty(receipt).map_err(|error| SaveRestoreError::Io {
         path: receipt.receipt_path.clone(),
         detail: error.to_string(),

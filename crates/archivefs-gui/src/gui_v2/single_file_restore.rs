@@ -427,9 +427,9 @@ fn live_sha256(path: &Path) -> Option<String> {
 }
 
 /// The newest restore of `path`, when the save has been played since it: the
-/// file holds neither the bytes it published nor the bytes it replaced (an
-/// Undo that finished put those back; one that failed early, after its
-/// marker was written, did not, so it is offered again). Undoing
+/// file holds neither the bytes it published nor the bytes it replaced. A
+/// restore whose Undo really finished is never offered again, however much
+/// is played afterwards; one whose Undo failed still is. Undoing
 /// it replaces that newer progress, so the page offers it only through the
 /// explained, explicit step (never the plain Undo). Only the newest restore
 /// of the file counts: an older one is never offered over a later one.
@@ -444,6 +444,7 @@ pub(super) fn played_since_receipt(
         .find(|receipt| receipt.target_binding.target_path == path)
         .filter(|receipt| {
             receipt.rollback_eligible
+                && !archivefs_core::save_snapshots::single_file_restore_undo_finished(receipt)
                 && receipt.post_restore_actual_sha256 != hash
                 && receipt.pre_restore_target_sha256.as_deref() != Some(hash.as_str())
         })

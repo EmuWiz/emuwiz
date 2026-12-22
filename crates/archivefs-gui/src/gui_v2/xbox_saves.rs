@@ -362,7 +362,8 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
 }
 
 const RESTORE_FAILED: &str = "The restore did not finish.";
-const UNDO_FAILED: &str = "Undo did not finish. The drive as it was before the restore is also kept as a backup (\"kept before the restore\").";
+/// Undo's own result text (what is on the drive, what to do) follows.
+const UNDO_FAILED: &str = "Undo ran into a problem.";
 
 /// What a finished restore says, `opened` when a program opened the drive
 /// while it was replaced.
@@ -872,10 +873,7 @@ mod tests {
             message,
             "The restore did not finish. Nothing was changed: x."
         );
-        let (message, _) = settle(&mut state, Err("why".into()), UNDO_FAILED);
-        assert!(
-            message.starts_with("Undo did not finish.")
-                && message.contains("kept before the restore")
-        );
+        let (message, _) = settle(&mut state, Err("The Undo WAS done: x.".into()), UNDO_FAILED);
+        assert_eq!(message, "Undo ran into a problem. The Undo WAS done: x.");
     }
 }

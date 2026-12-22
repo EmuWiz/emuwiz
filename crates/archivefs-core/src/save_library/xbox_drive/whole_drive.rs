@@ -407,6 +407,31 @@ pub struct DriveRestoreDone {
     pub leftovers_removed: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only: the next copy of a backup onto the drive's folder fails
+    /// part way, as a disk filling up does.
+    pub(crate) static DRIVE_COPY_FAILS_MIDWAY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// What is on the drive after a failed Undo, by its SHA-256: never assumed.
+fn what_is_there_after_undo(drive: &Path, restored: &str, earlier: &str, why: &str) -> String {
+    match hash_large_file(drive) {
+        Ok(now) if now.sha256 == restored => {
+            format!(
+                "Nothing was changed: {why}. The restore is still in place and Undo is still offered."
+            )
+        }
+        Ok(now) if now.sha256 == earlier => format!(
+            "The Undo WAS done: the drive is the one from before the restore and is complete, but EmuWiz could not finish checking it ({why}). Nothing more needs doing; start xemu as usual."
+        ),
+        _ => format!(
+            "EmuWiz cannot tell what is on the drive now ({why}). Do not start xemu; both the drive from before the restore and the restored one are kept in your drive backups."
+        ),
+    }
+}
+
 /// What is on the drive after a failed step, by its SHA-256: never assumed.
 fn what_is_there(drive: &Path, before: &str, after: &str, why: &str) -> String {
     match hash_large_file(drive) {
@@ -595,7 +620,17 @@ fn restore_held(
             .open(&staged)
             .map_err(|e| not(e.to_string()))?;
         // The new drive keeps the permissions of the one it replaces.
-        let copied = std::io::copy(&mut from, &mut to)
+        #[cfg(test)]
+        let from_copy = if DRIVE_COPY_FAILS_MIDWAY.with(|fail| fail.replace(false)) {
+            use std::io::Write;
+            let _ = to.write_all(b"partial");
+            Err(std::io::Error::from_raw_os_error(28))
+        } else {
+            std::io::copy(&mut from, &mut to)
+        };
+        #[cfg(not(test))]
+        let from_copy = std::io::copy(&mut from, &mut to);
+        let copied = from_copy
             .and_then(|_| {
                 let permissions = std::fs::metadata(drive)?.permissions();
                 to.set_permissions(permissions)
@@ -704,7 +739,7 @@ pub fn undo_drive_restore(
             &still_safe,
         )
     })
-    .map_err(|e| what_is_there(&drive, &restored, &earlier, &e.to_string()))?;
+    .map_err(|e| what_is_there_after_undo(&drive, &restored, &earlier, &e.to_string()))?;
     // Neither drive was opened for writing during the Undo (the lease on the
     // drive it replaced), and the drive put back is provably closed now.
     let opened_during = !held.lease_intact() || DriveClosed::prove(observer, &drive).is_err();

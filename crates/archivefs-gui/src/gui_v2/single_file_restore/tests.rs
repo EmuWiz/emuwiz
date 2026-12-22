@@ -623,3 +623,94 @@ fn a_state_matched_by_file_name_never_becomes_verified() {
             .all(|s| s.manifest.game_identity.is_none())
     );
 }
+
+fn applied(w: &World) -> SaveRestoreReceipt {
+    let preview = prepared(w, EmulatorQuiescence::Closed).unwrap();
+    let Outcome::Applied { result, .. } = run_with(
+        Job::Apply {
+            preview,
+            dirs: dirs(w),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result.unwrap().0
+}
+
+fn undone(w: &World, receipt: &SaveRestoreReceipt) -> Result<bool, String> {
+    let Outcome::Undone { result, .. } = run_with(
+        Job::Undo {
+            receipt: Box::new(receipt.clone()),
+            target: Box::new(w.target.clone()),
+        },
+        &Observed(EmulatorQuiescence::Closed),
+    ) else {
+        unreachable!()
+    };
+    result
+}
+
+fn offered_after_play(w: &World) -> Option<Box<SaveRestoreReceipt>> {
+    played_since_receipt(
+        &dirs(w).receipt_root,
+        &dirs(w).backup_root,
+        &w.target.location.path,
+    )
+}
+
+/// Restore, Undo, then play on: the finished Undo is never offered again,
+/// so its older save can never be put over the new progress.
+#[test]
+fn a_restore_whose_undo_finished_is_never_offered_after_more_play() {
+    let w = world();
+    let receipt = applied(&w);
+    undone(&w, &receipt).unwrap();
+    assert_eq!(
+        fs::read(&w.target.location.path).unwrap(),
+        b"later progress"
+    );
+    fs::write(&w.target.location.path, b"played on after the undo").unwrap();
+    assert!(offered_after_play(&w).is_none());
+}
+
+/// Restore, an Undo that fails before it changes the save, then play on:
+/// that restore is still offered, through the played-since step.
+#[test]
+fn a_restore_whose_undo_failed_is_still_offered_after_more_play() {
+    let w = world();
+    let receipt = applied(&w);
+    let backup = receipt
+        .backup_snapshot_path
+        .as_ref()
+        .unwrap()
+        .join("files/game.srm");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&backup, b"not the backup").unwrap();
+    assert!(undone(&w, &receipt).is_err());
+    assert_eq!(fs::read(&w.target.location.path).unwrap(), b"good");
+    fs::write(&w.target.location.path, b"played on").unwrap();
+    let offered = offered_after_play(&w).expect("the failed Undo is still offered");
+    assert_eq!(offered.transaction_id, receipt.transaction_id);
+}
+
+/// Restore, Undo, the same restore again, then play: the new restore is
+/// offered (a finished Undo of an earlier restore never hides a later one).
+#[test]
+fn the_same_restore_again_after_an_undo_is_offered() {
+    let w = world();
+    let first = applied(&w);
+    undone(&w, &first).unwrap();
+    // A new second, so the second restore gets its own record.
+    let started = now();
+    while now() == started {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let again = applied(&w);
+    assert_ne!(again.transaction_id, first.transaction_id);
+    assert_eq!(fs::read(&w.target.location.path).unwrap(), b"good");
+    fs::write(&w.target.location.path, b"played on").unwrap();
+    let offered = offered_after_play(&w).expect("the later restore is offered");
+    assert_eq!(offered.transaction_id, again.transaction_id);
+}
