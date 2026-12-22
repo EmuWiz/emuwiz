@@ -254,6 +254,33 @@ fn every_single_input_is_shown_when_it_changes() {
     });
 }
 
+/// Two inputs that show nothing by themselves in a list without catalogues of
+/// theirs: each alone must have the page worked out again, once.
+#[test]
+fn a_new_no_intro_report_and_another_tosec_release_work_the_page_out_again() {
+    use archivefs_core::identity_source::no_intro::report_no_intro_lifecycle;
+    let folder = tempfile::tempdir().unwrap();
+    let mut page = long_page(folder.path());
+    let again = |page: &DatSourcesPageState| {
+        let before = made(page);
+        for _ in 0..2 {
+            page.give_back(page.lend_view(None));
+        }
+        made(page) - before
+    };
+    assert_eq!(again(&page), 0);
+    page.no_intro_status = Some(Arc::new(report_no_intro_lifecycle(&[])));
+    assert_eq!(again(&page), 1, "a first No-Intro report");
+    page.no_intro_status = Some(Arc::new(report_no_intro_lifecycle(&[])));
+    assert_eq!(again(&page), 1, "a new No-Intro report");
+    page.no_intro_status = None;
+    assert_eq!(again(&page), 1, "no No-Intro report");
+    page.tosec_managed_view.active_sha256 = Some("a".into());
+    assert_eq!(again(&page), 1, "another TOSEC pack");
+    page.tosec_managed_view.active_release = Some("2025-01-01".into());
+    assert_eq!(again(&page), 1, "the name of its release");
+}
+
 #[test]
 fn a_file_that_goes_away_is_noticed() {
     let folder = tempfile::tempdir().unwrap();

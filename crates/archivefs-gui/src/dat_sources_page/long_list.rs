@@ -17,14 +17,23 @@ struct Height {
 #[derive(Clone, Copy, Default)]
 struct List {
     pass: u64,
-    /// How many rows came before this one, and the last of them.
+    /// How many rows came before this one, and the last two, nearest first.
     before: usize,
-    previous: Option<egui::Id>,
+    previous: [Option<egui::Id>; 2],
     /// Of the row drawn last.
     height: Option<Height>,
-    /// The row that last had the keyboard's focus and the one before it.
+    /// The row that last had the keyboard's focus and the two before it.
+    /// Backwards the focus moves one picture late, so when the key is pressed
+    /// again at once the first of the two has it and the second must be there.
     focus: Option<egui::Id>,
-    before_focus: Option<egui::Id>,
+    before_focus: [Option<egui::Id>; 2],
+}
+
+impl List {
+    fn passed(&mut self, of_row: egui::Id) {
+        self.before += 1;
+        self.previous = [Some(of_row), self.previous[0]];
+    }
 }
 
 /// Lays out and draws `draw` only when the row is in view; otherwise leaves
@@ -32,8 +41,8 @@ struct List {
 /// that was never in view gets the height of the last one that was drawn.
 ///
 /// The keyboard only reaches what is drawn. So the rows next to the view are
-/// drawn too, and the first, the last, the one with the focus and those next
-/// to it wherever they are.
+/// drawn too, and the first, the last two, the one with the focus and those
+/// next to it wherever they are.
 ///
 /// `name` is the row's own, not its place: what is open in it stays open.
 pub(crate) fn row(
@@ -61,7 +70,7 @@ pub(crate) fn row(
     if list.pass != pass {
         list.pass = pass;
         list.before = 0;
-        list.previous = None;
+        list.previous = [None; 2];
     }
     let fits = |height: &Height| height.width == width && height.text == text;
     let usual = list.height.filter(fits);
@@ -71,16 +80,15 @@ pub(crate) fn row(
             + ui.spacing().item_spacing.y;
         let seen =
             egui::Rect::from_min_size(ui.cursor().min, room).expand2(egui::vec2(0.0, beside));
-        let at_an_end = list.before == 0 || list.before + 1 == rows;
+        let at_an_end = list.before == 0 || list.before + 2 >= rows;
         // Also when nothing has the focus: on its way from one row to the
         // next it is nowhere, and the next one must be there to take it.
         let by_focus = list.focus == Some(of_row)
-            || list.before_focus == Some(of_row)
-            || list.previous.is_some() && list.previous == list.focus;
+            || list.before_focus.contains(&Some(of_row))
+            || list.previous[0].is_some() && list.previous[0] == list.focus;
         if !at_an_end && !by_focus && !ui.is_rect_visible(seen) {
             ui.allocate_space(room);
-            list.before += 1;
-            list.previous = Some(of_row);
+            list.passed(of_row);
             ui.data_mut(|data| data.insert_temp(of_list, list));
             return;
         }
@@ -106,8 +114,7 @@ pub(crate) fn row(
         list.before_focus = list.previous;
     }
     list.height = Some(height);
-    list.before += 1;
-    list.previous = Some(of_row);
+    list.passed(of_row);
     ui.data_mut(|data| {
         data.insert_temp(of_row, height);
         data.insert_temp(of_list, list);
