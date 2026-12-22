@@ -57,22 +57,27 @@ pub fn select(
     mut launchable: Vec<PlayInstallation>,
     choice: Option<&Choice>,
 ) -> Result<PlayInstallation, String> {
-    match launchable.len() {
-        0 => {
-            return Err(
-                "EmuWiz can't find a PCSX2 it can start. Set one up in Emulator Setup.".into(),
-            );
-        }
-        1 => return Ok(launchable.remove(0)),
-        _ => {}
+    if launchable.is_empty() {
+        return Err(
+            "EmuWiz can't find a PCSX2 it can start. Set one up in Emulator Setup.".into(),
+        );
     }
     if let Some(choice) = choice {
+        // A saved choice is the only copy Play starts: never fall back to another.
         let named: Vec<usize> = (0..launchable.len())
             .filter(|&i| launchable[i].named_by(choice))
             .collect();
-        if let [one] = named.as_slice() {
-            return Ok(launchable.remove(*one));
-        }
+        return match named.as_slice() {
+            [one] => Ok(launchable.remove(*one)),
+            [] => Err(
+                "The PCSX2 you chose can't be started right now. Choose which PCSX2 to use in Emulator Setup."
+                    .into(),
+            ),
+            _ => Err("More than one PCSX2 matches your choice. Choose which PCSX2 to use in Emulator Setup.".into()),
+        };
+    }
+    if launchable.len() == 1 {
+        return Ok(launchable.remove(0));
     }
     let names: Vec<String> = launchable.iter().map(PlayInstallation::label).collect();
     Err(format!(
@@ -152,15 +157,19 @@ mod tests {
     }
 
     #[test]
-    fn one_launchable_installation_is_the_answer_with_or_without_a_choice() {
+    fn one_launchable_installation_is_the_answer_without_a_choice() {
         assert_eq!(select(vec![flatpak()], None).unwrap().profile_id, "flatpak");
+    }
+
+    #[test]
+    fn a_saved_choice_that_binds_nothing_never_falls_back_to_another_copy() {
         let other = Choice::Path {
             path: "/elsewhere".into(),
         };
-        assert_eq!(
-            select(vec![flatpak()], Some(&other)).unwrap().profile_id,
-            "flatpak"
-        );
+        for list in [vec![flatpak()], vec![flatpak(), portable()]] {
+            let e = select(list, Some(&other)).unwrap_err();
+            assert!(e.contains("Choose which PCSX2"), "{e}");
+        }
     }
 
     #[test]
@@ -184,17 +193,10 @@ mod tests {
     }
 
     #[test]
-    fn two_installations_and_no_usable_choice_is_ambiguous_and_names_both() {
-        for choice in [
-            None,
-            Some(Choice::Path {
-                path: "/gone/pcsx2".into(),
-            }),
-        ] {
-            let e = select(vec![flatpak(), portable()], choice.as_ref()).unwrap_err();
-            assert!(e.contains("more than one PCSX2"), "{e}");
-            assert!(e.contains("Flatpak") && e.contains("portable"), "{e}");
-        }
+    fn two_installations_and_no_choice_is_ambiguous_and_names_both() {
+        let e = select(vec![flatpak(), portable()], None).unwrap_err();
+        assert!(e.contains("more than one PCSX2"), "{e}");
+        assert!(e.contains("Flatpak") && e.contains("portable"), "{e}");
     }
 
     #[test]
