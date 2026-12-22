@@ -1,0 +1,113 @@
+use super::*;
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+const SNES: &str = "Nintendo - Super Nintendo Entertainment System";
+const CHT: &str = "cheats = 2\ncheat0_desc = \"Infinite Lives\"\ncheat0_code = \"7E0DBE63\"\ncheat0_enable = false\ncheat1_desc = \"Level select\"\ncheat1_code = \"7E0DBF01\"\ncheat1_enable = false\n";
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "emuwiz-leads-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        Self(root)
+    }
+
+    fn write(&self, relative: &str) {
+        let path = self.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, CHT).unwrap();
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn archive(name: &str, platform: &str) -> CheatCandidateArchive {
+    CheatCandidateArchive {
+        display_name: name.to_string(),
+        platform: Some(platform.to_string()),
+        region: None,
+        serial: None,
+        content_hash: None,
+        content_basename: Some(name.to_string()),
+    }
+}
+
+fn catalogue(root: &Root) -> PathBuf {
+    root.write(&format!("catalogue/{SNES}/Super Mario World (USA).cht"));
+    root.write("catalogue/Sega - Mega Drive - Genesis/Sonic (USA).cht");
+    root.0.join("catalogue")
+}
+
+#[test]
+fn a_name_and_system_match_is_an_untested_lead_that_may_differ_per_version() {
+    let root = Root::new();
+    let catalogue = catalogue(&root);
+    let lead = look_in(&catalogue, &archive("Super Mario World (USA)", SNES));
+    assert_eq!(
+        lead,
+        Lead::Found {
+            sets: 1,
+            cheats: 2,
+            exact: false
+        }
+    );
+    let line = lead_line(&lead);
+    for needed in [
+        "Untested lead",
+        "Not tested by EmuWiz",
+        "may differ per version",
+        "libretro",
+        "2 codes",
+    ] {
+        assert!(line.contains(needed), "{needed}: {line}");
+    }
+    assert!(!line.to_lowercase().contains("verified"));
+}
+
+#[test]
+fn a_game_the_installed_list_does_not_have_says_so() {
+    let root = Root::new();
+    let catalogue = catalogue(&root);
+    assert_eq!(
+        look_in(&catalogue, &archive("Chrono Trigger (USA)", SNES)),
+        Lead::NoMatch
+    );
+    // The same title on another system's folder is not this game's list.
+    assert_eq!(
+        look_in(&catalogue, &archive("Sonic (USA)", SNES)),
+        Lead::NoMatch
+    );
+    assert!(lead_line(&Lead::NoMatch).contains("no codes for this game"));
+}
+
+#[test]
+fn without_an_installed_list_it_never_claims_the_game_has_codes() {
+    let root = Root::new();
+    let lead = look(&root.0, &archive("Super Mario World (USA)", SNES));
+    assert_eq!(lead, Lead::NoList);
+    let line = lead_line(&lead);
+    assert!(line.contains("can be downloaded"));
+    assert!(line.contains("cannot say whether it has codes for this game"));
+    assert!(!line.contains("Untested lead"));
+}
+
+#[test]
+fn open_in_cheats_is_handed_over_once() {
+    let mut leads = UntestedLeads {
+        open_cheats: Some(7),
+        ..Default::default()
+    };
+    assert_eq!(leads.take_open_cheats(), Some(7));
+    assert_eq!(leads.take_open_cheats(), None);
+}

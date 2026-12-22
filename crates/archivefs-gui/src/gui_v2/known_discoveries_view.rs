@@ -65,6 +65,8 @@ pub(super) struct KnownView {
     pub(super) in_library: super::museum_library::InLibrary,
     /// The game whose exhibits the Museum page shows first.
     museum_game: Option<Box<Game>>,
+    /// Whether the installed public cheat list has codes for the shown game.
+    leads: super::untested_leads_view::UntestedLeads,
     /// Where the loaded list lives; its `evidence` folder holds screenshots.
     list_folder: Option<PathBuf>,
     thumbs: Thumbs,
@@ -89,6 +91,7 @@ impl Default for KnownView {
             for_game_total: 0,
             in_library: Default::default(),
             museum_game: None,
+            leads: Default::default(),
             list_folder: None,
             thumbs: Thumbs::default(),
             explore: Explore::default(),
@@ -376,6 +379,7 @@ impl KnownView {
         });
         self.code.say_gone(ui, &game.archive.absolute_path);
         self.show_with(ui, Some(&game), false);
+        self.leads.show(ui, &game);
         if !whole {
             self.museum_game = Some(game);
         }
@@ -520,6 +524,12 @@ impl KnownView {
     /// Opens the Museum page on this game's exhibits, or on all (`None`).
     pub(super) fn set_museum_game(&mut self, game: Option<&Game>) {
         self.museum_game = game.map(|game| Box::new(game.clone()));
+        self.leads.forget();
+    }
+
+    /// The game whose "Open in Cheats" was pressed on the Museum page, once.
+    pub(super) fn take_open_cheats(&mut self) -> Option<i64> {
+        self.leads.take_open_cheats()
     }
 
     fn show_list(&mut self, ui: &mut egui::Ui, list: &Arc<KnownDiscoveries>, game: Option<&Game>) {
