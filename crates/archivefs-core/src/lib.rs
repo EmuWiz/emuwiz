@@ -194,6 +194,7 @@ pub mod save_migration_planner;
 pub mod save_migration_readiness;
 /// Local immutable emulator-save snapshots and conservative restore previews.
 pub mod save_snapshots;
+pub mod save_storage_guard;
 pub mod self_update;
 /// What Mr Wizzy suggests next from the person's own library state.
 pub mod situation;

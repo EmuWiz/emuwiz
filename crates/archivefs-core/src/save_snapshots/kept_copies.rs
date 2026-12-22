@@ -658,7 +658,15 @@ fn explain(
 /// Why `folder` cannot be backed up, restored or undone just now, naming the
 /// emulator in the way. `None` when nothing is.
 pub fn in_use_why(folder: &Path, observer: &dyn QuiescenceProvider) -> Option<String> {
-    explain(KeptCopyUse::new(observer, None).check(&binding(folder)))
+    let checked = KeptCopyUse::new(observer, None).check(&binding(folder));
+    let unknown = checked.0 == EmulatorQuiescence::Unknown;
+    explain(checked).map(|why| {
+        if unknown {
+            crate::save_storage_guard::closure_unknown_words(folder, why)
+        } else {
+            why
+        }
+    })
 }
 
 impl QuiescenceProvider for KeptCopyUse<'_> {
