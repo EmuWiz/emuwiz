@@ -16,6 +16,8 @@ pub enum Held<'a> {
     NotChecked,
     /// Play has no single launch choice for this game and will ask.
     PlayWillAsk,
+    /// This kind of game starts some other way than the shared answer covers.
+    NotCovered,
     Answer(&'a PlayInstallation),
 }
 
@@ -42,6 +44,11 @@ pub fn emulator_text(held: &Held<'_>) -> EmulatorText {
         Held::NotChecked => EmulatorText {
             headline: "I have not checked yet which emulator Play will use.".into(),
             lines: vec!["It is worked out when this game's launch check finishes.".into()],
+            offer_setup: false,
+        },
+        Held::NotCovered => EmulatorText {
+            headline: "I cannot tell yet which emulator Play will use for this game.".into(),
+            lines: vec!["The game's launch check shows what it will start.".into()],
             offer_setup: false,
         },
         Held::PlayWillAsk => EmulatorText {
@@ -101,6 +108,13 @@ mod tests {
         let text = emulator_text(&Held::NotChecked);
         assert!(text.headline.contains("not checked yet"));
         assert!(!all_text(&text).contains("installed"));
+        assert!(!text.offer_setup);
+    }
+
+    #[test]
+    fn a_kind_of_game_the_shared_answer_does_not_cover_is_not_guessed() {
+        let text = emulator_text(&Held::NotCovered);
+        assert!(text.headline.contains("cannot tell yet"));
         assert!(!text.offer_setup);
     }
 

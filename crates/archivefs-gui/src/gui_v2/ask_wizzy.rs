@@ -302,6 +302,61 @@ struct AiState {
 #[derive(Clone, Default)]
 struct AiBox(Arc<Mutex<AiState>>);
 
+/// The shared installation answer for one game, worked out once on a worker
+/// from the exact candidate Play picks and held for drawing. It goes stale
+/// with the plan: a different game or candidate starts a new look.
+#[derive(Default)]
+struct EmuState {
+    key: Option<(i64, archivefs_core::launch::LaunchCandidate)>,
+    result: Option<archivefs_core::launch::play_installation::PlayInstallation>,
+}
+
+#[derive(Clone, Default)]
+struct EmuBox(Arc<Mutex<EmuState>>);
+
+fn emu_id() -> egui::Id {
+    egui::Id::new("ask_wizzy_emulator")
+}
+
+/// The words for "Which emulator should I use?" for `game`. Reads only held
+/// data; the filesystem work of the shared answer runs on its own thread.
+fn emulator_for(
+    ctx: &egui::Context,
+    held: &EmuBox,
+    game: i64,
+    source: &super::native_workflows::PlaySource,
+) -> archivefs_core::wizzy_emulator::EmulatorText {
+    use super::native_workflows::PlaySource;
+    use archivefs_core::wizzy_emulator::{Held, emulator_text};
+    match source {
+        PlaySource::Waiting => emulator_text(&Held::NotChecked),
+        PlaySource::WillAsk => emulator_text(&Held::PlayWillAsk),
+        PlaySource::NotCovered => emulator_text(&Held::NotCovered),
+        PlaySource::Candidate(candidate) => {
+            let mut state = held.0.lock().unwrap_or_else(|e| e.into_inner());
+            let want = (game, candidate.clone());
+            if state.key.as_ref() != Some(&want) {
+                state.key = Some(want.clone());
+                state.result = None;
+                let (shared, ctx) = (held.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let answer =
+                        archivefs_core::launch::play_installation::installation_for_play(&want.1);
+                    let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.key.as_ref() == Some(&want) {
+                        state.result = Some(answer);
+                    }
+                    ctx.request_repaint();
+                });
+            }
+            match &state.result {
+                Some(answer) => emulator_text(&Held::Answer(answer)),
+                None => emulator_text(&Held::NotChecked),
+            }
+        }
+    }
+}
+
 fn ai_id() -> egui::Id {
     egui::Id::new("ask_wizzy_ai")
 }
@@ -580,6 +635,9 @@ impl App {
             ctx.data_mut(|data| data.get_temp_mut_or_default::<AiBox>(ai_id()).clone());
         let mut go = None;
         let mut set_up_ai = false;
+        let mut set_up_emulator: Option<i64> = None;
+        let emu_box: EmuBox =
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<EmuBox>(emu_id()).clone());
         let mut now_open = open;
         // Closed, it is a small round "?" in the corner so it never covers page
         // content; open, the same spot reads "Close".
@@ -716,6 +774,24 @@ impl App {
                             ui.strong("Why won't this game start?");
                             ui.small("This is what EmuWiz already knows about this game.");
                             self.show_game_doctor_open(ui, game);
+                            if let Some(found) = self.library.game(game) {
+                                ui.separator();
+                                ui.strong("Which emulator should I use?");
+                                let source = self.native_workflows.as_ref().map_or(
+                                    super::native_workflows::PlaySource::Waiting,
+                                    |workflows| {
+                                        workflows.play_source(game, &found.archive.absolute_path)
+                                    },
+                                );
+                                let text = emulator_for(ctx, &emu_box, game, &source);
+                                ui.label(&text.headline);
+                                for line in &text.lines {
+                                    ui.small(line);
+                                }
+                                if text.offer_setup && ui.button("Set up emulator").clicked() {
+                                    set_up_emulator = Some(game);
+                                }
+                            }
                         }
                         if let Some(provider) = &provider {
                             ai_section(ui, provider, page_label, &ai_box);
@@ -740,6 +816,18 @@ impl App {
             self.rosetta.setup_from_research = true;
             ctx.data_mut(|data| data.insert_temp(open_id(), false));
             self.go(Route::Section(Section::Settings));
+        }
+        if let Some(game) = set_up_emulator {
+            let route = self.native_workflows.as_mut().and_then(|workflows| {
+                workflows.readiness_action_route(
+                    ctx,
+                    super::launch_readiness_summary::ReadinessAction::SetUpEmulator,
+                    game,
+                )
+            });
+            if let Some(route) = route {
+                self.go(route);
+            }
         }
         if let Some(route) = go {
             self.go(route);

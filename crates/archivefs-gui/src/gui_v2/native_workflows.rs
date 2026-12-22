@@ -579,6 +579,17 @@ pub(super) struct SavedFileFacts {
     pub file_missing: bool,
 }
 
+/// What the shown game's plan says about which candidate Play starts.
+pub(super) enum PlaySource {
+    /// The launch check has not finished.
+    Waiting,
+    /// No single automatic route: Play will ask.
+    WillAsk,
+    /// A kind of game the shared installation answer does not cover.
+    NotCovered,
+    Candidate(archivefs_core::launch::LaunchCandidate),
+}
+
 impl NativeWorkflows {
     /// After [`Self::note_catalogue_row`]: what this game's current verified
     /// catalogue match says its system is, when `verified` (the caller's own
@@ -1544,6 +1555,28 @@ impl NativeWorkflows {
         launch_readiness_page::show_dolphin_profile_guidance(ui, &input);
         self.show_game_firmware_guidance(ui, game_id, path, &input);
         self.readiness_action_route(ui.ctx(), action?, game_id)
+    }
+
+    /// The candidate Play would start for the shown game, for Mr Wizzy's
+    /// "Which emulator?" answer. Reads only the held launch input; the shared
+    /// installation answer is worked out later on a worker.
+    pub(super) fn play_source(&self, game_id: i64, path: &Path) -> PlaySource {
+        if self.shown_readiness(game_id, path).is_none() {
+            return PlaySource::Waiting;
+        }
+        match self.shown_launch_input().input {
+            launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+            | launch_readiness_page::LaunchReadinessInput::RetroArchNotScanned => {
+                PlaySource::Waiting
+            }
+            launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
+                match launch_readiness_summary::selected_candidate(&plan) {
+                    Some(candidate) => PlaySource::Candidate(candidate.clone()),
+                    None => PlaySource::WillAsk,
+                }
+            }
+            _ => PlaySource::NotCovered,
+        }
     }
 
     /// The Library's selected-game panel: the same projection as Game
