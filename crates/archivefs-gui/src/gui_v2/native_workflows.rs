@@ -1564,13 +1564,14 @@ impl NativeWorkflows {
         if self.shown_readiness(game_id, path).is_none() {
             return PlaySource::Waiting;
         }
-        match self.shown_launch_input().input {
+        let input = self.shown_launch_input().input;
+        match &*input {
             launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
             | launch_readiness_page::LaunchReadinessInput::RetroArchNotScanned => {
                 PlaySource::Waiting
             }
             launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
-                match launch_readiness_summary::selected_candidate(&plan) {
+                match launch_readiness_summary::selected_candidate(plan) {
                     Some(candidate) => PlaySource::Candidate(candidate.clone()),
                     None => PlaySource::WillAsk,
                 }
