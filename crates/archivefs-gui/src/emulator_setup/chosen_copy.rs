@@ -472,18 +472,36 @@ pub(crate) fn would_lead(
 /// option wait for the player's choice (a RetroArch core never becomes
 /// automatic in its place). Otherwise the game keeps the route it has, and
 /// a chosen program that is there but not used for this game says so.
+///
+/// [`would_lead`] sees the plan before Play's later checks (a zipped
+/// cartridge only RetroArch opens, a disc header not read yet, missing
+/// firmware, an emulator's own preflight). When one of those also stops
+/// that emulator, a working copy would not have started the game either,
+/// so nothing is held: the game keeps the route it has, and the emulator's
+/// own entry shows both reasons. Unsure means not held.
 pub(crate) fn explain(plan: &mut LaunchPlan, found: &[Unusable], leads: impl Fn(&str) -> bool) {
     explain_candidates(&mut plan.candidates, found);
-    if let Some(entry) = found.iter().find(|entry| {
-        leads(entry.adapter_id)
-            && plan.candidates.iter().any(|candidate| {
-                matches!(&candidate.target, LaunchTarget::Standalone { adapter_id, .. } if *adapter_id == entry.adapter_id)
-            })
-    }) {
+    if let Some(entry) = found
+        .iter()
+        .find(|entry| leads(entry.adapter_id) && only_the_chosen_copy_stops(plan, entry.adapter_id))
+    {
         archivefs_core::launch::launch_choice::hold_for_new_choice(plan, &entry.sentence);
         return;
     }
     say_not_used(plan, found);
+}
+
+/// Whether some route of `adapter_id` is stopped by nothing but its unusable
+/// chosen copy (its only blocker is "not eligible"), so a working copy would
+/// have started the game.
+fn only_the_chosen_copy_stops(plan: &LaunchPlan, adapter_id: &str) -> bool {
+    plan.candidates.iter().any(|candidate| {
+        matches!(&candidate.target, LaunchTarget::Standalone { adapter_id: found, .. } if *found == adapter_id)
+            && candidate
+                .blockers
+                .iter()
+                .all(|blocker| blocker.kind == LaunchBlockerKind::ProfileIneligible)
+    })
 }
 
 /// [`explain`] for the candidates alone; returns the sentence used when one
@@ -1192,6 +1210,70 @@ mod tests {
         // A gone copy (not an unplugged drive, not "not ready"): the card
         // offers Choose another and Look again.
         assert!(is_refusal(&said) && !is_not_ready(&said) && !is_place_unavailable(&said));
+    }
+
+    /// The same CHD, but a later check also stops DuckStation (here: a
+    /// zipped copy only RetroArch opens). A working DuckStation would not
+    /// have started it either, so nothing is held; DuckStation's own entry
+    /// shows the gone copy and the other reason.
+    #[test]
+    fn a_gone_duckstation_another_check_also_stops_holds_nothing() {
+        const LATER: &str = "only RetroArch opens this zipped copy";
+        let environment = retroarch(&[("pcsx_rearmed", "Sony - PlayStation")]);
+        let (identity, content) = game("PSX", "/g/game.chd");
+        let found = unusable(
+            &[],
+            |id| (id == "DuckStation").then_some(ChosenCopyProblem::Gone),
+            |id| (id == "DuckStation").then(|| "/apps/DuckStation.AppImage".to_owned()),
+            |_| None,
+        );
+        let mut profiles = Vec::new();
+        add_missing_entries(&mut profiles, &found);
+        assert!(would_lead(
+            &identity,
+            &content,
+            &profiles,
+            &environment,
+            &[],
+            "duckstation"
+        ));
+        let mut plan = archivefs_core::launch::build_launch_plan(
+            &identity,
+            &content,
+            &profiles,
+            &environment,
+            &[],
+        );
+        for candidate in &mut plan.candidates {
+            if matches!(
+                &candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "duckstation",
+                    ..
+                }
+            ) {
+                candidate.readiness = LaunchReadiness::Blocked;
+                candidate
+                    .blockers
+                    .push(archivefs_core::launch::LaunchBlocker::new(
+                        LaunchBlockerKind::ContentNotResolved,
+                        LATER,
+                    ));
+            }
+        }
+        explain(&mut plan, &found, |adapter| adapter == "duckstation");
+        assert!(!held(&plan), "{plan:?}");
+        assert_eq!(
+            detail_of(&plan, "duckstation"),
+            Some(found[0].sentence.clone())
+        );
+        assert!(
+            plan.candidates
+                .iter()
+                .flat_map(|candidate| &candidate.blockers)
+                .any(|blocker| blocker.detail == LATER),
+            "{plan:?}"
+        );
     }
 
     /// An AppImage an update renamed: the gone refusal names the one other
