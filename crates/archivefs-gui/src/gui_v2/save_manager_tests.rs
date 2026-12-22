@@ -1741,6 +1741,29 @@ fn where_are_saves_answers_only_from_what_the_page_has_looked_at() {
         archivefs_core::save_library::by_game::Certainty::Confirmed
     );
     assert!(!answer.spots.is_empty());
+    // A game the page does not look after (not PS1 or PS2, here not in the
+    // library at all) is "not covered", never "no saves".
     let other = scene.state.where_are_saves(999, &[]).unwrap();
-    assert!(!other.exists && other.spots.is_empty());
+    assert!(!other.covered && !other.exists && other.spots.is_empty());
+    assert!(answer.covered);
+    // A look that is running, or was stopped, gives no answer at all: the
+    // page was told to stop waiting, not that there are no saves.
+    scene.state.refresh(&ctx);
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
+    scene.state.stop_waiting();
+    assert!(scene.state.job.is_none());
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
+}
+
+/// Drawing the page marks it started before anything has been looked at:
+/// that alone never gives an answer.
+#[test]
+fn where_are_saves_has_no_answer_before_the_first_look_finishes() {
+    let mut scene = scene();
+    scene
+        .state
+        .set_library(vec![psx(5, "Star Racer (Europe)", "/games/Star.chd")]);
+    scene.state.library_known = true;
+    scene.state.started = true;
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
 }

@@ -322,6 +322,9 @@ pub(super) struct State {
     /// Fixed places to look (tests); otherwise this user's emulators.
     roots: Option<SearchRoots>,
     started: bool,
+    /// The last look for saves finished: false while one runs and after one
+    /// was stopped, so a stopped look is never taken for "no saves".
+    looked: bool,
     job: Option<Worker<Outcome>>,
     busy: Option<String>,
     /// Threads the page stopped waiting for.
@@ -400,9 +403,11 @@ impl State {
     /// Opens on the game the person came from: its title goes in the search
     /// box once, and clearing the box shows every save again.
     /// "Where are my saves?" for a library game, from what this page holds:
-    /// nothing is read. `None` until the page has looked for saves and
-    /// matched them to the library in this session (then say "open Saves
-    /// first", never "no saves"), or while it is looking again.
+    /// nothing is read. `None` until a look for saves has finished and been
+    /// matched to the library in this session (then say "open Saves first",
+    /// never "no saves"), while it is looking again, and after a look that
+    /// was stopped. A game of a system the page does not look after answers
+    /// "not covered".
     // Mr Wizzy's "Where are my saves?" calls it; that lands in WIZZY's own
     // PR, which removes this.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -411,20 +416,26 @@ impl State {
         game_id: i64,
         installations: &[archivefs_core::save_library::by_game::InstallationLabel],
     ) -> Option<archivefs_core::save_library::by_game::SavesAnswer> {
-        let settled = self.started
+        use archivefs_core::save_library::by_game::{SavesAnswer, where_are_saves};
+        let settled = self.looked
             && self.job.is_none()
             && self.match_job.is_none()
             && !self.match_wanted
             && self.associations.len() == self.games.len();
-        settled.then(|| {
-            archivefs_core::save_library::by_game::where_are_saves(
-                &self.library,
-                &self.games,
-                &self.associations,
-                game_id,
-                installations,
-            )
-        })
+        if !settled {
+            return None;
+        }
+        let Some(game) = self.library_games.iter().find(|game| game.id == game_id) else {
+            return Some(SavesAnswer::not_covered());
+        };
+        Some(where_are_saves(
+            &self.library,
+            &self.games,
+            &self.associations,
+            game_id,
+            Some(&game.path),
+            installations,
+        ))
     }
 
     pub(super) fn start_on_game(&mut self, id: i64, title: &str) {
@@ -619,6 +630,7 @@ impl State {
         let guard = self.guard.clone();
         let links_turn =
             (!self.links_unsaved && self.links_job.is_none()).then_some(self.links_turn);
+        self.looked = false;
         self.start(ctx, "Looking for saves…", move || {
             let folders = match folders.map_or_else(Folders::live, Ok) {
                 Ok(folders) => folders,
@@ -740,6 +752,7 @@ impl State {
     fn finish(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Loaded(loaded) => {
+                self.looked = true;
                 self.games = saves::by_game(&loaded.library);
                 self.library = Arc::new(loaded.library);
                 self.icons.clear();

@@ -131,6 +131,9 @@ pub struct SaveSpot {
 /// "Where are my saves?" for one library game.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SavesAnswer {
+    /// EmuWiz looks for this kind of game's saves at all. When false the
+    /// answer says nothing about saves: "not covered yet", never "none".
+    pub covered: bool,
     /// A confirmed or likely save was found. Saves only suggested by a name
     /// are listed but never make this true.
     pub exists: bool,
@@ -139,18 +142,69 @@ pub struct SavesAnswer {
     /// Best first, then newest first.
     pub spots: Vec<SaveSpot>,
     /// Save folders that were not looked into, as "what: path (because)",
-    /// so an empty answer is never presented as "no saves".
+    /// and what could not be read, so an empty answer is never presented as
+    /// "no saves".
     pub not_looked: Vec<String>,
+}
+
+impl SavesAnswer {
+    /// For a game whose system EmuWiz does not look for saves of yet.
+    pub fn not_covered() -> Self {
+        Self {
+            covered: false,
+            exists: false,
+            certainty: Certainty::Unknown,
+            spots: Vec::new(),
+            not_looked: Vec::new(),
+        }
+    }
+}
+
+const RECORDED_ANOTHER_FILE: &str =
+    "The emulator recorded a different game file in this save state, so it may be another version.";
+const ONLY_OTHER_STATES: &str = "Only other save states name this game file; this one does not. Check the disc to confirm, or link the game yourself.";
+
+/// How sure one save is, judged on its own. A state that records its game
+/// file is judged by that file alone: what the group's disc code says does
+/// not make another version's state this game's. Everything else takes the
+/// group's link, except a link that only states' recorded files made.
+fn judged(
+    entry: &super::SaveEntry,
+    copy_strength: Strength,
+    game_file: Option<&std::path::Path>,
+) -> (Certainty, &'static str) {
+    if let super::EntryKind::State {
+        game_file: Some(recorded),
+        ..
+    } = &entry.kind
+    {
+        return if game_file == Some(recorded.as_path()) {
+            (
+                Certainty::Confirmed,
+                Strength::RecordedByEmulator.explanation(),
+            )
+        } else {
+            (Certainty::Unknown, RECORDED_ANOTHER_FILE)
+        };
+    }
+    if copy_strength == Strength::RecordedByEmulator {
+        return (Certainty::Unknown, ONLY_OTHER_STATES);
+    }
+    (Certainty::of(copy_strength), copy_strength.explanation())
 }
 
 /// Answers "where are this game's saves?" from what the Save Manager already
 /// holds: no card, folder or disc is read, so it is safe on the window
-/// thread. `installations` labels each place with the copy that owns it.
+/// thread. `game_file` is the game's own file, which a save state's
+/// recorded file must be to confirm it. `installations` labels each place
+/// with the copy that owns it (the deepest folder wins, so a Flatpak copy
+/// inside the home folder is not taken for the native one).
 pub fn where_are_saves(
     library: &SaveLibrary,
     games: &[GameSaves],
     associations: &[Association],
     game_id: i64,
+    game_file: Option<&std::path::Path>,
     installations: &[InstallationLabel],
 ) -> SavesAnswer {
     let mut spots: Vec<SaveSpot> = Vec::new();
@@ -163,23 +217,30 @@ pub fn where_are_saves(
         else {
             continue;
         };
-        let certainty = Certainty::of(copy.strength);
         for entry in game
             .entries
             .iter()
             .filter_map(|at| library.entries.get(*at))
         {
+            let (certainty, why) = judged(entry, copy.strength, game_file);
             let known = spots
                 .iter()
                 .position(|spot| spot.path == entry.source && spot.certainty == certainty);
             let index = known.unwrap_or_else(|| {
-                let owner = installations.iter().find(|label| {
-                    label.emulator.eq_ignore_ascii_case(&entry.emulator)
-                        && label
+                let owner = installations
+                    .iter()
+                    .filter_map(|label| {
+                        label
                             .folders
                             .iter()
-                            .any(|folder| entry.source.starts_with(folder))
-                });
+                            .filter(|folder| entry.source.starts_with(folder))
+                            .map(|folder| folder.components().count())
+                            .max()
+                            .filter(|_| label.emulator.eq_ignore_ascii_case(&entry.emulator))
+                            .map(|depth| (depth, label))
+                    })
+                    .max_by_key(|(depth, _)| *depth)
+                    .map(|(_, label)| label);
                 spots.push(SaveSpot {
                     path: entry.source.clone(),
                     emulator: entry.emulator.clone(),
@@ -189,7 +250,7 @@ pub fn where_are_saves(
                     save_states: 0,
                     newest_unix: None,
                     certainty,
-                    why: copy.strength.explanation(),
+                    why,
                 });
                 spots.len() - 1
             });
@@ -208,23 +269,26 @@ pub fn where_are_saves(
             .then(b.newest_unix.cmp(&a.newest_unix))
             .then(a.path.cmp(&b.path))
     });
+    let not_looked = library
+        .skipped
+        .iter()
+        .map(|folder| {
+            format!(
+                "{}: {} ({})",
+                folder.what,
+                folder.path.display(),
+                folder.because
+            )
+        })
+        .chain(library.problems.iter().cloned())
+        .collect();
     SavesAnswer {
+        covered: true,
         exists: spots.iter().any(|spot| spot.certainty > Certainty::Unknown),
         certainty: spots
             .first()
             .map_or(Certainty::Unknown, |spot| spot.certainty),
-        not_looked: library
-            .skipped
-            .iter()
-            .map(|folder| {
-                format!(
-                    "{}: {} ({})",
-                    folder.what,
-                    folder.path.display(),
-                    folder.because
-                )
-            })
-            .collect(),
+        not_looked,
         spots,
     }
 }
@@ -376,6 +440,7 @@ mod tests {
             &[group(vec![0, 1, 2])],
             &[matched(7, Strength::DiscVerified)],
             7,
+            None,
             &installations,
         );
         assert!(answer.exists);
@@ -405,6 +470,7 @@ mod tests {
             &[group(vec![0])],
             &[matched(7, Strength::PossibleByName)],
             7,
+            None,
             &[],
         );
         assert!(!by_name.exists);
@@ -416,6 +482,7 @@ mod tests {
             &[group(vec![0])],
             &[matched(7, Strength::ChosenByYou)],
             7,
+            None,
             &[],
         );
         assert!(linked.exists);
@@ -425,6 +492,7 @@ mod tests {
             &[group(vec![0])],
             &[matched(8, Strength::DiscVerified)],
             7,
+            None,
             &[],
         );
         assert!(!other_game.exists && other_game.spots.is_empty());
@@ -441,13 +509,123 @@ mod tests {
                 storage: Storage::Remote,
                 because: "on network storage",
             }],
+            problems: vec!["Mcd002.ps2 could not be read".into()],
             ..SaveLibrary::default()
         };
-        let answer = where_are_saves(&library, &[], &[], 7, &[]);
+        let answer = where_are_saves(&library, &[], &[], 7, None, &[]);
         assert!(!answer.exists && answer.spots.is_empty());
         assert_eq!(
             answer.not_looked,
-            vec!["RetroArch save folder: /mnt/share/saves (on network storage)".to_string()]
+            vec![
+                "RetroArch save folder: /mnt/share/saves (on network storage)".to_string(),
+                "Mcd002.ps2 could not be read".to_string(),
+            ]
         );
+    }
+
+    fn state_of(path: &str, game_file: &str, modified: i64) -> SaveEntry {
+        SaveEntry {
+            kind: EntryKind::State {
+                slot: states::Slot::Number(1),
+                version: None,
+                game_file: Some(PathBuf::from(game_file)),
+            },
+            ..at(path, "PCSX2", true, modified)
+        }
+    }
+
+    /// A disc-code group confirms the game, but a state recording another
+    /// version's file is judged by that file: not confirmed for this game.
+    #[test]
+    fn a_state_recording_another_version_is_not_confirmed_by_the_group() {
+        let library = SaveLibrary {
+            entries: vec![
+                state_of("/s/game.p2s", "/games/Game (USA).iso", 100),
+                state_of("/s/other.p2s", "/games/Game (Europe).iso", 200),
+            ],
+            ..SaveLibrary::default()
+        };
+        let answer = where_are_saves(
+            &library,
+            &[group(vec![0, 1])],
+            &[matched(7, Strength::DiscVerified)],
+            7,
+            Some(std::path::Path::new("/games/Game (USA).iso")),
+            &[],
+        );
+        let of = |path: &str| {
+            answer
+                .spots
+                .iter()
+                .find(|spot| spot.path == PathBuf::from(path))
+                .unwrap()
+        };
+        assert_eq!(of("/s/game.p2s").certainty, Certainty::Confirmed);
+        assert_eq!(of("/s/other.p2s").certainty, Certainty::Unknown);
+        assert_eq!(of("/s/other.p2s").why, RECORDED_ANOTHER_FILE);
+        assert_eq!(answer.spots[0].path, PathBuf::from("/s/game.p2s"));
+    }
+
+    /// A link made only by other states' recorded files confirms nothing
+    /// else in the group: the card save stays "not confirmed".
+    #[test]
+    fn a_recorded_state_does_not_confirm_the_rest_of_its_group() {
+        let library = SaveLibrary {
+            entries: vec![
+                state_of("/s/game.p2s", "/games/Game (USA).iso", 100),
+                at("/c/Mcd001.ps2", "PCSX2", false, 50),
+            ],
+            ..SaveLibrary::default()
+        };
+        let answer = where_are_saves(
+            &library,
+            &[group(vec![0, 1])],
+            &[matched(7, Strength::RecordedByEmulator)],
+            7,
+            Some(std::path::Path::new("/games/Game (USA).iso")),
+            &[],
+        );
+        let card = answer
+            .spots
+            .iter()
+            .find(|spot| spot.path == PathBuf::from("/c/Mcd001.ps2"))
+            .unwrap();
+        assert_eq!(card.certainty, Certainty::Unknown);
+        assert_eq!(answer.certainty, Certainty::Confirmed);
+    }
+
+    /// A Flatpak copy's folder sits inside the home folder another copy
+    /// owns: the deepest folder decides, whatever the order given.
+    #[test]
+    fn the_deepest_installation_folder_labels_a_place() {
+        let library = SaveLibrary {
+            entries: vec![at(
+                "/home/p/.var/app/net.pcsx2.PCSX2/config/PCSX2/memcards/Mcd001.ps2",
+                "PCSX2",
+                false,
+                100,
+            )],
+            ..SaveLibrary::default()
+        };
+        let installations = [
+            label("PCSX2", "/home/p", false),
+            label("PCSX2, Flatpak", "/home/p/.var/app/net.pcsx2.PCSX2", true),
+        ];
+        for order in [[0, 1], [1, 0]] {
+            let given = order.map(|at| installations[at].clone());
+            let answer = where_are_saves(
+                &library,
+                &[group(vec![0])],
+                &[matched(7, Strength::DiscVerified)],
+                7,
+                None,
+                &given,
+            );
+            assert_eq!(
+                answer.spots[0].installation.as_deref(),
+                Some("PCSX2, Flatpak")
+            );
+            assert!(answer.spots[0].play_uses);
+        }
     }
 }
