@@ -1839,9 +1839,8 @@ mod first_matching {
         ));
     }
 
-    /// Nobody has to ask again: an update that arrives while the games are
-    /// counted is used by the same count. Here only the updated list names the
-    /// kind of file the game is.
+    /// Nobody has to ask again: a list that arrives while the games are
+    /// counted is used by the same count.
     #[test]
     fn a_catalogue_updated_during_a_count_is_used_by_the_same_count() {
         use crate::dat::collection_counts::{collection_counts, collection_counts_while};
@@ -1849,24 +1848,26 @@ mod first_matching {
         f.add(1, "game.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
         f.add(2, "x.nes", Some(b"nes game"), Some("NES"));
         f.sized();
-        // Two lists: a system's only list has to be validated again after a
-        // change before it is used; one of several is read as it is now.
-        let registry = x68000_lists(&f, 2);
+        // A list is used only as it was when it was validated. Until the
+        // validated one arrives, another content is in its place.
+        let registry = x68000_lists(&f, 1);
         let inputs = inputs_for(&registry, &f);
-        let list = |n: usize| f.dir.path().join(format!("x68k-{n}.dat"));
-        let path = list(0);
-        let updated = std::fs::read_to_string(&path).unwrap();
-        for n in 0..2 {
-            let text = std::fs::read_to_string(list(n)).unwrap();
-            std::fs::write(list(n), text.replace(".dim\"", ".adf\"")).unwrap();
-        }
+        let path = f.dir.path().join("x68k-0.dat");
+        let validated_at = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let validated = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, validated.replace(".dim\"", ".adf\"")).unwrap();
+        let arrives = || {
+            std::fs::write(&path, &validated).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(validated_at).unwrap();
+        };
         let before = collection_counts(&f.db, inputs).unwrap();
         assert_eq!((before.ready_to_check, before.waiting_total()), (0, 2));
         let mut listed = 0;
         let counted = collection_counts_while(&f.db, inputs, &mut || {
             listed += 1;
             if listed == 1 {
-                std::fs::write(&path, &updated).unwrap();
+                arrives();
             }
         })
         .unwrap();
