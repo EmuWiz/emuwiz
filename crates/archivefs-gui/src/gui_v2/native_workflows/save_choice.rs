@@ -12,7 +12,9 @@
 //! waiting Play goes on and the game starts; Cancel drops the Play.
 
 use super::*;
-use crate::launch_readiness_page::snes9x::{BesideAnswer, answer_beside, show_beside_items};
+use crate::launch_readiness_page::snes9x::{
+    Answered, BesideAnswer, show_beside_items, start_answer, take_answer,
+};
 use archivefs_core::launch::snes9x_saves::{BesideItem, Snes9xSaveRoots, beside_game_items};
 
 /// A Play waiting for the person's answers.
@@ -24,6 +26,8 @@ pub(super) struct SaveChoice {
     items: Vec<BesideItem>,
     focused: bool,
     failure: Option<String>,
+    /// The answer being carried out on a worker; nothing starts until it is done.
+    answering: Option<BesideAnswer>,
 }
 
 /// The press whose save check is running or answered.
@@ -67,6 +71,7 @@ impl NativeWorkflows {
                             key,
                             items,
                             focused: false,
+                            answering: None,
                             failure: None,
                         });
                         return false;
@@ -107,6 +112,43 @@ impl NativeWorkflows {
         let Some(choice) = &mut self.save_choice else {
             return;
         };
+        // An answer given earlier is carried out off the window thread (it
+        // makes a snapshot first, which can wait on storage). Nothing starts
+        // until it is done; the question below says so meanwhile.
+        let waiting = choice.answering.is_some();
+        match if waiting {
+            take_answer(context, &choice.rom)
+        } else {
+            Answered::Idle
+        } {
+            Answered::Working => {}
+            Answered::Idle => {}
+            Answered::Done(result) => {
+                if let Some(answer) = choice.answering.take() {
+                    match result {
+                        Ok(_) => {
+                            let (BesideAnswer::Use(outside) | BesideAnswer::Keep(outside)) =
+                                &answer;
+                            choice.items.retain(|item| &item.outside != outside);
+                            choice.failure = None;
+                            choice.focused = false;
+                            if choice.items.is_empty() {
+                                // Every save answered: the waiting Play goes on and starts.
+                                let (game, asked) = (choice.game_id, choice.asked);
+                                self.save_choice = None;
+                                self.save_check = Some(SaveCheck::Clear(game, asked));
+                                context.request_repaint();
+                                return;
+                            }
+                        }
+                        Err(failure) => {
+                            choice.failure = Some(format!("{failure} Nothing was started."));
+                        }
+                    }
+                }
+            }
+        }
+        let working = choice.answering.is_some();
         let mut answer = None;
         let mut cancel = false;
         egui::Modal::new(egui::Id::new("blue_save_choice")).show(context, |ui| {
@@ -118,6 +160,13 @@ impl NativeWorkflows {
             egui::ScrollArea::vertical()
                 .max_height(420.0)
                 .show(ui, |ui| {
+                    if working {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Saving your choice… the earlier save is kept first. The game starts when this is done.");
+                        });
+                        return;
+                    }
                     let (clicked, first) = show_beside_items(ui, &choice.items);
                     if !choice.focused
                         && let Some(first) = first
@@ -131,7 +180,7 @@ impl NativeWorkflows {
                 ui.colored_label(ui.visuals().warn_fg_color, failure);
             }
             ui.add_space(8.0);
-            cancel = ui.button("Cancel (don't start the game)").clicked();
+            cancel = !working && ui.button("Cancel (don't start the game)").clicked();
         });
         if cancel {
             self.save_choice = None;
@@ -141,24 +190,12 @@ impl NativeWorkflows {
             self.play_asked = None;
             return;
         }
-        let Some(answer) = answer else { return };
-        match answer_beside(&choice.rom, &choice.key, &answer) {
-            Ok(_) => {
-                let (BesideAnswer::Use(outside) | BesideAnswer::Keep(outside)) = &answer;
-                choice.items.retain(|item| &item.outside != outside);
-                choice.failure = None;
-                choice.focused = false;
-                if choice.items.is_empty() {
-                    // Every save answered: the waiting Play goes on and starts.
-                    let (game, asked) = (choice.game_id, choice.asked);
-                    self.save_choice = None;
-                    self.save_check = Some(SaveCheck::Clear(game, asked));
-                }
-                context.request_repaint();
-            }
-            Err(failure) => {
-                choice.failure = Some(format!("{failure} Nothing was started."));
-            }
+        if let Some(answer) = answer {
+            start_answer(context, &choice.rom, &choice.key, answer.clone());
+            choice.answering = Some(answer);
+        }
+        if choice.answering.is_some() {
+            context.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 }

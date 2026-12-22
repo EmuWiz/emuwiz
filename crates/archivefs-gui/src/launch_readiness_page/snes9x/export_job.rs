@@ -221,4 +221,26 @@ mod tests {
         let line = note(&ctx, rom).expect("a line").unwrap_err();
         assert!(line.contains("stopped unexpectedly"), "{line}");
     }
+
+    #[test]
+    fn a_save_choice_is_working_then_done_once_and_play_must_wait_for_it() {
+        use super::super::{Answered, take_answer};
+        let ctx = egui::Context::default();
+        let rom = Path::new("/games/choice.sfc");
+        assert!(matches!(take_answer(&ctx, rom), Answered::Idle));
+        let (release, gate) = mpsc::channel::<()>();
+        start(&ctx, rom, move |_| {
+            gate.recv().unwrap();
+            Outcome::Said(Ok("copied in".into()))
+        });
+        // While it runs nothing may start: the answer is "working", not done.
+        assert!(matches!(take_answer(&ctx, rom), Answered::Working));
+        release.send(()).unwrap();
+        wait_until("done", || running(&ctx, rom).is_none());
+        assert!(matches!(take_answer(&ctx, rom), Answered::Done(Ok(_))));
+        assert!(
+            matches!(take_answer(&ctx, rom), Answered::Idle),
+            "handed over once"
+        );
+    }
 }

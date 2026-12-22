@@ -326,10 +326,17 @@ fn show_saves(ui: &mut egui::Ui, request: &Request) {
             ui.visuals().warn_fg_color,
             "Your own Snes9x saves for this game are waiting for a choice. EmuWiz will not choose for you.",
         );
-        if let (Some(answer), _) = show_beside_items(ui, &facts.items) {
-            let result = answer_beside(rom, key, &answer);
-            forget_check(rom);
-            note(ui, result);
+        if export_job::running(ui.ctx(), rom).is_some() {
+            // The answer is being carried out (a snapshot is made first); no
+            // second one can be given, and Play stays refused until it is done.
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Saving your choice… the earlier save is kept first. Play waits until this is done.");
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        } else if let (Some(answer), _) = show_beside_items(ui, &facts.items) {
+            start_answer(ui.ctx(), rom, key, answer);
         }
     }
     if let Some(linked) = request.executable().and_then(|executable| {
@@ -450,6 +457,41 @@ pub(crate) fn show_beside_items(
 }
 
 /// Carries out an answer with the core functions; the text to show.
+/// Carries out a save choice on a worker (a snapshot is made first, which can
+/// wait on storage), then re-reads what is waiting. Its line is left for
+/// [`take_answer`] or the page's own result line.
+pub(crate) fn start_answer(ctx: &egui::Context, rom: &Path, key: &str, answer: BesideAnswer) {
+    let (rom, key) = (rom.to_path_buf(), key.to_string());
+    export_job::start(ctx, &rom.clone(), move |_| {
+        let result = answer_beside(&rom, &key, &answer);
+        forget_check(&rom);
+        Outcome::Said(result)
+    });
+}
+
+/// Where a save choice given with [`start_answer`] stands.
+pub(crate) enum Answered {
+    /// Nothing running and nothing waiting.
+    Idle,
+    /// Still being carried out: nothing may start yet.
+    Working,
+    /// Carried out; the line (or failure) to show. Handed over once.
+    Done(Result<String, String>),
+}
+
+pub(crate) fn take_answer(ctx: &egui::Context, rom: &Path) -> Answered {
+    if export_job::running(ctx, rom).is_some() {
+        return Answered::Working;
+    }
+    let done: Option<Result<String, String>> = ctx.data_mut(|data| {
+        let id = export_job::note_id(rom);
+        let done = data.get_temp(id);
+        data.remove::<Result<String, String>>(id);
+        done
+    });
+    done.map_or(Answered::Idle, Answered::Done)
+}
+
 pub(crate) fn answer_beside(
     rom: &Path,
     key: &str,
