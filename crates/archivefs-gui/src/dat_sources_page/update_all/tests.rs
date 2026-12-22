@@ -1,4 +1,5 @@
 use super::*;
+use archivefs_core::dat::tosec_release_pack::progress::PackProgress;
 
 fn page(root: &Path) -> DatSourcesPageState {
     let journal = root.join("journal");
@@ -380,7 +381,7 @@ fn cancelling_an_import_keeps_nothing_of_it() {
         &[],
         None,
         true,
-        &cancel,
+        &PackProgress::new(cancel),
     );
     assert!(matches!(result, tosec_job::TosecJobResult::Cancelled));
     assert!(std::fs::read_dir(&parent).unwrap().next().is_none());
@@ -429,7 +430,7 @@ fn the_same_pack_again_is_said_at_once_and_its_copy_is_removed() {
             installed,
             Some(temp.path().join("no-such-library.sqlite")),
             true,
-            &Arc::default(),
+            &PackProgress::default(),
         )
     };
     let result = import(&again, &page.tosec_packs);

@@ -8,6 +8,7 @@
 use super::*;
 use archivefs_core::dat::tosec_release_pack as tosec;
 use archivefs_core::dat::tosec_release_pack::attempts::{self, AttemptState};
+use archivefs_core::dat::tosec_release_pack::progress::{PackProgress, PackStep};
 use archivefs_core::source_availability::{Bounded, StorageWatch};
 
 /// What a finished unpack + inventory hands back to the window thread.
@@ -68,7 +69,27 @@ pub(super) struct RunningTosecJob {
     pub(super) cancel: Option<Arc<AtomicBool>>,
     /// The person's Cancel is noted, so that closing now does not undo it.
     cancel_noted: bool,
+    /// How far a pack that is being read has come.
+    progress: Option<Arc<PackProgress>>,
     messages: Receiver<TosecJobResult>,
+}
+
+impl RunningTosecJob {
+    /// What it is doing now, how many are done, and of how many if known.
+    pub(super) fn now(&self) -> (String, usize, Option<usize>) {
+        let Some(progress) = &self.progress else {
+            let step = self.detail.split(". ").next().unwrap_or_default();
+            return (step.trim_end_matches('.').to_string(), 0, None);
+        };
+        let (step, done, total) = progress.now();
+        let step = match step {
+            PackStep::Starting => "looking for it",
+            PackStep::Unpacking => "unpacking files",
+            PackStep::ReadingCatalogues => "reading catalogues",
+            PackStep::ComparingWithLibrary => "looking at which systems you have",
+        };
+        (step.into(), done, total)
+    }
 }
 
 /// Clears what an import that was interrupted (EmuWiz was closed) left behind.
@@ -106,7 +127,7 @@ pub(super) fn prepare_pack(
     installed: &[PersistedTosecPack],
     database_path: Option<PathBuf>,
     one_step: bool,
-    cancel: &Arc<AtomicBool>,
+    progress: &PackProgress,
 ) -> TosecJobResult {
     // Before unpacking: the new copy gets the folder name of a deleted one, and
     // would make that one look as if it were still there.
@@ -120,12 +141,14 @@ pub(super) fn prepare_pack(
         })
         .map(|pack| pack.pack_id.clone())
         .collect();
-    let (root, extracted) = match unpack_into {
-        Some(parent) => match tosec::suggest::unpack_pack_zip(&source, &parent) {
-            Ok(copy) => (copy.folder().to_path_buf(), Some(copy)),
+    let cancelled = || progress.cancelled();
+    let (root, extracted, unpacked) = match unpack_into {
+        Some(parent) => match tosec::suggest::unpack_pack_zip(&source, &parent, progress) {
+            Ok((copy, count)) => (copy.folder().to_path_buf(), Some(copy), Some(count)),
+            Err(_) if cancelled() => return TosecJobResult::Cancelled,
             Err(error) => return refused(error),
         },
-        None => (source, None),
+        None => (source, None, None),
     };
     // Ends without importing: only the folder this import unpacked goes.
     let end = |extracted: Option<tosec::unfinished::UnfinishedCopy>, result: TosecJobResult| {
@@ -134,12 +157,12 @@ pub(super) fn prepare_pack(
         }
         result
     };
-    let cancelled = || cancel.load(Ordering::Relaxed);
     if cancelled() {
         return end(extracted, TosecJobResult::Cancelled);
     }
-    let inventory = match tosec::inventory_release_pack(&root) {
+    let inventory = match tosec::inventory_with_progress(&root, unpacked, progress) {
         Ok(inventory) => inventory,
+        Err(_) if cancelled() => return end(extracted, TosecJobResult::Cancelled),
         Err(error) => return end(extracted, refused(error)),
     };
     // Before anything about the library is read: the same pack again needs none
@@ -162,8 +185,10 @@ pub(super) fn prepare_pack(
     if cancelled() {
         return end(extracted, TosecJobResult::Cancelled);
     }
+    progress.begin(PackStep::ComparingWithLibrary, None);
     let owned = super::update_all::owned_platforms(database_path.as_deref());
-    let owned_formats = super::update_all::owned_formats(database_path.as_deref(), &owned, cancel);
+    let owned_formats =
+        super::update_all::owned_formats(database_path.as_deref(), &owned, &progress.cancel);
     if cancelled() {
         return end(extracted, TosecJobResult::Cancelled);
     }
@@ -227,6 +252,8 @@ impl DatSourcesPageState {
         let (sender, messages) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let asked = Arc::clone(&cancel);
+        let progress = Arc::new(PackProgress::new(Arc::clone(&cancel)));
+        let reading = Arc::clone(&progress);
         let storage = self.storage.clone();
         let importing = source.clone();
         let spawned = std::thread::Builder::new()
@@ -279,7 +306,7 @@ impl DatSourcesPageState {
                     &installed,
                     database_path,
                     one_step,
-                    &asked,
+                    &reading,
                 ));
             });
         if spawned.is_err() {
@@ -292,6 +319,7 @@ impl DatSourcesPageState {
                 .to_string(),
             cancel: Some(cancel),
             cancel_noted: false,
+            progress: Some(progress),
             messages,
         });
     }
@@ -379,6 +407,7 @@ impl DatSourcesPageState {
             detail: "Preparing the selected catalogues. The window stays usable.".to_string(),
             cancel: None,
             cancel_noted: false,
+            progress: None,
             messages,
         });
     }
@@ -409,6 +438,7 @@ impl DatSourcesPageState {
             detail: detail.to_string(),
             cancel: None,
             cancel_noted: false,
+            progress: None,
             messages,
         });
     }

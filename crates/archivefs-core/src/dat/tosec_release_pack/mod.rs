@@ -636,7 +636,8 @@ fn pack_identity(canonical_root: &Path) -> String {
     format!("{leaf}-{short}")
 }
 
-struct WalkState {
+struct WalkState<'a> {
+    progress: &'a progress::PackProgress,
     dats: Vec<TosecPackDat>,
     skipped: Vec<SkippedPackEntry>,
     examined: usize,
@@ -646,7 +647,7 @@ struct WalkState {
     unreadable_dats: Vec<PathBuf>,
 }
 
-impl WalkState {
+impl WalkState<'_> {
     fn push_skipped(&mut self, relative: String, reason: &str) {
         if self.skipped.len() < MAX_PACK_DATS * 4 {
             self.skipped.push(SkippedPackEntry {
@@ -657,7 +658,7 @@ impl WalkState {
     }
 }
 
-impl WalkState {
+impl WalkState<'_> {
     fn push_unreadable(&mut self, path: String, error: &std::io::Error) {
         if self.unreadable.len() < 5 {
             self.unreadable
@@ -672,7 +673,7 @@ fn walk_pack_directory(
     root: &Path,
     directory: &Path,
     depth: usize,
-    state: &mut WalkState,
+    state: &mut WalkState<'_>,
 ) -> Result<(), String> {
     if depth > MAX_PACK_WALK_DEPTH {
         state.complete = false;
@@ -756,6 +757,9 @@ fn walk_pack_directory(
             classification_confident: classification.confident,
             content_sha256,
         });
+        if !state.progress.one_done() {
+            return Err(suggest::CANCELLED.into());
+        }
     }
     Ok(())
 }
@@ -763,12 +767,24 @@ fn walk_pack_directory(
 /// Inventories a user-selected extracted TOSEC release-pack directory.
 /// Strictly read-only; the pack is never modified.
 pub fn inventory_release_pack(root: &Path) -> Result<TosecPackInventory, TosecPackError> {
+    inventory_with_progress(root, None, &progress::PackProgress::default())
+}
+
+/// [`inventory_release_pack`] that says how far it is and ends when it is
+/// cancelled. `expected`: how many catalogues there are, when that is known.
+pub fn inventory_with_progress(
+    root: &Path,
+    expected: Option<usize>,
+    progress: &progress::PackProgress,
+) -> Result<TosecPackInventory, TosecPackError> {
+    progress.begin(progress::PackStep::ReadingCatalogues, expected);
     if !root.is_dir() {
         return Err(TosecPackError::NotADirectory(root.to_path_buf()));
     }
     let canonical_root = std::fs::canonicalize(root)
         .map_err(|error| TosecPackError::Unreadable(format!("{}: {error}", root.display())))?;
     let mut state = WalkState {
+        progress,
         dats: Vec::new(),
         skipped: Vec::new(),
         examined: 0,
@@ -2611,6 +2627,7 @@ pub fn undo_pack_update(
 
 pub mod attempts;
 pub mod background;
+pub mod progress;
 pub mod suggest;
 pub mod unfinished;
 

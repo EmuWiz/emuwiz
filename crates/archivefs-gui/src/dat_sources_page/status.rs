@@ -168,10 +168,11 @@ impl DatSourcesPageState {
         };
         if let Some(job) = &self.tosec_job {
             let asked = job.cancel.as_ref();
-            let step = job.detail.split(". ").next().unwrap_or_default();
-            let step = step.trim_end_matches('.').to_string();
+            let (step, done, total) = job.now();
             let source = self.update_all.importing.as_ref();
             return Some(Work {
+                done,
+                total,
                 can_cancel: asked.is_some(),
                 stopping: asked.is_some_and(|flag| flag.load(Ordering::Relaxed)),
                 at: source
