@@ -338,11 +338,14 @@ const ISOLATION_MISSING: &str = "RetroArch names its cheat folder after the core
      protection that needs (Linux Landlock, in the system's kernel), so EmuWiz cannot tell which \
      folder is right.";
 
+/// Program, arguments and environment of the helper.
+type HelperStart = (PathBuf, Vec<String>, Vec<(String, String)>);
+
 /// How to start the helper, worked out before the core's drive is touched.
-struct Helper(std::io::Result<(PathBuf, Vec<String>, Vec<(String, String)>)>);
+struct Helper(std::io::Result<HelperStart>);
 
 impl crate::launch::libretro_probe::ProbeLauncher for Helper {
-    fn child(&self) -> std::io::Result<(PathBuf, Vec<String>, Vec<(String, String)>)> {
+    fn child(&self) -> std::io::Result<HelperStart> {
         match &self.0 {
             Ok(child) => Ok(child.clone()),
             Err(e) => Err(std::io::Error::other(e.to_string())),

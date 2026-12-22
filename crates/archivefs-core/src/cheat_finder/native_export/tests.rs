@@ -781,3 +781,78 @@ fn a_question_that_gets_no_answer_is_given_up() {
     drop(hold);
     assert_eq!(in_time(std::time::Duration::from_secs(20), || 7), Some(7));
 }
+
+/// Linked cores are listed for cheats only: Play has the same choice with and
+/// without one, and would not if it were a core of its own.
+#[test]
+fn a_linked_core_does_not_change_which_core_play_uses() {
+    use crate::emulator_environment::retroarch::{
+        DiscoveryEnvironment, discover_retroarch_environment,
+    };
+    use crate::launch::{
+        CanonicalIdentityStatus, LaunchContainerKind, LaunchContentRef, ResolvedIdentity,
+        build_launch_plan,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(d.path()).unwrap();
+    for dir in ["cores", "info", "config/retroarch"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(
+        root.join("config/retroarch/retroarch.cfg"),
+        format!(
+            "libretro_directory = \"{}\"\nlibretro_info_path = \"{}\"\n",
+            root.join("cores").display(),
+            root.join("info").display()
+        ),
+    )
+    .unwrap();
+    for stem in ["mesen", "fceumm"] {
+        std::fs::write(
+            root.join(format!("info/{stem}_libretro.info")),
+            "systemname = \"Nintendo - Nintendo Entertainment System\"\n\
+             supported_extensions = \"nes\"\n",
+        )
+        .unwrap();
+    }
+    let mesen = root.join("cores/mesen_libretro.so");
+    std::fs::write(&mesen, b"a stand-in core").unwrap();
+    let play = || {
+        let environment = DiscoveryEnvironment {
+            home: Some(root.as_os_str().into()),
+            xdg_config_home: Some(root.join("config").into()),
+            path: None,
+            explicit_executables: Vec::new(),
+            user_flatpak_root: root.join("flatpak-user"),
+            system_flatpak_root: root.join("flatpak-system"),
+            app_image_search_roots: Vec::new(),
+            desktop_file_roots: Vec::new(),
+        };
+        let found = discover_retroarch_environment(&HostReadOnlyFilesystem, &environment).unwrap();
+        build_launch_plan(
+            &CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+                platform_id: "NES".into(),
+                game_key: "test".into(),
+            }),
+            &LaunchContentRef {
+                kind: None,
+                container: Some(LaunchContainerKind::PlainFile),
+                resolved_path: Some(root.join("Game.nes")),
+                requires_mount: false,
+                provenance: "test".into(),
+            },
+            &[],
+            &found,
+            &[],
+        )
+    };
+    let before = play();
+    assert!(!before.candidates.is_empty(), "{before:?}");
+    let linked = root.join("cores/fceumm_libretro.so");
+    std::os::unix::fs::symlink(&mesen, &linked).unwrap();
+    assert_eq!(linked_cores(&root.join("cores")).len(), 1);
+    assert_eq!(play(), before);
+    std::fs::remove_file(&linked).unwrap();
+    std::fs::write(&linked, b"a stand-in core").unwrap();
+    assert_ne!(play(), before);
+}
