@@ -137,9 +137,8 @@ pub enum KeepError {
 impl std::fmt::Display for KeepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EmulatorNotClosed(s) | Self::Refused(s) | Self::Invalid(s) | Self::NoHash(s) => {
-                f.write_str(s)
-            }
+            Self::EmulatorNotClosed(s) => f.write_str(s),
+            Self::Refused(s) | Self::Invalid(s) | Self::NoHash(s) => f.write_str(s),
             Self::SessionOnly => f.write_str(keep_notice(KeepClass::SessionOnly)),
         }
     }
