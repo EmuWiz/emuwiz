@@ -1585,15 +1585,25 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         // the card words itself.
         && only.readiness != LaunchReadiness::Blocked
         && only.content.container == Some(LaunchContainerKind::PlainFile)
-        && let Some(reason) = declined_by_builder(plan, only)
     {
-        // The game's own file is still being checked off this thread: that is
-        // "checking", never a refusal.
-        return GamerPlayAction::BlockedTyped(if reason == row_link::CHECKING {
-            GamerBlocker::new(GamerBlockerKind::CheckingGame, reason)
-        } else {
-            GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
-        });
+        if let Some(reason) = declined_by_builder(plan, only) {
+            // The game's own file is still being checked off this thread: that is
+            // "checking", never a refusal.
+            return GamerPlayAction::BlockedTyped(if reason == row_link::CHECKING {
+                GamerBlocker::new(GamerBlockerKind::CheckingGame, reason)
+            } else {
+                GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
+            });
+        }
+        // Declined a moment ago (the request was empty) and accepted now: the
+        // file's answer arrived between the two asks. That is still "checking",
+        // never "no safe emulator": the next look builds the request.
+        if accepted_by_builder(plan, only) {
+            return GamerPlayAction::BlockedTyped(GamerBlocker::new(
+                GamerBlockerKind::CheckingGame,
+                row_link::CHECKING,
+            ));
+        }
     }
     if requests.len() == 1 {
         return GamerPlayAction::Launch(Box::new(
@@ -7043,6 +7053,16 @@ fn declined_by_builder(plan: &LaunchPlan, candidate: &LaunchCandidate) -> Option
         .or_else(|| stella::offer_for(plan, candidate).and_then(Result::err))
         .or_else(|| snes9x::offer_for(plan, candidate).and_then(Result::err))
         .or_else(|| mesen::offer_for(plan, candidate).and_then(Result::err))
+}
+
+/// Whether the request builder of this candidate's emulator accepts it now
+/// (the same builders as [`declined_by_builder`]).
+fn accepted_by_builder(plan: &LaunchPlan, candidate: &LaunchCandidate) -> bool {
+    hatari::offer_for(plan, candidate).is_some_and(|offer| offer.is_ok())
+        || rmg::offer_for(plan, candidate).is_some_and(|offer| offer.is_ok())
+        || stella::offer_for(plan, candidate).is_some_and(|offer| offer.is_ok())
+        || snes9x::offer_for(plan, candidate).is_some_and(|offer| offer.is_ok())
+        || mesen::offer_for(plan, candidate).is_some_and(|offer| offer.is_ok())
 }
 
 fn candidate_emulator_name(candidate: &LaunchCandidate) -> Option<&'static str> {

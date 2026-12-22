@@ -332,6 +332,16 @@ mod tests {
         (dir, roots, plan, candidate)
     }
 
+    /// A request that was empty a moment ago and is accepted now (the file's
+    /// answer arrived in between) is "checking", not "no safe emulator".
+    #[test]
+    fn a_game_the_builder_accepts_is_reported_as_accepted() {
+        let _worker = crate::storage_gate::as_worker();
+        let (_dir, _roots, plan, candidate) = fixture(0);
+        assert!(super::super::accepted_by_builder(&plan, &candidate));
+        assert_eq!(super::super::declined_by_builder(&plan, &candidate), None);
+    }
+
     /// The card says the builder's own reason (not a guess) for Hatari, RMG,
     /// Stella, Snes9x and Mesen alike: all five go through one function.
     #[test]
