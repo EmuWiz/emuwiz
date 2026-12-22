@@ -152,3 +152,36 @@ fn with_no_choice_the_first_blocked_copy_still_speaks() {
         "the discovered profile is not eligible"
     );
 }
+
+#[test]
+fn the_card_shows_the_copy_with_the_real_reason_and_its_own_firmware() {
+    // The unchosen copy has its BIOS and only the generic refusal; the chosen
+    // one lacks its BIOS. The card must show the second, not "firmware ready".
+    let plan = plan(vec![
+        copy(
+            "native",
+            CandidatePreference::Undetermined,
+            FirmwareReadiness::Verified,
+            not_eligible(),
+        ),
+        copy(
+            "flatpak",
+            CandidatePreference::Undetermined,
+            FirmwareReadiness::Missing,
+            vec![LaunchBlocker::new(
+                LaunchBlockerKind::RequiredFirmwareMissing,
+                "required firmware/BIOS is missing",
+            )],
+        ),
+    ]);
+    let shown = most_specific_blocked(&plan).expect("a blocked copy");
+    assert_eq!(
+        shown.target,
+        LaunchTarget::Standalone {
+            adapter_id: "pcsx2",
+            profile_id: "flatpak".into(),
+            profile_path: None,
+        }
+    );
+    assert_eq!(shown.firmware, FirmwareReadiness::Missing);
+}

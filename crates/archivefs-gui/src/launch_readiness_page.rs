@@ -7240,6 +7240,25 @@ const PLANNER_GENERIC_NOT_ELIGIBLE: &str = "the discovered profile is not eligib
 /// The sentence for a chosen PCSX2 copy whose BIOS EmuWiz cannot verify.
 pub(crate) const PS2_BIOS_UNCONFIRMED: &str = "EmuWiz can't confirm your PS2 BIOS yet. Add your PS2 BIOS file, or get the PS2 BIOS catalogue, in PCSX2's setup.";
 
+/// The blocked candidate that gives a real reason: one with a blocker other
+/// than the planner's generic "not eligible" (an unchosen copy of the same
+/// emulator only ever carries that), else the first blocked one.
+pub(crate) fn most_specific_blocked(plan: &LaunchPlan) -> Option<&LaunchCandidate> {
+    let blocked = || {
+        plan.candidates
+            .iter()
+            .filter(|candidate| !candidate.blockers.is_empty())
+    };
+    blocked()
+        .find(|candidate| {
+            candidate
+                .blockers
+                .iter()
+                .any(|blocker| blocker.detail != PLANNER_GENERIC_NOT_ELIGIBLE)
+        })
+        .or_else(|| blocked().next())
+}
+
 /// The candidates Play would choose from: the remembered choice if there is
 /// one, else the only eligible one, else all of them.
 fn chosen_candidates(plan: &LaunchPlan) -> Vec<&LaunchCandidate> {
@@ -7454,11 +7473,7 @@ fn gamer_blocker_for_plan(
         .iter()
         .find(|candidate| !candidate.blockers.is_empty())
         .copied()
-        .or_else(|| {
-            plan.candidates
-                .iter()
-                .find(|candidate| !candidate.blockers.is_empty())
-        })
+        .or_else(|| most_specific_blocked(plan))
     {
         // A specific reason beats the planner's generic "not eligible".
         let blocker = candidate

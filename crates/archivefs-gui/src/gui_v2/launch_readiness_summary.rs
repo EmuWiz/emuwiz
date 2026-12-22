@@ -1386,7 +1386,12 @@ fn project_plan(
         );
     }
 
-    let candidate = selected.or_else(|| plan.candidates.first());
+    // Nothing is selected: show the blocked copy that gives a real reason,
+    // never an unchosen copy of the same emulator that only says "not
+    // eligible" (its firmware and reason are not the ones Play is stopped by).
+    let candidate = selected
+        .or_else(|| crate::launch_readiness_page::most_specific_blocked(plan))
+        .or_else(|| plan.candidates.first());
     let Some(candidate) = candidate else {
         return checking_summary_with_details(details);
     };
