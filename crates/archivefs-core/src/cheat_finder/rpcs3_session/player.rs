@@ -44,6 +44,19 @@ fn refusal(reason: impl Into<String>) -> StartFailure {
 
 /// How long a session may take to reach a game in play with its heap.
 pub const START_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
+/// The first start with a window, before EmuWiz keeps shaders for the game:
+/// RPCS3 compiles about 6,650 shader variants first (measured: more than
+/// four minutes on a fast machine).
+pub const FIRST_WINDOW_START_WAIT: std::time::Duration = std::time::Duration::from_secs(1200);
+
+/// How long a start may take.
+pub fn start_wait(silent: bool, shaders_kept: bool) -> std::time::Duration {
+    if silent || shaders_kept {
+        START_WAIT
+    } else {
+        FIRST_WINDOW_START_WAIT
+    }
+}
 
 /// The title id in a `PARAM.SFO` file's bytes.
 pub fn title_id_from_sfo(bytes: &[u8]) -> Option<String> {
@@ -349,7 +362,7 @@ pub fn start_for_player(
     emulator.shader_store = shader_store();
     let has_saves = emulator.save_choices().contains(&SaveChoice::PlayersCopies);
     let waits = Waits {
-        connect: START_WAIT,
+        connect: start_wait(output == Output::Silent, has_kept_shaders(&title_id)),
         ..Waits::default()
     };
     StandaloneRun::start(
@@ -375,6 +388,14 @@ pub fn start_for_player(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_start_with_a_window_may_take_much_longer() {
+        assert_eq!(start_wait(true, false), START_WAIT);
+        assert_eq!(start_wait(false, true), START_WAIT);
+        assert_eq!(start_wait(false, false), FIRST_WINDOW_START_WAIT);
+        assert!(FIRST_WINDOW_START_WAIT > START_WAIT);
+    }
 
     #[test]
     fn with_no_choice_and_another_copy_it_refuses_and_names_both() {
