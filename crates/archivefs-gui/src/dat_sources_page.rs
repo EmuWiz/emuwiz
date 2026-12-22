@@ -4027,7 +4027,6 @@ impl DatSourcesPageState {
         // No fallback folder (it used to be the shared temp folder): when the
         // data folder cannot be resolved the page refuses every journal action.
         let transaction_dir = resolve_journal_dir().map_err(|error| error.to_string());
-        let suggested = suggested::Suggested::load(&config_path);
         let managed_config_path = default_managed_dat_sources_config_path()
             .unwrap_or_else(|_| config_path.with_file_name("managed_dat_sources.toml"));
         let managed_root =
@@ -4126,6 +4125,7 @@ impl DatSourcesPageState {
                 DatSourceRegistry::new()
             }
         };
+        let suggested = suggested::Suggested::load(&config_path);
         let draft = saved.clone();
         let (managed_sources, managed_load_error) =
             match load_managed_dat_sources_from(&managed_config_path) {
