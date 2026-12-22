@@ -338,20 +338,38 @@ struct EmuKey {
 struct EmuBox(Arc<Mutex<EmuState>>);
 
 impl EmuBox {
-    /// Why the installation Play uses for `game` cannot name its save
-    /// folders with certainty, once its exact answer is held.
-    fn unsure_save_folders(&self, game: i64) -> Option<String> {
+    /// What is held about the copy Play starts for `game`, and its folders as
+    /// a label for the saves answer when the copy is exactly known.
+    fn play_copy(
+        &self,
+        game: i64,
+    ) -> (
+        archivefs_core::wizzy_saves::PlayCopy,
+        Vec<archivefs_core::save_library::by_game::InstallationLabel>,
+    ) {
         use archivefs_core::launch::play_installation::{PlayInstallation, SaveFoldersState};
+        use archivefs_core::wizzy_saves::PlayCopy;
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.key.as_ref().map(|key| key.game) != Some(game) {
-            return None;
+            return (PlayCopy::Unknown, Vec::new());
         }
         match &state.result {
-            Some(PlayInstallation::Exact(facts)) => match &facts.save_folders_state {
-                SaveFoldersState::CannotTell(reason) => Some(reason.clone()),
-                SaveFoldersState::Known => None,
-            },
-            _ => None,
+            Some(PlayInstallation::Exact(facts)) => {
+                let mut folders = vec![facts.settings_folder.clone()];
+                folders.extend(facts.save_folders.iter().map(|f| f.path.clone()));
+                let label = archivefs_core::save_library::by_game::InstallationLabel {
+                    emulator: facts.emulator.clone(),
+                    display_name: facts.display_name.clone(),
+                    folders,
+                    play_uses: true,
+                };
+                let copy = match &facts.save_folders_state {
+                    SaveFoldersState::Known => PlayCopy::Known,
+                    SaveFoldersState::CannotTell(reason) => PlayCopy::FoldersUnsure(reason.clone()),
+                };
+                (copy, vec![label])
+            }
+            _ => (PlayCopy::Unknown, Vec::new()),
         }
     }
 
@@ -405,7 +423,7 @@ fn emulator_for(
         None => None,
     };
     let plain = |held: Held<'_>| {
-        let text = emulator_text(&held);
+        let text = emulator_text(&held, super::launch_readiness_summary::human_emulator_name);
         let action = action_of(text.button);
         (text, action)
     };
@@ -425,11 +443,14 @@ fn emulator_for(
                 ) => Some(Button::SetUp),
                 _ => None,
             };
-            let text = emulator_text(&Held::Card {
-                headline,
-                explanation,
-                button,
-            });
+            let text = emulator_text(
+                &Held::Card {
+                    headline,
+                    explanation,
+                    button,
+                },
+                super::launch_readiness_summary::human_emulator_name,
+            );
             (text, *action)
         }
         PlaySource::Candidate { candidate, stamp } => {
@@ -1039,21 +1060,25 @@ impl App {
                                 ui.separator();
                                 ui.strong("Where are my saves?");
                                 // Held data only: nothing is read from the Ask page.
-                                let held_saves = self.tools.save_manager.where_are_saves(game, &[]);
-                                let saves = match emu_box.unsure_save_folders(game) {
-                                    Some(reason) => {
-                                        archivefs_core::wizzy_saves::saves_text_with_unsure_folders(
-                                            held_saves.as_ref(),
-                                            &reason,
-                                        )
-                                    }
-                                    None => {
-                                        archivefs_core::wizzy_saves::saves_text(held_saves.as_ref())
-                                    }
-                                };
+                                let (copy, labels) = emu_box.play_copy(game);
+                                let held_saves =
+                                    self.tools.save_manager.where_are_saves(game, &labels);
+                                let saves = archivefs_core::wizzy_saves::saves_text(
+                                    held_saves.as_ref(),
+                                    &copy,
+                                );
                                 ui.label(&saves.headline);
                                 for line in &saves.lines {
                                     ui.small(line);
+                                }
+                                if !saves.details.is_empty() {
+                                    egui::CollapsingHeader::new("Details")
+                                        .id_salt(("ask_wizzy_saves_details", game))
+                                        .show(ui, |ui| {
+                                            for line in &saves.details {
+                                                ui.small(line);
+                                            }
+                                        });
                                 }
                                 if saves.offer_saves_page && ui.button("Open Saves").clicked() {
                                     open_saves = true;
@@ -1186,6 +1211,31 @@ mod tests {
             matches!(source, PlaySource::Card { .. }),
             "a refused route must repeat the card, not name an emulator"
         );
+    }
+
+    #[test]
+    fn a_source_gone_offline_stops_naming_an_emulator() {
+        let input = fixtures::plan(vec![fixtures::candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![],
+            CandidatePreference::SoleEligible,
+            Some("/game.chd"),
+        )]);
+        let mut summary = project(&input, ReadinessFreshness::Current);
+        assert!(matches!(
+            play_source_from(&summary, &input, None),
+            PlaySource::Candidate { .. }
+        ));
+        // The drive went away: the current answer is the card's refusal.
+        summary.status =
+            crate::gui_v2::launch_readiness_summary::ReadinessPresentationState::SourceUnavailable;
+        summary.primary_action = Some(ReadinessAction::CheckGamesFolder);
+        assert!(matches!(
+            play_source_from(&summary, &input, None),
+            PlaySource::Card { .. }
+        ));
     }
 
     #[test]

@@ -1630,11 +1630,9 @@ impl NativeWorkflows {
         if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
             return PlaySource::Waiting;
         }
-        let Some(summary) = self
-            .shown_readiness(game_id, path)
-            .cloned()
-            .or_else(|| self.readiness_summary(game_id, path))
-        else {
+        // The current answer, not the last card drawn: the Library panel does
+        // not record one, and a drive may have gone offline since.
+        let Some(summary) = self.readiness_summary(game_id, path) else {
             return PlaySource::Waiting;
         };
         let input = self.shown_launch_input().input;

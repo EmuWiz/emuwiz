@@ -98,7 +98,7 @@ fn kind_word(kind: &InstallKind) -> &'static str {
 }
 
 #[must_use]
-pub fn emulator_text(held: &Held<'_>) -> EmulatorText {
+pub fn emulator_text(held: &Held<'_>, name: impl Fn(&str) -> String) -> EmulatorText {
     match held {
         Held::NotChecked => text(
             "I have not checked yet which emulator Play will use.",
@@ -163,7 +163,10 @@ pub fn emulator_text(held: &Held<'_>) -> EmulatorText {
         }
         Held::Answer(PlayInstallation::Ambiguous { emulator, reason }) => {
             let mut out = text(
-                format!("More than one {emulator} is set up and none is chosen for Play."),
+                format!(
+                    "More than one {} is set up and none is chosen for Play.",
+                    name(emulator)
+                ),
                 vec!["Choose the one Play uses in Emulator Setup. I will not guess.".into()],
                 Some(Button::Choose),
             );
@@ -172,7 +175,7 @@ pub fn emulator_text(held: &Held<'_>) -> EmulatorText {
         }
         Held::Answer(PlayInstallation::Gone { emulator, what }) => {
             let mut out = text(
-                format!("The {emulator} Play would start cannot be used."),
+                format!("The {} Play would start cannot be used.", name(emulator)),
                 vec![
                     "Play will not start another copy instead. Choose again in Emulator Setup."
                         .into(),
@@ -183,7 +186,7 @@ pub fn emulator_text(held: &Held<'_>) -> EmulatorText {
             out
         }
         Held::Answer(PlayInstallation::NotYetShared { emulator }) => text(
-            format!("I cannot tell yet which {emulator} Play will use."),
+            format!("I cannot tell yet which {} Play will use.", name(emulator)),
             vec!["Emulator Setup shows what is set up for it.".into()],
             Some(Button::SetUp),
         ),
@@ -200,7 +203,7 @@ mod tests {
 
     #[test]
     fn not_checked_never_says_nothing_is_installed() {
-        let text = emulator_text(&Held::NotChecked);
+        let text = emulator_text(&Held::NotChecked, str::to_string);
         assert!(text.headline.contains("not checked yet"));
         assert!(!all_text(&text).contains("installed"));
         assert!(text.button.is_none());
@@ -220,7 +223,7 @@ mod tests {
             str::to_string,
         );
         assert_eq!(route.core.as_deref(), Some("mesen"));
-        let text = emulator_text(&Held::Route(&route));
+        let text = emulator_text(&Held::Route(&route), str::to_string);
         assert_eq!(
             text.headline,
             "Play uses RetroArch with the mesen core for this game."
@@ -235,7 +238,7 @@ mod tests {
             core: None,
         };
         assert_eq!(
-            emulator_text(&Held::Route(&route)).headline,
+            emulator_text(&Held::Route(&route), str::to_string).headline,
             "Play uses Dolphin for this game."
         );
     }
@@ -247,7 +250,7 @@ mod tests {
             explanation: "Nothing that can start it is installed.",
             button: Some(Button::SetUp),
         };
-        let out = emulator_text(&held);
+        let out = emulator_text(&held, str::to_string);
         assert!(out.headline.contains("will not start this game yet"));
         assert!(out.headline.contains("No emulator is ready for this game"));
         assert!(!out.headline.contains("Play uses") && !out.headline.contains("Play starts"));
@@ -256,21 +259,21 @@ mod tests {
 
     #[test]
     fn a_slow_answer_says_so_instead_of_not_checked_forever() {
-        let out = emulator_text(&Held::Slow);
+        let out = emulator_text(&Held::Slow, str::to_string);
         assert!(out.headline.contains("taking longer"));
         assert!(out.button.is_none());
     }
 
     #[test]
     fn a_kind_of_game_the_shared_answer_does_not_cover_is_not_guessed() {
-        let out = emulator_text(&Held::NotCovered);
+        let out = emulator_text(&Held::NotCovered, str::to_string);
         assert!(out.headline.contains("cannot tell yet"));
         assert!(out.button.is_none());
     }
 
     #[test]
     fn play_will_ask_names_no_copy_and_points_to_choosing() {
-        let out = emulator_text(&Held::PlayWillAsk);
+        let out = emulator_text(&Held::PlayWillAsk, str::to_string);
         assert!(out.headline.contains("will ask"));
         assert_eq!(out.button, Some(Button::Choose));
     }
@@ -281,7 +284,7 @@ mod tests {
             emulator: "PCSX2".into(),
             reason: "Two copies are set up.".into(),
         };
-        let out = emulator_text(&Held::Answer(&answer));
+        let out = emulator_text(&Held::Answer(&answer), str::to_string);
         let all = all_text(&out);
         assert!(all.contains("choose the one play uses in emulator setup"));
         assert!(all.contains("will not guess"));
@@ -296,7 +299,7 @@ mod tests {
             emulator: "PCSX2".into(),
             what: "The program you chose is missing.".into(),
         };
-        let out = emulator_text(&Held::Answer(&answer));
+        let out = emulator_text(&Held::Answer(&answer), str::to_string);
         assert!(all_text(&out).contains("will not start another copy"));
         assert!(!all_text(&out).contains("program you chose"));
         assert_eq!(out.details.len(), 1);
@@ -307,7 +310,23 @@ mod tests {
         let answer = PlayInstallation::NotYetShared {
             emulator: "dolphin".into(),
         };
-        let out = emulator_text(&Held::Answer(&answer));
+        let out = emulator_text(&Held::Answer(&answer), str::to_string);
         assert!(out.headline.contains("cannot tell yet"));
+    }
+
+    #[test]
+    fn ambiguous_and_gone_use_the_given_human_name() {
+        let ambiguous = PlayInstallation::Ambiguous {
+            emulator: "pcsx2".into(),
+            reason: "x".into(),
+        };
+        let out = emulator_text(&Held::Answer(&ambiguous), |id| id.to_uppercase());
+        assert!(out.headline.contains("More than one PCSX2"));
+        let gone = PlayInstallation::Gone {
+            emulator: "pcsx2".into(),
+            what: "x".into(),
+        };
+        let out = emulator_text(&Held::Answer(&gone), |id| id.to_uppercase());
+        assert!(out.headline.contains("The PCSX2 Play"));
     }
 }
