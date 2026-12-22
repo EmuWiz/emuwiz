@@ -13,7 +13,8 @@
 //!   file, save or emulator setting.
 use archivefs_core::launch::cheat_runtime::{
     CheatRuntimeRoots, CleanupError, DEFAULT_STALE_GRACE_SECS, WorkspaceDisposition,
-    WorkspaceMarker, WorkspaceScanEntry, cleanup_stale_workspace, scan_cheat_runtime_workspaces,
+    WorkspaceMarker, WorkspaceScanEntry, cleanup_stale_workspace, kept_folder_note,
+    scan_cheat_runtime_workspaces,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -215,10 +216,17 @@ impl State {
                     None => "That folder is not under an EmuWiz temporary location. Nothing was removed.".into(),
                     Some(roots) => {
                         match cleanup_stale_workspace(&roots, &review.path, now, DEFAULT_STALE_GRACE_SECS) {
-                            Ok(()) => format!(
-                                "Removed the temporary {} cheat folder. Your ROMs, cheat files, saves and emulator settings were not touched.",
-                                review.emulator
-                            ),
+                            Ok(kept) => {
+                                let mut said = format!(
+                                    "Removed the temporary {} cheat folder. Your ROMs, cheat files, saves and emulator settings were not touched.",
+                                    review.emulator
+                                );
+                                if let Some(path) = kept {
+                                    said.push(' ');
+                                    said.push_str(&kept_folder_note(&path));
+                                }
+                                said
+                            }
                             Err(error) => describe(&error),
                         }
                     }
