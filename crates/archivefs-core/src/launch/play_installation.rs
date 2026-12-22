@@ -18,8 +18,10 @@ use crate::emulator_install_choice::{self, Choice};
 use crate::launch::installation::LaunchInstallation;
 use crate::launch::planning::{LaunchCandidate, LaunchTarget};
 use crate::patch_manager::{
-    Pcsx2InstallationType, Pcsx2LaunchBlockerKind, Pcsx2ProfileDiscoveryRoots,
-    discover_pcsx2_profiles, resolve_pcsx2_native_launch_binding,
+    Pcsx2InstallationType, Pcsx2LaunchBlockerKind, Pcsx2ProfileDiscoveryRoots, XemuGameRequest,
+    XemuInstallationType, XemuLaunchBlockerKind, XemuProfileDiscoveryRoots, XemuSystemFileKind,
+    discover_pcsx2_profiles, discover_xemu_profiles, inspect_xemu_game,
+    resolve_pcsx2_native_launch_binding, resolve_xemu_native_launch_binding,
 };
 
 /// What Play starts for one candidate, or why that cannot be said.
@@ -71,6 +73,9 @@ pub enum SaveFolderKind {
     SaveStates,
     /// A hard-disk image file, such as xemu's Xbox HDD.
     DriveImage,
+    /// The console's EEPROM file that belongs with a drive (xemu); backed up
+    /// with the drive, never edited.
+    Eeprom,
 }
 
 /// Something a panel should tell the player alongside the answer.
@@ -120,6 +125,17 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
         } => match Pcsx2ProfileDiscoveryRoots::from_environment() {
             Ok(roots) => pcsx2(profile_id, &roots),
             Err(error) => gone("pcsx2", error.to_string()),
+        },
+        LaunchTarget::Standalone {
+            adapter_id: "xemu",
+            profile_id,
+            ..
+        } => match XemuProfileDiscoveryRoots::from_environment() {
+            Ok(mut roots) => {
+                roots.explicit_executables = emulator_install_choice::chosen_programs("xemu");
+                xemu(profile_id, &roots)
+            }
+            Err(error) => gone("xemu", format!("{error:?}")),
         },
         LaunchTarget::Standalone { adapter_id, .. } => PlayInstallation::NotYetShared {
             emulator: (*adapter_id).to_string(),
@@ -266,6 +282,95 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
         config_file: None,
         overrides: Vec::new(),
         save_folders: Vec::new(),
+        core: None,
+    })
+}
+
+const XEMU_FLATPAK: &str = "app.xemu.xemu";
+
+/// xemu: the same discovery and binding as Play's xemu launch
+/// ([`crate::launch::xemu_execution`]), with the player's chosen program
+/// passed in exactly as Play passes it. Each xemu has its own virtual hard
+/// drive, reported as a [`SaveFolderKind::DriveImage`] entry: Xbox saves
+/// live inside it.
+pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayInstallation {
+    const EMULATOR: &str = "xemu";
+    let discovery = discover_xemu_profiles(roots);
+    let Some(profile) = discovery
+        .profiles
+        .iter()
+        .find(|profile| profile.profile_id == profile_id)
+    else {
+        return gone(
+            EMULATOR,
+            format!("the xemu settings folder {profile_id} is no longer there"),
+        );
+    };
+    let binding = match resolve_xemu_native_launch_binding(profile) {
+        Ok(binding) => binding,
+        Err(blocker) if blocker.kind == XemuLaunchBlockerKind::AmbiguousExecutable => {
+            return PlayInstallation::Ambiguous {
+                emulator: EMULATOR.into(),
+                reason: blocker.detail,
+            };
+        }
+        Err(blocker) => return gone(EMULATOR, blocker.detail),
+    };
+    let flatpak = profile.installation_type == XemuInstallationType::FlatpakUser;
+    let launch = if flatpak {
+        LaunchInstallation::Flatpak {
+            app_id: XEMU_FLATPAK.into(),
+        }
+    } else if binding
+        .executable
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"))
+    {
+        LaunchInstallation::AppImage {
+            extract_and_run: false,
+        }
+    } else {
+        LaunchInstallation::Native
+    };
+    let kind = kind_of(
+        &launch,
+        profile.installation_type == XemuInstallationType::Portable,
+        flatpak.then_some(FlatpakScope::User),
+    );
+    let save_folders: Vec<SaveFolder> = inspect_xemu_game(profile, &XemuGameRequest::default())
+        .config
+        .system_files
+        .into_iter()
+        .filter_map(|file| {
+            let kind = match file.kind {
+                XemuSystemFileKind::HddImage => SaveFolderKind::DriveImage,
+                XemuSystemFileKind::Eeprom => SaveFolderKind::Eeprom,
+                _ => return None,
+            };
+            Some(SaveFolder {
+                kind,
+                path: file.configured_path?,
+            })
+        })
+        .collect();
+    PlayInstallation::Exact(PlayInstallationFacts {
+        emulator: EMULATOR.into(),
+        profile_id: profile.profile_id.clone(),
+        display_name: display_name(
+            "xemu",
+            "xemu",
+            &kind,
+            &binding.executable,
+            &profile.configuration_path,
+        ),
+        kind,
+        notes: saved_choice_note("xemu", &binding.executable, &launch),
+        program: binding.executable,
+        launch,
+        settings_folder: profile.configuration_path.clone(),
+        config_file: Some(profile.config_path.clone()),
+        overrides: Vec::new(),
+        save_folders,
         core: None,
     })
 }

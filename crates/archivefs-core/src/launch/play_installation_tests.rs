@@ -10,7 +10,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
 use crate::patch_manager::{
-    Pcsx2InstallationType, Pcsx2ProfileDiscoveryRoots, discover_pcsx2_profiles,
+    Pcsx2InstallationType, Pcsx2ProfileDiscoveryRoots, XemuProfileDiscoveryRoots,
+    discover_pcsx2_profiles,
 };
 
 const FLATPAK_ID: &str = "net.pcsx2.PCSX2";
@@ -298,4 +299,140 @@ fn every_copy_gets_one_short_name_and_a_renamed_program_keeps_its_own() {
         ),
         "xemu"
     );
+}
+
+/// The owner's Xbox setup: xemu-kvm in ~/Applications, the standard AppImage
+/// as a link beside it, and the Flatpak, each with its own drive.
+struct Xbox {
+    _temp: TempDir,
+    roots: XemuProfileDiscoveryRoots,
+    kvm: PathBuf,
+    kvm_drive: PathBuf,
+    flatpak_drive: PathBuf,
+}
+
+fn xbox() -> Xbox {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let applications = home.join("Applications");
+    let kvm = program(applications.join("xemu-kvm"));
+    let appimage = program(applications.join("Xemu/Xemu.AppImage"));
+    std::os::unix::fs::symlink(&appimage, applications.join("xemu.AppImage")).unwrap();
+    let native = home.join(".local/share/xemu/xemu");
+    let kvm_drive = native.join("xbox_hdd.qcow2");
+    let flatpak_folder = home.join(".var/app/app.xemu.xemu/data/xemu/xemu");
+    let flatpak_drive = flatpak_folder.join("xbox_hdd.qcow2");
+    for (folder, drive) in [(&native, &kvm_drive), (&flatpak_folder, &flatpak_drive)] {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(drive, b"drive").unwrap();
+        fs::write(
+            folder.join("xemu.toml"),
+            format!(
+                "[sys.files]\nhdd_path = '{}'\neeprom_path = '{}'\n",
+                drive.display(),
+                folder.join("eeprom.bin").display()
+            ),
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(home.join(".local/share/flatpak/app/app.xemu.xemu")).unwrap();
+    let roots = XemuProfileDiscoveryRoots {
+        xdg_config_home: home.join(".config"),
+        xdg_data_home: home.join(".local/share"),
+        home,
+        explicit_configuration_roots: Vec::new(),
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: Vec::new(),
+        known_version_outputs: std::collections::BTreeMap::new(),
+        appimage_directory: None,
+        path_override: Some(Vec::new()),
+    };
+    Xbox {
+        _temp: temp,
+        roots,
+        kvm,
+        kvm_drive,
+        flatpak_drive,
+    }
+}
+
+fn xemu_profile(xbox: &Xbox, flatpak: bool) -> String {
+    crate::patch_manager::discover_xemu_profiles(&xbox.roots)
+        .profiles
+        .into_iter()
+        .find(|profile| {
+            (profile.installation_type == crate::patch_manager::XemuInstallationType::FlatpakUser)
+                == flatpak
+        })
+        .expect("xemu settings folder discovered")
+        .profile_id
+}
+
+#[test]
+fn a_chosen_xemu_kvm_is_play_s_program_with_its_own_drive_and_eeprom() {
+    let _guard = test_guard();
+    let mut xbox = xbox();
+    set_in_memory_for_test(
+        "xemu",
+        Some(Choice::Path {
+            path: xbox.kvm.clone(),
+        }),
+    );
+    // Exactly as installation_for_play passes the choice to discovery.
+    xbox.roots.explicit_executables = crate::emulator_install_choice::chosen_programs("xemu");
+    let answer = xemu(&xemu_profile(&xbox, false), &xbox.roots);
+    set_in_memory_for_test("xemu", None);
+    let facts = exact(answer);
+    assert_eq!(facts.program, xbox.kvm);
+    assert_eq!(facts.display_name, "xemu-kvm");
+    assert_eq!(facts.kind, InstallKind::Native);
+    assert!(facts.notes.is_empty(), "{:?}", facts.notes);
+    assert!(facts.save_folders.contains(&SaveFolder {
+        kind: SaveFolderKind::DriveImage,
+        path: xbox.kvm_drive.clone(),
+    }));
+    assert!(
+        facts
+            .save_folders
+            .iter()
+            .any(|folder| folder.kind == SaveFolderKind::Eeprom)
+    );
+    assert!(
+        !facts
+            .save_folders
+            .iter()
+            .any(|folder| folder.path == xbox.flatpak_drive),
+        "the Flatpak's drive never belongs to xemu-kvm"
+    );
+}
+
+#[test]
+fn the_standard_appimage_link_beside_xemu_kvm_is_never_picked_in_its_place() {
+    let _guard = test_guard();
+    let xbox = xbox();
+    set_in_memory_for_test("xemu", None);
+    // With no choice, the native settings folder still binds only to the
+    // one regular program: the AppImage is a link and lives in a subfolder.
+    let facts = exact(xemu(&xemu_profile(&xbox, false), &xbox.roots));
+    assert_eq!(facts.program, xbox.kvm);
+}
+
+#[test]
+fn the_flatpak_settings_folder_never_answers_with_xemu_kvm_or_its_drive() {
+    let _guard = test_guard();
+    let xbox = xbox();
+    set_in_memory_for_test("xemu", None);
+    match xemu(&xemu_profile(&xbox, true), &xbox.roots) {
+        // Exact only where this machine has a real flatpak launcher.
+        PlayInstallation::Exact(facts) => {
+            assert_ne!(facts.program, xbox.kvm);
+            assert_eq!(facts.display_name, "xemu, Flatpak");
+            assert!(facts.save_folders.contains(&SaveFolder {
+                kind: SaveFolderKind::DriveImage,
+                path: xbox.flatpak_drive.clone(),
+            }));
+        }
+        PlayInstallation::Gone { .. } => {}
+        other => panic!("unexpected {other:?}"),
+    }
 }
