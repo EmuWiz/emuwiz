@@ -951,6 +951,11 @@ impl NativeWorkflows {
             // Active covers the whole time a game is played: drawing at full
             // speed for that long takes processor time from the emulator.
             context.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if self.app.launch_retroarch.waiting_for_close().is_some() {
+            // An ended launch still waiting for its RetroArch to close, or
+            // still saving and putting its files away, is polled about once
+            // a second, whatever page is open.
+            context.request_repaint_after(std::time::Duration::from_secs(1));
         }
         self.observe_launch_activity(activity);
         self.observe_readiness_activity_now(activity);
@@ -1286,6 +1291,14 @@ impl NativeWorkflows {
                     ui,
                     crate::emulator_setup::chosen_copy::COPIES_CHANGED,
                     "Nothing was saved. The card now shows the copies EmuWiz finds.",
+                    crate::ui::components::StatusTone::Warning,
+                );
+            }
+            if self.app.launch_retroarch.waiting_for_close().is_some() {
+                crate::ui::components::banner(
+                    ui,
+                    "No other RetroArch game can be started yet",
+                    &self.app.launch_retroarch.busy_hint(),
                     crate::ui::components::StatusTone::Warning,
                 );
             }
@@ -2299,6 +2312,17 @@ impl NativeWorkflows {
             }
         }
         match launch_readiness_page::gamer_play_action(&input) {
+            GamerPlayAction::Launch(request)
+                if matches!(
+                    &*request,
+                    launch_readiness_page::TypedLaunchRequest::RetroArch(..)
+                ) && self.app.launch_retroarch.waiting_for_close().is_some() =>
+            {
+                // An earlier launch still waits for its RetroArch to close:
+                // the Launch page says which and what helps.
+                self.play_asked = None;
+                PlayOutcome::Blocked
+            }
             GamerPlayAction::Launch(request) => {
                 // The save beside the game moved on: the person chooses first.
                 let context = self.context.clone();

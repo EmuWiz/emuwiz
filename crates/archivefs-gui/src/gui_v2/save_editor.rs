@@ -65,7 +65,7 @@ fn failure_at(error: save_editor::commit::CommitError, save: &Path) -> Failure {
     if unknown {
         (
             changed,
-            archivefs_core::save_storage_guard::closure_unknown_words(save, text),
+            archivefs_core::save_storage_guard::closure_unknown_words_naming_no_button(save, text),
         )
     } else {
         (changed, text)

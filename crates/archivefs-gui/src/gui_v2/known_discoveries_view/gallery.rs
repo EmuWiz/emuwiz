@@ -219,6 +219,64 @@ fn own_cover(
     }
 }
 
+/// File extensions that mark a name as a file name, not a title.
+const FILE_EXTENSIONS: &[&str] = &[
+    "st", "stx", "msa", "zip", "7z", "rar", "adf", "d64", "t64", "md", "gen", "smd", "bin", "sfc",
+    "smc", "nes", "gb", "gbc", "gba", "iso", "chd", "cue", "dsk", "tap", "tzx", "z80", "sna",
+    "crt", "lha", "ipf", "z64", "n64", "v64", "nds", "pce", "sms", "gg",
+];
+
+/// A game name for the card only: when the name is really a file name
+/// ("1_Atomix (1990)(U.S. Gold).st") the leading "1_", the extension and the
+/// bracketed groups are left off ("Atomix"). Anything else is shown as it is;
+/// Details keeps the exact name.
+fn readable_game(name: &str) -> String {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return name.to_owned();
+    };
+    if !FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+        return name.to_owned();
+    }
+    let digits = stem.chars().take_while(char::is_ascii_digit).count();
+    let stem = match stem[digits..].strip_prefix('_') {
+        Some(rest) if digits > 0 => rest,
+        _ => stem,
+    };
+    let (mut out, mut depth) = (String::new(), 0u32);
+    for c in stem.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.trim();
+    if out.is_empty() {
+        name.to_owned()
+    } else {
+        out.to_owned()
+    }
+}
+
+/// The card title: the exhibit's own title, with the file name it quotes made
+/// readable the same way. The data is not changed.
+fn readable_title(entry: &KnownDiscovery) -> String {
+    let readable = readable_game(&entry.game);
+    if readable == entry.game {
+        return entry.title.clone();
+    }
+    let bare = entry
+        .game
+        .rsplit_once('.')
+        .map_or(entry.game.as_str(), |(stem, _)| stem);
+    if entry.title.contains(&entry.game) {
+        entry.title.replace(&entry.game, &readable)
+    } else {
+        entry.title.replace(bare, &readable)
+    }
+}
+
 /// What stands in for a missing picture: a panel tinted from the title, so
 /// every exhibit still has its own look, with the title on it.
 fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
@@ -239,7 +297,7 @@ fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
     ui.painter().text(
         egui::pos2(frame.center().x, frame.bottom() - 10.0),
         egui::Align2::CENTER_BOTTOM,
-        "Picture coming soon",
+        "No picture yet",
         egui::FontId::proportional(kit::SMALL),
         blue::SECONDARY_TEXT,
     );
@@ -526,7 +584,7 @@ impl KnownView {
             folder,
             &entry.id,
             first,
-            &entry.game,
+            &readable_game(&entry.game),
             PICTURE_HEIGHT,
             artwork.zip(copies.and_then(|copies| copies.cover_game(entry))),
         );
@@ -555,13 +613,13 @@ impl KnownView {
             );
         }
         ui.label(
-            egui::RichText::new(&entry.title)
+            egui::RichText::new(readable_title(entry))
                 .size(kit::BODY)
                 .strong()
                 .color(blue::PRIMARY_TEXT),
         );
         ui.label(
-            egui::RichText::new(format!("{} · {}", entry.game, entry.system))
+            egui::RichText::new(format!("{} · {}", readable_game(&entry.game), entry.system))
                 .size(kit::SMALL)
                 .color(blue::SECONDARY_TEXT),
         );
@@ -686,6 +744,16 @@ impl KnownView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_name_is_shown_as_a_readable_game_name_and_a_title_is_left_alone() {
+        use super::readable_game;
+        assert_eq!(readable_game("1_Atomix (1990)(U.S. Gold).st"), "Atomix");
+        assert_eq!(readable_game("Beach-Head (Europe).zip"), "Beach-Head");
+        assert_eq!(readable_game("Comix Zone (USA)"), "Comix Zone (USA)");
+        assert_eq!(readable_game("Dr. Mario"), "Dr. Mario");
+        assert_eq!(readable_game("(Beta).st"), "(Beta).st");
+    }
+
     use super::*;
     use archivefs_core::patch_manager::parse_known_discoveries;
 
