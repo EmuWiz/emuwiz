@@ -130,4 +130,27 @@ mod tests {
     fn nothing_found_says_nothing() {
         assert!(notice_for(&KeptRecovery::default()).is_none());
     }
+
+    /// A kept-files notice added to one already showing keeps its failure
+    /// details and is not shown as "Done".
+    #[test]
+    fn a_notice_already_showing_keeps_the_failure_details() {
+        let mut shown = Some(super::super::Notice {
+            message: "Renamed.".into(),
+            done: true,
+            technical: String::new(),
+        });
+        super::super::add_to_notice(
+            &mut shown,
+            super::super::Notice {
+                message: "Files were found.".into(),
+                done: false,
+                technical: "copy failed: disk full".into(),
+            },
+        );
+        let shown = shown.unwrap();
+        assert!(shown.message.contains("Renamed.") && shown.message.contains("Files were found."));
+        assert_eq!(shown.technical, "copy failed: disk full");
+        assert!(!shown.done);
+    }
 }

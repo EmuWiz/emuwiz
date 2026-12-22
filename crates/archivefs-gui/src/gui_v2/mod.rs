@@ -480,6 +480,26 @@ struct Notice {
     technical: String,
 }
 
+/// Shows `found`, never replacing a notice already showing: its words, its
+/// technical details and a failure in it are all kept.
+fn add_to_notice(shown: &mut Option<Notice>, found: Notice) {
+    match shown {
+        Some(shown) => {
+            shown.message.push_str("\n\n");
+            shown.message.push_str(&found.message);
+            if !found.technical.is_empty() {
+                if !shown.technical.is_empty() {
+                    shown.technical.push_str("\n\n");
+                }
+                shown.technical.push_str(&found.technical);
+            }
+            // A problem in either is not "Done".
+            shown.done &= found.done;
+        }
+        None => *shown = Some(found),
+    }
+}
+
 fn notice_for_background_error(title: Option<&str>, error: &str) -> Option<Notice> {
     let title = title?;
     Some(Notice {
@@ -3714,14 +3734,7 @@ impl eframe::App for App {
         self.poll_finder_and_report();
         self.poll_library_repair();
         if let Some(found) = self.kept_cheat_files.poll() {
-            // Never replaces a notice already showing.
-            match &mut self.notice {
-                Some(shown) => {
-                    shown.message.push_str("\n\n");
-                    shown.message.push_str(&found.message);
-                }
-                None => self.notice = Some(found),
-            }
+            add_to_notice(&mut self.notice, found);
         }
         let mut reload_library = false;
         let mut reload_artwork = false;

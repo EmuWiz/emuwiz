@@ -79,6 +79,9 @@ const PLACED_MANIFEST_NAME: &str = ".emuwiz-placed-files.json";
 pub const KEPT_FOLDER_PREFIX: &str = "kept-";
 /// Inspection bound: past this many entries a folder is kept unread.
 const MAX_KEEP_SCAN_ENTRIES: usize = 10_000;
+/// The most entries the look at start reads in one folder, so a folder
+/// filled by something else never holds EmuWiz's start up.
+const MAX_RECOVERY_ENTRIES: usize = 512;
 
 const MAX_MARKER_BYTES: u64 = 64 * 1024;
 const MAX_RUNTIME_FILE_BYTES: usize = 1024 * 1024;
@@ -1348,6 +1351,58 @@ fn staging_may_be_active(pid: u32) -> bool {
     pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists()
 }
 
+/// For each RetroArch launch workspace under `root` whose EmuWiz has gone:
+/// when no RetroArch using it is running (proven, never assumed), the
+/// folders the game wrote to are kept as at a normal clean-up. Off the
+/// window thread only.
+fn rescue_abandoned_retroarch_files(root: &Path) {
+    if approved_root_is_ours(root).is_err() {
+        return;
+    }
+    for entry in fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(MAX_RECOVERY_ENTRIES)
+    {
+        let path = entry.path();
+        let is_workspace = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(WORKSPACE_DIR_PREFIX));
+        if !is_workspace {
+            continue;
+        }
+        let Ok(marker) = verify_owned(root, &path) else {
+            continue;
+        };
+        if marker.adapter_id != super::cheat_runtime_retroarch::RETROARCH_ADAPTER_ID
+            || owner_is_alive(marker.owner_pid, marker.owner_start_ticks)
+        {
+            continue;
+        }
+        let launched = std::time::UNIX_EPOCH + std::time::Duration::from_secs(marker.created_unix);
+        let check = crate::cheat_finder::running_guard::launch_retroarch_running_now(
+            &path,
+            None,
+            Some(launched),
+        );
+        if check.state != crate::save_snapshots::tree_restore::safety::EmulatorQuiescence::Closed {
+            continue;
+        }
+        // Ownership once more, right before the move.
+        if verify_owned(root, &path).ok().as_ref() != Some(&marker) {
+            continue;
+        }
+        if let Err(e) = keep_player_data(root, &path) {
+            log::warn!(
+                "Kept cheat-launch files: the game's files in {} could not be kept: {e:?}",
+                path.display()
+            );
+        }
+    }
+}
+
 /// Finds what earlier launches left: kept folders still in a launch root
 /// (EmuWiz closed during their copy) and interrupted copies in
 /// `<data_root>/kept-cheat-files`. Run off the window thread.
@@ -1370,10 +1425,21 @@ pub fn recover_kept_folders(approved_roots: &[PathBuf], data_root: &Path) -> Kep
             .map(|root| root.join(format!("{KEPT_FOLDER_PREFIX}{WORKSPACE_DIR_PREFIX}{name}")))
             .find(|path| is_real_dir(path))
     };
-    // Interrupted copies first, so a redone copy starts clean.
+    // Interrupted copies first, so a redone copy starts clean. Only in
+    // EmuWiz's own real folder, never through a link.
     let durable = data_root.join(DURABLE_KEPT_DIR);
     let mut busy_names = Vec::new();
-    for entry in fs::read_dir(&durable).into_iter().flatten().flatten() {
+    let durable_entries = if is_real_dir(&durable) {
+        fs::read_dir(&durable).ok()
+    } else {
+        None
+    };
+    for entry in durable_entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(MAX_RECOVERY_ENTRIES)
+    {
         let staging = entry.path();
         let Some((name, pid)) = entry
             .file_name()
@@ -1400,18 +1466,51 @@ pub fn recover_kept_folders(approved_roots: &[PathBuf], data_root: &Path) -> Kep
                 busy_names.push(name);
             }
         } else {
-            out.notes.push(format!(
-                "{LEFTOVER_KEPT_NOTE_START} Copying them to EmuWiz's data folder was \
-                 interrupted, and the incomplete copy was left as it is here: {}",
-                staging.display()
-            ));
+            // Said once: a small note beside it remembers that it was named,
+            // so it is not reported again at every start.
+            let named = durable.join(format!(".named{}", entry.file_name().to_string_lossy()));
+            if fs::symlink_metadata(&named).is_err() {
+                out.notes.push(format!(
+                    "{LEFTOVER_KEPT_NOTE_START} Copying them to EmuWiz's data folder was \
+                     interrupted, and the incomplete copy was left as it is here: {}",
+                    staging.display()
+                ));
+                if let Err(e) = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&named)
+                {
+                    log::warn!(
+                        "Kept cheat-launch files: {} not noted: {e}",
+                        named.display()
+                    );
+                }
+            }
         }
+    }
+    // RetroArch launches EmuWiz stopped waiting for (it closed, or never
+    // learned that RetroArch had): once this launch's RetroArch is proven
+    // closed, the game's files are moved out beside the workspace, so the
+    // look below copies them like any kept folder. Nothing else in the
+    // workspace is touched; its clean-up stays with the stale clean-up.
+    for root in approved_roots {
+        rescue_abandoned_retroarch_files(root);
     }
     let mut claimed = Vec::new();
     {
         let mut busy = in_flight();
         for root in approved_roots {
-            for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            // Only a launch root that is this user's own real folder.
+            if approved_root_is_ours(root).is_err() {
+                continue;
+            }
+            for entry in fs::read_dir(root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .take(MAX_RECOVERY_ENTRIES)
+            {
                 let path = entry.path();
                 let Some(name) = entry
                     .file_name()
@@ -1485,8 +1584,18 @@ pub fn make_kept_folder_durable(temp_kept: &Path, data_root: &Path) -> Result<Pa
         .mode(0o700)
         .create(&durable)
         .map_err(|e| e.to_string())?;
+    // Never through a link: the copies go only into EmuWiz's own folder.
+    if !is_real_dir(&durable) {
+        return Err(format!("{} is not a real folder", durable.display()));
+    }
     let destination = durable.join(name);
     if fs::symlink_metadata(&destination).is_ok() {
+        // An earlier copy finished but EmuWiz stopped before removing the
+        // temporary folder: the same content is already safe.
+        if same_tree(temp_kept, &destination) {
+            let _ = fs::remove_dir_all(temp_kept);
+            return Ok(destination);
+        }
         return Err(format!("{} already exists", destination.display()));
     }
     let nanos = SystemTime::now()
@@ -1503,6 +1612,40 @@ pub fn make_kept_folder_durable(temp_kept: &Path, data_root: &Path) -> Result<Pa
     // The durable copy is complete and verified: the temporary one may go.
     let _ = fs::remove_dir_all(temp_kept);
     Ok(destination)
+}
+
+/// Whether `a` and `b` are real folders holding exactly the same files
+/// (names, folders and bytes). Links, anything that is not a plain file or
+/// folder, anything unreadable, or more than [`MAX_KEEP_SCAN_ENTRIES`]
+/// entries: not the same.
+fn same_tree(a: &Path, b: &Path) -> bool {
+    use std::collections::BTreeMap;
+    fn listing(root: &Path) -> Option<BTreeMap<PathBuf, Option<Vec<u8>>>> {
+        let mut out = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).ok()? {
+                let path = entry.ok()?.path();
+                if out.len() >= MAX_KEEP_SCAN_ENTRIES {
+                    return None;
+                }
+                let metadata = fs::symlink_metadata(&path).ok()?;
+                let relative = path.strip_prefix(root).ok()?.to_path_buf();
+                if metadata.file_type().is_symlink() {
+                    return None;
+                } else if metadata.is_dir() {
+                    out.insert(relative, None);
+                    pending.push(path);
+                } else if metadata.is_file() {
+                    out.insert(relative, Some(read_no_follow(&path, metadata.len())?));
+                } else {
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+    is_real_dir(a) && is_real_dir(b) && listing(a).is_some_and(|left| listing(b) == Some(left))
 }
 
 /// Every route that removes a workspace goes through here, after its own
@@ -1596,10 +1739,12 @@ pub enum EmulatorClosedCheck {
 
 /// How often a running emulator is asked about again.
 const CLOSED_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
-/// Unknown answers in a row after which the post-exit step is skipped
-/// (said, never run blind) and the workspace is left in place for a later
-/// stale clean-up.
+/// Unknown answers in a row after which the player is told (once) that
+/// EmuWiz cannot tell yet, and it asks again less often. It never stops
+/// asking and never runs the post-exit step blind.
 const MAX_UNKNOWN_CLOSED_CHECKS: u32 = 3;
+/// How often it asks again once it could not be told a few times.
+const CLOSED_SLOW_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 
 type ClosedCheckFn = std::sync::Arc<dyn Fn() -> EmulatorClosedCheck + Send + Sync>;
 
@@ -1610,10 +1755,8 @@ struct ClosedCheck {
     every: std::time::Duration,
     unknown: u32,
     waiting_said: bool,
+    unknown_said: bool,
     closed: bool,
-    /// It could not be told whether the emulator closed: nothing is written
-    /// and the workspace is left for a later stale clean-up.
-    gave_up: bool,
 }
 
 impl<P: RuntimeProcess> CheatRuntimeSession<P> {
@@ -1751,13 +1894,13 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
             every: CLOSED_RECHECK,
             unknown: 0,
             waiting_said: false,
+            unknown_said: false,
             closed: false,
-            gave_up: false,
         });
     }
 
     /// Non-blocking. True once the emulator is known closed (or there is no
-    /// check, or it could not be told and the post-exit step was dropped).
+    /// check).
     fn emulator_closed(&mut self) -> bool {
         let Some(gate) = self.closed_check.as_mut() else {
             return true;
@@ -1791,14 +1934,28 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
                 }
                 EmulatorClosedCheck::Unknown(words) => {
                     gate.unknown += 1;
-                    if gate.unknown >= MAX_UNKNOWN_CLOSED_CHECKS {
-                        gate.closed = true;
-                        gate.gave_up = true;
+                    if gate.unknown >= MAX_UNKNOWN_CLOSED_CHECKS && !gate.unknown_said {
+                        gate.unknown_said = true;
+                        // Said once; then asked again less often, never
+                        // given up: the post-exit step and the keeping of
+                        // the game's files wait for a proven close. If
+                        // EmuWiz closes first, the workspace stays for the
+                        // look at the next start.
                         log::warn!("Cheat launch: {words}");
-                        if self.after_exit.take().is_some() {
-                            self.receipt.note(words);
+                        if gate.every == CLOSED_RECHECK {
+                            gate.every = CLOSED_SLOW_RECHECK;
                         }
-                        return true;
+                        gate.next = Some(std::time::Instant::now() + gate.every);
+                        self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
+                        let folder = self.workspace.as_ref().map(|w| w.root.clone());
+                        self.receipt.note(match folder {
+                            Some(folder) => format!(
+                                "{words} Until then this launch's folder stays as it is, with \
+                                 anything the game saved in it: {}",
+                                folder.display()
+                            ),
+                            None => words,
+                        });
                     }
                     return false;
                 }
@@ -1897,18 +2054,11 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
         self.receipt.cleanup.clone()
     }
 
-    /// [`Self::finalise`], unless it could not be told whether the emulator
-    /// closed: then nothing is run or removed. The workspace stays for the
-    /// stale-workspace clean-up of a later start (dropping the session never
-    /// deletes anything).
+    /// [`Self::finalise`], called only once the emulator is known closed.
+    /// Dropping the session (EmuWiz closing while it waits) never deletes
+    /// anything: the workspace stays for the look at the next start.
     fn finalise_or_leave(&mut self) {
-        if self.closed_check.as_ref().is_some_and(|gate| gate.gave_up) {
-            self.after_exit = None;
-            self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
-            self.finished = true;
-        } else {
-            self.finalise();
-        }
+        self.finalise();
     }
 
     fn finalise(&mut self) {
