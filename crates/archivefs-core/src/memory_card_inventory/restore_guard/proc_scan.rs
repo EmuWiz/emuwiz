@@ -50,6 +50,24 @@ pub struct RunningCheck {
     pub message: Option<String>,
 }
 
+/// The longest the running check waits for its scan (see
+/// [`ProcScanQuiescence::running_check`]).
+pub const RUNNING_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+thread_local! {
+    static WINDOW_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as the window (GUI) thread, where the running
+/// check must never run: it reads every process and can wait seconds.
+pub fn mark_window_thread() {
+    WINDOW_THREAD.with(|flag| flag.set(true));
+}
+
+fn on_window_thread() -> bool {
+    WINDOW_THREAD.with(std::cell::Cell::get)
+}
+
 /// A binding naming only the emulator: no file, no game.
 fn emulator_binding(emulator: &str) -> DirectorySaveBinding {
     DirectorySaveBinding {
@@ -121,16 +139,26 @@ impl ProcScanQuiescence {
     /// lists, controller setups), where no file proves anything.
     ///
     /// The same identity checks as every other scan (name, program file,
-    /// launch route, Flatpak scope, markers), but no file and no descriptor
-    /// evidence: `Running` on an emulator identity; `Unknown` when the
-    /// process list cannot be read, the emulator has no identity here, or a
-    /// process's name, command line or cgroup cannot be read (it could be
-    /// the emulator); otherwise `Closed`. Unreadable descriptors alone never
-    /// make it `Unknown` (root processes whose names are readable).
+    /// launch route, Flatpak scope, markers, and [`Self::with_executables`]
+    /// for a renamed program), but no file and no descriptor evidence:
+    /// `Running` on an emulator identity; `Unknown` when the process list
+    /// cannot be read, the emulator has no identity here, or a process's
+    /// name, command line or cgroup cannot be read (it could be the
+    /// emulator); otherwise `Closed`. Unreadable descriptors alone never
+    /// make it `Unknown` (root processes whose names are readable); a
+    /// hidden program file gets the wider word match instead.
+    ///
+    /// RetroArch is always asked about as a whole: the PlayStation-cores
+    /// exception belongs to the card scan and is never applied here.
     ///
     /// `ignore` drops processes the caller has proved its own (Cheat
     /// Finder's session RetroArch); they count neither way.
     pub fn report_emulator(&self, emulator: &str, ignore: &dyn Fn(u32) -> bool) -> ProcScanReport {
+        let emulator = if emulator.eq_ignore_ascii_case(RETROARCH_FOR_PLAYSTATION_CARDS) {
+            "retroarch"
+        } else {
+            emulator
+        };
         let mut report = self.scan(&emulator_binding(emulator), None, false, true);
         report.emulator_processes.retain(|pid| !ignore(*pid));
         report.unreadable_processes.retain(|pid| !ignore(*pid));
@@ -143,45 +171,92 @@ impl ProcScanQuiescence {
         };
         report
     }
-    /// [`Self::report_emulator`] with a plain sentence for `Running` (which
-    /// program) and `Unknown` (what could not be read).
+    /// [`Self::report_emulator`] with a plain sentence saying what to do,
+    /// for `Running` (which program) and `Unknown` (why it cannot be told).
+    ///
+    /// Never on the window thread (refused as `Unknown`, and a panic in a
+    /// debug build), and never longer than [`RUNNING_CHECK_LIMIT`]: the
+    /// scan runs on its own worker, because reading a stuck process's
+    /// command line can hang, and a worker that does not answer in time is
+    /// abandoned with the answer `Unknown`.
     pub fn running_check(&self, emulator: &str, ignore: &dyn Fn(u32) -> bool) -> RunningCheck {
-        let report = self.report_emulator(emulator, ignore);
-        let read = |pid: u32, leaf: &str| fs::read(self.proc_root.join(pid.to_string()).join(leaf));
-        let message = match report.state {
+        self.running_check_within(emulator, ignore, RUNNING_CHECK_LIMIT)
+    }
+    pub(super) fn running_check_within(
+        &self,
+        emulator: &str,
+        ignore: &dyn Fn(u32) -> bool,
+        limit: std::time::Duration,
+    ) -> RunningCheck {
+        let unknown = |message: String| RunningCheck {
+            state: EmulatorQuiescence::Unknown,
+            message: Some(message),
+        };
+        if on_window_thread() {
+            debug_assert!(false, "the running check was asked on the window thread");
+            return unknown(format!(
+                "EmuWiz could not check whether {emulator} is running (it was asked at the wrong moment). Try again; if this keeps happening, please report it."
+            ));
+        }
+        let scanner = Self {
+            proc_root: self.proc_root.clone(),
+            executables: self.executables.clone(),
+        };
+        let asked = emulator.to_string();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("running-check".into())
+            .spawn(move || {
+                let _ = sender.send(scanner.report_emulator(&asked, &|_| false));
+            });
+        let report = match spawned.map(|_| receiver.recv_timeout(limit)) {
+            Ok(Ok(report)) => report,
+            _ => {
+                return unknown(format!(
+                    "Checking whether {emulator} is running took too long, because a program on this computer is not responding. Try again in a moment."
+                ));
+            }
+        };
+        // `ignore` is applied here, on the caller's side, exactly as in
+        // `report_emulator`.
+        let mut report = report;
+        report.emulator_processes.retain(|pid| !ignore(*pid));
+        report.unreadable_processes.retain(|pid| !ignore(*pid));
+        let state = if !report.emulator_processes.is_empty() {
+            EmulatorQuiescence::Running
+        } else if report.listing_unavailable || !report.unreadable_processes.is_empty() {
+            EmulatorQuiescence::Unknown
+        } else {
+            EmulatorQuiescence::Closed
+        };
+        let message = match state {
             EmulatorQuiescence::Running => report.emulator_processes.first().map(|pid| {
-                let program = read(*pid, "comm")
+                // The short name only: it never blocks on a stuck process.
+                let program = fs::read(self.proc_root.join(pid.to_string()).join("comm"))
                     .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
                     .unwrap_or_default();
-                format!("{emulator} is running (program \"{program}\", process {pid}).")
+                format!(
+                    "{emulator} is running (program \"{program}\", process {pid}). Close it and try again."
+                )
             }),
             EmulatorQuiescence::Unknown => Some(match report.unreadable_processes.first() {
-                Some(pid) => {
-                    let fact = [
-                        ("comm", "name"),
-                        ("cmdline", "command line"),
-                        ("cgroup", "cgroup"),
-                    ]
-                    .into_iter()
-                    .find(|(leaf, _)| read(*pid, leaf).is_err())
-                    .map_or("details", |(_, fact)| fact);
+                Some(pid) => format!(
+                    "EmuWiz could not see which program process {pid} is, so it cannot tell whether {emulator} is running. Try again in a moment; if this keeps happening, close {emulator} and anything that started it, then try again."
+                ),
+                None if EmulatorIdentity::for_binding(&emulator_binding(emulator)).is_none()
+                    && EmulatorIdentity::running_check_only(emulator).is_none() =>
+                {
                     format!(
-                        "EmuWiz could not read the {fact} of process {pid}, so it cannot tell whether {emulator} is running."
+                        "EmuWiz does not know how to recognise {emulator} while it runs, so it cannot make this change safely. Please report this so {emulator} can be added."
                     )
                 }
-                None if EmulatorIdentity::for_binding(&emulator_binding(emulator)).is_none() => {
-                    format!("EmuWiz does not know how to recognise {emulator} while it runs.")
-                }
                 None => format!(
-                    "EmuWiz could not read the list of running programs, so it cannot tell whether {emulator} is running."
+                    "EmuWiz could not read the list of running programs, so it cannot tell whether {emulator} is running. Try again in a moment."
                 ),
             }),
             _ => None,
         };
-        RunningCheck {
-            state: report.state,
-            message,
-        }
+        RunningCheck { state, message }
     }
     fn scan(
         &self,
@@ -190,7 +265,11 @@ impl ProcScanQuiescence {
         missing_ok: bool,
         identity_only: bool,
     ) -> ProcScanReport {
-        let known = EmulatorIdentity::for_binding(binding);
+        let known = EmulatorIdentity::for_binding(binding).or_else(|| {
+            identity_only
+                .then(|| EmulatorIdentity::running_check_only(&binding.emulator))
+                .flatten()
+        });
         let mut report = ProcScanReport {
             state: EmulatorQuiescence::Unknown,
             card_holders: Vec::new(),
@@ -408,6 +487,19 @@ impl ProcScanQuiescence {
                 && loaded_cores_cannot_use_playstation_cards(&dir)
             {
                 report.emulator_processes.truncate(seen_before);
+            }
+            // The running check reads no descriptors, so a process whose
+            // program file is hidden gets the strict scan's wider match in
+            // their place: any emulator name or Flatpak id among its
+            // arguments (PCSX2 has no markers), or a marker. It is not made
+            // Unknown for that alone: other users' processes all hide it.
+            if identity_only
+                && executable_hidden
+                && tokens_seen.iter().any(|token| {
+                    who.name(token) || token.contains(who.flatpak_id) || who.marker(token)
+                })
+            {
+                report.emulator_processes.push(pid);
             }
             if identity_unreadable
                 || (descriptors_unreadable && cgroup_unreadable)
@@ -779,8 +871,14 @@ impl EmulatorIdentity {
     /// KDE's file manager and is not listed. A name that is missing here
     /// cannot clear anything: an unlisted emulator build that keeps the save
     /// open is still caught by the kernel lease, and without a lease an
-    /// uninspectable process keeps the answer `Unknown`.
+    /// uninspectable process keeps the answer `Unknown`. The running check
+    /// has no lease: there a missing name reads `Closed`, so every program
+    /// an emulator ships must be listed (or passed as the chosen program).
     fn other_emulator(emulator: &str) -> Option<Self> {
+        const VICE_PROGRAMS: &[&str] = &[
+            "x64", "x64sc", "xscpu64", "x64dtv", "x128", "xvic", "xplus4", "xpet", "xcbm2",
+            "xcbm5x0", "vsid",
+        ];
         let (names, flatpak_id, markers): (&'static [&'static str], _, &'static [&'static str]) =
             match emulator.to_ascii_lowercase().as_str() {
                 "duckstation" => (
@@ -815,7 +913,16 @@ impl EmulatorIdentity {
                     "com.github.AmatCoder.mednaffe",
                     &["mednafen", "mednaffe", "epsxe", "pcsxr", "pcsx-redux"],
                 ),
-                "vice" => (&["x64", "x64sc", "xscpu64"], "net.sf.VICE", &["x64sc"]),
+                // Every VICE machine: one emulator, one program per machine.
+                // Markers are matched inside any text, so only the names
+                // too long to appear by chance (not "x64", "xpet", "vsid").
+                "vice" => (
+                    VICE_PROGRAMS,
+                    "net.sf.VICE",
+                    &[
+                        "x64sc", "xscpu64", "x64dtv", "x128", "xplus4", "xcbm2", "xcbm5x0",
+                    ],
+                ),
                 "snes9x" => (
                     &["snes9x", "snes9x-gtk", "snes9x-qt"],
                     "com.snes9x.Snes9x",
@@ -851,6 +958,45 @@ impl EmulatorIdentity {
             names,
             flatpak_id,
             lease_waives_uninspectable: true,
+            loose_suffix: true,
+            libretro_core_argument: false,
+            markers,
+            playstation_cores_only: false,
+        })
+    }
+
+    /// Emulators asked about only by the running check (no save of theirs
+    /// is scanned with a file yet, so every save scan is unchanged). Names
+    /// are the programs each project ships: native, AppImage and Flatpak.
+    fn running_check_only(emulator: &str) -> Option<Self> {
+        let (names, flatpak_id, markers): (&'static [&'static str], _, &'static [&'static str]) =
+            match emulator.to_ascii_lowercase().as_str() {
+                // xemu-kvm is the owner's build of xemu (hardware
+                // acceleration); both are xemu.
+                "xemu" => (&["xemu", "xemu-kvm"], "app.xemu.xemu", &["xemu"]),
+                "cemu" => (&["cemu"], "info.cemu.Cemu", &["cemu"]),
+                "melonds" => (&["melonds"], "net.kuribo64.melonDS", &["melonds"]),
+                "mame" => (
+                    &["mame", "mame64", "groovymame"],
+                    "org.mamedev.MAME",
+                    &["mame"],
+                ),
+                "stella" => (&["stella"], "io.github.stella_emu.Stella", &["stella"]),
+                "hatari" => (&["hatari"], "org.tuxfamily.hatari", &["hatari"]),
+                "azahar" => (
+                    &["azahar", "azahar-qt", "azahar-room"],
+                    "org.azahar_emu.Azahar",
+                    &["azahar"],
+                ),
+                "scummvm" => (&["scummvm"], "org.scummvm.ScummVM", &["scummvm"]),
+                "shadps4" => (&["shadps4"], "net.shadps4.shadPS4", &["shadps4"]),
+                "vita3k" => (&["vita3k"], "app.vita3k.Vita3K", &["vita3k"]),
+                _ => return None,
+            };
+        Some(Self {
+            names,
+            flatpak_id,
+            lease_waives_uninspectable: false,
             loose_suffix: true,
             libretro_core_argument: false,
             markers,

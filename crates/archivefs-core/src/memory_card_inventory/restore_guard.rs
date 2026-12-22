@@ -58,17 +58,33 @@ pub use discovery::{
     discover_ps2_restore_journals, recover_all_interrupted_ps2_restores,
 };
 pub use proc_scan::{
-    ProcScanQuiescence, ProcScanReport, RETROARCH_FOR_PLAYSTATION_CARDS, RunningCheck,
+    ProcScanQuiescence, ProcScanReport, RETROARCH_FOR_PLAYSTATION_CARDS, RUNNING_CHECK_LIMIT,
+    RunningCheck, mark_window_thread,
 };
 
 /// The shared "is this emulator running?" answer, with no file: `Running`,
-/// `Closed`, or `Unknown` when it genuinely cannot be told, with a plain
-/// sentence for the first two (see [`ProcScanQuiescence::report_emulator`]
-/// for exactly what counts). For now only: check again immediately before
-/// writing, and run it off the window thread (it reads every process).
-/// `ignore` drops processes the caller has proved its own.
-pub fn emulator_running_now(emulator: &str, ignore: &dyn Fn(u32) -> bool) -> RunningCheck {
-    ProcScanQuiescence::new().running_check(emulator, ignore)
+/// `Closed`, or `Unknown` when it genuinely cannot be told, with a sentence
+/// saying what to do for the first and last (see
+/// [`ProcScanQuiescence::report_emulator`] for exactly what counts).
+///
+/// - `program`: the program of the installation the person chose, when the
+///   caller knows it. A renamed program (an AppImage saved under any name)
+///   is found only through it, so a caller that knows it must pass it.
+/// - `ignore` drops processes the caller has proved its own.
+/// - The answer is for now only. A caller checks again immediately before
+///   it writes, and writes only on `Closed`.
+/// - Emulator updates combine it with their own exact-program probe; it
+///   never replaces that probe.
+/// - Never on the window thread (refused as `Unknown`), and never longer
+///   than [`RUNNING_CHECK_LIMIT`].
+pub fn emulator_running_now(
+    emulator: &str,
+    program: Option<&Path>,
+    ignore: &dyn Fn(u32) -> bool,
+) -> RunningCheck {
+    ProcScanQuiescence::new()
+        .with_executables(program.map(Path::to_path_buf))
+        .running_check(emulator, ignore)
 }
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering};
