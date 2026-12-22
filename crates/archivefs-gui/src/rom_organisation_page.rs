@@ -86,6 +86,14 @@ pub(crate) struct RomOrganisationPageState {
     /// False when the last apply/rollback was not fully resolved (failed, pending
     /// or in-flight entries): the banner must not look like success.
     result_complete: bool,
+    /// Games the last Undo left as they are, with why, and how many games are
+    /// back of how many (History shows them; empty otherwise).
+    last_held: Option<(
+        String,
+        usize,
+        usize,
+        Vec<archivefs_core::dat::rom_organisation::game_rename::HeldGame>,
+    )>,
     /// The journal receipt of the last Undo proven complete, for History.
     last_rollback: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
     /// An Undo handle whose journal no longer matched this session's record.
@@ -289,6 +297,7 @@ impl RomOrganisationPageState {
             applied_journal_unavailable: applied_journal_unavailable.clone(),
             result_message: None,
             result_complete: true,
+            last_held: None,
             last_rollback: None,
             quarantined_undo: None,
             error_after_changes: false,
@@ -379,6 +388,19 @@ impl RomOrganisationPageState {
         self.result_complete
     }
 
+    /// What the last Undo held back: (transaction, games back, games, each
+    /// held game with why).
+    pub(crate) fn last_held(
+        &self,
+    ) -> Option<&(
+        String,
+        usize,
+        usize,
+        Vec<archivefs_core::dat::rom_organisation::game_rename::HeldGame>,
+    )> {
+        self.last_held.as_ref()
+    }
+
     pub(crate) fn result_message(&self) -> Option<&str> {
         self.result_message.as_deref()
     }
@@ -467,6 +489,7 @@ impl RomOrganisationPageState {
         self.undo_not_ready = None;
         self.result_message = None;
         self.result_complete = false;
+        self.last_held = None;
         self.last_rollback = None;
         self.stopped = false;
         self.pending_undo = false;
@@ -1572,6 +1595,18 @@ impl RomOrganisationPageState {
                     archivefs_core::dat::rename_apply::RollbackResult::FullyRolledBack
                 ) && transaction.is_fully_rolled_back();
                 self.result_complete = fully;
+                self.last_held = (!outcome.kept_for_retroarch.is_empty()).then(|| {
+                    let (back, total) =
+                        archivefs_core::dat::rom_organisation::game_rename::games_back(
+                            &transaction,
+                        );
+                    (
+                        transaction.transaction_id.clone(),
+                        back,
+                        total,
+                        outcome.kept_for_retroarch.clone(),
+                    )
+                });
                 // Undo moved things back (fully or in part): list them again.
                 self.scan_sources();
                 let kept = &outcome.tombstones.kept;
@@ -1612,7 +1647,20 @@ impl RomOrganisationPageState {
                          ({dirs} empty platform director(ies) removed)."
                     )
                 });
-                if !fully && self.mode == OrganisationMode::RenameInPlace {
+                if !fully && !outcome.kept_for_retroarch.is_empty() {
+                    // Games held back (a save in the way, RetroArch): each
+                    // named with why; the rest are back. Never "complete".
+                    self.result_message = Some(
+                        archivefs_core::dat::rom_organisation::game_rename::held_message(
+                            &transaction,
+                            &outcome.kept_for_retroarch,
+                            &outcome
+                                .retroarch_notice
+                                .map(|notice| format!(" {notice}"))
+                                .unwrap_or_default(),
+                        ),
+                    );
+                } else if !fully && self.mode == OrganisationMode::RenameInPlace {
                     self.result_message = Some(format!(
                         "Undo is NOT complete. {}",
                         archivefs_core::dat::rom_organisation::game_rename::files_left_renamed_message(

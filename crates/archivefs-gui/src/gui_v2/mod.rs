@@ -679,6 +679,8 @@ pub(super) struct App {
     canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState,
     canonical_organisation_job: Option<CanonicalOrganisationJob>,
     history_view: history_view::HistoryViewState,
+    /// Background Undo checks by job, for clearing "Checking…" on failure.
+    undo_checks: std::collections::BTreeMap<u64, String>,
     discovery_import_history: history_discovery_import::State,
     database_recovery: database_recovery::State,
     /// Cheat-launch files left in the temporary folder, looked for at start.
@@ -878,6 +880,7 @@ impl App {
                 crate::rom_organisation_page::RomOrganisationPageState::load_deferred(),
             canonical_organisation_job: None,
             history_view: Default::default(),
+            undo_checks: Default::default(),
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
             kept_cheat_files: Default::default(),
@@ -1610,32 +1613,36 @@ impl App {
             self.saves_states.snapshots.untied.job = None;
         }
     }
-    /// Starts reading, off the window thread, what each requested Undo
-    /// would do with saves made since (the History preview shows it).
-    fn start_undo_save_outlooks(&mut self) {
-        for txn in std::mem::take(&mut self.history_view.outlook_requests) {
+    /// Starts, off the window thread, each requested Undo check: the safety
+    /// check and what happens to saves made since (History shows both).
+    fn start_undo_checks(&mut self) {
+        for (txn, number) in std::mem::take(&mut self.history_view.check_requests) {
             let Some(entry) = self
                 .history_view
                 .entries
                 .iter()
                 .find(|entry| entry.transaction_id == txn)
             else {
+                self.history_view.check_failed(&txn);
                 continue;
             };
-            let transaction = Box::new(entry.transaction.clone());
+            let entry = Box::new(entry.clone());
             let id = self.activity.queue(
-                "Checking saves made since this change",
+                "Checking what Undo would do",
                 Route::Section(Section::History),
                 false,
             );
+            self.undo_checks.insert(id, txn.clone());
             if !self.send(
                 id,
-                Command::UndoSaveOutlook {
+                Command::UndoCheck {
                     id: txn.clone(),
-                    transaction,
+                    number,
+                    entry,
                 },
             ) {
-                self.history_view.save_outlooks.remove(&txn);
+                self.undo_checks.remove(&id);
+                self.history_view.check_failed(&txn);
             }
         }
     }
@@ -2343,6 +2350,7 @@ impl App {
         let stopped = state.was_stopped();
         let complete = state.result_complete();
         let result_message = state.result_message().map(str::to_owned);
+        let held = state.last_held().cloned();
         let transaction = state.applied().cloned();
         let rolled_back = state.last_rollback().cloned();
         self.canonical_organisation = *state;
@@ -2423,11 +2431,11 @@ impl App {
                         "Undo paused because your library was busy loading and could not note every change yet. Your game files are safe and nothing is lost. Open History, choose Open Undo in Rename Games on this entry, then press Undo this rename to finish it."
                     }
                     CanonicalOrganisationJobKind::Rollback
-                        if error.starts_with(
-                            archivefs_core::dat::rom_organisation::game_rename::UNDO_SAVE_IN_THE_WAY,
+                        if archivefs_core::dat::rom_organisation::game_rename::is_save_in_the_way(
+                            &error,
                         ) =>
                     {
-                        archivefs_core::dat::rom_organisation::game_rename::UNDO_SAVE_IN_THE_WAY
+                        "Not undone yet: a save is in the way. History says which and what to do."
                     }
                     CanonicalOrganisationJobKind::Rollback => {
                         "Undo could not finish safely. The operation needs review."
@@ -2458,6 +2466,9 @@ impl App {
                 );
             }
         } else if complete {
+            if let Some(id) = previous_transaction_id.as_deref() {
+                self.history_view.held.remove(id);
+            }
             // Undoing one game's rename puts its old name back: its catalogue
             // result is tied to the name, so that game is checked again.
             if kind == CanonicalOrganisationJobKind::Rollback
@@ -2491,6 +2502,30 @@ impl App {
                 .into(),
                 None,
             );
+        } else if kind == CanonicalOrganisationJobKind::Rollback
+            && let Some((txn, back, total, games)) = held
+        {
+            // Games held back on purpose (a save in the way, RetroArch): a
+            // calm result naming how many are back; History lists each.
+            let summary = if back == 0 {
+                if games.len() == 1 {
+                    "Not undone yet: the game stays as it is. History says why.".to_string()
+                } else {
+                    format!(
+                        "Not undone yet: {} games stay as they are. History says why.",
+                        games.len()
+                    )
+                }
+            } else {
+                format!(
+                    "Partly undone: {back} of {total} games {} back. History says why the rest stay.",
+                    if back == 1 { "is" } else { "are" }
+                )
+            };
+            self.history_view
+                .held
+                .insert(txn, history_view::HeldAfterUndo { back, total, games });
+            self.activity.finish(job.id, summary, result_message);
         } else {
             self.activity.finish(
                 job.id,
@@ -2957,6 +2992,8 @@ impl App {
     }
 
     fn poll(&mut self, context: &egui::Context) {
+        // History's Undo checks, sent off the window thread as soon as asked.
+        self.start_undo_checks();
         kept_copies::poll(self);
         launch_readiness_summary::text_damage::poll(self, context);
         self.installed_twins_poll(context);
@@ -3123,8 +3160,15 @@ impl App {
                                         single_file_restore::receive(self, id, *outcome);
                                     self.settle_save_step(id, message, ok);
                                 }
-                                Payload::UndoSaveOutlook { id: txn, result } => {
-                                    self.history_view.save_outlooks.insert(txn, Some(result));
+                                Payload::UndoCheck {
+                                    id: txn,
+                                    number,
+                                    preview,
+                                    outlook,
+                                } => {
+                                    self.undo_checks.remove(&id);
+                                    self.history_view
+                                        .check_received(txn, number, *preview, outlook);
                                     self.activity.finish(id, "Checked".into(), None);
                                 }
                                 Payload::UntiedSaveCheck { checked, key } => {
@@ -3410,6 +3454,10 @@ impl App {
                             );
                         }
                         Err(error) => {
+                            // A check that failed must not leave "Checking…".
+                            if let Some(txn) = self.undo_checks.remove(&id) {
+                                self.history_view.check_failed(&txn);
+                            }
                             if self.duplicate_job == Some(id) {
                                 self.duplicate_job = None;
                             }
@@ -3817,7 +3865,6 @@ impl eframe::App for App {
         // read and its slot emptied.
         self.poll_finder_and_report();
         self.poll_library_repair();
-        self.start_undo_save_outlooks();
         if let Some(found) = self.kept_cheat_files.poll() {
             add_to_notice(&mut self.notice, found);
         }

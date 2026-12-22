@@ -1206,9 +1206,9 @@ pub struct OrganisationRollbackOutcome {
     pub directories_remaining: Vec<std::path::PathBuf>,
     /// Hidden link tombstones retired after a complete Undo, and any kept.
     pub tombstones: super::tombstones::TombstoneCleanup,
-    /// Games left as they are because of RetroArch (O8), one reason each; a
-    /// later Undo still covers them.
-    pub kept_for_retroarch: Vec<String>,
+    /// Games left as they are (RetroArch, or a save made since that cannot
+    /// come along), one each with why; a later Undo still covers them.
+    pub kept_for_retroarch: Vec<super::game_rename::HeldGame>,
     /// The destinations of the entries kept that way.
     pub kept_paths: std::collections::BTreeSet<std::path::PathBuf>,
     /// RetroArch was open and EmuWiz could not tell which game it had.
@@ -1249,25 +1249,37 @@ pub fn rollback_organisation_transaction(
     if !first_save.carry.is_empty() {
         carry_newer_saves_into_journal(transaction, journal_dir, &mut first_save)?;
     }
-    let applied = transaction
-        .entries
-        .iter()
-        .filter(|entry| entry.state == crate::dat::rename_apply::model::EntryState::Applied);
+    let still = transaction.entries.iter().filter(|entry| {
+        matches!(
+            entry.state,
+            crate::dat::rename_apply::model::EntryState::Applied
+                | crate::dat::rename_apply::model::EntryState::RollbackFailed
+        )
+    });
     if !first_save.keep.is_empty()
-        && applied
+        && still
             .clone()
             .all(|entry| first_save.keep.contains(&entry.destination_path))
     {
-        // The calm "older save in the way" hold says itself that nothing
-        // changed, and keeps its full path last for the window's Details.
-        let reasons = first_save.reasons.join(" ");
-        return Err(
-            if reasons.starts_with(super::game_rename::UNDO_SAVE_IN_THE_WAY) {
-                reasons
-            } else {
-                format!("{reasons} Nothing was undone.")
+        // Every game is held back: nothing moves, and the result says so
+        // game by game (never "undone").
+        let failed = first_save
+            .held
+            .iter()
+            .map(|held| (held.game.clone(), held.reason.clone()))
+            .collect();
+        return Ok(OrganisationRollbackOutcome {
+            rollback: crate::dat::rename_apply::RollbackOutcome {
+                result: crate::dat::rename_apply::RollbackResult::RollbackFailed { failed },
+                transaction: transaction.clone(),
             },
-        );
+            directories_removed: Vec::new(),
+            directories_remaining: Vec::new(),
+            tombstones: Default::default(),
+            kept_for_retroarch: first_save.held,
+            kept_paths: first_save.keep,
+            retroarch_notice: first_save.notice,
+        });
     }
     let disc_checks =
         crate::database::organisation_paths::current_disc_set_checks(transaction, true);
@@ -1295,6 +1307,29 @@ pub fn rollback_organisation_transaction(
             &first_save.keep,
         )?
     };
+    // The engine counts a kept entry as done (right for a game-list link it
+    // was asked to keep); a game held back is not undone, so the result says
+    // partly, naming each held game.
+    let mut rollback = rollback;
+    if !first_save.held.is_empty()
+        && rollback.result == crate::dat::rename_apply::RollbackResult::FullyRolledBack
+    {
+        rollback.result = crate::dat::rename_apply::RollbackResult::PartiallyRolledBack {
+            rolled_back: transaction
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.state == crate::dat::rename_apply::model::EntryState::RolledBack
+                })
+                .map(|entry| entry.source_path.clone())
+                .collect(),
+            failed: first_save
+                .held
+                .iter()
+                .map(|held| (held.game.clone(), held.reason.clone()))
+                .collect(),
+        };
+    }
     crate::recovery::moves::after(prepared, |old, new| {
         transaction.entries.iter().any(|entry| {
             entry.state == crate::dat::rename_apply::model::EntryState::RolledBack
@@ -1352,7 +1387,7 @@ pub fn rollback_organisation_transaction(
         directories_removed,
         directories_remaining,
         tombstones,
-        kept_for_retroarch: first_save.reasons,
+        kept_for_retroarch: first_save.held,
         kept_paths: first_save.keep,
         retroarch_notice: first_save.notice,
     })
@@ -1400,10 +1435,18 @@ fn carry_newer_saves_into_journal(
                 .find(|entry| entry.source_path.to_string_lossy() == game)
                 && first_save.keep.insert(entry.destination_path.clone())
             {
-                first_save.reasons.push(format!(
-                    "{} keeps its new name or place: {why} Nothing is overwritten, and this stays in History.",
-                    entry.destination_path.display()
-                ));
+                first_save.held.push(super::game_rename::HeldGame {
+                    game: entry.destination_path.clone(),
+                    reason: format!(
+                        "{} keeps its new name or place: {why} Nothing is overwritten, and this stays in History.",
+                        entry
+                            .destination_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    ),
+                    in_the_way: None,
+                });
             }
         }
         return Ok(());

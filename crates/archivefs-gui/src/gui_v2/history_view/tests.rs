@@ -1374,3 +1374,115 @@ fn unrelated_renames_are_never_grouped() {
     ];
     assert_eq!(build_entries(&sources(&apart, &[]), None).len(), 4);
 }
+
+fn outlook(games: &[(&str, usize)], held: &[&str]) -> UndoSaveOutlook {
+    UndoSaveOutlook {
+        games: games
+            .iter()
+            .map(|(game, saves)| (game.to_string(), *saves))
+            .collect(),
+        held: held
+            .iter()
+            .map(|game| HeldGame {
+                game: std::path::PathBuf::from(format!("/games/nes/{game}")),
+                reason: format!("Not undone yet: an older save is in the way. {game} stays."),
+                in_the_way: Some(std::path::PathBuf::from("/games/nes/Quest.srm")),
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Reviewer C M2: the preview and confirm box cover the whole batch: only
+/// the games that go back are named and counted, each held one says why,
+/// and the button says how many of the games it undoes.
+#[test]
+fn an_undo_preview_counts_only_the_games_that_go_back() {
+    let some = outlook(
+        &[("A.nes", 0), ("B.nes", 1), ("C.nes", 0), ("D.nes", 2)],
+        &["Quest (USA).nes"],
+    );
+    let lines = undo_outlook_lines(&some, &[]);
+    assert_eq!(lines[0], "A.nes gets its old name back.");
+    assert_eq!(
+        lines[1],
+        "B.nes gets its old name back, and 1 newer save comes with it."
+    );
+    assert_eq!(
+        lines[3],
+        "D.nes gets its old name back, and 2 newer saves come with it."
+    );
+    assert!(lines[4].starts_with("Not undone yet: an older save is in the way."));
+    assert!(!lines.iter().take(4).any(|line| line.contains("Quest")));
+    assert_eq!(
+        confirm_button(Some(&Ok(some))).as_deref(),
+        Some("Undo 4 of 5 games")
+    );
+
+    // Every game held: no Undo button, only Check again.
+    assert_eq!(
+        confirm_button(Some(&Ok(outlook(&[], &["Quest (USA).nes"])))),
+        None
+    );
+    // Nothing held: the ordinary button.
+    assert_eq!(
+        confirm_button(Some(&Ok(outlook(&[("A.nes", 0)], &[])))).as_deref(),
+        Some(ORGANISATION_UNDO_CONFIRM)
+    );
+    // Many games: five named, the rest counted.
+    let many: Vec<(String, usize)> = (0..8).map(|n| (format!("G{n}.nes"), 0)).collect();
+    let many = UndoSaveOutlook {
+        games: many,
+        ..Default::default()
+    };
+    let lines = undo_outlook_lines(&many, &[]);
+    assert_eq!(lines.len(), 6);
+    assert_eq!(lines[5], "And 3 more games get their old names back.");
+}
+
+/// Reviewer C small items: a failed check stops "Checking…", and an older
+/// answer never replaces a newer one.
+#[test]
+fn an_older_undo_check_never_replaces_a_newer_one() {
+    let preview = |operation: &str| UndoPreview {
+        operation: operation.into(),
+        target: None,
+        will_change: Vec::new(),
+        receipt: String::new(),
+        checked: 0,
+        not_checked: 0,
+        blockers: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let mut view = HistoryViewState::default();
+    view.request_check("t1");
+    view.request_check("t1");
+    let numbers: Vec<u64> = view.check_requests.iter().map(|(_, n)| *n).collect();
+    assert_eq!(numbers, vec![1, 2]);
+    view.check_received(
+        "t1".into(),
+        1,
+        preview("old"),
+        Some(Ok(outlook(&[], &["Q.nes"]))),
+    );
+    assert!(
+        !view.previews.contains_key("t1"),
+        "the older answer is dropped"
+    );
+    assert!(view.pending_checks.contains_key("t1"));
+    view.check_received(
+        "t1".into(),
+        2,
+        preview("new"),
+        Some(Ok(outlook(&[("Q.nes", 0)], &[]))),
+    );
+    assert_eq!(view.previews["t1"].operation, "new");
+    assert!(!view.pending_checks.contains_key("t1"));
+
+    view.request_check("t2");
+    view.check_failed("t2");
+    assert!(
+        !view.pending_checks.contains_key("t2"),
+        "no endless Checking…"
+    );
+}

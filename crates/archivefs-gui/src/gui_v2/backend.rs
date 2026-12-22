@@ -362,9 +362,10 @@ pub(super) enum Command {
     /// What an Undo of a rename or move would do with saves made since
     /// (read-only, for its preview). Off the queue: it reads RetroArch's
     /// settings, the process list and the library.
-    UndoSaveOutlook {
+    UndoCheck {
         id: String,
-        transaction: Box<archivefs_core::dat::rename_apply::RenameTransaction>,
+        number: u64,
+        entry: Box<super::history_view::HistoryEntry>,
     },
     /// The drive check of battery saves listed only by their file name. Runs
     /// on its own thread: a drive that never answers holds up nothing else.
@@ -545,9 +546,13 @@ pub(super) enum Payload {
             archivefs_core::save_storage_guard::CopyStopped,
         >,
     },
-    UndoSaveOutlook {
+    UndoCheck {
         id: String,
-        result: Result<archivefs_core::dat::rom_organisation::game_rename::UndoSaveOutlook, String>,
+        number: u64,
+        preview: Box<super::history_view::UndoPreview>,
+        outlook: Option<
+            Result<archivefs_core::dat::rom_organisation::game_rename::UndoSaveOutlook, String>,
+        >,
     },
     UntiedSaveCheck {
         checked: std::collections::BTreeMap<
@@ -757,7 +762,7 @@ impl Backend {
                         | Command::LooseChecksums { .. }
                         | Command::SaveLocalCopy { .. }
                         | Command::UntiedSaveCheck { .. }
-                        | Command::UndoSaveOutlook { .. }
+                        | Command::UndoCheck { .. }
                         | Command::CreateSaveSnapshot {
                             off_queue: true,
                             ..
@@ -1558,10 +1563,16 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             Ok(Payload::SaveLocalCopy { result, original })
         }
-        Command::UndoSaveOutlook { id, transaction } => Ok(Payload::UndoSaveOutlook {
+        Command::UndoCheck { id, number, entry } => Ok(Payload::UndoCheck {
             id,
-            result: archivefs_core::dat::rom_organisation::game_rename::undo_save_outlook(
-                &transaction,
+            number,
+            preview: Box::new(super::history_view::check_undo_safety(&entry)),
+            outlook: (entry.source == super::history_view::Source::CanonicalOrganisation).then(
+                || {
+                    archivefs_core::dat::rom_organisation::game_rename::undo_save_outlook(
+                        &entry.transaction,
+                    )
+                },
             ),
         }),
         Command::UntiedSaveCheck { saves, key } => Ok(Payload::UntiedSaveCheck {

@@ -1313,16 +1313,18 @@ pub(super) struct HistoryViewState {
     built_library: Option<LibrarySnapshot>,
     /// Safety previews the person asked for, by transaction id.
     pub previews: BTreeMap<String, UndoPreview>,
-    /// What an Undo would do with saves made since, by transaction id:
-    /// `None` while it is being read off the window thread (owner
-    /// 2026-12-22: the preview names the saves that come along, or the save
-    /// in the way, before anything is pressed).
-    pub save_outlooks: BTreeMap<
-        String,
-        Option<Result<archivefs_core::dat::rom_organisation::game_rename::UndoSaveOutlook, String>>,
-    >,
-    /// Transaction ids whose save outlook to start reading (sent by the app).
-    pub outlook_requests: Vec<String>,
+    /// What an Undo of a rename or move would do with each game and its
+    /// saves made since, by transaction id (owner 2026-12-22): read off the
+    /// window thread with the safety check.
+    pub save_outlooks: BTreeMap<String, Result<UndoSaveOutlook, String>>,
+    /// Checks to start off the window thread (sent by the app), numbered so
+    /// an older answer never replaces a newer one.
+    pub check_requests: Vec<(String, u64)>,
+    /// The check each transaction is waiting for ("Checking…" meanwhile).
+    pub pending_checks: BTreeMap<String, u64>,
+    pub next_check: u64,
+    /// Games the last Undo of a transaction left as they are, with why.
+    pub held: BTreeMap<String, HeldAfterUndo>,
     pub confirm_undo: Option<String>,
     /// For the export being confirmed: what Undo would do with ES-DE's game
     /// list, read once when the confirmation opens.
@@ -1336,6 +1338,54 @@ pub(super) struct HistoryViewState {
 }
 
 pub(super) const ORGANISATION_UNDO_CONFIRM: &str = "Undo now";
+
+/// What an Undo that held games back left: how many games are back, of how
+/// many, and each held game with why.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HeldAfterUndo {
+    pub back: usize,
+    pub total: usize,
+    pub games: Vec<HeldGame>,
+}
+
+impl HistoryViewState {
+    /// Starts the safety check (and, for a rename or move, what happens to
+    /// saves made since) for `id` off the window thread.
+    pub(super) fn request_check(&mut self, id: &str) {
+        self.next_check += 1;
+        self.pending_checks.insert(id.to_string(), self.next_check);
+        self.check_requests.push((id.to_string(), self.next_check));
+    }
+
+    /// Takes a finished check; an older one than the latest asked for is
+    /// dropped.
+    pub(super) fn check_received(
+        &mut self,
+        id: String,
+        number: u64,
+        preview: UndoPreview,
+        outlook: Option<Result<UndoSaveOutlook, String>>,
+    ) {
+        if self.pending_checks.get(&id) != Some(&number) {
+            return;
+        }
+        self.pending_checks.remove(&id);
+        self.previews.insert(id.clone(), preview);
+        match outlook {
+            Some(outlook) => {
+                self.save_outlooks.insert(id, outlook);
+            }
+            None => {
+                self.save_outlooks.remove(&id);
+            }
+        }
+    }
+
+    /// The check could not be started or did not answer: stop "Checking…".
+    pub(super) fn check_failed(&mut self, id: &str) {
+        self.pending_checks.remove(id);
+    }
+}
 /// A linked-library export History may undo itself: one its own record
 /// marks with the front end it was for. "generic" and "romm" are links only.
 /// "es_de" may also have published game-list entries; those are recorded
@@ -1995,15 +2045,13 @@ impl super::App {
                 if let Some(id) = preview_request
                     && let Some(entry) = view.entries.iter().find(|e| e.transaction_id == id)
                 {
-                    // The one place the filesystem is read: on the click,
-                    // read-only, bounded - never during paint.
-                    let preview = check_undo_safety(entry);
-                    view.previews.insert(id.clone(), preview);
+                    // Read off the window thread, read-only, bounded - never
+                    // during paint.
+                    let _ = entry;
+                    view.previews.remove(&id);
+                    view.save_outlooks.remove(&id);
                     view.confirm_undo = None;
-                    if entry.source == Source::CanonicalOrganisation {
-                        view.save_outlooks.insert(id.clone(), None);
-                        view.outlook_requests.push(id.clone());
-                    }
+                    view.request_check(&id);
                 }
                 if let Some(id) = undo_request {
                     let mame = &mut self.organisation.mame_reconstruction;
@@ -2015,13 +2063,10 @@ impl super::App {
                         view.notice = None;
                         // The confirm box says what happens now, not what the
                         // preview found earlier: things may have changed since.
-                        if let Some(entry) = view.entries.iter().find(|e| e.transaction_id == id)
-                            && entry.source == Source::CanonicalOrganisation
-                        {
-                            let preview = check_undo_safety(entry);
-                            view.previews.insert(id.clone(), preview);
-                            view.save_outlooks.insert(id.clone(), None);
-                            view.outlook_requests.push(id.clone());
+                        if view.entries.iter().any(|e| {
+                            e.transaction_id == id && e.source == Source::CanonicalOrganisation
+                        }) {
+                            view.request_check(&id);
                         }
                         view.confirm_undo = Some(id);
                     }
@@ -2351,6 +2396,7 @@ impl super::App {
             let busy = self.canonical_organisation_job.is_some();
             let mut confirmed = false;
             let mut cancelled = false;
+            let mut check_again = false;
             egui::Window::new("Confirm undo")
                 .collapsible(false)
                 .resizable(false)
@@ -2358,28 +2404,52 @@ impl super::App {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .default_width(560.0)
                 .show(ui.ctx(), |ui| {
-                    ui.label(crate::rom_organisation_page::undo_confirmation_heading(
-                        &transaction,
-                    ));
-                    match view.save_outlooks.get(&id) {
-                        Some(Some(Ok(found))) => {
-                            for line in undo_outlook_lines(found, &[]) {
-                                ui.strong(line);
+                    let checking = view.pending_checks.contains_key(&id);
+                    let outlook = view.save_outlooks.get(&id);
+                    if checking {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking what Undo would do now…");
+                        });
+                    } else {
+                        match outlook {
+                            // Only the games that really go back are named
+                            // and counted; each held one says why.
+                            Some(Ok(found)) => {
+                                for line in undo_outlook_lines(found, &[]) {
+                                    ui.label(line);
+                                }
+                                for held in &found.held {
+                                    if let Some(older) = &held.in_the_way {
+                                        open_folder_of(ui, older);
+                                    }
+                                }
+                            }
+                            Some(Err(refused)) => {
+                                ui.label(format!("Undo would not run now: {refused}"));
+                            }
+                            None => {
+                                ui.label(crate::rom_organisation_page::undo_confirmation_heading(
+                                    &transaction,
+                                ));
                             }
                         }
-                        Some(Some(Err(refused))) => {
-                            ui.strong(format!("Undo would not run now: {refused}"));
-                        }
-                        Some(None) => {
-                            ui.weak("Checking for saves made since this change…");
-                        }
-                        None => {}
                     }
-                    for line in
-                        crate::rom_organisation_page::undo_confirmation_lines(&transaction, 8)
-                    {
-                        ui.label(line);
-                    }
+                    ui.collapsing("Details", |ui| {
+                        ui.label(crate::rom_organisation_page::undo_confirmation_heading(
+                            &transaction,
+                        ));
+                        for line in
+                            crate::rom_organisation_page::undo_confirmation_lines(&transaction, 8)
+                        {
+                            ui.label(line);
+                        }
+                    });
+                    let confirm_label = if checking {
+                        Some(ORGANISATION_UNDO_CONFIRM.to_string())
+                    } else {
+                        confirm_button(outlook)
+                    };
                     if let Some(line) = undo_followers(
                         view.entries
                             .iter()
@@ -2402,17 +2472,34 @@ impl super::App {
                         ui.label(ORGANISATION_UNDO_BUSY);
                     }
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(ORGANISATION_UNDO_CONFIRM))
-                            .clicked()
-                        {
-                            confirmed = true;
+                        match &confirm_label {
+                            Some(label) => {
+                                if ui
+                                    .add_enabled(
+                                        !busy && !checking,
+                                        egui::Button::new(label.as_str()),
+                                    )
+                                    .clicked()
+                                {
+                                    confirmed = true;
+                                }
+                            }
+                            // Every game is held: nothing to undo until the
+                            // person deals with it and checks again.
+                            None => {
+                                if ui.button("Check again").clicked() {
+                                    check_again = true;
+                                }
+                            }
                         }
                         if ui.button("Keep it").clicked() {
                             cancelled = true;
                         }
                     });
                 });
+            if check_again {
+                view.request_check(&id);
+            }
             if confirmed || cancelled {
                 view.confirm_undo = None;
             }
@@ -2699,7 +2786,13 @@ fn show_row(
             // The receipt describes the original operation. A refused Undo can
             // leave it unchanged, so show the attempt separately using Activity's
             // actual outcome and reason rather than inferring success from it.
-            if (matches!(
+            if let Some(held) = view.held.get(&entry.transaction_id)
+                && matches!(entry.undo, UndoStatus::Available)
+            {
+                // The last Undo held games back: how many are back, then each
+                // held game with why (reviewer C B2), on every Undo route.
+                show_held(ui, held);
+            } else if (matches!(
                 entry.source,
                 Source::DuplicateQuarantine | Source::PlayingLibrary | Source::Recompression
             ) || entry.handoff.selects_organisation)
@@ -2709,22 +2802,10 @@ fn show_row(
                     .and_then(|id| activity.jobs.get(id))
                 && !stale_failed_attempt(job, entry)
             {
-                if let Some((short, path)) = job.technical.split_once(IN_THE_WAY_MARK)
-                    && short.starts_with(UNDO_SAVE_IN_THE_WAY)
-                {
-                    ui.strong(UNDO_SAVE_IN_THE_WAY);
-                    ui.label(short.trim_start_matches(UNDO_SAVE_IN_THE_WAY).trim());
-                    let older = std::path::Path::new(path);
-                    open_folder_of(ui, older);
-                    ui.collapsing("Details", |ui| {
-                        ui.label(format!("In the way: {}", older.display()));
-                    });
-                } else {
-                    ui.strong(format!("Latest Undo attempt · {}", job.status_label()));
-                    ui.label(&job.summary);
-                    if !job.technical.is_empty() {
-                        ui.label(&job.technical);
-                    }
+                ui.strong(format!("Latest Undo attempt · {}", job.status_label()));
+                ui.label(&job.summary);
+                if !job.technical.is_empty() {
+                    ui.label(&job.technical);
                 }
             }
 
@@ -2740,12 +2821,7 @@ fn show_row(
                     );
                 }
                 (status @ UndoStatus::Available, _) => {
-                    let held_by_save = view
-                        .undo_attempts
-                        .get(&entry.transaction_id)
-                        .and_then(|id| activity.jobs.get(id))
-                        .is_some_and(|job| job.technical.starts_with(UNDO_SAVE_IN_THE_WAY));
-                    if held_by_save {
+                    if view.held.contains_key(&entry.transaction_id) {
                         // Reads again what is in the way, then asks to confirm.
                         if ui.button(RichText::new("Try Undo again").strong()).clicked() {
                             *requests.undo = Some(entry.transaction_id.clone());
@@ -2787,6 +2863,12 @@ fn show_row(
 
             // One primary action per row.
             ui.horizontal_wrapped(|ui| match (&entry.undo, preview) {
+                (UndoStatus::Available, None)
+                    if view.pending_checks.contains_key(&entry.transaction_id) =>
+                {
+                    ui.spinner();
+                    ui.label("Checking what Undo would do…");
+                }
                 (UndoStatus::Available, None) => {
                     if ui.button(RichText::new("Preview undo").strong()).clicked() {
                         *requests.preview = Some(entry.transaction_id.clone());
@@ -2821,6 +2903,7 @@ fn show_row(
                     entry,
                     preview,
                     view.save_outlooks.get(&entry.transaction_id),
+                    view.pending_checks.contains_key(&entry.transaction_id),
                     undo_busy,
                     requests.go,
                     requests.select_organisation,
@@ -3092,35 +3175,99 @@ fn organisation_note(entry: &HistoryEntry) -> Option<&'static str> {
 }
 
 use archivefs_core::dat::rom_organisation::game_rename::{
-    IN_THE_WAY_MARK, UNDO_SAVE_IN_THE_WAY, UndoSaveOutlook,
+    HeldGame, UndoSaveOutlook, is_save_in_the_way,
 };
 
+/// How many game names the preview lists before "and N more".
+const NAMED_GAMES: usize = 5;
+
 /// The preview's plain lines for an Undo of a rename or move: each game that
-/// gets its old name back (with the newer saves that come along), and each
-/// game left alone, with the save in the way named by its file name.
+/// gets its old name back (with the newer saves that come along), then each
+/// game left as it is, with why. Held games are never in the first part.
 pub(super) fn undo_outlook_lines(found: &UndoSaveOutlook, will_change: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
-    for (game, saves) in &found.carried {
+    for (game, saves) in found.games.iter().take(NAMED_GAMES) {
+        lines.push(match saves {
+            0 => format!("{game} gets its old name back."),
+            1 => format!("{game} gets its old name back, and 1 newer save comes with it."),
+            n => format!("{game} gets its old name back, and {n} newer saves come with it."),
+        });
+    }
+    if found.games.len() > NAMED_GAMES {
         lines.push(format!(
-            "{game} gets its old name back, and {} {} with it.",
-            plural(*saves, "newer save", "newer saves"),
-            if *saves == 1 { "comes" } else { "come" }
+            "And {} more games get their old names back.",
+            found.games.len() - NAMED_GAMES
         ));
     }
-    if found.carried.is_empty() && found.held.is_empty() {
+    if found.games.is_empty() && found.held.is_empty() {
         lines.extend(will_change.iter().map(|line| format!("Undo would: {line}")));
     }
-    for held in &found.held {
-        lines.push(short_held(held).to_string());
-    }
+    lines.extend(found.held.iter().map(|held| held.reason.clone()));
     lines.extend(found.notice.map(str::to_string));
     lines
 }
 
-/// A held-back sentence without the full path the core appends for Details.
-pub(super) fn short_held(held: &str) -> &str {
-    held.split_once(IN_THE_WAY_MARK)
-        .map_or(held, |(short, _)| short)
+/// The confirm box's button: "Undo now", "Undo 4 of 5 games" when some are
+/// held back, or `None` when every game is (then only Check again).
+pub(super) fn confirm_button(outlook: Option<&Result<UndoSaveOutlook, String>>) -> Option<String> {
+    match outlook {
+        Some(Ok(found)) if !found.held.is_empty() => {
+            let total = found.games.len() + found.held.len();
+            (!found.games.is_empty())
+                .then(|| format!("Undo {} of {total} games", found.games.len()))
+        }
+        Some(Err(_)) => None,
+        _ => Some(ORGANISATION_UNDO_CONFIRM.to_string()),
+    }
+}
+
+/// The games an Undo left as they are: how many are back, then each held
+/// game with why, Open folder for a save in its way, and its path under
+/// Details.
+fn show_held(ui: &mut egui::Ui, held: &HeldAfterUndo) {
+    if held.back == 0 {
+        match held.games.as_slice() {
+            [one] if is_save_in_the_way(&one.reason) => {
+                let (head, rest) = one.reason.split_once(". ").unwrap_or((&one.reason, ""));
+                ui.strong(format!("{head}."));
+                ui.label(rest);
+                if let Some(older) = &one.in_the_way {
+                    open_folder_of(ui, older);
+                    ui.collapsing("Details", |ui| {
+                        ui.label(format!("In the way: {}", older.display()));
+                    });
+                }
+                return;
+            }
+            _ => {
+                ui.strong(format!(
+                    "Not undone yet: {} stay as they are.",
+                    plural(held.games.len(), "game", "games")
+                ));
+            }
+        }
+    } else {
+        ui.strong(format!(
+            "Partly undone: {} of {} games {} back.",
+            held.back,
+            held.total,
+            if held.back == 1 { "is" } else { "are" }
+        ));
+    }
+    for game in &held.games {
+        ui.label(&game.reason);
+        if let Some(older) = &game.in_the_way {
+            open_folder_of(ui, older);
+        }
+    }
+    ui.collapsing("Details", |ui| {
+        for game in &held.games {
+            ui.label(format!("Held: {}", game.game.display()));
+            if let Some(older) = &game.in_the_way {
+                ui.label(format!("In the way: {}", older.display()));
+            }
+        }
+    });
 }
 
 /// An "Open folder" button for the folder holding `file`.
@@ -3140,7 +3287,8 @@ fn show_preview(
     ui: &mut egui::Ui,
     entry: &HistoryEntry,
     preview: &UndoPreview,
-    outlook: Option<&Option<Result<UndoSaveOutlook, String>>>,
+    outlook: Option<&Result<UndoSaveOutlook, String>>,
+    checking: bool,
     undo_busy: bool,
     go: &mut Option<Route>,
     select_organisation: &mut Option<String>,
@@ -3152,26 +3300,28 @@ fn show_preview(
             ui.label(format!("Affected: {target}"));
         }
         match outlook {
-            // What really happens to saves made since, read off the window
-            // thread when the preview was asked for (owner 2026-12-22).
-            Some(Some(Ok(found))) => {
+            // What really happens to each game and its saves made since,
+            // read off the window thread (owner 2026-12-22).
+            Some(Ok(found)) if !checking => {
                 for line in undo_outlook_lines(found, &preview.will_change) {
                     ui.label(line);
                 }
-                for older in &found.in_the_way {
-                    open_folder_of(ui, older);
+                for held in &found.held {
+                    if let Some(older) = &held.in_the_way {
+                        open_folder_of(ui, older);
+                    }
                 }
             }
-            Some(Some(Err(refused))) => {
+            Some(Err(refused)) if !checking => {
                 ui.label(format!("Undo would not run now: {refused}"));
             }
-            Some(None) => {
-                for line in &preview.will_change {
-                    ui.label(format!("Undo would: {line}"));
-                }
-                ui.weak("Checking for saves made since this change…");
+            _ if checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking again what Undo would do…");
+                });
             }
-            None => {
+            _ => {
                 for line in &preview.will_change {
                     if entry.source == Source::PbpExport {
                         ui.label(format!("Recovery note: {line}"));
@@ -3184,8 +3334,8 @@ fn show_preview(
         ui.collapsing("Details", |ui| {
             ui.label(format!("Original operation: {}", preview.operation));
             ui.label(format!("Uses: {}", preview.receipt));
-            if let Some(Some(Ok(found))) = outlook {
-                for older in &found.in_the_way {
+            if let Some(Ok(found)) = outlook {
+                for older in found.held.iter().filter_map(|held| held.in_the_way.as_ref()) {
                     ui.label(format!("In the way: {}", older.display()));
                 }
             }
