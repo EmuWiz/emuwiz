@@ -2431,11 +2431,20 @@ pub(crate) fn compact_while_reading_whole_file(view: CompactReadiness) -> Compac
 /// The card of a game whose pressed Play is waiting for MAME's answer: a
 /// spinner, what is happening, and Cancel. Play is off until it answers.
 pub(crate) fn compact_while_play_checks(view: CompactReadiness) -> CompactReadiness {
+    compact_while_play_waits(
+        view,
+        "Checking this game with MAME. The game starts when MAME accepts it.",
+    )
+}
+
+/// The card of a game whose pressed Play is waiting for something else (the
+/// storage, firmware, a save question): never a button that looks ignored.
+pub(crate) fn compact_while_play_waits(view: CompactReadiness, reason: &str) -> CompactReadiness {
     CompactReadiness {
         badge: status_label(ReadinessPresentationState::Checking),
         tone: ReadinessPresentationState::Checking,
         spinner: true,
-        reason: "Checking this game with MAME. The game starts when MAME accepts it.".into(),
+        reason: reason.into(),
         play_enabled: false,
         fix: Some(ReadinessAction::CancelCheck),
         pending: true,

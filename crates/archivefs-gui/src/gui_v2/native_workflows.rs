@@ -2462,10 +2462,30 @@ impl NativeWorkflows {
         let view = launch_readiness_summary::compact(summary, self.selected_checksum_pending());
         if self.pending_on_card && self.play_waits_for_arcade_check() {
             launch_readiness_summary::compact_while_play_checks(view)
+        } else if let Some(reason) = self.card_play_wait_reason() {
+            launch_readiness_summary::compact_while_play_waits(view, reason)
         } else if self.selected_checksum_running() {
             launch_readiness_summary::compact_while_reading_whole_file(view)
         } else {
             view
+        }
+    }
+
+    /// What a Play pressed on the card is waiting for, in words, so the card
+    /// shows it was pressed (storage, firmware or a save question), `None`
+    /// when it waits for nothing of these.
+    fn card_play_wait_reason(&self) -> Option<&'static str> {
+        if !self.pending_on_card {
+            return None;
+        }
+        if self.play_waits_for_source() {
+            Some("Checking that the game's storage is available. The game starts when it is.")
+        } else if self.play_waits_for_bios() {
+            Some("Checking the emulator's firmware. The game starts when that is done.")
+        } else if self.play_waits_for_save() || self.play_waits_for_disc_saves() {
+            Some("Checking the saves for this game. You may be asked a question first.")
+        } else {
+            None
         }
     }
 
