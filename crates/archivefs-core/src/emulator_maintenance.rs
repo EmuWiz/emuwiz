@@ -1149,6 +1149,7 @@ pub fn distribution_update_with(
     approved: &AptPreview,
     accept_no_rollback: bool,
 ) -> Result<DistributionUpdateRecord, String> {
+    trigger.permit()?;
     let _lock = DirLock::take(record_dir)?;
     trigger.with_fresh(|trigger| {
         distribution_update_locked(
@@ -1748,6 +1749,11 @@ pub fn flatpak_restore_pending_with(
         .ok()
         .and_then(|b| serde_json::from_slice::<PendingFlatpakUpdate>(&b).ok());
     let Some(marker) = marker else {
+        // Already put back (a second press is harmless), or the update
+        // finished meanwhile and must not be undone by a stale button.
+        if flatpak_commit(r, &pending.app_id)? == pending.from_commit {
+            return Ok(());
+        }
         return Err(format!(
             "the update of {} finished or was settled while you waited; nothing was put back. Use Undo if you want the earlier version",
             pending.app_id
@@ -1873,8 +1879,9 @@ pub fn flatpak_update_user_with(
     record_dir: &Path,
     trigger: UpdateTrigger<'_>,
 ) -> Result<FlatpakUpdateRecord, String> {
-    // The lock first, then the preferences: a rollback or an opt-out made
-    // while this waited for the lock must be respected.
+    // An early refusal writes nothing; the settings are read again once the
+    // lock is held, so a rollback or an opt-out made while this waited counts.
+    trigger.permit()?;
     let _lock = DirLock::take(record_dir)?;
     trigger.with_fresh(|trigger| flatpak_update_locked(r, app_id, emulator, record_dir, trigger))
 }
@@ -3558,6 +3565,9 @@ mod tests {
             !fake.calls().iter().any(|l| l.contains("update --user")),
             "a finished update is not undone by a stale button"
         );
+        // Already at the saved build: a second press is harmless.
+        let back = flatpak_fake(vec![Ok(c('a'))], &c('b'));
+        flatpak_restore_pending_with(&back, &pending, dir.path()).unwrap();
     }
 
     #[test]
