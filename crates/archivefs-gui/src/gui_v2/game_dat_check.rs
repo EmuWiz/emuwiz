@@ -104,7 +104,7 @@ enum Message {
     Catalogues(Result<Box<Loaded>, String>),
     Preview(Result<Box<VerificationPreview>, String>),
     Progress(String),
-    Done(Result<(VerificationTotals, Option<&'static str>), String>),
+    Done(Result<Box<(VerificationTotals, Option<&'static str>)>, String>),
 }
 
 #[derive(Default)]
@@ -544,7 +544,7 @@ impl State {
                 });
                 (totals, weak)
             });
-            let _ = sender.send(Message::Done(result));
+            let _ = sender.send(Message::Done(result.map(Box::new)));
         });
     }
 
@@ -682,7 +682,7 @@ impl State {
                         .cancel
                         .take()
                         .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
-                    match result {
+                    match result.map(|done| *done) {
                         Ok((totals, weak_storage)) => {
                             self.saved |= totals.saved > 0;
                             let finding = finding(&totals);
