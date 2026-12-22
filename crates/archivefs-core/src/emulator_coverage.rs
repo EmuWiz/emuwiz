@@ -1,7 +1,7 @@
 //! Which of the player's game systems have a working emulator, and which
 //! emulators are genuinely missing.
 //!
-//! Pure and read-only: callers pass what is installed and what the library
+//! Coverage and planning are pure and read-only (only `bulk_resolve`/`bulk_install` reach the network or disk): callers pass what is installed and what the library
 //! holds; nothing here touches disk, a network or an emulator. The preference
 //! table is data (one row per system, best first) so it can grow without new
 //! logic. It never changes a launch choice: it only describes coverage and
@@ -251,6 +251,168 @@ pub struct BulkSetupItem {
     pub fills_a_gap: bool,
 }
 
+/// One emulator's outcome in a bulk setup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BulkOutcome {
+    pub emulator: String,
+    /// `Ok` carries what was installed; `Err` says why nothing changed.
+    pub result: Result<String, String>,
+}
+
+/// Read-only: the exact release for each planned emulator, so the player
+/// sees the sources and versions before anything is downloaded.
+pub fn bulk_resolve(
+    root: &std::path::Path,
+    items: &[BulkSetupItem],
+    transport: &dyn crate::emulator_download::EmulatorDownloadTransport,
+) -> Vec<(
+    String,
+    Result<crate::emulator_download::EmulatorDownloadPlan, String>,
+)> {
+    use crate::emulator_download::{
+        EmulatorDownloadOptions, emulator_download_spec, resolve_download_plan,
+    };
+    items
+        .iter()
+        .map(|item| {
+            let plan = emulator_download_spec(&item.emulator)
+                .ok_or_else(|| "no verified download recipe".to_string())
+                .and_then(|spec| {
+                    resolve_download_plan(
+                        root,
+                        spec,
+                        transport,
+                        &EmulatorDownloadOptions::default(),
+                    )
+                    .map_err(|e| e.to_string())
+                });
+            (item.emulator.clone(), plan)
+        })
+        .collect()
+}
+
+/// Appends one JSON line (fsynced). False when it could not be saved.
+fn journal_line(journal: &std::path::Path, line: &serde_json::Value) -> bool {
+    use std::io::Write;
+    if let Some(parent) = journal.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal)
+        .and_then(|mut f| {
+            writeln!(f, "{line}")?;
+            f.sync_all()
+        })
+        .is_ok()
+}
+
+/// Emulators whose bulk install started but never recorded an end (a crash
+/// or a closed window), with the file it was writing. The program file, if
+/// it exists, is not trusted until the install is finished or cleared.
+#[must_use]
+pub fn bulk_unfinished(journal: &std::path::Path) -> Vec<(String, String)> {
+    let mut last: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for line in std::fs::read_to_string(journal).unwrap_or_default().lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let (Some(e), Some(step)) = (v["emulator"].as_str(), v["step"].as_str()) else {
+            continue;
+        };
+        last.insert(
+            e.to_string(),
+            (
+                step.to_string(),
+                v["destination"].as_str().unwrap_or("").to_string(),
+            ),
+        );
+    }
+    last.into_iter()
+        .filter(|(_, (step, _))| step == "start")
+        .map(|(e, (_, d))| (e, d))
+        .collect()
+}
+
+/// "Clear" for unfinished entries: the journal says they were looked at.
+pub fn bulk_clear_unfinished(journal: &std::path::Path) -> bool {
+    bulk_unfinished(journal).iter().all(|(e, _)| {
+        journal_line(
+            journal,
+            &serde_json::json!({"emulator": e, "step": "cleared"}),
+        )
+    })
+}
+
+/// Installs each approved plan through the existing verified download path.
+/// Only downloads with a published SHA-256 are installed here. A plan that
+/// would replace an existing managed install is skipped, never replaced
+/// (except the half-written file of an unfinished earlier bulk install).
+/// Every step is appended to `journal`; if the start line cannot be saved,
+/// that emulator is not touched.
+pub fn bulk_install(
+    root: &std::path::Path,
+    plans: &[crate::emulator_download::EmulatorDownloadPlan],
+    transport: &dyn crate::emulator_download::EmulatorDownloadTransport,
+    journal: &std::path::Path,
+) -> Vec<BulkOutcome> {
+    let unfinished: BTreeSet<String> = bulk_unfinished(journal)
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
+    plans
+        .iter()
+        .map(|plan| {
+            let emulator = plan.emulator_id.clone();
+            let fail = |why: &str| BulkOutcome {
+                emulator: emulator.clone(),
+                result: Err(why.to_string()),
+            };
+            if crate::emulator_download::is_link_only(&plan.emulator_id) {
+                journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "skipped", "why": "offered from its official page only"}));
+                return fail("offered from its official page only; EmuWiz does not download it");
+            }
+            if plan.expected_sha256.is_none() {
+                journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "skipped", "why": "no published checksum"}));
+                return fail("no published checksum, so it is not installed by one click");
+            }
+            if plan.replaces_existing_managed && !unfinished.contains(&emulator) {
+                journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "skipped", "why": "would replace an existing install"}));
+                return fail("already installed by EmuWiz; not replaced");
+            }
+            let started = journal_line(
+                journal,
+                &serde_json::json!({"emulator": emulator, "step": "start", "release": plan.release_tag, "asset": plan.asset_name, "destination": plan.destination_path}),
+            );
+            if !started {
+                return fail("the setup journal cannot be written, so nothing was installed");
+            }
+            let outcome = crate::emulator_download::download_and_install_resolved(
+                root,
+                plan,
+                transport,
+                &crate::emulator_download::EmulatorDownloadOptions::default(),
+            );
+            match outcome {
+                Ok(receipt) => {
+                    journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "installed", "path": receipt.installed_path, "sha256": receipt.sha256, "digest_verified": receipt.digest_verified}));
+                    BulkOutcome {
+                        emulator,
+                        result: Ok(format!("{} installed", receipt.release_tag)),
+                    }
+                }
+                Err(e) => {
+                    journal_line(journal, &serde_json::json!({"emulator": emulator, "step": "failed", "error": e.to_string()}));
+                    fail(&e.to_string())
+                }
+            }
+        })
+        .collect()
+}
+
 /// Emulators EmuWiz can fetch itself that are not installed and would serve
 /// systems in the library. Only emulators absent from `installed` appear:
 /// a working install is never in the plan, so it is never reinstalled.
@@ -338,6 +500,16 @@ pub fn manual_suggestions(
     v
 }
 
+/// One entry of the "download these yourself" list. A link-only emulator
+/// (DuckStation) names its official page; "Set up everything" never claims it.
+#[must_use]
+pub fn manual_line(name: &str, games: usize) -> String {
+    match crate::emulator_download::official_page(name) {
+        Some(url) => format!("{name}: get it from its official page, {url} ({games} games)"),
+        None => format!("{name} ({games} games)"),
+    }
+}
+
 /// Plain-English line for one system.
 #[must_use]
 pub fn describe(state: &CoverageState) -> String {
@@ -361,7 +533,11 @@ pub fn describe(state: &CoverageState) -> String {
             emulator,
             automatic: false,
         } => {
-            format!("No emulator yet; {emulator} is a manual download")
+            if crate::emulator_download::is_link_only(emulator) {
+                format!("No emulator yet; {emulator}: get it from its official page")
+            } else {
+                format!("No emulator yet; {emulator} is a manual download")
+            }
         }
         CoverageState::Unsupported => "EmuWiz cannot play this system yet".into(),
     }
@@ -495,6 +671,31 @@ mod tests {
     }
 
     #[test]
+    fn duckstation_is_never_in_the_bulk_plan_and_the_wording_points_to_its_page() {
+        let lib = library(&[("PSX", 1200)]);
+        let have = installed(&[], false, &[]);
+        let c = coverage(&lib, &have);
+        assert!(!is_automatic("DuckStation"));
+        let plan = bulk_setup_plan(&c, &have);
+        assert!(plan.iter().all(|p| p.emulator != "DuckStation"));
+        let manual = manual_suggestions(&c, &have);
+        let (name, games) = manual
+            .iter()
+            .find(|(e, _)| e == "DuckStation")
+            .expect("PS1 lists DuckStation as an official-page download");
+        let line = manual_line(name, *games);
+        assert!(line.contains("get it from its official page"), "{line}");
+        assert!(line.contains("https://"), "{line}");
+        assert!(describe(&c[0].state).contains("official page"));
+        // And the bulk installer itself refuses it, whatever it is handed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut duck = plan_for_test(Some(&"a".repeat(64)), false);
+        duck.emulator_id = "duckstation".into();
+        let out = bulk_install(dir.path(), &[duck], &NoNetwork, &dir.path().join("j.jsonl"));
+        assert!(out[0].result.clone().unwrap_err().contains("official page"));
+    }
+
+    #[test]
     fn an_installed_lesser_standalone_is_left_alone() {
         let lib = library(&[("Amiga", 10)]);
         let have = installed(&["fs-uae"], false, &[]);
@@ -528,5 +729,100 @@ mod tests {
             automatic: true,
         });
         assert!(text.contains("can be set up for you"));
+    }
+
+    struct NoNetwork;
+    impl crate::emulator_download::EmulatorDownloadTransport for NoNetwork {
+        fn get(
+            &self,
+            _url: &str,
+            _maximum_bytes: u64,
+            _destination: &mut dyn std::io::Write,
+            _context: crate::emulator_download::EmulatorTransferContext<'_>,
+        ) -> Result<
+            crate::emulator_download::EmulatorHttpResponse,
+            crate::emulator_download::DownloadError,
+        > {
+            panic!("the network must not be touched")
+        }
+    }
+
+    fn plan_for_test(
+        sha: Option<&str>,
+        replaces: bool,
+    ) -> crate::emulator_download::EmulatorDownloadPlan {
+        crate::emulator_download::EmulatorDownloadPlan {
+            emulator_id: "Demo".into(),
+            display_name: "Demo".into(),
+            distribution: EmulatorDistribution::GithubAppImage,
+            official_project: "p".into(),
+            project_url: "https://example.invalid".into(),
+            release_tag: "v1".into(),
+            release_name: None,
+            asset_name: "a.AppImage".into(),
+            asset_url: "https://example.invalid/a".into(),
+            expected_sha256: sha.map(String::from),
+            upstream_digest: None,
+            destination_path: "/nonexistent/x".into(),
+            selection_policy: Default::default(),
+            replaces_existing_managed: replaces,
+        }
+    }
+
+    #[test]
+    fn bulk_install_skips_unchecked_and_replacing_plans_and_journals_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.jsonl");
+        let out = bulk_install(
+            dir.path(),
+            &[
+                plan_for_test(None, false),
+                plan_for_test(Some(&"a".repeat(64)), true),
+            ],
+            &NoNetwork,
+            &journal,
+        );
+        assert!(out.iter().all(|o| o.result.is_err()));
+        assert!(out[0].result.clone().unwrap_err().contains("checksum"));
+        assert!(out[1].result.clone().unwrap_err().contains("not replaced"));
+        assert!(bulk_unfinished(&journal).is_empty());
+    }
+
+    #[test]
+    fn an_unwritable_journal_stops_the_install_before_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let out = bulk_install(
+            dir.path(),
+            &[plan_for_test(Some(&"a".repeat(64)), false)],
+            &NoNetwork,
+            &blocker.join("j.jsonl"),
+        );
+        assert!(out[0].result.clone().unwrap_err().contains("journal"));
+    }
+
+    #[test]
+    fn a_start_without_an_end_is_unfinished_until_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.jsonl");
+        journal_line(
+            &journal,
+            &serde_json::json!({"emulator":"A","step":"start","destination":"/x/A"}),
+        );
+        journal_line(
+            &journal,
+            &serde_json::json!({"emulator":"B","step":"start","destination":"/x/B"}),
+        );
+        journal_line(
+            &journal,
+            &serde_json::json!({"emulator":"B","step":"installed"}),
+        );
+        assert_eq!(
+            bulk_unfinished(&journal),
+            vec![("A".to_string(), "/x/A".to_string())]
+        );
+        assert!(bulk_clear_unfinished(&journal));
+        assert!(bulk_unfinished(&journal).is_empty());
     }
 }

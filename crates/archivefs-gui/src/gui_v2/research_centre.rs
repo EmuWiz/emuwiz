@@ -816,6 +816,7 @@ impl App {
                 );
                 self.museum_library(ui);
                 self.cheats_centre.known.show_in_museum(ui);
+                self.check_pressed_code(ui.ctx());
             });
     }
 }

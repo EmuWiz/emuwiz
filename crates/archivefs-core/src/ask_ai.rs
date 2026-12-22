@@ -80,12 +80,64 @@ pub trait Ask: Send + Sync {
 /// The text that would be sent for `question` on `page`, redacted. Show this to
 /// the person before sending.
 pub fn redacted_prompt(redactor: &AiRedactor, page: &str, question: &str) -> String {
+    build_prompt(redactor, page, question, None)
+}
+
+/// Like [`redacted_prompt`], with Mr Wizzy's verified facts for this question
+/// (plain strings from `facts::grounding`). The facts are redacted and bounded
+/// like everything else, and the prompt tells the model to answer only from
+/// them or say it does not know. An empty list is still a grounded prompt: the
+/// model is told that no fact matched.
+pub fn redacted_prompt_with_facts(
+    redactor: &AiRedactor,
+    page: &str,
+    question: &str,
+    facts: &[String],
+) -> String {
+    build_prompt(redactor, page, question, Some(facts))
+}
+
+/// At most this many facts go into one prompt, each cut to this many characters.
+const MAX_FACTS: usize = 4;
+const MAX_FACT_CHARS: usize = 400;
+/// The rule that goes with the facts.
+const FACTS_RULE: &str = "Answer only from the known facts above. State nothing about EmuWiz, a \
+game or a setting that they do not say. If they do not answer the question, reply exactly: \
+I don't know that yet.";
+
+fn build_prompt(
+    redactor: &AiRedactor,
+    page: &str,
+    question: &str,
+    facts: Option<&[String]>,
+) -> String {
     let question: String = question.trim().chars().take(MAX_QUESTION_CHARS).collect();
-    format!(
-        "Page: {}\nQuestion: {}",
-        redactor.text(page.trim()),
-        redactor.text(&question)
-    )
+    let head = format!("Page: {}", redactor.text(page.trim()));
+    let tail = format!("Question: {}", redactor.text(&question));
+    let Some(facts) = facts else {
+        return format!("{head}\n{tail}");
+    };
+    let lines: Vec<String> = facts
+        .iter()
+        .map(|fact| fact.trim())
+        .filter(|fact| !fact.is_empty())
+        .take(MAX_FACTS)
+        .map(|fact| {
+            // Redact first, then cut, so a cut can never split a private detail
+            // into a piece the redactor no longer recognises.
+            let safe = redactor.text(fact);
+            format!(
+                "- {}",
+                safe.chars().take(MAX_FACT_CHARS).collect::<String>()
+            )
+        })
+        .collect();
+    let block = if lines.is_empty() {
+        format!("Known facts: none matched this question.\n{FACTS_RULE}")
+    } else {
+        format!("Known facts:\n{}\n{FACTS_RULE}", lines.join("\n"))
+    };
+    format!("{head}\n{block}\n{tail}")
 }
 
 /// Runs the request unless `cancel` is already set; a result that arrives after
@@ -277,6 +329,68 @@ mod tests {
         fn ask(&self, _system: &str, _prompt: &str) -> Result<String, String> {
             self.0.clone()
         }
+    }
+
+    /// A fake model that records the prompt it was sent and answers as a model
+    /// that obeys the rule would.
+    struct Recorder(std::sync::Mutex<Vec<String>>);
+    impl Ask for Recorder {
+        fn ask(&self, _system: &str, prompt: &str) -> Result<String, String> {
+            self.0.lock().unwrap().push(prompt.to_string());
+            Ok(if prompt.contains("none matched") {
+                "I don't know that yet.".into()
+            } else {
+                "Use Set up on the Emulators page.".into()
+            })
+        }
+    }
+
+    #[test]
+    fn facts_are_redacted_bounded_and_come_with_the_answer_only_from_them_rule() {
+        let redactor = AiRedactor::for_current_user();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let facts = vec![
+            format!("Saves live in {home}/saves, mail me@example.com (docs/A.md)"),
+            "  ".to_string(),
+            "y".repeat(3000),
+            "Second fact (docs/B.md)".to_string(),
+            "Third (docs/C.md)".to_string(),
+            "Fourth (docs/D.md)".to_string(),
+            "Fifth must be left out (docs/E.md)".to_string(),
+        ];
+        let prompt = redacted_prompt_with_facts(&redactor, "Emulators", "where are saves?", &facts);
+        if home.len() > 3 {
+            assert!(!prompt.contains(&home));
+        }
+        assert!(!prompt.contains("me@example.com"));
+        assert!(prompt.starts_with("Page: Emulators\nKnown facts:\n- "));
+        assert!(prompt.contains("Answer only from the known facts above."));
+        assert!(prompt.ends_with("Question: where are saves?"));
+        assert_eq!(prompt.matches("\n- ").count(), MAX_FACTS);
+        assert!(!prompt.contains("Fifth"));
+        assert!(!prompt.contains(&"y".repeat(MAX_FACT_CHARS + 1)));
+    }
+
+    #[test]
+    fn no_matching_fact_means_the_model_is_told_to_say_it_does_not_know() {
+        let redactor = AiRedactor::for_current_user();
+        let prompt =
+            redacted_prompt_with_facts(&redactor, "Emulators", "why is the sky blue?", &[]);
+        assert!(prompt.contains("none matched"));
+        assert!(prompt.contains("I don't know that yet"));
+        let fake = Recorder(Default::default());
+        let cancel = AtomicBool::new(false);
+        let reply = run(&fake, &prompt, &cancel).unwrap().unwrap();
+        assert_eq!(reply, "I don't know that yet.");
+        // The prompt that reached the model is exactly the one the person saw.
+        assert_eq!(fake.0.lock().unwrap().as_slice(), [prompt]);
+    }
+
+    #[test]
+    fn the_plain_prompt_has_no_facts_block() {
+        let redactor = AiRedactor::for_current_user();
+        let prompt = redacted_prompt(&redactor, "Emulators", "hello");
+        assert_eq!(prompt, "Page: Emulators\nQuestion: hello");
     }
 
     #[test]

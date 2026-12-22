@@ -1055,6 +1055,7 @@ fn gamer_shelf_geometry(ctx: &egui::Context) -> ShelfGeometry {
 
 pub(crate) fn app_for_operation_tests() -> ArchiveFsApp {
     ArchiveFsApp {
+        emulator_scheduler: Default::default(),
         state: LoadState::Ready(Box::new(empty_loaded_data("/mount"))),
         database_state: DatabaseState::NotCreated {
             database_path: PathBuf::from("/config/library.sqlite3"),
