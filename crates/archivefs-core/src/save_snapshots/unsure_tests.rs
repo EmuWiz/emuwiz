@@ -50,6 +50,8 @@ impl Drop for Drive {
     }
 }
 
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn request(save: &Path, root: &Path, artifact_type: SaveArtifactType) -> SaveSnapshotRequest {
     SaveSnapshotRequest {
         location: SaveLocation {
@@ -63,7 +65,12 @@ fn request(save: &Path, root: &Path, artifact_type: SaveArtifactType) -> SaveSna
         platform: Some("snes".into()),
         storage_root: root.to_path_buf(),
         available_space_bytes: None,
-        snapshot_id: None,
+        // Each its own, so a second snapshot of the same save is not refused
+        // as already there before the check under test runs.
+        snapshot_id: Some(format!(
+            "test-{}",
+            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )),
         now_unix_seconds: Some(1_000),
         emulator_use: EmulatorUseStatus::Unknown,
     }
@@ -100,8 +107,13 @@ fn a_save_emuwiz_cannot_watch_is_backed_up_checked_and_marked_for_good() {
     fs::write(&save, b"battery").unwrap();
     let root = dir.path().join("snapshots");
 
-    let made = snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Unknown)
-        .expect("a save that can be read safely is backed up");
+    let made = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Unknown,
+    )
+    .expect("a save that can be read safely is backed up");
     assert!(made.manifest.made_while_unsure);
     verify_snapshot(&made).unwrap();
     assert_eq!(
@@ -116,7 +128,10 @@ fn a_save_emuwiz_cannot_watch_is_backed_up_checked_and_marked_for_good() {
     assert_eq!(fs::read(&save).unwrap(), b"battery");
     // Kept like any snapshot the person made: never automatic, never pruned.
     assert!(!destination::is_automatic(&listed.snapshots[0]));
-    assert_eq!(destination::prune(&root, listed.snapshots.clone(), 1, None), 0);
+    assert_eq!(
+        destination::prune(&root, listed.snapshots.clone(), 1, None),
+        0
+    );
     assert_eq!(kept(&root).len(), 1);
 }
 
@@ -130,8 +145,13 @@ fn a_save_folder_is_backed_up_only_if_every_file_stays_the_same() {
     fs::write(save.join("sub/ICON0.PNG"), b"two").unwrap();
     let root = dir.path().join("snapshots");
 
-    let made = snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Unknown)
-        .expect("an unchanged folder is backed up");
+    let made = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Unknown,
+    )
+    .expect("an unchanged folder is backed up");
     assert!(made.manifest.made_while_unsure);
     assert_eq!(made.manifest.artifacts.len(), 2);
     verify_snapshot(&made).unwrap();
@@ -143,7 +163,12 @@ fn a_save_folder_is_backed_up_only_if_every_file_stays_the_same() {
     });
     let before = kept(&root);
     assert!(matches!(
-        snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Unknown),
+        snapshot(
+            StateEmulator::RetroArch,
+            &save,
+            &root,
+            EmulatorQuiescence::Unknown
+        ),
         Err(SaveSnapshotError::SourceChanged(_))
     ));
     assert_eq!(kept(&root), before, "nothing new, no partial folder");
@@ -154,7 +179,12 @@ fn a_save_folder_is_backed_up_only_if_every_file_stays_the_same() {
         *hook.borrow_mut() = Some(Box::new(move || fs::remove_file(&gone).unwrap()));
     });
     assert!(matches!(
-        snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Unknown),
+        snapshot(
+            StateEmulator::RetroArch,
+            &save,
+            &root,
+            EmulatorQuiescence::Unknown
+        ),
         Err(SaveSnapshotError::SourceChanged(_))
     ));
     assert_eq!(kept(&root), before);
@@ -175,7 +205,12 @@ fn a_save_that_changes_between_the_two_readings_leaves_nothing() {
         *hook.borrow_mut() = Some(Box::new(move || fs::write(&early, b"halfway").unwrap()));
     });
     assert!(matches!(
-        snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Unknown),
+        snapshot(
+            StateEmulator::RetroArch,
+            &save,
+            &root,
+            EmulatorQuiescence::Unknown
+        ),
         Err(SaveSnapshotError::SourceChanged(_))
     ));
     assert!(kept(&root).is_empty());
@@ -187,7 +222,12 @@ fn a_save_that_changes_between_the_two_readings_leaves_nothing() {
         *hook.borrow_mut() = Some(Box::new(move || fs::write(&late, b"BATTERY").unwrap()));
     });
     assert!(matches!(
-        snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Unknown),
+        snapshot(
+            StateEmulator::RetroArch,
+            &save,
+            &root,
+            EmulatorQuiescence::Unknown
+        ),
         Err(SaveSnapshotError::SourceChanged(_))
     ));
     assert!(kept(&root).is_empty());
@@ -200,14 +240,24 @@ fn a_running_emulator_or_a_save_in_use_is_still_refused() {
     let save = dir.path().join("Game.srm");
     fs::write(&save, b"battery").unwrap();
     let root = dir.path().join("snapshots");
-    assert_eq!(
-        snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Running),
+    assert!(matches!(
+        snapshot(
+            StateEmulator::RetroArch,
+            &save,
+            &root,
+            EmulatorQuiescence::Running
+        ),
         Err(SaveSnapshotError::EmulatorRunning)
-    );
-    assert_eq!(
-        snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::CardInUse),
+    ));
+    assert!(matches!(
+        snapshot(
+            StateEmulator::RetroArch,
+            &save,
+            &root,
+            EmulatorQuiescence::CardInUse
+        ),
         Err(SaveSnapshotError::CardInUse)
-    );
+    ));
     assert!(kept(&root).is_empty());
 }
 
@@ -220,21 +270,36 @@ fn only_a_drive_emuwiz_cannot_watch_gets_the_marked_snapshot() {
     {
         // Not known on an ordinary drive: refused as before.
         let _drive = Drive::unwatchable(false);
-        assert_eq!(
-            snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Unknown),
+        assert!(matches!(
+            snapshot(
+                StateEmulator::RetroArch,
+                &save,
+                &root,
+                EmulatorQuiescence::Unknown
+            ),
             Err(SaveSnapshotError::EmulatorUseUnknown)
-        );
+        ));
     }
     {
         // An emulator whose closure EmuWiz never checks: refused as before.
         let _drive = Drive::unwatchable(true);
-        assert_eq!(
-            snapshot(StateEmulator::Dolphin, &save, &root, EmulatorQuiescence::Unknown),
+        assert!(matches!(
+            snapshot(
+                StateEmulator::Dolphin,
+                &save,
+                &root,
+                EmulatorQuiescence::Unknown
+            ),
             Err(SaveSnapshotError::EmulatorUseUnknown)
-        );
+        ));
         // Closed for certain: an ordinary snapshot, not marked.
-        let made =
-            snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Closed).unwrap();
+        let made = snapshot(
+            StateEmulator::RetroArch,
+            &save,
+            &root,
+            EmulatorQuiescence::Closed,
+        )
+        .unwrap();
         assert!(!made.manifest.made_while_unsure);
     }
 }
@@ -246,10 +311,20 @@ fn older_emuwiz_versions_read_both_kinds_of_manifest() {
     let save = dir.path().join("Game.srm");
     fs::write(&save, b"battery").unwrap();
     let root = dir.path().join("snapshots");
-    let marked =
-        snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Unknown).unwrap();
-    let ordinary =
-        snapshot(StateEmulator::RetroArch, &save, &root, EmulatorQuiescence::Closed).unwrap();
+    let marked = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Unknown,
+    )
+    .unwrap();
+    let ordinary = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Closed,
+    )
+    .unwrap();
 
     /// The manifest as the previous EmuWiz version declares it.
     #[derive(serde::Deserialize)]

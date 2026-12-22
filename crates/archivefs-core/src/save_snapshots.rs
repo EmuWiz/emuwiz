@@ -2150,7 +2150,9 @@ fn validate_source(path: &Path) -> Result<PathBuf, SaveSnapshotError> {
     Ok(path.to_path_buf())
 }
 
-pub(crate) fn collect_files(source: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, SaveSnapshotError> {
+pub(crate) fn collect_files(
+    source: &Path,
+) -> Result<Vec<(PathBuf, fs::Metadata)>, SaveSnapshotError> {
     let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
     if metadata.is_file() {
         return Ok(vec![(
