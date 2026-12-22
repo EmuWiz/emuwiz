@@ -820,16 +820,27 @@ fn retire_dir(dir: &Path, entries: &[ManagedEntry], report: &mut RetireReport) {
 }
 
 /// Whether a program of this user may still be using the layout folder.
-/// Whatever cannot be determined counts as "in use", never as free: a layout
-/// left a while costs nothing, one taken from a running game can break it.
-/// A program uses it when the folder is on its command line, is its working
-/// folder, or holds one of its open files; a process of this user that cannot
-/// be read, and any Flatpak sandbox (which may see the layout under another
-/// path), also count.
+/// What cannot be determined counts as "in use", never as free: a layout left
+/// a while costs nothing, one taken from a running game can break it.
+///
+/// An open file, the working folder or the command line inside the layout
+/// always counts. A process that cannot be read (a long-running agent or a
+/// program with file capabilities) and any Flatpak sandbox (which may see the
+/// layout under another path) count too, unless the program started before
+/// the layout was last changed: it cannot have been launched with it. When
+/// that is doubtful, it counts.
 fn layout_in_use(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
     // SAFETY: a plain system call without arguments.
     let euid = unsafe { libc::geteuid() };
-    layout_in_use_in(&proc_root(), dir, std::process::id(), euid)
+    let changed = fs::metadata(dir).ok().and_then(|metadata| {
+        let seconds = u64::try_from(metadata.ctime()).ok()?;
+        Some(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::new(seconds, u32::try_from(metadata.ctime_nsec()).ok()?),
+        )
+    });
+    layout_in_use_in(&proc_root(), dir, std::process::id(), euid, changed)
 }
 
 #[cfg(not(test))]
@@ -863,9 +874,60 @@ fn gone(error: &std::io::Error) -> bool {
         || error.raw_os_error() == Some(libc::ESRCH)
 }
 
+/// The user a process belongs to, from its status file (the folder itself
+/// belongs to root while the program is not dumpable).
+fn process_user(base: &Path) -> Result<Option<u32>, std::io::Error> {
+    let status = fs::read_to_string(base.join("status"))?;
+    Ok(status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1))
+        .and_then(|id| id.parse().ok()))
+}
+
+/// Whether the process started before `changed`. `None` when that cannot be
+/// told (the caller then counts the process as in use).
+fn started_before(
+    proc_root: &Path,
+    base: &Path,
+    changed: Option<std::time::SystemTime>,
+) -> Option<bool> {
+    let changed = changed?;
+    let stat = fs::read_to_string(base.join("stat")).ok()?;
+    // The command name may hold spaces and brackets: fields start after the
+    // last ')'; the start time is the 22nd field overall (the 20th from there).
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect();
+    let ticks: u64 = fields.get(19)?.parse().ok()?;
+    let boot: u64 = fs::read_to_string(proc_root.join("stat"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    // SAFETY: a plain system call with a constant argument.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    if per_second == 0 {
+        return None;
+    }
+    let started = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(boot)
+        + std::time::Duration::from_millis(ticks.saturating_mul(1000) / per_second);
+    // A margin of a second: clocks and rounding must not rule a program out.
+    Some(started + std::time::Duration::from_secs(1) < changed)
+}
+
 /// [`layout_in_use`] over the given process folder (tests give a made-up one).
-fn layout_in_use_in(proc_root: &Path, dir: &Path, own_pid: u32, euid: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
+fn layout_in_use_in(
+    proc_root: &Path,
+    dir: &Path,
+    own_pid: u32,
+    euid: u32,
+    changed: Option<std::time::SystemTime>,
+) -> bool {
     let needle = dir.as_os_str().as_bytes();
     let Ok(processes) = fs::read_dir(proc_root) else {
         return true;
@@ -882,12 +944,16 @@ fn layout_in_use_in(proc_root: &Path, dir: &Path, own_pid: u32, euid: u32) -> bo
             continue;
         };
         let base = process.path();
-        match fs::metadata(&base) {
-            Ok(metadata) if metadata.uid() != euid => continue,
-            Ok(_) => {}
+        match process_user(&base) {
+            Ok(Some(user)) if user != euid => continue,
+            Ok(Some(_)) => {}
+            Ok(None) => return true,
             Err(error) if gone(&error) => continue,
             Err(_) => return true,
         }
+        // What this program shows about itself. An open file, working folder
+        // or command line inside the layout always counts.
+        let mut doubtful = false;
         match fs::read(base.join("cmdline")) {
             Ok(command) => {
                 if pid.parse::<u32>() != Ok(own_pid)
@@ -898,35 +964,40 @@ fn layout_in_use_in(proc_root: &Path, dir: &Path, own_pid: u32, euid: u32) -> bo
                 // A Flatpak sandbox: its command line holds the sandbox's
                 // paths, not necessarily this folder.
                 let flatpak = b"/.flatpak-info";
-                if command.windows(flatpak.len()).any(|part| part == flatpak) {
-                    return true;
-                }
+                doubtful |= command.windows(flatpak.len()).any(|part| part == flatpak);
             }
             Err(error) if gone(&error) => continue,
-            Err(_) => return true,
+            Err(_) => doubtful = true,
         }
         match fs::read_link(base.join("cwd")) {
             Ok(cwd) if cwd.starts_with(dir) => return true,
             Ok(_) => {}
             Err(error) if gone(&error) => continue,
-            Err(_) => return true,
+            Err(_) => doubtful = true,
         }
         match fs::read_dir(base.join("fd")) {
             Ok(descriptors) => {
                 for descriptor in descriptors {
                     let Ok(descriptor) = descriptor else {
-                        return true;
+                        doubtful = true;
+                        break;
                     };
                     match fs::read_link(descriptor.path()) {
                         Ok(target) if target.starts_with(dir) => return true,
                         Ok(_) => {}
                         Err(error) if gone(&error) => {}
-                        Err(_) => return true,
+                        Err(_) => doubtful = true,
                     }
                 }
             }
             Err(error) if gone(&error) => {}
-            Err(_) => return true,
+            Err(_) => doubtful = true,
+        }
+        // A program that could not be looked into, or that is a sandbox, counts
+        // unless it started before the layout was last changed (it cannot then
+        // have been launched with it); when that is unknown, it counts.
+        if doubtful && started_before(proc_root, &base, changed) != Some(true) {
+            return true;
         }
     }
     false

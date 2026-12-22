@@ -522,54 +522,123 @@ fn a_layout_a_program_is_still_using_is_not_taken_after_emuwiz_died() {
     TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
 }
 
-/// What the scan cannot determine counts as "in use", never as free.
+/// A made-up process folder: `processes` as (pid, command line, working
+/// folder or None, start time in seconds since the epoch).
+fn fake_proc(root: &Path, euid: u32, boot: u64, processes: &[(u32, &[u8], Option<&Path>, u64)]) {
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("stat"), format!("cpu 1 2 3\nbtime {boot}\n")).unwrap();
+    // SAFETY: a plain system call with a constant argument.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap();
+    for (pid, command, cwd, started) in processes {
+        let base = root.join(pid.to_string());
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("fd")).unwrap();
+        fs::write(
+            base.join("status"),
+            format!("Name:\tx\nUid:\t{euid}\t{euid}\t{euid}\t{euid}\n"),
+        )
+        .unwrap();
+        // "pid (a b) S" then the fields up to 21, then field 22: the start
+        // time in ticks since boot.
+        let mut fields: Vec<String> = vec!["S".into()];
+        fields.extend((4..=21).map(|n| n.to_string()));
+        fields.push((started * ticks).to_string());
+        fs::write(
+            base.join("stat"),
+            format!("{pid} (a b) {}\n", fields.join(" ")),
+        )
+        .unwrap();
+        fs::write(base.join("cmdline"), command).unwrap();
+        if let Some(cwd) = cwd {
+            symlink(cwd, base.join("cwd")).unwrap();
+        }
+    }
+}
+
+/// What the process scan cannot determine counts as "in use", never as free;
+/// a program that started before the layout was changed does not count for
+/// the doubtful cases; one using the layout always does.
 #[test]
 fn what_the_process_scan_cannot_determine_counts_as_in_use() {
+    use std::time::{Duration, UNIX_EPOCH};
     let f = Fixture::new();
     let dir = f.p("managed/0123456789abcdef");
+    // SAFETY: a plain system call without arguments.
     let euid = unsafe { libc::geteuid() };
-    let own = 1;
+    let boot = 1_000_000_u64;
+    // The layout was last changed 500 s after boot; "started" below is
+    // seconds after boot.
+    let changed = Some(UNIX_EPOCH + Duration::from_secs(boot + 500));
+    let scan = |proc_root: &Path| layout_in_use_in(proc_root, &dir, 1, euid, changed);
+    let root = Path::new("/");
+
     // No process folder at all: unknown.
-    assert!(layout_in_use_in(&f.p("no-such-proc"), &dir, own, euid));
-    // A readable, ordinary process that does not touch the layout: free.
+    assert!(scan(&f.p("no-such-proc")));
+
+    // An ordinary readable program that does not touch the layout: free.
     let proc_root = f.p("proc");
-    let ordinary = proc_root.join("200");
-    fs::create_dir_all(ordinary.join("fd")).unwrap();
-    fs::write(ordinary.join("cmdline"), b"sleep\0100\0").unwrap();
-    symlink("/", ordinary.join("cwd")).unwrap();
-    assert!(!layout_in_use_in(&proc_root, &dir, own, euid));
-    // A process of this user whose command line cannot be read: unknown.
+    fake_proc(
+        &proc_root,
+        euid,
+        boot,
+        &[(200, b"sleep\x00100\x00", Some(root), 10)],
+    );
+    assert!(!scan(&proc_root));
+
+    // A program whose command line cannot be read, started AFTER the layout
+    // was changed: unknown, so in use.
+    fake_proc(&proc_root, euid, boot, &[(201, b"x", Some(root), 900)]);
     let unreadable = proc_root.join("201");
-    fs::create_dir_all(unreadable.join("cmdline")).unwrap();
-    assert!(layout_in_use_in(&proc_root, &dir, own, euid));
-    fs::remove_dir(unreadable.join("cmdline")).unwrap();
-    // One whose working folder cannot be read (here: not a link at all).
-    fs::write(unreadable.join("cmdline"), b"sleep\0100\0").unwrap();
-    fs::write(unreadable.join("cwd"), b"x").unwrap();
-    assert!(layout_in_use_in(&proc_root, &dir, own, euid));
-    // A Flatpak sandbox sees the layout under its own paths: kept while it runs.
-    let sandbox = proc_root.join("202");
-    fs::create_dir_all(sandbox.join("fd")).unwrap();
-    fs::write(
-        sandbox.join("cmdline"),
-        b"bwrap\0--ro-bind\0x\0/.flatpak-info\0",
-    )
-    .unwrap();
-    symlink("/", sandbox.join("cwd")).unwrap();
+    fs::remove_file(unreadable.join("cmdline")).unwrap();
+    fs::create_dir(unreadable.join("cmdline")).unwrap();
+    assert!(scan(&proc_root));
+    // The same program started BEFORE the change cannot have been launched
+    // with the layout: not counted.
+    fake_proc(&proc_root, euid, boot, &[(201, b"x", Some(root), 100)]);
+    fs::remove_file(unreadable.join("cmdline")).unwrap();
+    fs::create_dir(unreadable.join("cmdline")).unwrap();
+    assert!(!scan(&proc_root));
+    // Its start time cannot be told: doubtful, in use.
+    fs::remove_file(unreadable.join("stat")).unwrap();
+    assert!(scan(&proc_root));
     fs::remove_dir_all(&unreadable).unwrap();
-    assert!(layout_in_use_in(&proc_root, &dir, own, euid));
-    // Without it, the ordinary process alone leaves the layout free again.
-    fs::remove_dir_all(&sandbox).unwrap();
-    assert!(!layout_in_use_in(&proc_root, &dir, own, euid));
-    // A program using the layout (its folder as the working folder) is found,
-    // and once it is gone the layout is free.
-    let using = proc_root.join("203");
-    fs::create_dir_all(using.join("fd")).unwrap();
-    fs::write(using.join("cmdline"), b"emulator\0").unwrap();
-    symlink(&dir, using.join("cwd")).unwrap();
-    assert!(layout_in_use_in(&proc_root, &dir, own, euid));
-    fs::remove_dir_all(&using).unwrap();
-    assert!(!layout_in_use_in(&proc_root, &dir, own, euid));
+
+    // A working folder that cannot be read (not a link), started after: in use.
+    fake_proc(&proc_root, euid, boot, &[(202, b"agent", None, 900)]);
+    fs::write(proc_root.join("202/cwd"), b"x").unwrap();
+    assert!(scan(&proc_root));
+    fs::remove_dir_all(proc_root.join("202")).unwrap();
+    assert!(!scan(&proc_root));
+
+    // A Flatpak sandbox started after the change is kept while it runs; one
+    // that started before it is not.
+    let sandbox: &[u8] = b"bwrap\x00/.flatpak-info\x00";
+    fake_proc(&proc_root, euid, boot, &[(203, sandbox, Some(root), 900)]);
+    assert!(scan(&proc_root));
+    fake_proc(&proc_root, euid, boot, &[(203, sandbox, Some(root), 100)]);
+    assert!(!scan(&proc_root));
+    fs::remove_dir_all(proc_root.join("203")).unwrap();
+
+    // Using the layout always counts, even for a program that started long
+    // before the change; once it is gone the layout is free.
+    fake_proc(&proc_root, euid, boot, &[(204, b"emulator", Some(&dir), 5)]);
+    assert!(scan(&proc_root));
+    fs::remove_dir_all(proc_root.join("204")).unwrap();
+    let mut command = b"emulator\x00".to_vec();
+    command.extend_from_slice(dir.join("game.cue").as_os_str().as_bytes());
+    fake_proc(&proc_root, euid, boot, &[(205, &command, Some(root), 5)]);
+    assert!(scan(&proc_root));
+    fs::remove_dir_all(proc_root.join("205")).unwrap();
+    assert!(!scan(&proc_root));
+
+    // A program of another user is skipped: its status names another user.
+    fake_proc(
+        &proc_root,
+        euid.wrapping_add(1),
+        boot,
+        &[(206, b"x", None, 900)],
+    );
+    assert!(!scan(&proc_root));
 }
 
 /// Two games really running: the clean-up waits once for both, not once each.
