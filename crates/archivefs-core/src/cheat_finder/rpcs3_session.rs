@@ -64,7 +64,7 @@ pub const SOCKET_PATH_MAX: usize = 107;
 pub const ANSWER: Duration = Duration::from_millis(1500);
 /// RPCS3 creates its heap about a minute after boot (measured); a session
 /// is ready only once it exists.
-const HEAP: u64 = 0x3000_0000;
+const HEAP: std::ops::Range<u64> = 0x3000_0000..0x5000_0000;
 /// The most licence files copied into a session.
 const MAX_LICENCES: usize = 256;
 /// The largest licence file copied.
@@ -405,7 +405,7 @@ impl StandaloneEmulator for Rpcs3Emulator {
         }
         let backend = self.pending.as_mut().ok_or("no connection")?;
         backend.probe().map_err(|e| e.to_string())?;
-        if !backend.regions().iter().any(|r| r.start >= HEAP) {
+        if !backend.regions().iter().any(|r| HEAP.contains(&r.start)) {
             return Err("the game is still starting".into());
         }
         let backend = self.pending.take().ok_or("no connection")?;
