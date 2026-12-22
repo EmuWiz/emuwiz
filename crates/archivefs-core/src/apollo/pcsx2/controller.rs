@@ -263,7 +263,7 @@ pub fn analyze(global: Option<&str>) -> Result<PadStatus, String> {
 
 /// [`analyze`] for any emulator described by `spec`.
 pub fn analyze_for(spec: &PadSpec, global: Option<&str>) -> Result<PadStatus, String> {
-    let (pad, type_key) = (spec.pad, spec.type_key);
+    let pad = spec.pad;
     let ini = IniText::parse(global.unwrap_or_default());
     let pad_type = effective_type(spec, &ini)?;
     let mut rows = Vec::new();
@@ -504,7 +504,7 @@ pub fn plan_second_pad_for(
     global: &str,
     device: u32,
 ) -> Result<Vec<Change>, String> {
-    let (pad, type_key, standard) = (spec.pad, spec.type_key, spec.standard_type);
+    let (pad, standard) = (spec.pad, spec.standard_type);
     let ini = IniText::parse(global);
     if effective_type(spec, &ini)?.as_deref() != Some(standard) {
         return Err("Player 1 isn't set up for a game controller yet. Set that up first, then add the streaming pad.".into());
