@@ -758,17 +758,9 @@ pub(super) fn show(
                 ui.strong(format!("Saves ({})", report.saves.len()));
                 egui::Grid::new("memory_card_saves")
                     .striped(true)
-                    .num_columns(7)
+                    .num_columns(6)
                     .show(ui, |ui| {
-                        for heading in [
-                            "Title",
-                            "Game code",
-                            "Region",
-                            "Size",
-                            "Date",
-                            "Name on card",
-                            "",
-                        ] {
+                        for heading in ["Title", "Game code", "Region", "Size", "Date", ""] {
                             ui.label(egui::RichText::new(heading).small().strong());
                         }
                         ui.end_row();
@@ -786,7 +778,8 @@ pub(super) fn show(
                                         save.title.as_deref().unwrap_or(&save.name),
                                     );
                                 }
-                                ui.label(save.title.as_deref().unwrap_or("(no title in the save)"));
+                                ui.label(save.title.as_deref().unwrap_or("(no title in the save)"))
+                                    .on_hover_text(format!("Name on the card: {}", save.name));
                             });
                             ui.label(save.product_code.as_deref().unwrap_or("-"));
                             ui.label(save.region.unwrap_or("-"));
@@ -802,7 +795,6 @@ pub(super) fn show(
                                     "When the save was last written, by the card's own clock \
                                      (a dash: the card stores no date).",
                                 );
-                            ui.label(egui::RichText::new(&save.name).monospace().small());
                             match report.export_format {
                                 Some(format) => {
                                     if action_button(
