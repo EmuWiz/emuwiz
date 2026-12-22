@@ -108,8 +108,8 @@ fn require_closed(state: RunState) -> Result<(), String> {
         RunState::Stopped => Ok(()),
         RunState::Running => Err("PCSX2 is running. Close it and try again.".into()),
         RunState::Unknown => Err(
-            "EmuWiz can't tell whether PCSX2 is running, so it won't change its settings. \
-             Close PCSX2 and try again once EmuWiz can check."
+            "EmuWiz couldn't check whether PCSX2 is running, so it won't change its settings. \
+             Make sure PCSX2 is closed, then try again."
                 .into(),
         ),
     }
@@ -407,7 +407,7 @@ pub fn suggest_second_device(status: &PadStatus) -> u32 {
 pub fn plan_second_pad(global: &str, device: u32) -> Result<Vec<Change>, String> {
     let ini = IniText::parse(global);
     if !matches!(ini.get(PAD, TYPE)?.as_deref(), Some(PAD_TYPE)) {
-        return Err("Set up player 1's controller first.".into());
+        return Err("Player 1 isn't set up for a game controller yet. Set that up first, then add the streaming pad.".into());
     }
     let users = other_pads_using(&ini, device);
     if !users.is_empty() {
@@ -613,7 +613,9 @@ fn load_journal(path: &Path) -> Result<Journal, String> {
             version: JOURNAL_VERSION,
             entries: Vec::new(),
         }),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(format!(
+            "EmuWiz couldn't read its record of earlier changes, so it changed nothing ({e})."
+        )),
     }
 }
 
@@ -758,7 +760,9 @@ pub fn apply(
     if let Err(e) = write_atomic(ini_path, &text) {
         let _ = restore_journal(&jpath, journal_before);
         let _ = fs::remove_file(&backup);
-        return Err(e);
+        return Err(format!(
+            "EmuWiz couldn't write PCSX2's settings file, so nothing was changed ({e})."
+        ));
     }
     for old in older {
         if old != backup && old.starts_with(&stores.backups) {
@@ -780,8 +784,11 @@ fn restore_journal(jpath: &Path, entries: Vec<Record>) -> Result<(), String> {
 /// A folder only the player can open (backups hold whole settings files).
 fn private_dir(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path).map_err(|e| e.to_string())?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
+    let fail = |e: std::io::Error| {
+        format!("EmuWiz couldn't prepare its private backup folder, so it changed nothing ({e}).")
+    };
+    fs::create_dir_all(path).map_err(fail)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(fail)
 }
 
 // ----------------------------------------------------------------- undo

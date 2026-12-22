@@ -97,7 +97,15 @@ fn load() -> Result<View, String> {
     } else {
         data_dir.join("PCSX2.ini")
     };
-    let text = std::fs::read_to_string(&ini).ok();
+    let text = match std::fs::read_to_string(&ini) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            return Err(
+                "EmuWiz couldn't read PCSX2's settings file, so it offers no changes here.".into(),
+            );
+        }
+    };
     let status = controller::analyze(text.as_deref())?;
     Ok(View {
         second_pad: controller::second_pad_availability(controller::installation_version(
@@ -549,6 +557,14 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                 state.second_plan = None;
             }
             let device = *device;
+            if view.pads.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "EmuWiz doesn't see a game controller right now. Connect one (or start your stream), then reopen this page.",
+                    )
+                    .small(),
+                );
+            }
             for pad in &view.pads {
                 let kind = if pad.virtual_pad {
                     "streaming or software pad"

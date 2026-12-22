@@ -37,6 +37,8 @@ enum Setup {
 
 #[derive(Default)]
 pub(super) struct Ps2StyleState {
+    /// Set by the "Open Emulator Setup" button; the page drains it next frame.
+    pub(super) open_setup: bool,
     game: Option<i64>,
     setup: Option<Setup>,
     /// `None` = leave PCSX2's settings for this game alone.
@@ -166,6 +168,9 @@ pub(super) fn show(
                 reason,
                 StatusTone::Info,
             );
+            if ui.button("Open Emulator Setup").clicked() {
+                state.open_setup = true;
+            }
             return;
         }
         _ => return,

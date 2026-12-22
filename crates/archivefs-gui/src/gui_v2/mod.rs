@@ -3438,7 +3438,9 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         archivefs_core::identity_source::hashing::mark_interface_thread();
-        if std::mem::take(&mut self.pcsx2_controller.open_setup) {
+        if std::mem::take(&mut self.pcsx2_controller.open_setup)
+            | std::mem::take(&mut self.ps2_style.open_setup)
+        {
             self.go(Route::Section(Section::Emulators));
         }
         // A frame that stalls says where it was (never in tests).
