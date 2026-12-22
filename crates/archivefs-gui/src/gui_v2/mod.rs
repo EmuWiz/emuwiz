@@ -3756,7 +3756,7 @@ impl eframe::App for App {
             reload_library = true;
         }
         // A catalogue an automatic update changed: identification looks again.
-        if self.load_job.is_none() && self.poll_dat_auto_update() {
+        if self.load_job.is_none() && self.poll_dat_auto_update(ui.ctx()) {
             reload_library = true;
         }
         if self.load_job.is_none() && self.saved_recheck.take_saved() {

@@ -6,7 +6,9 @@
 //! are never touched. A changed catalogue reloads the library, so automatic
 //! identification checks again against it (and takes its verified library
 //! backup first, as always).
+use archivefs_core::dat::auto_catalogues::{self, AutoAdded, AutoState};
 use archivefs_core::dat::updates::{ManagedDatSourceId, ManagedDatUpdateOutcome};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[cfg(test)]
@@ -26,24 +28,52 @@ pub(super) struct State {
     packs: Option<Receiver<PackCheck>>,
     /// Compatible catalogues added automatically, run after the pack check.
     catalogues: Option<Receiver<CatalogueRun>>,
+    /// Lists downloaded earlier that are not in the catalogue list, for a
+    /// reason only the person knows. Asked in Activity until answered.
+    unsure: Vec<AutoAdded>,
+    /// A test's own files; otherwise the person's.
+    files: Option<Files>,
 }
 
-type CatalogueRun = Result<archivefs_core::dat::auto_catalogues::RunReport, String>;
+/// The files an automatic addition is recorded in.
+#[derive(Clone)]
+struct Files {
+    /// The catalogue list.
+    list: PathBuf,
+    journal: PathBuf,
+}
+
+impl Files {
+    fn of_the_person() -> archivefs_core::Result<Self> {
+        Ok(Self {
+            list: archivefs_core::dat::sources::default_dat_sources_config_path()?,
+            journal: auto_catalogues::default_state_path()?,
+        })
+    }
+
+    fn registry(&self) -> PathBuf {
+        self.list.with_file_name("custom_dat_sources.json")
+    }
+}
+
+type CatalogueRun = Result<auto_catalogues::RunReport, String>;
 
 /// The real run: the eligible libretro lists for the systems in the library,
 /// downloaded one at a time at low priority and added only when the formats
 /// they list overlap the formats of the person's files. Does nothing when the
 /// person has switched the setting off.
 fn production_auto_catalogues() -> CatalogueRun {
-    use archivefs_core::dat::auto_catalogues::{self, AutoState};
     archivefs_core::dat::auto_identify::lower_this_thread_priority();
-    let state_path = auto_catalogues::default_state_path().map_err(|e| e.to_string())?;
+    let files = Files::of_the_person().map_err(|e| e.to_string())?;
+    let state_path = files.journal.clone();
     if !AutoState::load(&state_path)
         .map_err(|e| e.to_string())?
         .enabled
     {
         return Ok(Default::default());
     }
+    // Before this run adds any. A list that cannot be read is left alone.
+    let unlisted = auto_catalogues::unlisted(&state_path, &files.list).unwrap_or_default();
     let database = archivefs_core::default_database_path()
         .ok()
         .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
@@ -53,9 +83,7 @@ fn production_auto_catalogues() -> CatalogueRun {
         .map_err(|e| e.to_string())?
         .into_keys()
         .collect();
-    let config = archivefs_core::dat::sources::default_dat_sources_config_path()
-        .map_err(|e| e.to_string())?;
-    let registry = config.with_file_name("custom_dat_sources.json");
+    let registry = files.registry();
     let root = archivefs_core::dat::updates::managed_dat_root()
         .map_err(|e| e.to_string())?
         .join("custom");
@@ -68,7 +96,7 @@ fn production_auto_catalogues() -> CatalogueRun {
         std::time::Duration::from_secs(600),
         std::sync::Arc::default(),
     );
-    Ok(auto_catalogues::run(
+    let report = auto_catalogues::run(
         &state_path,
         &registry,
         &root,
@@ -77,11 +105,12 @@ fn production_auto_catalogues() -> CatalogueRun {
         &archivefs_core::identity_source::net_policy::SystemResolver,
         &archivefs_core::identity_source::managed_snapshot::HttpsManagedSourceTransport::default(),
         now,
-    ))
+    );
+    Ok(auto_catalogues::RunReport { unlisted, ..report })
 }
 
 /// The Activity line for one list added automatically.
-pub(super) fn added_text(added: &archivefs_core::dat::auto_catalogues::AutoAdded) -> String {
+pub(super) fn added_text(added: &AutoAdded) -> String {
     format!(
         "Added the {} catalogue ({}, from libretro-database): {} entries, {}. Undo it under Add compatible catalogues automatically on the DATs page.",
         added.label,
@@ -284,7 +313,7 @@ fn with_old_results_marked_stale(
 impl super::App {
     /// Called every frame: starts the session's one run once the library and
     /// preferences are ready, and reports it when it ends.
-    pub(super) fn poll_dat_auto_update(&mut self) -> bool {
+    pub(super) fn poll_dat_auto_update(&mut self, context: &eframe::egui::Context) -> bool {
         if !self.dat_auto_update.started && self.loaded && self.preferences_restored {
             self.dat_auto_update.started = true;
             // Tests never reach the network or the person's catalogues.
@@ -304,7 +333,7 @@ impl super::App {
         }
         self.poll_pack_check();
         self.poll_pack_notes();
-        self.poll_auto_catalogues();
+        self.poll_auto_catalogues(context);
         let Some(receiver) = &self.dat_auto_update.receiver else {
             return false;
         };
@@ -415,7 +444,7 @@ impl super::App {
 
     /// Takes the automatic catalogue run's answer: each list it registered
     /// joins the catalogue list and is reported in Activity.
-    fn poll_auto_catalogues(&mut self) {
+    fn poll_auto_catalogues(&mut self, context: &eframe::egui::Context) {
         let Some(receiver) = &self.dat_auto_update.catalogues else {
             return;
         };
@@ -426,25 +455,151 @@ impl super::App {
         };
         self.dat_auto_update.catalogues = None;
         let Ok(report) = report else { return };
-        if report.added.is_empty() {
+        self.adopt_added_catalogues(context, &report.added, false);
+        self.adopt_added_catalogues(context, &report.unlisted.lost, true);
+        self.dat_auto_update.unsure = report.unlisted.unsure;
+    }
+
+    fn catalogue_files(&self) -> archivefs_core::Result<Files> {
+        match &self.dat_auto_update.files {
+            Some(files) => Ok(files.clone()),
+            None => Files::of_the_person(),
+        }
+    }
+
+    /// Puts downloaded lists in the catalogue list, records that they are
+    /// there and says so in Activity. `again`: an earlier start downloaded
+    /// them. A list undone meanwhile is left out.
+    ///
+    /// The workflows are made when no page needed them yet: without them the
+    /// lists would be on disk, recorded as added, and never used.
+    fn adopt_added_catalogues(
+        &mut self,
+        context: &eframe::egui::Context,
+        lists: &[AutoAdded],
+        again: bool,
+    ) {
+        if lists.is_empty() {
             return;
         }
-        let paths: Vec<std::path::PathBuf> =
-            report.added.iter().map(|a| a.dat_path.clone()).collect();
-        if let Some(workflows) = self.native_workflows.as_mut() {
-            let _ = workflows.app.ensure_dat_sources_page_loaded();
-            if let Some(page) = workflows.app.sources_ui.dat_sources_page.as_mut() {
-                page.adopt_auto_added(&paths);
-            }
+        let Ok(files) = self.catalogue_files() else {
+            return;
+        };
+        let undone: Vec<String> = AutoState::load(&files.journal)
+            .map(|state| state.added)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|added| added.undone)
+            .map(|added| added.list_key)
+            .collect();
+        let lists: Vec<&AutoAdded> = lists
+            .iter()
+            .filter(|added| !undone.contains(&added.list_key))
+            .collect();
+        let app = &mut self
+            .native_workflows
+            .get_or_insert_with(|| {
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    context.clone(),
+                ))
+            })
+            .app;
+        if app.sources_ui.dat_sources_page.is_none() {
+            app.load_dat_sources_page(files.list.clone());
         }
-        for added in &report.added {
-            let job = self.activity.queue(
-                "Catalogue added automatically",
-                super::routes::Route::Section(super::routes::Section::Setup),
-                false,
+        let Some(page) = app.sources_ui.dat_sources_page.as_mut() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = lists.iter().map(|added| added.dat_path.clone()).collect();
+        page.adopt_auto_added(&paths);
+        let (there, missing): (Vec<&AutoAdded>, Vec<&AutoAdded>) = lists
+            .into_iter()
+            .partition(|added| page.has_saved_catalogue(&added.dat_path));
+        let keys: Vec<String> = there.iter().map(|added| added.list_key.clone()).collect();
+        // Not recorded: the next start sees them in the list and does it then.
+        let _ = auto_catalogues::mark_listed(&files.journal, &keys);
+        for added in there {
+            let text = if again {
+                format!(
+                    "EmuWiz downloaded the {} catalogue earlier, but it had not reached your list. It is there now. Undo it under Add compatible catalogues automatically on the DATs page.",
+                    added.label
+                )
+            } else {
+                added_text(added)
+            };
+            self.note_catalogue("Catalogue added automatically", text);
+        }
+        for added in missing {
+            self.note_catalogue(
+                "Catalogue not added yet",
+                format!(
+                    "EmuWiz downloaded the {} catalogue, but could not save it in your list. It tries again the next time EmuWiz starts.",
+                    added.label
+                ),
             );
-            self.activity.start(job);
-            self.activity.finish(job, added_text(added), None);
         }
+    }
+
+    fn note_catalogue(&mut self, title: &str, text: String) {
+        let job = self.activity.queue(
+            title,
+            super::routes::Route::Section(super::routes::Section::Dat),
+            false,
+        );
+        self.activity.start(job);
+        self.activity.finish(job, text, None);
+    }
+
+    /// Activity's question about lists downloaded earlier that are not in the
+    /// catalogue list: only the person knows whether they took them out.
+    pub(super) fn show_unlisted_catalogues(&mut self, ui: &mut eframe::egui::Ui) {
+        let mut answer = None;
+        for (index, added) in self.dat_auto_update.unsure.iter().enumerate() {
+            ui.push_id(("unlisted-catalogue", index), |ui| {
+                ui.group(|ui| {
+                    ui.label(format!(
+                        "EmuWiz downloaded the {} catalogue, but it isn't in your list.",
+                        added.label
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Add").clicked() {
+                            answer = Some((index, true));
+                        }
+                        if ui.button("Leave it out").clicked() {
+                            answer = Some((index, false));
+                        }
+                    });
+                });
+            });
+        }
+        if let Some((index, add)) = answer {
+            self.answer_unlisted_catalogue(ui.ctx(), index, add);
+        }
+    }
+
+    /// Both answers are kept: an added list is recorded as being in the list,
+    /// one left out as undone, which is never added again by itself.
+    fn answer_unlisted_catalogue(
+        &mut self,
+        context: &eframe::egui::Context,
+        index: usize,
+        add: bool,
+    ) {
+        let added = self.dat_auto_update.unsure.remove(index);
+        if add {
+            self.adopt_added_catalogues(context, &[added], true);
+            return;
+        }
+        let left_out = self.catalogue_files().and_then(|files| {
+            auto_catalogues::undo(&files.journal, &files.registry(), &added.list_key)
+        });
+        let text = match left_out {
+            Ok(_) => format!("The {} catalogue stays out of your list.", added.label),
+            Err(error) => format!(
+                "Your answer about the {} catalogue could not be saved: {error}",
+                added.label
+            ),
+        };
+        self.note_catalogue("Catalogue left out", text);
     }
 }

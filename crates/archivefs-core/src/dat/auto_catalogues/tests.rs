@@ -246,3 +246,39 @@ fn formats_come_from_the_zips_that_answer_and_are_unknown_when_none_does() {
         set(&["adf"])
     );
 }
+
+/// What is missing from the catalogue list is told apart: lost on the way
+/// (put back), not known (asked), and there or taken out by the person (never
+/// brought up again, also after a later removal).
+#[test]
+fn a_list_missing_from_the_catalogue_list_is_lost_unsure_or_left_alone() {
+    let setup = Setup::new();
+    let list = setup.dir.path().join("dat_sources.toml");
+    let added = setup.run(&["dim"], &Fake::default()).added.remove(0);
+    assert_eq!(added.listed, Some(false));
+    let check = || unlisted(&setup.state(), &list).unwrap();
+    assert_eq!(check().lost, [added.clone()]);
+    assert!(check().unsure.is_empty());
+
+    // A record of a build that did not note it.
+    let forget = || {
+        AutoState::update(&setup.state(), |state| state.added[0].listed = None).unwrap();
+    };
+    forget();
+    assert_eq!(check().unsure.len(), 1);
+    assert!(check().lost.is_empty());
+
+    let entry = |table: &str| {
+        format!(
+            "[[{table}]]\nremoved_batch = \"b\"\nremoved_unix_seconds = 1\nremoved_folder = \"f\"\nid = \"x\"\ndisplay_name = \"x\"\npath = {:?}\nkind = \"file\"\n",
+            added.dat_path
+        )
+    };
+    for table in ["sources", "removed_sources"] {
+        forget();
+        std::fs::write(&list, entry(table)).unwrap();
+        assert_eq!(check(), Unlisted::default(), "{table}");
+        std::fs::remove_file(&list).unwrap();
+        assert_eq!(check(), Unlisted::default(), "{table}, taken out later");
+    }
+}

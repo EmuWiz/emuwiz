@@ -57,6 +57,11 @@ pub struct AutoAdded {
     /// Set by an Undo; an undone list is never added again by itself.
     #[serde(default)]
     pub undone: bool,
+    /// Whether it was seen in the saved catalogue list. `Some(false)` is a
+    /// download that never got there; `None` was written by a build that did
+    /// not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed: Option<bool>,
 }
 
 /// A list judged not to fit the person's files.
@@ -261,6 +266,76 @@ pub struct RunReport {
     /// (label, why) for lists looked at and left out.
     pub declined: Vec<(String, String)>,
     pub problems: Vec<String>,
+    /// Earlier additions that are not in the catalogue list (see [`unlisted`]).
+    pub unlisted: Unlisted,
+}
+
+/// Lists recorded as added whose file is there, but not in the catalogue list.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Unlisted {
+    /// Known never to have reached the list: to be put there now.
+    pub lost: Vec<AutoAdded>,
+    /// Recorded before that was kept: lost, or taken out by the person. Only
+    /// the person can say.
+    pub unsure: Vec<AutoAdded>,
+}
+
+/// Compares the journal with the saved catalogue list at `list_path`, and
+/// notes the lists that are there, or were taken out by the person, as having
+/// reached it. A list that did is never returned again.
+pub fn unlisted(state_path: &Path, list_path: &Path) -> Result<Unlisted> {
+    let state = AutoState::load(state_path)?;
+    let mut found = Unlisted::default();
+    let open = |added: &&AutoAdded| !added.undone && added.listed != Some(true);
+    if !state.added.iter().any(|added| open(&added)) {
+        return Ok(found);
+    }
+    let config = crate::dat::sources::load_dat_sources_config_from(list_path)?;
+    let known: Vec<&Path> = config
+        .sources
+        .iter()
+        .flatten()
+        .map(|entry| Path::new(&entry.path))
+        .chain(
+            config
+                .removed_sources
+                .iter()
+                .flatten()
+                .map(|removed| Path::new(&removed.entry.path)),
+        )
+        .collect();
+    let mut reached = Vec::new();
+    for added in state.added.iter().filter(open) {
+        // Another revision of the same list lies in the same folder.
+        if known
+            .iter()
+            .any(|path| *path == added.dat_path || path.parent() == added.dat_path.parent())
+        {
+            reached.push(added.list_key.clone());
+        } else if !added.dat_path.is_file() {
+            continue;
+        } else if added.listed == Some(false) {
+            found.lost.push(added.clone());
+        } else {
+            found.unsure.push(added.clone());
+        }
+    }
+    mark_listed(state_path, &reached)?;
+    Ok(found)
+}
+
+/// Records that these lists are in the saved catalogue list.
+pub fn mark_listed(state_path: &Path, list_keys: &[String]) -> Result<()> {
+    if list_keys.is_empty() {
+        return Ok(());
+    }
+    AutoState::update(state_path, |fresh| {
+        for added in &mut fresh.added {
+            if list_keys.contains(&added.list_key) {
+                added.listed = Some(true);
+            }
+        }
+    })
 }
 
 /// Looks at each eligible list once: downloads it (bounded, fixed host), reads
@@ -385,6 +460,7 @@ pub fn run(
             entries: coverage.entries,
             added_unix: now_unix,
             undone: false,
+            listed: Some(false),
         };
         state.added.push(added.clone());
         report.added.push(added);
@@ -393,7 +469,12 @@ pub fn run(
         && let Err(error) = AutoState::update(state_path, |fresh| {
             // Only the fields this run owns; the opt-out and the pack notes
             // another writer saved meanwhile stay as they are.
-            fresh.added = state.added.clone();
+            // An answer given during the run (an Undo) stays too.
+            for added in &report.added {
+                if !fresh.added.iter().any(|a| a.list_key == added.list_key) {
+                    fresh.added.push(added.clone());
+                }
+            }
             fresh.declined = state.declined.clone();
         })
     {

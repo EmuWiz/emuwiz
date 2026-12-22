@@ -17246,7 +17246,7 @@ impl ArchiveFsApp {
     }
 
     /// Loads the DAT sources page state from the registry at `path`.
-    fn load_dat_sources_page(&mut self, path: PathBuf) {
+    pub(crate) fn load_dat_sources_page(&mut self, path: PathBuf) {
         let config = Config::load_default().ok();
         let library_folders = config
             .as_ref()

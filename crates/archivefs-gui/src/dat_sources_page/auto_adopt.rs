@@ -25,6 +25,11 @@ impl DatSourcesPageState {
         added
     }
 
+    /// Whether the saved catalogue list holds the catalogue at `path`.
+    pub(crate) fn has_saved_catalogue(&self, path: &Path) -> bool {
+        self.saved.entries().iter().any(|entry| entry.path == path)
+    }
+
     /// Takes the catalogue at `path` out of the list and saves.
     pub(crate) fn drop_auto_added(&mut self, path: &Path) -> bool {
         let Some(id) = self

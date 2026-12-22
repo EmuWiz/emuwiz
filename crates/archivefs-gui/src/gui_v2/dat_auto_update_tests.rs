@@ -67,7 +67,7 @@ fn it_runs_once_per_session_and_a_changed_catalogue_reloads() {
             std::time::Instant::now() < deadline,
             "the run never finished"
         );
-        changed |= app.poll_dat_auto_update();
+        changed |= app.poll_dat_auto_update(&context);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(changed);
@@ -170,4 +170,153 @@ fn a_pack_check_says_what_it_ticked_or_why_it_could_not() {
     assert!(!text.contains("are ticked"), "{text}");
     let nothing = pack_check_summary(&Default::default(), &Ok(0));
     assert!(nothing.len() > 20, "never a bare full stop: {nothing}");
+}
+
+/// A downloaded list recorded in a journal, beside an empty catalogue list.
+fn downloaded_list(directory: &std::path::Path, listed: Option<bool>) -> (Files, AutoAdded) {
+    let files = Files {
+        list: directory.join("dat_sources.toml"),
+        journal: directory.join("auto_catalogues.json"),
+    };
+    let objects = directory.join("store/objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    let dat_path = objects.join("sharp-x68000");
+    std::fs::write(
+        &dat_path,
+        "clrmamepro (\n\tname \"Sharp - X68000\"\n)\n\ngame (\n\tname \"One\"\n\trom ( name \"One.dim\" size 4 crc CDECC90F )\n)\n",
+    )
+    .unwrap();
+    let added = AutoAdded {
+        list_key: "metadat/tosec/Sharp - X68000.dat".into(),
+        label: "Sharp - X68000".into(),
+        provider: "TOSEC".into(),
+        source_id: "libretro-x68000".into(),
+        dat_path,
+        formats: vec!["dim".into()],
+        entries: 1,
+        added_unix: 1,
+        undone: false,
+        listed,
+    };
+    AutoState {
+        added: vec![added.clone()],
+        ..AutoState::default()
+    }
+    .save(&files.journal)
+    .unwrap();
+    (files, added)
+}
+
+fn in_the_saved_list(files: &Files, added: &AutoAdded) -> bool {
+    archivefs_core::dat::sources::load_dat_sources_config_from(&files.list)
+        .unwrap()
+        .sources
+        .iter()
+        .flatten()
+        .any(|entry| std::path::Path::new(&entry.path) == added.dat_path)
+}
+
+fn activity_says(app: &super::super::App, text: &str) -> bool {
+    app.activity
+        .jobs
+        .values()
+        .any(|job| job.summary.contains(text))
+}
+
+fn hand_over(app: &mut super::super::App, context: &eframe::egui::Context, report: CatalogueRun) {
+    let (sender, receiver) = mpsc::channel();
+    sender.send(report).unwrap();
+    app.dat_auto_update.catalogues = Some(receiver);
+    app.poll_dat_auto_update(context);
+}
+
+/// The player stays on Home: no page has made the workflows yet when the
+/// download ends. The list must still reach the saved catalogue list.
+#[test]
+fn a_list_downloaded_before_any_page_was_opened_reaches_the_catalogue_list() {
+    let context = eframe::egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    let directory = tempfile::tempdir().unwrap();
+    let (files, added) = downloaded_list(directory.path(), Some(false));
+    app.dat_auto_update.files = Some(files.clone());
+    assert!(app.native_workflows.is_none(), "still on Home");
+    hand_over(
+        &mut app,
+        &context,
+        Ok(auto_catalogues::RunReport {
+            added: vec![added.clone()],
+            ..Default::default()
+        }),
+    );
+    assert!(in_the_saved_list(&files, &added));
+    assert!(activity_says(&app, "Added the Sharp - X68000 catalogue"));
+    let journal = AutoState::load(&files.journal).unwrap();
+    assert_eq!(journal.added[0].listed, Some(true));
+}
+
+/// A list an earlier start lost is put back; one undone meanwhile is not.
+#[test]
+fn a_list_lost_earlier_is_put_back_unless_it_was_undone() {
+    for undone in [false, true] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        let directory = tempfile::tempdir().unwrap();
+        let (files, added) = downloaded_list(directory.path(), Some(false));
+        app.dat_auto_update.files = Some(files.clone());
+        let unlisted = auto_catalogues::unlisted(&files.journal, &files.list).unwrap();
+        assert_eq!(unlisted.lost, [added.clone()]);
+        if undone {
+            AutoState::update(&files.journal, |state| state.mark_undone(&added.list_key)).unwrap();
+        }
+        hand_over(
+            &mut app,
+            &context,
+            Ok(auto_catalogues::RunReport {
+                unlisted,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(in_the_saved_list(&files, &added), !undone);
+        assert_eq!(activity_says(&app, "It is there now"), !undone);
+    }
+}
+
+/// An old record does not say whether the person took the list out: nothing
+/// is added, Activity asks, and either answer is the last one.
+#[test]
+fn an_old_record_is_asked_about_in_activity_and_the_answer_is_kept() {
+    for add in [true, false] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        let directory = tempfile::tempdir().unwrap();
+        let (files, added) = downloaded_list(directory.path(), None);
+        app.dat_auto_update.files = Some(files.clone());
+        let unlisted = auto_catalogues::unlisted(&files.journal, &files.list).unwrap();
+        assert_eq!(unlisted.unsure, [added.clone()]);
+        hand_over(
+            &mut app,
+            &context,
+            Ok(auto_catalogues::RunReport {
+                unlisted,
+                ..Default::default()
+            }),
+        );
+        assert!(!in_the_saved_list(&files, &added), "never by itself");
+        let output = context.run(Default::default(), |context| {
+            eframe::egui::CentralPanel::default()
+                .show(context, |ui| app.show_unlisted_catalogues(ui));
+        });
+        let shown = super::super::tests::text(&output);
+        for expected in [
+            "EmuWiz downloaded the Sharp - X68000 catalogue, but it isn't in your list.",
+            "Add",
+            "Leave it out",
+        ] {
+            assert!(shown.iter().any(|line| line == expected), "{shown:?}");
+        }
+        app.answer_unlisted_catalogue(&context, 0, add);
+        assert_eq!(in_the_saved_list(&files, &added), add);
+        let later = auto_catalogues::unlisted(&files.journal, &files.list).unwrap();
+        assert_eq!(later, Default::default(), "not asked again");
+    }
 }
