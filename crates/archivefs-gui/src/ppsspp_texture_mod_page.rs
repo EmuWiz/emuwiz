@@ -340,32 +340,18 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
             let overrides = state.overrides.clone();
             let planned = same_copy.clone();
             std::thread::spawn(move || {
-                let result = (|| {
-                    // Right before writing: Play must still use the PPSSPP
-                    // this plan was made for.
-                    install_target_unchanged(
-                        &planned,
-                        &play_copy::ppsspp_play_copy_now(&overrides),
-                    )?;
-                    let history_root = default_shared_history_root().map_err(|e| e.detail)?;
-                    let backup_root = default_shared_backup_root().map_err(|e| e.detail)?;
-                    Ok(Box::new(execute_ppsspp_texture_pack_apply(
-                        &plan,
-                        &SharedApplyOptions {
-                            dry_run: false,
-                            confirmation: Some(SharedApplyConfirmation {
-                                plan_id: plan.plan_id.clone(),
-                                general_approved: true,
-                                replacement_approved: true,
-                            }),
-                            operation_id: generate_shared_operation_id(),
-                            timestamp_unix_seconds: now(),
-                            current_context: plan.context.clone(),
-                            history_root,
-                            backup_root,
-                        },
-                    )))
-                })();
+                // Right before writing: Play must still use the PPSSPP this
+                // plan was made for.
+                let result = install_if_still_the_copy(
+                    &plan,
+                    &planned,
+                    &play_copy::ppsspp_play_copy_now(&overrides),
+                    || {
+                        let history_root = default_shared_history_root().map_err(|e| e.detail)?;
+                        let backup_root = default_shared_backup_root().map_err(|e| e.detail)?;
+                        Ok((history_root, backup_root))
+                    },
+                );
                 let _ = sender.send(Work::Installed(result));
             });
             state.worker = Some(receiver);
@@ -440,9 +426,38 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
     });
 }
 
+/// The install worker's body: writes nothing unless `now` is still the
+/// copy `planned` the plan was made for. `roots` gives the history and
+/// backup folders.
+pub(crate) fn install_if_still_the_copy(
+    plan: &archivefs_core::patch_manager::SharedTransactionPlan,
+    planned: &play_copy::SameCopy,
+    now: &PlayCopy<PpssppProfile>,
+    roots: impl FnOnce() -> Result<(PathBuf, PathBuf), String>,
+) -> Result<Box<PpssppTexturePackApplyResult>, String> {
+    install_target_unchanged(planned, now)?;
+    let (history_root, backup_root) = roots()?;
+    Ok(Box::new(execute_ppsspp_texture_pack_apply(
+        plan,
+        &SharedApplyOptions {
+            dry_run: false,
+            confirmation: Some(SharedApplyConfirmation {
+                plan_id: plan.plan_id.clone(),
+                general_approved: true,
+                replacement_approved: true,
+            }),
+            operation_id: generate_shared_operation_id(),
+            timestamp_unix_seconds: self::now(),
+            current_context: plan.context.clone(),
+            history_root,
+            backup_root,
+        },
+    )))
+}
+
 /// Reads the pack and builds its plan (the Inspect button's work, run on a
 /// worker).
-fn inspect_pack(
+pub(crate) fn inspect_pack(
     source: PathBuf,
     identity: PpssppTextureIdentity,
     archive: PathBuf,

@@ -432,8 +432,17 @@ fn apply_transaction(
 ) -> Result<archivefs_core::patch_manager::Rpcs3OrdinaryModApplyResult, String> {
     let history_root = default_shared_history_root().map_err(|e| e.detail)?;
     let backup_root = default_shared_backup_root().map_err(|e| e.detail)?;
-    Ok(archivefs_core::patch_manager::apply_rpcs3_ordinary_mod(
-        &plan,
+    Ok(apply_transaction_with(&plan, history_root, backup_root))
+}
+
+/// The real install of a reviewed plan, with its history and backup folders.
+pub(crate) fn apply_transaction_with(
+    plan: &archivefs_core::patch_manager::SharedTransactionPlan,
+    history_root: PathBuf,
+    backup_root: PathBuf,
+) -> archivefs_core::patch_manager::Rpcs3OrdinaryModApplyResult {
+    archivefs_core::patch_manager::apply_rpcs3_ordinary_mod(
+        plan,
         &SharedApplyOptions {
             dry_run: false,
             confirmation: Some(SharedApplyConfirmation {
@@ -447,7 +456,7 @@ fn apply_transaction(
             history_root,
             backup_root,
         },
-    ))
+    )
 }
 
 fn now() -> u64 {

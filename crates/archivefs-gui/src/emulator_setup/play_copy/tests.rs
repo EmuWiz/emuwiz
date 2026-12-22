@@ -412,10 +412,132 @@ fn ppsspp_native_beside_its_flatpak_packs_go_only_to_the_chosen_copy() {
         crate::ppsspp_texture_mod_page::install_target_unchanged(&planned, &flatpak),
         refused
     );
+
+    // The real install, planned for the chosen (native) copy: refused while
+    // Play uses the Flatpak or none is chosen; then the pack lands in the
+    // native folder only.
+    let destination =
+        archivefs_core::patch_manager::ppsspp_texture_destination_root(native.exact().unwrap())
+            .unwrap();
+    assert!(destination.starts_with(&native_settings), "{destination:?}");
+    let pack = root.join("pack");
+    write_file(&pack.join("new.png"), b"texture");
+    let plan = crate::ppsspp_texture_mod_page::inspect_pack(
+        pack.clone(),
+        archivefs_core::patch_manager::PpssppTextureIdentity {
+            disc_id: "ULUS-12345".into(),
+            platform: archivefs_core::game_identity::IdentityPlatform::Psp,
+        },
+        root.join("game.iso"),
+        destination.clone(),
+    )
+    .unwrap();
+    let transaction = archivefs_core::patch_manager::build_ppsspp_texture_pack_transaction_plan(
+        &plan,
+        &native.exact().unwrap().profile_id,
+        &pack,
+    )
+    .unwrap();
+    let records = || -> Result<(PathBuf, PathBuf), String> {
+        Ok((root.join("history"), root.join("backups")))
+    };
+    let flatpak_before = snapshot(&flatpak_settings);
+    for now in [&flatpak, &unchosen] {
+        let result = crate::ppsspp_texture_mod_page::install_if_still_the_copy(
+            &transaction,
+            &planned,
+            now,
+            records,
+        );
+        assert_eq!(result.err(), Some(changed_sentence("PPSSPP")));
+    }
+    assert!(!destination.join("ULUS-12345/new.png").exists());
+    let installed = crate::ppsspp_texture_mod_page::install_if_still_the_copy(
+        &transaction,
+        &planned,
+        &native,
+        records,
+    )
+    .unwrap();
+    assert_eq!(
+        installed.apply.journal.status,
+        archivefs_core::patch_manager::SharedApplyStatus::Success
+    );
+    assert_eq!(
+        fs::read(destination.join("ULUS-12345/new.png")).unwrap(),
+        b"texture"
+    );
+    assert_eq!(snapshot(&flatpak_settings), flatpak_before);
     assert!(matches!(
         answer(gone_choice(root, "ppsspp")),
         PlayCopy::ChosenUnusable { .. }
     ));
+}
+
+/// A PS3 mod folder for `BLUS30000` (its PARAM.SFO names it), reviewed
+/// against a verified identity for `profile`'s games folder: the plan the
+/// RPCS3 mods page builds, and its destination.
+fn rpcs3_reviewed_mod(
+    machine: &Rpcs3Machine,
+    profile: &Rpcs3Profile,
+) -> (
+    archivefs_core::patch_manager::SharedTransactionPlan,
+    PathBuf,
+) {
+    use archivefs_core::game_identity::{
+        GameIdentityReport, IdentityConfidence, IdentityEvidence, IdentityImageFormat,
+        IdentityKind, IdentityPlatform, IdentityProvenance, IdentityStatus,
+    };
+    use archivefs_core::patch_manager::{
+        build_rpcs3_ordinary_mod_plan, build_rpcs3_ordinary_mod_transaction_plan,
+        inspect_rpcs3_ordinary_mod, rpcs3_ordinary_mod_destination_root,
+    };
+    const TITLE: &str = "BLUS30000";
+    let key = b"TITLE_ID\0";
+    let mut sfo = vec![0u8; 20 + 16 + key.len() + TITLE.len() + 1];
+    sfo[0..4].copy_from_slice(b"\0PSF");
+    sfo[8..12].copy_from_slice(&36u32.to_le_bytes());
+    sfo[12..16].copy_from_slice(&((36 + key.len()) as u32).to_le_bytes());
+    sfo[16..20].copy_from_slice(&1u32.to_le_bytes());
+    sfo[22..24].copy_from_slice(&0x0204u16.to_le_bytes());
+    sfo[24..28].copy_from_slice(&((TITLE.len() + 1) as u32).to_le_bytes());
+    sfo[28..32].copy_from_slice(&((TITLE.len() + 1) as u32).to_le_bytes());
+    sfo[36..36 + key.len()].copy_from_slice(key);
+    sfo[36 + key.len()..36 + key.len() + TITLE.len()].copy_from_slice(TITLE.as_bytes());
+    let package = machine.root.join("mod-package");
+    write_file(&package.join("PS3_GAME/PARAM.SFO"), &sfo);
+    write_file(&package.join("PS3_GAME/USRDIR/mod/file.bin"), b"new mod");
+    let game = machine.root.join("game.iso");
+    let identity = GameIdentityReport {
+        archive_path: game.clone(),
+        platform: IdentityPlatform::PlayStation3,
+        format: IdentityImageFormat::Iso,
+        evidence: vec![IdentityEvidence {
+            kind: IdentityKind::Ps3TitleId,
+            status: IdentityStatus::Verified,
+            value: Some(TITLE.to_string()),
+            confidence: IdentityConfidence::ExactBytes,
+            provenance: IdentityProvenance {
+                archive_path: game,
+                member_path: None,
+                member_index: None,
+                method: "test fixture".into(),
+            },
+            diagnostic: "verified test identity".into(),
+        }],
+        warnings: Vec::new(),
+        bytes_read: 1,
+        archive_members_inspected: 0,
+        metadata_paths_inspected: 1,
+        nested_container_depth: 0,
+        complete: true,
+    };
+    let inspection = inspect_rpcs3_ordinary_mod(&package).unwrap();
+    let destination = rpcs3_ordinary_mod_destination_root(profile, TITLE).unwrap();
+    let plan = build_rpcs3_ordinary_mod_plan(&inspection, &identity, &destination).unwrap();
+    let transaction =
+        build_rpcs3_ordinary_mod_transaction_plan(&plan, &profile.profile_id).unwrap();
+    (transaction, destination)
 }
 
 /// A native RPCS3 on a private PATH and the user Flatpak, each with its own
@@ -544,6 +666,36 @@ fn rpcs3_native_beside_its_flatpak_mods_go_only_to_the_chosen_copy() {
         Ok(target)
     });
     assert_eq!(installed_into, Ok(machine.native_settings.join("mod.bin")));
+    assert_eq!(snapshot(&machine.flatpak_settings), flatpak_before);
+
+    // The real install the page runs after its check: a reviewed mod for the
+    // native copy is refused while Play uses the Flatpak or none is chosen,
+    // then lands in the native copy's games folder only.
+    let (plan, destination) = rpcs3_reviewed_mod(&machine, native.exact().unwrap());
+    assert!(
+        destination.starts_with(&machine.native_settings),
+        "{destination:?}"
+    );
+    let installed_file = destination.join("USRDIR/mod/file.bin");
+    let real_install = || {
+        crate::rpcs3_ordinary_mod_page::apply_transaction_with(
+            &plan,
+            machine.root.join("history"),
+            machine.root.join("backups"),
+        )
+    };
+    let flatpak_before = snapshot(&machine.flatpak_settings);
+    for now in [&flatpak, &unchosen] {
+        let refused = install_after_check(&planned, now, || Ok(real_install()));
+        assert_eq!(refused.err(), Some(changed_sentence("RPCS3")));
+        assert!(!installed_file.exists());
+    }
+    let applied = install_after_check(&planned, &native, || Ok(real_install())).unwrap();
+    assert_eq!(
+        applied.apply.journal.status,
+        archivefs_core::patch_manager::SharedApplyStatus::Success
+    );
+    assert_eq!(fs::read(&installed_file).unwrap(), b"new mod");
     assert_eq!(snapshot(&machine.flatpak_settings), flatpak_before);
     assert!(matches!(
         machine.answer(gone_choice(&machine.root, "rpcs3")),
