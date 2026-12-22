@@ -232,11 +232,17 @@ pub(crate) enum Pcsx2StatusState {
     },
 }
 
+fn pick_memory_card(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
+    crate::ui::picker::Dialog::new()
+        .set_title("Choose PS2 memory-card image to inspect")
+        .pick_file_if(context, clicked)
+}
+
 pub(crate) enum Pcsx2StatusAction {
     /// Load (or reload) PCSX2 status. The only action this panel ever
     /// asks for - there is no mutating action in this vocabulary.
     Load,
-    ChooseMemoryCard,
+    ChooseMemoryCard(PathBuf),
     UsePcsx2MemoryCard,
     /// Go to Emulator Setup to choose which PCSX2 Play uses.
     OpenEmulatorSetup,
@@ -393,8 +399,9 @@ pub(crate) fn show_save_vault_landing(
         } else {
             "PCSX2 cards have not been checked yet. Check them or choose a memory-card image."
         });
-        if ui.button("Choose another memory-card image…").clicked() {
-            action = Some(Pcsx2StatusAction::ChooseMemoryCard);
+        let clicked = ui.button("Choose another memory-card image…").clicked();
+        if let Some(path) = pick_memory_card(ui.ctx(), clicked) {
+            action = Some(Pcsx2StatusAction::ChooseMemoryCard(path));
         }
         restore_recovery::show(ui, advanced_mode);
         show_psu_restore_dialog(ui, advanced_mode);
@@ -690,15 +697,15 @@ fn show_save_vault(
             {
                 source_action = Some(Pcsx2StatusAction::UsePcsx2MemoryCard);
             }
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Choose another memory-card image…",
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-            {
-                source_action = Some(Pcsx2StatusAction::ChooseMemoryCard);
+            .clicked();
+            if let Some(path) = pick_memory_card(ui.ctx(), clicked) {
+                source_action = Some(Pcsx2StatusAction::ChooseMemoryCard(path));
             }
         });
         if let Some(path) = &save_vault.manual_path {
@@ -1430,29 +1437,43 @@ fn show_memory_card_contents(
             if card.health == MemoryCardHealth::Healthy
                 && card.ps2_inventory.is_some()
                 && card.ps2_geometry.is_some()
-                && widgets::action_button(
+            {
+                let clicked = widgets::action_button(
                     ui,
                     "Restore PSU save…",
                     widgets::ActionStyle::Secondary,
                     true,
                 )
-                .clicked()
-            {
-                let source_psu = rfd::FileDialog::new()
+                .clicked();
+                // Both choices belong to this card: the backup place is asked
+                // for once the save is chosen.
+                let chosen = crate::ui::picker::Dialog::new()
+                    .of(&card.path)
                     .set_title("Choose a local PSU save to restore")
                     .add_filter("PS2 save package", &["psu"])
-                    .pick_file();
-                if let Some(source_psu) = source_psu {
+                    .pick_file_if(ui.ctx(), clicked);
+                let source_id = egui::Id::new(("ps2-restore-source", &card.path));
+                let ask_place = chosen.is_some();
+                if let Some(chosen) = chosen {
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(source_id, chosen));
+                }
+                {
                     let default_name = card
                         .path
                         .file_name()
                         .and_then(|name| name.to_str())
                         .map_or_else(|| "memory-card".to_string(), ToString::to_string);
-                    let backup_path = rfd::FileDialog::new()
+                    let backup_path = crate::ui::picker::Dialog::new()
+                        .of(&card.path)
                         .set_title("Choose backup location before restore")
                         .set_file_name(format!("{default_name}.before-restore.backup"))
-                        .save_file();
-                    if let Some(backup_path) = backup_path {
+                        .save_file_if(ui.ctx(), ask_place);
+                    if let Some(backup_path) = backup_path
+                        && let Some(source_psu) = ui
+                            .ctx()
+                            .data_mut(|data| data.remove_temp::<PathBuf>(source_id))
+                    {
                         let card = card.clone();
                         // The restore re-checks this before it writes.
                         let planned = play_folder.map(Path::to_path_buf);
@@ -1549,13 +1570,14 @@ fn show_memory_card_contents(
                                 if card.ps2_geometry.is_some()
                                     && card.ps2_inventory.is_some()
                                     && !psu_export_blocked(directory)
-                                    && widgets::action_button(ui, "Export Save as PSU", widgets::ActionStyle::Secondary, true).clicked()
                                 {
+                                    let clicked = widgets::action_button(ui, "Export Save as PSU", widgets::ActionStyle::Secondary, true).clicked();
                                     let (filename, _sanitised) = safe_psu_filename(&directory.entry);
-                                    let destination = rfd::FileDialog::new()
+                                    let destination = crate::ui::picker::Dialog::new()
+                                        .of((&card.path, raw_name_label(&directory.entry)))
                                         .set_title("Choose destination for exported PS2 save")
                                         .set_file_name(&filename)
-                                        .save_file();
+                                        .save_file_if(ui.ctx(), clicked);
                                     if let Some(destination) = destination {
                                         let (card, directory) = (card.clone(), directory.clone());
                                         background::start(ui.ctx(), "Preparing PSU export preview", move || background::Outcome::PsuExport(match plan_ps2_psu_export(&card, &directory, &destination) {
@@ -1577,14 +1599,14 @@ fn show_memory_card_contents(
                                     if let Some(modified) = timestamp_label(file.entry.modified.as_ref()) {
                                         ui.label(modified);
                                     }
-                                    if !export_blocked(file)
-                                        && widgets::action_button(ui, "Export File", widgets::ActionStyle::Secondary, true).clicked()
-                                    {
+                                    if !export_blocked(file) {
+                                        let clicked = widgets::action_button(ui, "Export File", widgets::ActionStyle::Secondary, true).clicked();
                                         let (filename, sanitised) = safe_export_filename(&file.entry);
-                                        let destination = rfd::FileDialog::new()
+                                        let destination = crate::ui::picker::Dialog::new()
+                                            .of((&card.path, raw_name_label(&directory.entry), raw_name_label(&file.entry)))
                                             .set_title("Choose destination for exported PS2 file")
                                             .set_file_name(&filename)
-                                            .save_file();
+                                            .save_file_if(ui.ctx(), clicked);
                                         if let Some(destination) = destination {
                                             let (card, file) = (card.clone(), file.clone());
                                             background::start(ui.ctx(), "Preparing file export preview", move || background::Outcome::FileExport(match plan_ps2_file_export(&card, &file, &destination) {

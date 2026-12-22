@@ -325,3 +325,46 @@ fn no_matches_stays_a_successful_empty_discovery() {
     let found = discovery(&fixture, &catalogue);
     assert!(found.candidates.candidates.is_empty());
 }
+
+/// Found 2026-12-21: this route replaced the player's own cheats, and after one
+/// game Undo could not bring them back.
+#[test]
+fn the_players_own_cheats_survive_an_approved_replacement() {
+    let fixture = Fixture::new("own-cheats");
+    let catalogue = fixture.setup_catalogue(false, false);
+    let selection = selected(&fixture, &catalogue);
+    let request = destination(&fixture);
+    for own in [
+        "cheats = 1\ncheat0_desc = \"My own\"\ncheat0_code = \"CCCC\"\ncheat0_enable = true\n",
+        "not a cheat file\n",
+    ] {
+        let file = fixture.write(
+            &format!("retroarch/cheats/{PLATFORM}/Chrono Quest (USA).cht"),
+            own,
+        );
+        let preview =
+            preview_cheat_journey(&selection, &catalogue, request.clone(), "profile", "local")
+                .unwrap();
+        assert_eq!(preview.destination.path, file);
+        let refused = apply_cheat_journey(
+            &preview,
+            &catalogue,
+            &CheatJourneyApplyApproval {
+                preview_id: preview.preview_id.clone(),
+                approved: true,
+                replacement_approved: true,
+            },
+            &CheatJourneyApplyOptions {
+                staging_root: fixture.path("managed/staging"),
+                operation_id: "own-cheats".into(),
+                timestamp_unix_seconds: 1,
+                history_root: fixture.path("managed/history"),
+                backup_root: fixture.path("managed/backups"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(refused.kind, CheatJourneyErrorKind::ApplyFailed);
+        assert!(refused.detail.contains("won't replace them"), "{refused}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), own);
+    }
+}

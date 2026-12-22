@@ -505,6 +505,8 @@ pub(crate) enum LibraryScanStatus {
 #[derive(Default)]
 pub(crate) struct RepairReviewPageState {
     pub(crate) background_ui: bool,
+    /// The empty page's button asks the one above it to open the chooser.
+    open_plan_requested: bool,
     input_job: Option<Receiver<background::Input>>,
     pub(crate) plan: Option<LibraryRepairPlan>,
     pub(crate) plan_path: Option<PathBuf>,
@@ -1311,11 +1313,11 @@ pub(crate) fn show_repair_review_page(ui: &mut egui::Ui, state: &mut RepairRevie
     // Load control.
     widgets::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(ui, "Load repair plan", widgets::ActionStyle::Primary, true)
-                .clicked()
-            {
-                open_plan_dialog(state);
-            }
+            let mut clicked =
+                widgets::action_button(ui, "Load repair plan", widgets::ActionStyle::Primary, true)
+                    .clicked();
+            clicked |= std::mem::take(&mut state.open_plan_requested);
+            open_plan_dialog(state, ui.ctx(), clicked);
             if widgets::action_button(
                 ui,
                 "Scan library for repairs",
@@ -1368,8 +1370,10 @@ pub(crate) fn show_repair_review_page(ui: &mut egui::Ui, state: &mut RepairRevie
             "Load a saved repair plan to preview its proposals.",
             Some("Load repair plan"),
         );
+        // Asked for by the button above on the next frame.
         if load_requested {
-            open_plan_dialog(state);
+            state.open_plan_requested = true;
+            ui.ctx().request_repaint();
         }
         return;
     };
@@ -1817,10 +1821,10 @@ fn show_apply_failure(ui: &mut egui::Ui, state: &RepairReviewPageState) {
 
 /// Opens the plan picker and loads the chosen file. Shared by the header
 /// button and the empty-state action; read-only.
-fn open_plan_dialog(state: &mut RepairReviewPageState) {
-    if let Some(path) = rfd::FileDialog::new()
+fn open_plan_dialog(state: &mut RepairReviewPageState, context: &egui::Context, clicked: bool) {
+    if let Some(path) = crate::ui::picker::Dialog::new()
         .add_filter("Repair plan (JSON)", &["json"])
-        .pick_file()
+        .pick_file_if(context, clicked)
     {
         state.load_plan(path);
     }
@@ -1921,16 +1925,16 @@ fn show_scan_setup_dialog(ui: &mut egui::Ui, state: &mut RepairReviewPageState) 
                             setup.chosen_scan_root = Some(folder.clone());
                         }
                     }
-                    if widgets::action_button(
+                    let pick_clicked = widgets::action_button(
                         ui,
                         "Choose another folder…",
                         widgets::ActionStyle::Quiet,
                         true,
                     )
-                    .clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title("Choose a library folder to scan")
-                            .pick_folder()
+                    .clicked();
+                    if let Some(path) = crate::ui::picker::Dialog::new()
+                        .set_title("Choose a library folder to scan")
+                        .pick_folder_if(ui.ctx(), pick_clicked)
                     {
                         setup.chosen_scan_root = Some(path);
                     }

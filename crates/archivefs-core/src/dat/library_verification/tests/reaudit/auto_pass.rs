@@ -925,3 +925,87 @@ fn a_pass_that_saved_nothing_never_asks_for_another_straight_away() {
     };
     assert!(saved.more_to_do());
 }
+
+#[test]
+fn a_pause_while_getting_ready_stops_there_and_resume_does_the_whole_work() {
+    let f = world();
+    f.sized();
+    let before = rows(&f);
+    let registry = f.registry();
+    let inputs = inputs_for(&registry, &f);
+    let configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+    let cancel = AtomicBool::new(false);
+    let systems_read = std::cell::Cell::new(0);
+    let backups = std::cell::Cell::new(0);
+    let report = run_background_pass(
+        &f.db,
+        &AutoPassInputs {
+            configured: &configured,
+            for_platform: &|platform| {
+                // The person presses Pause while the first system is read.
+                systems_read.set(systems_read.get() + 1);
+                cancel.store(true, Ordering::Relaxed);
+                crate::dat::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
+            },
+            resolve: &|id| {
+                crate::dat::configured_catalogues::resolve_configured_catalogue(id, inputs)
+            },
+            trusted: &TrustedRoots::none(),
+            gate: &|| Ok(()),
+            make_backup: &|path| {
+                backups.set(backups.get() + 1);
+                real_backup(path)
+            },
+            busy: &|| false,
+            include_remote: false,
+        },
+        limits(100, 100),
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(report.held, Some(AutoPassHeld::Cancelled));
+    assert_eq!(systems_read.get(), 1, "no other system is read after Pause");
+    assert_eq!(backups.get(), 0, "nor is the library copied");
+    assert_eq!(report.read(), 0);
+    assert_eq!(rows(&f), before);
+    let resumed = pass(&f, limits(100, 100));
+    assert_eq!(resumed.held, None);
+    assert!(resumed.backup_taken.is_some());
+    assert!(rows(&f).contains_key(&10));
+}
+
+#[test]
+fn a_pause_during_the_backup_leaves_no_partial_copy_and_resume_takes_a_whole_one() {
+    let f = world();
+    let before = rows(&f);
+    let cancel = AtomicBool::new(false);
+    let report = pass_backing_up(
+        &f,
+        limits(100, 100),
+        &cancel,
+        &|| Ok(()),
+        &|| false,
+        &|_| {},
+        &|path| {
+            cancel.store(true, Ordering::Relaxed);
+            crate::create_verified_library_backup_unless_stopped(
+                path,
+                FIRST_RUN_BACKUP_PURPOSE,
+                &cancel,
+            )
+        },
+    );
+    assert_eq!(report.held, Some(AutoPassHeld::Cancelled));
+    assert_eq!(rows(&f), before);
+    assert!(recorded_first_run_backup(&f.db).is_none());
+    let copies: Vec<_> = std::fs::read_dir(f.db.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(".backup") && !name.ends_with(".lock"))
+        .collect();
+    assert_eq!(copies, Vec::<String>::new());
+    let resumed = pass(&f, limits(100, 100));
+    assert!(resumed.backup_taken.is_some());
+    assert!(recorded_first_run_backup(&f.db).is_some());
+}

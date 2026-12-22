@@ -2388,12 +2388,12 @@ impl MameReconstructionPanel {
         let busy = self.is_busy();
         ui.heading("1. Choose the machine");
         ui.horizontal_wrapped(|ui| {
-            if ui
+            let pick_clicked = ui
                 .add_enabled(!busy, egui::Button::new("Choose MAME folder..."))
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose MAME folder")
-                    .pick_folder()
+                .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .set_title("Choose MAME folder")
+                .pick_folder_if(ui.ctx(), pick_clicked)
             {
                 self.root = Some(path);
             }

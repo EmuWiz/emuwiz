@@ -261,8 +261,8 @@ impl Panel {
     }
 }
 
-fn pick_pictures() -> rfd::FileDialog {
-    rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp"])
+fn pick_pictures() -> crate::ui::picker::Dialog {
+    crate::ui::picker::Dialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp"])
 }
 
 /// The panel. Draws nothing for a game of another system.
@@ -315,13 +315,16 @@ fn draw(ui: &mut egui::Ui, panel: &mut Panel, playing: &live::State, action: &mu
         } else {
             ("Replace with a folder", "Replace with picture files")
         };
-        if ui.add_enabled(enabled, egui::Button::new(folder)).clicked()
-            && let Some(folder) = rfd::FileDialog::new().pick_folder()
+        let pick_clicked = ui.add_enabled(enabled, egui::Button::new(folder)).clicked();
+        if let Some(folder) =
+            crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
         {
             *action = Some(Action::Folder(folder));
         }
-        if ui.add_enabled(enabled, egui::Button::new(files)).clicked()
-            && let Some(files) = pick_pictures().pick_files()
+        let clicked = ui.add_enabled(enabled, egui::Button::new(files)).clicked();
+        if let Some(files) = pick_pictures()
+            .of(&panel.game)
+            .pick_files_if(ui.ctx(), clicked)
         {
             *action = Some(Action::Files(files));
         }
@@ -448,8 +451,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut Panel, playing: &live::State, action: &mu
             } else {
                 "Choose a picture for this place"
             };
-            if ui.button(choose).clicked()
-                && let Some(file) = pick_pictures().pick_file()
+            let clicked = ui.button(choose).clicked();
+            if let Some(file) = pick_pictures()
+                .of((&panel.game, slot.label()))
+                .pick_file_if(ui.ctx(), clicked)
             {
                 *action = Some(Action::Set(slot, file));
             }

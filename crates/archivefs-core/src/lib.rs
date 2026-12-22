@@ -85,6 +85,7 @@ mod database;
 pub mod diagnostics;
 pub mod dragon_coco_tape;
 pub mod emulator_archive_support;
+pub mod emulator_candidates;
 pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
@@ -225,8 +226,8 @@ pub use database::{
     DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
     DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
     DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, InterruptedWrite,
-    JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryDatState,
-    MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
+    JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryAbsence,
+    LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
     MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
     PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
     PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
@@ -244,7 +245,7 @@ pub use database::{
     apply_journal_recovery, changed_since_journal_recovery, check_database_health,
     default_database_path, diagnose_database, format_unix_timestamp_utc,
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
-    journal_recoveries, latest_schema_version, library_database_open_by,
+    journal_recoveries, latest_schema_version, library_absence, library_database_open_by,
     pending_index_only_upgrade, pending_schema_migration_versions,
     persisted_archive_has_unknown_platform, platform_source_words, prepare_database_restore,
     prepare_journal_recovery, read_journal_recovery_receipt, restore_database,
@@ -274,7 +275,10 @@ pub use database::{
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
-pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
+pub use database::{
+    VerifiedLibraryBackup, create_verified_library_backup,
+    create_verified_library_backup_unless_stopped,
+};
 
 mod inspector;
 pub use inspector::{

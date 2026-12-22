@@ -380,6 +380,12 @@ fn judge_saved_row(
     }
 }
 
+/// The saved states that only say one catalogue did not settle the game. They
+/// are no answer from the system's other catalogues: such a row neither stops
+/// the game being tried against the whole set nor the set's own "listed in
+/// none" being saved. Every other state does both.
+const UNLISTED_STATES: &str = "('no_match', 'no_usable_evidence')";
+
 impl Database {
     /// For each library game with saved DAT results, the catalogues they
     /// came from.
@@ -405,13 +411,41 @@ impl Database {
         Ok(sources)
     }
 
+    /// The games and catalogues whose saved result is one of
+    /// [`UNLISTED_STATES`].
+    pub fn saved_dat_unlisted_sources(&self) -> Result<std::collections::HashSet<(i64, String)>> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT DISTINCT archive_id, dat_source_id FROM library_dat_identities \
+                 WHERE verification_state IN {UNLISTED_STATES}"
+            ))
+            .map_err(|error| db_error("failed to prepare unlisted DAT result list", error))?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| db_error("failed to list unlisted DAT results", error))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|error| db_error("failed to read unlisted DAT result list", error))
+    }
+
     /// Every saved DAT row with why it is or is not current. Reads saved rows
     /// and file metadata only: no audit, matching or content hashing.
     pub fn saved_dat_evidence_status(
         &self,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
     ) -> Result<Vec<SavedDatEvidenceRow>> {
-        self.saved_dat_evidence_status_where(catalogues, None)
+        self.saved_dat_evidence_status_where(catalogues, None, None)
+    }
+
+    /// [`Self::saved_dat_evidence_status`] that fails once `stop` is raised.
+    pub(crate) fn saved_dat_evidence_status_unless_stopped(
+        &self,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<SavedDatEvidenceRow>> {
+        self.saved_dat_evidence_status_where(catalogues, None, stop)
     }
 
     /// [`Self::saved_dat_evidence_status`] for one library game only.
@@ -420,13 +454,14 @@ impl Database {
         catalogues: &HashMap<String, ConfiguredCatalogue>,
         archive_id: i64,
     ) -> Result<Vec<SavedDatEvidenceRow>> {
-        self.saved_dat_evidence_status_where(catalogues, Some(archive_id))
+        self.saved_dat_evidence_status_where(catalogues, Some(archive_id), None)
     }
 
     fn saved_dat_evidence_status_where(
         &self,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
         archive_id: Option<i64>,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<SavedDatEvidenceRow>> {
         // One game is an indexed lookup. `WHERE ?1 IS NULL OR d.archive_id = ?1`
         // cannot use the index, so every game used to scan the whole table.
@@ -456,6 +491,11 @@ impl Database {
             .next()
             .map_err(|error| db_error("failed to read saved DAT evidence status", error))?
         {
+            if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(ArchiveFsError::Database(
+                    crate::dat::reaudit::PLANNING_STOPPED.into(),
+                ));
+            }
             let read = |error| db_error("failed to read saved DAT evidence status", error);
             let archive_id: i64 = row.get(0).map_err(read)?;
             let dat_source_id: String = row.get(1).map_err(read)?;
@@ -1301,7 +1341,7 @@ impl Database {
     /// against every catalogue in `set` and is listed in none, replacing the
     /// game's earlier record. A game is skipped (and not counted) when it is
     /// no longer at that path, or when any catalogue of the set now has a
-    /// saved result for it. Records of games in `matched` are removed: those
+    /// saved result for it other than [`UNLISTED_STATES`]. Records of games in `matched` are removed: those
     /// games now have a result. Sets no record names any more are removed.
     /// Returns the games whose record was written.
     pub fn record_catalogue_set_no_matches(
@@ -1344,8 +1384,11 @@ impl Database {
             for (source_id, _) in &set.catalogues {
                 has_result |= tx
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
-                         WHERE archive_id = ?1 AND dat_source_id = ?2)",
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
+                             WHERE archive_id = ?1 AND dat_source_id = ?2 \
+                             AND verification_state NOT IN {UNLISTED_STATES})"
+                        ),
                         params![archive_id, source_id],
                         |row| row.get::<_, bool>(0),
                     )

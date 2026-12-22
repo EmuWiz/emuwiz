@@ -697,10 +697,10 @@ pub(super) fn show_library_views_editor(
                                             .desired_width(destination_width)
                                     },
                                 );
-                                if ui.button("Browse...").clicked()
-                                    && let Some(path) = rfd::FileDialog::new()
+                                let pick_clicked = ui.button("Browse...").clicked();
+if let Some(path) = crate::ui::picker::Dialog::new()
                                         .set_title("Select Library View Destination Folder")
-                                        .pick_folder()
+                                        .pick_folder_if(ui.ctx(), pick_clicked)
                                 {
                                     dialog.destination_text = path.display().to_string();
                                     dialog.validation_message = None;

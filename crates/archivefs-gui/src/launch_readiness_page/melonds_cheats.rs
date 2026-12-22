@@ -399,11 +399,12 @@ pub(super) fn show_chooser(
         return;
     }
     let stem = rom_stem(rom).unwrap_or_default();
-    if ui.button(format!("Choose {stem}.mch…")).clicked()
-        && let Some(path) = rfd::FileDialog::new()
-            .add_filter("melonDS cheat file", &["mch"])
-            .set_directory(rom.parent().unwrap_or(Path::new("/")))
-            .pick_file()
+    let pick_clicked = ui.button(format!("Choose {stem}.mch…")).clicked();
+    if let Some(path) = crate::ui::picker::Dialog::new()
+        .of(rom)
+        .add_filter("melonDS cheat file", &["mch"])
+        .set_directory(rom.parent().unwrap_or(Path::new("/")))
+        .pick_file_if(ui.ctx(), pick_clicked)
     {
         match Choice::load(rom, &path) {
             Ok(choice) => {

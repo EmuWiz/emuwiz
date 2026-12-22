@@ -1086,8 +1086,8 @@ pub(crate) fn show_pages(
                     Some(CheatWorkflowAction::CopyGameHackingPageUrl) => {
                         app.copy_gamehacking_page_url();
                     }
-                    Some(CheatWorkflowAction::ImportBrowserSavedFile) => {
-                        app.import_browser_saved_file(context.clone());
+                    Some(CheatWorkflowAction::ImportBrowserSavedFile(path)) => {
+                        app.import_browser_saved_file(context.clone(), path);
                     }
                     Some(CheatWorkflowAction::ToggleBrowserImportPaste(open)) => {
                         if let Some(state) = app

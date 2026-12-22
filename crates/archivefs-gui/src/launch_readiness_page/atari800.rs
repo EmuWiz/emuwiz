@@ -530,8 +530,10 @@ fn show_rom_row(
                 .desired_width(280.0),
         )
         .on_hover_text(format!("Path of the {role} to use"));
-        if ui.button(format!("Browse for {role}…")).clicked()
-            && let Some(path) = rfd::FileDialog::new().pick_file()
+        let pick_clicked = ui.button(format!("Browse for {role}…")).clicked();
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .of(role)
+            .pick_file_if(ui.ctx(), pick_clicked)
         {
             *field = path.display().to_string();
         }

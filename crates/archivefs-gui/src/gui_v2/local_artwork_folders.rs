@@ -122,10 +122,10 @@ pub(super) fn show(ui: &mut egui::Ui, folders: &mut Vec<Folder>) -> bool {
     ui.heading("Local Artwork Folders");
     ui.label("Use existing ES-DE or LaunchBox artwork from a folder on this device. EmuWiz reads these folders; it never renames or rewrites their files.");
     ui.label("Matches use the providers' exact game and platform evidence. Filename-only LaunchBox title candidates are not auto-associated.");
-    if ui.button("Add local artwork folder…").clicked()
-        && let Some(path) = rfd::FileDialog::new()
-            .set_title("Select an ES-DE or LaunchBox artwork folder")
-            .pick_folder()
+    let pick_clicked = ui.button("Add local artwork folder…").clicked();
+    if let Some(path) = crate::ui::picker::Dialog::new()
+        .set_title("Select an ES-DE or LaunchBox artwork folder")
+        .pick_folder_if(ui.ctx(), pick_clicked)
     {
         let canonical = fs::canonicalize(&path).ok();
         if let Some(canonical) = canonical.filter(|p| p.is_dir()) {
@@ -162,8 +162,8 @@ pub(super) fn show(ui: &mut egui::Ui, folders: &mut Vec<Folder>) -> bool {
             if folder.layout == Layout::EsDe {
                 ui.label(folder.rom_root.as_ref().map(|root| format!("Separate ROM root: {}", root.display())).unwrap_or_else(|| "ROM root: detected ES-DE configuration / EmuWiz master root".into()));
                 ui.label("ROM paths are resolved by exact platform and full path. Choosing a separate root saves only this EmuWiz artwork setting; no ROMs or provider files are changed.");
-                if ui.small_button("Choose separate ROM root…").clicked()
-                    && let Some(picked) = rfd::FileDialog::new().set_title("Select the ES-DE ROM tree (containing system folders)").pick_folder()
+                let pick_clicked = ui.small_button("Choose separate ROM root…").clicked();
+if let Some(picked) = crate::ui::picker::Dialog::new().of(&folder.path).set_title("Select the ES-DE ROM tree (containing system folders)").pick_folder_if(ui.ctx(), pick_clicked)
                     && let Ok(root) = fs::canonicalize(picked)
                     && real_directory(&root)
                     && folder.rom_root.as_ref() != Some(&root)

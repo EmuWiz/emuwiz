@@ -821,20 +821,15 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         }
         ui.horizontal_wrapped(|ui| {
             let can_import = !view.background_busy && view.tosec_load_error.is_none();
-            if widgets::action_button(ui, "Import TOSEC pack (ZIP)…", widgets::ActionStyle::Secondary, can_import)
+            let clicked = widgets::action_button(ui, "Import TOSEC pack (ZIP)…", widgets::ActionStyle::Secondary, can_import)
                 .on_hover_text("Choose the TOSEC release ZIP you downloaded. EmuWiz unpacks only its DAT files and ticks the catalogues for the systems you own.")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose the TOSEC release pack ZIP")
-                    .add_filter("ZIP", &["zip"])
-                    .pick_file()
+                .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose the TOSEC release pack ZIP").add_filter("ZIP", &["zip"]).pick_file_if(ui.ctx(), clicked)
             {
                 action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
             }
-            if widgets::action_button(ui, "Import TOSEC pack (folder)…", widgets::ActionStyle::Secondary, can_import).clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Choose an extracted TOSEC release pack")
-                    .pick_folder()
+            let clicked = widgets::action_button(ui, "Import TOSEC pack (folder)…", widgets::ActionStyle::Secondary, can_import).clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new().set_title("Choose an extracted TOSEC release pack").pick_folder_if(ui.ctx(), clicked)
             {
                 action = Some(DatSourcesPageAction::ImportTosecPackOneStep { path });
             }
