@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use super::unfinished::UnfinishedCopy;
 use super::{TosecFriendlyCategory, TosecPackDat, TosecPackError, TosecSelectionKey};
 use crate::dat::tosec_system_projection::{PlatformForTosecSystem, platform_for_tosec_system};
 
@@ -791,6 +792,15 @@ pub fn extract_pack_zip(
     zip_path: &Path,
     destination_parent: &Path,
 ) -> Result<PathBuf, TosecPackError> {
+    unpack_pack_zip(zip_path, destination_parent).map(UnfinishedCopy::finish)
+}
+
+/// [`extract_pack_zip`] for an import that is not finished with it: the folder
+/// stays marked until the caller says that the pack is registered.
+pub fn unpack_pack_zip(
+    zip_path: &Path,
+    destination_parent: &Path,
+) -> Result<UnfinishedCopy, TosecPackError> {
     extract_pack_zip_capped(zip_path, destination_parent, MAX_TOTAL_BYTES)
 }
 
@@ -801,7 +811,7 @@ fn extract_pack_zip_capped(
     zip_path: &Path,
     destination_parent: &Path,
     max_total_bytes: u64,
-) -> Result<PathBuf, TosecPackError> {
+) -> Result<UnfinishedCopy, TosecPackError> {
     let unreadable = |detail: String| TosecPackError::Unreadable(detail);
     let stem = zip_path
         .file_stem()
@@ -840,7 +850,7 @@ fn extract_pack_zip_capped(
             archive.len()
         )));
     }
-    std::fs::create_dir_all(&target)
+    let copy = UnfinishedCopy::create(&target)
         .map_err(|e| unreadable(format!("{}: {e}", target.display())))?;
     let result = (|| -> Result<usize, String> {
         let mut total = 0_u64;
@@ -887,14 +897,14 @@ fn extract_pack_zip_capped(
     })();
     match result {
         Ok(0) => {
-            let _ = std::fs::remove_dir_all(&target);
+            copy.discard();
             Err(unreadable(
                 "This ZIP contains no DAT files. Choose the TOSEC release pack ZIP.".into(),
             ))
         }
-        Ok(_) => Ok(target),
+        Ok(_) => Ok(copy),
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&target);
+            copy.discard();
             Err(unreadable(format!("Could not unpack the pack: {error}")))
         }
     }

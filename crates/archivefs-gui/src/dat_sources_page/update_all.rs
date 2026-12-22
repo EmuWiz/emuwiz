@@ -34,6 +34,8 @@ pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
     pub(super) pack_undo_available: bool,
+    /// The download being imported by itself; noted as done when it is.
+    pub(super) importing_download: Option<String>,
     /// What imports and refreshes did to the person's choices, for Activity.
     pub(super) activity_notes: Vec<String>,
     pub(super) coverage: Vec<CoverageRow>,

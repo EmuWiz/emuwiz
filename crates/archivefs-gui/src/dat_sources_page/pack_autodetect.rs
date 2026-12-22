@@ -23,20 +23,19 @@ impl DatSourcesPageState {
         let Ok(state_path) = auto_catalogues::default_state_path() else {
             return;
         };
-        match AutoState::load(&state_path) {
-            Ok(state) if state.enabled => {}
-            _ => return,
-        }
-        let Some(home) = std::env::var_os("HOME") else {
-            return;
-        };
-        let folder = PathBuf::from(home).join("Downloads");
+        let enabled = AutoState::load(&state_path).is_ok_and(|state| state.enabled);
+        let folder = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Downloads"));
+        let packs_path = self.tosec_packs_path.clone();
         let database_path = self.database_path.clone();
         let registry_path = self.config_path.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("catalogue-pack-detect".to_string())
             .spawn(move || {
+                tosec_job::clear_interrupted_imports(&packs_path);
+                let Some(folder) = folder.filter(|_| enabled) else {
+                    return;
+                };
                 let packs = detect_packs(&folder);
                 let reconciled =
                     reconcile_catalogues(&state_path, &registry_path, database_path.as_deref());
@@ -200,6 +199,13 @@ impl DatSourcesPageState {
                         pack.dat_count
                     ));
                     self.start_pack_import(pack.path.clone());
+                    acted = true;
+                    // Noted as seen when the import has finished, so that one
+                    // that was interrupted starts again.
+                    if self.tosec_job.is_some() {
+                        self.update_all.importing_download = Some(key);
+                    }
+                    continue;
                 }
                 DetectedPackKind::NoIntro if !did_no_intro => {
                     did_no_intro = true;
@@ -216,17 +222,31 @@ impl DatSourcesPageState {
             seen_now.push(key);
             acted = true;
         }
-        if acted
-            && let Err(error) = AutoState::update(&state_path, |fresh| {
-                fresh.packs_seen.extend(seen_now);
+        self.remember_downloads(seen_now);
+        acted
+    }
+
+    /// The import of a download found by itself has finished.
+    pub(super) fn remember_imported_download(&mut self) {
+        let done = self.update_all.importing_download.take();
+        self.remember_downloads(done.into_iter().collect());
+    }
+
+    fn remember_downloads(&mut self, keys: Vec<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        let saved = auto_catalogues::default_state_path().and_then(|path| {
+            AutoState::update(&path, |fresh| {
+                fresh.packs_seen.extend(keys);
                 fresh.packs_seen.dedup();
                 let excess = fresh.packs_seen.len().saturating_sub(200);
                 fresh.packs_seen.drain(..excess);
             })
-        {
+        });
+        if let Err(error) = saved {
             self.tosec_action_error = Some(error.to_string());
         }
-        acted
     }
 }
 

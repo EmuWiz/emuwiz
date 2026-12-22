@@ -2609,6 +2609,7 @@ pub fn undo_pack_update(
 
 pub mod background;
 pub mod suggest;
+pub mod unfinished;
 
 #[cfg(test)]
 mod tests;

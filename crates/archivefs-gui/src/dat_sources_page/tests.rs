@@ -33,6 +33,7 @@ use archivefs_core::safe_read::TrustedRoots;
 use super::*;
 
 mod cue_bin_order;
+mod interrupted_import;
 mod multidisc_order;
 mod save_results;
 mod tosec_bulk;

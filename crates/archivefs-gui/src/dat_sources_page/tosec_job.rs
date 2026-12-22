@@ -11,7 +11,7 @@ use archivefs_core::source_availability::{Bounded, StorageWatch};
 
 /// What a finished unpack + inventory hands back to the window thread.
 pub(super) struct Prepared {
-    extracted: Option<PathBuf>,
+    extracted: Option<tosec::unfinished::UnfinishedCopy>,
     pub(super) inventory: tosec::TosecPackInventory,
     /// Packs whose own folder is no longer there: the same release imported
     /// again takes their place.
@@ -68,8 +68,21 @@ pub(super) struct RunningTosecJob {
     messages: Receiver<TosecJobResult>,
 }
 
+/// Clears what an import that was interrupted (EmuWiz was closed) left behind.
+/// Nothing is cleared when the saved packs cannot be read.
+pub(super) fn clear_interrupted_imports(packs_path: &Path) {
+    let Ok(parent) = archivefs_core::app_dirs::data_path("tosec_pack_zips") else {
+        return;
+    };
+    let Ok(packs) = archivefs_core::dat::tosec_release_pack::load_tosec_packs(packs_path) else {
+        return;
+    };
+    let registered: Vec<PathBuf> = packs.into_iter().map(|pack| pack.root_path).collect();
+    let _ = tosec::unfinished::clear_unfinished(&parent, &registered);
+}
+
 /// Unpacks (for a ZIP), lists and checks a pack. Removes what it unpacked
-/// when it fails, so a retry is not refused as "already imported".
+/// when nothing is imported; what an interruption leaves is marked.
 pub(super) fn prepare_pack(
     source: PathBuf,
     unpack_into: Option<PathBuf>,
@@ -79,26 +92,26 @@ pub(super) fn prepare_pack(
     cancel: &Arc<AtomicBool>,
 ) -> TosecJobResult {
     let (root, extracted) = match unpack_into {
-        Some(parent) => match tosec::suggest::extract_pack_zip(&source, &parent) {
-            Ok(root) => (root.clone(), Some(root)),
+        Some(parent) => match tosec::suggest::unpack_pack_zip(&source, &parent) {
+            Ok(copy) => (copy.folder().to_path_buf(), Some(copy)),
             Err(error) => return TosecJobResult::Prepared(Err(error.to_string())),
         },
         None => (source, None),
     };
     // Ends without importing: only the folder this import unpacked goes.
-    let end = |result: TosecJobResult| {
-        if let Some(folder) = &extracted {
-            let _ = std::fs::remove_dir_all(folder);
+    let end = |extracted: Option<tosec::unfinished::UnfinishedCopy>, result: TosecJobResult| {
+        if let Some(copy) = extracted {
+            copy.discard();
         }
         result
     };
     let cancelled = || cancel.load(Ordering::Relaxed);
     if cancelled() {
-        return end(TosecJobResult::Cancelled);
+        return end(extracted, TosecJobResult::Cancelled);
     }
     let inventory = match tosec::inventory_release_pack(&root) {
         Ok(inventory) => inventory,
-        Err(error) => return end(TosecJobResult::Prepared(Err(error.to_string()))),
+        Err(error) => return end(extracted, TosecJobResult::Prepared(Err(error.to_string()))),
     };
     // Before anything about the library is read: the same pack again needs none
     // of it, and is answered from the contents just listed.
@@ -119,18 +132,21 @@ pub(super) fn prepare_pack(
                 && tosec::suggest::same_catalogues(&inventory.dats, &pack.dats)
         })
     {
-        return end(TosecJobResult::AlreadyHave {
-            catalogues: have.dats.len(),
-            imported_unix_seconds: have.imported_unix_seconds,
-        });
+        return end(
+            extracted,
+            TosecJobResult::AlreadyHave {
+                catalogues: have.dats.len(),
+                imported_unix_seconds: have.imported_unix_seconds,
+            },
+        );
     }
     if cancelled() {
-        return end(TosecJobResult::Cancelled);
+        return end(extracted, TosecJobResult::Cancelled);
     }
     let owned = super::update_all::owned_platforms(database_path.as_deref());
     let owned_formats = super::update_all::owned_formats(database_path.as_deref(), &owned, cancel);
     if cancelled() {
-        return end(TosecJobResult::Cancelled);
+        return end(extracted, TosecJobResult::Cancelled);
     }
     TosecJobResult::Prepared(Ok(Prepared {
         extracted,
@@ -197,12 +213,16 @@ impl DatSourcesPageState {
         };
         let database_path = self.database_path.clone();
         let installed = self.tosec_packs.to_vec();
+        let packs_path = self.tosec_packs_path.clone();
         let (sender, messages) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let asked = Arc::clone(&cancel);
         let spawned = std::thread::Builder::new()
             .name("tosec-pack-import".to_string())
             .spawn(move || {
+                if parent.is_some() {
+                    clear_interrupted_imports(&packs_path);
+                }
                 let _ = sender.send(prepare_pack(
                     source,
                     parent,
@@ -542,6 +562,7 @@ impl DatSourcesPageState {
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.tosec_job = None;
+                self.update_all.importing_download = None;
                 self.tosec_action_error =
                     Some("The catalogue import stopped before it finished.".to_string());
                 return true;
@@ -566,17 +587,37 @@ impl DatSourcesPageState {
                 catalogues,
                 imported_unix_seconds,
             } => {
+                self.remember_imported_download();
                 let notice = already_have_text(catalogues, imported_unix_seconds);
                 self.update_all.pack_notice = Some(notice.clone());
                 self.update_all.activity_notes.push(notice);
             }
             TosecJobResult::Cancelled => {
+                // The person's own answer: not started again by itself.
+                self.remember_imported_download();
                 self.update_all.pack_notice =
                     Some("Import cancelled. Your catalogues are unchanged.".to_string());
             }
-            TosecJobResult::Prepared(Err(error)) => self.tosec_action_error = Some(error),
+            TosecJobResult::Prepared(Err(error)) => {
+                self.update_all.importing_download = None;
+                self.tosec_action_error = Some(error);
+            }
             TosecJobResult::Prepared(Ok(prepared)) => {
-                match self.register_inventory(prepared.inventory, &prepared.gone) {
+                let registered = self.register_inventory(prepared.inventory, &prepared.gone);
+                if let Some(copy) = prepared.extracted {
+                    // From here on the folder belongs to the registered pack.
+                    if registered.is_some() {
+                        copy.finish();
+                    } else {
+                        copy.discard();
+                    }
+                }
+                if registered.is_some() || self.tosec_action_error.is_none() {
+                    self.remember_imported_download();
+                } else {
+                    self.update_all.importing_download = None;
+                }
+                match registered {
                     Some(registered) if prepared.one_step => self.finish_pack_import(
                         registered,
                         prepared.owned,
@@ -589,11 +630,7 @@ impl DatSourcesPageState {
                             self.update_all.activity_notes.push(note);
                         }
                     }
-                    None => {
-                        if let Some(folder) = prepared.extracted {
-                            let _ = std::fs::remove_dir_all(folder);
-                        }
-                    }
+                    None => {}
                 }
             }
             TosecJobResult::Staged {
