@@ -315,7 +315,10 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Reads the regular file at `path` without following a link, bounded.
 /// Returns its content and its identity (device, inode, size, mtime).
-fn read_original(path: &Path) -> Result<(Vec<u8>, (u64, u64, u64, i64, i64)), CopyStopped> {
+/// Which file was read, as (device, inode, size, mtime seconds, mtime ns).
+type FileIdentity = (u64, u64, u64, i64, i64);
+
+fn read_original(path: &Path) -> Result<(Vec<u8>, FileIdentity), CopyStopped> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
