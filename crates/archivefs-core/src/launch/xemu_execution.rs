@@ -793,13 +793,25 @@ pub struct XemuInstall {
 
 /// Every xemu that could be started from `roots`, each with its own drive,
 /// the one in use (`in_use`, a profile id) first. Reads settings files only.
+///
+/// Every copy is listed whatever is chosen in Emulator Setup, so the saves
+/// on a copy Play does not use are still shown; a copy is listed with the
+/// program Play starts it with when it is the chosen one.
 pub fn xemu_installs(roots: &XemuProfileDiscoveryRoots, in_use: Option<&str>) -> Vec<XemuInstall> {
-    let discovered = discover_xemu_profiles(roots);
+    use crate::emulator_install_choice::without_choice;
+    use crate::patch_manager::resolve_xemu_native_launch_binding;
+    let chosen = discover_xemu_profiles(roots);
+    let discovered = without_choice(|| discover_xemu_profiles(roots));
     let mut installs: Vec<XemuInstall> = discovered
         .profiles
         .iter()
         .filter_map(|profile| {
-            let binding = crate::patch_manager::resolve_xemu_native_launch_binding(profile).ok()?;
+            let binding = chosen
+                .profiles
+                .iter()
+                .find(|own| own.profile_id == profile.profile_id)
+                .and_then(|own| resolve_xemu_native_launch_binding(own).ok())
+                .or_else(|| without_choice(|| resolve_xemu_native_launch_binding(profile).ok()))?;
             let files = crate::patch_manager::inspect_xemu_game(
                 profile,
                 &crate::patch_manager::XemuGameRequest::default(),

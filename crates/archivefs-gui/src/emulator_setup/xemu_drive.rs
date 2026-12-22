@@ -91,12 +91,38 @@ impl EmulatorReadinessState {
             .map(|choice| (choice.program, choice.drive))
     }
 
+    /// The drive Play used before the choice now being made: read with the
+    /// program setting as it still is, whatever the new choice keeps.
+    fn read_drive_before_choice(&self) -> Option<PathBuf> {
+        let roots = super::readiness_input::xemu_roots_for_program(
+            self.chosen_xemu().as_deref(),
+            Vec::new(),
+        )?;
+        let remembered = self
+            .remembered_emulator_profiles
+            .iter()
+            .find(|profile| profile.adapter == "xemu")
+            .map(|profile| profile.profile_id.as_str());
+        archivefs_core::emulator_install_choice::without_choice(|| {
+            archivefs_core::launch::xemu_choice(&roots, remembered)
+        })
+        .ok()
+        .and_then(|choice| choice.drive)
+    }
+
+    /// After xemu's installation choice changed: which xemu Play uses and
+    /// every other copy are read again when next shown.
+    pub(crate) fn forget_xemu_drive_reads(&mut self) {
+        self.xemu_drive.now = None;
+        self.xemu_drive.others.clear();
+    }
+
     /// Saves a program chosen in Emulator Setup. For xemu the earlier
     /// remembered setup is forgotten, or it would silently win over this
     /// choice, and the effect on the save location is noted.
     pub(crate) fn choose_program(&mut self, emulator: OverridableEmulator, path: Option<PathBuf>) {
         let xemu = emulator == OverridableEmulator::Xemu;
-        let before = xemu.then(|| self.read_xemu().ok().and_then(|(_, drive)| drive));
+        let before = xemu.then(|| self.read_drive_before_choice());
         self.emulator_setup_overrides.set_executable(emulator, path);
         let Some(before) = before else { return };
         #[cfg(not(test))]
@@ -189,5 +215,33 @@ mod tests {
         );
         assert!(said.contains("Nothing was copied or moved"));
         assert!(what_changed(Some(a), Some(a)).contains("stay where they were"));
+    }
+
+    /// Switching xemu's copy in Emulator Setup makes the page look again at
+    /// which xemu Play uses and at every other copy; another emulator's
+    /// change leaves what was read alone.
+    #[test]
+    fn a_new_xemu_choice_makes_every_xemu_read_happen_again() {
+        let read = |state: &mut EmulatorReadinessState| {
+            state.xemu_drive.now = Some(Err("old answer".into()));
+            state.xemu_drive.others = vec![archivefs_core::launch::XemuInstall {
+                profile_id: "xemu:/old".into(),
+                program: "/old/xemu".into(),
+                flatpak: false,
+                drive: None,
+                eeprom: None,
+            }];
+        };
+        let mut state = EmulatorReadinessState::default();
+        read(&mut state);
+        state.installation_choice_changed("PCSX2");
+        assert!(state.xemu_drive.now.is_some());
+        assert_eq!(state.xemu_drive.others.len(), 1);
+        for id in ["xemu", "Xemu"] {
+            read(&mut state);
+            state.installation_choice_changed(id);
+            assert!(state.xemu_drive.now.is_none(), "{id}");
+            assert!(state.xemu_drive.others.is_empty(), "{id}");
+        }
     }
 }

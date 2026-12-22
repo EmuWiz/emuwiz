@@ -2311,14 +2311,14 @@ pub(crate) fn managed_redump_bios_evidence(
 /// does not have one - launch readiness there is byte-for-byte unchanged.
 /// The id the shared installation choice is saved under for an emulator
 /// whose program setting Browse and Clear change (the saved file keys it in
-/// lower case, as its adapter id). xemu is left out: its choice handling is
-/// on hold, so Browse and Clear change only its program setting, as before.
+/// lower case, as its adapter id). xemu too: Play follows its saved choice,
+/// so Browse must choose the program it names there as well.
 fn program_choice_id(
     emulator: crate::emulator_setup_overrides::OverridableEmulator,
 ) -> Option<&'static str> {
-    (emulator != crate::emulator_setup_overrides::OverridableEmulator::Xemu
-        && emulator.supports_executable_override())
-    .then_some(emulator.adapter_id())
+    emulator
+        .supports_executable_override()
+        .then_some(emulator.adapter_id())
 }
 
 pub(crate) fn managed_appimage_explicit_executables(

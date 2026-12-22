@@ -302,7 +302,7 @@ pub fn listed_programs<T: Copy>(
 /// test checks that each finder named here really asks with its id.
 pub const PROGRAM_CHOICE_EMULATORS: &[&str] = &[
     "Amiberry", "Azahar", "DeSmuME", "FS-UAE", "Flycast", "Hatari", "Mesen", "mGBA", "openMSX",
-    "RMG", "SameBoy", "shadPS4", "Snes9x", "Stella", "VICE", "Vita3K",
+    "RMG", "SameBoy", "shadPS4", "Snes9x", "Stella", "VICE", "Vita3K", "xemu",
 ];
 
 /// How far EmuWiz can start one emulator's Flatpak yet.
@@ -1231,6 +1231,7 @@ mod tests {
             ("Stella", include_str!("patch_manager/stella_local.rs")),
             ("VICE", include_str!("patch_manager/vice_local.rs")),
             ("Vita3K", include_str!("patch_manager/vita3k_local.rs")),
+            ("xemu", include_str!("patch_manager/xemu_local.rs")),
         ];
         let ids: Vec<&str> = finders.iter().map(|&(id, _)| id).collect();
         assert_eq!(ids, PROGRAM_CHOICE_EMULATORS);

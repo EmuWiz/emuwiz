@@ -194,6 +194,9 @@ impl EmulatorReadinessState {
         self.pcsx2_status = pcsx2_page::Pcsx2StatusState::Idle;
         self.rpcs3_status_generation += 1;
         self.rpcs3_status = rpcs3_page::Rpcs3State::Idle;
+        if emulator_id.eq_ignore_ascii_case("xemu") {
+            self.forget_xemu_drive_reads();
+        }
     }
 
     pub(crate) fn new() -> Self {

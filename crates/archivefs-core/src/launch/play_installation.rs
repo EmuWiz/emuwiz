@@ -387,6 +387,33 @@ pub fn xemu_play_uses(
     }
 }
 
+/// The xemu settings folder Play starts when a copy is chosen in Emulator
+/// Setup: exactly that copy (its settings, drive and EEPROM), for a page or
+/// session that must use the same xemu as Play. `None` when nothing is
+/// chosen (the caller's own rule applies); `Err` with the reason, in the
+/// cards' words, when the chosen copy cannot be started. Never another
+/// copy. Reads settings files only; call from a worker.
+#[must_use]
+pub fn xemu_chosen_copy(
+    roots: &XemuProfileDiscoveryRoots,
+) -> Option<Result<crate::patch_manager::XemuProfile, String>> {
+    if emulator_install_choice::get("xemu").is_none()
+        && emulator_install_choice::choices_unreadable().is_none()
+    {
+        return None;
+    }
+    let mut bound: Vec<_> = discover_xemu_profiles(roots)
+        .profiles
+        .into_iter()
+        .filter(|profile| resolve_xemu_native_launch_binding(profile).is_ok())
+        .collect();
+    Some(match (bound.pop(), bound.is_empty()) {
+        (Some(one), true) => Ok(one),
+        (Some(_), false) => Err("more than one xemu matches the copy you chose".into()),
+        (None, _) => Err(why_nothing_starts("xemu")),
+    })
+}
+
 pub(crate) fn pcsx2_play_uses(roots: &Pcsx2ProfileDiscoveryRoots) -> PlayInstallation {
     let Ok(discovery) = discover_pcsx2_profiles(roots) else {
         return gone("pcsx2", "PCSX2's settings could not be read");
