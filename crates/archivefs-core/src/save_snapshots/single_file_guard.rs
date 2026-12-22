@@ -193,6 +193,10 @@ impl<'a> Window<'a> {
     /// now at the path and scan under it (or scan strictly where no lease can
     /// be had). Anything but a proved `Closed` is reported to the person.
     fn closed_after_write(&self) -> bool {
+        // The ordinary patience, whatever the window was opened with: only
+        // the restore and the undos below come here, and they run on a
+        // worker. `HeldClosure`, which the window's own thread uses, does
+        // not offer this check.
         match CardWriteLease::acquire(self.target, None) {
             CardLeaseAttempt::Held(lease) => {
                 self.observer

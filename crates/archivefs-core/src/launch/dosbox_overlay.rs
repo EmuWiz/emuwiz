@@ -776,7 +776,9 @@ impl GameOverlay {
                 }
             }
         }
-        // The DOS panel asks this on the window's own thread.
+        // The DOS panel asks this on the window's own thread. Up to
+        // MAX_LEASED_FILES files, but the first one that stays open ends it,
+        // so that costs about 100 ms, not 100 ms for each file.
         let patience = LeasePatience::brief();
         let mut leases = Vec::with_capacity(files.len());
         for file in &files {
