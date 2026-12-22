@@ -371,7 +371,8 @@ pub fn unsettled_text(raw: &str, ext: &str) -> String {
 }
 
 /// The two unsettled reasons a person can settle by choosing between entries.
-pub const REASON_DIFFERENT_NAMES: &str = "the catalogues give it different names and none ranks first";
+pub const REASON_DIFFERENT_NAMES: &str =
+    "the catalogues give it different names and none ranks first";
 pub const REASON_LISTED_TWICE: &str = "the catalogue lists it more than once";
 
 pub fn plain_unsettled_reason(raw: &str) -> String {
