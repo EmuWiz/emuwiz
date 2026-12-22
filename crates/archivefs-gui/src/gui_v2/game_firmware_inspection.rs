@@ -41,7 +41,12 @@ fn sample(r: &Request) -> std::result::Result<(GameFirmwareReadiness, Vec<PathBu
                 paths.extend(names);
             }
             (
-                adapters::pcsx2(&r.context, &r.candidate, profile, &inspected.bios_selection),
+                adapters::pcsx2_selected(
+                    &r.context,
+                    &r.candidate,
+                    profile,
+                    &inspected.bios_selection,
+                ),
                 inspected.inspection.global_config.readable,
             )
         }
