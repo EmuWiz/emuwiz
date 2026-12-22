@@ -1921,7 +1921,10 @@ fn within<T: Send + 'static>(
 ) -> Option<T> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let _ = sender.send(work());
+        // A background worker like the one that starts the launch: anything on
+        // this path that asks the storage gate gets a bounded answer, never the
+        // window thread's "not known yet".
+        let _ = sender.send(crate::storage_gate::waiting(work));
     });
     receiver.recv_timeout(limit).ok()
 }
