@@ -325,3 +325,68 @@ fn a_non_no_intro_catalogue_is_parsed_once_per_unchanged_file() {
         1
     );
 }
+
+fn pack_entry(id: &str, name: &str) -> DatSourceEntry {
+    DatSourceEntry::new(
+        id.to_string(),
+        name.to_string(),
+        std::path::PathBuf::from(format!("/pack/{id}.dat")),
+        DatSourceKind::File,
+    )
+}
+
+#[test]
+fn a_new_pack_keeps_what_the_person_decided_about_each_catalogue() {
+    use super::carry_over_pack_choices;
+    use crate::dat::sources::PlatformProvenance;
+    let mut chosen = pack_entry("7", "No-Intro: Nintendo - Game Boy Advance (Video)");
+    chosen.set_platform_by_person(Some("Game Boy Advance".into()));
+    let mut cleared = pack_entry("8", "No-Intro: Nintendo - Game Boy Color");
+    cleared.set_platform_by_person(Some("Game Boy Color".into()));
+    cleared.set_platform_by_person(None);
+    let mut off = pack_entry("9", "No-Intro: Sega - Game Gear");
+    off.enabled = false;
+    let mut left_off = pack_entry("10", "No-Intro: Sega - 32X");
+    left_off.enabled = false;
+    let mut recognised = pack_entry("11", "No-Intro: Atari - Lynx");
+    recognised.platform = Some("Lynx".into());
+    recognised.platform_recognised_from = Some("Atari - Lynx".into());
+    let replaced = [chosen, cleared, off, left_off, recognised];
+    let automatic = ["10".to_string()].into();
+    // The new pack holds them at other places, one with a release label now.
+    let carried = |name: &str| {
+        let mut entry = pack_entry("300", name);
+        carry_over_pack_choices(&mut entry, &replaced, &automatic);
+        entry
+    };
+    let video =
+        carried("No-Intro: Nintendo - Game Boy Advance (Video) \u{b7} release 20261201-000000");
+    assert_eq!(video.platform.as_deref(), Some("Game Boy Advance"));
+    assert_eq!(
+        video.platform_provenance(),
+        PlatformProvenance::ChosenByPerson
+    );
+    let gbc = carried("No-Intro: Nintendo - Game Boy Color");
+    assert!(gbc.platform.is_none() && gbc.automatic_system_declined);
+    assert!(!carried("No-Intro: Sega - Game Gear").enabled);
+    assert!(
+        carried("No-Intro: Sega - 32X").enabled,
+        "EmuWiz's own choice"
+    );
+    assert_eq!(carried("No-Intro: Atari - Lynx").platform, None);
+    let other = carried("No-Intro: Nintendo - Game Boy Advance");
+    assert!(other.platform.is_none() && other.enabled && !other.automatic_system_declined);
+}
+
+#[test]
+fn two_old_catalogues_that_were_set_differently_decide_nothing() {
+    use super::carry_over_pack_choices;
+    let name = "No-Intro: Nintendo - Game Boy Advance";
+    let mut chosen = pack_entry("1", name);
+    chosen.set_platform_by_person(Some("Game Boy Advance".into()));
+    let mut off = pack_entry("2", name);
+    off.enabled = false;
+    let mut entry = pack_entry("300", name);
+    carry_over_pack_choices(&mut entry, &[chosen, off], &Default::default());
+    assert!(entry.platform.is_none() && entry.enabled);
+}

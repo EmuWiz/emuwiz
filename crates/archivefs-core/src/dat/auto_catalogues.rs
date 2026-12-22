@@ -22,6 +22,7 @@ use crate::dat::libretro_source::{self as libretro, LibretroFolder, LibretroSyst
 use crate::dat::tosec_release_pack::suggest::catalogue_coverage;
 use crate::identity_source::managed_snapshot::ManagedSourceTransport;
 use crate::identity_source::net_policy::HostResolver;
+use crate::zip_open::{NameReader, ZipNames};
 use crate::{ArchiveFsError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -197,50 +198,55 @@ pub fn eligible_lists(owned_platforms: &BTreeSet<String>) -> Vec<(LibretroSystem
         .collect()
 }
 
+/// The time all the ZIPs sampled for one question together may take.
+pub const FORMATS_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The file formats of the person's present files of `platform`: their own
 /// extensions, and for a zip the formats of its members (a bounded sample of
-/// zips, directory only; no member is read).
-pub fn owned_formats(db: &crate::Database, platform: &str) -> BTreeSet<String> {
+/// zips, directory only; no member is read). `zips` limits what that may cost.
+/// Empty when it is not known: no zip of the sample answered, so what the
+/// loose files are says too little.
+pub fn owned_formats(db: &crate::Database, platform: &str, zips: &NameReader) -> BTreeSet<String> {
     let files = db.library_files_of_platform(platform).unwrap_or_default();
-    let mut formats = BTreeSet::new();
-    let mut zips = Vec::new();
-    for (name, path) in &files {
-        let Some(ext) = Path::new(name)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        else {
-            continue;
-        };
-        if ext == "zip" {
-            zips.push(path);
-        } else {
-            formats.insert(ext);
-        }
-    }
-    if !zips.is_empty() {
-        let step = zips.len().div_ceil(ZIP_SAMPLE).max(1);
-        for path in zips.into_iter().step_by(step).take(ZIP_SAMPLE) {
-            if let Some(members) = zip_member_formats(path) {
-                formats.extend(members);
-            }
-        }
-    }
-    formats
+    formats_of(&files, |path| zips.names(path))
 }
 
-fn zip_member_formats(path: &Path) -> Option<BTreeSet<String>> {
-    let file = std::fs::File::open(path).ok()?;
-    let zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
-    Some(
-        zip.file_names()
-            .filter_map(|name| name.ok())
-            .filter_map(|name| {
-                Path::new(&*name)
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            })
-            .collect(),
-    )
+fn formats_of(
+    files: &[(String, PathBuf)],
+    mut names_in: impl FnMut(&Path) -> ZipNames,
+) -> BTreeSet<String> {
+    let extension = |name: &str| {
+        Path::new(name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    };
+    let mut formats = BTreeSet::new();
+    let mut zips = Vec::new();
+    for (name, path) in files {
+        match extension(name) {
+            Some(ext) if ext == "zip" => zips.push(path),
+            Some(ext) => {
+                formats.insert(ext);
+            }
+            None => {}
+        }
+    }
+    let step = zips.len().div_ceil(ZIP_SAMPLE).max(1);
+    let (mut answered, mut unanswered) = (false, false);
+    for path in zips.into_iter().step_by(step).take(ZIP_SAMPLE) {
+        match names_in(path) {
+            ZipNames::Listed(names) => {
+                answered = true;
+                formats.extend(names.iter().filter_map(|name| extension(name)));
+            }
+            ZipNames::NoDirectory => {}
+            ZipNames::NotAnswered => unanswered = true,
+        }
+    }
+    if unanswered && !answered {
+        return BTreeSet::new();
+    }
+    formats
 }
 
 /// What one run did.

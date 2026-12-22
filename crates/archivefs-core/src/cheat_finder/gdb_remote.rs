@@ -15,6 +15,8 @@ use archivefs_memscan::BackendError;
 
 /// How many times a packet is sent again after the stub answers `-`.
 const RESENDS: usize = 3;
+/// The most bytes taken from the stream at once.
+const RECEIVE: usize = 64 * 1024;
 /// The most bytes read while waiting for one reply, however it is framed.
 const MAX_REPLY: usize = 4 * 1024 * 1024;
 /// Packet size assumed until the stub states its own.
@@ -22,11 +24,34 @@ const DEFAULT_PACKET: usize = 1024;
 /// The largest packet size believed from a stub.
 const MAX_PACKET: usize = 1024 * 1024;
 
+/// What is known of the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Stopped,
+    /// Resumed through this connection and not reported stopped since:
+    /// nothing but an interrupt may be sent (RPCS3 throws anything else away).
+    Running,
+    /// A stop was asked for and not confirmed. It may be running or not.
+    Unknown,
+}
+
 /// A connection to a GDB stub over `S`.
 pub struct GdbRemote<S> {
     stream: S,
     packet_size: usize,
     acks: bool,
+    /// Whether the machine runs. After an interrupt whose reply did not
+    /// come cleanly it is not known, and is never taken for stopped.
+    run: Run,
+    /// A request was lost, late or garbled: a reply that arrives later could
+    /// be taken for the answer to the next request, so nothing is asked on
+    /// this connection again. Only a resume (which asks nothing) is still
+    /// sent, so the game is never left frozen.
+    out_of_step: bool,
+    /// Bytes received and not yet used: a reply is read in blocks, not one
+    /// system call per byte.
+    received: Vec<u8>,
+    used: usize,
 }
 
 impl<S: Read + Write> GdbRemote<S> {
@@ -37,6 +62,10 @@ impl<S: Read + Write> GdbRemote<S> {
             stream,
             packet_size: DEFAULT_PACKET,
             acks: true,
+            run: Run::Stopped,
+            out_of_step: false,
+            received: Vec::new(),
+            used: 0,
         };
         gdb.stream.write_all(b"+").map_err(transport)?;
         let reply = gdb.exchange(b"qSupported")?;
@@ -51,6 +80,12 @@ impl<S: Read + Write> GdbRemote<S> {
     /// The packet size in use (the stub's own, within limits).
     pub fn packet_size(&self) -> usize {
         self.packet_size
+    }
+
+    /// Asks for `bytes` of memory per packet from now on, for a stub
+    /// measured to answer more than it states (RPCS3).
+    pub fn set_read_size(&mut self, bytes: usize) {
+        self.packet_size = bytes.saturating_mul(2).saturating_add(16).min(MAX_PACKET);
     }
 
     /// Why the machine is stopped (`?`). Connecting stops it; this is the
@@ -73,6 +108,93 @@ impl<S: Read + Write> GdbRemote<S> {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream(&self) -> &S {
+        &self.stream
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
+    /// Whether the machine may be running: it was resumed and no stop has
+    /// been confirmed since (a stop that was not confirmed counts as running).
+    pub fn is_running(&self) -> bool {
+        self.run != Run::Stopped
+    }
+
+    /// Whether nothing more may be asked on this connection (see
+    /// `out_of_step`): the session must end.
+    pub fn is_out_of_step(&self) -> bool {
+        self.out_of_step
+    }
+
+    /// Lets the machine run (`vCont;c`). The stub answers only when it next
+    /// stops, so this waits for no reply. Measured on RPCS3, which does not
+    /// implement the older `c`. Never close the connection while running:
+    /// RPCS3 then accepts no usable connection again. From an unknown state
+    /// the resume is really sent: a machine that is already running throws it
+    /// away, one that was stopped is freed.
+    pub fn resume(&mut self) -> Result<(), BackendError> {
+        if self.run == Run::Running {
+            return Ok(());
+        }
+        // A failed send leaves it unknown: it may or may not have arrived.
+        if self.run == Run::Stopped {
+            self.run = Run::Unknown;
+        }
+        self.send(b"vCont;c")?;
+        self.run = Run::Running;
+        Ok(())
+    }
+
+    /// Stops a running machine (the single byte `0x03`) and waits for the
+    /// stop reply. If the reply is late, garbled or not a stop, the state is
+    /// unknown, the connection is out of step and an error is returned; the
+    /// caller must still [`resume`](Self::resume) and then end the session.
+    pub fn interrupt(&mut self) -> Result<(), BackendError> {
+        match self.run {
+            Run::Stopped => return Ok(()),
+            // Make sure it runs, so that the interrupt has something to stop.
+            Run::Unknown if !self.out_of_step => self.resume()?,
+            Run::Unknown => {
+                return Err(BackendError::Protocol(
+                    "the connection is out of step; the machine cannot be stopped safely".into(),
+                ));
+            }
+            Run::Running => {}
+        }
+        if self.out_of_step {
+            return Err(BackendError::Protocol(
+                "the connection is out of step; the machine cannot be stopped safely".into(),
+            ));
+        }
+        self.run = Run::Unknown;
+        let outcome = (|| {
+            self.stream.write_all(&[0x03]).map_err(transport)?;
+            self.stream.flush().map_err(transport)?;
+            self.reply()
+        })();
+        match outcome {
+            Ok(reply) if matches!(reply.first(), Some(b'S' | b'T')) => {
+                self.run = Run::Stopped;
+                Ok(())
+            }
+            Ok(reply) => {
+                self.out_of_step = true;
+                Err(BackendError::Protocol(format!(
+                    "the machine did not report a stop: {:?}",
+                    String::from_utf8_lossy(&reply[..reply.len().min(32)])
+                )))
+            }
+            Err(e) => {
+                self.out_of_step = true;
+                Err(e)
+            }
+        }
     }
 
     /// Reads exactly `len` bytes at `addr`, in as many packets as it takes.
@@ -132,6 +254,27 @@ impl<S: Read + Write> GdbRemote<S> {
 
     /// Sends one packet and returns the body of its reply.
     fn exchange(&mut self, body: &[u8]) -> Result<Vec<u8>, BackendError> {
+        if self.out_of_step {
+            return Err(BackendError::Protocol(
+                "the connection is out of step after an unanswered request; nothing more is asked"
+                    .into(),
+            ));
+        }
+        if self.run != Run::Stopped {
+            return Err(BackendError::Refused(
+                "the machine is running; it must be stopped first".into(),
+            ));
+        }
+        let reply = self.send(body).and_then(|()| self.reply());
+        if reply.is_err() {
+            // A reply that comes later would answer the next request.
+            self.out_of_step = true;
+        }
+        reply
+    }
+
+    /// Sends one packet until the stub acknowledges it.
+    fn send(&mut self, body: &[u8]) -> Result<(), BackendError> {
         let mut packet = Vec::with_capacity(body.len() + 4);
         packet.push(b'$');
         packet.extend_from_slice(body);
@@ -146,7 +289,7 @@ impl<S: Read + Write> GdbRemote<S> {
                     _ => continue,
                 }
             }
-            return self.reply();
+            return Ok(());
         }
         Err(BackendError::Protocol(
             "the stub kept refusing the packet".into(),
@@ -202,15 +345,22 @@ impl<S: Read + Write> GdbRemote<S> {
     }
 
     fn byte(&mut self) -> Result<u8, BackendError> {
-        let mut one = [0u8; 1];
-        match self.stream.read(&mut one) {
-            Ok(0) => Err(BackendError::NotRunning),
-            Ok(_) => Ok(one[0]),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                Err(BackendError::Timeout)
-            }
-            Err(e) => Err(transport(e)),
+        if self.used >= self.received.len() {
+            self.received.resize(RECEIVE, 0);
+            self.used = 0;
+            let got = match self.stream.read(&mut self.received) {
+                Ok(0) => Err(BackendError::NotRunning),
+                Ok(n) => Ok(n),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    Err(BackendError::Timeout)
+                }
+                Err(e) => Err(transport(e)),
+            };
+            self.received.truncate(*got.as_ref().unwrap_or(&0));
+            got?;
         }
+        self.used += 1;
+        Ok(self.received[self.used - 1])
     }
 }
 

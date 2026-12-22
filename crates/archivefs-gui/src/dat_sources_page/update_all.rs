@@ -34,15 +34,66 @@ pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
     pub(super) pack_undo_available: bool,
+    /// The download being imported by itself; noted as done when it is.
+    pub(super) importing_download: Option<String>,
+    /// The ZIP or folder being imported.
+    pub(super) importing: Option<PathBuf>,
+    /// Imports that did not finish, as last read from their notes.
+    pub(super) attempts: Vec<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
     /// What imports and refreshes did to the person's choices, for Activity.
     pub(super) activity_notes: Vec<String>,
     pub(super) coverage: Vec<CoverageRow>,
     /// The recommended-catalogues preview is showing, waiting for a Confirm.
     pub(super) confirm_recommended: bool,
     pub(super) coverage_loaded: bool,
+    /// The last count could not read the library.
+    pub(super) coverage_unreadable: bool,
+    /// `None` inside: the library could not be read.
+    pub(super) coverage_job: Option<Receiver<Option<Vec<CoverageRow>>>>,
     pub(super) job: Option<Receiver<RunResult>>,
     /// What the last run said for each source, in plain English.
     pub(super) report: Vec<ReportLine>,
+}
+
+/// Every system in the library with its catalogue situation. Reads the library
+/// index and the installed catalogues only: no network, no game file.
+fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<CoverageRow>> {
+    use archivefs_core::game_identity::IdentityPlatform;
+    let counts = archivefs_core::Database::open_read_only(database)
+        .ok()?
+        .library_platform_counts()
+        .ok()?;
+    let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
+    let failed: BTreeSet<String> = counts
+        .keys()
+        .filter(|platform| {
+            let wanted = IdentityPlatform::from_catalogue(Some(platform));
+            failed_sources
+                .iter()
+                .any(|key| IdentityPlatform::from_catalogue(Some(key)) == wanted)
+        })
+        .cloned()
+        .collect();
+    let mut rows: Vec<CoverageRow> = counts
+        .into_iter()
+        .map(|(platform, games)| CoverageRow {
+            games,
+            support: platform_catalogue_support(&platform, &inventory, &failed),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        (
+            a.support.state,
+            std::cmp::Reverse(a.games),
+            &a.support.platform,
+        )
+            .cmp(&(
+                b.support.state,
+                std::cmp::Reverse(b.games),
+                &b.support.platform,
+            ))
+    });
+    Some(rows)
 }
 
 /// One source's plain-English result from the last Update All / Retry.
@@ -101,14 +152,42 @@ pub(crate) struct AttentionRow {
 }
 
 /// The whole list's check results in a few numbers. A catalogue whose file has
-/// changed since its last check counts as not checked, never as working.
+/// changed since its last check counts as not checked, and one no system uses
+/// is counted apart, never as in use.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct ValidationSummary {
-    pub(crate) working: usize,
-    pub(crate) with_notes: usize,
+    pub(crate) in_use: usize,
+    pub(crate) in_use_with_notes: usize,
     pub(crate) need_attention: usize,
     pub(crate) not_checked: usize,
+    /// Readable, but no system's games are checked against it.
+    pub(crate) not_used: usize,
+    pub(crate) switched_off: usize,
+    /// Readable, but with a change that only counts once it is saved.
+    pub(crate) unsaved: usize,
     pub(crate) attention: Vec<AttentionRow>,
+    pub(crate) unused: Vec<AttentionRow>,
+}
+
+impl ValidationSummary {
+    pub(crate) fn line(&self) -> String {
+        let mut line = format!(
+            "{} in use \u{b7} {} in use, with notes \u{b7} {} need attention \u{b7} {} not checked \
+             yet \u{b7} {} imported, not used by any system yet",
+            self.in_use,
+            self.in_use_with_notes,
+            self.need_attention,
+            self.not_checked,
+            self.not_used
+        );
+        if self.switched_off > 0 {
+            line.push_str(&format!(" \u{b7} {} switched off", self.switched_off));
+        }
+        if self.unsaved > 0 {
+            line.push_str(&format!(" \u{b7} {} after you save", self.unsaved));
+        }
+        line
+    }
 }
 
 pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary {
@@ -119,12 +198,47 @@ pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary
             continue;
         }
         let reason = match row.health_state {
-            DatHealthState::Valid => {
-                summary.working += 1;
+            DatHealthState::Valid | DatHealthState::ValidWithWarnings if row.use_unsaved => {
+                summary.unsaved += 1;
                 continue;
             }
-            DatHealthState::ValidWithWarnings => {
-                summary.with_notes += 1;
+            DatHealthState::Valid | DatHealthState::ValidWithWarnings => {
+                let reason = match &row.catalogue_use {
+                    CatalogueUse::InUse => {
+                        if row.health_state == DatHealthState::Valid {
+                            summary.in_use += 1;
+                        } else {
+                            summary.in_use_with_notes += 1;
+                        }
+                        continue;
+                    }
+                    CatalogueUse::SwitchedOff => {
+                        summary.switched_off += 1;
+                        continue;
+                    }
+                    CatalogueUse::NotChecked => {
+                        summary.not_checked += 1;
+                        continue;
+                    }
+                    CatalogueUse::NoSystem if row.kind_label == DatSourceKind::Folder.label() => {
+                        "A folder of several catalogues. Import the single file you want to use"
+                            .to_string()
+                    }
+                    CatalogueUse::NoSystem => "No system is set. Find it in the catalogue list \
+                         below and press \u{201c}Choose its system\u{2026}\u{201d}"
+                        .to_string(),
+                    CatalogueUse::NoChecksums => NO_CHECKSUMS.trim_end_matches('.').to_string(),
+                    CatalogueUse::Refused { says } => format!(
+                        "It can\u{2019}t be used for {}: the catalogue says {says}",
+                        row.platform_display.as_deref().unwrap_or("its system"),
+                    ),
+                };
+                summary.not_used += 1;
+                summary.unused.push(AttentionRow {
+                    name: row.display_name.clone(),
+                    reason,
+                    technical: row.path.clone(),
+                });
                 continue;
             }
             DatHealthState::NotChecked => {
@@ -239,61 +353,75 @@ impl DatSourcesPageState {
         self.update_all.job = Some(receiver);
     }
 
-    /// Reads which systems the library holds (a bounded local summary query)
-    /// and classifies each one's catalogue situation. Never touches the
-    /// network or any game file.
+    /// Reads which systems the library holds and classifies each one's
+    /// catalogue situation, on a worker: the count reads the whole library
+    /// index, which held the window for seconds when the disk was busy. The
+    /// rows shown until it answers are the previous ones. An earlier read
+    /// still running is dropped, so its answer never replaces this one.
     pub(super) fn refresh_catalogue_coverage(&mut self) {
         self.update_all.coverage_loaded = true;
+        self.update_all.coverage_job = None;
         let Some(path) = self.database_path.clone() else {
             return;
         };
-        let Ok(database) = archivefs_core::Database::open_read_only(&path) else {
+        let failed_sources: Vec<String> = self
+            .update_all
+            .report
+            .iter()
+            .filter(|line| line.failed)
+            .map(|line| line.source_id.source_key.clone())
+            .collect();
+        self.read_coverage_with(move || read_coverage(&path, &failed_sources));
+    }
+
+    /// Runs `read` on a worker, never on the window thread.
+    fn read_coverage_with(
+        &mut self,
+        read: impl FnOnce() -> Option<Vec<CoverageRow>> + Send + 'static,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("catalogue-coverage".into())
+            .spawn(move || {
+                let _ = sender.send(read());
+            });
+        self.update_all.coverage_unreadable = started.is_err();
+        self.update_all.coverage_job = started.is_ok().then_some(receiver);
+    }
+
+    /// The systems in the library are being counted; nothing waits for it.
+    pub(crate) fn coverage_loading(&self) -> bool {
+        self.update_all.coverage_job.is_some()
+    }
+
+    /// Takes up a finished count. The page is drawn after this in the same
+    /// frame, and no catalogue has changed, so it is not reported as a change.
+    fn poll_coverage(&mut self) {
+        let Some(receiver) = &self.update_all.coverage_job else {
             return;
         };
-        let Ok(counts) = database.library_platform_counts() else {
-            return;
+        let rows = match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(rows) => rows,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
-        let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
-        let failed: BTreeSet<String> = counts
-            .keys()
-            .filter(|platform| {
-                let wanted =
-                    archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(platform));
-                self.update_all.report.iter().any(|line| {
-                    line.failed
-                        && archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(
-                            &line.source_id.source_key,
-                        )) == wanted
-                })
-            })
-            .cloned()
-            .collect();
-        let mut rows: Vec<CoverageRow> = counts
-            .into_iter()
-            .map(|(platform, games)| CoverageRow {
-                games,
-                support: platform_catalogue_support(&platform, &inventory, &failed),
-            })
-            .collect();
-        rows.sort_by(|a, b| {
-            (
-                a.support.state,
-                std::cmp::Reverse(a.games),
-                &a.support.platform,
-            )
-                .cmp(&(
-                    b.support.state,
-                    std::cmp::Reverse(b.games),
-                    &b.support.platform,
-                ))
-        });
-        self.update_all.coverage = rows;
+        self.update_all.coverage_job = None;
+        // A library that could not be read leaves the previous rows.
+        self.update_all.coverage_unreadable = rows.is_none();
+        if let Some(rows) = rows {
+            self.update_all.coverage = rows;
+        }
     }
 
     pub(super) fn poll_update_all(&mut self) -> bool {
         if !self.update_all.coverage_loaded && self.update_all.job.is_none() {
             self.refresh_catalogue_coverage();
         }
+        self.poll_coverage();
+        self.poll_update_run()
+    }
+
+    fn poll_update_run(&mut self) -> bool {
         let Some(receiver) = &self.update_all.job else {
             return false;
         };
@@ -433,7 +561,7 @@ impl DatSourcesPageState {
             return;
         }
         self.tosec_action_error = None;
-        let packs = self.tosec_packs.clone();
+        let packs = self.tosec_packs.to_vec();
         let database_path = self.database_path.clone();
         self.start_tosec_worker(
             "Reading your catalogue packs' folders. The window stays usable.",
@@ -447,16 +575,16 @@ impl DatSourcesPageState {
     }
 
     pub(super) fn finish_tosec_refresh(&mut self, done: RefreshedPacks) {
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         for refresh in &done.refreshes {
             next.iter_mut().any(|pack| refresh.apply_to(pack));
         }
-        if next != self.tosec_packs {
+        if next != *self.tosec_packs {
             match archivefs_core::dat::tosec_release_pack::save_tosec_packs(
                 &self.tosec_packs_path,
                 &next,
             ) {
-                Ok(()) => self.tosec_packs = next,
+                Ok(()) => self.tosec_packs = next.into(),
                 Err(error) => {
                     self.tosec_action_error = Some(error.to_string());
                     return;
@@ -506,7 +634,7 @@ impl DatSourcesPageState {
         }
         let inventory =
             archivefs_core::dat::tosec_release_pack::inventory_release_pack(&root).unwrap();
-        let Some(registered) = self.register_inventory(inventory) else {
+        let Some(registered) = self.register_inventory(inventory, &BTreeSet::new()) else {
             // Nothing was imported: remove the folder this step just unpacked
             // so a retry is not refused as "already imported".
             if let Some(folder) = extracted {
@@ -515,7 +643,7 @@ impl DatSourcesPageState {
             return;
         };
         let owned = owned_platforms(self.database_path.as_deref());
-        let formats = owned_formats(self.database_path.as_deref(), &owned);
+        let formats = owned_formats(self.database_path.as_deref(), &owned, &Arc::default());
         self.finish_pack_import(registered, owned, &formats, false);
     }
 
@@ -534,7 +662,7 @@ impl DatSourcesPageState {
             decided,
             update_note,
         } = registered;
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         let Some(pack) = next.iter_mut().find(|p| p.pack_id == pack_id) else {
             return;
         };
@@ -553,12 +681,13 @@ impl DatSourcesPageState {
         let systems: BTreeSet<String> = suggested.iter().map(|k| k.system.clone()).collect();
         pack.selections.extend(suggested.iter().cloned());
         let anything_on = pack.selected_dats().next().is_some();
-        if archivefs_core::dat::tosec_release_pack::save_tosec_packs(&self.tosec_packs_path, &next)
-            .is_err()
+        if let Err(error) =
+            archivefs_core::dat::tosec_release_pack::save_tosec_packs(&self.tosec_packs_path, &next)
         {
+            self.tosec_action_error = Some(format!("Its choices could not be saved ({error})."));
             return;
         }
-        self.tosec_packs = next;
+        self.tosec_packs = next.into();
         let dirty = self.is_dirty();
         self.update_all.pack_notice = Some(if suggested.is_empty() && !decided.is_empty() {
             format!("Imported {total} TOSEC catalogues; {ticked} are ticked, as before.")
@@ -726,6 +855,54 @@ fn is_manual_redump_games(row: &ManagedDatSourceRowView) -> bool {
 }
 
 /// The compact catalogue overview at the top of the page.
+/// Each import that did not finish: what, why, and the way on.
+fn show_unfinished_imports(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+) -> Option<DatSourcesPageAction> {
+    let mut action = None;
+    for one in &view.unfinished_imports {
+        let name = one.source.file_name().map_or_else(
+            || one.source.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        ui.push_id(("unfinished-import", &one.source), |ui| {
+            ui.strong(format!("Catalogue pack \u{201c}{name}\u{201d}"))
+                .on_hover_text(one.source.display().to_string());
+            ui.label(one.text());
+            ui.horizontal_wrapped(|ui| {
+                if widgets::action_button(
+                    ui,
+                    one.button(),
+                    widgets::ActionStyle::Secondary,
+                    !view.background_busy,
+                )
+                .on_disabled_hover_text("Waits for the catalogue work that is running.")
+                .clicked()
+                {
+                    action = Some(DatSourcesPageAction::TryImportAgain {
+                        source: one.source.clone(),
+                    });
+                }
+                if widgets::action_button(
+                    ui,
+                    "Don\u{2019}t show again",
+                    widgets::ActionStyle::Quiet,
+                    true,
+                )
+                .on_hover_text("Takes it off this page. The file stays where it is.")
+                .clicked()
+                {
+                    action = Some(DatSourcesPageAction::ForgetImport {
+                        source: one.source.clone(),
+                    });
+                }
+            });
+        });
+    }
+    action
+}
+
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let rows = || {
@@ -767,7 +944,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             }
         });
         if counts.unchecked > 0 {
-            ui.weak("\"Confirmed up to date\" appears only after a check against the provider. Until then a catalogue is installed and working, but whether it is the newest is not known.");
+            ui.weak("\"Confirmed up to date\" appears only after a check against the provider. Until you check, a catalogue is installed, but whether it is the newest is not known.");
         }
         ui.horizontal_wrapped(|ui| {
             let can_run = !view.background_busy
@@ -894,6 +1071,9 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         if let Some(notice) = &view.pack_notice {
             ui.label(notice);
         }
+        if let Some(asked) = show_unfinished_imports(ui, view) {
+            action = Some(asked);
+        }
         if view.pack_undo_available
             && widgets::action_button(
                 ui,
@@ -917,15 +1097,12 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
 /// a second, Advanced fold.
 fn show_validation_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
     let summary = validation_summary(&view.rows);
-    if summary.working + summary.with_notes + summary.need_attention + summary.not_checked == 0 {
+    if view.rows.is_empty() {
         return;
     }
     ui.add_space(4.0);
     ui.strong("Catalogue checks");
-    ui.label(format!(
-        "{} working \u{b7} {} working with notes \u{b7} {} need attention \u{b7} {} not checked yet",
-        summary.working, summary.with_notes, summary.need_attention, summary.not_checked
-    ));
+    ui.label(summary.line());
     if summary.need_attention > 0 {
         egui::CollapsingHeader::new(format!(
             "Show the {} that need attention",
@@ -944,15 +1121,44 @@ fn show_validation_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
             }
         });
     }
+    show_unused(ui, &summary);
+}
+
+/// The catalogues no system uses, each with what would put it to use.
+fn show_unused(ui: &mut egui::Ui, summary: &ValidationSummary) {
+    if summary.unused.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(format!(
+        "Show the {} not used by any system yet",
+        summary.not_used
+    ))
+    .default_open(false)
+    .show(ui, |ui| {
+        for row in &summary.unused {
+            ui.label(format!("{}: {}.", row.name, row.reason))
+                .on_hover_text(&row.technical);
+        }
+    });
 }
 
 /// Every system in the library, grouped by its honest catalogue state.
 fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
-    if view.catalogue_coverage.is_empty() {
+    let unknown = view.catalogue_coverage.is_empty();
+    if unknown && !view.coverage_loading && !view.coverage_unreadable {
         return;
     }
     ui.add_space(4.0);
     ui.strong("Your systems");
+    if view.coverage_unreadable {
+        ui.label(if unknown {
+            "Your library could not be read, so your systems are not listed. Nothing was changed. Close and reopen EmuWiz to try again."
+        } else {
+            "Your library could not be read just now. These are the figures from before."
+        });
+    } else if unknown {
+        ui.weak("Counting your library…");
+    }
     for state in [
         CatalogueSupport::InstalledWorking,
         CatalogueSupport::AvailableNotInstalled,
@@ -1015,11 +1221,17 @@ pub(super) type OwnedFormats = std::collections::BTreeMap<String, BTreeSet<Strin
 /// The formats of the person's files for each owned platform, keyed by its
 /// canonical id (the existing format-aware acquisition rule,
 /// [`archivefs_core::dat::auto_catalogues::owned_formats`]). Reads the
-/// library index only, never a game file's content. Empty without a library.
+/// library index and, of a sample of ZIPs, the names in them, for a limited
+/// time; never a game file's content. A system whose ZIPs did not answer has
+/// no formats, which means "not known". Empty without a library.
 pub(super) fn owned_formats(
     database_path: Option<&Path>,
     owned: &BTreeSet<String>,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
 ) -> OwnedFormats {
+    use archivefs_core::dat::auto_catalogues;
+    let zips =
+        archivefs_core::zip_open::NameReader::new(auto_catalogues::FORMATS_TIME, cancel.clone());
     let mut formats = OwnedFormats::new();
     let Some(db) =
         database_path.and_then(|path| archivefs_core::Database::open_read_only(path).ok())
@@ -1030,9 +1242,10 @@ pub(super) fn owned_formats(
         let canonical = archivefs_core::canonical_platform_for_alias(platform)
             .unwrap_or(platform)
             .to_string();
-        formats.entry(canonical).or_default().extend(
-            archivefs_core::dat::auto_catalogues::owned_formats(&db, platform),
-        );
+        formats
+            .entry(canonical)
+            .or_default()
+            .extend(auto_catalogues::owned_formats(&db, platform, &zips));
     }
     formats
 }

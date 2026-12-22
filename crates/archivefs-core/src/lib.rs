@@ -81,6 +81,7 @@ pub mod catalogue_health;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;
 pub mod cheat_finder;
+pub mod cheat_placement;
 pub mod collection_intelligence;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
@@ -99,6 +100,7 @@ pub mod emulator_install_choice;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
+pub mod emulator_maintenance;
 pub mod emulator_profile_resolver;
 pub mod emulator_recommendation;
 pub mod emulator_resolve;
@@ -215,6 +217,8 @@ pub mod uef_tape;
 pub mod verified_game_fixture;
 pub mod vmu_live;
 pub mod whdload_options;
+/// Mr Wizzy's "Where are my saves?" wording.
+pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
