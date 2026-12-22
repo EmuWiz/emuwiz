@@ -12600,8 +12600,7 @@ fn scan_and_persist_folders_transaction(
                         &archives,
                         persist_complete,
                         withheld_missing_kinds,
-                        &settled_areas,
-                        control.cancel,
+                        (&settled_areas, control.cancel),
                     )
                 }),
             Ok(()) => persist_one_folder(
@@ -12611,8 +12610,7 @@ fn scan_and_persist_folders_transaction(
                 &archives,
                 persist_complete,
                 withheld_missing_kinds,
-                &settled_areas,
-                control.cancel,
+                (&settled_areas, control.cancel),
             ),
         };
         let persisted = persisted.and_then(|result| {
@@ -12963,8 +12961,8 @@ fn persist_one_folder(
     archives: &[Archive],
     complete: bool,
     withheld_missing_kinds: &[&str],
-    areas: &nested_scan::SettledAreas,
-    cancel: &std::sync::atomic::AtomicBool,
+    // The settled scan areas, and Cancel for the disc reads after the rows.
+    (areas, cancel): (&nested_scan::SettledAreas, &std::sync::atomic::AtomicBool),
 ) -> Result<ScanRunCounts> {
     let mut counts = ScanRunCounts::default();
     let mut seen_archive_ids = Vec::with_capacity(archives.len());
@@ -13172,11 +13170,13 @@ const XBE_LOOKS_PER_SCAN: usize = 25;
 /// Discs looked at in this session that hold no valid `default.xbe`, with
 /// their size and time when looked at: never looked at again until they
 /// change. Kept in memory only (no schema change); never an identity.
-static NO_DEFAULT_XBE: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<PathBuf, (Option<u64>, Option<std::time::SystemTime>)>>,
-> = std::sync::LazyLock::new(Default::default);
+static NO_DEFAULT_XBE: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, FileFacts>>> =
+    std::sync::LazyLock::new(Default::default);
 
-fn file_facts(archive: &Archive) -> (Option<u64>, Option<std::time::SystemTime>) {
+/// A file's size and modification time, as the scan saw them.
+type FileFacts = (Option<u64>, Option<std::time::SystemTime>);
+
+fn file_facts(archive: &Archive) -> FileFacts {
     (archive.identity.size_bytes, archive.identity.modified_time)
 }
 
