@@ -1391,6 +1391,41 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
             GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
         });
     }
+    // The builder's own reason, for the standalone emulators whose builder
+    // says why it declined (the card must never guess "held back by a
+    // warning" when the real reason is something else, such as no
+    // catalogue-verified identity).
+    if requests.is_empty()
+        && let mut preferred_candidates = plan.candidates.iter().filter(preferred)
+        && let (Some(only), None) = (preferred_candidates.next(), preferred_candidates.next())
+        // A blocked candidate has its own blocker (above); a file inside an
+        // archive or a disc image is "media this route cannot take", which
+        // the card words itself.
+        && only.readiness != LaunchReadiness::Blocked
+        && only.content.container == Some(LaunchContainerKind::PlainFile)
+    {
+        match builder_verdict(plan, only) {
+            Some(Err(reason)) => {
+                // The game's own file is still being checked off this thread:
+                // that is "checking", never a refusal.
+                return GamerPlayAction::BlockedTyped(if reason == row_link::CHECKING {
+                    GamerBlocker::new(GamerBlockerKind::CheckingGame, reason)
+                } else {
+                    GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
+                });
+            }
+            // Declined a moment ago (no request) and accepted now: the file's
+            // answer arrived between the two asks. Build once more, right
+            // here: the answer's wake-up is already over, so nothing would
+            // draw the card again. One extra attempt, no loop.
+            Some(Ok(())) => {
+                if let Some(request) = candidate_launch_request(input, plan, only) {
+                    return GamerPlayAction::Launch(Box::new(request));
+                }
+            }
+            None => {}
+        }
+    }
     if requests.len() == 1 {
         return GamerPlayAction::Launch(Box::new(
             requests.into_iter().next().expect("one request"),
@@ -7107,6 +7142,28 @@ fn typed_launch_request(
         melonds,
     )
     .map(TypedLaunchRequest::Standalone)
+}
+
+/// What the request builder of this candidate's emulator says now, for the
+/// builders that say why (Hatari, RMG, Stella, Snes9x, Mesen): `Err` is its
+/// own reason for declining (the first of them), `Ok` that it accepts, `None`
+/// that none of them applies.
+fn builder_verdict(plan: &LaunchPlan, candidate: &LaunchCandidate) -> Option<Result<(), String>> {
+    let answers = [
+        hatari::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+        rmg::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+        stella::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+        snes9x::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+        mesen::offer_for(plan, candidate).map(|offer| offer.map(drop)),
+    ];
+    let mut accepted = false;
+    for answer in answers.into_iter().flatten() {
+        match answer {
+            Err(reason) => return Some(Err(reason)),
+            Ok(()) => accepted = true,
+        }
+    }
+    accepted.then_some(Ok(()))
 }
 
 fn candidate_emulator_name(candidate: &LaunchCandidate) -> Option<&'static str> {
