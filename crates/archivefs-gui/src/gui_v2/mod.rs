@@ -262,6 +262,7 @@ mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod wizzy_line;
+mod xbox_saves;
 mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;
@@ -1461,6 +1462,18 @@ impl App {
             self.saves_states.card_restore.job = None;
         }
     }
+    fn start_xbox_saves(&mut self, label: &'static str, job: xbox_saves::Job) {
+        if self.saves_states.xbox.job.is_some() {
+            return;
+        }
+        let id = self
+            .activity
+            .queue(label, Route::Section(Section::Saves), false);
+        self.saves_states.xbox.job = Some(id);
+        if !self.send(id, Command::XboxSaves(Box::new(job))) {
+            self.saves_states.xbox.job = None;
+        }
+    }
     fn start_single_file_restore(&mut self, label: &'static str, job: single_file_restore::Job) {
         if self.saves_states.single_file.job.is_some() {
             return;
@@ -1498,6 +1511,10 @@ impl App {
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
+        // Xbox drives are read again with the saves.
+        self.saves_states.xbox.drives = None;
+        // A failed title-ID read is tried again (its drive may be back).
+        self.saves_states.xbox.forget_failed_title_reads();
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
@@ -2936,6 +2953,10 @@ impl App {
                                         None,
                                     );
                                 }
+                                Payload::XboxSaves(outcome) => {
+                                    let (message, ok) = xbox_saves::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
@@ -3264,6 +3285,9 @@ impl App {
                             }
                             if self.saves_states.single_file.job == Some(id) {
                                 single_file_restore::job_failed(self, &error);
+                            }
+                            if self.saves_states.xbox.job == Some(id) {
+                                xbox_saves::job_failed(self, &error);
                             }
                             if self.saves_states.snapshots.create_job == Some(id) {
                                 self.saves_states.snapshots.create_job = None;
