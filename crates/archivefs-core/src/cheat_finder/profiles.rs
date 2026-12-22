@@ -865,7 +865,7 @@ pub const PROFILES: &[Profile] = &[
         notes: &[
             "The game's own memory as RPCS3 shows it: the program and its data, the heap and the threads' stacks, whatever exists while the game runs.",
             "RPCS3 does not report frames and cannot step one frame: a search compares the game between one stop and the next.",
-            "8-, 16- and 32-bit values in the program's data and in the heap can be changed, each checked against the running game and read back. A value changed this way holds only while the game runs, unless the value is in the program's data and is kept.",
+            "8-, 16- and 32-bit values in the program's data and in the heap can be changed, each checked against the running game and read back. A value changed this way holds only while the game runs.",
         ],
         ..ram_profile(
             RPCS3_PROFILE_ID,

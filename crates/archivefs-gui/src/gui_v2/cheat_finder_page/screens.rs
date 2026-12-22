@@ -745,6 +745,10 @@ fn ps3_before(
         click(Action::SetFresh(fresh));
     }
     ui.label(ps3.saves_line());
+    ui.label(format!(
+        "This uses {}.",
+        archivefs_core::cheat_finder::rpcs3_session::player::COPY_NAME
+    ));
     if ps3.update_installed {
         ui.label(archivefs_core::cheat_finder::rpcs3_session::UPDATE_NOTE);
     }
@@ -756,11 +760,6 @@ fn ps3_before(
     let may_start = !page.waiting && ps3.may_start();
     if may_start && primary(ui, "Start the game") {
         click(Action::Start);
-    }
-    ui.add_space(6.0);
-    ui.label("Or play with your saved cheats for this game (same separate window).");
-    if may_start && ui.button("Play with saved cheats").clicked() {
-        click(Action::PlayWithCheats);
     }
 }
 

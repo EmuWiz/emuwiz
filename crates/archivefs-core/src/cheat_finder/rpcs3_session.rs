@@ -99,25 +99,44 @@ pub struct Rpcs3Files {
     pub update_installed: bool,
 }
 
-/// What a session needs to read of the game: the folder that holds it, so
-/// that a disc or folder game finds its other files, or the program itself
-/// when it stands alone. Always shared read-only. A place that is too short
-/// to be a game's own folder (a whole drive, the home folder) is never
-/// shared.
-pub fn game_root(content: &Path) -> PathBuf {
-    let game = (content.file_name().is_some_and(|n| n == "EBOOT.BIN"))
-        .then(|| content.parent())
-        .flatten()
-        .filter(|usrdir| usrdir.file_name().is_some_and(|n| n == "USRDIR"))
-        .and_then(Path::parent);
-    let root = match game {
-        Some(g) if g.file_name().is_some_and(|n| n == "PS3_GAME") => g.parent(),
-        other => other,
-    };
-    match root {
-        Some(r) if r.components().count() >= 4 => r.to_path_buf(),
-        _ => content.to_path_buf(),
-    }
+/// What a session may read of the game, from the real path of its program:
+/// `(program, share)`. The share is the game's own folder and nothing wider:
+/// the `PS3_GAME` folder (or the folder holding `USRDIR`) that has the game's
+/// own `PARAM.SFO`. A program that is not inside such a folder is shared on
+/// its own. Never the home folder, a folder that holds it, a drive's top
+/// folder or any other place that merely contains a game. Always read-only.
+pub fn game_share(content: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    game_share_with(content, home.as_deref())
+}
+
+/// [`game_share`] with the home folder given (so it can be tested).
+pub fn game_share_with(content: &Path, home: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
+    let program =
+        std::fs::canonicalize(content).map_err(|e| format!("{}: {e}", content.display()))?;
+    let home = home.and_then(|h| std::fs::canonicalize(h).ok());
+    let own = (|| {
+        let usrdir = program
+            .parent()
+            .filter(|d| d.file_name().is_some_and(|n| n == "USRDIR"))?;
+        let game = usrdir.parent()?;
+        let has_sfo = |dir: &Path| {
+            std::fs::symlink_metadata(dir.join("PARAM.SFO")).is_ok_and(|m| m.is_file())
+        };
+        let game = has_sfo(game).then_some(game)?;
+        // A game folder is at least /place/name below the top, is not the
+        // home folder or a folder that holds it.
+        let deep_enough = game.components().count() >= 3;
+        let holds_home = home.as_ref().is_some_and(|h| h.starts_with(game));
+        (deep_enough && !holds_home).then(|| game.to_path_buf())
+    })();
+    Ok(match own {
+        Some(game) => (program, game),
+        None => {
+            let share = program.clone();
+            (program, share)
+        }
+    })
 }
 
 /// Said before the start when the player's RPCS3 holds an update.
@@ -358,6 +377,7 @@ impl StandaloneEmulator for Rpcs3Emulator {
             paths.extend(self.files.exdata.clone());
             paths
         };
+        let (program, share) = game_share(content)?;
         let app = FlatpakApp {
             flatpak: self.flatpak.flatpak.clone(),
             user_dir: self.flatpak.user_dir.clone(),
@@ -365,7 +385,7 @@ impl StandaloneEmulator for Rpcs3Emulator {
             app_id: APP_ID.into(),
             commit: Some(self.flatpak.commit.clone()),
             read_write: vec![scratch.to_path_buf()],
-            read_only: vec![game_root(content)],
+            read_only: vec![share],
             devices: self.flatpak.devices,
             must_not_write,
             inside_environment: Vec::new(),
@@ -409,7 +429,7 @@ impl StandaloneEmulator for Rpcs3Emulator {
         std::fs::write(config.join("config.yml"), settings)
             .map_err(|e| format!("{}: {e}", config.join("config.yml").display()))?;
         // The game's own program: a folder holding it, or the program itself.
-        let arguments: Vec<OsString> = vec!["--no-gui".into(), content.into()];
+        let arguments: Vec<OsString> = vec!["--no-gui".into(), program.into()];
         app.plan(scratch, arguments, vec![socket])
     }
 

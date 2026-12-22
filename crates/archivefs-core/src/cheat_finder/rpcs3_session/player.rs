@@ -2,6 +2,9 @@
 //! file alone: the one way in for the command line and for Blue.
 
 use crate::emulator_install_choice::{self, Choice};
+use crate::patch_manager::{
+    Rpcs3InstallationType, Rpcs3ProfileDiscoveryRoots, discover_rpcs3_profiles,
+};
 use std::path::{Path, PathBuf};
 
 use super::super::finder::StartFailure;
@@ -144,8 +147,63 @@ pub fn chosen_copy_problem(chosen: Option<&Choice>) -> Option<String> {
     }
 }
 
+/// What the page and the command line say before the start.
+pub const COPY_NAME: &str = "RPCS3 (Flatpak)";
+
+/// Other copies of RPCS3 on this computer (native, AppImage, portable),
+/// found as Play's own discovery finds them. Read only.
+fn other_copies() -> Vec<String> {
+    let Ok(mut roots) = Rpcs3ProfileDiscoveryRoots::from_environment() else {
+        return Vec::new();
+    };
+    roots.explicit_executables.extend(
+        crate::diagnostics::profiles::managed_appimage_executable_for(
+            &crate::diagnostics::profiles::discover_managed_appimage_installations(),
+            "RPCS3",
+        ),
+    );
+    roots
+        .explicit_executables
+        .extend(emulator_install_choice::chosen_programs("RPCS3"));
+    discover_rpcs3_profiles(&roots)
+        .profiles
+        .iter()
+        .filter(|p| p.eligible && p.installation_type != Rpcs3InstallationType::FlatpakUser)
+        .map(|p| {
+            format!(
+                "{:?} at {}",
+                p.installation_type,
+                p.configuration_path.display()
+            )
+        })
+        .collect()
+}
+
+/// The saved choice and the other copies, in words: `Some` when Cheat Finder
+/// must not guess. With no choice saved and another RPCS3 beside the Flatpak,
+/// it refuses and points to Emulator Setup; it never picks one by itself.
+pub fn copy_problem(chosen: Option<&Choice>, others: &[String]) -> Option<String> {
+    if let Some(why) = chosen_copy_problem(chosen) {
+        return Some(why);
+    }
+    if chosen.is_none() && !others.is_empty() {
+        return Some(format!(
+            "EmuWiz found more than one RPCS3 ({COPY_NAME} and {}) and you have not chosen which \
+             one to use. Choose one in Emulator Setup, then try again. Nothing was started",
+            others.join(", ")
+        ));
+    }
+    None
+}
+
 fn copy_check() -> Result<(), String> {
-    chosen_copy_problem(emulator_install_choice::get("RPCS3").as_ref()).map_or(Ok(()), Err)
+    let chosen = emulator_install_choice::get("RPCS3");
+    let others = if chosen.is_none() {
+        other_copies()
+    } else {
+        Vec::new()
+    };
+    copy_problem(chosen.as_ref(), &others).map_or(Ok(()), Err)
 }
 
 fn rpcs3_config() -> Result<PathBuf, String> {
@@ -297,6 +355,27 @@ pub fn start_for_player(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_no_choice_and_another_copy_it_refuses_and_names_both() {
+        let others = vec!["Portable at /opt/rpcs3".to_string()];
+        let said = copy_problem(None, &others).unwrap();
+        assert!(
+            said.contains("Emulator Setup")
+                && said.contains("RPCS3 (Flatpak)")
+                && said.contains("/opt/rpcs3"),
+            "{said}"
+        );
+        assert_eq!(copy_problem(None, &[]), None);
+        let own = Choice::Flatpak {
+            app_id: APP_ID.into(),
+        };
+        assert_eq!(
+            copy_problem(Some(&own), &others),
+            None,
+            "a saved choice of the Flatpak decides"
+        );
+    }
 
     #[test]
     fn only_the_rpcs3_flatpak_can_be_used_and_another_choice_is_refused_in_words() {

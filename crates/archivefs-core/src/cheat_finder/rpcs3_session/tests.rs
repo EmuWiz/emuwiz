@@ -107,28 +107,78 @@ fn copying_a_tree_refuses_a_link() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+fn tree(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("rpcs3-share-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::canonicalize(&d).unwrap()
+}
+
+fn game_at(root: &Path, with_sfo: bool, with_ps3_game: bool) -> PathBuf {
+    let game = if with_ps3_game {
+        root.join("PS3_GAME")
+    } else {
+        root.to_path_buf()
+    };
+    std::fs::create_dir_all(game.join("USRDIR")).unwrap();
+    std::fs::write(game.join("USRDIR/EBOOT.BIN"), b"x").unwrap();
+    if with_sfo {
+        std::fs::write(game.join("PARAM.SFO"), b"x").unwrap();
+    }
+    game.join("USRDIR/EBOOT.BIN")
+}
+
 #[test]
-fn a_disc_or_folder_game_shares_its_own_folder_and_a_lone_program_only_itself() {
-    let game = |p: &str| game_root(Path::new(p));
+fn only_the_games_own_folder_is_shared() {
+    let d = tree("own");
+    // A disc layout inside a big library folder: PS3_GAME only, never Games.
+    let eboot = game_at(&d.join("Games/Disc"), true, true);
+    let (program, share) = game_share(&eboot).unwrap();
     assert_eq!(
-        game("/mnt/games/ps3/NPEB00526/PS3_GAME/USRDIR/EBOOT.BIN"),
-        Path::new("/mnt/games/ps3/NPEB00526")
+        (program, share),
+        (eboot.clone(), d.join("Games/Disc/PS3_GAME"))
     );
+    // Without the game's own PARAM.SFO nothing wider than the program.
+    let bare = game_at(&d.join("Games/NoSfo"), false, true);
+    assert_eq!(game_share(&bare).unwrap().1, bare);
+    // A PSN-style folder with its own PARAM.SFO.
+    let psn = game_at(&d.join("Games/Psn"), true, false);
+    assert_eq!(game_share(&psn).unwrap().1, d.join("Games/Psn"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_symlinked_game_is_judged_by_where_it_really_is() {
+    let d = tree("link");
+    let real = game_at(&d.join("elsewhere/Real"), true, true);
+    std::os::unix::fs::symlink(d.join("elsewhere/Real"), d.join("shortcut")).unwrap();
+    let (program, share) = game_share(&d.join("shortcut/PS3_GAME/USRDIR/EBOOT.BIN")).unwrap();
+    assert_eq!(program, real);
+    assert_eq!(share, d.join("elsewhere/Real/PS3_GAME"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn the_home_folder_and_what_holds_it_are_never_shared() {
+    let d = tree("home");
+    let home = d.join("home/x");
+    let eboot = game_at(&home, true, false);
+    // A game folder that is the home folder: the program alone.
+    assert_eq!(game_share_with(&eboot, Some(&home)).unwrap().1, eboot);
+    // A game folder that holds the home folder: the program alone.
+    let held = game_at(&d.join("lib/Holder"), true, false);
+    let inside = d.join("lib/Holder/me");
+    std::fs::create_dir_all(&inside).unwrap();
+    assert_eq!(game_share_with(&held, Some(&inside)).unwrap().1, held);
+    // Another home: the game's folder.
     assert_eq!(
-        game("/mnt/games/ps3/NPEB00526/USRDIR/EBOOT.BIN"),
-        Path::new("/mnt/games/ps3/NPEB00526")
+        game_share_with(&held, Some(&d.join("home/x"))).unwrap().1,
+        d.join("lib/Holder")
     );
-    // A lone program, or a place too short to be a game's folder: itself.
-    assert_eq!(
-        game("/mnt/games/ps3/EBOOT.BIN"),
-        Path::new("/mnt/games/ps3/EBOOT.BIN")
-    );
-    assert_eq!(
-        game("/a/PS3_GAME/USRDIR/EBOOT.BIN"),
-        Path::new("/a/PS3_GAME/USRDIR/EBOOT.BIN")
-    );
-    assert_eq!(
-        game("/home/me/USRDIR/EBOOT.BIN"),
-        Path::new("/home/me/USRDIR/EBOOT.BIN")
-    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_missing_program_is_refused() {
+    assert!(game_share(Path::new("/nonexistent/PS3_GAME/USRDIR/EBOOT.BIN")).is_err());
 }

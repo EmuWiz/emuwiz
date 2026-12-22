@@ -4,6 +4,7 @@
 //! `archivefs_core::cheat_finder::rpcs3_session::player::start_for_player`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use archivefs_core::cheat_finder::rpcs3_session::player::{Look, Rpcs3Start};
@@ -19,6 +20,17 @@ pub(super) const WITH_SAVES: &str = "Copies of your saves of this game are used;
      the session isn't kept.";
 
 type Looked = Result<Look, String>;
+
+/// Set while a look is being made.
+static LOOK_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct Release;
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        LOOK_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 /// A look that is still being made on its own thread.
 #[derive(Debug, Clone)]
@@ -56,13 +68,31 @@ impl Ps3Standalone {
     /// Starts looking with `look`, on its own thread (never the window's:
     /// the game may be on a slow or remote drive).
     pub(super) fn look(content: PathBuf, look: impl FnOnce() -> Looked + Send + 'static) -> Self {
+        // One look at a time: a look that hangs on a slow drive is not
+        // followed by another that hangs too.
+        if LOOK_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let mut page = Self::from_look(
+                content,
+                Err("The first look at your RPCS3 and this game is still running. Check again in a moment"
+                    .into()),
+            );
+            page.fresh = false;
+            return page;
+        }
         let answer = Arc::new(OnceLock::new());
         let slot = Arc::clone(&answer);
         let started = std::thread::Builder::new()
             .name("cheat-finder-ps3-look".into())
             .spawn(move || {
+                let _release = Release;
                 let _ = slot.set(look());
             });
+        if started.is_err() {
+            LOOK_RUNNING.store(false, Ordering::Release);
+        }
         let mut page = Self::from_look(content, Err(String::new()));
         page.fresh = false;
         match started {
@@ -197,6 +227,15 @@ mod tests {
             found(true)
         });
         assert!(page.looking.is_some() && !page.may_start());
+        // Reopening while the first look hangs does not start a second.
+        let second = Ps3Standalone::look("/g".into(), || panic!("a second look was started"));
+        assert!(second.looking.is_none() && !second.may_start());
+        assert!(
+            second
+                .problem
+                .as_deref()
+                .is_some_and(|p| p.contains("still running"))
+        );
         page.poll();
         assert!(
             page.looking.is_some(),
