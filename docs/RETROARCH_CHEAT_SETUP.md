@@ -24,6 +24,7 @@ emuwiz-cli retroarch-cheat-setup --source <source-id> [options]
 | `--dry-run` | Show the complete preview without prompting or writing. |
 | `--yes` | Approve installation without the final confirmation prompt. |
 | `--replace-different` | Add the cheats to a different cheat file already there. Your own cheats are kept and the file is backed up first. |
+| `--core <core>` | Add the cheats to the files this core reads (its file name without `_libretro.so`), so RetroArch finds them by itself. Only games of the systems the core plays. Your own cheats are kept, and each game has its own Undo in History. |
 | `--json` | Emit only the versioned setup result on stdout. Without `--yes`, this is a successful no-write preview. |
 | `--database <path>` | Read an explicit current-schema EmuWiz library database. |
 | `--config <path>` | Restrict eligibility to a discovered profile using this exact RetroArch config path. It does not invent an installation around an arbitrary config. |
@@ -159,7 +160,9 @@ as a security identity. JSON never prompts or mixes human prose into stdout.
 2. Open **Quick Menu**.
 3. Open **Cheats**.
 4. Use **Load Cheat File** or the equivalent loading action.
-5. Select the matching file if RetroArch did not load it automatically.
+5. Select the matching file. Without `--core` the files are in folders named
+   after the system, which RetroArch does not look in by itself. With `--core`
+   steps 4 and 5 are not needed.
 6. Enable the individual entries wanted.
 7. Use **Apply Changes**.
 8. Optionally use supported auto-apply or game-specific cheat-save settings.
@@ -177,6 +180,15 @@ emuwiz-cli retroarch-cheat-rollback ~/.local/share/archivefs/cheat-install-runs/
 ```
 
 Review rollback, then add `--yes` only when its assessments are expected.
+
+## Bringing back cheats from before
+
+EmuWiz versions before 2026-12-22 could replace a cheat file, or put cheats in
+a folder named after the core's file, which RetroArch does not read.
+`emuwiz-cli retroarch-cheat-recover` lists what EmuWiz still has of those and
+changes nothing. With `--yes` they are added to the file RetroArch reads,
+beside the cheats there now. The old files stay, and each addition has its own
+Undo in History, where the same offer is made on screen.
 
 ## Limitations and troubleshooting
 

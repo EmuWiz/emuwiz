@@ -1320,6 +1320,9 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        "retroarch-cheat-recover" => {
+            retroarch_cheat_setup::recover(args.collect())?;
+        }
         "retroarch-cheat-rollback" => {
             let mut input_args = args.collect::<Vec<_>>();
             let json = extract_flag(&mut input_args, "--json");
@@ -6753,6 +6756,9 @@ fn print_help() {
     );
     println!(
         "  retroarch-cheat-inspect <journal-path>  Inspect one cheat-install journal and rollback safety (read-only; --json accepted)"
+    );
+    println!(
+        "  retroarch-cheat-recover  List cheats an earlier EmuWiz replaced or put where RetroArch does not look, and add them back beside the ones there now (--yes to add; --json accepted)"
     );
     println!(
         "  retroarch-cheat-rollback <journal-path>  Safely roll back one cheat-install journal (requires --cheat-destination-root; defaults to dry-run; --yes/--dry-run/--json accepted)"

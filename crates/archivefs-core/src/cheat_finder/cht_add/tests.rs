@@ -186,7 +186,7 @@ fn cheats_an_earlier_version_replaced_come_back_beside_the_new_ones() {
     bench.play();
     assert_eq!(bench.names(), ["New"]);
 
-    let (lost, notes) = lost_cheats(&bench.data);
+    let (lost, notes) = lost_cheats(&bench.data, &|_, _| None);
     assert!(notes.is_empty(), "{notes:?}");
     assert_eq!(lost.len(), 1);
     assert_eq!((lost[0].at, lost[0].cheats.len()), (7, 2));
@@ -199,14 +199,102 @@ fn cheats_an_earlier_version_replaced_come_back_beside_the_new_ones() {
     assert!(same_cheat(&own[0], &back[1]) && back[1].enabled_by_default);
     assert!(same_cheat(&own[1], &back[2]) && !back[2].enabled_by_default);
     // Nothing is offered twice, and bringing them back can be undone.
-    assert!(lost_cheats(&bench.data).0.is_empty());
+    assert!(lost_cheats(&bench.data, &|_, _| None).0.is_empty());
     bench.play();
     bench.undo(&run);
     assert_eq!(bench.names(), ["New"]);
 
+    // The folder was named after the core's file, and RetroArch reads another:
+    // what is in the old file and what it replaced are offered for that one.
+    let own = |_: &Path, folder: &str| (folder == "Core").then(|| "Real Core".to_string());
+    let (stray, notes) = lost_cheats(&bench.data, &own);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(stray.len(), 2);
+    assert!(stray.iter().all(|lost| lost.place.folder == "Real Core"));
+    let old = stray.iter().find(|lost| lost.misplaced).unwrap();
+    assert_eq!((&old.backup, old.cheats.len()), (&bench.place.path(), 1));
+    let before = bench.now();
+    let add = plan(&old.cheats, &old.place).unwrap();
+    apply(&add, "test", &bench.data, &|_| Ok(())).unwrap();
+    assert!(old.place.path().is_file());
+    assert_eq!(bench.now(), before, "the old file stays");
+    let (stray, _) = lost_cheats(&bench.data, &own);
+    assert!(stray.iter().all(|lost| !lost.misplaced), "offered once");
+
     // A backup that is not what EmuWiz recorded is never used.
     fs::write(&lost[0].backup, "cheats = 0\n").unwrap();
-    let (lost, notes) = lost_cheats(&bench.data);
+    let (lost, notes) = lost_cheats(&bench.data, &|_, _| None);
     assert!(lost.is_empty());
     assert!(notes[0].contains("missing or was altered"), "{notes:?}");
+}
+
+/// The command line's `--core`: a catalogue goes into the file the core reads
+/// for the game's own file, beside the player's cheats, and only for games the
+/// core plays.
+#[test]
+fn a_catalogue_goes_into_the_file_the_chosen_core_reads() {
+    use crate::emulator_environment::HostReadOnlyFilesystem;
+    use crate::patch_manager::{
+        CatalogueGameEvidence, build_cheat_availability_report, load_cheat_catalogue_snapshot,
+    };
+    let bench = bench(Some(OWN));
+    let system = bench
+        .root
+        .join("catalogue/Nintendo - Super Nintendo Entertainment System");
+    fs::create_dir_all(&system).unwrap();
+    for name in ["Alpha (USA)", "Beta (USA)"] {
+        fs::write(
+            system.join(format!("{name}.cht")),
+            "cheats = 1\ncheat0_desc = \"Lives\"\ncheat0_code = \"7E0000:FF\"\n",
+        )
+        .unwrap();
+    }
+    let game = |archive_id, name: &str| CatalogueGameEvidence {
+        archive_id,
+        is_present: true,
+        display_name: name.into(),
+        normalized_name: name.to_lowercase(),
+        platform: Some("SNES".into()),
+        region: None,
+        serial: None,
+        executable_crc: None,
+    };
+    let host = HostReadOnlyFilesystem;
+    let snapshot = load_cheat_catalogue_snapshot(&host, "t", &bench.root.join("catalogue"));
+    let report = build_cheat_availability_report(
+        &host,
+        &snapshot,
+        &[game(1, "Alpha (USA)"), game(2, "Beta (USA)")],
+        None,
+        Some(&bench.place.cheat_root),
+    );
+    assert!(report.entries.iter().all(|entry| entry.staging_candidate));
+    // The core does not play game 2.
+    let files = |id| (id == 1).then(|| PathBuf::from("/games/Game.zip"));
+    let run = |write: Option<Write>| {
+        add_for_core(
+            &report.entries,
+            &files,
+            &bench.place.cheat_root,
+            "Core",
+            write,
+        )
+    };
+
+    let shown = run(None);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].destination, bench.place.path());
+    assert_eq!((shown[0].kept, &shown[0].run_id), (2, &None));
+    assert_eq!(bench.now(), OWN, "looking writes nothing");
+
+    let running = run(Some((&bench.data, &|_| Err("RetroArch is running".into()))));
+    assert_eq!(running[0].refused.as_deref(), Some("RetroArch is running"));
+    assert_eq!(bench.now(), OWN);
+
+    let written = run(Some((&bench.data, &|_| Ok(()))));
+    assert_eq!(written[0].added, ["Lives"]);
+    assert_eq!(bench.names(), ["Mine", "Memory", "Lives"]);
+    bench.play();
+    bench.undo(written[0].run_id.as_deref().unwrap());
+    assert_eq!(bench.names(), ["Mine", "Memory"]);
 }

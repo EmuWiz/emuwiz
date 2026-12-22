@@ -2,7 +2,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use archivefs_core::cheat_finder::{cht_add, running_guard};
+use archivefs_core::cheat_finder::{cht_add, native_export, running_guard};
 use archivefs_core::default_database_path;
 use archivefs_core::emulator_environment::retroarch::{
     DiscoveryEnvironment, ProfileKind, ProfileScope,
@@ -31,6 +31,8 @@ struct SetupCliOptions {
     yes: bool,
     replace_different: bool,
     json: bool,
+    /// Add to the files this core reads, instead of copying the catalogue.
+    core: Option<String>,
     database_path: PathBuf,
     configuration_path: Option<PathBuf>,
 }
@@ -148,6 +150,10 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         Ok(plan) => plan,
         Err(error) => return fail(&options, Some(&discovery), error),
     };
+
+    if let Some(core) = &options.core {
+        return add_for_core(core, &options, &discovery, &plan, &data_directory);
+    }
 
     if !options.json {
         print_preview(&plan, &options);
@@ -291,6 +297,192 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `--core`: the catalogue's cheats go into the file that core reads for each
+/// game, beside the cheats already there, and RetroArch finds them by itself.
+fn add_for_core(
+    core: &str,
+    options: &SetupCliOptions,
+    discovery: &RetroArchCheatSetupDiscovery,
+    plan: &RetroArchCheatSetupPlan,
+    data_directory: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use archivefs_core::launch::{libretro_probe::CurrentExecutableLauncher, platform_map};
+    let no_core = || {
+        format!(
+            "this RetroArch has no core \"{core}\"; give the name of its file without \
+             _libretro.so, for example genesis_plus_gx"
+        )
+    };
+    let id = &plan.selected_profile.profile_id;
+    let file = discovery.core_file(id, core).ok_or_else(no_core)?;
+    let info = (discovery.environment.profiles.iter())
+        .flat_map(|profile| &profile.cores)
+        .find(|found| Path::new(&found.full_path.display) == file)
+        .map(|found| &found.info)
+        .ok_or_else(no_core)?;
+    let name = native_export::core_own_name(&file, &CurrentExecutableLauncher)?;
+    let database = archivefs_core::Database::open_read_only(&options.database_path)?;
+    let games: std::collections::HashMap<i64, PathBuf> = (database.load_archives()?.into_iter())
+        .filter(|game| {
+            game.platform.as_deref().is_some_and(|platform| {
+                platform_map::retroarch_platform_matches(
+                    info,
+                    archivefs_core::patch_manager::canonical_cheat_platform(platform)
+                        .unwrap_or(platform),
+                )
+            })
+        })
+        .map(|game| (game.id, game.absolute_path))
+        .collect();
+    let run = |write: Option<cht_add::Write>| {
+        cht_add::add_for_core(
+            &plan.installer_entries,
+            &|game| games.get(&game).cloned(),
+            &plan.destination_root,
+            &name,
+            write,
+        )
+    };
+    let mut files = run(None);
+    let writes = files.iter().filter(|file| !file.added.is_empty()).count();
+    if !options.json {
+        println!(
+            "RetroArch folder for the {name} core: {}",
+            plan.destination_root.join(&name).display()
+        );
+        print!("{}", format_additions(&files));
+        println!("\nGames that would get new cheats: {writes}. Cheats already there are kept.");
+    }
+    let apply = if writes == 0 || options.dry_run || (options.json && !options.yes) {
+        false
+    } else {
+        options.yes || confirm_from_reader(&mut io::stdin().lock())?
+    };
+    if apply {
+        files = run(Some((data_directory, &running_guard::retroarch_idle)));
+    }
+    let refused = apply && files.iter().any(|file| file.refused.is_some());
+    if options.json {
+        let status = match (apply, refused) {
+            (false, _) => "preview",
+            (true, false) => "applied",
+            (true, true) => "failed",
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": RETROARCH_CHEAT_SETUP_SCHEMA_VERSION,
+                "status": status,
+                "core": core,
+                "core_folder": name,
+                "added_to_existing": files,
+            }))?
+        );
+    } else if apply {
+        println!("\nResult");
+        print!("{}", format_additions(&files));
+        println!(
+            "\nPlay the game with the {name} core. If a cheat does not start by itself, press F1, \
+             choose Quick Menu, then Cheats, switch it on and choose Apply Changes."
+        );
+    } else {
+        println!("\nNo changes were made.");
+    }
+    if refused {
+        return Err("retroarch-cheat-setup: some cheat files were left as they were".into());
+    }
+    Ok(())
+}
+
+/// Lists the cheats earlier versions replaced or put in a folder RetroArch does
+/// not read; `--yes` adds them to the file it reads, beside what is there.
+pub fn recover(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    use archivefs_core::launch::libretro_probe::CurrentExecutableLauncher;
+    let json = extract_flag(&mut args, "--json");
+    let yes = extract_flag(&mut args, "--yes");
+    if !args.is_empty() {
+        return Err("retroarch-cheat-recover accepts only --yes and --json".into());
+    }
+    let data_directory = default_database_path()?
+        .parent()
+        .ok_or("could not determine the EmuWiz data directory")?
+        .to_path_buf();
+    let discovery = discover_retroarch_cheat_setup_profiles(
+        &HostReadOnlyFilesystem,
+        &DiscoveryEnvironment::from_process_environment(),
+        None,
+    )?;
+    let own_folder = |root: &Path, folder: &str| {
+        let core = (discovery.profiles.iter())
+            .filter(|profile| {
+                (profile.cheat_destination_root.as_ref())
+                    .is_some_and(|now| !now.lossy && Path::new(&now.display) == root)
+            })
+            .find_map(|profile| discovery.core_file(&profile.profile_id, folder))?;
+        native_export::core_own_name(&core, &CurrentExecutableLauncher).ok()
+    };
+    let (lost, notes) = cht_add::lost_cheats(&data_directory, &own_folder);
+    let mut shown = Vec::new();
+    let mut refused = false;
+    for one in &lost {
+        let names: Vec<&str> = (one.cheats.iter())
+            .map(|cheat| cheat.description.as_str())
+            .collect();
+        let done = yes.then(|| {
+            cht_add::plan(&one.cheats, &one.place).and_then(|plan| {
+                cht_add::apply(
+                    &plan,
+                    "recovered cheats",
+                    &data_directory,
+                    &running_guard::retroarch_idle,
+                )
+            })
+        });
+        refused |= matches!(done, Some(Err(_)));
+        if !json {
+            println!("{}", one.place.path().display());
+            println!(
+                "  {}: {}",
+                if one.misplaced {
+                    "in a folder RetroArch does not read"
+                } else {
+                    "replaced by an earlier EmuWiz"
+                },
+                names.join(", ")
+            );
+            println!("  kept in: {}", one.backup.display());
+            match &done {
+                Some(Ok(run)) => println!("  added; undo: in EmuWiz's History, run {run}"),
+                Some(Err(why)) => println!("  not added: {why}"),
+                None => {}
+            }
+        }
+        shown.push(serde_json::json!({
+            "file": one.place.path().display().to_string(),
+            "kept_in": one.backup.display().to_string(),
+            "misplaced": one.misplaced,
+            "cheats": names,
+            "run_id": done.as_ref().and_then(|done| done.as_ref().ok()),
+            "refused": done.as_ref().and_then(|done| done.as_ref().err()),
+        }));
+    }
+    if json {
+        let all = serde_json::json!({"applied": yes, "files": shown, "notes": notes});
+        println!("{}", serde_json::to_string_pretty(&all)?);
+    } else {
+        notes.iter().for_each(|note| println!("{note}"));
+        if lost.is_empty() {
+            println!("There are no cheats to bring back.");
+        } else if !yes {
+            println!("Nothing was changed. Run it again with --yes to add them.");
+        }
+    }
+    if refused {
+        return Err("retroarch-cheat-recover: some cheats were not added".into());
+    }
+    Ok(())
+}
+
 fn parse_options(mut args: Vec<String>) -> Result<SetupCliOptions, Box<dyn std::error::Error>> {
     let json = extract_flag(&mut args, "--json");
     let dry_run = extract_flag(&mut args, "--dry-run");
@@ -302,6 +494,7 @@ fn parse_options(mut args: Vec<String>) -> Result<SetupCliOptions, Box<dyn std::
         .map(Ok)
         .unwrap_or_else(default_database_path)?;
     let configuration_path = extract_value(&mut args, "--config")?.map(PathBuf::from);
+    let core = extract_value(&mut args, "--core")?;
     let source_id = extract_value(&mut args, "--source")?;
     let force_refresh = extract_flag(&mut args, "--force-refresh");
     let offline = extract_flag(&mut args, "--offline");
@@ -346,6 +539,7 @@ fn parse_options(mut args: Vec<String>) -> Result<SetupCliOptions, Box<dyn std::
         yes,
         replace_different,
         json,
+        core,
         database_path,
         configuration_path,
     })
@@ -670,11 +864,14 @@ fn print_post_install(journal_path: Option<&Path>, destination_root: &Path) {
     println!("\nWhat to do in RetroArch");
     println!("  1. Start the matching game in RetroArch.");
     println!("  2. Open Quick Menu, then Cheats.");
-    println!("  3. Use Load Cheat File (or the equivalent loading action).");
-    println!("  4. Select the matching cheat file if it was not loaded automatically.");
+    println!("  3. Use Load Cheat File: RetroArch does not find these files by itself.");
+    println!("  4. Select the matching cheat file, in the folder named after the system.");
     println!("  5. Enable the individual cheat entries you want, then use Apply Changes.");
     println!(
         "  6. Optionally use RetroArch's supported auto-apply or game-specific save settings."
+    );
+    println!(
+        "  To have RetroArch find them by itself, run this again with --core and the core you play with, for example --core genesis_plus_gx."
     );
     println!(
         "  Installing a file does not enable cheats automatically. Game identity, region, revision, emulator core, and cheat format can affect compatibility."
@@ -794,7 +991,7 @@ fn next_steps(journal_path: &Path, destination_root: &Path) -> Vec<RetroArchChea
         step(
             3,
             "load_cheat_file",
-            "Use Load Cheat File and select the matching file if necessary.",
+            "Use Load Cheat File and select the matching file. RetroArch finds it by itself only when it was added with --core.",
             None,
         ),
         step(

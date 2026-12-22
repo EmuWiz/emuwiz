@@ -797,6 +797,7 @@ mod tests {
                 applies_on_load: Some(true),
                 cores: vec![("genesis_plus_gx".into(), "/c/genesis_plus_gx.so".into())],
                 reads_folder: |_, _| Ok(()),
+                own_name: |_| Err("not asked".into()),
             }),
             ..Default::default()
         };

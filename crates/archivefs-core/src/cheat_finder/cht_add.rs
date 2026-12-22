@@ -7,8 +7,10 @@
 //! takes out exactly what was added, also after RetroArch rewrote the file.
 //!
 //! [`lost_cheats`] finds cheats that EmuWiz versions before 2026-12-21
-//! replaced, in the backups those versions kept. Bringing them back is an
-//! ordinary addition: what the player has now stays, and Undo works.
+//! replaced, in the backups those versions kept, and cheats those versions put
+//! in a folder RetroArch does not read (named after the core's file). Bringing
+//! them back is an ordinary addition to the file RetroArch reads: what the
+//! player has now stays, the old file stays, and Undo works.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -267,6 +269,91 @@ pub struct FileAddition {
     pub refused: Option<String>,
 }
 
+impl FileAddition {
+    fn new(destination: PathBuf) -> Self {
+        Self {
+            destination,
+            added: Vec::new(),
+            already_there: Vec::new(),
+            name_taken: Vec::new(),
+            kept: 0,
+            run_id: None,
+            refused: None,
+        }
+    }
+
+    fn done(mut self, work: Result<(AddPlan, Option<String>), String>) -> Self {
+        match work {
+            Ok((ready, run)) => {
+                self.added = ready.added;
+                self.already_there = ready.there;
+                self.name_taken = ready.clash;
+                self.kept = ready.kept;
+                self.run_id = run;
+            }
+            Err(why) => self.refused = Some(why),
+        }
+        self
+    }
+}
+
+/// Where the records go, and whether RetroArch is closed.
+pub type Write<'a> = (&'a Path, &'a dyn Fn(&Path) -> Result<(), String>);
+
+/// For a catalogue install for one core: each surely matched game that `file_of`
+/// knows (the game's file, only when this core plays it) gets its cheats in the
+/// file RetroArch reads for it, beside the player's own. Only looks without
+/// `write`.
+pub fn add_for_core(
+    entries: &[CheatAvailabilityEntry],
+    file_of: &dyn Fn(i64) -> Option<PathBuf>,
+    cheat_root: &Path,
+    core_name: &str,
+    write: Option<Write>,
+) -> Vec<FileAddition> {
+    let mut out = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.staging_candidate) {
+        let [game] = entry.game_match.candidates.as_slice() else {
+            continue;
+        };
+        let Some(file) = file_of(game.archive_id) else {
+            continue;
+        };
+        let request = CheatDestinationRequest {
+            profile_cheat_root: cheat_root.to_path_buf(),
+            retroarch_core: None,
+            retroarch_core_required: false,
+            platform: game.platform.clone(),
+            content_basename: (file.file_stem())
+                .and_then(OsStr::to_str)
+                .map(str::to_string),
+            playlist_name: None,
+            catalogue_name: entry.game.source_game_name.clone(),
+        };
+        let place = match place_for(&request, core_name) {
+            Ok(place) => place,
+            Err(why) => {
+                out.push(FileAddition::new(file).done(Err(why)));
+                continue;
+            }
+        };
+        let work = || {
+            let cheats =
+                catalogue_cheats(&entry.game, entry.staging_plan.source_file_hash.as_deref())?;
+            let ready = plan(&cheats, &place)?;
+            let run = match write {
+                Some((data_dir, idle)) if !ready.added.is_empty() => {
+                    Some(apply(&ready, "cheat catalogue", data_dir, idle)?)
+                }
+                _ => None,
+            };
+            Ok((ready, run))
+        };
+        out.push(FileAddition::new(place.path()).done(work()));
+    }
+    out
+}
+
 /// For a catalogue install: every matched game whose cheat file is there with
 /// other content gets the catalogue's cheats added to it. Each file is its own
 /// change with its own backup and Undo; one that is refused stops no other.
@@ -287,15 +374,6 @@ pub fn add_to_existing(
             continue;
         };
         let destination = std::path::absolute(&path.display).unwrap_or_default();
-        let mut done = FileAddition {
-            destination: destination.clone(),
-            added: Vec::new(),
-            already_there: Vec::new(),
-            name_taken: Vec::new(),
-            kept: 0,
-            run_id: None,
-            refused: None,
-        };
         let work = || -> Result<(AddPlan, Option<String>), String> {
             let place = (!path.lossy)
                 .then(|| destination.strip_prefix(&root).ok())
@@ -311,17 +389,8 @@ pub fn add_to_existing(
             };
             Ok((ready, run))
         };
-        match work() {
-            Ok((ready, run)) => {
-                done.added = ready.added;
-                done.already_there = ready.there;
-                done.name_taken = ready.clash;
-                done.kept = ready.kept;
-                done.run_id = run;
-            }
-            Err(why) => done.refused = Some(why),
-        }
-        out.push(done);
+        let work = work();
+        out.push(FileAddition::new(destination).done(work));
     }
     out
 }
@@ -348,38 +417,74 @@ fn catalogue_cheats(
         .collect())
 }
 
-/// Cheats an earlier EmuWiz replaced that are not in the file now.
+/// Cheats an earlier EmuWiz replaced, or put where RetroArch does not look,
+/// that are not in the file RetroArch reads now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LostCheats {
+    /// The file RetroArch reads.
     pub place: ChtPlace,
-    /// When they were replaced (Unix time).
+    /// When they were replaced or misplaced (Unix time).
     pub at: u64,
-    /// EmuWiz's untouched copy of the file from before.
+    /// Where they are now: EmuWiz's untouched copy of the file from before, or
+    /// the file in the wrong folder.
     pub backup: PathBuf,
+    /// In the wrong folder, rather than replaced.
+    pub misplaced: bool,
     pub cheats: Vec<ChtInstallEntry>,
 }
 
 /// Every recoverable loss, newest first, and what could not be checked. Reads
 /// only EmuWiz's records and backups and the cheat files they name. The player
 /// may have removed a cheat on purpose, so this is only ever offered.
-pub fn lost_cheats(data_dir: &Path) -> (Vec<LostCheats>, Vec<String>) {
-    let (mut found, mut notes) = (Vec::new(), Vec::new());
-    let mut look = |root: &Path, below: &Path, at: u64, backup: &Path, hash: Option<&str>| {
-        let Some(place) = place_of(root, below) else {
+///
+/// `own_folder` gives, for a cheat folder and a folder in it named after a
+/// core's file, the folder that core really reads; `None` when it is no such
+/// folder or the core cannot say.
+pub fn lost_cheats(
+    data_dir: &Path,
+    own_folder: &dyn Fn(&Path, &str) -> Option<String>,
+) -> (Vec<LostCheats>, Vec<String>) {
+    let (mut found, mut notes) = (Vec::<LostCheats>::new(), Vec::new());
+    // `backup`: what was replaced, or `None` for the written file itself.
+    let mut look = |root: &Path, below: &Path, at: u64, backup: Option<(&Path, Option<&str>)>| {
+        let Some(mut place) = place_of(root, below) else {
             return;
         };
+        let written = place.path();
+        let moved = own_folder(root, &place.folder).filter(|own| *own != place.folder);
+        let misplaced = backup.is_none();
+        if misplaced && moved.is_none() {
+            return;
+        }
+        if let Some(own) = moved {
+            place.folder = own;
+        }
+        let from = backup.map_or(written.as_path(), |(path, _)| path);
+        if (found.iter()).any(|lost| lost.backup == from && lost.place == place) {
+            return;
+        }
         let bad = format!(
             "The earlier cheats for {} could not be checked: ",
             place.file_name
         );
-        let Some(bytes) = read_known(backup, hash) else {
-            notes.push(format!("{bad}the backup is missing or was altered."));
+        let bytes = match backup {
+            Some((path, hash)) => read_known(path, hash),
+            // Gone, or never there: nothing to offer.
+            None if !from.exists() => return,
+            None => read_cht(from).ok(),
+        };
+        let Some(bytes) = bytes else {
+            notes.push(if misplaced {
+                format!("{bad}{} could not be read.", from.display())
+            } else {
+                format!("{bad}the backup is missing or was altered.")
+            });
             return;
         };
         let before = match read_certain(&bytes) {
             Ok(before) => before,
             Err(why) => {
-                notes.push(format!("{bad}{why}. The backup is {}.", backup.display()));
+                notes.push(format!("{bad}{why}. The file is {}.", from.display()));
                 return;
             }
         };
@@ -406,7 +511,8 @@ pub fn lost_cheats(data_dir: &Path) -> (Vec<LostCheats>, Vec<String>) {
             found.push(LostCheats {
                 place,
                 at,
-                backup: backup.to_path_buf(),
+                backup: from.to_path_buf(),
+                misplaced,
                 cheats,
             });
         }
@@ -419,13 +525,23 @@ pub fn lost_cheats(data_dir: &Path) -> (Vec<LostCheats>, Vec<String>) {
             continue;
         }
         for entry in &journal.entries {
-            if entry.outcome == SharedApplyOutcome::ReplacedExisting
-                && let Ok(root) = journal.destination_root.to_path_buf()
-                && let Ok(below) = entry.plan_entry.destination_relative_path.to_path_buf()
+            let replaced = entry.outcome == SharedApplyOutcome::ReplacedExisting;
+            if !replaced && entry.outcome != SharedApplyOutcome::InstalledNew {
+                continue;
+            }
+            let (Ok(root), Ok(below)) = (
+                journal.destination_root.to_path_buf(),
+                entry.plan_entry.destination_relative_path.to_path_buf(),
+            ) else {
+                continue;
+            };
+            let at = journal.timestamp_unix_seconds;
+            look(&root, &below, at, None);
+            if replaced
                 && let Some(Ok(backup)) = entry.backup_path.as_ref().map(|b| b.to_path_buf())
             {
-                let at = journal.timestamp_unix_seconds;
-                look(&root, &below, at, &backup, entry.backup_digest.as_deref());
+                let known = (backup.as_path(), entry.backup_digest.as_deref());
+                look(&root, &below, at, Some(known));
             }
         }
     }
@@ -447,7 +563,8 @@ pub fn lost_cheats(data_dir: &Path) -> (Vec<LostCheats>, Vec<String>) {
             {
                 let at = run.started_at_unix_seconds;
                 let backup = Path::new(&backup.display);
-                look(root, below, at, backup, entry.previous_hash.as_deref());
+                let known = (backup, entry.previous_hash.as_deref());
+                look(root, below, at, Some(known));
             }
         }
     }

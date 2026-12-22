@@ -73,6 +73,7 @@ impl Page {
                     applies_on_load: None,
                     cores: Vec::new(),
                     reads_folder: |_, _| Ok(()),
+                    own_name: |_| Err("not asked".into()),
                     data_dir: dir.join("data"),
                     // Undo must not need RetroArch's folder of today.
                     target_root: Err("another RetroArch is selected".into()),
@@ -124,7 +125,7 @@ impl Page {
         for _ in 0..400 {
             self.frame(Vec::new());
             let s = &self.state;
-            if s.loading.is_none() && s.undoing.is_none() && s.loaded_at.is_some() {
+            if s.loading.is_none() && !s.is_changing() && s.loaded_at.is_some() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -219,4 +220,92 @@ fn without_a_test_source_nothing_is_read_or_drawn() {
     let mut state = State::default();
     state.ensure_fresh(&egui::Context::default(), true);
     assert!(!state.is_loading() && state.is_empty());
+}
+
+/// A cheat an older version put in the folder named after the core's file is
+/// offered, added only on a yes to the file RetroArch reads, and undone here.
+#[test]
+fn cheats_in_a_folder_retroarch_does_not_read_are_offered_and_added() {
+    use archivefs_core::patch_manager::{
+        CheatDestinationRequest, CheatInstallPreviewRequest, ChtInstallEntry, PreviewMatchStrength,
+        SharedApplyConfirmation, SharedApplyOptions, build_cheat_install_preview,
+        build_shared_transaction_plan, execute_shared_apply, resolve_cheat_destination,
+        stage_generated_cheat_file,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(d.path()).unwrap();
+    let cheats = dir.join("cheats");
+    std::fs::create_dir_all(cheats.join("Genesis Plus GX")).unwrap();
+    let real = cheats.join("Genesis Plus GX/Game.cht");
+    let mine = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"AA\"\n";
+    std::fs::write(&real, mine).unwrap();
+    // What those versions did.
+    let destination = resolve_cheat_destination(&CheatDestinationRequest {
+        profile_cheat_root: cheats.clone(),
+        retroarch_core: Some("genesis_plus_gx".into()),
+        retroarch_core_required: true,
+        platform: Some("Game Gear".into()),
+        content_basename: Some("Game".into()),
+        playlist_name: None,
+        catalogue_name: "Game".into(),
+    })
+    .unwrap();
+    let stray = ChtInstallEntry {
+        description: "Stray".into(),
+        code: "BB".into(),
+        enabled: true,
+        extra_fields: Default::default(),
+    };
+    let staged = stage_generated_cheat_file(&dir.join("staging"), "Game", &[stray], &[]).unwrap();
+    let report = build_cheat_install_preview(&CheatInstallPreviewRequest {
+        selected_archive: dir.join("Game.zip"),
+        platform: Some("Game Gear".into()),
+        verified_identity: "game".into(),
+        destination,
+        profile_cheat_root: cheats.clone(),
+        staged,
+        match_strength: PreviewMatchStrength::VerifiedExact,
+    })
+    .unwrap()
+    .report;
+    let staging = dir.join("staging");
+    let plan = build_shared_transaction_plan(&report, "profile", "test", &staging).unwrap();
+    execute_shared_apply(
+        &plan,
+        &SharedApplyOptions {
+            dry_run: false,
+            confirmation: Some(SharedApplyConfirmation {
+                plan_id: plan.plan_id.clone(),
+                general_approved: true,
+                replacement_approved: false,
+            }),
+            history_root: dir.join("data/shared-cheat-history"),
+            timestamp_unix_seconds: 7,
+            operation_id: "old".into(),
+            current_context: plan.context.clone(),
+            backup_root: dir.join("data/shared-cheat-backups"),
+        },
+    );
+    assert!(cheats.join("genesis_plus_gx/Game.cht").is_file());
+
+    let mut page = Page::new(&dir, |_| Ok(()));
+    assert!(!page.shows("bring back"), "the core is not known yet");
+    let source = page.state.test_source.as_mut().unwrap();
+    source.target_root = Ok(cheats.clone());
+    source.cores = vec![("genesis_plus_gx".into(), "/cores/g.so".into())];
+    source.own_name = |_| Ok("Genesis Plus GX".into());
+    page.press("Refresh cheat files");
+    assert!(page.shows("a folder RetroArch does not read") && page.shows("Stray"));
+    page.press("Bring back…");
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), mine);
+    page.press("Yes, add them");
+    let both = std::fs::read_to_string(&real).unwrap();
+    assert!(
+        both.contains("\"Mine\"") && both.contains("\"Stray\""),
+        "{both}"
+    );
+    assert!(page.shows("Added: Stray.") && !page.shows("Bring back…"));
+    page.press("Undo…");
+    page.press("Yes, undo it");
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), mine);
 }
