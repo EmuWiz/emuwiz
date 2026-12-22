@@ -253,6 +253,8 @@ pub(super) struct OwnGame {
     pub file: PathBuf,
     /// Its checksum is the one the discovery was made for.
     pub exact: bool,
+    /// The library's number for it, to look up its own cover.
+    pub game: i64,
 }
 
 /// The library's copies of each discovery's game, for one list.
@@ -285,6 +287,7 @@ impl Copies {
                 title: game.title.clone(),
                 file: game.archive.absolute_path.clone(),
                 exact: fit == KnownFit::Exact,
+                game: game.archive.id,
             });
         }
         if exhibit_explorable(entry) {
@@ -301,6 +304,16 @@ impl Copies {
     /// The player's own games to play this discovery in.
     pub(super) fn own(&self, entry: &KnownDiscovery) -> &[OwnGame] {
         self.own.get(&key(entry)).map_or(&[][..], Vec::as_slice)
+    }
+
+    /// The library game whose own cover stands in for this exhibit when it has
+    /// no screenshot: an exact copy first, else the first of the player's games.
+    pub(super) fn cover_game(&self, entry: &KnownDiscovery) -> Option<i64> {
+        let own = self.own(entry);
+        own.iter()
+            .find(|game| game.exact)
+            .or(own.first())
+            .map(|game| game.game)
     }
 
     /// How well the player's best copy fits this exhibit: an exact copy beats a
@@ -536,6 +549,20 @@ mod tests {
         assert_eq!(look(&library, &list).copies.own(&entry).len(), 1);
         identify(&mut library.games[0], &"f".repeat(40));
         assert!(look(&library, &list).copies.own(&entry).is_empty());
+    }
+
+    /// An exhibit without a screenshot borrows the cover of the player's own
+    /// game: the exact copy when there is one, never a game of another version.
+    #[test]
+    fn the_cover_comes_from_the_players_own_exact_copy_first() {
+        let list = list("Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro");
+        let mut library = library("MegaDrive", &["Zed (USA)", "Zed (Europe)"]);
+        let entry = list.search("", 1)[0].clone();
+        assert_eq!(look(&library, &list).copies.cover_game(&entry), Some(1));
+        identify(&mut library.games[1], SHA);
+        assert_eq!(look(&library, &list).copies.cover_game(&entry), Some(2));
+        let none = library("MegaDrive", &["Other game"]);
+        assert_eq!(look(&none, &list).copies.cover_game(&entry), None);
     }
 
     #[test]

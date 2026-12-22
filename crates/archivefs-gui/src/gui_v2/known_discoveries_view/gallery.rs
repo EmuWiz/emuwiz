@@ -174,6 +174,7 @@ pub(super) fn picture(
     name: Option<&str>,
     caption: &str,
     height: f32,
+    cover: Option<(&mut crate::gui_v2::artwork::Artwork, i64)>,
 ) {
     let size = egui::vec2(ui.available_width(), height);
     let (frame, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -189,7 +190,31 @@ pub(super) fn picture(
             let target = egui::Rect::from_center_size(frame.center(), size * scale);
             egui::Image::new((texture.id(), size)).paint_at(ui, target);
         }
-        None => fallback_panel(ui, frame, caption),
+        None => match cover.and_then(|(artwork, game)| own_cover(ui, artwork, game)) {
+            Some(texture) => {
+                let size = texture.size_vec2();
+                let scale = (frame.width() / size.x).min(frame.height() / size.y);
+                let target = egui::Rect::from_center_size(frame.center(), size * scale);
+                egui::Image::new((texture.id(), size)).paint_at(ui, target);
+            }
+            None => fallback_panel(ui, frame, caption),
+        },
+    }
+}
+
+/// The player's own cover for a library game: local artwork and covers already
+/// kept only, never a provider request. `None` until it is ready or when the
+/// game has none.
+fn own_cover(
+    _ui: &egui::Ui,
+    artwork: &mut crate::gui_v2::artwork::Artwork,
+    game: i64,
+) -> Option<egui::TextureHandle> {
+    use crate::gui_v2::artwork::Picture;
+    let key = artwork.request_local(game, crate::gui_v2::media_sources::Kind::Cover);
+    match artwork.pictures.get(&key) {
+        Some(Picture::Ready { texture, .. }) => Some(texture.clone()),
+        _ => None,
     }
 }
 
@@ -222,7 +247,11 @@ fn fallback_panel(ui: &egui::Ui, frame: egui::Rect, caption: &str) {
 impl KnownView {
     /// Draws the Museum's rooms. False when the whole list should be drawn
     /// instead: it is not loaded, has no exhibits, or was asked for.
-    pub(super) fn show_gallery(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(super) fn show_gallery(
+        &mut self,
+        ui: &mut egui::Ui,
+        artwork: Option<&mut crate::gui_v2::artwork::Artwork>,
+    ) -> bool {
         let Load::Ready(list) = &self.load else {
             return false;
         };
@@ -309,14 +338,19 @@ impl KnownView {
         // new exhibits, rooms and systems without a rebuild.
         self.refresh_controls(ui);
         if self.gallery.tab == Tab::Vault {
-            self.rooms(ui, &vault);
+            self.rooms(ui, &vault, artwork);
         } else {
-            self.rooms(ui, &exhibits);
+            self.rooms(ui, &exhibits, artwork);
         }
         true
     }
 
-    fn rooms(&mut self, ui: &mut egui::Ui, exhibits: &[KnownDiscovery]) {
+    fn rooms(
+        &mut self,
+        ui: &mut egui::Ui,
+        exhibits: &[KnownDiscovery],
+        mut artwork: Option<&mut crate::gui_v2::artwork::Artwork>,
+    ) {
         let copies = self.in_library.copies();
         let copies = copies.as_deref();
         let mut rooms: Vec<(&str, usize)> = Vec::new();
@@ -425,7 +459,7 @@ impl KnownView {
         let mut play = None;
         kit::card_grid(ui, "museum_cards", CARD_WIDTH, shown, |ui, index| {
             let entry = chosen[index];
-            self.card(ui, entry, copies, &mut play);
+            self.card(ui, entry, copies, &mut play, artwork.as_deref_mut());
         });
         if shown < chosen.len()
             && kit::secondary_button(ui, &format!("Show more ({} left)", chosen.len() - shown))
@@ -481,6 +515,7 @@ impl KnownView {
         entry: &KnownDiscovery,
         copies: Option<&Copies>,
         play: &mut Want,
+        artwork: Option<&mut crate::gui_v2::artwork::Artwork>,
     ) {
         let folder = self.list_folder.as_deref();
         let first = entry.evidence_files().first().copied();
@@ -492,6 +527,9 @@ impl KnownView {
             first,
             &entry.game,
             PICTURE_HEIGHT,
+            copies
+                .and_then(|copies| copies.cover_game(entry))
+                .zip(artwork),
         );
         if let Some(it) = &entry.restoration {
             super::restoration::origin_chip(ui, it);
