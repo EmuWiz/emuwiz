@@ -6,6 +6,7 @@
 //! are never touched. A changed catalogue reloads the library, so automatic
 //! identification checks again against it (and takes its verified library
 //! backup first, as always).
+use super::identity_review_page::get_catalogue::InList;
 use archivefs_core::dat::auto_catalogues::{self, AutoAdded, AutoState, Entered, Wish};
 use archivefs_core::dat::sources::ListChange;
 use archivefs_core::dat::updates::{ManagedDatSourceId, ManagedDatUpdateOutcome};
@@ -50,6 +51,12 @@ pub(super) struct State {
 enum Step {
     Enter(Vec<AutoAdded>, Why),
     LeaveOut(AutoAdded),
+    /// This catalogue proved itself on a game of the system it was asked for.
+    UseFor {
+        source_id: String,
+        platform: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,7 +79,9 @@ struct StepNews {
     note: Option<(&'static str, String)>,
     change: Option<ListChange>,
     /// Whether the list a game's page asked for is there now, or why not.
-    for_game: Option<(i64, Result<(), String>)>,
+    for_game: Option<(i64, Result<InList, String>)>,
+    /// The catalogue whose system was filled in.
+    used_for: Option<String>,
 }
 
 impl Step {
@@ -98,9 +107,10 @@ impl Step {
                             Entered::Refused(reason) | Entered::Failed(reason) => {
                                 Err(reason.clone())
                             }
-                            _ => Ok(()),
+                            Entered::Added(_) => Ok(InList::New),
+                            Entered::Settled(_) => Ok(InList::Before),
                         };
-                        if !matches!(for_game, Some((_, Ok(())))) {
+                        if !matches!(for_game, Some((_, Ok(_)))) {
                             for_game = Some((id, result));
                         }
                     }
@@ -140,6 +150,34 @@ impl Step {
                     change: undone.change,
                     ..StepNews::default()
                 });
+            }
+            Self::UseFor {
+                source_id,
+                platform,
+                name,
+            } => {
+                use archivefs_core::dat::sources::recognition::apply_automatic_match_for;
+                match apply_automatic_match_for(&files.list, &source_id, &platform) {
+                    Ok(None) => {}
+                    Ok(Some(change)) => tell(StepNews {
+                        note: Some((
+                            "Catalogue ready for its system",
+                            format!(
+                                "{name} is used for {platform} from now on: its header names that system and it verified your game. You can undo or change this on the DATs page."
+                            ),
+                        )),
+                        change: Some(change),
+                        used_for: Some(source_id),
+                        ..StepNews::default()
+                    }),
+                    Err(refusal) => tell(StepNews {
+                        note: Some((
+                            "Catalogue has no system yet",
+                            format!("{name} was not saved for {platform}. {refusal}"),
+                        )),
+                        ..StepNews::default()
+                    }),
+                }
             }
         }
     }
@@ -648,6 +686,9 @@ impl super::App {
                     if let (Some(change), Some(page)) = (news.change, self.catalogue_page()) {
                         page.hand_over_change(change);
                     }
+                    if let Some(source_id) = &news.used_for {
+                        self.game_dat_check.system_was_saved(source_id);
+                    }
                     if let Some((id, result)) = news.for_game {
                         self.catalogue_entered(id, result);
                     }
@@ -676,14 +717,9 @@ impl super::App {
         {
             return false;
         }
-        match self.catalogue_page() {
-            // An open page asks for it itself.
-            Some(page) => {
-                page.list_changes_over();
-                false
-            }
-            None => true,
-        }
+        // An open page that saw the changes asks for it itself.
+        self.catalogue_page()
+            .is_none_or(|page| !page.list_changes_over())
     }
 
     fn catalogue_page(&mut self) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {
@@ -697,6 +733,15 @@ impl super::App {
     pub(super) fn enter_catalogues_for_game(&mut self, id: i64, lists: Vec<AutoAdded>) {
         let steps = &mut self.dat_auto_update.steps;
         steps.push(Step::Enter(lists, Why::ForGame(id)));
+    }
+
+    /// Has the system of a catalogue that verified a game saved, by a worker.
+    pub(super) fn use_catalogue_for(&mut self, source_id: String, platform: String, name: String) {
+        self.dat_auto_update.steps.push(Step::UseFor {
+            source_id,
+            platform,
+            name,
+        });
     }
 
     /// The list is not changed under a page that is working with it or has
@@ -779,7 +824,8 @@ impl super::App {
         if let Some((index, add)) = answer {
             self.answer_unlisted_catalogue(index, add);
         }
-        if !self.dat_auto_update.steps.is_empty() && !self.catalogue_page_is_free() {
+        let joins = |step: &Step| matches!(step, Step::Enter(..));
+        if self.dat_auto_update.steps.iter().any(joins) && !self.catalogue_page_is_free() {
             ui.label(WAITS_FOR_PAGE);
         }
     }

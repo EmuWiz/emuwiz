@@ -20,8 +20,8 @@ use super::config::{
 };
 use super::validation::observation_text;
 use super::{
-    DatHealthState, DatSourceEntry, DatSourceKind, DatSourceRegistry, PlatformProvenance,
-    RecognitionReceipt, RecordedDatHeader,
+    DatHealthState, DatSourceEntry, DatSourceKind, DatSourceRegistry, ListChange,
+    PlatformProvenance, RecognitionReceipt, RecordedDatHeader,
 };
 use crate::dat::catalogue_recognition::{CatalogueRecognition, recognise_catalogue, same_platform};
 use crate::dat::model::DatEcosystem;
@@ -421,6 +421,52 @@ pub fn apply_automatic_matches(config_path: &Path) -> Result<Option<AppliedMatch
     }
     matches.sort_by(|a, b| a.source_id.cmp(&b.source_id));
     apply_safe_matches(config_path, &revision, &registry, &matches).map(Some)
+}
+
+/// Sets the system of one catalogue that has just proved itself on a game of
+/// `platform`, as recognised by EmuWiz and with the same Undo. `None`, writing
+/// nothing, when it has a system, when the person undid or cleared one, or
+/// when its header does not make `platform` certain. A save by someone else in
+/// between is read again, never overwritten.
+pub fn apply_automatic_match_for(
+    config_path: &Path,
+    source_id: &str,
+    platform: &str,
+) -> Result<Option<ListChange>, ApplyRefusal> {
+    let mut tries = 5;
+    loop {
+        let (config, before) = load_dat_sources_config_with_revision(config_path)
+            .map_err(|error| ApplyRefusal::Settings(DatSourcesSaveError::Failed(error)))?;
+        let (registry, _) = DatSourceRegistry::from_config(&config);
+        let Some(found) = registry
+            .get(source_id)
+            .filter(|entry| entry.platform.is_none() && !entry.automatic_system_declined)
+            .and_then(|entry| safe_match(entry, &recognition_state(entry)))
+            .filter(|found| same_platform(found.platform, platform))
+        else {
+            return Ok(None);
+        };
+        match apply_safe_matches(config_path, &before, &registry, &[found]) {
+            Ok(applied) => {
+                return Ok(Some(ListChange {
+                    before,
+                    after: applied.revision,
+                    added: Vec::new(),
+                    taken_out: None,
+                    recognised: applied
+                        .registry
+                        .get(source_id)
+                        .cloned()
+                        .into_iter()
+                        .collect(),
+                }));
+            }
+            Err(ApplyRefusal::Settings(DatSourcesSaveError::ChangedElsewhere)) if tries > 1 => {
+                tries -= 1;
+            }
+            Err(refusal) => return Err(refusal),
+        }
+    }
 }
 
 fn safe_match(entry: &DatSourceEntry, state: &RecognitionState) -> Option<SafeMatch> {

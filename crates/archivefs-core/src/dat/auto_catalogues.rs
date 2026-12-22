@@ -271,6 +271,8 @@ pub struct RunReport {
     /// (label, why) for lists looked at and left out.
     pub declined: Vec<(String, String)>,
     pub problems: Vec<String>,
+    /// Asked-for lists that were downloaded before, but whose file is gone.
+    pub gone: Vec<String>,
     /// Earlier additions that are not in the catalogue list (see [`unlisted`]).
     pub unlisted: Unlisted,
 }
@@ -467,6 +469,7 @@ fn add_to_list(
                     after,
                     added: vec![entry],
                     taken_out: None,
+                    recognised: Vec::new(),
                 };
                 return Ok(Some((before, change)));
             }
@@ -518,6 +521,7 @@ fn take_out_of_list(
                     after,
                     added: Vec::new(),
                     taken_out: Some(out),
+                    recognised: Vec::new(),
                 }));
             }
             Err(DatSourcesSaveError::ChangedElsewhere) if tries > 1 => tries -= 1,
@@ -635,6 +639,8 @@ fn run_lists(
         if let Some(before) = state.added.iter().find(|a| a.list_key == key) {
             if asked && before.dat_path.is_file() {
                 report.added.push(before.clone());
+            } else if asked {
+                report.gone.push(system.label().to_string());
             }
             continue;
         }

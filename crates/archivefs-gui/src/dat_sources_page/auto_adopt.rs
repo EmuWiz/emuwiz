@@ -19,9 +19,19 @@ impl DatSourcesPageState {
     }
 
     /// The worker is done: whatever number of lists it changed, the library is
-    /// read again once.
-    pub(crate) fn list_changes_over(&mut self) {
+    /// read again once. False when this page does not ask for that: it was
+    /// opened after the changes were saved, so it saw none.
+    pub(crate) fn list_changes_over(&mut self) -> bool {
+        let asked = self.identity_enrichment_generation;
         self.more_list_changes = false;
+        self.signal_list_changes();
+        self.identity_enrichment_generation != asked || !self.list_changes.is_empty()
+    }
+
+    /// The file was read again, so the changes still waiting are in it.
+    pub(super) fn list_changes_read(&mut self) {
+        self.list_changed |= !self.list_changes.is_empty();
+        self.list_changes.clear();
         self.signal_list_changes();
     }
 
