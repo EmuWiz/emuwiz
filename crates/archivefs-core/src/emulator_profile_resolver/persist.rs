@@ -73,9 +73,12 @@ pub fn remember_selection_to(
     let path = path.as_ref();
     let mut all = match read_all(path) {
         Ok(all) => all,
-        // A file that cannot be read must not keep the player from choosing
-        // again: it is kept beside, untouched, and a new file is started.
-        Err(_) if path.is_file() => {
+        // A file whose content cannot be understood must not keep the player
+        // from choosing again: it is kept beside, untouched, and a new file is
+        // started. A read that fails (permissions, a drive that does not
+        // answer for a moment) is refused with its reason instead, so a
+        // passing hiccup never sets good choices aside.
+        Err(ArchiveFsError::Config(_)) if path.is_file() => {
             set_aside(path)?;
             Vec::new()
         }
@@ -245,5 +248,28 @@ mod set_aside_tests {
             .collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(fs::read_to_string(&kept[0]).unwrap(), damaged);
+    }
+
+    /// Only content that cannot be understood is set aside: a selection
+    /// file that cannot be read at all is refused with its reason and left
+    /// exactly where it is.
+    #[test]
+    fn a_file_that_cannot_be_read_is_refused_and_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("selection.toml");
+        fs::create_dir(&path).unwrap();
+        let identity = CandidateIdentity {
+            emulator: InventoryEmulator::DuckStation,
+            executable: None,
+            profile_root: temp.path().to_path_buf(),
+        };
+        let mode = EmulatorSelectionMode::Preferred(identity);
+        assert!(remember_selection_to(&path, InventoryEmulator::DuckStation, &mode).is_err());
+        assert!(path.is_dir());
+        assert_eq!(
+            fs::read_dir(temp.path()).unwrap().count(),
+            1,
+            "nothing set aside"
+        );
     }
 }

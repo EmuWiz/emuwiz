@@ -359,7 +359,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn roots(home: &Path) -> DuckStationProfileDiscoveryRoots {
-        // No saved Setup choice from this machine reaches these tests.
+        // No saved Setup choice from this machine reaches these tests. Test
+        // choices are kept per thread (`emulator_install_choice`'s
+        // TEST_CHOICES is thread-local), so no other test can change them
+        // halfway through one of these.
         crate::emulator_install_choice::set_in_memory_for_test("DuckStation", None);
         DuckStationProfileDiscoveryRoots {
             home: home.join("home"),
