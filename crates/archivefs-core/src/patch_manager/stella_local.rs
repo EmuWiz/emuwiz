@@ -146,7 +146,14 @@ fn candidate_executables(roots: &StellaProfileDiscoveryRoots) -> Vec<StellaExecu
             .min(STELLA_MAX_EXPLICIT_EXECUTABLES)],
         &paths,
         StellaInstallationType::Explicit,
-        StellaInstallationType::Native,
+        // The ordinary profile is the one on `PATH`; without `PATH` there is
+        // only the `Explicit` profile, so a chosen program found nowhere
+        // else belongs to it.
+        if roots.path_env.is_some() {
+            StellaInstallationType::Native
+        } else {
+            StellaInstallationType::Explicit
+        },
     );
     paths.extend(listed);
     paths.sort();
