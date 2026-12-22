@@ -59,7 +59,7 @@ fn fx(text: &str) -> Fx {
     Fx { dir, ini, stores }
 }
 
-const CLOSED: &dyn Fn() -> RunState = &|| RunState::Closed;
+const CLOSED: &dyn Fn() -> RunState = &|| RunState::Stopped;
 
 #[test]
 fn a_fully_keyboard_pad_is_called_set_up_for_keyboard() {
@@ -230,4 +230,18 @@ fn a_symlinked_settings_file_is_refused() {
     std::os::unix::fs::symlink(&f.ini, &link).unwrap();
     let changes = plan(&no_pad(), 0, Mode::FillMissing).unwrap();
     assert!(apply(&f.stores, &link, &changes, CLOSED).is_err());
+}
+
+#[test]
+fn a_first_run_install_with_no_settings_file_is_never_given_a_partial_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let ini = dir.path().join("inis/PCSX2.ini");
+    let stores = Pcsx2Stores {
+        journal: dir.path().join("journal.json"),
+        backups: dir.path().join("backups"),
+    };
+    let changes = plan("", 0, Mode::FillMissing).unwrap();
+    let e = apply(&stores, &ini, &changes, CLOSED).unwrap_err();
+    assert!(e.contains("Start PCSX2 once"));
+    assert!(!ini.exists() && !ini.parent().unwrap().exists());
 }

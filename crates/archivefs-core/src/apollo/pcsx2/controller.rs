@@ -88,25 +88,20 @@ pub const PAD_KEYS: &[PadKey] = &[
 
 // ---------------------------------------------------------- run state
 
-/// Whether PCSX2 is running. The one shared answer (CHRONOS owns it) has these
-/// three values; `Unknown` never counts as closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunState {
-    Running,
-    Closed,
-    Unknown,
-}
+/// The shared "is the emulator running" answer: `Stopped`, `Running` or
+/// `Unknown` (never treated as stopped). CHRONOS owns the per-emulator call.
+pub use crate::emulator_update::QuiescenceEvidence as RunState;
 
-/// PLACEHOLDER until CHRONOS's shared "is the emulator running" function is
-/// on main: it always answers `Unknown`, so Apply and Undo refuse. Replace the
-/// body with a call to the shared function; do not add another check.
+/// PLACEHOLDER until CHRONOS's per-emulator function for PCSX2 is on main: it
+/// always answers `Unknown`, so Apply and Undo refuse. Replace only the body
+/// with a call to the shared function; do not add another check.
 pub fn pcsx2_run_state() -> RunState {
     RunState::Unknown
 }
 
 fn require_closed(state: RunState) -> Result<(), String> {
     match state {
-        RunState::Closed => Ok(()),
+        RunState::Stopped => Ok(()),
         RunState::Running => Err("PCSX2 is running. Close it and try again.".into()),
         RunState::Unknown => Err(
             "EmuWiz can't tell whether PCSX2 is running, so it won't change its settings. \

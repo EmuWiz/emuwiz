@@ -251,7 +251,19 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             }
         });
 
-    if view.status.verdict != PadVerdict::Controller {
+    if view.text.is_none() {
+        // PCSX2 has not run yet: its own first-run setup must come first, so
+        // EmuWiz does not create a partial settings file.
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "PCSX2 hasn't created its settings yet. Start PCSX2 once and finish its first-run setup, then come back here.",
+                )
+                .color(ui.visuals().warn_fg_color),
+            )
+            .wrap(),
+        );
+    } else if view.status.verdict != PadVerdict::Controller {
         offer(ui, state, view);
     }
     if let Some((ok, text)) = &state.message {
