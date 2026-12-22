@@ -1167,7 +1167,8 @@ impl Workshop {
             Err(e) => format!("There is no folder for evidence ({e})."),
         };
         format!(
-            "STOPPED: {reason}. Changing values is now off for the rest of this session. {kept}"
+            "STOPPED: {reason}. Changing values is now off for the rest of this session; to change \
+values again, close this session and start a new one. {kept}"
         )
     }
 

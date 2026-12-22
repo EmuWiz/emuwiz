@@ -393,7 +393,12 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
         Screen::Starting => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Starting the game and checking that frames can be counted…");
+                ui.label(if page.ps3.is_some() {
+                    "Starting the game in RPCS3. This takes up to a minute: the search can \
+                     begin once the game is running and its memory is in place."
+                } else {
+                    "Starting the game and checking that frames can be counted…"
+                });
             });
             stop_link(ui, page, &mut click);
         }
@@ -1230,7 +1235,8 @@ fn workshop(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)
     if page.writing_stopped {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            "Changing values is off for the rest of this session.",
+            "Changing values is off for the rest of this session. To change values again, close it \
+             and start a new session.",
         );
     }
     let idle = !page.waiting && !page.writing_stopped;

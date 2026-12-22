@@ -33,6 +33,10 @@ pub const SEARCHED: [(u64, u64); 3] = [
 ];
 /// The console's smallest memory mapping.
 const GRAIN: u64 = 0x1_0000;
+/// What [`Rpcs3Backend::moves`] compares, per place.
+const MOVE_SAMPLE: usize = 4096;
+/// How long the game runs between the two samples.
+const MOVE_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 /// A page: a mapping can end at any of these.
 const PAGE: u64 = 0x1000;
 /// The most memory believed: the console has 256 MiB of main memory.
@@ -271,6 +275,40 @@ impl<S: Read + Write> Rpcs3Backend<S> {
             ));
         }
         Ok(before)
+    }
+
+    /// Whether the game moves on between two stops [`MOVE_GAP`] apart: some
+    /// of its memory (the first [`MOVE_SAMPLE`] bytes of up to eight places,
+    /// stacks and heap included) is different the second time. A game
+    /// paused in RPCS3's own window cannot be told apart from a running one
+    /// by the debugger, but its memory does not change. A game that changes
+    /// nothing at all for a moment also reads as "not moving", so a no answer
+    /// is a warning, never proof.
+    pub fn moves(&mut self) -> Result<bool, BackendError> {
+        let places: Vec<u64> = self
+            .regions
+            .iter()
+            .map(|r| r.start)
+            .chain(
+                self.regions
+                    .iter()
+                    .filter(|r| r.len > 2 * MOVE_SAMPLE as u64)
+                    .map(|r| r.start + r.len - MOVE_SAMPLE as u64),
+            )
+            .take(8)
+            .collect();
+        let take = |this: &mut Self| {
+            this.stopped(|t| {
+                places
+                    .iter()
+                    .map(|at| t.gdb.read_memory(*at, MOVE_SAMPLE))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+        };
+        let first = take(self)?;
+        std::thread::sleep(MOVE_GAP);
+        let second = take(self)?;
+        Ok(first != second)
     }
 
     /// Runs `with` on the stopped game and leaves it as it was found. If the
