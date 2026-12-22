@@ -261,7 +261,8 @@ fn blue_check_button_completes_read_only_journey_at_1024x600() {
     let f = Fixture::new();
     let ctx = egui::Context::default();
     let mut s = State::default();
-    click(&mut s, &ctx, &f.request, "Check the BIOS");
+    // The check starts by itself on the worker: no button press needed.
+    frame(&mut s, &ctx, &f.request, vec![]);
     for _ in 0..400 {
         frame(&mut s, &ctx, &f.request, vec![]);
         if s.result.is_some() {
@@ -273,6 +274,8 @@ fn blue_check_button_completes_read_only_journey_at_1024x600() {
         s.result.as_ref().map(|r| &r.state),
         Some(&GameFirmwareState::Ready)
     );
+    let out = frame(&mut s, &ctx, &f.request, vec![]);
+    assert!(text_rect(&out, "Check again").is_some());
     click(&mut s, &ctx, &f.request, "Details");
     let out = frame(&mut s, &ctx, &f.request, vec![]);
     assert!(text_rect(&out, "Firmware: found and verified").is_some());
@@ -410,4 +413,48 @@ fn unresolved_core_paths_are_not_inspected_or_used_as_evidence() {
             .iter()
             .any(|e| e.provenance.contains("no inspection was attempted"))
     );
+}
+
+#[test]
+fn a_verified_answer_stays_on_screen_when_it_gets_old() {
+    let f = Fixture::new();
+    let readiness = inspection::inspect(f.request.clone()).unwrap();
+    let sentence = summary_sentence(
+        Some((
+            readiness.requirement.label.as_str(),
+            readiness.state.clone(),
+        )),
+        false,
+        false,
+    );
+    assert!(sentence.contains("found and verified"), "{sentence}");
+    assert!(!sentence.contains("out of date"), "{sentence}");
+    // Sixty seconds on, the page still says the same.
+    let mut s = State {
+        key: format!("{:?}", f.request),
+        result: Some(readiness),
+        completed: Some(Instant::now() - Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let out = frame(&mut s, &ctx, &f.request, vec![]);
+    assert!(text_rect(&out, &sentence).is_some());
+    assert!(text_rect(&out, "Check again").is_some());
+}
+
+#[test]
+fn a_game_that_needs_no_bios_shows_no_panel() {
+    let f = Fixture::new();
+    let mut readiness = inspection::inspect(f.request.clone()).unwrap();
+    readiness.state = GameFirmwareState::NotRequired;
+    let mut s = State {
+        key: format!("{:?}", f.request),
+        result: Some(readiness),
+        completed: Some(Instant::now()),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let out = frame(&mut s, &ctx, &f.request, vec![]);
+    assert!(text_rect(&out, "BIOS / firmware").is_none());
+    assert!(text_rect(&out, "Check again").is_none());
 }

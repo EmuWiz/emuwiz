@@ -459,16 +459,29 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
 
 /// Which copy of the emulator this is and who picked it, in words the
 /// player knows; the internal profile id stays in the technical details.
-fn copy_in_words(name: &str, profile: &str) -> String {
+fn copy_in_words(
+    name: &str,
+    profile: &str,
+    saved: Option<&archivefs_core::emulator_install_choice::Choice>,
+) -> String {
+    use archivefs_core::emulator_install_choice::Choice;
     let id = profile.to_ascii_lowercase();
-    let kind = if id.contains("flatpak") {
+    let flatpak = id.contains("flatpak");
+    let kind = if flatpak {
         Some("Flatpak")
     } else if id.contains("portable") {
         Some("portable copy")
     } else {
         None
     };
-    let who = if player_chose(name) {
+    // "Your choice" only when the copy shown IS the saved one: a Flatpak
+    // choice with a Flatpak shown, a program choice with a program shown.
+    let yours = match saved {
+        Some(Choice::Flatpak { .. }) => flatpak,
+        Some(Choice::Path { .. }) => !flatpak,
+        None => false,
+    };
+    let who = if yours {
         "your choice"
     } else {
         "chosen automatically"
@@ -479,17 +492,21 @@ fn copy_in_words(name: &str, profile: &str) -> String {
     }
 }
 
-/// Whether the player saved a choice of copy for this emulator (an
-/// in-memory answer after the first read; no file is read per frame).
-fn player_chose(name: &str) -> bool {
+/// The saved choice for the emulator whose copy is shown (an in-memory
+/// answer after the first read; no file is read per frame).
+fn saved_choice_for(
+    name: &str,
+    profile: &str,
+) -> Option<archivefs_core::emulator_install_choice::Choice> {
     #[cfg(test)]
     {
-        let _ = name;
-        false
+        let _ = (name, profile);
+        None
     }
     #[cfg(not(test))]
     {
-        archivefs_core::emulator_install_choice::get(name).is_some()
+        let id = crate::emulator_setup::chosen_copy::choice_id_for(name, profile)?;
+        archivefs_core::emulator_install_choice::get(id)
     }
 }
 
@@ -509,7 +526,11 @@ fn emulator(sources: Sources<'_>) -> Fact {
         return plain(
             "Emulator",
             emulator.name.clone(),
-            Some(copy_in_words(&emulator.name, &emulator.profile)),
+            Some(copy_in_words(
+                &emulator.name,
+                &emulator.profile,
+                saved_choice_for(&emulator.name, &emulator.profile).as_ref(),
+            )),
         );
     }
     if summary.status == ReadinessPresentationState::Checking {
@@ -600,16 +621,68 @@ mod tests;
 #[cfg(test)]
 mod copy_words_tests {
     use super::copy_in_words;
+    use archivefs_core::emulator_install_choice::Choice;
+
+    fn flatpak() -> Choice {
+        Choice::Flatpak {
+            app_id: "net.pcsx2.PCSX2".into(),
+        }
+    }
+    fn program() -> Choice {
+        Choice::Path {
+            path: "/apps/PCSX2.AppImage".into(),
+        }
+    }
 
     #[test]
     fn the_copy_is_named_in_words_and_never_by_its_id() {
-        let line = copy_in_words("PCSX2", "pcsx2-flatpak-user-3cbb80dc77e52892");
+        let line = copy_in_words("PCSX2", "pcsx2-flatpak-user-3cbb80dc77e52892", None);
         assert_eq!(line, "PCSX2 (Flatpak) · chosen automatically");
         assert!(!line.contains("3cbb"), "{line}");
         assert_eq!(
-            copy_in_words("PCSX2", "pcsx2-native-1a2b"),
+            copy_in_words("PCSX2", "pcsx2-native-1a2b", None),
             "PCSX2 · chosen automatically"
         );
-        assert_eq!(copy_in_words("PCSX2", ""), "PCSX2 · chosen automatically");
+        assert_eq!(
+            copy_in_words("PCSX2", "", None),
+            "PCSX2 · chosen automatically"
+        );
+    }
+
+    #[test]
+    fn it_is_your_choice_only_when_the_copy_shown_is_the_saved_one() {
+        let shown = "pcsx2-flatpak-user-3cbb80dc77e52892";
+        assert_eq!(
+            copy_in_words("PCSX2", shown, Some(&flatpak())),
+            "PCSX2 (Flatpak) · your choice"
+        );
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-native-1a2b", Some(&program())),
+            "PCSX2 · your choice"
+        );
+    }
+
+    #[test]
+    fn a_saved_choice_never_makes_another_copy_yours() {
+        // Play once, or a choice that can't be used: another copy is shown.
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-native-1a2b", Some(&flatpak())),
+            "PCSX2 · chosen automatically"
+        );
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-flatpak-user-1", Some(&program())),
+            "PCSX2 (Flatpak) · chosen automatically"
+        );
+    }
+
+    #[test]
+    fn the_saved_id_comes_from_the_profile_when_the_name_differs() {
+        use crate::emulator_setup::chosen_copy::choice_id_for;
+        assert_eq!(
+            choice_id_for("PCSX2 emulator", "pcsx2-flatpak-user-1"),
+            Some("PCSX2")
+        );
+        assert_eq!(choice_id_for("DuckStation", ""), Some("DuckStation"));
+        assert_eq!(choice_id_for("Something else", "unknown-1"), None);
     }
 }

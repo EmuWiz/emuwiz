@@ -122,40 +122,65 @@ impl State {
             .unwrap_or_else(|| reason.to_string());
         self.select(key);
         self.poll();
+        let unavailable = match request.as_ref().map(|r| &r.source) {
+            Some(Source::Unavailable(reason)) => Some(reason.clone()),
+            _ => None,
+        };
+        // Start the check by itself, on the worker: when the game is first
+        // shown and again whenever its emulator profile or files change
+        // (`select` drops the old answer when the request changes).
+        if let Some(request) = &request
+            && unavailable.is_none()
+            && self.result.is_none()
+            && self.job.is_none()
+            && self.error.is_none()
+        {
+            self.start(ui.ctx().clone(), request.clone());
+        }
+        // No panel while the first answer is on its way, nor for a game
+        // that needs no BIOS (or whose emulator looks after its own).
+        if self.job.is_some() && self.result.is_none() && self.error.is_none() {
+            return;
+        }
+        if self.result.as_ref().is_some_and(|r| {
+            matches!(
+                r.state,
+                GameFirmwareState::NotRequired | GameFirmwareState::EmulatorManaged
+            )
+        }) {
+            return;
+        }
         ui.label(egui::RichText::new("BIOS / firmware").strong());
         let Some(request) = request else {
-            ui.label("EmuWiz can't tell which emulator will start this game yet. Choose one under Can I play it?.");
+            ui.label("EmuWiz can't tell which emulator will start this game yet. Choose one under Can I play it?");
             ui.collapsing("Details", |ui| {
                 ui.label(format!("Unknown: {reason}"));
             });
             return;
         };
-        let unavailable = match &request.source {
-            Source::Unavailable(reason) => Some(reason.clone()),
-            _ => None,
-        };
-        let expired = self
-            .completed
-            .is_none_or(|at| at.elapsed() > Duration::from_secs(30));
+        // The last answer stays on screen; its age is a detail.
         ui.label(summary_sentence(
-            self.result.as_ref().map(|r| {
-                (
-                    r.requirement.label.as_str(),
-                    self.displayed_state().unwrap_or(GameFirmwareState::Unknown),
-                )
-            }),
-            self.job.is_some(),
+            self.result
+                .as_ref()
+                .map(|r| (r.requirement.label.as_str(), r.state.clone())),
             self.error.is_some(),
             unavailable.is_some(),
-            expired,
         ));
+        let label = if self.result.is_some() {
+            "Check again"
+        } else {
+            "Check the BIOS"
+        };
         if unavailable.is_none()
             && ui
-                .add_enabled(self.job.is_none(), egui::Button::new("Check the BIOS"))
+                .add_enabled(self.job.is_none(), egui::Button::new(label))
                 .clicked()
         {
             self.start(ui.ctx().clone(), request.clone());
         }
+        let expired = self
+            .completed
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(30));
         ui.collapsing("Details", |ui| {
             ui.small("Read-only: this never downloads anything, changes settings or starts the emulator. It does not prove the game will run.");
             ui.small(inventory_note(inventory));
@@ -173,12 +198,13 @@ impl State {
                     "Firmware: {}",
                     state_words(self.displayed_state().unwrap_or(GameFirmwareState::Unknown))
                 ));
-                if expired {
-                    ui.label("This observed snapshot expired. Recheck before relying on its evidence.");
-                } else {
-                    ui.small("Observed snapshot only. Recheck after changing files or settings; Launch performs its own checks.");
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                if let Some(at) = self.completed {
+                    ui.small(format!("Checked {} seconds ago.", at.elapsed().as_secs()));
                 }
+                if expired {
+                    ui.small("This is an older snapshot. Press Check again to refresh it.");
+                }
+                ui.small("Observed snapshot only; Launch performs its own checks.");
                 ui.label(freshness_words(if expired { FirmwareFreshnessState::Stale } else { r.freshness.state }));
                 for item in r.evidence.iter().take(12) {
                     if let Some(path) = &item.path {
@@ -200,26 +226,19 @@ impl State {
 /// button beside it) what to press.
 fn summary_sentence(
     result: Option<(&str, GameFirmwareState)>,
-    checking: bool,
     failed: bool,
     unavailable: bool,
-    expired: bool,
 ) -> String {
-    if checking {
-        return "Checking the BIOS…".into();
-    }
     if unavailable {
         return "EmuWiz can't check the BIOS for this game here.".into();
     }
-    if failed {
-        return "The BIOS check didn't finish. Press Check the BIOS to try again.".into();
-    }
     let Some((what, state)) = result else {
-        return "EmuWiz hasn't checked this game's BIOS yet. Press Check the BIOS.".into();
+        return if failed {
+            "The BIOS check didn't finish. Press Check the BIOS to try again.".into()
+        } else {
+            "EmuWiz hasn't checked this game's BIOS yet. Press Check the BIOS.".into()
+        };
     };
-    if expired {
-        return "This BIOS check is out of date. Press Check the BIOS again.".into();
-    }
     match state {
         GameFirmwareState::Ready => format!("The {what} is found and verified."),
         GameFirmwareState::NotRequired => "This game needs no BIOS.".into(),
@@ -228,7 +247,7 @@ fn summary_sentence(
             "EmuWiz can't find the {what}. Add it in the emulator's setup, then check again."
         ),
         GameFirmwareState::Stale | GameFirmwareState::Unknown => {
-            "EmuWiz can't tell yet whether the BIOS is there. Press Check the BIOS.".into()
+            "EmuWiz can't tell yet whether the BIOS is there. Press Check again.".into()
         }
         other => format!("The {what} is {}. See Details.", state_words(other)),
     }

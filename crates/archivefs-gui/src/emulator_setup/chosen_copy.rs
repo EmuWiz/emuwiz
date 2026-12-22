@@ -342,6 +342,27 @@ pub(crate) fn stopped_by_chosen_copy(candidate: &LaunchCandidate) -> bool {
         })
 }
 
+/// The id a copy of an emulator is saved under, from the profile id the
+/// launch check names (`pcsx2-flatpak-user-…`) or, failing that, the name the
+/// player knows it by. `None` for an emulator whose copy can't be chosen.
+#[must_use]
+pub(crate) fn choice_id_for(name: &str, profile: &str) -> Option<&'static str> {
+    let adapter = profile
+        .split(['-', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    CHOOSABLE
+        .iter()
+        .find(|entry| !adapter.is_empty() && entry.adapter_id == adapter)
+        .or_else(|| {
+            CHOOSABLE
+                .iter()
+                .find(|entry| entry.display_name.eq_ignore_ascii_case(name))
+        })
+        .map(|entry| entry.choice_id)
+}
+
 /// The name the player knows the emulator saved under `adapter_id` by, for
 /// an emulator whose finders honour a saved choice.
 #[must_use]
