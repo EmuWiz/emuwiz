@@ -300,6 +300,9 @@ pub(crate) fn show(
                         .map_err(|e| e.to_string())?;
                     roots.explicit_executables = vec![path];
                     roots.path_override = Some(vec![]);
+                    // Only the chosen program, not the folder EmuWiz's own
+                    // AppImage was started from.
+                    roots.appimage_directory = None;
                     let profiles = pm::discover_ppsspp_profiles(&roots)
                         .profiles
                         .into_iter()
