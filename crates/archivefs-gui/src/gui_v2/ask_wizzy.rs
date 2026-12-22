@@ -344,9 +344,6 @@ fn grounded_prompt(redactor: &AiRedactor, page: &str, page_id: &str, question: &
     ask_ai::redacted_prompt_with_facts(redactor, page, question, &known)
 }
 
-/// The optional AI part of the window. Nothing is sent until the person has
-/// seen the redacted text and pressed Send; it is advice only and can be
-/// cancelled.
 /// The most the quiet look at the saved address waits.
 const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -373,7 +370,9 @@ fn unreachable_block(ui: &mut egui::Ui, message: &str, address: &str) -> (bool, 
     (again, settings)
 }
 
-/// Returns true when the person asked for the AI settings.
+/// The optional AI part of the window. Nothing is sent until the person has
+/// seen the redacted text and pressed Send; it is advice only and can be
+/// cancelled. Returns true when the person asked for the AI settings.
 fn ai_section(
     ui: &mut egui::Ui,
     provider: &Provider,
@@ -438,7 +437,9 @@ fn ai_section(
             }
         }
         Phase::Review(text) => {
-            ui.label("This is exactly what will be sent to your AI:");
+            ui.label(
+                "This is what will be sent to your AI (the fixed instruction is under Details):",
+            );
             // Buttons first, so Send and Edit never need a scroll to reach.
             ui.horizontal(|ui| {
                 if ui.button("Send").clicked() {
@@ -472,6 +473,9 @@ fn ai_section(
                 }
             });
             ui.group(|ui| ui.label(text));
+            ui.collapsing("Details: the fixed instruction sent with it", |ui| {
+                ui.label(ask_ai::SYSTEM_INSTRUCTION);
+            });
         }
         Phase::Waiting(cancel) => {
             ui.horizontal(|ui| {

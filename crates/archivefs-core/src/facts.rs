@@ -390,7 +390,9 @@ pub fn grounding(ctx: &PageContext<'_>, question: &str, max: usize) -> Vec<Strin
         .filter_map(|r| {
             let have = keywords(&format!("{} {}", r.topic, r.text));
             let hits = wanted.iter().filter(|w| have.contains(w)).count();
-            (hits > 0).then_some((hits, r))
+            // One shared word is not a match: two are needed, or no fact is
+            // given at all.
+            (hits >= MIN_SHARED_WORDS).then_some((hits, r))
         })
         .collect();
     // Most matching words first; the id keeps equal scores in a fixed order.
@@ -398,9 +400,15 @@ pub fn grounding(ctx: &PageContext<'_>, question: &str, max: usize) -> Vec<Strin
     scored
         .into_iter()
         .take(max)
-        .map(|(_, r)| format!("{} ({})", r.text, r.source))
+        .map(|(_, r)| format!("{} ({GROUNDED_SOURCE})", r.text))
         .collect()
 }
+
+/// How many question words a fact must share before it is offered to the model.
+const MIN_SHARED_WORDS: usize = 2;
+/// The only source the model and the person see for a grounded fact: internal
+/// file and folder names never leave the program.
+const GROUNDED_SOURCE: &str = "Mr Wizzy's checked notes";
 
 pub fn about_collection(summary: &CollectionSummary) -> Vec<Fact> {
     let src = "your library, as EmuWiz currently sees it";
@@ -733,9 +741,17 @@ mod tests {
         let verified: Vec<String> = rows()
             .iter()
             .filter(|r| r.status == "verified")
-            .map(|r| format!("{} ({})", r.text, r.source))
+            .map(|r| format!("{} ({GROUNDED_SOURCE})", r.text))
             .collect();
         assert!(lines.iter().all(|l| verified.contains(l)));
+        // No internal file or folder name is ever shown as a source.
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("bigbrain") && !l.contains("docs/") && !l.contains(".md"))
+        );
+        // A single shared word is not enough.
+        assert!(grounding(&none, "cheats", 4).is_empty());
         // A question that matches nothing returns nothing, not a guess.
         assert!(grounding(&none, "zxqv plorf", 4).is_empty());
         assert!(grounding(&none, "", 4).is_empty());

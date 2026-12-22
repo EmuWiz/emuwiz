@@ -41,7 +41,9 @@ const MAX_REPLY_BYTES: u64 = 256 * 1024;
 /// Questions are cut to this many characters before they are redacted.
 const MAX_QUESTION_CHARS: usize = 600;
 
-const SYSTEM: &str = "You are Mr Wizzy, a friendly helper inside EmuWiz, a retro game \
+/// The fixed instruction that goes with every question; shown to the person
+/// under Details before anything is sent.
+pub const SYSTEM_INSTRUCTION: &str = "You are Mr Wizzy, a friendly helper inside EmuWiz, a retro game \
 collection manager. Give short, plain advice for an ordinary person. You can only advise: \
 never claim to have changed anything, and never invent menu names. If you are unsure, say so.";
 
@@ -118,9 +120,15 @@ fn build_prompt(
     question: &str,
     facts: Option<&[String]>,
 ) -> String {
-    let question: String = question.trim().chars().take(MAX_QUESTION_CHARS).collect();
+    // Redact first, then cut, so a cut can never split an address or an email
+    // into a piece the redactor no longer recognises.
+    let question: String = redactor
+        .text(question.trim())
+        .chars()
+        .take(MAX_QUESTION_CHARS)
+        .collect();
     let head = format!("Page: {}", redactor.text(page.trim()));
-    let tail = format!("Question: {}", redactor.text(&question));
+    let tail = format!("Question: {question}");
     let Some(facts) = facts else {
         return format!("{head}\n{tail}");
     };
@@ -157,7 +165,7 @@ pub fn run(
     if cancel.load(Ordering::SeqCst) {
         return None;
     }
-    let result = provider.ask(SYSTEM, prompt);
+    let result = provider.ask(SYSTEM_INSTRUCTION, prompt);
     if cancel.load(Ordering::SeqCst) {
         return None;
     }
@@ -627,6 +635,20 @@ mod tests {
         ] {
             assert!(!is_local_address(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_email_or_address_across_the_cut_is_never_left_partly_visible() {
+        let redactor = AiRedactor::default();
+        let filler = "a ".repeat(MAX_QUESTION_CHARS / 2 - 4);
+        let email = format!("{filler}write to person@example.com now");
+        let prompt = redacted_prompt(&redactor, "p", &email);
+        assert!(!prompt.contains("person@"), "{prompt}");
+        assert!(!prompt.contains("@exam"), "{prompt}");
+        let ip = format!("{filler}the box is 192.168.100.200 today");
+        let prompt = redacted_prompt(&redactor, "p", &ip);
+        assert!(!prompt.contains("192.168"), "{prompt}");
+        assert!(!prompt.contains("100.200"), "{prompt}");
     }
 
     #[test]
