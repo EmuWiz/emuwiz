@@ -2181,9 +2181,9 @@ impl ReadinessSources<'_> {
             crate::emulator_setup::chosen_copy::chosen_copy_named,
             |choice_id| {
                 if offered_here(choice_id) {
-                    crate::emulator_setup::chosen_copy::other_copy(choice_id)
+                    crate::emulator_setup::chosen_copy::other_copies(choice_id)
                 } else {
-                    None
+                    Vec::new()
                 }
             },
         );

@@ -116,18 +116,18 @@ pub(crate) fn chosen_copy_named(choice_id: &str) -> Option<String> {
     )
 }
 
-/// The one other installed copy "Use … instead" offers: for a chosen
-/// Flatpak Play can't start yet, the one program its finder finds; for a
-/// chosen program that has gone, the one AppImage an update renamed beside
-/// it, or the one other program its finder finds. `None` when there is none
-/// or more than one (the player then chooses in Emulator Setup). Reads the
-/// real installations, so it is never called from a test.
+/// Every other installed copy of the emulator saved under `choice_id`: for
+/// a chosen Flatpak Play can't start yet, the programs its finder finds; for
+/// a chosen program that has gone, the AppImage an update renamed beside it
+/// and the other programs its finder finds. Sorted, without duplicates.
+/// Reads the real installations, so it is never called from a test.
 #[must_use]
-pub(crate) fn other_copy(choice_id: &str) -> Option<PathBuf> {
+pub(crate) fn other_copies(choice_id: &str) -> Vec<PathBuf> {
     use archivefs_core::emulator_install_choice::{self as choices, Choice};
-    let mut found = match choices::get(choice_id)? {
-        Choice::Flatpak { .. } => choices::other_programs(choice_id),
-        Choice::Path { path } => {
+    let mut found = match choices::get(choice_id) {
+        None => return Vec::new(),
+        Some(Choice::Flatpak { .. }) => choices::other_programs(choice_id),
+        Some(Choice::Path { path }) => {
             let mut found: Vec<PathBuf> = choices::renamed_appimage(&path).into_iter().collect();
             found.extend(choices::other_programs(choice_id));
             found
@@ -135,7 +135,16 @@ pub(crate) fn other_copy(choice_id: &str) -> Option<PathBuf> {
     };
     found.sort();
     found.dedup();
-    match found.as_slice() {
+    found
+}
+
+/// The one other installed copy "Use … instead" offers ([`other_copies`]).
+/// `None` when there is none or more than one (the player then chooses in
+/// Emulator Setup). Reads the real installations, so it is never called
+/// from a test.
+#[must_use]
+pub(crate) fn other_copy(choice_id: &str) -> Option<PathBuf> {
+    match other_copies(choice_id).as_slice() {
         [one] => Some(one.clone()),
         _ => None,
     }
@@ -160,6 +169,18 @@ pub(crate) const COPIES_CHANGED: &str = "The copies changed; look again.";
 const FLATPAK_NOT_STARTABLE: &str = "You chose the Flatpak version of ";
 const CANT_START_YET: &str = ", which EmuWiz can't start yet.";
 const OTHER_COPY_AT: &str = " Your other copy is at ";
+/// Ends the refusal of a chosen Flatpak that can't be started yet when no
+/// other copy of that emulator is installed: nothing in EmuWiz helps.
+const NO_OTHER_COPY: &str = " No other copy of ";
+
+/// The refusal of a chosen Flatpak that can't be started yet, with no other
+/// copy of that emulator installed.
+#[must_use]
+pub(crate) fn flatpak_without_other_copy(display_name: &str) -> String {
+    format!(
+        "{FLATPAK_NOT_STARTABLE}{display_name}{CANT_START_YET}{NO_OTHER_COPY}{display_name} is installed."
+    )
+}
 const GONE_START: &str = "The copy of ";
 
 /// The sentence shown wherever Play's refusal is shown. `chosen` names the
@@ -368,11 +389,13 @@ pub(crate) fn unfixable_line(detail: &str) -> Option<String> {
     if detail == MGBA_APPIMAGE_NOT_STARTABLE {
         return Some(MGBA_APPIMAGE_NOT_STARTABLE.to_owned());
     }
-    let (_, other) = flatpak_not_startable(detail)?;
-    if other.is_some() {
+    // Only when there is really no other copy: with one, "Use … instead";
+    // with several, Emulator Setup ("Choose another") to pick one.
+    let (_, _) = flatpak_not_startable(detail)?;
+    let name = refusal_entry(detail)?.display_name;
+    if !detail.ends_with(&format!("{NO_OTHER_COPY}{name} is installed.")) {
         return None;
     }
-    let name = refusal_entry(detail)?.display_name;
     Some(format!(
         "EmuWiz can't start the Flatpak of {name} yet; install {name} another way, or play with another emulator."
     ))
@@ -409,16 +432,24 @@ pub(crate) fn offered_for(choice_id: &str, platform_id: &str) -> bool {
 /// usable settings folder because of the chosen copy. Worked out from this
 /// search's own answer, never from an earlier one. `problem` is
 /// `emulator_install_choice::chosen_copy_problem`, `chosen` is
-/// [`chosen_copy_named`] and `other` is [`other_copy`]; all take the id the
+/// [`chosen_copy_named`] and `other` is [`other_copies`] (an `Option` of one
+/// copy works too); all take the id the
 /// choice is saved under. `other` is asked only for a chosen Flatpak that
 /// can't be started yet and for a chosen copy that has gone.
 #[must_use]
-pub(crate) fn unusable(
+pub(crate) fn unusable<Others: IntoIterator<Item = PathBuf>>(
     profiles: &[StandaloneProfileInput],
     problem: impl Fn(&str) -> Option<ChosenCopyProblem>,
     chosen: impl Fn(&str) -> Option<String>,
-    other: impl Fn(&str) -> Option<PathBuf>,
+    other: impl Fn(&str) -> Others,
 ) -> Vec<Unusable> {
+    // The one other copy "Use … instead" offers, or how many there are.
+    let others = |choice_id: &str| {
+        let mut found: Vec<PathBuf> = other(choice_id).into_iter().collect();
+        found.sort();
+        found.dedup();
+        found
+    };
     CHOOSABLE
         .iter()
         .filter(|entry| {
@@ -442,14 +473,20 @@ pub(crate) fn unusable(
             let chosen = chosen(entry.choice_id);
             let sentence = match problem {
                 ChosenCopyProblem::FlatpakNotStartable => {
-                    let other = other(entry.choice_id).map(|path| path.display().to_string());
-                    sentence(entry.display_name, &problem, other.as_deref())
-                }
-                ChosenCopyProblem::Gone => match other(entry.choice_id) {
-                    Some(other) => {
-                        gone_with_other_copy(entry.display_name, chosen.as_deref(), &other)
+                    match others(entry.choice_id).as_slice() {
+                        [] => flatpak_without_other_copy(entry.display_name),
+                        [one] => sentence(
+                            entry.display_name,
+                            &problem,
+                            Some(one.display().to_string().as_str()),
+                        ),
+                        // Several: Emulator Setup, to choose one of them.
+                        _ => sentence(entry.display_name, &problem, None),
                     }
-                    None => sentence(entry.display_name, &problem, chosen.as_deref()),
+                }
+                ChosenCopyProblem::Gone => match others(entry.choice_id).as_slice() {
+                    [one] => gone_with_other_copy(entry.display_name, chosen.as_deref(), one),
+                    _ => sentence(entry.display_name, &problem, chosen.as_deref()),
                 },
                 ChosenCopyProblem::NotReady
                     if entry.adapter_id == "mgba"
@@ -1518,7 +1555,7 @@ mod tests {
     fn dreamcast_after_both_steps(
         profiles: &[StandaloneProfileInput],
         problem: Option<ChosenCopyProblem>,
-        other: Option<PathBuf>,
+        other: &[PathBuf],
         reasons: &[(String, String)],
     ) -> (LaunchPlan, LaunchPlan, Vec<Unusable>) {
         const FILE: &str = "/g/game.gdi";
@@ -1528,7 +1565,13 @@ mod tests {
             profiles,
             |id| problem.clone().filter(|_| id == "Flycast"),
             |id| (id == "Flycast").then(|| "/apps/Flycast/flycast.AppImage".to_owned()),
-            |id| other.clone().filter(|_| id == "Flycast"),
+            |id| {
+                if id == "Flycast" {
+                    other.to_vec()
+                } else {
+                    Vec::new()
+                }
+            },
         );
         let mut with_entries = profiles.to_vec();
         add_missing_entries(&mut with_entries, &found);
@@ -1585,7 +1628,7 @@ mod tests {
             ChosenCopyProblem::FlatpakNotStartable,
         ] {
             let (plan, today, found) =
-                dreamcast_after_both_steps(&[], Some(problem.clone()), None, &[]);
+                dreamcast_after_both_steps(&[], Some(problem.clone()), &[], &[]);
             assert!(is_retroarch(automatic(&today)), "{problem:?}: {today:?}");
             assert!(held(&plan), "{problem:?}: {plan:?}");
             assert_eq!(automatic(&plan), None, "{problem:?}: {plan:?}");
@@ -1639,6 +1682,65 @@ mod tests {
         }
     }
 
+    /// A chosen Flatpak EmuWiz can't start yet says "nothing helps" (no
+    /// Fix, the plain line) only when no other copy is installed. With one
+    /// other copy the Fix is "Use Flycast at … instead"; with more than one
+    /// it is Emulator Setup ("Choose another") to pick one of them.
+    #[test]
+    fn a_chosen_flatpak_says_nothing_helps_only_with_no_other_copy() {
+        let flatpak = || Some(ChosenCopyProblem::FlatpakNotStartable);
+        let installed = PathBuf::from("/usr/bin/flycast");
+        let several = [
+            PathBuf::from("/apps/Flycast/flycast.AppImage"),
+            installed.clone(),
+        ];
+
+        // No other copy.
+        let (plan, _, found) = dreamcast_after_both_steps(&[], flatpak(), &[], &[]);
+        assert_eq!(
+            found[0].sentence,
+            flatpak_without_other_copy("Flycast"),
+            "{found:?}"
+        );
+        let card = held_choice(&plan).expect("held");
+        assert!(card.fixes.is_empty(), "{:?}", card.fixes);
+        assert!(
+            card.unfixable
+                .as_deref()
+                .is_some_and(|line| line.contains("install Flycast another way")),
+            "{card:?}"
+        );
+
+        // One other copy: that copy.
+        let (plan, _, found) =
+            dreamcast_after_both_steps(&[], flatpak(), std::slice::from_ref(&installed), &[]);
+        assert_eq!(unfixable_line(&found[0].sentence), None);
+        let card = held_choice(&plan).expect("held");
+        assert_eq!(card.unfixable, None, "{card:?}");
+        assert_eq!(
+            card.fixes,
+            vec![(
+                ReadinessAction::UseOtherCopy("Flycast"),
+                "Use Flycast at /usr/bin/flycast instead".to_owned()
+            )]
+        );
+
+        // More than one other copy: Emulator Setup, never "nothing helps".
+        let (plan, _, found) = dreamcast_after_both_steps(&[], flatpak(), &several, &[]);
+        let said = &found[0].sentence;
+        assert!(flatpak_not_startable(said).is_some(), "{said}");
+        assert!(!said.contains(NO_OTHER_COPY), "{said}");
+        assert_eq!(use_other_copy(said), None, "{said}");
+        assert_eq!(unfixable_line(said), None, "{said}");
+        let card = held_choice(&plan).expect("held");
+        assert_eq!(card.unfixable, None, "{card:?}");
+        assert_eq!(
+            card.fixes,
+            vec![(ReadinessAction::SetUpEmulator, "Choose another".to_owned())]
+        );
+        assert!(card.play_once.is_some(), "{card:?}");
+    }
+
     /// (b) The chosen Flycast has gone but its settings folder exists, and
     /// one other copy is installed: Flycast's own "not set up" reason does
     /// not replace the chosen copy's sentence, so "Use Flycast at …
@@ -1662,7 +1764,7 @@ mod tests {
         let (plan, _, found) = dreamcast_after_both_steps(
             &[folder],
             Some(ChosenCopyProblem::Gone),
-            Some(other.clone()),
+            std::slice::from_ref(&other),
             &reasons,
         );
         let said = detail_of(&plan, "flycast").unwrap_or_default();
@@ -1699,12 +1801,8 @@ mod tests {
             FOLDER.to_owned(),
             archivefs_core::patch_manager::FLYCAST_NOT_SET_UP.to_owned(),
         )];
-        let (plan, today, found) = dreamcast_after_both_steps(
-            &[folder],
-            Some(ChosenCopyProblem::NotReady),
-            None,
-            &reasons,
-        );
+        let (plan, today, found) =
+            dreamcast_after_both_steps(&[folder], Some(ChosenCopyProblem::NotReady), &[], &reasons);
         assert!(is_retroarch(automatic(&today)), "{today:?}");
         assert!(held(&plan), "{plan:?}");
         assert_eq!(automatic(&plan), None, "{plan:?}");
@@ -1750,8 +1848,7 @@ mod tests {
         let mut state = LaunchChoiceState::default();
         let saved_before = state.preferences.clone();
 
-        let (plan, _, _) =
-            dreamcast_after_both_steps(&[], Some(ChosenCopyProblem::Gone), None, &[]);
+        let (plan, _, _) = dreamcast_after_both_steps(&[], Some(ChosenCopyProblem::Gone), &[], &[]);
         let once = play_once_choice(&plan).expect("RetroArch can start it once");
         assert!(once.option_id.starts_with("retroarch/"), "{once:?}");
         state.handle(LaunchChoiceAction::UseOnce(once.clone()));
@@ -1782,7 +1879,7 @@ mod tests {
 
         // The next Play: held again, with the same card.
         let (mut next, _, _) =
-            dreamcast_after_both_steps(&[], Some(ChosenCopyProblem::Gone), None, &[]);
+            dreamcast_after_both_steps(&[], Some(ChosenCopyProblem::Gone), &[], &[]);
         assert_eq!(
             archivefs_core::launch::launch_choice::apply(&mut next, state.inputs()),
             archivefs_core::launch::launch_choice::LaunchChoiceOutcome::NoChoice
@@ -2111,7 +2208,7 @@ mod tests {
             eligible: true,
             firmware: FirmwareReadiness::NotRequired,
         };
-        let (plan, _, found) = dreamcast_after_both_steps(&[folder], None, None, &[]);
+        let (plan, _, found) = dreamcast_after_both_steps(&[folder], None, &[], &[]);
         assert!(found.is_empty(), "{found:?}");
         assert!(
             plan.candidates
