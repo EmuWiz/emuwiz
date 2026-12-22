@@ -247,7 +247,7 @@ pub(crate) fn executable_paths(profile: &RetroArchProfile) -> Vec<&EncodedPath> 
 /// the sandbox always sees at the same path. Taken from the inspected
 /// profile's settings folder, never from `HOME`, and only when that folder
 /// has exactly the layout Flatpak gives the application.
-fn flatpak_data_root(profile: &RetroArchProfile) -> Option<PathBuf> {
+pub(crate) fn flatpak_data_root(profile: &RetroArchProfile) -> Option<PathBuf> {
     if profile.config_directory.path.lossy {
         return None;
     }

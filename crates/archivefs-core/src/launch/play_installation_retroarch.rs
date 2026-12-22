@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     FlatpakScope, InstallKind, PlayInstallation, PlayInstallationFacts, SaveFolder, SaveFolderKind,
-    gone,
+    SaveFoldersState, gone,
 };
 use crate::emulator_environment::HostReadOnlyFilesystem;
 use crate::emulator_environment::retroarch::installation_selection::{
@@ -20,10 +20,12 @@ use crate::emulator_environment::retroarch::installation_selection::{
 };
 use crate::emulator_environment::retroarch::{
     DiscoveryEnvironment, FLATPAK_APP_ID, PathPurpose, ProfileKind, ProfileRef, ProfileScope,
-    RetroArchEnvironmentReport, discover_retroarch_environment,
+    RetroArchEnvironmentReport, RetroArchProfile, discover_retroarch_environment,
 };
 use crate::launch::installation::LaunchInstallation;
-use crate::launch::retroarch_command::{configured_save_directory, executable_paths};
+use crate::launch::retroarch_command::{
+    configured_save_directory, executable_paths, flatpak_data_root,
+};
 
 const EMULATOR: &str = "retroarch";
 
@@ -32,7 +34,12 @@ pub(super) fn for_play(profile: ProfileRef, core_stem: &str) -> PlayInstallation
     let environment = DiscoveryEnvironment::from_process_environment();
     let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &environment)
         .map_err(|error| choice_sentence(&environment).unwrap_or_else(|| error.to_string()));
-    answer(profile, core_stem, report.as_ref().map_err(String::as_str))
+    answer(
+        profile,
+        core_stem,
+        report.as_ref().map_err(String::as_str),
+        &save_folders_uncertainty,
+    )
 }
 
 /// Why the saved installation choice stops Play, in plain words: unreadable
@@ -78,6 +85,7 @@ pub(super) fn answer(
     profile_ref: ProfileRef,
     core_stem: &str,
     report: Result<&RetroArchEnvironmentReport, &str>,
+    save_uncertainty: &dyn Fn(&RetroArchProfile) -> Option<String>,
 ) -> PlayInstallation {
     let report = match report {
         Ok(report) => report,
@@ -172,26 +180,65 @@ pub(super) fn answer(
         Ok(folder) => folder,
         Err(why) => return gone(EMULATOR, why),
     };
-    // An AppImage is started with `--config <file>`: that file is what it reads.
-    let config_file = (profile.profile_kind == ProfileKind::AppImage)
-        .then(|| exact(&profile.config_file.path, "settings file").ok())
-        .flatten();
-    let mut save_folders = Vec::new();
-    for (purpose, folder_kind) in [
-        (PathPurpose::Saves, SaveFolderKind::BatterySaves),
-        (PathPurpose::SaveStates, SaveFolderKind::SaveStates),
-    ] {
-        if let Ok(Some(path)) = configured_save_directory(profile, core, purpose) {
-            save_folders.push(SaveFolder {
-                kind: folder_kind,
-                path,
-            });
-        }
+    // The settings file RetroArch reads. Play blocks an AppImage whose file is
+    // missing (it is started with `--config <file>`) and any copy whose path
+    // cannot be written exactly.
+    let config_file = match exact(&profile.config_file.path, "settings file") {
+        Ok(file) => file,
+        Err(why) => return gone(EMULATOR, why),
+    };
+    if profile.profile_kind == ProfileKind::AppImage
+        && profile.config_file.probe != crate::emulator_environment::FsProbe::PresentFile
+    {
+        return gone(
+            EMULATOR,
+            "the RetroArch AppImage's settings file is unavailable; recheck Emulator Setup",
+        );
     }
     let core_library = match exact(&core.full_path, "core library") {
         Ok(path) => path,
         Err(why) => return gone(EMULATOR, why),
     };
+    // Play blocks a Flatpak core kept outside the Flatpak's own data folder,
+    // which its sandbox cannot see.
+    if profile.profile_kind == ProfileKind::Flatpak {
+        match flatpak_data_root(profile) {
+            Some(root) if core_library.starts_with(&root) => {}
+            _ => {
+                return gone(
+                    EMULATOR,
+                    "the selected core is kept outside the Flatpak RetroArch's own data folder, which its sandbox cannot see",
+                );
+            }
+        }
+    }
+    let mut save_folders = Vec::new();
+    let mut save_folders_state = match save_uncertainty(profile) {
+        Some(reason) => SaveFoldersState::CannotTell(reason),
+        None => SaveFoldersState::Known,
+    };
+    if save_folders_state == SaveFoldersState::Known {
+        for (purpose, folder_kind) in [
+            (PathPurpose::Saves, SaveFolderKind::BatterySaves),
+            (PathPurpose::SaveStates, SaveFolderKind::SaveStates),
+        ] {
+            match configured_save_directory(profile, core, purpose) {
+                Ok(Some(path)) => save_folders.push(SaveFolder {
+                    kind: folder_kind,
+                    path,
+                }),
+                Ok(None) => {}
+                Err(()) => {
+                    save_folders_state = SaveFoldersState::CannotTell(
+                        "a save folder path can't be written exactly".into(),
+                    );
+                }
+            }
+        }
+    }
+    if save_folders_state != SaveFoldersState::Known {
+        save_folders.clear();
+    }
     let name = match &kind {
         InstallKind::Flatpak {
             scope: FlatpakScope::System,
@@ -203,6 +250,9 @@ pub(super) fn answer(
     };
     PlayInstallation::Exact(Box::new(PlayInstallationFacts {
         emulator: EMULATOR.into(),
+        // "native/user" style: not the `native-user-<hash>` id of the cheat setup
+        // profiles (`discover_retroarch_cheat_setup_profiles`); the two are not
+        // interchangeable, and nothing compares them.
         profile_id: format!(
             "{}/{}",
             match profile.profile_kind {
@@ -220,13 +270,137 @@ pub(super) fn answer(
         program,
         launch,
         settings_folder,
-        config_file,
+        config_file: Some(config_file),
         overrides: Vec::new(),
         save_folders,
+        save_folders_state,
         core: Some(core_stem.to_string()),
         core_library: Some(core_library),
         shared_with: Vec::new(),
     }))
+}
+
+/// Reads one RetroArch settings file for what can move saves: includes,
+/// repeated save keys with different values, saves beside the game and
+/// sorting. Returns the reason (if any) and every key seen.
+fn scan_settings_file(
+    file: &Path,
+    what: &str,
+) -> (Option<String>, std::collections::HashMap<String, String>) {
+    use std::io::Read as _;
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut text = String::new();
+    if let Err(error) =
+        std::fs::File::open(file).and_then(|file| file.take(1024 * 1024).read_to_string(&mut text))
+    {
+        return (
+            Some(format!("RetroArch's {what} can't be read ({error})")),
+            seen,
+        );
+    }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("#include") || line.starts_with("#reference") {
+            return (
+                Some(format!(
+                    "RetroArch's {what} include other files that are not read"
+                )),
+                seen,
+            );
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim().trim_matches('"').trim());
+        if let Some(previous) = seen.insert(key.to_string(), value.to_string())
+            && previous != value
+            && key.contains("save")
+        {
+            return (
+                Some(format!("RetroArch's {what} set `{key}` more than once")),
+                seen,
+            );
+        }
+    }
+    for key in [
+        "savefiles_in_content_dir",
+        "savestates_in_content_dir",
+        "sort_savefiles_enable",
+        "sort_savestates_enable",
+        "sort_savefiles_by_content_enable",
+        "sort_savestates_by_content_enable",
+    ] {
+        if seen
+            .get(key)
+            .is_some_and(|value| !matches!(value.to_ascii_lowercase().as_str(), "false" | "0"))
+        {
+            return (
+                Some(format!(
+                    "RetroArch's {what} turn `{key}` on, so saves may go to a folder EmuWiz does not read"
+                )),
+                seen,
+            );
+        }
+    }
+    (None, seen)
+}
+
+/// Settings EmuWiz does not read can put saves somewhere other than the
+/// configured folder: saves beside the game, sorting into per-core or
+/// per-game-folder subfolders, `#include`d settings, repeated keys, and
+/// per-game or per-folder override files. `Some(reason)` when any applies, or
+/// when the settings cannot be read at all.
+pub(super) fn save_folders_uncertainty(profile: &RetroArchProfile) -> Option<String> {
+    if profile.config_file.path.lossy {
+        return Some("RetroArch's settings path can't be written exactly".into());
+    }
+    let (reason, seen) =
+        scan_settings_file(Path::new(&profile.config_file.path.display), "settings");
+    if reason.is_some() {
+        return reason;
+    }
+    // Override files other than a core's own (`config/<Core>/<Core>.cfg`) are
+    // per-game or per-folder and can change any of the above.
+    let mut places = vec![PathBuf::from(&profile.config_directory.path.display).join("config")];
+    if let Some(folder) = seen.get("rgui_config_directory").filter(|v| !v.is_empty()) {
+        places.push(PathBuf::from(folder));
+    }
+    for place in places {
+        let Ok(folders) = std::fs::read_dir(&place) else {
+            continue;
+        };
+        for entry in folders.flatten() {
+            let folder = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if folder.is_file() {
+                if name.ends_with(".cfg") {
+                    return Some(
+                        "RetroArch has override settings files EmuWiz does not read".into(),
+                    );
+                }
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(&folder) else {
+                return Some("RetroArch's override folder can't be read".into());
+            };
+            for file in files.flatten() {
+                let file_name = file.file_name().to_string_lossy().into_owned();
+                if file_name == format!("{name}.cfg") {
+                    // A core's own override: read like the main settings.
+                    if let (Some(reason), _) = scan_settings_file(&file.path(), "core settings") {
+                        return Some(reason);
+                    }
+                } else if file_name.ends_with(".cfg") {
+                    return Some(
+                        "RetroArch has per-game or per-folder override settings EmuWiz does not read"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
