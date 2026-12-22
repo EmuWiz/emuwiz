@@ -81,6 +81,7 @@ use archivefs_core::dat::sources::audit_run::{
     DatAuditRequest, run_combined_dat_audit_with_targets, run_dat_audit_with_targets,
 };
 use archivefs_core::dat::sources::audit_targets::RemoteCount;
+use archivefs_core::dat::sources::recognition::CatalogueUse;
 use archivefs_core::dat::sources::{
     DatFileOutcome, DatHealthState, DatSourceEntry, DatSourceHealth, DatSourceKind,
     DatSourceRegistry, DatSourcesRevision, DatValidationReport, UnresolvedDatSetting,
@@ -271,6 +272,8 @@ pub(crate) struct DatSourceRowView {
     pub(crate) current_file_missing_or_invalid: bool,
     pub(crate) mame_replacement_checking: bool,
     pub(crate) mame_replacement_candidate: Option<MameReplacementCandidate>,
+    /// Whether the library's games are checked against it, and why not.
+    pub(crate) catalogue_use: CatalogueUse,
 }
 
 impl Default for DatSourceRowView {
@@ -305,6 +308,7 @@ impl Default for DatSourceRowView {
             current_file_missing_or_invalid: false,
             mame_replacement_checking: false,
             mame_replacement_candidate: None,
+            catalogue_use: CatalogueUse::default(),
         }
     }
 }
@@ -331,7 +335,9 @@ impl MameReplacementCandidate {
     }
 
     pub(crate) fn validation_result(&self) -> &str {
-        self.validation_error.as_deref().unwrap_or("Valid MAME DAT")
+        self.validation_error
+            .as_deref()
+            .unwrap_or("Readable MAME DAT, not used yet")
     }
 }
 
@@ -542,6 +548,18 @@ fn sha256_and_prefix(path: &Path) -> std::io::Result<(String, Vec<u8>)> {
 }
 
 impl DatSourceRowView {
+    /// Its last check passed, but no system's games are checked against it.
+    pub(crate) fn readable_but_unused(&self) -> bool {
+        matches!(
+            self.health_state,
+            DatHealthState::Valid | DatHealthState::ValidWithWarnings
+        ) && !self.health_stale
+            && matches!(
+                self.catalogue_use,
+                CatalogueUse::NoSystem | CatalogueUse::Refused { .. }
+            )
+    }
+
     /// The line describing an incomplete catalogue load, or `None` when the
     /// load was complete.
     ///
@@ -897,6 +915,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) dirty: bool,
     pub(crate) config_path: PathBuf,
     pub(crate) save_state: DatSaveState,
+    /// The catalogue imported by hand last in this session.
+    pub(crate) last_import: Option<String>,
     /// Outcome of the last explicit platform assignment (`Ok` = saved).
     pub(crate) platform_assignment: Option<Result<String, String>>,
     /// Which system each catalogue's header names, from its last check.
@@ -3590,6 +3610,9 @@ pub(crate) struct DatSourcesPageState {
     /// check runs: when the check passes it is saved, so it is usable at
     /// once with no Save or Validate step.
     import_autosave: Option<String>,
+    /// The catalogue imported by hand last, so the page can say which system
+    /// it was given, or ask for one.
+    last_import: Option<String>,
     /// The last background-check count this page has taken up.
     seen_check_generation: u64,
     /// The exact file `saved` was read from or written as. Every save is
@@ -3990,6 +4013,7 @@ impl DatSourcesPageState {
             last_validate_all_summary: None,
             catalogue_check: None,
             import_autosave: None,
+            last_import: None,
             seen_check_generation: 0,
             audit: None,
             audit_error: None,
@@ -7478,6 +7502,7 @@ impl DatSourcesPageState {
         });
         if passed && self.draft.get(&id).is_some() {
             self.save();
+            self.last_import = Some(id);
         }
     }
 
@@ -8091,11 +8116,20 @@ impl DatSourcesPageState {
         &self,
         romm_summary: Option<crate::romm_source::VerifyRommSummary>,
     ) -> DatSourcesPageView {
+        let recognition = self.recognition_view();
+        let mut uses: std::collections::HashMap<&str, CatalogueUse> = recognition
+            .rows
+            .iter()
+            .map(|row| (row.source_id.as_str(), row.catalogue_use()))
+            .collect();
         let rows: Vec<DatSourceRowView> = self
             .draft
             .sorted_all()
             .into_iter()
-            .map(|entry| self.row_view(entry))
+            .map(|entry| DatSourceRowView {
+                catalogue_use: uses.remove(entry.id.as_str()).unwrap_or_default(),
+                ..self.row_view(entry)
+            })
             .collect();
 
         let managed_rows = self.managed_rows_view();
@@ -8160,7 +8194,8 @@ impl DatSourcesPageState {
             config_path: self.config_path.clone(),
             save_state: self.save_state.clone(),
             platform_assignment: self.platform_assignment.clone(),
-            recognition: self.recognition_view(),
+            recognition,
+            last_import: self.last_import.clone(),
             save_results: self.save_results.values().cloned().collect(),
             load_error: self.load_error.clone(),
             action_error: self.action_error.clone(),
@@ -9121,6 +9156,8 @@ impl DatSourcesPageState {
                 .as_ref()
                 .filter(|candidate| candidate.source_id == entry.id)
                 .cloned(),
+            // Filled in by the page view, from the recognition it shows.
+            catalogue_use: CatalogueUse::default(),
         }
     }
 
@@ -10122,7 +10159,7 @@ pub(crate) fn show_dat_sources_page(
         action = Some(verify_action);
     }
     ui.add_space(theme::SPACE_MD);
-    if let Some(import_action) = show_toolbar(ui, view) {
+    if let Some(import_action) = show_toolbar(ui, view, ui_state) {
         action = Some(import_action);
     }
 
@@ -13283,7 +13320,11 @@ fn managed_dat_status_presentation(status: &ManagedDatStatusView) -> (&str, widg
     }
 }
 
-fn show_toolbar(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
+fn show_toolbar(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let busy = view.background_busy;
     widgets::full_width_card(ui, |ui| {
@@ -13356,6 +13397,43 @@ fn show_toolbar(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
                 ui.add_space(6.0);
                 widgets::banner(ui, "Save failed", message, widgets::StatusTone::Blocked);
             }
+        }
+
+        if let Some(row) = view
+            .last_import
+            .as_deref()
+            .and_then(|id| view.rows.iter().find(|row| row.id == id))
+        {
+            ui.add_space(6.0);
+            ui.push_id("last_import", |ui| {
+                if row.catalogue_use == CatalogueUse::InUse && !row.changed {
+                    ui.label(format!(
+                        "\u{201c}{}\u{201d} is now used for {}.",
+                        row.display_name,
+                        row.platform_display.as_deref().unwrap_or("its system"),
+                    ));
+                    return;
+                }
+                ui.label(format!(
+                    "\u{201c}{}\u{201d} was imported.",
+                    row.display_name
+                ));
+                if let Some(Err(error)) = &view.platform_assignment {
+                    ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+                }
+                // Saved in the same press: nothing else is waiting for Save.
+                if let Some(chosen) = show_platform_control(ui, row, ui_state) {
+                    action = Some(match chosen {
+                        DatSourcesPageAction::SetPlatform {
+                            id,
+                            platform: Some(platform),
+                        } if !view.dirty && row.platform_id.is_none() => {
+                            DatSourcesPageAction::AssignPlatformNow { id, platform }
+                        }
+                        other => other,
+                    });
+                }
+            });
         }
 
         widgets::technical_details(ui, "dat_sources_config_path", |ui| {
@@ -13760,7 +13838,7 @@ fn show_mame_replacement_candidate(
         widgets::banner(
             ui,
             if candidate.is_valid() {
-                "Valid MAME DAT"
+                "Readable MAME DAT, not used yet"
             } else {
                 "Cannot use this DAT"
             },
@@ -13796,7 +13874,14 @@ fn show_mame_replacement_candidate(
     });
 }
 
+/// For a readable catalogue no system uses: "Valid" would read as finished,
+/// and no game is checked against it.
+pub(crate) const NOT_USED_YET: &str = "Readable, not used yet";
+
 fn health_label(row: &DatSourceRowView) -> String {
+    if row.readable_but_unused() {
+        return NOT_USED_YET.to_string();
+    }
     if row.health_stale {
         format!("{} (out of date)", row.health_state.label())
     } else {
@@ -14049,14 +14134,24 @@ fn show_platform_control(
             }
             None => {
                 ui.label(
-                    egui::RichText::new("any (the catalogue's own header decides)")
-                        .color(theme::muted(ui)),
+                    egui::RichText::new(if row.kind_label == DatSourceKind::Folder.label() {
+                        "not set"
+                    } else {
+                        "not set, so no games are checked against it yet"
+                    })
+                    .color(theme::muted(ui)),
                 );
             }
         }
         if widgets::action_button(
             ui,
-            if is_open { "Cancel" } else { "Change…" },
+            if is_open {
+                "Cancel"
+            } else if row.platform_display.is_some() {
+                "Change…"
+            } else {
+                "Choose its system…"
+            },
             widgets::ActionStyle::Quiet,
             true,
         )
@@ -14074,6 +14169,16 @@ fn show_platform_control(
             });
         }
     });
+
+    if let CatalogueUse::Refused { says } = &row.catalogue_use {
+        ui.colored_label(
+            widgets::StatusTone::Warning.color(ui),
+            format!(
+                "EmuWiz can\u{2019}t use it for {}. The catalogue says: {says}.",
+                row.platform_display.as_deref().unwrap_or("this system"),
+            ),
+        );
+    }
 
     if !is_open || action.is_some() {
         return action;

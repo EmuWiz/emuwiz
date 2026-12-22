@@ -76,6 +76,8 @@ pub struct RecognitionRow {
     pub display_name: String,
     /// The catalogue file or folder, as saved.
     pub path: std::path::PathBuf,
+    /// Switched on by the person.
+    pub enabled: bool,
     /// The catalogue's own header name from its current check, so a person
     /// can see exactly what they are choosing.
     pub header_name: Option<String>,
@@ -146,17 +148,15 @@ fn group(entry: &DatSourceEntry, state: &RecognitionState) -> RecognitionGroup {
 /// A catalogue that already has a system. Nothing here changes the setting;
 /// it only says whether the catalogue's current header backs it.
 ///
-/// A header that names nothing usable (not a game list, several systems, an
-/// unsupported system, no name) never counts as agreeing. Extras, or one
-/// system of several the header names, back only a system the person chose;
-/// a system set automatically must still match an ordinary game list.
+/// A system set automatically must match an ordinary game list. One the
+/// person chose also stands where the header leaves the system open
+/// ([`CatalogueRecognition::allows_choice`]); a header that names another
+/// system, several systems or no games never counts as agreeing.
 fn assigned_group(
     entry: &DatSourceEntry,
     assigned: &str,
     state: &RecognitionState,
 ) -> RecognitionGroup {
-    // Only a person's own choice may stand for extras or for one system of
-    // several; a recognised or unrecorded system must match a game list.
     let chosen = entry.platform_provenance() == PlatformProvenance::ChosenByPerson;
     let set = crate::canonical_platform_for_alias(assigned);
     let names = |platform: &str| set.is_some_and(|set| same_platform(set, platform));
@@ -164,15 +164,7 @@ fn assigned_group(
         RecognitionState::Recognised(recognition) => {
             let backed = match recognition {
                 CatalogueRecognition::Games { platform } => names(platform),
-                CatalogueRecognition::Extras { platform, .. }
-                | CatalogueRecognition::NeedsReview { platform, .. } => chosen && names(platform),
-                CatalogueRecognition::Ambiguous { platforms } => {
-                    chosen && platforms.iter().any(|platform| names(platform))
-                }
-                CatalogueRecognition::SeveralSystems
-                | CatalogueRecognition::NotGames { .. }
-                | CatalogueRecognition::NotRecognised { .. }
-                | CatalogueRecognition::NoName => false,
+                _ => chosen && set.is_some_and(|set| recognition.allows_choice(set)),
             };
             if backed {
                 RecognitionGroup::AlreadySet
@@ -204,6 +196,7 @@ pub fn recognition_rows(registry: &DatSourceRegistry) -> Vec<RecognitionRow> {
                 source_id: entry.id.clone(),
                 display_name: entry.display_name.clone(),
                 path: entry.path.clone(),
+                enabled: entry.enabled,
                 header_name: matches!(state, RecognitionState::Recognised(_))
                     .then(|| entry.health.current_header()?.name.clone())
                     .flatten(),
@@ -222,6 +215,45 @@ pub fn recognition_rows(registry: &DatSourceRegistry) -> Vec<RecognitionRow> {
             .then_with(|| a.source_id.cmp(&b.source_id))
     });
     rows
+}
+
+/// What a registered catalogue does for the library now, for a page to say.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CatalogueUse {
+    /// It has a system its header allows, so that system's games are checked
+    /// against it.
+    InUse,
+    /// Switched off by the person, or waiting for its system.
+    SwitchedOff,
+    /// No system is set, so no game is checked against it.
+    #[default]
+    NoSystem,
+    /// A system is set, but the header rules it out: no game is checked
+    /// against it. Holds what the header says.
+    Refused { says: String },
+    /// Its file must be checked first.
+    NotChecked,
+}
+
+impl RecognitionRow {
+    pub fn catalogue_use(&self) -> CatalogueUse {
+        if !self.enabled {
+            return CatalogueUse::SwitchedOff;
+        }
+        match self.group {
+            // A folder is read as a whole; it is never one system's list.
+            _ if self.state == RecognitionState::Folder => CatalogueUse::NoSystem,
+            RecognitionGroup::AlreadySet => CatalogueUse::InUse,
+            RecognitionGroup::NeedsCheck => CatalogueUse::NotChecked,
+            RecognitionGroup::Conflict => CatalogueUse::Refused {
+                says: match &self.state {
+                    RecognitionState::Recognised(recognition) => recognition.describe(),
+                    _ => String::new(),
+                },
+            },
+            _ => CatalogueUse::NoSystem,
+        }
+    }
 }
 
 /// One system "Apply all safe matches" would set, with the exact evidence it

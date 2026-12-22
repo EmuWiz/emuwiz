@@ -306,7 +306,7 @@ fn valid_mame_replacement_candidate_reports_review_evidence() {
         "Detected ecosystem: MAME listxml",
         "Detected MAME version: 0.174",
         "SHA-256:",
-        "Valid MAME DAT",
+        "Readable MAME DAT, not used yet",
         "Use this DAT",
     ] {
         assert!(rendered_text_contains(&output, text), "missing {text}");
@@ -1121,6 +1121,40 @@ fn a_dat_imported_by_hand_is_checked_and_saved_with_no_further_step() {
     let (registry, _) = DatSourceRegistry::from_config(&config);
     let saved = registry.get("no-intro").expect("saved");
     assert!(saved.health.current_header().is_some());
+}
+
+/// The dev.10.4 after-run: a homebrew list was imported and given its system
+/// by hand, and was silently never used.
+#[test]
+fn an_imported_homebrew_list_asks_for_its_system_and_is_used_once_chosen() {
+    let fixture = Fixture::new();
+    let dat = fixture.write(
+        "gb.dat",
+        &LOGIQX.replace(
+            "Test No-Intro Collection",
+            "Nintendo Game Boy - Homebrew - Games",
+        ),
+    );
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat });
+    run_to_completion(&mut page);
+
+    let view = page.view();
+    assert_eq!(view.rows[0].catalogue_use, CatalogueUse::NoSystem);
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    for text in ["was imported.", "Choose its system"] {
+        assert!(rendered_text_contains(&output, text), "missing {text}");
+    }
+
+    page.apply(DatSourcesPageAction::AssignPlatformNow {
+        id: "gb".into(),
+        platform: "Game Boy".into(),
+    });
+    let view = page.view();
+    assert_eq!(view.rows[0].catalogue_use, CatalogueUse::InUse);
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, "is now used for"));
+    assert!(!rendered_text_contains(&output, "Choose its system"));
 }
 
 /// The after-run of dev.10.4 imported a list and nothing looked at the games

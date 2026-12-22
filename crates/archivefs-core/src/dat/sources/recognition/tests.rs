@@ -711,7 +711,7 @@ fn an_applied_system_still_backed_by_an_ordinary_list_stays_set() {
 }
 
 #[test]
-fn a_manual_choice_is_backed_only_by_a_header_that_names_it() {
+fn a_manual_choice_stands_unless_the_header_names_something_else() {
     let setup = Setup::new(&[
         (
             "extras",
@@ -754,7 +754,7 @@ fn a_manual_choice_is_backed_only_by_a_header_that_names_it() {
         ("ordinary", RecognitionGroup::AlreadySet),
         ("other", RecognitionGroup::Conflict),
         ("source", RecognitionGroup::Conflict),
-        ("unknown", RecognitionGroup::Conflict),
+        ("unknown", RecognitionGroup::AlreadySet),
     ] {
         assert_eq!(group_of(&registry, id), expected, "{id}");
     }
