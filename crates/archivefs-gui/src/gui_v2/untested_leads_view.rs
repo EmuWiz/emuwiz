@@ -83,6 +83,7 @@ pub(super) fn lead_details(lead: &Lead) -> String {
 }
 
 /// Looks the game up in the catalogue folder `catalogue_root`. Read-only.
+#[cfg(test)]
 pub(super) fn look_in(catalogue_root: &Path, archive: &CheatCandidateArchive) -> Lead {
     look_with(catalogue_root, None, archive)
 }

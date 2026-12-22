@@ -142,6 +142,30 @@ fn the_list_is_read_once_while_it_is_the_same() {
     );
 }
 
+/// Everything of a candidate list the card and the Cheats page's picking read.
+/// The one thing the index leaves out is each candidate's per-code text
+/// (`source_evidence`), which nothing here shows.
+fn shown(list: &archivefs_core::patch_manager::CheatCandidateList) -> String {
+    let rows: Vec<String> = list
+        .candidates
+        .iter()
+        .map(|c| {
+            format!(
+                "{} | {} | {:?} | {} | {:?} | {} | {} | {}",
+                c.display_name,
+                c.catalogue_relative_path,
+                c.classification,
+                c.confidence_score,
+                c.evidence,
+                c.cheat_count,
+                c.auto_selectable,
+                c.manually_selectable
+            )
+        })
+        .collect();
+    format!("{rows:?} {} {}", list.total_matched, list.truncated)
+}
+
 #[test]
 fn the_small_index_answers_exactly_like_the_full_list() {
     let root = Root::new();
@@ -205,11 +229,7 @@ fn the_small_index_answers_exactly_like_the_full_list() {
                 let want = build_cheat_candidates(&full, &archive(name, system), &options);
                 for other in [&small, &back] {
                     let got = build_cheat_candidates(other, &archive(name, system), &options);
-                    assert_eq!(
-                        format!("{:?}", want.candidates),
-                        format!("{:?}", got.candidates),
-                        "{name} / {system}"
-                    );
+                    assert_eq!(shown(&want), shown(&got), "{name} / {system}");
                     assert_eq!(
                         (want.total_matched, want.truncated),
                         (got.total_matched, got.truncated)
