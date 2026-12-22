@@ -77,6 +77,10 @@ pub(crate) struct Pcsx2FoundProfile {
 pub(crate) enum Pcsx2StatusOutcome {
     /// No eligible PCSX2 profile was found in any documented location.
     NotFound,
+    /// PCSX2 is set up, but not exactly one copy is the one Play starts
+    /// (several, or the chosen one cannot be used): nothing is shown or
+    /// changed for a copy Play would not use.
+    NotChosen { reason: String },
     Found {
         profile: Pcsx2FoundProfile,
         inspection: Box<Pcsx2GameInspection>,
@@ -101,12 +105,31 @@ pub(crate) fn gather_pcsx2_status(
     let Ok(discovery) = discover_pcsx2_profiles(&roots) else {
         return Pcsx2StatusOutcome::NotFound;
     };
-    let Some(profile) = discovery
+    if discovery.profiles.is_empty() {
+        return Pcsx2StatusOutcome::NotFound;
+    }
+    // The settings folder Play would start: the one a program binds to
+    // (with a saved choice, only the chosen copy binds).
+    let mut bound: Vec<_> = discovery
         .profiles
         .into_iter()
-        .find(|profile| profile.eligible)
-    else {
-        return Pcsx2StatusOutcome::NotFound;
+        .filter(|profile| {
+            archivefs_core::patch_manager::resolve_pcsx2_native_launch_binding(profile, &roots)
+                .is_ok()
+        })
+        .collect();
+    let profile = match bound.len() {
+        1 => bound.remove(0),
+        0 => {
+            return Pcsx2StatusOutcome::NotChosen {
+                reason: "The PCSX2 chosen in Emulator Setup can't be used right now, so this page shows no copy's saves or settings. Open Emulator Setup to choose again.".into(),
+            };
+        }
+        _ => {
+            return Pcsx2StatusOutcome::NotChosen {
+                reason: "More than one PCSX2 is set up. Choose the one Play uses in Emulator Setup, and this page shows its saves and settings.".into(),
+            };
+        }
     };
     let request = Pcsx2GameRequest {
         verified_ps2_serial,
@@ -366,13 +389,17 @@ fn show_outcome(
         memory_cards,
     } = outcome
     else {
-        widgets::empty_state(
-            ui,
-            "PCSX2 not found",
-            "No PCSX2 installation was found in any documented location (native, Flatpak, or a \
-             configured custom path).",
-            None,
-        );
+        let (title, text) = match outcome {
+            Pcsx2StatusOutcome::NotChosen { reason } => {
+                ("Choose which PCSX2 to use", reason.as_str())
+            }
+            _ => (
+                "PCSX2 not found",
+                "No PCSX2 installation was found in any documented location (native, Flatpak, or a \
+                 configured custom path).",
+            ),
+        };
+        widgets::empty_state(ui, title, text, None);
         return None;
     };
 
@@ -1696,6 +1723,19 @@ mod tests {
         };
         let output = run_panel(false, None, &state);
         assert!(rendered_text_contains(&output, "PCSX2 not found"));
+    }
+
+    #[test]
+    fn several_copies_or_an_unusable_choice_asks_and_shows_no_copy() {
+        let state = Pcsx2StatusState::Ready {
+            generation: 1,
+            outcome: Pcsx2StatusOutcome::NotChosen {
+                reason: "More than one PCSX2 is set up. Choose the one Play uses in Emulator Setup, and this page shows its saves and settings.".into(),
+            },
+        };
+        let output = run_panel(false, None, &state);
+        assert!(rendered_text_contains(&output, "Choose which PCSX2 to use"));
+        assert!(!rendered_text_contains(&output, "PCSX2 not found"));
     }
 
     #[test]

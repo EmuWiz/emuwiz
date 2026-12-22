@@ -52,6 +52,10 @@ pub(crate) struct Rpcs3FoundProfile {
 pub(crate) enum Rpcs3StatusOutcome {
     /// No eligible RPCS3 profile was found in any documented location.
     NotFound,
+    /// RPCS3 is set up, but not exactly one copy is the one Play starts
+    /// (several, or the chosen one cannot be used): nothing is shown for a
+    /// copy Play would not use.
+    NotChosen { reason: String },
     Found {
         profile: Rpcs3FoundProfile,
         inspection: Box<Rpcs3GameInspection>,
@@ -70,12 +74,30 @@ pub(crate) fn gather_rpcs3_status(verified_title_id: Option<String>) -> Rpcs3Sta
         return Rpcs3StatusOutcome::NotFound;
     };
     let discovery = discover_rpcs3_profiles(&roots);
-    let Some(profile) = discovery
+    if discovery.profiles.is_empty() {
+        return Rpcs3StatusOutcome::NotFound;
+    }
+    // The settings folder Play would start: the one a program binds to
+    // (with a saved choice, only the chosen copy binds).
+    let mut bound: Vec<_> = discovery
         .profiles
         .into_iter()
-        .find(|profile| profile.eligible)
-    else {
-        return Rpcs3StatusOutcome::NotFound;
+        .filter(|profile| {
+            archivefs_core::patch_manager::resolve_rpcs3_native_launch_binding(profile).is_ok()
+        })
+        .collect();
+    let profile = match bound.len() {
+        1 => bound.remove(0),
+        0 => {
+            return Rpcs3StatusOutcome::NotChosen {
+                reason: "The RPCS3 chosen in Emulator Setup can't be used right now, so this page shows no copy's saves or settings. Open Emulator Setup to choose again.".into(),
+            };
+        }
+        _ => {
+            return Rpcs3StatusOutcome::NotChosen {
+                reason: "More than one RPCS3 is set up. Choose the one Play uses in Emulator Setup, and this page shows its saves and settings.".into(),
+            };
+        }
     };
     let request = Rpcs3GameRequest {
         verified_ps3_title_id: verified_title_id,
@@ -202,13 +224,17 @@ fn show_outcome(
         inspection,
     } = outcome
     else {
-        widgets::empty_state(
-            ui,
-            "RPCS3 not found",
-            "No RPCS3 installation was found in any documented location (native, Flatpak, or a \
-             configured custom path).",
-            None,
-        );
+        let (title, text) = match outcome {
+            Rpcs3StatusOutcome::NotChosen { reason } => {
+                ("Choose which RPCS3 to use", reason.as_str())
+            }
+            _ => (
+                "RPCS3 not found",
+                "No RPCS3 installation was found in any documented location (native, Flatpak, or a \
+                 configured custom path).",
+            ),
+        };
+        widgets::empty_state(ui, title, text, None);
         return;
     };
 
@@ -406,6 +432,19 @@ mod tests {
         };
         let output = run_panel(false, None, &state);
         assert!(rendered_text_contains(&output, "RPCS3 not found"));
+    }
+
+    #[test]
+    fn several_copies_or_an_unusable_choice_asks_and_shows_no_copy() {
+        let state = Rpcs3State::Ready {
+            generation: 1,
+            outcome: Rpcs3StatusOutcome::NotChosen {
+                reason: "More than one RPCS3 is set up. Choose the one Play uses in Emulator Setup, and this page shows its saves and settings.".into(),
+            },
+        };
+        let output = run_panel(false, None, &state);
+        assert!(rendered_text_contains(&output, "Choose which RPCS3 to use"));
+        assert!(!rendered_text_contains(&output, "RPCS3 not found"));
     }
 
     #[test]
