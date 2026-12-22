@@ -159,13 +159,9 @@ fn relocation_table(slave: &ParsedWHDLoadSlave) -> Option<String> {
     if name.is_empty() || name.contains(['/', ':', '\\']) {
         return None;
     }
-    // WHDLoad puts "kick" before the name a slave gives ("34005.a500").
-    let prefix = if name.to_ascii_lowercase().starts_with("kick") {
-        ""
-    } else {
-        "kick"
-    };
-    Some(format!("{prefix}{name}.RTB"))
+    // The header holds the whole file name ("kick34005.A500"); WHDLoad only
+    // puts "DEVS:Kickstarts/" before it (autodoc, ws_kickname).
+    Some(format!("{name}.RTB"))
 }
 
 fn look_for_file(path: &Path) -> Look {
@@ -272,16 +268,16 @@ mod tests {
     fn a_kickstart_the_game_names_needs_its_table() {
         let mut lab = Lab::new();
         lab.add("WHDLoad");
-        lab.slave.kick_name = Some("34005.a500".into());
+        lab.slave.kick_name = Some("kick34005.A500".into());
         let said = lab.missing();
-        assert!(said.contains("kick34005.a500.RTB"), "{said}");
+        assert!(said.contains("kick34005.A500.RTB"), "{said}");
         assert!(!said.contains("helper program WHDLoad"), "{said}");
         assert!(!said.contains("add it yourself"), "{said}");
-        // Amiberry writes the name in other capitals.
-        lab.add("save-data/Kickstarts/kick34005.A500.RTB");
+        // Capitals make no difference to the Amiga.
+        lab.add("save-data/Kickstarts/kick34005.a500.rtb");
         assert_eq!(lab.check(), HelperCheck::Present);
         // One Amiberry's button does not bring.
-        lab.slave.kick_name = Some("99999.x".into());
+        lab.slave.kick_name = Some("kick99999.x".into());
         assert!(lab.missing().contains("add it yourself"));
     }
 
