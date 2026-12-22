@@ -1143,6 +1143,7 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
                 .then_some(archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone)
         },
         |id| (id == "mGBA").then(|| "/media/usb/emulators/mgba".to_owned()),
+        |_| None,
     );
     assert_eq!(found.len(), 1, "{found:?}");
     crate::emulator_setup::chosen_copy::explain_candidates(&mut candidates, &found);
@@ -1161,8 +1162,8 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
     assert_eq!(
         finding.fixes(),
         vec![
-            (ReadinessAction::SetUpEmulator, "Choose another"),
-            (ReadinessAction::RecheckReadiness, "Look again"),
+            (ReadinessAction::SetUpEmulator, "Choose another".to_owned()),
+            (ReadinessAction::RecheckReadiness, "Look again".to_owned()),
         ]
     );
     // An unplugged drive offers both too; a copy that isn't ready only
@@ -1200,5 +1201,91 @@ fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() 
             "{problem:?}"
         );
         assert_eq!(finding.fixes()[0].1, "Choose another");
+    }
+}
+
+/// A chosen Flatpak that Play can't start yet (Flycast, mGBA, RMG, and
+/// Amiberry's WHDLoad route): the card says so and offers ONE button, to the
+/// one other installed copy. Only the decision and the action it produces
+/// are tested; nothing is pressed, so no choice is saved.
+#[test]
+fn a_chosen_flatpak_that_cannot_start_offers_one_button_to_the_other_copy() {
+    use archivefs_core::emulator_install_choice::ChosenCopyProblem;
+    for (adapter, choice_id, display_name, other) in [
+        ("flycast", "Flycast", "Flycast", "/usr/bin/flycast"),
+        ("mgba", "mGBA", "mGBA", "/usr/bin/mgba-qt"),
+        ("rmg", "RMG", "RMG", "/usr/bin/RMG"),
+        ("amiberry", "Amiberry", "Amiberry", "/usr/bin/amiberry"),
+    ] {
+        let found = crate::emulator_setup::chosen_copy::unusable(
+            &[],
+            |id| (id == choice_id).then_some(ChosenCopyProblem::FlatpakNotStartable),
+            |_| None,
+            |id| (id == choice_id).then(|| PathBuf::from(other)),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].sentence.starts_with(&format!(
+                "You chose the Flatpak version of {display_name}, which EmuWiz can't start yet."
+            )),
+            "{}",
+            found[0].sentence
+        );
+        let mut candidate = blocked(
+            &[LaunchBlockerKind::ProfileIneligible],
+            Some("/games/game.bin"),
+            FirmwareReadiness::NotRequired,
+        );
+        candidate.target = LaunchTarget::Standalone {
+            adapter_id: adapter,
+            profile_id: format!("{adapter}:chosen-copy-unusable"),
+            profile_path: None,
+        };
+        let mut candidates = vec![candidate];
+        crate::emulator_setup::chosen_copy::explain_candidates(&mut candidates, &found);
+        let findings = super::diagnosis::findings_for(&candidates[0]);
+        let finding = findings
+            .iter()
+            .find(|finding| finding.cause == Cause::EmulatorSetupIncomplete)
+            .expect("the refusal is explained");
+        let action = ReadinessAction::UseOtherCopy(choice_id);
+        assert_eq!(finding.fix, Some(action), "{display_name}");
+        assert_eq!(
+            finding.fixes(),
+            vec![(action, format!("Use {display_name} at {other} instead"))]
+        );
+        // Not a route: pressing it saves the choice in place, then checks again.
+        assert_eq!(
+            crate::gui_v2::native_workflows::route_for_action(action, 1),
+            None
+        );
+
+        // No other copy installed: the one way out is Emulator Setup.
+        let found = crate::emulator_setup::chosen_copy::unusable(
+            &[],
+            |id| (id == choice_id).then_some(ChosenCopyProblem::FlatpakNotStartable),
+            |_| None,
+            |_| None,
+        );
+        let mut candidates = vec![blocked(
+            &[LaunchBlockerKind::ProfileIneligible],
+            Some("/games/game.bin"),
+            FirmwareReadiness::NotRequired,
+        )];
+        candidates[0].target = LaunchTarget::Standalone {
+            adapter_id: adapter,
+            profile_id: format!("{adapter}:chosen-copy-unusable"),
+            profile_path: None,
+        };
+        crate::emulator_setup::chosen_copy::explain_candidates(&mut candidates, &found);
+        let findings = super::diagnosis::findings_for(&candidates[0]);
+        let finding = findings
+            .iter()
+            .find(|finding| finding.cause == Cause::EmulatorSetupIncomplete)
+            .expect("the refusal is explained");
+        assert_eq!(
+            finding.fixes(),
+            vec![(ReadinessAction::SetUpEmulator, "Choose another".to_owned())]
+        );
     }
 }

@@ -3,6 +3,8 @@
 //! saves and settings), says why in one plain sentence, and starts nothing
 //! else by itself until the player chooses.
 
+use std::path::PathBuf;
+
 use archivefs_core::emulator_install_choice::ChosenCopyProblem;
 use archivefs_core::launch::{
     FirmwareReadiness, LaunchBlockerKind, LaunchCandidate, LaunchPlan, LaunchTarget,
@@ -47,7 +49,7 @@ const fn choosable(
 
 /// Every emulator whose finders honour a saved choice: Play refuses for each
 /// of them, and this page explains each refusal the same way.
-const CHOOSABLE: [Choosable; 20] = [
+const CHOOSABLE: &[Choosable] = &[
     choosable("pcsx2", "PCSX2", "PCSX2", Rule::Installation),
     choosable(
         "duckstation",
@@ -96,8 +98,26 @@ pub(crate) fn chosen_copy_named(choice_id: &str) -> Option<String> {
     )
 }
 
+/// The one other installed copy "Use … instead" offers when the chosen
+/// Flatpak can't be started yet; `None` when there is none or more than one
+/// (the player then chooses in Emulator Setup). Reads the real
+/// installations, so it is never called from a test.
+#[must_use]
+pub(crate) fn other_copy(choice_id: &str) -> Option<PathBuf> {
+    match archivefs_core::emulator_install_choice::other_programs(choice_id).as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// How the refusal of a chosen Flatpak that can't be started yet begins.
+const FLATPAK_NOT_STARTABLE: &str = "You chose the Flatpak version of ";
+const CANT_START_YET: &str = ", which EmuWiz can't start yet.";
+const OTHER_COPY_AT: &str = " Your other copy is at ";
+
 /// The sentence shown wherever Play's refusal is shown. `chosen` names the
-/// chosen copy (its path, or its Flatpak) when it is known.
+/// chosen copy (its path, or its Flatpak) when it is known; for a chosen
+/// Flatpak that can't be started yet it is the other installed copy.
 #[must_use]
 pub(crate) fn sentence(
     display_name: &str,
@@ -105,6 +125,14 @@ pub(crate) fn sentence(
     chosen: Option<&str>,
 ) -> String {
     match problem {
+        ChosenCopyProblem::FlatpakNotStartable => match chosen {
+            Some(other) => format!(
+                "{FLATPAK_NOT_STARTABLE}{display_name}{CANT_START_YET}{OTHER_COPY_AT}{other}."
+            ),
+            None => format!(
+                "{FLATPAK_NOT_STARTABLE}{display_name}{CANT_START_YET} Open Emulator Setup to choose another copy."
+            ),
+        },
         ChosenCopyProblem::Gone => match chosen {
             Some(chosen) => format!(
                 "The copy of {display_name} you chose can't be found: EmuWiz looked for {chosen} and it isn't there. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy."
@@ -132,7 +160,27 @@ pub(crate) fn sentence(
 /// Whether a blocker's text is one of these refusals.
 #[must_use]
 pub(crate) fn is_refusal(detail: &str) -> bool {
-    detail.starts_with("The copy of ") && detail.contains(" you chose ")
+    (detail.starts_with("The copy of ") && detail.contains(" you chose "))
+        || flatpak_not_startable(detail).is_some()
+}
+
+/// For the refusal of a chosen Flatpak that can't be started yet: the id
+/// the emulator's choice is saved under and, when there is one other
+/// installed copy, the label of the one button that switches to it
+/// ("Use mGBA at /usr/bin/mgba-qt instead").
+#[must_use]
+pub(crate) fn flatpak_not_startable(detail: &str) -> Option<(&'static str, Option<String>)> {
+    let rest = detail.strip_prefix(FLATPAK_NOT_STARTABLE)?;
+    let (display_name, after) = rest.split_once(CANT_START_YET)?;
+    let entry = CHOOSABLE
+        .iter()
+        .find(|entry| entry.display_name == display_name)?;
+    let label = after
+        .strip_prefix(OTHER_COPY_AT)
+        .map(|other| other.strip_suffix('.').unwrap_or(other))
+        .filter(|other| !other.is_empty())
+        .map(|other| format!("Use {display_name} at {other} instead"));
+    Some((entry.choice_id, label))
 }
 
 /// Whether such a refusal is about a drive or folder that isn't available
@@ -152,13 +200,16 @@ pub(crate) fn is_not_ready(detail: &str) -> bool {
 /// The emulators, among those offered in `profiles`, for which Play has no
 /// usable settings folder because of the chosen copy. Worked out from this
 /// search's own answer, never from an earlier one. `problem` is
-/// `emulator_install_choice::chosen_copy_problem` and `chosen` is
-/// [`chosen_copy_named`]; both take the id the choice is saved under.
+/// `emulator_install_choice::chosen_copy_problem`, `chosen` is
+/// [`chosen_copy_named`] and `other` is [`other_copy`]; all take the id the
+/// choice is saved under. `other` is asked only for a chosen Flatpak that
+/// can't be started yet.
 #[must_use]
 pub(crate) fn unusable(
     profiles: &[StandaloneProfileInput],
     problem: impl Fn(&str) -> Option<ChosenCopyProblem>,
     chosen: impl Fn(&str) -> Option<String>,
+    other: impl Fn(&str) -> Option<PathBuf>,
 ) -> Vec<Unusable> {
     CHOOSABLE
         .iter()
@@ -180,13 +231,14 @@ pub(crate) fn unusable(
             {
                 return None;
             }
+            let named = if problem == ChosenCopyProblem::FlatpakNotStartable {
+                other(entry.choice_id).map(|path| path.display().to_string())
+            } else {
+                chosen(entry.choice_id)
+            };
             Some(Unusable {
                 adapter_id: entry.adapter_id,
-                sentence: sentence(
-                    entry.display_name,
-                    &problem,
-                    chosen(entry.choice_id).as_deref(),
-                ),
+                sentence: sentence(entry.display_name, &problem, named.as_deref()),
             })
         })
         .collect()
@@ -260,7 +312,7 @@ mod tests {
     fn only_an_emulator_with_nothing_usable_is_explained_and_an_entry_added_once() {
         let mut profiles = vec![input("ppsspp", false), input("rpcs3", true)];
         let gone = |_: &str| Some(ChosenCopyProblem::Gone);
-        let found = unusable(&profiles, gone, |_| None);
+        let found = unusable(&profiles, gone, |_| None, |_| None);
         // RPCS3 has a usable folder, so its choice explains nothing.
         assert!(found.iter().all(|entry| entry.adapter_id != "rpcs3"));
         add_missing_entries(&mut profiles, &found);
@@ -273,7 +325,7 @@ mod tests {
                 .iter()
                 .any(|p| p.adapter_id == "pcsx2" && !p.eligible)
         );
-        assert!(unusable(&profiles, |_| None, |_| None).is_empty());
+        assert!(unusable(&profiles, |_| None, |_| None, |_| None).is_empty());
     }
 
     #[test]
@@ -396,6 +448,7 @@ mod tests {
             &[],
             |_| Some(ChosenCopyProblem::Gone),
             |id| Some(format!("/gone/{id}")),
+            |_| None,
         );
         for entry in CHOOSABLE {
             let explained = found
@@ -419,10 +472,10 @@ mod tests {
     #[test]
     fn a_program_choice_is_not_called_unready_where_it_was_not_looked_for() {
         let unready = |_: &str| Some(ChosenCopyProblem::NotReady);
-        let found = unusable(&[], unready, |_| None);
+        let found = unusable(&[], unready, |_| None, |_| None);
         assert!(found.iter().all(|entry| entry.adapter_id != "fsuae"));
         assert!(found.iter().any(|entry| entry.adapter_id == "pcsx2"));
-        let found = unusable(&[input("fsuae", false)], unready, |_| None);
+        let found = unusable(&[input("fsuae", false)], unready, |_| None, |_| None);
         assert!(found.iter().any(|entry| entry.adapter_id == "fsuae"));
     }
 }

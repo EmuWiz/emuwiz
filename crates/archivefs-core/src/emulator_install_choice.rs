@@ -259,7 +259,7 @@ pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
 /// [`prefer_chosen`], by the id each finder passes. Their finders, Play's
 /// refusal and Emulator Setup's explanation all follow this one list; a
 /// test checks that each finder named here really asks with its id.
-pub const PROGRAM_CHOICE_EMULATORS: [&str; 14] = [
+pub const PROGRAM_CHOICE_EMULATORS: &[&str] = &[
     "Amiberry", "DeSmuME", "FS-UAE", "Flycast", "Hatari", "Mesen", "mGBA", "openMSX", "RMG",
     "SameBoy", "Snes9x", "Stella", "VICE", "Vita3K",
 ];
@@ -276,9 +276,117 @@ pub const PROGRAM_CHOICE_EMULATORS: [&str; 14] = [
 /// none of their items, so it too starts nothing here.
 #[must_use]
 pub fn prefer_chosen<T>(emulator_id: &str, items: Vec<T>, path_of: impl Fn(&T) -> &Path) -> Vec<T> {
-    keep_chosen(emulator_id, items, |chosen, item| {
-        chosen.is(Found::Program(path_of(item)))
+    let flatpak_startable = !flatpak_not_startable(emulator_id);
+    keep_chosen(emulator_id, items, |chosen, item| match chosen {
+        Choice::Path { path } => same_program(path, path_of(item)),
+        // A program that is the chosen Flatpak (its export, or a script that
+        // only runs it) is that Flatpak; never for an emulator whose Flatpak
+        // Play cannot start with its own settings yet.
+        Choice::Flatpak { app_id } => {
+            flatpak_startable
+                && crate::launch::installation_known::flatpak_program_matches(path_of(item), app_id)
+        }
     })
+}
+
+/// Program-only emulators whose Flatpak Emulator Setup can show and choose,
+/// but whose Play routes cannot start that Flatpak with its own settings yet
+/// (Amiberry's floppy route can; its WHDLoad route cannot). A saved Flatpak
+/// choice for one of these keeps no program: Play refuses, says so, and
+/// offers the other installed copy instead. `(emulator id, Flatpak id)`.
+pub const FLATPAK_NOT_STARTABLE: [(&str, &str); 4] = [
+    ("Amiberry", "com.blitterstudio.amiberry"),
+    ("Flycast", "org.flycast.Flycast"),
+    ("mGBA", "io.mgba.mGBA"),
+    ("RMG", "com.github.Rosalie241.RMG"),
+];
+
+fn flatpak_not_startable(emulator_id: &str) -> bool {
+    FLATPAK_NOT_STARTABLE
+        .iter()
+        .any(|(id, _)| id.eq_ignore_ascii_case(emulator_id))
+}
+
+/// Whether a route that starts `emulator_id`'s Flatpak `app_id` by itself
+/// (not through a finder) may do so: with no choice, or when that Flatpak is
+/// the choice. Never when another copy is chosen or the choices cannot be
+/// read.
+#[must_use]
+pub fn allows_flatpak(emulator_id: &str, app_id: &str) -> bool {
+    if ignoring_choices() {
+        return true;
+    }
+    if choices_unreadable().is_some() {
+        return false;
+    }
+    match get(emulator_id) {
+        None => true,
+        Some(Choice::Flatpak { app_id: chosen }) => chosen == app_id,
+        Some(Choice::Path { .. }) => false,
+    }
+}
+
+/// The programs `emulator_id`'s Play finder finds, whatever is chosen, that
+/// are not its Flatpak: the copies "Use … instead" may offer when the chosen
+/// Flatpak cannot be started. Only for [`FLATPAK_NOT_STARTABLE`] emulators;
+/// empty for any other. Reads the real installations, so tests never call it.
+#[must_use]
+pub fn other_programs(emulator_id: &str) -> Vec<PathBuf> {
+    use crate::patch_manager::{
+        AmigaEmulatorKind, AmigaProfileDiscoveryRoots, FlycastProfileDiscoveryRoots,
+        MgbaProfileDiscoveryRoots, RmgProfileDiscoveryRoots, discover_amiga_profiles,
+        discover_flycast_profiles, discover_mgba_profiles, discover_rmg_profiles,
+    };
+    let Some((_, app_id)) = FLATPAK_NOT_STARTABLE
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(emulator_id))
+    else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = without_choice(|| match key(emulator_id).as_str() {
+        "mgba" => MgbaProfileDiscoveryRoots::from_environment()
+            .map(|roots| {
+                discover_mgba_profiles(&roots)
+                    .profiles
+                    .into_iter()
+                    .flat_map(|profile| profile.executable_candidates)
+                    .map(|executable| executable.path)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+        "flycast" => FlycastProfileDiscoveryRoots::from_environment()
+            .map(|roots| {
+                discover_flycast_profiles(&roots)
+                    .profiles
+                    .into_iter()
+                    .flat_map(|profile| profile.executable_candidates)
+                    .map(|executable| executable.path)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+        "rmg" => discover_rmg_profiles(&RmgProfileDiscoveryRoots::from_environment())
+            .profiles
+            .into_iter()
+            .flat_map(|profile| profile.executable_candidates)
+            .map(|executable| executable.path)
+            .collect::<Vec<_>>(),
+        "amiberry" => AmigaProfileDiscoveryRoots::from_environment()
+            .map(|roots| {
+                discover_amiga_profiles(&roots)
+                    .profiles
+                    .into_iter()
+                    .filter(|profile| profile.emulator == AmigaEmulatorKind::Amiberry)
+                    .flat_map(|profile| profile.executable_candidates)
+                    .map(|executable| executable.path)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    });
+    found.retain(|path| !crate::launch::installation_known::flatpak_program_matches(path, app_id));
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// The one rule behind [`prefer_chosen`] and [`prefer_chosen_installation`].
@@ -410,6 +518,9 @@ pub enum ChosenCopyProblem {
     /// known; `kept_copy` is where the unreadable file was kept (empty when
     /// EmuWiz's settings folder itself could not be found).
     ChoicesUnreadable { kept_copy: PathBuf },
+    /// The chosen copy is a Flatpak that is installed, but Play cannot start
+    /// that Flatpak for this emulator yet ([`FLATPAK_NOT_STARTABLE`]).
+    FlatpakNotStartable,
 }
 
 /// Why `emulator_id`'s saved choice leaves Play nothing to start. Call it
@@ -434,16 +545,28 @@ pub fn chosen_copy_problem(emulator_id: &str) -> Option<ChosenCopyProblem> {
         }
         Choice::Flatpak { app_id } => {
             let roots = crate::launch::installation_known::KnownInstallRoots::from_environment()?;
-            Some(
-                if crate::launch::installation_known::resolve_flatpak_launch(&app_id, &roots)
-                    .is_err()
-                {
-                    ChosenCopyProblem::Gone
-                } else {
-                    ChosenCopyProblem::NotReady
-                },
-            )
+            Some(flatpak_problem(emulator_id, &app_id, &roots))
         }
+    }
+}
+
+/// Why a chosen Flatpak leaves Play nothing to start, looked up in `roots`.
+fn flatpak_problem(
+    emulator_id: &str,
+    app_id: &str,
+    roots: &crate::launch::installation_known::KnownInstallRoots,
+) -> ChosenCopyProblem {
+    if flatpak_not_startable(emulator_id) {
+        return if crate::launch::installation_known::flatpak_installed(app_id, roots) {
+            ChosenCopyProblem::FlatpakNotStartable
+        } else {
+            ChosenCopyProblem::Gone
+        };
+    }
+    if crate::launch::installation_known::resolve_flatpak_launch(app_id, roots).is_err() {
+        ChosenCopyProblem::Gone
+    } else {
+        ChosenCopyProblem::NotReady
     }
 }
 
@@ -694,7 +817,7 @@ mod tests {
         let choose = |id: &str, path: &str| {
             set_in_memory_for_test(id, Some(Choice::Path { path: path.into() }));
         };
-        for id in PROGRAM_CHOICE_EMULATORS {
+        for &id in PROGRAM_CHOICE_EMULATORS {
             set_in_memory_for_test(id, None);
             let unchosen = prefer_chosen(id, items(), PathBuf::as_path);
             choose(id, "/nonexistent-emuwiz-choice/b/emu");
@@ -724,12 +847,131 @@ mod tests {
         }
     }
 
+    /// A chosen Flatpak for each program-only emulator whose Flatpak Setup
+    /// can choose: installed, it starts nothing (Play says it can't start that
+    /// Flatpak yet, never another copy); removed, it is gone; a native choice
+    /// with the Flatpak beside it keeps only the native copy.
+    #[test]
+    fn a_chosen_flatpak_that_play_cannot_start_keeps_nothing_and_says_why() {
+        use crate::launch::installation_known::{
+            AMIBERRY, FLYCAST, KnownInstallRoots, MGBA, RMG, flatpak_installed,
+        };
+        let _guard = test_guard();
+        let folder = tempfile::TempDir::new().unwrap();
+        let roots = KnownInstallRoots {
+            home: folder.path().join("home"),
+            user_data: folder.path().join("home/.local/share"),
+            system_data: folder.path().join("var/lib"),
+            path_dirs: Vec::new(),
+        };
+        let known = [&AMIBERRY, &FLYCAST, &MGBA, &RMG];
+        for ((id, app_id), def) in FLATPAK_NOT_STARTABLE.iter().zip(known) {
+            assert_eq!(def.id, *id);
+            assert_eq!(def.flatpak_ids, [*app_id], "{id}");
+            assert!(PROGRAM_CHOICE_EMULATORS.contains(id), "{id}");
+            let native = folder.path().join("usr/bin").join(id);
+            let export = roots.user_data.join("flatpak/exports/bin").join(app_id);
+            let items = || vec![native.clone(), export.clone()];
+            let metadata = roots
+                .user_data
+                .join("flatpak/app")
+                .join(app_id)
+                .join("current/active/metadata");
+            std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+            std::fs::write(&metadata, "[Application]\n").unwrap();
+            set_in_memory_for_test(
+                id,
+                Some(Choice::Flatpak {
+                    app_id: (*app_id).into(),
+                }),
+            );
+            let installed = prefer_chosen(id, items(), PathBuf::as_path);
+            let installed_problem = flatpak_problem(id, app_id, &roots);
+            std::fs::remove_file(&metadata).unwrap();
+            let removed = prefer_chosen(id, items(), PathBuf::as_path);
+            let removed_problem = flatpak_problem(id, app_id, &roots);
+            set_in_memory_for_test(
+                id,
+                Some(Choice::Path {
+                    path: native.clone(),
+                }),
+            );
+            let native_chosen = prefer_chosen(id, items(), PathBuf::as_path);
+            let flatpak_allowed = allows_flatpak(id, app_id);
+            set_in_memory_for_test(id, None);
+            assert!(installed.is_empty(), "{id}: {installed:?}");
+            assert_eq!(
+                installed_problem,
+                ChosenCopyProblem::FlatpakNotStartable,
+                "{id}"
+            );
+            assert!(!flatpak_installed(app_id, &roots));
+            assert!(removed.is_empty(), "{id}: {removed:?}");
+            assert_eq!(removed_problem, ChosenCopyProblem::Gone, "{id}");
+            assert_eq!(native_chosen, [native.clone()], "{id}");
+            assert!(
+                !flatpak_allowed,
+                "{id}: the Flatpak replaced the native choice"
+            );
+        }
+    }
+
+    /// Where Play can start a chosen Flatpak as a program, its export or a
+    /// script that only runs it is that Flatpak; a longer id is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_flatpak_choice_matches_its_export_or_its_own_wrapper_only() {
+        use crate::launch::installation_known::flatpak_program_matches;
+        let _guard = test_guard();
+        let folder = tempfile::TempDir::new().unwrap();
+        let export = folder.path().join("flatpak/exports/bin/org.example.Emu");
+        let wrapper = folder.path().join("bin/emu");
+        let other = folder.path().join("bin/emu2");
+        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\nexec flatpak run org.example.Emu \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &other,
+            "#!/bin/sh\nexec flatpak run org.example.Emu2 \"$@\"\n",
+        )
+        .unwrap();
+        assert!(flatpak_program_matches(&export, "org.example.Emu"));
+        assert!(flatpak_program_matches(&wrapper, "org.example.Emu"));
+        assert!(!flatpak_program_matches(&other, "org.example.Emu"));
+        assert!(!flatpak_program_matches(&export, "org.example.Other"));
+        // "Example" is not an emulator whose Flatpak Play cannot start, so
+        // the chosen Flatpak keeps exactly its export and wrapper.
+        set_in_memory_for_test(
+            "Example",
+            Some(Choice::Flatpak {
+                app_id: "org.example.Emu".into(),
+            }),
+        );
+        let native = folder.path().join("usr/bin/emu");
+        let kept = prefer_chosen(
+            "Example",
+            vec![native.clone(), export.clone(), wrapper.clone(), other],
+            PathBuf::as_path,
+        );
+        let allowed = allows_flatpak("Example", "org.example.Emu");
+        set_in_memory_for_test("Example", None);
+        let unchosen = allows_flatpak("Example", "org.example.Emu");
+        set_unreadable_for_test(Some(PathBuf::from("/cfg/choices.json.unreadable-1")));
+        let unreadable = allows_flatpak("Example", "org.example.Emu");
+        set_unreadable_for_test(None);
+        assert_eq!(kept, [export, wrapper]);
+        assert!(allowed && unchosen && !unreadable);
+    }
+
     /// Each emulator in [`PROGRAM_CHOICE_EMULATORS`] has a finder that asks
     /// [`prefer_chosen`] with exactly that id, so the list above is the one
     /// Play follows.
     #[test]
     fn each_listed_program_finder_asks_with_its_own_id() {
-        let finders: [(&str, &str); 14] = [
+        let finders: &[(&str, &str)] = &[
             (
                 "Amiberry",
                 include_str!("patch_manager/amiga_whdload_local.rs"),
@@ -751,9 +993,9 @@ mod tests {
             ("VICE", include_str!("patch_manager/vice_local.rs")),
             ("Vita3K", include_str!("patch_manager/vita3k_local.rs")),
         ];
-        let ids: Vec<&str> = finders.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<&str> = finders.iter().map(|&(id, _)| id).collect();
         assert_eq!(ids, PROGRAM_CHOICE_EMULATORS);
-        for (id, source) in finders {
+        for &(id, source) in finders {
             let compact: String = source.split_whitespace().collect();
             assert!(
                 compact.contains(&format!("emulator_install_choice::prefer_chosen(\"{id}\",")),

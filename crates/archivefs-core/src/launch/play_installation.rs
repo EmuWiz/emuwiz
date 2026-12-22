@@ -330,6 +330,9 @@ fn why_nothing_starts(display_name: &str) -> String {
         Some(ChosenCopyProblem::ChoicesUnreadable { kept_copy }) => {
             emulator_install_choice::choices_unreadable_sentence(display_name, &kept_copy)
         }
+        Some(ChosenCopyProblem::FlatpakNotStartable) => {
+            format!("you chose the Flatpak version of {display_name}, which EmuWiz can't start yet")
+        }
         None => format!("no copy of {display_name} can be started"),
     }
 }

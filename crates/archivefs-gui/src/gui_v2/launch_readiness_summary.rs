@@ -76,6 +76,10 @@ pub(crate) enum ReadinessAction {
     /// Game Details only: bring "Look up online" into view. Never reads a
     /// file or contacts Hasheous by itself.
     LookUpOnline,
+    /// The chosen Flatpak of this emulator (the id its choice is saved
+    /// under) can't be started yet: choose its one other installed copy
+    /// instead, through Emulator Setup's own choice, then check again.
+    UseOtherCopy(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1499,6 +1503,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
         ReadinessAction::PlayFromZip => "Play from ZIP",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
+        ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",
     }
 }
 
@@ -2110,13 +2115,19 @@ fn show_findings(
             ui.label(missing);
         }
         ui.label(finding.why);
-        // The first finding's own fix is already the card's primary action;
-        // any further way out it offers ("Look again") is shown here.
+        // The first finding's own fix is already the card's primary action
+        // (unless it has its own words, such as "Use mGBA at … instead"); any
+        // further way out it offers ("Look again") is shown here.
         let fixes = finding.fixes();
-        let skip = usize::from(index == 0);
+        let skip = usize::from(
+            index == 0
+                && fixes
+                    .first()
+                    .is_some_and(|(fix, label)| label.as_str() == action_label(*fix)),
+        );
         ui.horizontal_wrapped(|ui| {
             for (fix, label) in fixes.iter().skip(skip) {
-                if ui.button(*label).clicked() {
+                if ui.button(label.as_str()).clicked() {
                     action = Some(*fix);
                 }
             }

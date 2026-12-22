@@ -1769,6 +1769,20 @@ impl NativeWorkflows {
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
         }
+        if let ReadinessAction::UseOtherCopy(emulator_id) = action {
+            // Saved only now, when the player pressed it, through Emulator
+            // Setup's own choice; then the game is checked again.
+            let others = crate::emulator_setup::chosen_copy::other_copy(emulator_id);
+            if let Some(path) = others {
+                choose_binding(
+                    &mut self.app,
+                    context.clone(),
+                    emulator_id,
+                    &archivefs_core::emulator_lifecycle::ExactBinding::NativeExecutable { path },
+                );
+            }
+            self.recheck_readiness_in_place(context);
+        }
         if action == ReadinessAction::LookUpOnline {
             self.lookup_online_requested = true;
         }
@@ -6986,14 +7000,22 @@ fn choose_installation(
     emulator_id: &str,
     installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
 ) {
-    let Some(choice) =
-        crate::emulator_install_choice::Choice::for_binding(&installation.exact_binding)
-    else {
+    choose_binding(app, context, emulator_id, &installation.exact_binding);
+}
+
+/// Emulator Setup's "Use this installation" for one exact installation:
+/// saves the choice and tells the pages that keep their own program.
+fn choose_binding(
+    app: &mut ArchiveFsApp,
+    context: egui::Context,
+    emulator_id: &str,
+    binding: &archivefs_core::emulator_lifecycle::ExactBinding,
+) {
+    let Some(choice) = crate::emulator_install_choice::Choice::for_binding(binding) else {
         return;
     };
     crate::emulator_install_choice::set(emulator_id, Some(choice));
-    let path =
-        lifecycle_executable_path(&installation.exact_binding).map(|path| path.to_path_buf());
+    let path = lifecycle_executable_path(binding).map(|path| path.to_path_buf());
     if emulator_id == "RetroArch" {
         if let Some(path) = path {
             app.emulator_readiness
@@ -7279,7 +7301,8 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
     match action {
         ReadinessAction::RecheckReadiness
         | ReadinessAction::LookUpOnline
-        | ReadinessAction::PlayFromZip => None,
+        | ReadinessAction::PlayFromZip
+        | ReadinessAction::UseOtherCopy(_) => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
         ReadinessAction::Play

@@ -328,6 +328,9 @@ fn chosen_reason(problem: Option<&ChosenCopyProblem>) -> String {
         Some(ChosenCopyProblem::ChoicesUnreadable { .. }) => {
             "your saved emulator choices could not be read".into()
         }
+        Some(ChosenCopyProblem::FlatpakNotStartable) => {
+            "it is the Flatpak version, which EmuWiz can't start yet".into()
+        }
         None => "Play can't start it".into(),
     }
 }

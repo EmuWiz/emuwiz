@@ -422,9 +422,14 @@ impl Finding {
     /// Whether this is Play's refusal of a chosen emulator copy it cannot
     /// use (gone, on a drive that isn't available, or not ready).
     fn is_chosen_copy_refusal(&self) -> bool {
-        [CHOSEN_COPY_GONE, CHOSEN_COPY_AWAY, CHOSEN_COPY_NOT_READY]
-            .iter()
-            .any(|wording| wording.cause == self.cause && wording.title == self.title)
+        [
+            CHOSEN_COPY_GONE,
+            CHOSEN_COPY_AWAY,
+            CHOSEN_COPY_NOT_READY,
+            CHOSEN_FLATPAK_NOT_STARTABLE,
+        ]
+        .iter()
+        .any(|wording| wording.cause == self.cause && wording.title == self.title)
     }
 
     /// The fixes offered for this finding, in order, with their button
@@ -432,20 +437,43 @@ impl Finding {
     /// available, offers "Choose another" (Emulator Setup) and "Look again"
     /// (check again: the drive may only need connecting).
     #[must_use]
-    pub(crate) fn fixes(&self) -> Vec<(ReadinessAction, &'static str)> {
+    pub(crate) fn fixes(&self) -> Vec<(ReadinessAction, String)> {
         let Some(fix) = self.fix else {
             return Vec::new();
         };
         if !self.is_chosen_copy_refusal() {
-            return vec![(fix, super::action_label(fix))];
+            return vec![(fix, super::action_label(fix).to_owned())];
         }
-        let mut fixes = vec![(fix, "Choose another")];
+        // A chosen Flatpak that can't be started yet: one button, to the
+        // one other installed copy, saved only when it is pressed.
+        if self.title == CHOSEN_FLATPAK_NOT_STARTABLE.title {
+            return match self.use_other_copy() {
+                Some((action, label)) => vec![(action, label)],
+                None => vec![(fix, "Choose another".to_owned())],
+            };
+        }
+        let mut fixes = vec![(fix, "Choose another".to_owned())];
         if self.title != CHOSEN_COPY_NOT_READY.title {
-            fixes.push((ReadinessAction::RecheckReadiness, "Look again"));
+            fixes.push((ReadinessAction::RecheckReadiness, "Look again".to_owned()));
         }
         fixes
     }
+
+    /// "Use <other copy> instead", when this is the refusal of a chosen
+    /// Flatpak that can't be started yet and one other copy is installed.
+    fn use_other_copy(&self) -> Option<(ReadinessAction, String)> {
+        let (choice_id, label) =
+            crate::emulator_setup::chosen_copy::flatpak_not_startable(self.missing.as_deref()?)?;
+        Some((ReadinessAction::UseOtherCopy(choice_id), label?))
+    }
 }
+
+const CHOSEN_FLATPAK_NOT_STARTABLE: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "EmuWiz can't start the Flatpak copy you chose yet",
+    why: "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your choice is only changed if you press the button. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
 
 const AMIBERRY_REFUSES_FILE: Wording = Wording {
     cause: Cause::FormatUnsupported,
@@ -466,14 +494,19 @@ fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wordin
             AMIBERRY_REFUSES_FILE
         }
         LaunchBlockerKind::ProfileIneligible
-            if adapter == Some("amiberry") && blocker.detail != PROFILE_NOT_ELIGIBLE =>
+            if adapter == Some("amiberry")
+                && blocker.detail != PROFILE_NOT_ELIGIBLE
+                && !crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail) =>
         {
             AMIBERRY_OWN_REASON
         }
         LaunchBlockerKind::ProfileIneligible
             if crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail) =>
         {
-            if crate::emulator_setup::chosen_copy::is_place_unavailable(&blocker.detail) {
+            if crate::emulator_setup::chosen_copy::flatpak_not_startable(&blocker.detail).is_some()
+            {
+                CHOSEN_FLATPAK_NOT_STARTABLE
+            } else if crate::emulator_setup::chosen_copy::is_place_unavailable(&blocker.detail) {
                 CHOSEN_COPY_AWAY
             } else if crate::emulator_setup::chosen_copy::is_not_ready(&blocker.detail) {
                 CHOSEN_COPY_NOT_READY
@@ -596,7 +629,7 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                 Some(wording) => (wording.title, wording.why, wording.fix),
                 None => describe(cause),
             };
-            Finding {
+            let mut finding = Finding {
                 cause,
                 title,
                 why,
@@ -609,7 +642,13 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
                         .flatten(),
                 },
                 technical,
+            };
+            // The card's own button for a chosen Flatpak that can't be
+            // started yet is the switch to the other copy, when there is one.
+            if let Some((action, _)) = finding.use_other_copy() {
+                finding.fix = Some(action);
             }
+            finding
         })
         .collect()
 }

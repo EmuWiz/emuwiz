@@ -2159,6 +2159,7 @@ impl ReadinessSources<'_> {
             &standalone_profiles,
             archivefs_core::emulator_install_choice::chosen_copy_problem,
             crate::emulator_setup::chosen_copy::chosen_copy_named,
+            crate::emulator_setup::chosen_copy::other_copy,
         );
         crate::emulator_setup::chosen_copy::add_missing_entries(
             &mut standalone_profiles,

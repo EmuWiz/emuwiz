@@ -374,6 +374,60 @@ pub fn flatpak_wrapper_app_id(path: &Path) -> Option<&'static str> {
         .copied()
 }
 
+/// Whether the Flatpak `app_id` is installed for this person or system-wide
+/// (its deployment's metadata file). Names and `stat` only; nothing is run.
+#[must_use]
+pub fn flatpak_installed(app_id: &str, roots: &KnownInstallRoots) -> bool {
+    valid_flatpak_app_id(app_id)
+        && [&roots.user_data, &roots.system_data].iter().any(|base| {
+            regular_file(
+                &base
+                    .join("flatpak/app")
+                    .join(app_id)
+                    .join("current/active/metadata"),
+            )
+        })
+}
+
+/// Whether the program at `path` is the Flatpak `app_id` itself: its export
+/// (`…/exports/bin/<id>`, or a deployment's `…/export/bin/<id>`), or a small
+/// script that only runs `flatpak run … <id>`. Nothing is run.
+#[must_use]
+pub fn flatpak_program_matches(path: &Path, app_id: &str) -> bool {
+    if !valid_flatpak_app_id(app_id) {
+        return false;
+    }
+    let exported = path.file_name().and_then(|name| name.to_str()) == Some(app_id)
+        && path.parent().is_some_and(|parent| {
+            parent.ends_with("exports/bin") || parent.ends_with("export/bin")
+        });
+    exported || script_runs_flatpak(path, app_id)
+}
+
+fn script_runs_flatpak(path: &Path, app_id: &str) -> bool {
+    use std::io::Read;
+    if !regular_file(path) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let read = fs::File::open(path)
+        .and_then(|file| file.take(4096).read_to_end(&mut bytes))
+        .is_ok();
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    read && text.starts_with("#!") && text.contains("flatpak run") && names_whole(text, app_id)
+}
+
+/// Whether `text` names `id` on its own, not as part of a longer id.
+fn names_whole(text: &str, id: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    text.match_indices(id).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(part)
+            && !text[at + id.len()..].chars().next().is_some_and(part)
+    })
+}
+
 /// Validates an AppImage path for launching directly.
 pub fn validate_appimage(path: &Path) -> Result<(), &'static str> {
     if !path.is_absolute() {
