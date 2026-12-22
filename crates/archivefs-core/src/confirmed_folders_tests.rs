@@ -675,7 +675,7 @@ fn confirming_a_parent_never_overwrites_a_subfolder_confirmed_separately_either_
         );
         assert_eq!(lib.current(parent_game), pair(C64, CONFIRMED_FOLDER_SOURCE));
         // Undoing the parent leaves the subfolder's own choice alone.
-        undo(&mut lib.db, &lib.store, &[outer.clone()]).unwrap();
+        undo(&mut lib.db, &lib.store, std::slice::from_ref(&outer)).unwrap();
         assert_eq!(lib.current(sub_game), pair(C128, CONFIRMED_FOLDER_SOURCE));
         assert_eq!(lib.current(parent_game), None);
         // Undoing the subfolder then takes its game back.
