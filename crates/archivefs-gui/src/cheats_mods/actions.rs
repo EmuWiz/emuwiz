@@ -37,6 +37,9 @@ pub(crate) enum CheatWorkflowAction {
     ConfirmApply,
     CancelApply,
     OpenApplyHistory,
+    /// Choose which copy of an emulator Play uses (the page's copy is not
+    /// one clear answer).
+    OpenEmulatorSetup,
     /// Stage 4: build (or rebuild) the ranked candidate list.
     MatchCandidates,
     /// Stage 4: choose one candidate by its catalogue-relative path.

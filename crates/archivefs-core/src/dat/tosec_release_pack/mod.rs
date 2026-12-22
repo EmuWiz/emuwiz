@@ -582,13 +582,15 @@ pub struct TosecClassification {
 pub enum TosecPackError {
     NotADirectory(PathBuf),
     Unreadable(String),
+    /// The pack itself cannot be imported: damaged, or no catalogue pack.
+    Damaged(String),
 }
 
 impl std::fmt::Display for TosecPackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotADirectory(path) => write!(f, "{} is not a directory", path.display()),
-            Self::Unreadable(detail) => write!(f, "{detail}"),
+            Self::Unreadable(detail) | Self::Damaged(detail) => write!(f, "{detail}"),
         }
     }
 }
@@ -2286,6 +2288,7 @@ fn register_dats_keeping(
                     platform_recognised_batch: None,
                     platform_recognised_platform: None,
                     platform_set_by: None,
+                    platform_automatic_declined: None,
                     origin: Some(provenance.summary()),
                     added_unix_seconds: Some(now_unix_seconds),
                     health_state: None,
@@ -2302,6 +2305,7 @@ fn register_dats_keeping(
                     health_header_name: None,
                     health_header_ecosystem: None,
                     health_header_observed: None,
+                    health_comparable_checksums: None,
                     unknown_fields: toml::Table::new(),
                 };
                 let sources_list = sources.sources.get_or_insert_with(Vec::new);
@@ -2605,8 +2609,10 @@ pub fn undo_pack_update(
     Ok(outcome)
 }
 
+pub mod attempts;
 pub mod background;
 pub mod suggest;
+pub mod unfinished;
 
 #[cfg(test)]
 mod tests;

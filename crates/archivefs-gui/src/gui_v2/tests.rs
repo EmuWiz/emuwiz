@@ -12,6 +12,8 @@ mod first_start_preferences;
 mod folder_systems_reload;
 #[path = "tests/launch_refusal.rs"]
 mod launch_refusal;
+#[path = "tests/scheduled_maintenance.rs"]
+mod scheduled_maintenance;
 #[path = "tests/visual_polish.rs"]
 mod visual_polish;
 
@@ -107,6 +109,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         indices: Vec::new(),
         filter: Filter::default(),
         collections: Default::default(),
+        bulk_setup: Default::default(),
+        emulator_scheduler: Default::default(),
         game_rename: Default::default(),
         rename_rule: Default::default(),
         rename_games: Default::default(),
@@ -12310,6 +12314,7 @@ mod game_context;
 mod game_detail_facts;
 mod hasheous_check;
 mod history_records;
+mod installed_games_retry;
 mod organisation_outcomes;
 mod ready_filter_consistency;
 mod simple_shell_ui;

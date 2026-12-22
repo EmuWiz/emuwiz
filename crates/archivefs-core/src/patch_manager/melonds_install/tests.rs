@@ -86,11 +86,13 @@ fn isolated_child() {
     let roots = MelonDsProfileDiscoveryRoots {
         home: root.clone(),
         xdg_config_home: root.join("config"),
+        xdg_data_home: root.join(".local/share"),
         explicit_configuration_roots: vec![],
         portable_configuration_roots: vec![],
         explicit_executables: vec![],
         known_version_outputs: Default::default(),
         appimage_directory: None,
+        path_override: None,
     };
     let mut request = MelonDsInstallRequest {
         rom: rom.clone(),
