@@ -4873,13 +4873,27 @@ fn pcsx2_launch_request(
         return None;
     }
     let verified_ps2_serial = context.verified_ps2_serial.clone()?;
-    if candidate.readiness != LaunchReadiness::Ready {
-        return None;
+    // Verified BIOS and a clean candidate, or PCSX2 choosing a BIOS itself:
+    // then the one note is exactly that, never a verified BIOS.
+    let chooses = candidate.readiness == LaunchReadiness::ReadyWithWarnings
+        && candidate.firmware == FirmwareReadiness::EmulatorChooses
+        && !candidate.warnings.is_empty()
+        && candidate
+            .warnings
+            .iter()
+            .all(|warning| warning.kind == LaunchWarningKind::Pcsx2ChoosesBios);
+    if !chooses {
+        if candidate.readiness != LaunchReadiness::Ready {
+            return None;
+        }
+        if candidate.firmware != FirmwareReadiness::Verified {
+            return None;
+        }
+        if !candidate.warnings.is_empty() {
+            return None;
+        }
     }
-    if candidate.firmware != FirmwareReadiness::Verified {
-        return None;
-    }
-    if !candidate.blockers.is_empty() || !candidate.warnings.is_empty() {
+    if !candidate.blockers.is_empty() {
         return None;
     }
     if candidate.content.requires_mount {
@@ -6483,6 +6497,12 @@ fn firmware_summary(firmware: FirmwareReadiness, blockers: &[LaunchBlocker]) -> 
             status: "Firmware state unknown",
             description: "EmuWiz could not determine whether the required firmware is ready.",
             tone: widgets::StatusTone::Pending,
+            show_doctor_action: true,
+        },
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary {
+            status: "PCSX2 chooses the BIOS",
+            description: "The BIOS file PCSX2 is set to is not in its folder, so PCSX2 will choose one itself. EmuWiz has not verified which.",
+            tone: widgets::StatusTone::Warning,
             show_doctor_action: true,
         },
         FirmwareReadiness::NotRequired => FirmwareSummary {

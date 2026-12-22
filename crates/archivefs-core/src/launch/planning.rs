@@ -364,6 +364,13 @@ fn firmware_condition(
                 "required firmware is present but its contents were not verified",
             )),
         ),
+        FirmwareReadiness::EmulatorChooses => (
+            None,
+            Some(LaunchWarning::new(
+                LaunchWarningKind::Pcsx2ChoosesBios,
+                "PCSX2 will choose a BIOS itself: the BIOS file set in PCSX2 is not in its folder. EmuWiz has not verified which BIOS it uses.",
+            )),
+        ),
         FirmwareReadiness::Missing => (
             Some(LaunchBlocker::new(
                 LaunchBlockerKind::RequiredFirmwareMissing,
@@ -1400,6 +1407,22 @@ mod identity_unverified_eligibility_tests {
 
     fn warn(kind: LaunchWarningKind) -> LaunchWarning {
         LaunchWarning::new(kind, "fixture")
+    }
+
+    #[test]
+    fn pcsx2_choosing_a_bios_is_a_note_never_a_blocker_or_a_verified_state() {
+        let (blocker, warning) = firmware_condition(FirmwareReadiness::EmulatorChooses);
+        assert!(blocker.is_none());
+        let warning = warning.expect("a visible note");
+        assert_eq!(warning.kind, LaunchWarningKind::Pcsx2ChoosesBios);
+        assert!(warning.detail.contains("PCSX2 will choose a BIOS itself"));
+        // It never makes RetroArch Play available.
+        let c = candidate(
+            FirmwareReadiness::EmulatorChooses,
+            LaunchReadiness::ReadyWithWarnings,
+            vec![warn(LaunchWarningKind::Pcsx2ChoosesBios)],
+        );
+        assert!(!c.retroarch_play_eligible());
     }
 
     #[test]

@@ -856,11 +856,120 @@ fn a_missing_configured_file_with_several_candidates_is_not_ready() {
         selection.outcome.as_legacy_state(),
         Pcsx2BiosVerification::Verified
     );
+    // The owner's shape: PCSX2 will choose one itself. Never verified, and no
+    // longer a refusal.
+    assert!(selection.picks_itself, "{selection:?}");
+    assert_eq!(
+        selection.legacy_state(),
+        Pcsx2BiosVerification::EmulatorChooses
+    );
     let words = selection.explain();
     assert!(
-        words.contains("gone.bin") && words.contains("cannot say which"),
+        words.contains("gone.bin")
+            && words.contains("choose one itself")
+            && words.contains("has not verified")
+            && words.contains("another region"),
         "{words}"
     );
+    assert!(
+        selection
+            .summary()
+            .starts_with("PCSX2 will choose a BIOS itself")
+            && selection.summary().contains("gone.bin"),
+        "{}",
+        selection.summary()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_file_with_the_configured_name_nearby_is_named_by_name_only() {
+    // The owner's layout: the folder is .../bios/ps2, the same NAME is in
+    // .../bios/pcsx2/bios.
+    let root = fixture_root("fallback-nearby");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let folder = root.join("bios/ps2");
+    write_bios(&folder, "a.bin", &a);
+    write_bios(&folder, "b.bin", &b);
+    write_bios(&root.join("bios/pcsx2/bios"), "gone.bin", &a);
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let evidence = vec![record_for("a", &a), record_for("b", &b)];
+    let selection = answer(&profile_at(&root), &evidence);
+    assert_eq!(
+        selection.elsewhere,
+        Some(root.join("bios/pcsx2/bios/gone.bin"))
+    );
+    let words = selection.explain();
+    assert!(
+        words.contains("pcsx2/bios/gone.bin") && words.contains("only the name was compared"),
+        "{words}"
+    );
+    // A name that is a path never leaves the folders looked at.
+    assert_eq!(super::find_named_nearby(&folder, "../ps2/a.bin"), None);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn nothing_in_the_folder_is_not_pcsx2_choosing_for_itself() {
+    let root = fixture_root("fallback-none");
+    fs::create_dir_all(root.join("bios")).unwrap();
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    let selection = answer(&profile_at(&root), &[]);
+    assert!(!selection.picks_itself);
+    assert_eq!(selection.legacy_state(), Pcsx2BiosVerification::Missing);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_folder_for_pcsx2_to_choose_from_is_opened_read_only_only_when_not_visible() {
+    let root = fixture_root("fallback-grant");
+    let (a, b) = (big_bios(5), big_bios(6));
+    write_bios(&root.join("bios"), "a.bin", &a);
+    write_bios(&root.join("bios"), "b.bin", &b);
+    write_ini(&root, "[Filenames]\nBIOS = gone.bin\n");
+    let evidence = vec![record_for("a", &a), record_for("b", &b)];
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &evidence);
+    assert!(selection.picks_itself);
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let folder = fs::canonicalize(root.join("bios")).unwrap();
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &none),
+        Ok(vec![lexical_normal(&selection.folder)]),
+        "folder {folder:?}"
+    );
+    // Already visible (the user-wide `host` override, for one): nothing added.
+    let seen = |_: &std::path::Path| FlatpakAccess::ReadWrite;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &seen),
+        Ok(Vec::new())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_folder_grant_is_never_a_drive_root_the_home_folder_or_a_parent_of_it() {
+    use super::bios_folder_grant_is_safe;
+    assert!(bios_folder_grant_is_safe(std::path::Path::new("/")).is_err());
+    assert!(bios_folder_grant_is_safe(std::path::Path::new("/mnt")).is_err());
+    assert!(bios_folder_grant_is_safe(std::path::Path::new("relative/bios")).is_err());
+    assert!(bios_folder_grant_is_safe(std::path::Path::new("/mnt/a/../b")).is_err());
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        assert!(bios_folder_grant_is_safe(&home).is_err());
+        if let Some(parent) = home.parent() {
+            assert!(bios_folder_grant_is_safe(parent).is_err());
+        }
+    }
+    let root = fixture_root("grant-plain");
+    fs::create_dir_all(root.join("bios/ps2")).unwrap();
+    assert!(bios_folder_grant_is_safe(&root.join("bios/ps2")).is_ok());
     fs::remove_dir_all(root).unwrap();
 }
 

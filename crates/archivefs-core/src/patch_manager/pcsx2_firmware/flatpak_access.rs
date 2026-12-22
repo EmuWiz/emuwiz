@@ -62,7 +62,11 @@ fn user_flatpak_dir() -> Option<PathBuf> {
 /// to a system install too). Only the install that will actually run is read:
 /// the user installation when the app is installed there, else the system one.
 fn permission_files(app_id: &str) -> Vec<PathBuf> {
-    let user = user_flatpak_dir();
+    permission_files_in(app_id, user_flatpak_dir(), Path::new("/var/lib/flatpak"))
+}
+
+/// [`permission_files`] with the user and system installation folders given.
+fn permission_files_in(app_id: &str, user: Option<PathBuf>, system: &Path) -> Vec<PathBuf> {
     if let Some(user) = &user
         && user.join("app").join(app_id).exists()
     {
@@ -75,11 +79,12 @@ fn permission_files(app_id: &str) -> Vec<PathBuf> {
         ];
     }
     let mut files = vec![
-        PathBuf::from("/var/lib/flatpak/app")
+        system
+            .join("app")
             .join(app_id)
             .join("current/active/metadata"),
-        PathBuf::from("/var/lib/flatpak/overrides/global"),
-        PathBuf::from("/var/lib/flatpak/overrides").join(app_id),
+        system.join("overrides/global"),
+        system.join("overrides").join(app_id),
     ];
     if let Some(user) = user {
         files.push(user.join("overrides/global"));
@@ -166,11 +171,73 @@ pub fn access_from_entries(entries: &[String], path: &Path, home: Option<&Path>)
 /// What the app `app_id` already has for `path`, from its manifest and overrides.
 pub fn flatpak_existing_access(app_id: &str, path: &Path) -> FlatpakAccess {
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    access_from_files(permission_files(app_id), path, home.as_deref())
+}
+
+fn access_from_files(files: Vec<PathBuf>, path: &Path, home: Option<&Path>) -> FlatpakAccess {
     let mut entries = Vec::new();
-    for file in permission_files(app_id) {
+    for file in files {
         if let Ok(text) = fs::read_to_string(&file) {
             entries.extend(filesystem_entries(&text));
         }
     }
-    access_from_entries(&entries, path, home.as_deref())
+    access_from_entries(&entries, path, home)
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn tree(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "archivefs-flatpak-order-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn put(file: PathBuf, filesystems: &str) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, format!("[Context]\nfilesystems={filesystems}\n")).unwrap();
+    }
+
+    #[test]
+    fn the_user_wide_override_reaches_an_app_installed_for_the_user() {
+        let root = tree("user");
+        let (user, system) = (root.join("user"), root.join("system"));
+        fs::create_dir_all(user.join("app/x.App")).unwrap();
+        put(user.join("overrides/global"), "host;");
+        // A system-wide override does not apply to a user installation.
+        put(system.join("overrides/global"), "!host;");
+        let files = permission_files_in("x.App", Some(user.clone()), &system);
+        let usb = Path::new("/mnt/usbdrive/bios");
+        assert_eq!(
+            access_from_files(files.clone(), usb, None),
+            FlatpakAccess::ReadWrite
+        );
+        // The app's own override comes after the user-wide one and wins.
+        put(user.join("overrides/x.App"), "!/mnt/usbdrive;");
+        let files = permission_files_in("x.App", Some(user), &system);
+        assert_eq!(access_from_files(files, usb, None), FlatpakAccess::None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_system_installation_reads_its_own_overrides_then_the_users() {
+        let root = tree("system");
+        let (user, system) = (root.join("user"), root.join("system"));
+        fs::create_dir_all(&user).unwrap();
+        put(system.join("overrides/global"), "/mnt/a;");
+        put(system.join("overrides/x.App"), "/mnt/b:ro;");
+        put(user.join("overrides/global"), "/mnt/c;");
+        let files = permission_files_in("x.App", Some(user), &system);
+        let at = |p: &str| access_from_files(files.clone(), Path::new(p), None);
+        assert_eq!(at("/mnt/a/x"), FlatpakAccess::ReadWrite);
+        assert_eq!(at("/mnt/b/x"), FlatpakAccess::ReadOnly);
+        assert_eq!(at("/mnt/c/x"), FlatpakAccess::ReadWrite);
+        assert_eq!(at("/mnt/d/x"), FlatpakAccess::None);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

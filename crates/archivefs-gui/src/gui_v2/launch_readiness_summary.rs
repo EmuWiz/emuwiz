@@ -126,6 +126,8 @@ pub(crate) enum FirmwareSummary {
     Ready,
     Missing,
     Unknown,
+    /// PCSX2 chooses a BIOS file itself (never verified).
+    ChosenByEmulator,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1746,6 +1748,7 @@ fn firmware_for(candidate: &LaunchCandidate) -> FirmwareSummary {
         FirmwareReadiness::PresentUnverified => FirmwareSummary::Unknown,
         FirmwareReadiness::Missing => FirmwareSummary::Missing,
         FirmwareReadiness::Unknown => FirmwareSummary::Unknown,
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary::ChosenByEmulator,
     }
 }
 
@@ -2826,6 +2829,7 @@ fn firmware_label(firmware: FirmwareSummary) -> &'static str {
         FirmwareSummary::Ready => "Firmware ready",
         FirmwareSummary::Missing => "Firmware missing",
         FirmwareSummary::Unknown => "Firmware state unknown",
+        FirmwareSummary::ChosenByEmulator => "PCSX2 will choose a BIOS itself",
     }
 }
 

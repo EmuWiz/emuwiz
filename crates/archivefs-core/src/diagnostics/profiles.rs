@@ -2415,6 +2415,7 @@ fn rpcs3_firmware_label(firmware: FirmwareReadiness) -> &'static str {
         FirmwareReadiness::PresentUnverified => "present (not hash-verified)",
         FirmwareReadiness::Missing => "missing",
         FirmwareReadiness::Unknown => "could not be determined",
+        FirmwareReadiness::EmulatorChooses => "chosen by the emulator (not verified)",
         FirmwareReadiness::NotRequired => "not required",
     }
 }

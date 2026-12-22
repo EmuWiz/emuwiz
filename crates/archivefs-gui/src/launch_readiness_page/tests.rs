@@ -3438,6 +3438,38 @@ fn pcsx2_wrong_platform_wrong_adapter_mount_or_non_iso_never_yield_request() {
 }
 
 #[test]
+fn pcsx2_choosing_a_bios_itself_offers_play_only_with_exactly_that_note() {
+    let ready = build_ready_pcsx2_fixture("chooses-bios");
+    let mut candidate = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    candidate.firmware = FirmwareReadiness::EmulatorChooses;
+    candidate.readiness = LaunchReadiness::ReadyWithWarnings;
+    candidate.warnings = vec![LaunchWarning::new(
+        LaunchWarningKind::Pcsx2ChoosesBios,
+        "PCSX2 will choose a BIOS itself",
+    )];
+    let plan = pcsx2_plan_with(vec![candidate.clone()]);
+    assert!(pcsx2_launch_request(&plan, &candidate, &ready.context).is_some());
+    // Another note beside it, or a blocker, withdraws Play as before.
+    let mut more = candidate.clone();
+    more.warnings.push(LaunchWarning::new(
+        LaunchWarningKind::MultipleEligibleProfiles,
+        "profile choice is not strict",
+    ));
+    assert!(pcsx2_launch_request(&plan, &more, &ready.context).is_none());
+    let mut blocked = candidate.clone();
+    blocked.blockers.push(LaunchBlocker::new(
+        LaunchBlockerKind::RequiredFirmwareMissing,
+        "x",
+    ));
+    assert!(pcsx2_launch_request(&plan, &blocked, &ready.context).is_none());
+    // The note without that firmware state is not enough, and a Ready
+    // candidate that is not verified is still refused.
+    let mut wrong = candidate.clone();
+    wrong.firmware = FirmwareReadiness::PresentUnverified;
+    assert!(pcsx2_launch_request(&plan, &wrong, &ready.context).is_none());
+}
+
+#[test]
 fn missing_firmware_or_verified_serial_prevents_pcsx2_request() {
     let ready = build_ready_pcsx2_fixture("missing-firmware");
     let mut candidate = pcsx2_candidate(&ready.profile_id, &ready.content_path);
