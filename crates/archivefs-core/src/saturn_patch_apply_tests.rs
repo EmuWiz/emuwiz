@@ -172,7 +172,7 @@ fn all_supported_formats_preserve_audio_layout_and_sources() {
             fs::read(plan.source.join("audio.bin")).unwrap()
         );
         assert_eq!(
-            fs::read(destination.join("game.cue")).unwrap(),
+            fs::read(destination.join("game - patched.cue")).unwrap(),
             fs::read(plan.source.join("game.cue")).unwrap()
         );
         plan.original

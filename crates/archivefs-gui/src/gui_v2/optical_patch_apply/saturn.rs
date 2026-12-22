@@ -15,7 +15,8 @@ use archivefs_core::saturn_zip_disc::UnpackedSaturnZip;
 use archivefs_core::standalone_patch::{StandalonePatchFormat, inspect_standalone_patch};
 use eframe::egui;
 
-use super::{Reviewed, shared_for, show_workflow, sibling_destination, start_review};
+use super::place::Place;
+use super::{Reviewed, free_destination, shared_for, show_workflow, start_review};
 
 /// Unrelated files Core would copy along with the disc. A small sidecar
 /// (notes, a playlist, artwork) is fine; another game is not.
@@ -107,11 +108,13 @@ pub(super) fn review(
     source: &Path,
     patch: &Path,
     declared_disc: Option<u32>,
+    home: &Path,
 ) -> Result<Reviewed, String> {
     let unpacked = if is_zip(source) {
-        Some(UnpackedSaturnZip::unpack(source).map_err(|error| {
-            format!("This game's ZIP could not be used: {error}. Nothing was changed.")
-        })?)
+        Some(
+            UnpackedSaturnZip::unpack(source, home)
+                .map_err(|error| format!("{error}. Nothing was changed."))?,
+        )
     } else {
         None
     };
@@ -157,9 +160,10 @@ pub(super) fn review(
         .ok_or("The data track's file is missing from the disc check.")?;
     let inspection = inspect_standalone_patch(patch).map_err(|error| error.to_string())?;
     let destination = match &unpacked {
-        Some(zip) => sibling_destination(&zip.zip().with_extension(""))?,
-        None => sibling_destination(folder)?,
+        Some(zip) => zip.zip().file_stem(),
+        None => folder.file_name(),
     };
+    let destination = free_destination(home, destination.ok_or("This disc has no name.")?)?;
     let binding = SaturnPatchBinding {
         target: SaturnPatchTarget::ComponentBin {
             component: component.path.clone(),
@@ -182,7 +186,7 @@ pub(super) fn review(
             "Patch declared for disc {declared_disc}; this is disc {native} by its own header."
         ),
         format!(
-            "Needs about {} MiB free beside the disc for the copy, and about {} MiB of memory while the track file is patched.",
+            "Needs about {} MiB free space for the copy, and about {} MiB of memory while the track file is patched.",
             copy_mib.max(1),
             (component.size_bytes.saturating_mul(2) >> 20).max(1)
         ),
@@ -273,9 +277,15 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
     ui.strong("Apply a patch to a new copy");
     ui.label(
         "Choose a translation or fix for this game (an IPS, BPS, UPS or PPF file). EmuWiz makes \
-         a patched copy in a new folder beside the game. Your original is never changed.",
+         a separate patched copy. Your original is never changed.",
     );
-    let mut changed = false;
+    let place = Place {
+        system: Some("Saturn"),
+        chosen: super::place::chosen(ui.ctx()),
+        beside: parent.to_owned(),
+        bound: bound.to_owned(),
+    };
+    let mut changed = super::place::show(ui, &place);
     ui.horizontal_wrapped(|ui| {
         ui.label("Patch file");
         changed |= ui.text_edit_singleline(&mut inputs.patch).changed();
@@ -312,14 +322,15 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
         )
         .clicked()
     {
-        let (cue, patch) = (cue.to_owned(), PathBuf::from(patch));
-        start_review(&shared, ui.ctx(), move || review(&cue, &patch, disc));
+        let (cue, patch, place) = (cue.to_owned(), PathBuf::from(patch), place.clone());
+        start_review(&shared, ui.ctx(), move || {
+            review(&cue, &patch, disc, &place.prepare()?)
+        });
     }
     show_workflow(
         ui,
         &shared,
         "I confirm this patch was made for this exact disc and I want the new folder shown above",
-        parent,
-        bound,
+        &place,
     );
 }

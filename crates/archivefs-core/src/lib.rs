@@ -7752,9 +7752,12 @@ impl<'a> ArchiveScanner<'a> {
                     }
                 };
                 // A link set aside by Remove link or a retarget (kept only so
-                // Undo can put it back) is never a game.
+                // Undo can put it back) is never a game, and neither is a
+                // patched copy that Undo took out or that is being built.
                 if path.file_name().is_some_and(|name| {
-                    repair::link_repair::is_held_link_name(&name.to_string_lossy())
+                    let name = name.to_string_lossy();
+                    repair::link_repair::is_held_link_name(&name)
+                        || patch_output_recovery::tree::is_kept_copy_name(&name)
                 }) {
                     continue;
                 }

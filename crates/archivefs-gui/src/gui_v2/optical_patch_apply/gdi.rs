@@ -12,7 +12,8 @@ use archivefs_core::dreamcast_extent_patch::{
 };
 use eframe::egui;
 
-use super::{Reviewed, shared_for, show_workflow, sibling_destination, start_review};
+use super::place::Place;
+use super::{Reviewed, free_destination, shared_for, show_workflow, start_review};
 
 pub(super) fn inspect(
     descriptor: &Path,
@@ -29,6 +30,7 @@ pub(super) fn review(
     source: &VerifiedGdiSource,
     inside: &str,
     replacement: &Path,
+    home: &Path,
 ) -> Result<Reviewed, String> {
     let extent = source
         .extents()
@@ -40,7 +42,10 @@ pub(super) fn review(
         .descriptor_path
         .parent()
         .ok_or("The GDI file has no folder.")?;
-    let destination = sibling_destination(folder)?;
+    let name = folder
+        .file_name()
+        .ok_or("This disc's folder has no name.")?;
+    let destination = free_destination(home, name)?;
     let plan = review_gdi_extent_patch(
         source,
         source.sha256(),
@@ -151,9 +156,18 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, descriptor: &Path) {
         .id_salt(("optical_patch_apply_gdi", descriptor))
         .show(ui, |ui| {
             let mut inputs = inputs_shared.lock().unwrap();
+            let place = Place {
+                system: Some("Dreamcast"),
+                chosen: super::place::chosen(ui.ctx()),
+                beside: parent.to_owned(),
+                bound: descriptor.to_owned(),
+            };
+            if super::place::show(ui, &place) {
+                shared.lock().unwrap().clear_review();
+            }
             ui.label(
                 "Swap one file on the disc for a file of exactly the same length, for example a \
-                 translated or fixed game file. EmuWiz writes a new GDI folder beside this one \
+                 translated or fixed game file. EmuWiz writes a new GDI folder \
                  and patches only that copy. This disc is never changed. DCP packages are not \
                  applied here.",
             );
@@ -210,7 +224,7 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, descriptor: &Path) {
             }
             let Some(source) = inputs.source.clone() else {
                 drop(inputs);
-                show_workflow(ui, &shared, CONFIRM, parent, descriptor);
+                show_workflow(ui, &shared, CONFIRM, &place);
                 return;
             };
             let mut changed = false;
@@ -254,17 +268,17 @@ if let Some(path) = crate::ui::picker::Dialog::new().of((descriptor, &inputs.ins
                 .clicked()
             {
                 let inside = inputs.inside.clone();
+                let place = place.clone();
                 start_review(&shared, ui.ctx(), move || {
-                    review(&source, &inside, &PathBuf::from(replacement))
+                    review(
+                        &source,
+                        &inside,
+                        &PathBuf::from(replacement),
+                        &place.prepare()?,
+                    )
                 });
             }
             drop(inputs);
-            show_workflow(
-                ui,
-                &shared,
-                CONFIRM,
-                parent,
-                descriptor,
-            );
+            show_workflow(ui, &shared, CONFIRM, &place);
         });
 }

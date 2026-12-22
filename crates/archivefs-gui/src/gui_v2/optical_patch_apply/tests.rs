@@ -53,6 +53,22 @@ struct Saturn {
     patch: PathBuf,
 }
 
+impl Saturn {
+    fn home(&self) -> PathBuf {
+        self.temp.path().join("library")
+    }
+}
+
+/// Copies beside the game, so no test touches EmuWiz's own folders.
+fn beside(parent: &Path, bound: &Path) -> Place {
+    Place {
+        system: None,
+        chosen: None,
+        beside: parent.to_owned(),
+        bound: bound.to_owned(),
+    }
+}
+
 fn saturn() -> Saturn {
     let temp = tempfile::tempdir().unwrap();
     let folder = temp.path().join("library/Game (Japan)");
@@ -87,7 +103,7 @@ fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
     let f = saturn();
     let before = snapshot(&f.folder);
     let patch_before = fs::read(&f.patch).unwrap();
-    let reviewed = saturn::review(&f.cue, &f.patch, Some(1)).unwrap();
+    let reviewed = saturn::review(&f.cue, &f.patch, Some(1), &f.home()).unwrap();
     let library = f.temp.path().join("library");
     assert_eq!(reviewed.destination, library.join("Game (Japan).patched"));
     // Preview writes nothing at all.
@@ -111,7 +127,7 @@ fn saturn_patch_makes_a_new_verified_copy_lists_it_and_undo_keeps_everything() {
         vec![0x55; 2352 * 2]
     );
     assert_eq!(
-        fs::read(applied.destination.join("game.cue")).unwrap(),
+        fs::read(applied.destination.join("game - patched.cue")).unwrap(),
         fs::read(&f.cue).unwrap()
     );
     assert_eq!(snapshot(&f.folder), before, "original set unchanged");
@@ -182,7 +198,7 @@ fn other_games_journal(library: &Path) -> PathBuf {
 fn checking_one_discs_copies_verifies_only_that_discs_journals() {
     let f = saturn();
     let library = f.temp.path().join("library");
-    let applied = apply(&saturn::review(&f.cue, &f.patch, Some(1)).unwrap()).unwrap();
+    let applied = apply(&saturn::review(&f.cue, &f.patch, Some(1), &f.home()).unwrap()).unwrap();
     let other = other_games_journal(&library);
     let verified = std::cell::RefCell::new(Vec::new());
     let history = records_with(&library, &f.folder, |journal| {
@@ -230,17 +246,19 @@ fn saturn_review_refuses_wrong_disc_shared_folder_ssp_and_stale_preview() {
     let f = saturn();
     let before = snapshot(f.temp.path());
     // The person says the patch is for another disc.
-    let wrong = saturn::review(&f.cue, &f.patch, Some(2)).err().unwrap();
+    let wrong = saturn::review(&f.cue, &f.patch, Some(2), &f.home())
+        .err()
+        .unwrap();
     assert!(wrong.contains("disc 1 by its own header"), "{wrong}");
     // SSP packages are refused by Core.
     let ssp = f.temp.path().join("patches/fix.ssp");
     fs::copy(&f.patch, &ssp).unwrap();
-    assert!(saturn::review(&f.cue, &ssp, Some(1)).is_err());
+    assert!(saturn::review(&f.cue, &ssp, Some(1), &f.home()).is_err());
     fs::remove_file(&ssp).unwrap();
     assert_eq!(snapshot(f.temp.path()), before, "refusals write nothing");
 
     // A changed patch after Preview: Apply refuses, nothing is published.
-    let reviewed = saturn::review(&f.cue, &f.patch, Some(1)).unwrap();
+    let reviewed = saturn::review(&f.cue, &f.patch, Some(1), &f.home()).unwrap();
     let original = snapshot(&f.folder);
     let mut other = fs::read(&f.patch).unwrap();
     let last = other.len() - 4;
@@ -253,7 +271,9 @@ fn saturn_review_refuses_wrong_disc_shared_folder_ssp_and_stale_preview() {
 
     // Another disc in the same folder: the whole-folder copy is refused.
     fs::write(f.folder.join("other game.cue"), b"FILE \"x.bin\" BINARY\n").unwrap();
-    let shared = saturn::review(&f.cue, &f.patch, Some(1)).err().unwrap();
+    let shared = saturn::review(&f.cue, &f.patch, Some(1), &f.home())
+        .err()
+        .unwrap();
     assert!(shared.contains("folder of their own"), "{shared}");
 }
 
@@ -263,7 +283,7 @@ fn an_existing_patched_folder_is_never_reused_or_replaced() {
     let library = f.temp.path().join("library");
     fs::create_dir(library.join("Game (Japan).patched")).unwrap();
     fs::write(library.join("Game (Japan).patched/keep.txt"), b"mine").unwrap();
-    let reviewed = saturn::review(&f.cue, &f.patch, Some(1)).unwrap();
+    let reviewed = saturn::review(&f.cue, &f.patch, Some(1), &f.home()).unwrap();
     assert_eq!(reviewed.destination, library.join("Game (Japan).patched-2"));
     apply(&reviewed).unwrap();
     assert_eq!(
@@ -391,7 +411,13 @@ fn gdi_file_replacement_makes_a_new_copy_and_undo_leaves_the_original_alone() {
     let before = snapshot(&f.folder);
     let library = f.temp.path().join("library");
     let source = gdi::inspect(&f.descriptor, ExtentCoordinates::DiscLba).unwrap();
-    let reviewed = gdi::review(&source, "1ST_READ.BIN", &f.replacement).unwrap();
+    let reviewed = gdi::review(
+        &source,
+        "1ST_READ.BIN",
+        &f.replacement,
+        &f.temp.path().join("library"),
+    )
+    .unwrap();
     assert_eq!(reviewed.destination, library.join("Disc.patched"));
     assert!(!reviewed.destination.exists());
 
@@ -425,16 +451,35 @@ fn gdi_review_refuses_wrong_length_unknown_file_wrong_coordinates_and_stale_sour
     let before = snapshot(f.temp.path());
     assert!(gdi::inspect(&f.descriptor, ExtentCoordinates::TrackRelativeLba).is_err());
     let source = gdi::inspect(&f.descriptor, ExtentCoordinates::DiscLba).unwrap();
-    assert!(gdi::review(&source, "MISSING.BIN", &f.replacement).is_err());
+    assert!(
+        gdi::review(
+            &source,
+            "MISSING.BIN",
+            &f.replacement,
+            &f.temp.path().join("library")
+        )
+        .is_err()
+    );
     // KEEP.DAT is 16 bytes; the replacement is 3000.
-    let length = gdi::review(&source, "KEEP.DAT", &f.replacement)
-        .err()
-        .unwrap();
+    let length = gdi::review(
+        &source,
+        "KEEP.DAT",
+        &f.replacement,
+        &f.temp.path().join("library"),
+    )
+    .err()
+    .unwrap();
     assert!(length.contains("same byte length"), "{length}");
     assert_eq!(snapshot(f.temp.path()), before, "refusals write nothing");
 
     // The disc changes after Preview: Apply refuses and publishes nothing.
-    let reviewed = gdi::review(&source, "1ST_READ.BIN", &f.replacement).unwrap();
+    let reviewed = gdi::review(
+        &source,
+        "1ST_READ.BIN",
+        &f.replacement,
+        &f.temp.path().join("library"),
+    )
+    .unwrap();
     fs::write(f.folder.join("track02.raw"), vec![0x78; 3 * 2352]).unwrap();
     let stale = apply(&reviewed).unwrap_err();
     assert!(stale.starts_with("Nothing was published"), "{stale}");
@@ -452,7 +497,7 @@ fn workflow_panel_needs_a_preview_and_an_explicit_confirmation() {
         let context = egui::Context::default();
         let output = context.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show_workflow(ui, shared, "I confirm", &library, &f.folder);
+                show_workflow(ui, shared, "I confirm", &beside(&library, &f.folder));
             });
         });
         format!("{:?}", output.shapes)
@@ -460,7 +505,8 @@ fn workflow_panel_needs_a_preview_and_an_explicit_confirmation() {
     let empty = render(&shared);
     assert!(!empty.contains("Create patched copy"));
     assert!(empty.contains("Patched copies of this disc"));
-    shared.lock().unwrap().reviewed = Some(saturn::review(&f.cue, &f.patch, Some(1)).unwrap());
+    shared.lock().unwrap().reviewed =
+        Some(saturn::review(&f.cue, &f.patch, Some(1), &f.home()).unwrap());
     let preview = render(&shared);
     assert!(preview.contains("Original modified: NO"));
     assert!(preview.contains("Create patched copy"));
@@ -475,7 +521,7 @@ fn render_workflow(shared: &Shared, parent: &Path, bound: &Path) -> String {
     let context = egui::Context::default();
     let output = context.run(Default::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
-            show_workflow(ui, shared, "I confirm", parent, bound);
+            show_workflow(ui, shared, "I confirm", &beside(parent, bound));
         });
     });
     format!("{:?}", output.shapes)
@@ -492,7 +538,7 @@ fn a_preview_that_lands_after_an_input_change_is_dropped() {
         shared.lock().unwrap().begin_review().is_none(),
         "one review at a time"
     );
-    let reviewed = saturn::review(&f.cue, &f.patch, Some(1)).unwrap();
+    let reviewed = saturn::review(&f.cue, &f.patch, Some(1), &f.home()).unwrap();
     // The person changes the disc number before the worker finishes.
     shared.lock().unwrap().clear_review();
     shared
@@ -533,7 +579,7 @@ fn a_failed_apply_spends_the_preview() {
     let shared = Shared::default();
     let library = f.temp.path().join("library");
     let started = shared.lock().unwrap().begin_review().unwrap();
-    let reviewed = saturn::review(&f.cue, &f.patch, Some(1)).unwrap();
+    let reviewed = saturn::review(&f.cue, &f.patch, Some(1), &f.home()).unwrap();
     shared.lock().unwrap().finish_review(started, Ok(reviewed));
     shared.lock().unwrap().confirmed = true;
     shared.lock().unwrap().busy = true;
@@ -577,7 +623,13 @@ fn a_gdi_read_that_lands_after_the_coordinates_change_is_dropped() {
     inputs.finish_inspect(newer, Ok(source.clone()));
     assert!(inputs.source.is_some() && !inputs.inspecting);
     // The preview names the coordinates the files were read with.
-    let reviewed = gdi::review(&source, "1ST_READ.BIN", &f.replacement).unwrap();
+    let reviewed = gdi::review(
+        &source,
+        "1ST_READ.BIN",
+        &f.replacement,
+        &f.temp.path().join("library"),
+    )
+    .unwrap();
     assert!(
         reviewed
             .lines
@@ -666,11 +718,13 @@ fn zipped(f: &Saturn, device: &[u8; 8]) -> PathBuf {
 fn a_zipped_saturn_game_gets_a_patched_copy_with_undo_and_no_leftovers() {
     let f = saturn();
     let source = zipped(&f, b"CD-1/1  ");
-    let library = f.temp.path().join("library");
+    let library = f.temp.path().join("own");
+    fs::create_dir(&library).unwrap();
+    let games = snapshot(&f.home());
     let before = fs::read(&source).unwrap();
 
     // One disc, so nobody has to type a disc number.
-    let reviewed = saturn::review(&source, &f.patch, None).unwrap();
+    let reviewed = saturn::review(&source, &f.patch, None, &library).unwrap();
     let work = reviewed.work.clone().unwrap();
     assert!(work.is_dir());
     assert_eq!(
@@ -704,8 +758,9 @@ fn a_zipped_saturn_game_gets_a_patched_copy_with_undo_and_no_leftovers() {
     run(Action::Undo, &applied.journal).unwrap();
     assert!(!applied.destination.exists());
     run(Action::Publish, &applied.journal).unwrap();
-    assert!(applied.destination.join("game.cue").is_file());
+    assert!(applied.destination.join("game - patched.cue").is_file());
     assert_eq!(fs::read(&source).unwrap(), before);
+    assert_eq!(snapshot(&f.home()), games, "the game folder is only read");
 }
 
 #[test]
@@ -714,16 +769,43 @@ fn a_zipped_disc_of_several_asks_which_disc_and_a_dropped_check_cleans_up() {
     let source = zipped(&f, b"CD-2/3  ");
     let library = f.temp.path().join("library");
     let before = snapshot(&library);
-    let asked = saturn::review(&source, &f.patch, None).err().unwrap();
+    let asked = saturn::review(&source, &f.patch, None, &library)
+        .err()
+        .unwrap();
     assert!(asked.contains("3 discs and this is disc 2"), "{asked}");
     assert_eq!(snapshot(&library), before);
-    drop(saturn::review(&source, &f.patch, Some(2)).unwrap());
+    drop(saturn::review(&source, &f.patch, Some(2), &library).unwrap());
     assert_eq!(snapshot(&library), before);
 
     // A cut-off download says so and changes nothing.
     let whole = fs::read(&source).unwrap();
     fs::write(&source, &whole[..whole.len() / 2]).unwrap();
-    let broken = saturn::review(&source, &f.patch, Some(2)).err().unwrap();
-    assert!(broken.contains("ZIP could not be used"), "{broken}");
+    let broken = saturn::review(&source, &f.patch, Some(2), &library)
+        .err()
+        .unwrap();
+    assert!(broken.contains("ZIP is damaged or incomplete"), "{broken}");
     assert_eq!(fs::read_dir(&library).unwrap().count(), 2);
+}
+
+#[test]
+fn copies_go_to_emuwiz_own_folder_unless_another_is_chosen() {
+    let mut place = Place {
+        system: Some("Saturn"),
+        ..beside(Path::new("/games"), Path::new("/games/Game.zip"))
+    };
+    let data = archivefs_core::app_dirs::data_dir().unwrap();
+    assert_eq!(
+        place.folder().unwrap(),
+        data.join("derived-patches/games/Saturn")
+    );
+    place.chosen = Some("/other/place".into());
+    assert_eq!(place.folder().unwrap(), Path::new("/other/place/Saturn"));
+    place.chosen = Some("/other/saturn".into());
+    assert_eq!(place.folder().unwrap(), Path::new("/other/saturn"));
+    // Never inside the game's own folder, and nothing is created there.
+    let f = saturn();
+    place.bound = f.folder.clone();
+    place.chosen = Some(f.folder.join("copies"));
+    assert!(place.prepare().unwrap_err().contains("own folder"));
+    assert!(!f.folder.join("copies").exists());
 }

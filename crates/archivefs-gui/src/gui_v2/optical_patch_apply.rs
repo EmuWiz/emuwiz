@@ -5,7 +5,8 @@
 //! Core owns review, staging, verification, the journal, publication and Undo
 //! (`patch_output_recovery::tree`). This module only collects the person's
 //! explicit choices, runs Core on a worker and shows what Core recorded. The
-//! original set is never written: every result is a new folder beside it,
+//! original set is never written: every result is a new folder in
+//! EmuWiz's own patched games folder (or one the person chose),
 //! and Undo moves that folder back out of the library without deleting it.
 
 use std::path::{Path, PathBuf};
@@ -15,7 +16,10 @@ use archivefs_core::patch_output_recovery::tree::{self, PreparedTreePatch, TreeP
 use eframe::egui;
 
 mod gdi;
+mod place;
 mod saturn;
+
+use place::Place;
 
 pub(super) use gdi::{applies as gdi_applies, show as show_gdi};
 pub(super) use saturn::{applies as saturn_applies, show as show_saturn};
@@ -34,6 +38,21 @@ fn open_request_id() -> egui::Id {
 pub(super) fn take_open_request(ctx: &egui::Context) -> Option<PathBuf> {
     ctx.data_mut(|data| data.remove_temp::<OpenRequest>(open_request_id()))
         .map(|request| request.0)
+}
+
+fn reload_request_id() -> egui::Id {
+    egui::Id::new("optical_patch_apply_reload_request")
+}
+
+/// Whether a patched copy just appeared in or left the library, once.
+pub(super) fn take_reload_request(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| data.remove_temp::<bool>(reload_request_id()))
+        .is_some()
+}
+
+/// Asks again later: the library is still being read.
+pub(super) fn keep_open_request(ctx: &egui::Context, folder: PathBuf) {
+    ctx.data_mut(|data| data.insert_temp(open_request_id(), OpenRequest(folder)));
 }
 
 fn open_copy_button(ui: &mut egui::Ui, folder: &Path) {
@@ -117,17 +136,11 @@ fn apply(reviewed: &Reviewed) -> Result<Applied, String> {
     })
 }
 
-/// The first free "<folder>.patched" name beside the original set.
-fn sibling_destination(set_dir: &Path) -> Result<PathBuf, String> {
-    let parent = set_dir
-        .parent()
-        .ok_or("This disc's folder has no parent folder to hold a patched copy.")?;
-    let name = set_dir
-        .file_name()
-        .ok_or("This disc's folder has no name.")?
-        .to_string_lossy();
+/// The first free "<name>.patched" folder in `home`.
+fn free_destination(home: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    let name = name.to_string_lossy();
     for n in 1..=9 {
-        let candidate = parent.join(if n == 1 {
+        let candidate = home.join(if n == 1 {
             format!("{name}.patched")
         } else {
             format!("{name}.patched-{n}")
@@ -137,8 +150,9 @@ fn sibling_destination(set_dir: &Path) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "Nine patched copies of \"{name}\" already exist beside it. Move or rename one first; \
-         EmuWiz never replaces an existing folder."
+        "Nine patched copies of \"{name}\" already exist in {}. Move or rename one first; \
+         EmuWiz never replaces an existing folder.",
+        home.display()
     ))
 }
 
@@ -308,6 +322,33 @@ struct Workflow {
 }
 type Shared = Arc<Mutex<Workflow>>;
 
+impl History {
+    fn add(&mut self, other: History) {
+        self.found.extend(other.found);
+        self.unreadable += other.unreadable;
+        self.unchecked += other.unchecked;
+        self.unfinished.extend(other.unfinished);
+        self.unfinished.truncate(MAX_UNFINISHED_SHOWN);
+    }
+}
+
+/// This disc's copies in every folder that may hold one. Call on a worker.
+fn all_records(place: &Place) -> History {
+    let mut history = History::default();
+    for folder in place.searched() {
+        history.add(records(&folder, &place.bound));
+    }
+    history
+}
+
+/// After a copy appeared or went: the library, then this disc's records.
+fn settle(ctx: &egui::Context, place: &Place, destination: Option<&Path>) -> History {
+    if destination.is_some_and(|destination| place.update_library(destination)) {
+        ctx.data_mut(|data| data.insert_temp(reload_request_id(), true));
+    }
+    all_records(place)
+}
+
 impl Workflow {
     /// The inputs changed: an earlier Preview authorises nothing, and neither
     /// does one that is still being worked out.
@@ -388,7 +429,7 @@ fn start_review(
     });
 }
 
-fn start_history(shared: &Shared, ctx: &egui::Context, parent: PathBuf, bound: PathBuf) {
+fn start_history(shared: &Shared, ctx: &egui::Context, place: Place) {
     {
         let mut state = shared.lock().unwrap();
         if state.busy {
@@ -400,7 +441,7 @@ fn start_history(shared: &Shared, ctx: &egui::Context, parent: PathBuf, bound: P
     }
     let (shared, ctx) = (shared.clone(), ctx.clone());
     crate::gui_v2::backend::spawn_worker(move || {
-        let found = records(&parent, &bound);
+        let found = all_records(&place);
         let mut state = shared.lock().unwrap();
         state.history = Some(found);
         state.busy = false;
@@ -409,8 +450,8 @@ fn start_history(shared: &Shared, ctx: &egui::Context, parent: PathBuf, bound: P
 }
 
 /// Preview, confirmation, Apply and the list of patched copies. `confirm` is
-/// the sentence the person ticks; `parent`/`bound` locate this game's journals.
-fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Path, bound: &Path) {
+/// the sentence the person ticks; `place` locates this game's copies.
+fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Place) {
     let mut apply_now = None;
     let mut refresh = false;
     let mut act = None;
@@ -428,6 +469,7 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
         if let Some(error) = &state.error {
             ui.colored_label(ui.visuals().warn_fg_color, error);
         }
+        let mut cancelled = false;
         if let Some(reviewed) = &state.reviewed {
             ui.strong("Preview");
             for line in &reviewed.lines {
@@ -449,7 +491,14 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                 {
                     apply_now = Some(reviewed.clone());
                 }
+                // Also gives back the space a disc unpacked for this check uses.
+                cancelled = ui
+                    .add_enabled(!state.busy, egui::Button::new("Cancel"))
+                    .clicked();
             }
+        }
+        if cancelled {
+            state.clear_review();
         }
         if let Some(applied) = &state.applied {
             ui.colored_label(
@@ -467,7 +516,9 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
         ui.strong("Patched copies of this disc");
         if ui
             .add_enabled(!state.busy, egui::Button::new("Check patched copies"))
-            .on_hover_text("Reads and verifies EmuWiz's patch journals beside this disc.")
+            .on_hover_text(
+                "Finds the copies EmuWiz made of this disc and checks that they are unchanged.",
+            )
             .clicked()
         {
             refresh = true;
@@ -533,7 +584,8 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                             )
                             .clicked()
                         {
-                            act = Some((record.journal.clone(), action));
+                            act =
+                                Some((record.journal.clone(), record.destination.clone(), action));
                         }
                         if ui.button("Cancel").clicked() {
                             state.pending = None;
@@ -584,18 +636,23 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
     }
     let ctx = ui.ctx().clone();
     if let Some(reviewed) = apply_now {
-        let (shared, parent, bound) = (shared.clone(), parent.to_owned(), bound.to_owned());
+        let (shared, place) = (shared.clone(), place.clone());
         crate::gui_v2::backend::spawn_worker(move || {
             let result = apply(&reviewed);
-            let found = records(&parent, &bound);
+            let made = result.as_ref().ok().map(|done| done.destination.as_path());
+            let found = settle(&ctx, &place, made);
             shared.lock().unwrap().finish_apply(result, found);
             ctx.request_repaint();
         });
-    } else if let Some((journal, action)) = act {
-        let (shared, parent, bound) = (shared.clone(), parent.to_owned(), bound.to_owned());
+    } else if let Some((journal, destination, action)) = act {
+        let (shared, place) = (shared.clone(), place.clone());
         crate::gui_v2::backend::spawn_worker(move || {
             let result = run(action, &journal);
-            let found = records(&parent, &bound);
+            let found = settle(
+                &ctx,
+                &place,
+                result.is_ok().then_some(destination.as_path()),
+            );
             let mut state = shared.lock().unwrap();
             state.note = Some(result.unwrap_or_else(|error| error));
             state.pending = None;
@@ -607,7 +664,7 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
             ctx.request_repaint();
         });
     } else if refresh {
-        start_history(shared, &ctx, parent.to_owned(), bound.to_owned());
+        start_history(shared, &ctx, place.clone());
     }
 }
 

@@ -50,6 +50,9 @@ pub struct SaturnPatchPlan {
     manifest: SaturnDiscManifest,
     target: PathBuf,
     cue: PathBuf,
+    /// The copy's CUE sheet: same bytes, named so nobody takes the copy for
+    /// the original.
+    output_cue: PathBuf,
     allowance: u64,
 }
 pub fn review_saturn_patch(
@@ -224,6 +227,16 @@ fn review(
         .strip_prefix(&source)
         .map_err(refuse)?
         .to_owned();
+    let output_cue = cue.with_file_name(format!(
+        "{} - patched.cue",
+        cue.file_stem()
+            .ok_or_else(|| refuse("CUE name missing"))?
+            .to_str()
+            .ok_or_else(|| refuse("the CUE's name is not readable text"))?
+    ));
+    if original.0.contains_key(&output_cue) {
+        return Err(refuse("this disc is already a patched copy"));
+    }
     let plan = SaturnPatchPlan {
         tree,
         source,
@@ -234,6 +247,7 @@ fn review(
         manifest: manifest.clone(),
         target,
         cue,
+        output_cue,
         allowance,
     };
     plan.verify_raw_headers(&plan.source)?;
@@ -260,6 +274,7 @@ impl SaturnPatchPlan {
         }
         let content = Content::bytes(&output.bytes);
         fs::write(staging.join(&self.target), output.bytes)?;
+        fs::rename(staging.join(&self.cue), staging.join(&self.output_cue))?;
         Ok(content)
     }
     fn verify(&self, staging: &Path, patched: &Content) -> io::Result<()> {
@@ -267,9 +282,14 @@ impl SaturnPatchPlan {
         expected
             .0
             .insert(self.target.clone(), Some(patched.clone()));
+        let cue = expected.0.remove(&self.cue);
+        expected.0.insert(
+            self.output_cue.clone(),
+            cue.ok_or_else(|| refuse("missing CUE"))?,
+        );
         expected.verify(staging, self.allowance)?;
         self.verify_raw_headers(staging)?;
-        let actual = inspect_saturn_disc(&staging.join(&self.cue)).map_err(refuse)?;
+        let actual = inspect_saturn_disc(&staging.join(&self.output_cue)).map_err(refuse)?;
         if actual.descriptor_sha256 != self.manifest.descriptor_sha256
             || actual.system_id != self.manifest.system_id
             || actual.status != self.manifest.status

@@ -3785,6 +3785,7 @@ impl eframe::App for App {
                 reload_library = true;
             }
         }
+        let reload_library = optical_patch_apply::take_reload_request(ui.ctx()) || reload_library;
         if self.library_reload_due(reload_library) {
             self.load(false);
         } else if self.library_reload_wanted {

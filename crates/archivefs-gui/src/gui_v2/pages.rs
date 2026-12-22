@@ -4004,6 +4004,11 @@ impl App {
             .map(|game| game.archive.id);
         match known {
             Some(id) => self.go(Route::Game(id)),
+            // The copy was just added: wait for the library that lists it.
+            None if self.load_job.is_some() || self.library_reload_wanted => {
+                super::optical_patch_apply::keep_open_request(ctx, folder);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             None => self.quick_target(super::quick_actions::QuickTarget::Rescan),
         }
     }

@@ -13,7 +13,7 @@ use archivefs_core::dat::archive::{
     limits::ArchiveLimits,
     rar::{RarError, RarProvider},
     sevenz::SevenZArchiveSource,
-    zip_preflight::preflight_zip,
+    zip_preflight::{ZipPreflightError, preflight_zip},
 };
 use archivefs_core::dat::library_identity_summary::{
     DatAuditCompleteness, DatProvenanceFreshness, DatVerificationState, DiscFileState,
@@ -410,9 +410,15 @@ fn inspect_path(path: &Path) -> Result<ArchiveInspection, Failure> {
             }
             // Keep the prior metadata listing available for archives outside
             // the physical preflight bounds; it cannot carry a DAT marker.
-            Err(_) => inspect_archive(path)
+            Err(physical) => inspect_archive(path)
                 .map(|report| inspection(format, report))
-                .map_err(|error| Failure::unreadable(error.to_string())),
+                .map_err(|error| {
+                    if physical.message == DAMAGED_ZIP {
+                        physical
+                    } else {
+                        Failure::unreadable(error.to_string())
+                    }
+                }),
         },
         ArchiveFormat::SevenZip => inspect_sevenz(path, format),
         ArchiveFormat::Rar => inspect_rar(path, format),
@@ -435,6 +441,8 @@ fn inspection(format: ArchiveFormat, report: InspectorReport) -> ArchiveInspecti
     }
 }
 
+const DAMAGED_ZIP: &str = "This ZIP is damaged or incomplete. EmuWiz changed nothing. Replace it with a complete copy to play the game.";
+
 fn inspect_zip_physical(path: &Path) -> Result<InspectorReport, Failure> {
     let mut file =
         std::fs::File::open(path).map_err(|error| Failure::unreadable(error.to_string()))?;
@@ -446,8 +454,17 @@ fn inspect_zip_physical(path: &Path) -> Result<InspectorReport, Failure> {
         max_members: archivefs_core::INSPECTOR_ENTRY_LIMIT,
         ..ArchiveLimits::default()
     };
-    let physical = preflight_zip(&mut file, size, &limits, &AtomicBool::new(false))
-        .map_err(|error| Failure::unreadable(format!("physical ZIP listing refused: {error:?}")))?;
+    let physical =
+        preflight_zip(&mut file, size, &limits, &AtomicBool::new(false)).map_err(|error| {
+            let technical = format!("physical ZIP listing refused: {error:?}");
+            match error {
+                ZipPreflightError::Corrupt(_) => Failure {
+                    message: DAMAGED_ZIP.into(),
+                    technical,
+                },
+                _ => Failure::unreadable(technical),
+            }
+        })?;
     if physical
         .entries
         .iter()

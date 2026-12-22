@@ -22,6 +22,16 @@ use crate::dat::rename_apply::identity::capture_identity;
 use crate::dat::rename_apply::model::{ObjectIdentity, ObjectKind};
 use crate::dat::rename_apply::noclobber::rename_noreplace;
 
+/// Copies that are being built, or were taken out by Undo, are kept beside
+/// their destination under this name with their journal.
+const STAGING_PREFIX: &str = ".emuwiz-patch-tree-";
+
+/// Whether a file or folder name is a kept, unpublished patched copy or its
+/// journal: never a game for a library scan.
+pub fn is_kept_copy_name(name: &str) -> bool {
+    name.starts_with(STAGING_PREFIX)
+}
+
 const MAX_ENTRIES: usize = 16_384;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
@@ -310,7 +320,7 @@ where
     absent(&plan.destination)?;
     let parent = plan.destination.parent().unwrap();
     let staging = tempfile::Builder::new()
-        .prefix(".emuwiz-patch-tree-")
+        .prefix(STAGING_PREFIX)
         .tempdir_in(parent)?
         .keep();
     let owned = directory(&staging)?;
@@ -409,7 +419,7 @@ fn load(path: &Path) -> io::Result<(File, Receipt)> {
         || !receipt
             .staging
             .file_name()
-            .is_some_and(|s| s.to_string_lossy().starts_with(".emuwiz-patch-tree-"))
+            .is_some_and(|s| is_kept_copy_name(&s.to_string_lossy()))
         || receipt.plan.destination == receipt.staging
         || receipt.plan.destination == path
     {
