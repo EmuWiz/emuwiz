@@ -481,6 +481,11 @@ impl DatSourcesPageState {
                 Some("Wait for the running catalogue operation to finish first.".to_string());
             return;
         }
+        if self.tosec_managed_reading.is_some() {
+            self.tosec_action_error =
+                Some("EmuWiz is still reading the pack in use. Try again in a moment.".to_string());
+            return;
+        }
         let Some(candidate) = self.tosec_managed_staged.clone() else {
             self.tosec_action_error = Some(
                 "Add the selected catalogues and review the preview before you start using them."
@@ -753,6 +758,10 @@ impl DatSourcesPageState {
 
     pub(super) fn poll_tosec_job(&mut self) -> bool {
         self.note_cancel();
+        // What follows a prepared pack depends on the one in use.
+        if self.tosec_managed_reading.is_some() {
+            return false;
+        }
         let Some(job) = self.tosec_job.as_ref() else {
             return false;
         };

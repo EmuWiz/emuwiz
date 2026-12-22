@@ -859,6 +859,62 @@ impl AuditProgressView {
 }
 
 /// Everything the page draws.
+/// The pack in use as its store has it. What `before` says of the same pack is
+/// kept: a pack never changes under its digest.
+fn read_managed_view(
+    store: Result<TosecManagedSnapshotStore, String>,
+    config_path: &Path,
+    before: TosecManagedLifecycleView,
+) -> TosecManagedLifecycleView {
+    let mut view = TosecManagedLifecycleView {
+        last_use: archivefs_core::dat::tosec_release_pack::last_pack_use(config_path),
+        ..TosecManagedLifecycleView::empty()
+    };
+    let read = |view: &mut TosecManagedLifecycleView| -> Result<(), String> {
+        let store = store?;
+        let failed = |error: archivefs_core::ArchiveFsError| {
+            format!("TOSEC managed snapshot state could not be read: {error}")
+        };
+        let record = store.active_record().map_err(failed)?;
+        let history = store.store().history_snapshots().map_err(failed)?;
+        view.history_sha256 = history.into_iter().map(|one| one.sha256).collect();
+        let Some(record) = record else {
+            return Ok(());
+        };
+        view.active_since = Some(record.retrieved_at_unix_seconds);
+        if before.error.is_none() && before.active_sha256.as_ref() == Some(&record.sha256) {
+            view.active_release = before.active_release;
+            view.active_pack_id = before.active_pack_id;
+            view.active_files = before.active_files;
+            view.active_dat_count = before.active_dat_count;
+            view.active_source_path = before.active_source_path;
+        } else if let Some(snapshot) = store.active_snapshot().map_err(failed)? {
+            view.active_files = Arc::new(
+                snapshot
+                    .dats
+                    .iter()
+                    .filter_map(|(dat, _)| dat.relative_path.file_name())
+                    .map(|name| name.to_os_string())
+                    .collect(),
+            );
+            view.active_dat_count = snapshot.dats.len();
+            view.active_release = snapshot.release_version;
+            view.active_pack_id = Some(snapshot.pack_id);
+            view.active_source_path = Some(snapshot.source_path);
+        }
+        view.active_sha256 = Some(record.sha256);
+        Ok(())
+    };
+    if let Err(error) = read(&mut view) {
+        view = TosecManagedLifecycleView {
+            last_use: view.last_use,
+            error: Some(error),
+            ..TosecManagedLifecycleView::empty()
+        };
+    }
+    view
+}
+
 /// A background check of new catalogues, and the systems set from it.
 struct CatalogueCheck {
     finished: std::sync::mpsc::Receiver<(
@@ -3659,6 +3715,8 @@ pub(crate) struct DatSourcesPageState {
     tosec_managed_preview: Option<TosecManagedPreviewView>,
     tosec_managed_error: Option<String>,
     tosec_managed_view: TosecManagedLifecycleView,
+    /// The view above is being read again.
+    tosec_managed_reading: Option<Receiver<TosecManagedLifecycleView>>,
     no_intro_selected_pack: Option<PathBuf>,
     no_intro_inspection: Option<NoIntroPackInspection>,
     no_intro_staged: Option<NoIntroPackInspection>,
@@ -4062,6 +4120,7 @@ impl DatSourcesPageState {
             tosec_managed_preview: None,
             tosec_managed_error: None,
             tosec_managed_view: TosecManagedLifecycleView::empty(),
+            tosec_managed_reading: None,
             no_intro_selected_pack: None,
             no_intro_inspection: None,
             no_intro_staged: None,
@@ -4310,7 +4369,8 @@ impl DatSourcesPageState {
     /// Asks for the next frame after a `poll`. A running job, which can take
     /// half an hour, is looked at ten times a second, not at the screen's rate.
     pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
-        if self.is_busy() {
+        let reading = self.catalogue_check.is_some() || self.tosec_managed_reading.is_some();
+        if self.is_busy() || reading {
             context.request_repaint_after(std::time::Duration::from_millis(100));
         } else if changed {
             context.request_repaint();
@@ -4772,6 +4832,7 @@ impl DatSourcesPageState {
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
+        changed |= self.poll_managed_view();
         changed |= self.poll_tosec_job();
         self.start_pack_detect_once();
         changed |= self.poll_pack_detect();
@@ -6875,64 +6936,60 @@ impl DatSourcesPageState {
             .map_err(|error| error.to_string())
     }
 
+    /// Reads what is known of the pack in use again. Its file holds every
+    /// catalogue of the pack (hundreds of megabytes) and is checked whole, so
+    /// that is never done on this thread. The view stays as it was until then.
     fn refresh_tosec_managed_view(&mut self) {
-        let staged_preview = self.tosec_managed_preview.clone();
-        let mut view = TosecManagedLifecycleView {
-            staged_preview,
-            last_use: archivefs_core::dat::tosec_release_pack::last_pack_use(&self.config_path),
-            ..TosecManagedLifecycleView::empty()
-        };
-        match self.tosec_managed_store() {
-            Ok(store) => {
-                match (
-                    store.active_record(),
-                    store.active_snapshot(),
-                    store.store().history_snapshots(),
-                ) {
-                    (Ok(record), Ok(snapshot), Ok(history)) => {
-                        view.active_sha256 = record.as_ref().map(|record| record.sha256.clone());
-                        view.active_since = record
-                            .as_ref()
-                            .map(|record| record.retrieved_at_unix_seconds);
-                        view.active_release = snapshot
-                            .as_ref()
-                            .and_then(|snapshot| snapshot.release_version.clone());
-                        view.active_pack_id =
-                            snapshot.as_ref().map(|snapshot| snapshot.pack_id.clone());
-                        view.active_files = Arc::new(
-                            snapshot
-                                .iter()
-                                .flat_map(|snapshot| &snapshot.dats)
-                                .filter_map(|(dat, _)| dat.relative_path.file_name())
-                                .map(|name| name.to_os_string())
-                                .collect(),
-                        );
-                        view.active_dat_count =
-                            snapshot.as_ref().map_or(0, |snapshot| snapshot.dats.len());
-                        view.active_source_path = snapshot
-                            .as_ref()
-                            .map(|snapshot| snapshot.source_path.clone());
-                        view.history_sha256 = history
-                            .into_iter()
-                            .map(|snapshot| snapshot.sha256)
-                            .collect();
-                    }
-                    (record, snapshot, history) => {
-                        view.error = Some(format!(
-                            "TOSEC managed snapshot state could not be read: {}",
-                            record
-                                .err()
-                                .or_else(|| snapshot.err())
-                                .or_else(|| history.err())
-                                .map(|error| error.to_string())
-                                .unwrap_or_else(|| "unknown error".to_string())
-                        ));
-                    }
-                }
-            }
-            Err(error) => view.error = Some(error),
+        self.start_reading_managed_view();
+        if cfg!(test) {
+            self.wait_managed_view();
         }
-        self.tosec_managed_view = view;
+    }
+
+    fn start_reading_managed_view(&mut self) {
+        let store = self.tosec_managed_store();
+        let config_path = self.config_path.clone();
+        let before = self.tosec_managed_view.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("tosec-pack-in-use".into())
+            .spawn(move || {
+                let _ = sender.send(read_managed_view(store, &config_path, before));
+            });
+        match spawned {
+            // An earlier reading that is still running is of no use any more.
+            Ok(_) => self.tosec_managed_reading = Some(receiver),
+            Err(error) => {
+                self.tosec_managed_view.error =
+                    Some(format!("The pack in use could not be read: {error}"));
+            }
+        }
+    }
+
+    /// Takes over what was read. While it is read, no pack is offered and no
+    /// prepared one is taken into use: that depends on the one in use.
+    fn poll_managed_view(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(reading) = self.tosec_managed_reading.as_ref() else {
+            return false;
+        };
+        match reading.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(view) => self.tosec_managed_view = view,
+            Err(TryRecvError::Disconnected) => {
+                self.tosec_managed_view.error = Some("The pack in use could not be read.".into());
+            }
+        }
+        self.tosec_managed_reading = None;
+        true
+    }
+
+    fn wait_managed_view(&mut self) {
+        if let Some(reading) = self.tosec_managed_reading.take()
+            && let Ok(view) = reading.recv()
+        {
+            self.tosec_managed_view = view;
+        }
     }
 
     fn stage_tosec_selection(&mut self, pack_id: &str) {

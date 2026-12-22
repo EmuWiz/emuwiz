@@ -2851,11 +2851,12 @@ fn undoing_a_pack_keeps_what_the_person_chose_since() {
     let (now, _) = crate::dat::sources::load_dat_sources_config_with_revision(&registry).unwrap();
     let now = now.sources.unwrap();
     let ids: Vec<&str> = now.iter().map(|entry| entry.id.as_str()).collect();
-    assert_eq!(ids, ["kept", "a-old", "b-old"], "C and D stay removed");
-    assert_eq!(now[0].enabled, Some(false));
-    assert_eq!((now[1].enabled, now[1].priority), (Some(false), Some(7)));
-    assert_eq!(now[1].platform.as_deref(), Some("amiga"));
-    assert_eq!((now[2].enabled, now[2].priority), (Some(true), Some(100)));
+    // In the order from before the pack.
+    assert_eq!(ids, ["a-old", "b-old", "kept"], "C and D stay removed");
+    assert_eq!((now[0].enabled, now[0].priority), (Some(false), Some(7)));
+    assert_eq!(now[0].platform.as_deref(), Some("amiga"));
+    assert_eq!((now[1].enabled, now[1].priority), (Some(true), Some(100)));
+    assert_eq!(now[2].enabled, Some(false));
 }
 
 #[test]

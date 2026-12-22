@@ -365,7 +365,7 @@ impl DatSourcesPageState {
 
     /// The newest imported pack, when its ticked catalogues are not in use.
     fn ready_pack(&self) -> Option<ReadyPack> {
-        if self.tosec_job.is_some() {
+        if self.tosec_job.is_some() || self.tosec_managed_reading.is_some() {
             return None;
         }
         if let (Some(staged), Some(preview)) =

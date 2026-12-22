@@ -413,7 +413,9 @@ fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back(
     let own = DatSourceEntry::new("own".into(), name, own, DatSourceKind::File);
     registry.add(own).unwrap();
     // A real TOSEC file whose header does not say so is left out, and named.
-    let unsigned = super::TOSEC_AMIGA_FLOPPY.replace("<author>TOSEC</author>", "");
+    let unsigned = super::TOSEC_AMIGA_FLOPPY
+        .replace("<author>TOSEC</author>", "")
+        .replace(" (TOSEC-v2021-01-09)", "");
     fixture.write(
         "new-pack/Altos - Systems (TOSEC-v2017-07-05_CM).dat",
         &unsigned,
@@ -629,6 +631,39 @@ fn a_pack_taken_into_use_verifies_a_game_without_a_restart() {
     assert_eq!(first.verified, 1, "verified without a restart: {first:?}");
 }
 
+/// The file of the pack in use holds every catalogue of it. Read on the
+/// window's thread it froze the window for up to 18 seconds.
+#[test]
+fn the_pack_in_use_is_read_beside_the_window_and_none_is_offered_meanwhile() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, true);
+    let known = page.view().tosec_managed;
+    assert_eq!(known.active_dat_count, 1);
+    assert!(known.active_release.is_some());
+
+    // Not read before, as after a start: nothing is waited for.
+    page.tosec_managed_view = TosecManagedLifecycleView::empty();
+    page.start_reading_managed_view();
+    assert_eq!(page.view().tosec_managed.active_dat_count, 0);
+    assert_eq!(
+        use_step(&page),
+        None,
+        "not offered as if it were not in use"
+    );
+    assert!(!page.is_busy(), "the page stays usable");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.tosec_managed_reading.is_some() {
+        assert!(std::time::Instant::now() < deadline, "never read");
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(page.view().tosec_managed, known);
+    // The same pack is not read whole again, and says the same.
+    page.refresh_tosec_managed_view();
+    assert_eq!(page.view().tosec_managed, known);
+}
+
 /// EmuWiz was closed while it read a new pack: the next start reads the rest,
 /// and that also gives them their systems.
 #[test]
@@ -753,7 +788,7 @@ fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
     assert!(
         page.status_said()
             .unwrap()
-            .starts_with("1 new catalogue is")
+            .starts_with("1 catalogue of the pack was added")
     );
     assert!(page.pack_just_used());
     page.apply(DatSourcesPageAction::UndoTosecPackUpdate);
