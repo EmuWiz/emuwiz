@@ -92,6 +92,28 @@ fn none_found_title(filter: Filter) -> &'static str {
     }
 }
 
+/// An empty tab's title and text. `untied` counts what EmuWiz found in this
+/// tab that is not tied to the game on screen: it must not say it found none.
+fn tab_empty_text(filter: Filter, untied: usize) -> (&'static str, String) {
+    if untied == 0 {
+        return (
+            none_found_title(filter),
+            "EmuWiz did not find any in the emulator folders it looked in. The other tabs show what it did find; inspection never changes anything.".into(),
+        );
+    }
+    let (it, shows) = if untied == 1 {
+        ("it", "shows it")
+    } else {
+        ("them", "shows them")
+    };
+    (
+        "None tied to this game yet",
+        format!(
+            "EmuWiz found {untied} here, but could not tie {it} to this game. \"Review all saves, including unassigned\" {shows}; nothing is assigned to a game until you confirm."
+        ),
+    )
+}
+
 impl SavesStatesState {
     fn filters_active(&self) -> bool {
         self.filter != Filter::All || !self.search.trim().is_empty()
@@ -758,12 +780,20 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .collect();
     if records.is_empty() {
         let filtered = app.saves_states.filters_active();
+        // Found in this tab, but not tied to the game on screen: never say
+        // EmuWiz found none (real run 2026-12-22).
+        let untied = selected_game.as_ref().map_or(0, |_| {
+            inventory
+                .records
+                .iter()
+                .filter(|record| filter_matches(record, app.saves_states.filter))
+                .count()
+        });
+        let untied_text;
         let (title, detail) = if filtered && app.saves_states.search.trim().is_empty() {
             // Only a tab is chosen: say what is not there, not that a filter hides it.
-            (
-                none_found_title(app.saves_states.filter),
-                "EmuWiz did not find any in the emulator folders it looked in. The other tabs show what it did find; inspection never changes anything.",
-            )
+            untied_text = tab_empty_text(app.saves_states.filter, untied);
+            (untied_text.0, untied_text.1.as_str())
         } else if filtered {
             (
                 "No saves match these filters",
@@ -2013,6 +2043,27 @@ mod tests {
             game_association(&record, &game, &library, &Default::default()),
             None
         );
+    }
+
+    /// Real run 2026-12-22: the game's Savestates tab said EmuWiz found none
+    /// while a state sat in the folder, untied to the game.
+    #[test]
+    fn an_empty_tab_says_what_was_found_but_not_tied_to_the_game() {
+        let (title, text) = tab_empty_text(Filter::SaveStates, 1);
+        assert_eq!(title, "None tied to this game yet");
+        assert!(
+            text.contains("found 1 here") && text.contains("tie it"),
+            "{text}"
+        );
+        assert!(!text.contains("did not find any"));
+        let (_, text) = tab_empty_text(Filter::SaveStates, 3);
+        assert!(
+            text.contains("found 3 here") && text.contains("tie them"),
+            "{text}"
+        );
+        let (title, text) = tab_empty_text(Filter::SaveStates, 0);
+        assert_eq!(title, "No save states found");
+        assert!(text.contains("did not find any"));
     }
 
     /// Real run 2026-12-22: a game verified only by its DAT has no identity
