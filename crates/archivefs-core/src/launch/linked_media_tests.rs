@@ -641,6 +641,47 @@ fn what_the_process_scan_cannot_determine_counts_as_in_use() {
     assert!(!scan(&proc_root));
 }
 
+/// The layout's creation time is the one in its own record: it is written at
+/// the first staging, kept by a later one, and never moves with the folder.
+#[test]
+fn a_layouts_creation_time_never_moves_so_a_running_emulator_is_never_ruled_out() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Created");
+    let link = f.link("library/psx/Created.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    let first = layout_created(&dir).expect("the record holds a creation time");
+    // A later change to the folder and to the record keeps the first time.
+    write_manifest(&dir, &media.link, &staged.entries).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(layout_created(&dir), Some(first));
+
+    // Made up: the layout was created at second 1_000_500; an emulator that
+    // cannot be looked into started at 1_000_900 (after it). The folder then
+    // changes (its change time is "now", far after the start): still in use.
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join(MANIFEST)).unwrap()).unwrap();
+    record["created"] = serde_json::json!(1_000_500_u64);
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let proc_root = f.p("proc-created");
+    fake_proc(&proc_root, euid, 1_000_000, &[(300, b"agent", None, 900)]);
+    fs::write(proc_root.join("300/cwd"), b"x").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(proc_root.clone()));
+    assert!(
+        layout_in_use(&dir),
+        "a program started after creation counts"
+    );
+    // The same program started before the creation does not count.
+    fake_proc(&proc_root, euid, 1_000_000, &[(300, b"agent", None, 100)]);
+    fs::write(proc_root.join("300/cwd"), b"x").unwrap();
+    assert!(!layout_in_use(&dir));
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+}
+
 /// Two games really running: the clean-up waits once for both, not once each.
 #[test]
 fn the_cleanup_waits_once_however_many_games_are_running() {

@@ -387,6 +387,11 @@ struct Manifest {
     record: String,
     link: PathBuf,
     entries: Vec<ManagedEntry>,
+    /// When this layout was first made (seconds since the epoch). A layout
+    /// reused for a later launch keeps its first time: a program that started
+    /// before it cannot have been launched with the layout.
+    #[serde(default)]
+    created: Option<u64>,
 }
 
 const RECORD: &str = "emuwiz_linked_layout_v1";
@@ -500,11 +505,24 @@ fn read_manifest(dir: &Path, link: &Path) -> Result<Vec<ManagedEntry>, String> {
     Ok(manifest.entries)
 }
 
+/// The creation time (seconds) the layout's own record holds, if it has one.
+fn layout_created(dir: &Path) -> Option<u64> {
+    let bytes = fs::read(dir.join(MANIFEST)).ok()?;
+    serde_json::from_slice::<Manifest>(&bytes).ok()?.created
+}
+
 fn write_manifest(dir: &Path, link: &Path, entries: &[ManagedEntry]) -> Result<(), String> {
+    let created = layout_created(dir).or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|since| since.as_secs())
+    });
     let manifest = Manifest {
         record: RECORD.into(),
         link: link.to_path_buf(),
         entries: entries.to_vec(),
+        created,
     };
     let bytes = serde_json::to_vec_pretty(&manifest).expect("a plain record serialises");
     replace_file(dir, &dir.join(MANIFEST), &bytes)
@@ -827,20 +845,26 @@ fn retire_dir(dir: &Path, entries: &[ManagedEntry], report: &mut RetireReport) {
 /// always counts. A process that cannot be read (a long-running agent or a
 /// program with file capabilities) and any Flatpak sandbox (which may see the
 /// layout under another path) count too, unless the program started before
-/// the layout was last changed: it cannot have been launched with it. When
+/// the layout was first made: it cannot have been launched with it. When
 /// that is doubtful, it counts.
 fn layout_in_use(dir: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
     // SAFETY: a plain system call without arguments.
     let euid = unsafe { libc::geteuid() };
-    let changed = fs::metadata(dir).ok().and_then(|metadata| {
-        let seconds = u64::try_from(metadata.ctime()).ok()?;
-        Some(
-            std::time::UNIX_EPOCH
-                + std::time::Duration::new(seconds, u32::try_from(metadata.ctime_nsec()).ok()?),
-        )
-    });
-    layout_in_use_in(&proc_root(), dir, std::process::id(), euid, changed)
+    // When the layout was first made, which never moves later (the folder's
+    // own change time does, with any lock, temporary file or later launch).
+    // Unknown → programs that cannot be looked into count as in use.
+    let created = layout_created(dir)
+        .or_else(|| {
+            fs::metadata(dir)
+                .ok()?
+                .created()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|since| since.as_secs())
+        })
+        .map(|seconds| std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+    layout_in_use_in(&proc_root(), dir, std::process::id(), euid, created)
 }
 
 #[cfg(not(test))]
@@ -885,14 +909,14 @@ fn process_user(base: &Path) -> Result<Option<u32>, std::io::Error> {
         .and_then(|id| id.parse().ok()))
 }
 
-/// Whether the process started before `changed`. `None` when that cannot be
+/// Whether the process started before `created`. `None` when that cannot be
 /// told (the caller then counts the process as in use).
 fn started_before(
     proc_root: &Path,
     base: &Path,
-    changed: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
 ) -> Option<bool> {
-    let changed = changed?;
+    let created = created?;
     let stat = fs::read_to_string(base.join("stat")).ok()?;
     // The command name may hold spaces and brackets: fields start after the
     // last ')'; the start time is the 22nd field overall (the 20th from there).
@@ -917,7 +941,7 @@ fn started_before(
         + std::time::Duration::from_secs(boot)
         + std::time::Duration::from_millis(ticks.saturating_mul(1000) / per_second);
     // A margin of a second: clocks and rounding must not rule a program out.
-    Some(started + std::time::Duration::from_secs(1) < changed)
+    Some(started + std::time::Duration::from_secs(1) < created)
 }
 
 /// [`layout_in_use`] over the given process folder (tests give a made-up one).
@@ -926,7 +950,7 @@ fn layout_in_use_in(
     dir: &Path,
     own_pid: u32,
     euid: u32,
-    changed: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
 ) -> bool {
     let needle = dir.as_os_str().as_bytes();
     let Ok(processes) = fs::read_dir(proc_root) else {
@@ -994,9 +1018,9 @@ fn layout_in_use_in(
             Err(_) => doubtful = true,
         }
         // A program that could not be looked into, or that is a sandbox, counts
-        // unless it started before the layout was last changed (it cannot then
+        // unless it started before the layout was first made (it cannot then
         // have been launched with it); when that is unknown, it counts.
-        if doubtful && started_before(proc_root, &base, changed) != Some(true) {
+        if doubtful && started_before(proc_root, &base, created) != Some(true) {
             return true;
         }
     }
