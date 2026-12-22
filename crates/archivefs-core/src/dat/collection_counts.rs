@@ -370,6 +370,10 @@ pub fn unsettled_text(raw: &str, ext: &str) -> String {
     plain_unsettled_reason(raw)
 }
 
+/// The two unsettled reasons a person can settle by choosing between entries.
+pub const REASON_DIFFERENT_NAMES: &str = "the catalogues give it different names and none ranks first";
+pub const REASON_LISTED_TWICE: &str = "the catalogue lists it more than once";
+
 pub fn plain_unsettled_reason(raw: &str) -> String {
     let raw = raw.trim();
     if raw.starts_with("No catalogue of the system could give a definitive result") {
@@ -377,9 +381,9 @@ pub fn plain_unsettled_reason(raw: &str) -> String {
     } else if raw.starts_with("Archive member evidence") {
         "its archive's contents could not be matched to a catalogue entry".into()
     } else if raw.contains("catalogues disagree") || raw.contains("name it differently") {
-        "the catalogues give it different names and none ranks first".into()
+        REASON_DIFFERENT_NAMES.into()
     } else if raw.contains("lists it more than once") {
-        "the catalogue lists it more than once".into()
+        REASON_LISTED_TWICE.into()
     } else if raw.starts_with("Not settled by") {
         "the catalogue has no usable content evidence for it".into()
     } else if raw.starts_with("Format not represented") {

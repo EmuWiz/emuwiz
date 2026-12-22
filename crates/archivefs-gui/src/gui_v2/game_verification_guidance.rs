@@ -655,10 +655,10 @@ fn why_unchecked_button(
     Some(match fix {
         CheckFix::CheckNow => return None,
         CheckFix::ChooseMatch => ("Choose the match", Route::ReviewIdentity(game.archive.id)),
-        CheckFix::SetSystem => (
-            "Set this game's system",
-            super::identity_review_page::setup_verification_route(None),
-        ),
+        // This game's own review page holds "Choose system": the player does
+        // not have to find the game again on a general page.
+        CheckFix::SetSystem => ("Choose the system", Route::ReviewIdentity(game.archive.id)),
+        CheckFix::SeeEvidence => ("See why", Route::ReviewIdentity(game.archive.id)),
         CheckFix::AddCatalogue => ("Add a catalogue", Route::Section(Section::Dat)),
         CheckFix::ReconnectStorage => ("Open game folders", Route::LibraryFolders),
     })

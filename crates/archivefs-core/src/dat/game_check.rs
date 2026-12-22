@@ -6,7 +6,7 @@
 //! places each current game in exactly one part; [check_of] reads that one part
 //! back as a [GameCheck], so a game's sentence and the collection's numbers can
 //! never disagree. Nothing here reads a game or the library.
-use super::collection_counts::{Buckets, WaitingFor};
+use super::collection_counts::{Buckets, REASON_DIFFERENT_NAMES, REASON_LISTED_TWICE, WaitingFor};
 
 /// Why a game is not verified (never given for a verified game).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +35,10 @@ pub enum CheckFix {
     CheckNow,
     /// Choose which catalogue entry it is.
     ChooseMatch,
-    /// Set which system the game is for.
+    /// Open the game's own evidence page: why the catalogues could not settle
+    /// it, where there is nothing to choose between.
+    SeeEvidence,
+    /// Choose which system the game is for (on the game's own review page).
     SetSystem,
     /// Add a catalogue that lists this kind of game.
     AddCatalogue,
@@ -94,7 +97,14 @@ impl GameCheck {
             CheckWhy::Ready
             | CheckWhy::NeedsCheckingAgain
             | CheckWhy::Waiting(WaitingFor::NetworkStorage) => Some(CheckFix::CheckNow),
-            CheckWhy::NeedsChoice | CheckWhy::Unsettled(_) => Some(CheckFix::ChooseMatch),
+            CheckWhy::NeedsChoice => Some(CheckFix::ChooseMatch),
+            // Only two unsettled reasons leave entries to choose between.
+            CheckWhy::Unsettled(reason)
+                if reason == REASON_DIFFERENT_NAMES || reason == REASON_LISTED_TWICE =>
+            {
+                Some(CheckFix::ChooseMatch)
+            }
+            CheckWhy::Unsettled(_) => Some(CheckFix::SeeEvidence),
             CheckWhy::Waiting(WaitingFor::SystemKnown) => Some(CheckFix::SetSystem),
             CheckWhy::Waiting(WaitingFor::Catalogue) => Some(CheckFix::AddCatalogue),
             CheckWhy::Waiting(WaitingFor::FileAccess) => Some(CheckFix::ReconnectStorage),
@@ -184,6 +194,19 @@ mod tests {
             "Checked, but not settled: the catalogue lists it more than once."
         );
         assert_eq!(check.fix(), Some(CheckFix::ChooseMatch));
+    }
+
+    #[test]
+    fn an_unsettled_game_with_nothing_to_choose_between_is_not_offered_a_choice() {
+        let check = check_of(&one(|b| {
+            b.checked_unsettled = 1;
+            b.unsettled_reasons.insert(
+                "its archive's contents could not be matched to a catalogue entry".into(),
+                1,
+            );
+        }))
+        .unwrap();
+        assert_eq!(check.fix(), Some(CheckFix::SeeEvidence));
     }
 
     #[test]

@@ -980,9 +980,14 @@ fn each_reason_a_game_is_unchecked_opens_the_page_that_fixes_it_and_never_acts()
         button(CheckFix::ReconnectStorage),
         Some(("Open game folders", Route::LibraryFolders))
     );
+    // The game's own page, not the general Detect Systems page.
     assert_eq!(
-        button(CheckFix::SetSystem).map(|b| b.0),
-        Some("Set this game's system")
+        button(CheckFix::SetSystem),
+        Some(("Choose the system", Route::ReviewIdentity(id)))
+    );
+    assert_eq!(
+        button(CheckFix::SeeEvidence),
+        Some(("See why", Route::ReviewIdentity(id)))
     );
     // The one-game check already has its one button, which the card points at.
     assert_eq!(button(CheckFix::CheckNow), None);
