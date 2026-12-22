@@ -862,6 +862,7 @@ pub mod retroarch_playlist_relink;
 pub mod rom_folder_media;
 /// Bounded import of user-supplied local ROM-hack metadata.
 pub mod rom_hack_catalogue;
+pub mod unsystemed_folders;
 
 /// Shared, fail-closed activation planning for enabled mod stacks and previews.
 pub mod mod_activation;
