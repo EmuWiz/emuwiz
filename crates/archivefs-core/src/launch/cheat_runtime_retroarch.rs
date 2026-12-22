@@ -1079,7 +1079,9 @@ pub fn launch_prepared_command(
         .filter(|program| program.file_name().is_none_or(|name| name != "flatpak"));
     let workspace = launch_root.clone();
     // Before RetroArch starts: one already running then is not this launch's.
-    let launched_at = std::time::SystemTime::now();
+    // Counted from the computer's start, so setting the clock never makes
+    // this launch's RetroArch look older than the launch.
+    let launched_at = crate::cheat_finder::running_guard::LaunchMoment::now();
     let mut session = execute_cheat_runtime(
         &runtime,
         &binding,
@@ -1165,7 +1167,7 @@ pub fn launch_prepared_command(
             crate::cheat_finder::running_guard::launch_retroarch_running_now(
                 &workspace,
                 program.as_deref(),
-                Some(launched_at),
+                launched_at,
             ),
         )
     });
@@ -1241,8 +1243,11 @@ pub const RETROARCH_STILL_RUNNING: &str = "RetroArch is still running. Settings 
 /// closed. EmuWiz keeps asking and finishes both steps once it has.
 pub const RETROARCH_CLOSED_UNKNOWN: &str = "EmuWiz can't tell yet whether this launch's \
      RetroArch has closed, so the settings you changed during play aren't saved yet: EmuWiz never \
-     changes them while RetroArch may still be running. It keeps checking and saves them once it \
-     has closed. A RetroArch you opened yourself saves its own settings.";
+     changes them while RetroArch may still be running. It keeps checking while EmuWiz stays \
+     open and saves them once RetroArch has closed; if EmuWiz is closed first, those settings \
+     are not saved. Until then Play with RetroArch waits too. Closing RetroArch helps, or \
+     restarting EmuWiz (the game's files are kept, those settings are not). A RetroArch you \
+     opened yourself saves its own settings.";
 
 /// A bank-1 launch's prepared state (see [`gb_bank1`]).
 struct GbBank1 {

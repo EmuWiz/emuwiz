@@ -92,6 +92,11 @@ const MAX_RUNTIME_FILES: usize = 32;
 const MAX_SOURCE_HASH_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RECEIPT_ERRORS: usize = 16;
 const MAX_ERROR_CHARS: usize = 300;
+/// A note that names a folder the player needs: its words are bounded by
+/// this, and the folder (bounded by the system's own path limit) is always
+/// kept whole after them.
+pub(crate) const MAX_FOLDER_NOTE_WORDS: usize = 700;
+const MAX_NOTE_PATH_CHARS: usize = 4096;
 const MAX_LAUNCH_ID_CHARS: usize = 64;
 
 // ---------------------------------------------------------------------
@@ -278,16 +283,25 @@ impl CheatRuntimeReceipt {
     }
 
     /// A note that ends with a folder the player needs: the words are
-    /// bounded as any note's are, the folder is always kept whole.
-    fn note_with_folder(&mut self, words: &str, folder: &Path) {
-        if self.notes.len() < MAX_RECEIPT_ERRORS {
-            let words: String = words.chars().take(MAX_ERROR_CHARS).collect();
-            self.notes.push(format!(
-                "{words} Until then this launch's folder stays as it is, with anything the game \
-                 saved in it: {}",
-                folder.display()
-            ));
+    /// bounded, the folder is always kept whole. False when the notes are
+    /// full and nothing was said, so the caller does not count it as said.
+    #[must_use]
+    fn note_with_folder(&mut self, words: &str, folder: &Path) -> bool {
+        if self.notes.len() >= MAX_RECEIPT_ERRORS {
+            return false;
         }
+        let words: String = words.chars().take(MAX_FOLDER_NOTE_WORDS).collect();
+        let folder: String = folder
+            .display()
+            .to_string()
+            .chars()
+            .take(MAX_NOTE_PATH_CHARS)
+            .collect();
+        self.notes.push(format!(
+            "{words} Until then this launch's folder stays as it is, with anything the game \
+             saved in it: {folder}"
+        ));
+        true
     }
 
     /// The furthest stage reached.
@@ -1394,12 +1408,14 @@ fn rescue_abandoned_retroarch_files(root: &Path) {
         {
             continue;
         }
-        let launched = std::time::UNIX_EPOCH + std::time::Duration::from_secs(marker.created_unix);
-        let check = crate::cheat_finder::running_guard::launch_retroarch_running_now(
-            &path,
-            None,
-            Some(launched),
-        );
+        // The EmuWiz that made it started before its launch, counted from
+        // the computer's start (never the clock); after a restart of the
+        // computer that launch's RetroArch has gone anyway.
+        let launched = marker
+            .owner_start_ticks
+            .and_then(crate::cheat_finder::running_guard::LaunchMoment::from_start_ticks);
+        let check =
+            crate::cheat_finder::running_guard::launch_retroarch_running_now(&path, None, launched);
         if check.state != crate::save_snapshots::tree_restore::safety::EmulatorQuiescence::Closed {
             continue;
         }
@@ -1798,12 +1814,16 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
         self.push_kept_note(note);
     }
 
-    /// Said once, even when the notes are full.
+    /// Said once, even when the notes are full, and whole: it names the
+    /// kept folder and, where true, that a restart empties it (bounded by
+    /// the words plus the system's own path limit).
     fn push_kept_note(&mut self, note: String) {
         if !note.is_empty() {
-            self.receipt
-                .notes
-                .push(note.chars().take(MAX_ERROR_CHARS).collect());
+            self.receipt.notes.push(
+                note.chars()
+                    .take(MAX_FOLDER_NOTE_WORDS + MAX_NOTE_PATH_CHARS)
+                    .collect(),
+            );
         }
     }
 
@@ -1948,7 +1968,6 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
                 EmulatorClosedCheck::Unknown(words) => {
                     gate.unknown += 1;
                     if gate.unknown >= MAX_UNKNOWN_CLOSED_CHECKS && !gate.unknown_said {
-                        gate.unknown_said = true;
                         // Said once; then asked again less often, never
                         // given up: the post-exit step and the keeping of
                         // the game's files wait for a proven close. If
@@ -1960,10 +1979,15 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
                         }
                         gate.next = Some(std::time::Instant::now() + gate.every);
                         self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
-                        match self.workspace.as_ref().map(|w| w.root.clone()) {
+                        // Counted as said only once it is in the notes.
+                        gate.unknown_said = match self.workspace.as_ref().map(|w| w.root.clone()) {
                             Some(folder) => self.receipt.note_with_folder(&words, &folder),
-                            None => self.receipt.note(words),
-                        }
+                            None => {
+                                let room = self.receipt.notes.len() < MAX_RECEIPT_ERRORS;
+                                self.receipt.note(words);
+                                room
+                            }
+                        };
                     }
                     return false;
                 }

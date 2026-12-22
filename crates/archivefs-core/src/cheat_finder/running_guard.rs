@@ -55,16 +55,18 @@ fn idle_in(proc_root: &Path, cheat_root: &Path) -> Result<(), String> {
 /// the same process scan, for a step that must wait until it has closed
 /// (a cheat launch's settings write-back and clean-up). A RetroArch is left
 /// out only when it is proven not to be this launch's: another user's, one
-/// started before this launch (`launched_at`), or one whose command line
-/// and every open file could be read and none is inside `workspace` (the
-/// launch's own folder, which holds its `--config`). One that cannot be
-/// read still counts, so it is never taken for closed. `program`: the
+/// whose command line and every open file could be read and none is inside
+/// `workspace` (the launch's own folder, which holds its `--config`), or
+/// one that cannot be read and started before this launch (`launched_at`).
+/// One that names the folder always counts, whatever its start time; one
+/// that cannot be read and whose start is not clearly earlier counts too,
+/// so it is never taken for closed. `program`: the
 /// RetroArch the launch used, so a renamed AppImage is found too. Never on
 /// the window thread.
 pub fn launch_retroarch_running_now(
     workspace: &Path,
     program: Option<&Path>,
-    launched_at: Option<std::time::SystemTime>,
+    launched_at: Option<LaunchMoment>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
     launch_retroarch_running_in(Path::new("/proc"), workspace, program, launched_at)
 }
@@ -75,7 +77,7 @@ pub(crate) fn launch_retroarch_running_in(
     proc_root: &Path,
     workspace: &Path,
     program: Option<&Path>,
-    launched_at: Option<std::time::SystemTime>,
+    launched_at: Option<LaunchMoment>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
     let root = proc_root.to_path_buf();
     ProcScanQuiescence::with_root(root.clone())
@@ -101,11 +103,65 @@ fn not_this_launch(
     proc_root: &Path,
     pid: u32,
     workspace: &Path,
-    launched_at: Option<std::time::SystemTime>,
+    launched_at: Option<LaunchMoment>,
 ) -> bool {
-    another_users(proc_root, pid)
-        || launched_at.is_some_and(|at| started_before(proc_root, pid, at) == Some(true))
-        || workspace_use(proc_root, pid, workspace) == WorkspaceUse::DefinitelyNot
+    if another_users(proc_root, pid) {
+        return true;
+    }
+    match workspace_use(proc_root, pid, workspace) {
+        // It uses this launch's folder: this launch's, whatever the clock says.
+        WorkspaceUse::Names => false,
+        WorkspaceUse::DefinitelyNot => true,
+        // Only then does its start time decide.
+        WorkspaceUse::CannotTell => {
+            launched_at.is_some_and(|at| started_before(proc_root, pid, at) == Some(true))
+        }
+    }
+}
+
+/// A moment counted from the computer's start, as process start times are
+/// (`CLOCK_BOOTTIME`): setting the clock never moves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LaunchMoment(std::time::Duration);
+
+impl LaunchMoment {
+    /// Now; `None` when the clock cannot be read.
+    #[must_use]
+    pub fn now() -> Option<Self> {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is a valid timespec for the call to fill.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut time) } != 0 {
+            return None;
+        }
+        Some(Self(std::time::Duration::new(
+            u64::try_from(time.tv_sec).ok()?,
+            u32::try_from(time.tv_nsec).ok()?,
+        )))
+    }
+
+    /// A process's start (field 22 of `/proc/<pid>/stat`, clock ticks since
+    /// the computer started).
+    #[must_use]
+    pub fn from_start_ticks(ticks: u64) -> Option<Self> {
+        // SAFETY: sysconf has no preconditions.
+        let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+        if per_second == 0 {
+            return None;
+        }
+        Some(Self(std::time::Duration::from_millis(
+            ticks.checked_mul(1000)? / per_second,
+        )))
+    }
+
+    /// `after` from the computer's start (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn after_boot(after: std::time::Duration) -> Self {
+        Self(after)
+    }
 }
 
 /// Another user's process never runs on this person's launch folder.
@@ -117,34 +173,20 @@ fn another_users(proc_root: &Path, pid: u32) -> bool {
     std::fs::metadata(proc_root.join(pid.to_string())).is_ok_and(|m| m.uid() != me)
 }
 
-/// A clock step or rounding never makes this launch's own RetroArch look
-/// older than the launch: only a start clearly before it counts.
+/// Rounding never makes this launch's own RetroArch look older than the
+/// launch: only a start clearly before it counts.
 const STARTED_BEFORE_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether `pid` started clearly before `launched_at`; `None` when its start
-/// time cannot be read.
-fn started_before(proc_root: &Path, pid: u32, launched_at: std::time::SystemTime) -> Option<bool> {
-    let boot: u64 = std::fs::read_to_string(proc_root.join("stat"))
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("btime "))?
-        .trim()
-        .parse()
-        .ok()?;
+/// time cannot be read. Both are counted from the computer's start.
+fn started_before(proc_root: &Path, pid: u32, launched_at: LaunchMoment) -> Option<bool> {
     let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
     // The command name (field 2) can hold spaces and brackets: count from
     // after its closing bracket, where field 3 starts.
     let after = &stat[stat.rfind(')')? + 1..];
     let ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
-    // SAFETY: sysconf has no preconditions.
-    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
-    if per_second == 0 {
-        return None;
-    }
-    let started = std::time::UNIX_EPOCH
-        + std::time::Duration::from_secs(boot)
-        + std::time::Duration::from_millis(ticks.checked_mul(1000)? / per_second);
-    Some(started + STARTED_BEFORE_MARGIN < launched_at)
+    let started = LaunchMoment::from_start_ticks(ticks)?;
+    Some(started.0 + STARTED_BEFORE_MARGIN < launched_at.0)
 }
 
 /// Whether process `pid`'s command line, or a file it has open, is inside

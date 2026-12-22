@@ -2266,7 +2266,10 @@ fn a_retroarch_that_cannot_be_read_still_counts_unless_it_started_before_the_lau
     let workspace = td.path().join("approved").join("cheats-scope");
     fs::create_dir_all(&workspace).unwrap();
     let boot = 1_700_000_000;
-    let launched = std::time::UNIX_EPOCH + std::time::Duration::from_secs(boot + 1000);
+    // Counted from the computer's start, as process start times are.
+    let launched = crate::cheat_finder::running_guard::LaunchMoment::after_boot(
+        std::time::Duration::from_secs(1000),
+    );
 
     // Its command line cannot be read (an empty one says nothing either).
     let hidden = td.path().join("proc-hidden");
@@ -2304,6 +2307,28 @@ fn a_retroarch_that_cannot_be_read_still_counts_unless_it_started_before_the_lau
     fake_start(&hidden, "900300", 100, boot);
     let state = launch_retroarch_running_in(&hidden, &workspace, None, Some(launched)).state;
     assert_eq!(state, EmulatorQuiescence::Closed, "older and unreadable");
+
+    // One that names this launch's folder always counts, even with a start
+    // time that looks older (the clock was set back, or the times are off):
+    // otherwise the settings would be written and the folder removed while
+    // it is still playing.
+    let naming = td.path().join("proc-naming");
+    let config = workspace.join("retroarch").join("profile.cfg");
+    fake_proc(
+        &naming,
+        &[(
+            "900320",
+            "retroarch",
+            &format!("/usr/bin/retroarch --config {}", config.display()),
+        )],
+    );
+    fake_start(&naming, "900320", 100, boot);
+    let state = launch_retroarch_running_in(&naming, &workspace, None, Some(launched)).state;
+    assert_ne!(
+        state,
+        EmulatorQuiescence::Closed,
+        "names the folder, older start"
+    );
 }
 
 /// The "cannot tell yet" words fit a note whole, and a note that names
@@ -2313,7 +2338,7 @@ fn a_retroarch_that_cannot_be_read_still_counts_unless_it_started_before_the_lau
 fn the_cannot_tell_note_is_whole_and_always_names_the_folder() {
     use crate::launch::cheat_runtime_retroarch::RETROARCH_CLOSED_UNKNOWN;
     assert!(
-        RETROARCH_CLOSED_UNKNOWN.chars().count() <= super::MAX_ERROR_CHARS,
+        RETROARCH_CLOSED_UNKNOWN.chars().count() <= super::MAX_FOLDER_NOTE_WORDS,
         "{} characters",
         RETROARCH_CLOSED_UNKNOWN.chars().count()
     );
@@ -2327,8 +2352,35 @@ fn the_cannot_tell_note_is_whole_and_always_names_the_folder() {
     };
     fs::create_dir_all(&env.base).unwrap();
     let mut receipt = CheatRuntimeReceipt::new(&build(&env, "long").plan);
-    receipt.note_with_folder(&"word ".repeat(200), folder);
+    assert!(receipt.note_with_folder(&"word ".repeat(400), folder));
     assert!(receipt.notes[0].ends_with(&folder.display().to_string()));
+    // Full: nothing is said, and the caller is told so.
+    while receipt.notes.len() < super::MAX_RECEIPT_ERRORS {
+        receipt.note("another");
+    }
+    assert!(!receipt.note_with_folder("words", folder));
+}
+
+/// A kept-folder note is said whole: a long folder and the restart warning
+/// after it are never cut off (M1).
+#[test]
+fn a_kept_folder_note_keeps_a_long_folder_and_the_restart_warning() {
+    let td = tempfile::TempDir::new().unwrap();
+    let env = Env {
+        base: td.path().join("w"),
+        roots: CheatRuntimeRoots {
+            approved_root: td.path().join("w").join("approved"),
+        },
+    };
+    fs::create_dir_all(&env.base).unwrap();
+    let built = build(&env, "long-note");
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    let folder = PathBuf::from(format!("/tmp/{}/kept", "a-long-folder-name".repeat(12)));
+    let note = super::kept_note_for(&folder, None);
+    assert!(note.chars().count() > super::MAX_ERROR_CHARS);
+    session.push_kept_note(note.clone());
+    assert_eq!(session.receipt().notes.last(), Some(&note));
 }
 
 /// It could not be told whether RetroArch closed: nothing is written or
