@@ -325,7 +325,11 @@ pub fn plan(global: &str, device: u32, mode: Mode) -> Result<Vec<Change>, String
         }),
         Some(t) if t == PAD_TYPE => {}
         // A guitar, a mouse or another pad type has its own buttons.
-        Some(_) => return Ok(Vec::new()),
+        Some(other) => {
+            return Err(format!(
+                "Player 1 is set to \"{other}\", not the standard controller, and EmuWiz only maps the standard one. Nothing is offered."
+            ));
+        }
     }
     for k in PAD_KEYS {
         let values = ini.values(PAD, k.key)?;
@@ -347,6 +351,25 @@ pub fn plan(global: &str, device: u32, mode: Mode) -> Result<Vec<Change>, String
         }
     }
     Ok(out)
+}
+
+/// Buttons with more than one binding, all of them keyboard: "Replace keyboard
+/// buttons" leaves them alone, and the panel says so.
+pub fn skipped_multi_keyboard(global: &str) -> Vec<&'static str> {
+    let ini = IniText::parse(global);
+    PAD_KEYS
+        .iter()
+        .filter(|k| {
+            let values: Vec<String> = ini
+                .values(PAD, k.key)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .collect();
+            values.len() > 1 && values.iter().all(|v| kind_of(v) == BindingKind::Keyboard)
+        })
+        .map(|k| k.label)
+        .collect()
 }
 
 /// Plain-English preview lines.
@@ -574,6 +597,15 @@ struct Record {
     /// SHA-256 of the backup, so a changed backup is never restored unchecked.
     #[serde(default)]
     backup_sha256: String,
+    /// SHA-256 of the whole file before Apply, so Undo can check that the
+    /// backup plus the file's current `[Achievements]` section is exactly it.
+    #[serde(default)]
+    original_sha256: String,
+    /// The line where `[Achievements]` stood in the original: the backup does
+    /// not hold that section (it can hold the player's RetroAchievements
+    /// login), Undo puts the current one back there.
+    #[serde(default)]
+    achievements_at: Option<usize>,
     /// The program of the PCSX2 copy this file belongs to, for the running
     /// check when Undo is asked for after another copy was chosen.
     #[serde(default)]
@@ -598,6 +630,53 @@ fn sha256_hex(text: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+const ACHIEVEMENTS: &str = "Achievements";
+
+/// `text` without its `[Achievements]` section, and that section's own bytes
+/// with the line it started on. Backups are kept without it: it can hold the
+/// player's RetroAchievements login, which would stay on disk after they log out.
+fn split_achievements(text: &str) -> Result<(String, Option<(usize, String)>), String> {
+    let mut kept = String::new();
+    let mut piece = String::new();
+    let mut at = None;
+    let mut inside = false;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        match super::header_of(line) {
+            Some(name) if name == ACHIEVEMENTS => {
+                if at.is_some() {
+                    return Err("PCSX2's settings file has two [Achievements] sections, so EmuWiz changed nothing.".into());
+                }
+                at = Some(i);
+                inside = true;
+            }
+            Some(_) => inside = false,
+            None => {}
+        }
+        if inside {
+            piece.push_str(line);
+        } else {
+            kept.push_str(line);
+        }
+    }
+    Ok((kept, at.map(|i| (i, piece))))
+}
+
+/// The inverse of [`split_achievements`].
+fn join_achievements(kept: &str, at: usize, piece: &str) -> String {
+    let mut out = String::new();
+    let mut lines = kept.split_inclusive('\n');
+    for _ in 0..at {
+        if let Some(l) = lines.next() {
+            out.push_str(l);
+        }
+    }
+    out.push_str(piece);
+    for l in lines {
+        out.push_str(l);
+    }
+    out
 }
 
 fn journal_path(stores: &Pcsx2Stores) -> PathBuf {
@@ -748,10 +827,13 @@ pub fn apply_with_program(
         }
     }
     let text = ini.text();
-    private_dir(&stores.backups)?;
-    let backup = new_backup(&stores.backups, "PCSX2.ini.pad", &original)?;
+    // The journal is read before any backup is made, so a damaged journal
+    // leaves nothing behind.
     let jpath = journal_path(stores);
     let mut journal = load_journal(&jpath)?;
+    let (kept, achievements) = split_achievements(&original)?;
+    private_dir(&stores.backups)?;
+    let backup = new_backup(&stores.backups, "PCSX2.ini.pad", &kept)?;
     let journal_before = journal.entries.clone();
     // Every Apply keeps its own record and backup until it has been undone:
     // Undo takes them back newest first. Backups are whole settings files, so
@@ -759,7 +841,9 @@ pub fn apply_with_program(
     journal.entries.push(Record {
         ini_path: ini_path.to_path_buf(),
         backup: backup.clone(),
-        backup_sha256: sha256_hex(&original),
+        backup_sha256: sha256_hex(&kept),
+        original_sha256: sha256_hex(&original),
+        achievements_at: achievements.as_ref().map(|(i, _)| *i),
         program: program.map(Path::to_path_buf),
         changes: changes.to_vec(),
         section_created: !section_existed,
@@ -769,7 +853,10 @@ pub fn apply_with_program(
     let excess = journal.entries.len().saturating_sub(MAX_JOURNAL_ENTRIES);
     // Their backups go only after the write has succeeded.
     let dropped: Vec<PathBuf> = journal.entries.drain(..excess).map(|e| e.backup).collect();
-    save_journal(&jpath, &journal)?;
+    if let Err(e) = save_journal(&jpath, &journal) {
+        let _ = fs::remove_file(&backup);
+        return Err(e);
+    }
     // Ask again just before the write, then read the file again: PCSX2 may
     // have started and saved in between.
     let recheck = require_closed(run_state()).and_then(|()| {
@@ -863,10 +950,33 @@ pub fn undo(
     if sha256_hex(&current) == record.written_sha256 {
         match read_text(&record.backup) {
             Ok(backup) if sha256_hex(&backup) == record.backup_sha256 => {
-                write_atomic(ini_path, &backup)?;
-                report.restored = record.changes.iter().map(|c| c.label.clone()).collect();
-                report.restored_exactly = true;
-                put_back = true;
+                // The backup has no [Achievements] section: the file's own
+                // current one goes back where it stood, and the result must be
+                // exactly the file Apply started from.
+                let whole = match record.achievements_at {
+                    None => Some(backup),
+                    Some(at) => split_achievements(&current)
+                        .ok()
+                        .and_then(|(_, piece)| piece)
+                        .map(|(_, piece)| join_achievements(&backup, at, &piece)),
+                };
+                match whole {
+                    Some(whole)
+                        if record.original_sha256.is_empty()
+                            || sha256_hex(&whole) == record.original_sha256 =>
+                    {
+                        write_atomic(ini_path, &whole)?;
+                        report.restored = record.changes.iter().map(|c| c.label.clone()).collect();
+                        report.restored_exactly = true;
+                        put_back = true;
+                    }
+                    _ => {
+                        report.note = Some(
+                            "The file no longer matches EmuWiz's backup, so only the buttons EmuWiz set were taken back."
+                                .into(),
+                        );
+                    }
+                }
             }
             Ok(_) => {
                 report.note = Some(

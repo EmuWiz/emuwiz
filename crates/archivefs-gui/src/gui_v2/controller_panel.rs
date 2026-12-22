@@ -109,6 +109,28 @@ fn flatpak_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// Buttons "Replace keyboard buttons" leaves alone because they have more than
+/// one keyboard binding: said, not skipped silently.
+fn skipped_note(ui: &mut egui::Ui, view: &View, mode: Mode) {
+    if mode != Mode::ReplaceKeyboard {
+        return;
+    }
+    let skipped = controller::skipped_multi_keyboard(view.text.as_deref().unwrap_or_default());
+    if !skipped.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Left as they are (more than one keyboard binding): {}.",
+                    skipped.join(", ")
+                ))
+                .small()
+                .weak(),
+            )
+            .wrap(),
+        );
+    }
+}
+
 fn load() -> Result<View, String> {
     let found = ps2_style::installation()?;
     let data_dir = found.config_dir.clone();
@@ -118,6 +140,12 @@ fn load() -> Result<View, String> {
     } else {
         data_dir.join("PCSX2.ini")
     };
+    if std::fs::symlink_metadata(&ini).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(
+            "PCSX2's settings file is a link to another file. EmuWiz never changes a file through a link, so it offers no changes here; set the controller in PCSX2's own Controller settings."
+                .into(),
+        );
+    }
     let text = match std::fs::read_to_string(&ini) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -473,11 +501,13 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         }
         Ok(changes) if changes.is_empty() => {
             ui.label("Nothing to add: every button already has a binding.");
+            skipped_note(ui, view, mode);
         }
         Ok(changes) => {
             for line in controller::preview_lines(&changes) {
                 ui.add(egui::Label::new(egui::RichText::new(line).small()).wrap());
             }
+            skipped_note(ui, view, mode);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(

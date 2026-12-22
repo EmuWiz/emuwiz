@@ -284,6 +284,9 @@ pub fn explain(context: Ps2Context) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IniText {
     lines: Vec<String>,
+    /// Whether each line ended in CRLF, so a file that mixes line endings keeps
+    /// every line's own ending. A new line takes the ending of the line above.
+    crlf: Vec<bool>,
     newline: &'static str,
     trailing_newline: bool,
 }
@@ -306,20 +309,50 @@ impl IniText {
     pub fn parse(text: &str) -> Self {
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let trailing_newline = text.ends_with('\n');
-        let lines = text.lines().map(str::to_string).collect();
+        let mut lines = Vec::new();
+        let mut crlf = Vec::new();
+        for raw in text.split_inclusive('\n') {
+            let body = raw.strip_suffix('\n');
+            let ends_crlf = match body {
+                Some(b) => b.ends_with('\r'),
+                None => newline == "\r\n",
+            };
+            let b = body.unwrap_or(raw);
+            lines.push(b.strip_suffix('\r').unwrap_or(b).to_string());
+            crlf.push(ends_crlf);
+        }
         Self {
             lines,
+            crlf,
             newline,
             trailing_newline,
         }
     }
 
     pub fn text(&self) -> String {
-        let mut out = self.lines.join(self.newline);
-        if self.trailing_newline && !self.lines.is_empty() {
-            out.push_str(self.newline);
+        let mut out = String::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            out.push_str(line);
+            if i + 1 < self.lines.len() || self.trailing_newline {
+                out.push_str(if self.crlf[i] { "\r\n" } else { "\n" });
+            }
         }
         out
+    }
+
+    fn ins(&mut self, at: usize, line: String) {
+        let crlf = if at > 0 {
+            self.crlf[at - 1]
+        } else {
+            self.newline == "\r\n"
+        };
+        self.lines.insert(at, line);
+        self.crlf.insert(at, crlf);
+    }
+
+    fn del(&mut self, at: usize) {
+        self.lines.remove(at);
+        self.crlf.remove(at);
     }
 
     /// The `[section]` line range `(header, end)`, `end` exclusive.
@@ -371,13 +404,13 @@ impl IniText {
             while at > start + 1 && self.lines[at - 1].trim().is_empty() {
                 at -= 1;
             }
-            self.lines.insert(at, line);
+            self.ins(at, line);
         } else {
             if self.lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                self.lines.push(String::new());
+                self.ins(self.lines.len(), String::new());
             }
-            self.lines.push(format!("[{section}]"));
-            self.lines.push(line);
+            self.ins(self.lines.len(), format!("[{section}]"));
+            self.ins(self.lines.len(), line);
         }
         self.trailing_newline = true;
         Ok(())
@@ -409,15 +442,15 @@ impl IniText {
             while after_last.is_none() && at > start + 1 && self.lines[at - 1].trim().is_empty() {
                 at -= 1;
             }
-            self.lines.insert(at, line);
+            self.ins(at, line);
             self.trailing_newline = true;
             return Ok(false);
         }
         if self.lines.last().is_some_and(|l| !l.trim().is_empty()) {
-            self.lines.push(String::new());
+            self.ins(self.lines.len(), String::new());
         }
-        self.lines.push(format!("[{section}]"));
-        self.lines.push(line);
+        self.ins(self.lines.len(), format!("[{section}]"));
+        self.ins(self.lines.len(), line);
         self.trailing_newline = true;
         Ok(true)
     }
@@ -430,7 +463,7 @@ impl IniText {
         let hit = (start + 1..end)
             .rev()
             .find(|&i| key_of(&self.lines[i]).is_some_and(|(k, v)| k == key && v == value));
-        Ok(hit.map(|i| self.lines.remove(i)).is_some())
+        Ok(hit.map(|i| self.del(i)).is_some())
     }
 
     /// Removes a section that has nothing but blank lines left in it, with
@@ -442,8 +475,10 @@ impl IniText {
                 .all(|l| l.trim().is_empty())
         {
             self.lines.drain(start..end);
+            self.crlf.drain(start..end);
             while self.lines.last().is_some_and(|l| l.trim().is_empty()) {
                 self.lines.pop();
+                self.crlf.pop();
             }
         }
         Ok(())
@@ -451,7 +486,7 @@ impl IniText {
 
     pub fn remove(&mut self, section: &str, key: &str) -> Result<(), String> {
         if let Some(i) = self.key_line(section, key)? {
-            self.lines.remove(i);
+            self.del(i);
         }
         Ok(())
     }
@@ -568,7 +603,20 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
                 .map(|f| (tmp, f))
         })
         .ok_or("could not create a private temporary file")?;
+    // A file that already exists keeps its permissions (a settings file the
+    // player made readable for others stays so); a new one stays private.
+    let keep_mode = fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o7777
+        });
     let result = (|| {
+        if let Some(mode) = keep_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);

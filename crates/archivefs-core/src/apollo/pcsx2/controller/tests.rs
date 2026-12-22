@@ -121,9 +121,21 @@ fn replace_keyboard_swaps_only_keyboard_buttons_and_shows_each_swap() {
 }
 
 #[test]
-fn a_pad_type_that_is_not_a_dualshock_gets_no_plan() {
+fn a_pad_type_that_is_not_a_dualshock_says_so_instead_of_claiming_buttons_are_bound() {
     let t = "[Pad1]\nType = Guitar\n";
-    assert!(plan(t, 0, Mode::FillMissing).unwrap().is_empty());
+    let reason = plan(t, 0, Mode::FillMissing).unwrap_err();
+    assert!(reason.contains("Guitar"));
+    assert!(!reason.contains("already"));
+}
+
+#[test]
+fn buttons_with_two_keyboard_bindings_are_named_when_replace_leaves_them() {
+    let t = keyboard_pad().replace(
+        "Cross = Keyboard/K\n",
+        "Cross = Keyboard/K\nCross = Keyboard/Z\n",
+    );
+    assert_eq!(skipped_multi_keyboard(&t), vec!["Cross"]);
+    assert!(skipped_multi_keyboard(&keyboard_pad()).is_empty());
 }
 
 #[test]
@@ -583,6 +595,91 @@ fn a_file_with_mixed_line_endings_stays_as_it_was() {
     apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
     undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+const LOGIN_LINE: &str = "Token = not-a-real-value-for-this-test";
+
+fn with_achievements_in_the_middle() -> String {
+    keyboard_pad().replace("Cross = Keyboard/K\n", "").replace(
+        "\n[Pad2]",
+        &format!("\n[Achievements]\nEnabled = true\n{LOGIN_LINE}\n\n[Pad2]"),
+    )
+}
+
+#[test]
+fn the_backup_never_holds_the_achievements_section_and_undo_is_still_byte_exact() {
+    let original = with_achievements_in_the_middle();
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    for entry in fs::read_dir(&f.stores.backups).unwrap() {
+        let kept = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!kept.contains("[Achievements]"));
+        assert!(!kept.contains(LOGIN_LINE));
+        assert!(kept.contains("[Pad2]"));
+    }
+    // The file itself still has the section after Apply.
+    assert!(fs::read_to_string(&f.ini).unwrap().contains(LOGIN_LINE));
+    let report = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(report.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+#[test]
+fn undo_after_the_player_logged_out_keeps_their_logout_and_takes_back_the_buttons() {
+    let original = with_achievements_in_the_middle();
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let logged_out = fs::read_to_string(&f.ini)
+        .unwrap()
+        .replace(&format!("{LOGIN_LINE}\n"), "");
+    fs::write(&f.ini, &logged_out).unwrap();
+    let report = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(!report.restored_exactly);
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert!(!after.contains(LOGIN_LINE));
+    assert!(!after.contains("Cross = SDL-0"));
+}
+
+#[test]
+fn a_damaged_journal_leaves_no_backup_behind() {
+    let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
+    let f = fx(&original);
+    fs::write(journal_path(&f.stores), "not json").unwrap();
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    assert!(apply(&f.stores, &f.ini, &changes, CLOSED).is_err());
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+    let left = fs::read_dir(&f.stores.backups).map_or(0, Iterator::count);
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn apply_and_undo_keep_the_files_own_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
+    let f = fx(&original);
+    fs::set_permissions(&f.ini, fs::Permissions::from_mode(0o644)).unwrap();
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&f.ini), 0o644);
+    undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert_eq!(mode(&f.ini), 0o644);
+}
+
+#[test]
+fn apply_keeps_each_lines_own_ending_in_a_file_that_mixes_them() {
+    let original =
+        "[UI]\r\nSettingsVersion = 1\r\n\r\n[Pad1]\nType = None\n\r\n[Pad2]\r\nType = None\r\n";
+    let f = fx(original);
+    let changes = plan(original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    // Lines that were not touched keep their own endings.
+    assert!(after.starts_with("[UI]\r\nSettingsVersion = 1\r\n\r\n[Pad1]\n"));
+    assert!(after.ends_with("[Pad2]\r\nType = None\r\n"));
+    assert!(after.contains("\n\r\n[Pad2]"));
 }
 
 #[test]
