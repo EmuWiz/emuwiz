@@ -657,6 +657,21 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
             name: media.launch_name(),
             sha256: sha256_hex(&media.descriptor_body),
         });
+        // EmuWiz may have restarted while the game kept running from this
+        // very layout. The same layout is simply used again; a changed one
+        // (the library link or the disc sheet changed since) would replace
+        // links a running program still reads, so it is refused instead.
+        if !previous.is_empty()
+            && planned.iter().any(|new| !previous.contains(new))
+            && layout_in_use(&dir)
+        {
+            return Err(
+                "This game's disc is still in use by a program that is running, and the game's \
+                 files have changed since it started. Close the emulator, then try again; \
+                 nothing was changed."
+                    .into(),
+            );
+        }
         // What was recorded before stays unless this layout names it again
         // the same way. A name that is now made differently (another link
         // target, another descriptor) keeps its old record beside the new

@@ -975,3 +975,49 @@ fn a_start_during_the_process_scan_is_turned_away_and_the_layout_survives() {
     let again = stage_linked_media(&managed, &media).expect("the start goes on once the scan ends");
     assert!(again.launch_path.exists());
 }
+
+/// EmuWiz restarted while the game kept running from its layout, and the
+/// disc's files have changed since: starting it again must not replace the
+/// links the running program reads. The same layout is used again as before.
+#[test]
+fn a_changed_layout_is_not_built_over_one_a_program_is_still_using() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "StillPlaying");
+    let link = f.link("library/psx/StillPlaying.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    let launch_path = staged.launch_path.clone();
+    let links_before: Vec<_> = media
+        .members
+        .iter()
+        .map(|member| fs::read_link(dir.join(&member.name)).unwrap())
+        .collect();
+    // The emulator was given the layout's launch file; EmuWiz is gone.
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(PathBuf::from("/proc")));
+    let mut emulator = std::process::Command::new("sh")
+        .args(["-c", "sleep 5; :"])
+        .arg(&launch_path)
+        .spawn()
+        .unwrap();
+    drop(staged);
+    // The same files: the layout is used again.
+    let again = stage_linked_media(&f.managed(), &media).expect("unchanged is reused");
+    drop(again);
+    // A member now points elsewhere: refused, and nothing was replaced.
+    let mut changed = media.clone();
+    changed.members[0].real = f.p("store/elsewhere.bin");
+    let refusal = stage_linked_media(&f.managed(), &changed).unwrap_err();
+    assert!(refusal.contains("still in use"), "{refusal}");
+    let links_after: Vec<_> = media
+        .members
+        .iter()
+        .map(|member| fs::read_link(dir.join(&member.name)).unwrap())
+        .collect();
+    assert_eq!(links_before, links_after, "no link was replaced");
+    // Once the program is gone the changed layout can be built.
+    let _ = emulator.kill();
+    let _ = emulator.wait();
+    stage_linked_media(&f.managed(), &changed).expect("nothing uses it any more");
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+}
