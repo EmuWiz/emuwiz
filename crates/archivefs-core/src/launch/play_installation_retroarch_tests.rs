@@ -149,6 +149,10 @@ fn a_native_copy_is_named_with_its_program_settings_folder_and_core() {
         PathBuf::from("/home/p/.config/retroarch")
     );
     assert_eq!(facts.core.as_deref(), Some("swanstation"));
+    assert_eq!(
+        facts.core_library,
+        Some(PathBuf::from("/cores/swanstation_libretro.so"))
+    );
     assert_eq!(facts.config_file, None);
 }
 

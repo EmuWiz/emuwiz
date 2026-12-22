@@ -102,6 +102,8 @@ pub struct PlayInstallationFacts {
     pub save_folders: Vec<SaveFolder>,
     /// RetroArch core stem.
     pub core: Option<String>,
+    /// RetroArch: the core's library file Play loads (`-L`).
+    pub core_library: Option<PathBuf>,
     /// Profile ids of other copies that use the same settings folder or
     /// drive (the same real path). Filled by [`installations_of`].
     pub shared_with: Vec<String>,
@@ -441,6 +443,7 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
         overrides: Vec::new(),
         save_folders: Vec::new(),
         core: None,
+        core_library: None,
         shared_with: Vec::new(),
     }))
 }
@@ -530,6 +533,7 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
         overrides: Vec::new(),
         save_folders,
         core: None,
+        core_library: None,
         shared_with: Vec::new(),
     }))
 }

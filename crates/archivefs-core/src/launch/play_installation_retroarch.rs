@@ -188,6 +188,10 @@ pub(super) fn answer(
             });
         }
     }
+    let core_library = match exact(&core.full_path, "core library") {
+        Ok(path) => path,
+        Err(why) => return gone(EMULATOR, why),
+    };
     let name = match &kind {
         InstallKind::Flatpak {
             scope: FlatpakScope::System,
@@ -220,6 +224,7 @@ pub(super) fn answer(
         overrides: Vec::new(),
         save_folders,
         core: Some(core_stem.to_string()),
+        core_library: Some(core_library),
         shared_with: Vec::new(),
     }))
 }
