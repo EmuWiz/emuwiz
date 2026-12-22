@@ -888,3 +888,56 @@ fn a_rebuild_with_a_changed_link_target_still_proves_the_old_link_after_a_stop()
     let report = retire_idle_linked_layouts(&f.managed());
     assert!(!dir.exists(), "{report:?}");
 }
+
+/// EmuWiz restarted and the same game is started while the crash clean-up is
+/// still looking at the processes: the start is turned away at the layout's
+/// lock (it never builds under the scan), and the layout is still there,
+/// whole, when the scan ends (a scan that cannot finish counts as in use).
+#[test]
+fn a_start_during_the_process_scan_is_turned_away_and_the_layout_survives() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Restarted");
+    let link = f.link("library/psx/Restarted.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    // The first EmuWiz is gone: its lock with it, the layout stays.
+    drop(staged);
+    // The scan meets a process entry that does not answer.
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let proc_root = f.p("proc-slow");
+    fake_proc(&proc_root, euid, 1_000_000, &[(500, b"x", None, 2_000_000)]);
+    let cmdline = proc_root.join("500/cmdline");
+    fs::remove_file(&cmdline).unwrap();
+    let c_path = std::ffi::CString::new(cmdline.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path and a plain mode.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let managed = f.managed();
+    let scan = {
+        let managed = managed.clone();
+        let proc_root = proc_root.clone();
+        std::thread::spawn(move || {
+            TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(proc_root));
+            retire_idle_linked_layouts(&managed)
+        })
+    };
+    // Let the scan take the layout's lock and reach the stuck entry.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let refused = stage_linked_media(&managed, &media).err();
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|text| text.contains("already starting or running")),
+        "{refused:?}"
+    );
+    let report = scan.join().unwrap();
+    assert!(dir.exists(), "{report:?}");
+    assert_eq!(report.busy, vec![dir.clone()], "{report:?}");
+    assert!(report.removed.is_empty(), "{report:?}");
+    // Let the abandoned reader go; the layout is usable again afterwards.
+    drop(fs::OpenOptions::new().write(true).open(&cmdline));
+    let again = stage_linked_media(&managed, &media).expect("the start goes on once the scan ends");
+    assert!(again.launch_path.exists());
+}
