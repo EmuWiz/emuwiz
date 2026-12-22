@@ -2335,6 +2335,36 @@ impl StandaloneLaunchState {
     }
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
+        self.specific_failure_detail().or_else(|| {
+            // Whatever the emulator, a crash is never "finished".
+            self.crash_words()
+                .map(|what| format!("The emulator stopped unexpectedly: {what}."))
+        })
+    }
+
+    /// The launch that just ended, ended by crashing, in words (see
+    /// [`archivefs_core::launch::process_spawn::crash_words`]).
+    fn crash_words(&self) -> Option<String> {
+        let Some((_, _, StandaloneLaunchStage::Exited(process))) = &self.tracked else {
+            return None;
+        };
+        let report = match process {
+            StandaloneProcess::Mgba(p) | StandaloneProcess::Tsugaru(p) => p.exit_report(),
+            StandaloneProcess::Desmume(p) => p.exit_report(),
+            StandaloneProcess::Stella(p) => p.exit_report(),
+            StandaloneProcess::Hatari(p) => p.exit_report(),
+            StandaloneProcess::Beebjit(p) => p.exit_report(),
+            StandaloneProcess::Pocket(_, p) => p.exit_report(),
+            StandaloneProcess::Ryujinx(p) => p.exit_report(),
+            StandaloneProcess::Snes9x(p) => p.exit_report(),
+            StandaloneProcess::SameBoy(p) => p.exit_report(),
+            StandaloneProcess::Rmg(p) => p.exit_report(),
+            _ => None,
+        }?;
+        archivefs_core::launch::process_spawn::crash_words(report.status.as_ref().ok()?)
+    }
+
+    fn specific_failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, _, StandaloneLaunchStage::Failed(error))) => {
                 (!self.was_cancelled()).then(|| error.clone())
@@ -2412,7 +2442,12 @@ impl StandaloneLaunchState {
             }
             _ => None,
         };
-        early.map(|_| "The emulator closed soon after starting.")
+        early
+            .map(|_| "The emulator closed soon after starting.")
+            .or_else(|| {
+                self.crash_words()
+                    .map(|_| "The emulator stopped unexpectedly.")
+            })
     }
 
     fn start(&mut self, request: StandaloneLaunchRequest) {
@@ -3246,7 +3281,9 @@ pub(crate) struct RetroArchLaunchState {
 /// (review of #780: never a new thread per run). Runs are recorded one at a
 /// time, in order; at most [`MAX_WAITING_RUNS`] wait, and a run that does not
 /// fit is left unrecorded (its states are then simply Unknown, as when
-/// nothing was recorded). The worker ends with the program.
+/// nothing was recorded). The worker ends with the program. It never reads
+/// the game: the SHA-1 added afterwards is read by at most one other thread
+/// at a time, and a run that finds that thread busy reads nothing.
 #[cfg(not(test))]
 fn record_states_of(
     run: archivefs_core::save_library::state_origin::RetroArchRun,
@@ -3256,6 +3293,9 @@ fn record_states_of(
     use archivefs_core::save_library::state_origin::{self, RetroArchRun};
     use std::sync::{OnceLock, mpsc};
     const MAX_WAITING_RUNS: usize = 8;
+    /// At most one game read for a SHA-1 at a time, outside this worker.
+    static GAME_SHA1_READ: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     static WORKER: OnceLock<Option<mpsc::SyncSender<(RetroArchRun, ProfileRef)>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
         let (send, receive) = mpsc::sync_channel::<(RetroArchRun, ProfileRef)>(MAX_WAITING_RUNS);
@@ -3267,8 +3307,14 @@ fn record_states_of(
                         state_origin::default_record_root(),
                         state_origin::retroarch_state_folder(profile),
                     ) {
-                        let _ =
-                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
+                        // Recorded first, without reading the game; its
+                        // SHA-1 is read afterwards in a thread of its own,
+                        // so a slow or hung game drive never holds this one.
+                        if state_origin::record_retroarch_run(&root, &run, &folder, unix_now())
+                            .is_ok()
+                        {
+                            state_origin::link_game_sha1_in_background(root, &run, &GAME_SHA1_READ);
+                        }
                     }
                 }
             })
@@ -3326,6 +3372,23 @@ impl RetroArchLaunchState {
             #[cfg(test)]
             None => {}
         }
+    }
+}
+
+impl RetroArchLaunchState {
+    /// The launch that just ended, ended by crashing (a fault signal, or the
+    /// exit code a sandbox gives for one), in words. A normal close, a plain
+    /// failing exit code and the player or EmuWiz stopping it are not.
+    pub(crate) fn crash_words(&self) -> Option<String> {
+        let report = match self.tracked.as_ref().map(|(_, stage)| stage) {
+            Some(RetroArchLaunchStage::Exited { process, .. }) => process.exit_report(),
+            Some(RetroArchLaunchStage::ExitedCheats { session, .. }) => {
+                session.process().and_then(|process| process.exit_report())
+            }
+            _ => None,
+        }?;
+        let status = report.status.as_ref().ok()?;
+        archivefs_core::launch::process_spawn::crash_words(status)
     }
 }
 
@@ -7233,6 +7296,52 @@ fn flycast_blocker<'a>(
     None
 }
 
+/// The planner's own words when a profile cannot be bound and it keeps no
+/// reason (see `launch/planning.rs`); any other blocker is more specific.
+const PLANNER_GENERIC_NOT_ELIGIBLE: &str = "the discovered profile is not eligible";
+
+/// The sentence for a chosen PCSX2 copy whose BIOS EmuWiz cannot verify.
+pub(crate) const PS2_BIOS_UNCONFIRMED: &str = "EmuWiz can't confirm your PS2 BIOS yet. Add your PS2 BIOS file, or get the PS2 BIOS catalogue, in PCSX2's setup.";
+
+/// The blocked candidate that gives a real reason: one with a blocker other
+/// than the planner's generic "not eligible" (an unchosen copy of the same
+/// emulator only ever carries that), else the first blocked one.
+pub(crate) fn most_specific_blocked(plan: &LaunchPlan) -> Option<&LaunchCandidate> {
+    let blocked = || {
+        plan.candidates
+            .iter()
+            .filter(|candidate| !candidate.blockers.is_empty())
+    };
+    blocked()
+        .find(|candidate| {
+            candidate
+                .blockers
+                .iter()
+                .any(|blocker| blocker.detail != PLANNER_GENERIC_NOT_ELIGIBLE)
+        })
+        .or_else(|| blocked().next())
+}
+
+/// The candidates Play would choose from: the remembered choice if there is
+/// one, else the only eligible one, else all of them.
+fn chosen_candidates(plan: &LaunchPlan) -> Vec<&LaunchCandidate> {
+    let with = |preference| {
+        plan.candidates
+            .iter()
+            .filter(|candidate| candidate.preference == preference)
+            .collect::<Vec<_>>()
+    };
+    let remembered = with(CandidatePreference::Remembered);
+    if !remembered.is_empty() {
+        return remembered;
+    }
+    let sole = with(CandidatePreference::SoleEligible);
+    if !sole.is_empty() {
+        return sole;
+    }
+    plan.candidates.iter().collect()
+}
+
 /// The generic reason when nothing more specific explains a missing route.
 pub(crate) const NO_SAFE_CANDIDATE_DETAIL: &str = "No safe emulator launch candidate is available.";
 
@@ -7400,12 +7509,41 @@ fn gamer_blocker_for_plan(
         }
     }
 
-    if let Some(candidate) = plan
-        .candidates
+    // The reason belongs to the copy Play would use: the player's chosen one
+    // (or the only eligible one), never to another copy of the same emulator
+    // that was not chosen.
+    let chosen = chosen_candidates(plan);
+    // A chosen PCSX2 copy with nothing blocking it that still has no launch
+    // request: its BIOS is there but EmuWiz cannot confirm it.
+    if chosen.iter().any(|candidate| {
+        candidate.blockers.is_empty()
+            && matches!(
+                candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "pcsx2",
+                    ..
+                }
+            )
+            && candidate.firmware == archivefs_core::launch::FirmwareReadiness::PresentUnverified
+    }) {
+        return GamerBlocker::for_emulator(
+            GamerBlockerKind::EmulatorSetupIncomplete,
+            "PCSX2",
+            PS2_BIOS_UNCONFIRMED,
+        );
+    }
+    if let Some(candidate) = chosen
         .iter()
         .find(|candidate| !candidate.blockers.is_empty())
+        .copied()
+        .or_else(|| most_specific_blocked(plan))
     {
-        let blocker = candidate.blockers.first().expect("non-empty blockers");
+        // A specific reason beats the planner's generic "not eligible".
+        let blocker = candidate
+            .blockers
+            .iter()
+            .find(|blocker| blocker.detail != PLANNER_GENERIC_NOT_ELIGIBLE)
+            .unwrap_or_else(|| candidate.blockers.first().expect("non-empty blockers"));
         let emulator = candidate_emulator_name(candidate);
         if matches!(
             blocker.kind,
@@ -9034,6 +9172,8 @@ fn detail_label(ui: &mut egui::Ui, label: &str, value: &str) {
     });
 }
 
+#[cfg(test)]
+mod chosen_copy_reason_tests;
 #[cfg(test)]
 mod mame_start_tests;
 #[cfg(test)]

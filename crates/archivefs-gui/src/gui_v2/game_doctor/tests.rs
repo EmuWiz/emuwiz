@@ -27,6 +27,7 @@ fn verified(by_file_evidence: bool) -> ReviewState {
         dump: DumpQuality::Clean,
         source: None,
         by_file_evidence,
+        as_dim_image: false,
     })
 }
 

@@ -331,6 +331,13 @@ pub(super) struct VerifiedFacts {
     pub source: Option<String>,
     /// Verified by the file's own evidence rather than by a DAT audit.
     pub by_file_evidence: bool,
+    /// Verified as the disk inside the catalogue's DIM image.
+    pub as_dim_image: bool,
+}
+
+/// Whether a conflict is only that some of the game's disks are missing.
+pub(super) fn partly(detail: &str) -> bool {
+    detail.starts_with(archivefs_core::dat::dim_contents::PARTLY)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,6 +395,9 @@ impl Review {
         match &self.state {
             ReviewState::Verified(_) => "Verified",
             ReviewState::ReferenceMatched => "Matched to reference data",
+            ReviewState::Conflict { detail } if partly(detail) => {
+                "Only part of this game was matched"
+            }
             ReviewState::Conflict { .. } => "The evidence disagrees",
             ReviewState::Ambiguous { .. } => "We found more than one possible match",
             ReviewState::NoSystem => "This game needs a system",
@@ -412,12 +422,17 @@ impl Review {
             ReviewState::Verified(facts) if facts.by_file_evidence => {
                 "EmuWiz verified this game from the file's own contents.".to_string()
             }
+            ReviewState::Verified(facts) if facts.as_dim_image => {
+                use archivefs_core::dat::dim_contents::{VERIFIED, VERIFIED_DETAIL};
+                format!("{VERIFIED} {VERIFIED_DETAIL}")
+            }
             ReviewState::Verified(_) => {
                 "Its exact fingerprint matches one entry in trusted identification data.".to_string()
             }
             ReviewState::ReferenceMatched => {
                 "This set was checked against the MAME reference data.".to_string()
             }
+            ReviewState::Conflict { detail } if partly(detail) => detail.clone(),
             ReviewState::Conflict { detail } => format!(
                 "Trusted evidence disagrees about what this is ({detail}). EmuWiz will not pick one for you."
             ),
@@ -497,6 +512,10 @@ pub(super) fn review_for(game: &Game, ctx: &IdentityContext, dat: Option<&DatKno
                     .or_else(|| game.dat_exact.flatten().map(str::to_string)),
                 by_file_evidence: class == IdentityAttention::Identified
                     && game.dat_exact.is_none(),
+                as_dim_image: canonical.is_some_and(|k| {
+                    matches!(&k.state, DatVerificationState::VerifiedSingleMatch { algorithm }
+                        if algorithm == archivefs_core::dat::dim_contents::ALGORITHM)
+                }),
                 title,
             }),
             apparent_release: None,

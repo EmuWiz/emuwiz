@@ -1028,6 +1028,13 @@ impl NativeWorkflows {
                     && self.app.launch_standalone.was_cancelled()
                 {
                     "Cancelled before the game started. Your ZIP was not changed.".into()
+                } else if matches!(self.launch_kind, Some(LaunchKind::RetroArch))
+                    && self.app.launch_retroarch.crash_words().is_some()
+                {
+                    // Not "finished": the emulator crashed (RetroArch's own
+                    // output and how it ended are on the game's page).
+                    "The emulator stopped unexpectedly. See the game's page for what happened."
+                        .into()
                 } else if error.is_some() {
                     "The game could not be launched safely.".into()
                 } else {
@@ -2499,10 +2506,30 @@ impl NativeWorkflows {
         let view = launch_readiness_summary::compact(summary, self.selected_checksum_pending());
         if self.pending_on_card && self.play_waits_for_arcade_check() {
             launch_readiness_summary::compact_while_play_checks(view)
+        } else if let Some(reason) = self.card_play_wait_reason() {
+            launch_readiness_summary::compact_while_play_waits(view, reason)
         } else if self.selected_checksum_running() {
             launch_readiness_summary::compact_while_reading_whole_file(view)
         } else {
             view
+        }
+    }
+
+    /// What a Play pressed on the card is waiting for, in words, so the card
+    /// shows it was pressed (storage, firmware or a save question), `None`
+    /// when it waits for nothing of these.
+    fn card_play_wait_reason(&self) -> Option<&'static str> {
+        if !self.pending_on_card {
+            return None;
+        }
+        if self.play_waits_for_source() {
+            Some("Checking that the game's storage is available. The game starts when it is.")
+        } else if self.play_waits_for_bios() {
+            Some("Checking the emulator's firmware. The game starts when that is done.")
+        } else if self.play_waits_for_save() || self.play_waits_for_disc_saves() {
+            Some("Checking the saves for this game. You may be asked a question first.")
+        } else {
+            None
         }
     }
 
@@ -2987,16 +3014,18 @@ impl NativeWorkflows {
         Some(Route::Section(section))
     }
 
+    /// True when a program was chosen since the last setup check, so the
+    /// caller starts the check again (on its worker).
+    #[must_use]
     pub(super) fn show_setup(
         &mut self,
         ui: &mut egui::Ui,
         environment: Option<&EnvironmentSnapshot>,
-    ) {
+    ) -> bool {
         // First, so it is seen without scrolling past every emulator.
         self.app.emulator_readiness.show_xemu_drive(ui);
-        if let Some(environment) = environment {
-            lifecycle_setup_panel(ui, &environment.lifecycle, &mut self.app);
-        }
+        let recheck = environment
+            .is_some_and(|environment| lifecycle_setup_panel(ui, environment, &mut self.app));
         let context = ui.ctx().clone();
         self.app
             .navigate_to_main_view(crate::navigation::MainView::EmulatorSetup);
@@ -3011,6 +3040,7 @@ impl NativeWorkflows {
             .emulator_readiness
             .emulator_inventory_page
             .show_blue(ui, emulator_running);
+        recheck
     }
 
     fn poll_native_repairs(&mut self, context: &egui::Context) {
@@ -6141,7 +6171,14 @@ impl NativeWorkflows {
 
     fn launch_failure(&self) -> Option<String> {
         match self.launch_kind {
-            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_detail(),
+            Some(LaunchKind::RetroArch) => {
+                self.app.launch_retroarch.failure_detail().or_else(|| {
+                    self.app
+                        .launch_retroarch
+                        .crash_words()
+                        .map(|what| format!("RetroArch stopped unexpectedly: {what}."))
+                })
+            }
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_detail(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_detail(),
             Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_detail(),
@@ -6155,7 +6192,14 @@ impl NativeWorkflows {
         technical: String,
     ) -> launch_readiness_summary::LaunchFailure {
         let message = match self.launch_kind {
-            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_message(),
+            Some(LaunchKind::RetroArch) => {
+                self.app.launch_retroarch.failure_message().or_else(|| {
+                    self.app
+                        .launch_retroarch
+                        .crash_words()
+                        .map(|_| "The emulator stopped unexpectedly.")
+                })
+            }
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_message(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_message(),
             Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_message(),
@@ -6948,8 +6992,35 @@ mod lifecycle_setup_journey_tests {
         LIFECYCLE_AFTER_FORGET, LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction,
         lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_forget_action,
         lifecycle_forget_clears_program, lifecycle_forget_offered, lifecycle_program_after_choice,
-        lifecycle_setup_installations, lifecycle_setup_view, lifecycle_use_button,
+        lifecycle_setup_installations, lifecycle_setup_view, lifecycle_stale_sentence,
+        lifecycle_use_button,
     };
+
+    /// A choice that is saved never reads as "EmuWiz picks another now":
+    /// the forget line says what forgetting does, and a missing copy says
+    /// Play does not start another instead (an unavailable drive by name).
+    #[test]
+    fn a_saved_choice_is_never_described_as_picking_automatically() {
+        assert!(LIFECYCLE_AFTER_FORGET.starts_with("If you forget this choice"));
+        let gone = lifecycle_stale_sentence(None);
+        assert!(gone.contains("can no longer be found"), "{gone}");
+        assert!(gone.contains("does not start another copy"), "{gone}");
+        assert!(!gone.contains("picking automatically"), "{gone}");
+        let away = lifecycle_stale_sentence(Some(
+            &crate::emulator_install_choice::ChosenNote::Unavailable(std::path::PathBuf::from(
+                "/media/usb/emulators",
+            )),
+        ));
+        assert!(
+            away.contains("/media/usb/emulators, which isn't available"),
+            "{away}"
+        );
+        assert!(away.contains("does not start another copy"), "{away}");
+        let link =
+            lifecycle_stale_sentence(Some(&crate::emulator_install_choice::ChosenNote::Link));
+        assert!(link.contains("is a link"), "{link}");
+        assert!(link.contains("does not start another copy"), "{link}");
+    }
     use crate::emulator_install_choice::Choice;
     use archivefs_core::emulator_inventory::{InstallationType, VersionConfidence, VersionSource};
     use archivefs_core::emulator_lifecycle::{
@@ -7091,7 +7162,14 @@ mod lifecycle_setup_journey_tests {
         };
         let output = context.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                lifecycle_setup_installations(ui, projections, choices, &mut app);
+                lifecycle_setup_installations(
+                    ui,
+                    projections,
+                    choices,
+                    choices,
+                    &BTreeMap::new(),
+                    &mut app,
+                );
             });
         });
         crate::transaction_outcome::test_support::rendered_text(&output)
@@ -7334,8 +7412,9 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
-    /// Before Forget, the card says only what is certain: EmuWiz goes back to
-    /// picking automatically. It never counts copies (which copy Play then
+    /// Before Forget, the card says only what is certain: forgetting the
+    /// choice lets EmuWiz pick automatically again (while it is saved, Play
+    /// starts only the chosen copy). It never counts copies (which copy Play then
     /// starts is the finders' answer: mGBA or Azahar off `PATH`, opt-in
     /// Mesen, two copies of one kind), so whatever is installed, chosen or
     /// gone, the line is the same.
@@ -7362,7 +7441,10 @@ mod lifecycle_setup_journey_tests {
         for (projection, chosen) in [(&both, &native), (&one, &gone), (&none, &gone)] {
             let text = render(std::slice::from_ref(projection), chosen);
             assert!(text.contains(LIFECYCLE_AFTER_FORGET), "{text}");
-            assert!(!text.contains("If you forget this choice"), "{text}");
+            assert!(
+                LIFECYCLE_AFTER_FORGET.starts_with("If you forget this choice"),
+                "{text}"
+            );
             assert!(!text.contains("Play will then use"), "{text}");
             assert!(!text.contains("Play will ask you"), "{text}");
         }
@@ -7513,9 +7595,9 @@ mod lifecycle_setup_journey_tests {
 
 fn lifecycle_setup_panel(
     ui: &mut egui::Ui,
-    projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
+    environment: &EnvironmentSnapshot,
     app: &mut ArchiveFsApp,
-) {
+) -> bool {
     ui.heading("Emulator lifecycle health");
     ui.label("Each emulator shows every installation EmuWiz found and which one is in use. Press Use this installation to change it; EmuWiz never runs package-manager updates here.");
     if let Some(copy) = crate::emulator_install_choice::unreadable_choices_file() {
@@ -7548,18 +7630,40 @@ fn lifecycle_setup_panel(
     }
     // Your own choice shows at once, before the next setup check.
     let choices = crate::emulator_install_choice::all();
-    lifecycle_setup_installations(ui, projections, &choices, app);
+    lifecycle_setup_installations(
+        ui,
+        &environment.lifecycle,
+        &choices,
+        &environment.lifecycle_checked_choices,
+        &environment.lifecycle_chosen_notes,
+        app,
+    )
 }
 
 /// The projections as Emulator Setup shows them: the player's choices
 /// (keyed by lower-case emulator id) applied over the last setup check.
+#[cfg(test)]
 fn lifecycle_setup_view(
     projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
     choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
 ) -> Vec<archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection> {
+    lifecycle_setup_view_checked(projections, choices, choices).0
+}
+
+/// [`lifecycle_setup_view`] when the setup check looked at `checked`: a
+/// program chosen since is returned as still being checked (never "gone").
+/// Reads no disk, so it is safe on every draw.
+fn lifecycle_setup_view_checked(
+    projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
+    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+    checked: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+) -> (
+    Vec<archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection>,
+    std::collections::BTreeSet<String>,
+) {
     let mut view = projections.to_vec();
-    crate::emulator_install_choice::apply(&mut view, choices);
-    view
+    let pending = crate::emulator_install_choice::apply(&mut view, choices, checked);
+    (view, pending)
 }
 
 /// Beside a Flatpak EmuWiz can't start yet (core's one table, which Play's
@@ -7609,11 +7713,40 @@ fn lifecycle_forget_action(
         .then_some(LifecycleChoiceAction::Forget)
 }
 
-/// What Play will do once the choice is forgotten. Which copy Play then
-/// starts is the finders' answer (what is on `PATH`, opt-in emulators,
-/// several copies of one kind), which is not known here, so the card says
-/// only what is certain: EmuWiz picks automatically again.
-const LIFECYCLE_AFTER_FORGET: &str = "EmuWiz goes back to picking automatically.";
+/// What Play will do once the choice is forgotten, said beside the Forget
+/// button as what forgetting does, never as what happens now: while the
+/// choice is saved Play starts only that copy (and refuses when it is not
+/// there). Which copy Play starts afterwards is the finders' answer, which
+/// is not known here, so the card says only what is certain.
+const LIFECYCLE_AFTER_FORGET: &str =
+    "If you forget this choice, EmuWiz goes back to picking automatically.";
+
+/// Said for a program chosen since the last setup check, while it is
+/// checked again.
+const LIFECYCLE_CHECKING_CHOICE: &str = "Checking the installation you chose…";
+
+/// A saved choice whose program is not there (or that Play would not start).
+/// Play does not start another copy instead: it asks, until the drive is
+/// back or another is chosen.
+fn lifecycle_stale_sentence(note: Option<&crate::emulator_install_choice::ChosenNote>) -> String {
+    use crate::emulator_install_choice::ChosenNote;
+    match note {
+        Some(ChosenNote::Link) => "The installation you chose is a link. Play starts only the \
+             program itself, never through a link: choose the program the link points to below. \
+             Until then Play does not start another copy instead."
+            .into(),
+        Some(ChosenNote::Unavailable(folder)) => format!(
+            "Your selected installation is in {}, which isn't available. Connect that drive \
+             and press Look again, or choose another installation below. Until then Play \
+             does not start another copy instead.",
+            folder.display()
+        ),
+        None => "Your selected installation can no longer be found. Play does not start \
+                 another copy instead: choose another installation below, or forget this \
+                 choice."
+            .into(),
+    }
+}
 
 /// "Forget this choice": the saved choice goes (only the choices file is
 /// written), and for an emulator that keeps its own program setting that
@@ -7696,9 +7829,11 @@ fn lifecycle_setup_installations(
     ui: &mut egui::Ui,
     projections: &[archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection],
     choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+    checked: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+    notes: &BTreeMap<String, crate::emulator_install_choice::ChosenNote>,
     app: &mut ArchiveFsApp,
-) {
-    let view = lifecycle_setup_view(projections, choices);
+) -> bool {
+    let (view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
     for projection in &view {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -7711,10 +7846,13 @@ fn lifecycle_setup_installations(
                     projection.stale_selected,
                 ));
             });
+            if pending.contains(&projection.emulator_id) {
+                ui.label(LIFECYCLE_CHECKING_CHOICE);
+            }
             if projection.stale_selected {
                 ui.colored_label(
                     egui::Color32::from_rgb(235, 120, 100),
-                    "Your selected installation can no longer be found.",
+                    lifecycle_stale_sentence(notes.get(&projection.emulator_id)),
                 );
             }
             // A chosen copy that is there but that Play doesn't use for this
@@ -7858,6 +7996,9 @@ fn lifecycle_setup_installations(
         });
     }
     ui.separator();
+    // A program chosen since the last setup check: checked again on its
+    // worker, never read here.
+    !pending.is_empty()
 }
 
 fn lifecycle_state_label(

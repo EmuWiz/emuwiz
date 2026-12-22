@@ -71,7 +71,7 @@ pub(crate) fn why_wont_start(blocker: &GamerBlocker) -> WhyWontStart {
             vec![go("Open Emulators", "emulators")],
         ),
         GamerBlockerKind::MultipleChoices => (
-            "More than one emulator could play this and EmuWiz will not choose for you.".to_string(),
+            "More than one emulator could play this and EmuWiz will not choose for you. Choose one on this game's card.".to_string(),
             Vec::new(),
         ),
         GamerBlockerKind::LaunchPlanInvalid => (
@@ -178,6 +178,9 @@ mod tests {
         // to choose the emulator: the card's own button does that.
         assert!(go_for(GamerBlockerKind::ContentNeedsPreparation).is_empty());
         assert!(go_for(GamerBlockerKind::MultipleChoices).is_empty());
+        // With no button, the sentence itself says where the choice is made.
+        let sentence = why_wont_start(&blocker(GamerBlockerKind::MultipleChoices, None, "")).reason;
+        assert!(sentence.contains("on this game's card"), "{sentence}");
     }
 
     #[test]

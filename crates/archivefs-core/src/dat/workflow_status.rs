@@ -905,6 +905,8 @@ fn need_you(n: usize) -> String {
 pub struct PackUsed {
     /// Catalogues of the pack that came to the list.
     pub added: usize,
+    /// How many of those are switched off, and so are not read.
+    pub off: usize,
     /// Entries of earlier packs that made way for one of them.
     pub replaced: usize,
     /// In the list already, so not added again.
@@ -919,6 +921,16 @@ impl PackUsed {
     pub fn sentence(&self) -> String {
         let mut said = match self.added {
             0 => "No catalogue of the pack was added.".to_string(),
+            n if self.off >= n => counted(
+                n,
+                "catalogue of the pack was added. It is switched off.",
+                "catalogues of the pack were added. They are switched off.",
+            ),
+            n if self.off > 0 => format!(
+                "{} catalogues of the pack were added. {} switched off, the rest are being read now.",
+                number(n),
+                counted(self.off, "is", "are")
+            ),
             n => counted(
                 n,
                 "catalogue of the pack was added and is being read now.",
@@ -1232,6 +1244,7 @@ mod tests {
         assert_eq!(status.next_step().unwrap().label(), "Use them now");
         let used = PackUsed {
             added: 2789,
+            off: 0,
             replaced: 54,
             had: 15,
             not_recognised: 80,
@@ -1242,6 +1255,22 @@ mod tests {
             "2,789 catalogues of the pack were added and are being read now. 54 took the place of the same or older \
              ones in your list. 15 were in your list already. 80 were not added: EmuWiz does not \
              recognise them as TOSEC catalogues yet."
+        );
+        let some_off = |added, off| {
+            let used = PackUsed {
+                added,
+                off,
+                ..Default::default()
+            };
+            used.sentence()
+        };
+        assert_eq!(
+            some_off(3, 1),
+            "3 catalogues of the pack were added. 1 is switched off, the rest are being read now."
+        );
+        assert_eq!(
+            some_off(1, 1),
+            "1 catalogue of the pack was added. It is switched off."
         );
     }
 }

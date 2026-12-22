@@ -1163,6 +1163,8 @@ pub(crate) struct TosecManagedLifecycleView {
     last_use: Option<(String, archivefs_core::dat::tosec_release_pack::PackUse)>,
     pub(crate) staged_preview: Option<TosecManagedPreviewView>,
     pub(crate) history_sha256: Vec<String>,
+    /// It is being read again: what is said here can be out of date.
+    pub(crate) being_read: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -1194,6 +1196,7 @@ impl TosecManagedLifecycleView {
             active_source_path: None,
             staged_preview: None,
             history_sha256: Vec::new(),
+            being_read: false,
             error: None,
         }
     }
@@ -4818,11 +4821,13 @@ impl DatSourcesPageState {
             return changed;
         }
         self.seen_check_generation = now;
-        let read = |list: &DatSourceRegistry| {
+        let read = |list: &DatSourceRegistry| -> Vec<_> {
             let entries = list.entries().iter();
             entries
-                .filter(|entry| entry.health.current_header().is_some())
-                .count()
+                .filter_map(|entry| {
+                    Some((entry.id.clone(), entry.health.current_header()?.clone()))
+                })
+                .collect()
         };
         let (before, signalled) = (read(&self.saved), self.identity_enrichment_generation);
         self.reload_setup();
@@ -5433,7 +5438,7 @@ impl DatSourcesPageState {
             }
             DatSourcesPageAction::UndoTosecPackUpdate => self.undo_tosec_pack_update(),
             DatSourcesPageAction::RollbackTosecSnapshot { hash } => {
-                self.rollback_tosec_snapshot(&hash);
+                self.start_tosec_rollback(&hash);
             }
             DatSourcesPageAction::CancelJob => {
                 if let Some(job) = self.job.as_mut() {
@@ -7131,32 +7136,6 @@ impl DatSourcesPageState {
         self.start_tosec_activation(pack_id);
     }
 
-    fn rollback_tosec_snapshot(&mut self, hash: &str) {
-        self.tosec_action_error = None;
-        self.tosec_managed_error = None;
-        if self.has_unsaved_edits() {
-            return;
-        }
-        let result = self.tosec_managed_store().and_then(|store| {
-            store.rollback(hash).map_err(|error| error.to_string())?;
-            store
-                .register_active_snapshot_to_registry(&self.config_path, now_unix_seconds())
-                .map_err(|error| error.to_string())
-        });
-        match result {
-            Ok(outcome) => {
-                self.reload_registry_after_tosec_activation(outcome, "rollback");
-                self.tosec_managed_staged = None;
-                self.tosec_managed_preview = None;
-            }
-            Err(error) => {
-                self.tosec_managed_error = Some(error.clone());
-                self.tosec_action_error = Some(error);
-            }
-        }
-        self.refresh_tosec_managed_view();
-    }
-
     fn reload_registry_after_tosec_activation(
         &mut self,
         outcome: archivefs_core::dat::tosec_release_pack::TosecRegistrationOutcome,
@@ -8586,6 +8565,7 @@ impl DatSourcesPageState {
             tosec_last_apply: self.tosec_last_apply.clone(),
             tosec_managed: TosecManagedLifecycleView {
                 staged_preview: self.shown_preview(),
+                being_read: self.tosec_managed_reading.is_some(),
                 ..self.tosec_managed_view.clone()
             },
             no_intro_selected_pack: self.no_intro_selected_pack.as_ref().and_then(|path| {
@@ -13275,7 +13255,11 @@ fn show_tosec_release_packs_section(
                 );
             }
         } else {
-            ui.label("No active managed TOSEC snapshot.");
+            ui.label(if view.tosec_managed.being_read {
+                "The pack in use is being read\u{2026}"
+            } else {
+                "No active managed TOSEC snapshot."
+            });
         }
         if let Some(preview) = &view.tosec_managed.staged_preview {
             ui.separator();

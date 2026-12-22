@@ -94,6 +94,7 @@ mod installed_retry;
 mod job_card;
 mod known_discoveries_view;
 mod research_coverage;
+mod untested_leads_view;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
 pub(crate) mod launch_readiness_summary;
 mod legacy;
@@ -3690,6 +3691,10 @@ impl eframe::App for App {
         }
         self.mods.poll();
         copy_button::deliver_pending(ui.ctx());
+        if let Some(game) = self.cheats_centre.known.take_open_cheats() {
+            self.cheats_centre.pick(game);
+            self.go(Route::Section(Section::CheatsMods));
+        }
         // Follow the running Flycast launch's listener (set when it starts,
         // cleared when the game closes).
         match crate::vmu_link::current() {
