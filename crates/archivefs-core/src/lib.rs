@@ -857,6 +857,7 @@ pub mod confirmed_folders;
 pub mod es_de_gamelist_relink;
 /// Renames ES-DE's downloaded artwork to follow games EmuWiz moved.
 pub mod es_de_media_follow;
+pub mod es_de_media_tags;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).

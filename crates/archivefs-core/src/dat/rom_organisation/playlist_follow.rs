@@ -522,6 +522,7 @@ pub fn follow_media_and_record(
     if plan.renames.is_empty() && plan.refused.is_empty() {
         return None;
     }
+    let mut tag_notes: Vec<String> = Vec::new();
     let report = if es_de_running {
         RelinkReport {
             retroarch_running: true,
@@ -542,10 +543,19 @@ pub fn follow_media_and_record(
             "ES-DE artwork was not renamed, because the change could not be recorded in History first ({why}); it keeps the previous name."
         ));
     } else {
-        media::apply(&plan)
+        let (report, notes) = media::apply_following_tags(
+            &plan,
+            media_root,
+            gamelists,
+            rom_roots,
+            crate::dat::sources::now_unix(),
+        );
+        tag_notes = notes;
+        report
     };
     let lines: Vec<String> = media::summary_line(&report)
         .into_iter()
+        .chain(tag_notes)
         .chain(record_event_for(
             Target::EsDeMedia,
             journal_dir,
