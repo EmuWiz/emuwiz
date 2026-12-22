@@ -6426,8 +6426,10 @@ mod tests {
 #[cfg(test)]
 mod lifecycle_setup_journey_tests {
     use super::{
-        lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_setup_installations,
-        lifecycle_setup_view, lifecycle_use_button,
+        LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction, lifecycle_after_forget,
+        lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_forget_action,
+        lifecycle_forget_offered, lifecycle_setup_installations, lifecycle_setup_view,
+        lifecycle_use_button,
     };
     use crate::emulator_install_choice::Choice;
     use archivefs_core::emulator_inventory::{InstallationType, VersionConfidence, VersionSource};
@@ -6701,6 +6703,169 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
+    /// "Forget this choice" is offered only when a choice is saved (a copy
+    /// that is there, or one that has gone); pressing it asks for Forget.
+    /// Nothing is pressed here, so no choice is written.
+    #[test]
+    fn forget_is_offered_only_when_a_choice_is_saved() {
+        for (emulator_id, app_id) in ASSESSED {
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let unchosen = BTreeMap::new();
+            let native = choices(
+                emulator_id,
+                Choice::Path {
+                    path: native_path(emulator_id),
+                },
+            );
+            let gone = choices(
+                emulator_id,
+                Choice::Path {
+                    path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
+                },
+            );
+            assert!(!lifecycle_forget_offered(&unchosen, emulator_id));
+            assert!(lifecycle_forget_offered(&native, emulator_id));
+            assert!(lifecycle_forget_offered(&gone, emulator_id));
+            assert_eq!(
+                lifecycle_forget_action(&native, emulator_id, true),
+                Some(LifecycleChoiceAction::Forget)
+            );
+            assert_eq!(lifecycle_forget_action(&native, emulator_id, false), None);
+            assert_eq!(lifecycle_forget_action(&unchosen, emulator_id, true), None);
+
+            let text = render(&projections, &unchosen);
+            assert!(
+                !text.contains(LIFECYCLE_FORGET_BUTTON),
+                "{emulator_id}\n{text}"
+            );
+            let text = render(&projections, &native);
+            assert_eq!(
+                text.matches(LIFECYCLE_FORGET_BUTTON).count(),
+                1,
+                "{emulator_id}\n{text}"
+            );
+            let text = render(&projections, &gone);
+            assert!(text.contains(GONE_NOTICE), "{emulator_id}\n{text}");
+            assert_eq!(
+                text.matches(LIFECYCLE_FORGET_BUTTON).count(),
+                1,
+                "{emulator_id}\n{text}"
+            );
+        }
+    }
+
+    /// Switching between two copies and resetting: native chosen leaves the
+    /// Flatpak choosable and the other way round; with the choice forgotten
+    /// (the in-memory choices without that key) nothing is selected and both
+    /// copies are choosable.
+    #[test]
+    fn switching_copies_and_forgetting_the_choice_leaves_both_choosable() {
+        for (emulator_id, app_id) in ASSESSED {
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let native = choices(
+                emulator_id,
+                Choice::Path {
+                    path: native_path(emulator_id),
+                },
+            );
+            let flatpak = choices(
+                emulator_id,
+                Choice::Flatpak {
+                    app_id: app_id.into(),
+                },
+            );
+            assert_eq!(
+                decisions(&lifecycle_setup_view(&projections, &native)),
+                vec![(true, None), (false, Some(true))],
+                "{emulator_id}"
+            );
+            assert_eq!(
+                decisions(&lifecycle_setup_view(&projections, &flatpak)),
+                vec![(false, Some(true)), (true, None)],
+                "{emulator_id}"
+            );
+            let mut forgotten = native.clone();
+            forgotten.remove(&emulator_id.to_ascii_lowercase());
+            let view = lifecycle_setup_view(&projections, &forgotten);
+            assert!(view[0].selected.is_none(), "{emulator_id}");
+            assert!(!view[0].stale_selected, "{emulator_id}");
+            assert_eq!(
+                decisions(&view),
+                vec![(false, Some(true)), (false, Some(true))],
+                "{emulator_id}"
+            );
+            let text = render(&projections, &forgotten);
+            assert!(
+                !text.contains(LIFECYCLE_FORGET_BUTTON),
+                "{emulator_id}\n{text}"
+            );
+            assert_eq!(text.matches(USE_BUTTON).count(), 2, "{emulator_id}\n{text}");
+        }
+    }
+
+    /// Before Forget, the card says what Play will then do, worked out with
+    /// the choice removed in memory: one copy left, two copies, none.
+    #[test]
+    fn forget_says_what_play_will_do_afterwards() {
+        let (emulator_id, app_id) = ASSESSED[0];
+        let native = choices(
+            emulator_id,
+            Choice::Path {
+                path: native_path(emulator_id),
+            },
+        );
+        let gone = choices(
+            emulator_id,
+            Choice::Path {
+                path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
+            },
+        );
+        // Two copies: Play will ask.
+        let both = native_and_flatpak(emulator_id, app_id);
+        assert_eq!(
+            lifecycle_after_forget(&both, &native),
+            "If you forget this choice, Play will ask you, because there are 2 copies."
+        );
+        // One copy left (the chosen one gone): Play uses it.
+        let mut one = native_and_flatpak(emulator_id, app_id);
+        one.installations.truncate(1);
+        assert_eq!(
+            lifecycle_after_forget(&one, &gone),
+            format!(
+                "If you forget this choice, Play will then use {}.",
+                native_path(emulator_id).display()
+            )
+        );
+        // A gone choice and nothing installed: nothing to start.
+        let mut none = native_and_flatpak(emulator_id, app_id);
+        none.installations.clear();
+        assert_eq!(
+            lifecycle_after_forget(&none, &gone),
+            "If you forget this choice, no copy Play can start will be left."
+        );
+        // A Flatpak Play can't start yet is not counted.
+        let mgba = native_and_flatpak("mGBA", "io.mgba.mGBA");
+        let chosen = choices(
+            "mGBA",
+            Choice::Flatpak {
+                app_id: "io.mgba.mGBA".into(),
+            },
+        );
+        assert_eq!(
+            lifecycle_after_forget(&mgba, &chosen),
+            format!(
+                "If you forget this choice, Play will then use {}.",
+                native_path("mGBA").display()
+            )
+        );
+        // The card shows the same line.
+        let text = render(&[both], &native);
+        assert!(
+            text.contains("Play will ask you, because there are 2 copies."),
+            "{text}"
+        );
+    }
+
     #[test]
     fn only_a_not_launchable_yet_copy_cannot_be_chosen() {
         for kind in [
@@ -6794,6 +6959,103 @@ fn lifecycle_flatpak_note(
     })
 }
 
+const LIFECYCLE_FORGET_BUTTON: &str = "Forget this choice";
+const LIFECYCLE_FORGET_HOVER: &str = "EmuWiz forgets which copy you chose. Nothing is uninstalled, and your settings, saves and BIOS files stay where they are. Choices you made for single games or systems stay.";
+
+/// What a button in an emulator's Emulator Setup card asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LifecycleChoiceAction {
+    /// Forget which copy was chosen (back to automatic).
+    Forget,
+}
+
+/// Whether "Forget this choice" is offered for `emulator_id`: only when a
+/// choice is saved for it, whether or not its copy is still there.
+fn lifecycle_forget_offered(
+    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+    emulator_id: &str,
+) -> bool {
+    choices.contains_key(&emulator_id.to_ascii_lowercase())
+}
+
+/// The action "Forget this choice" gives when pressed.
+fn lifecycle_forget_action(
+    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+    emulator_id: &str,
+    pressed: bool,
+) -> Option<LifecycleChoiceAction> {
+    (pressed && lifecycle_forget_offered(choices, emulator_id))
+        .then_some(LifecycleChoiceAction::Forget)
+}
+
+/// What Play will do once the choice is forgotten: the same view Emulator
+/// Setup shows, worked out with that one choice removed from an in-memory
+/// copy of the choices (nothing is written).
+fn lifecycle_after_forget(
+    projection: &archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection,
+    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+) -> String {
+    let mut without = choices.clone();
+    without.remove(&projection.emulator_id.to_ascii_lowercase());
+    let view = lifecycle_setup_view(std::slice::from_ref(projection), &without);
+    let usable: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation> = view
+        .iter()
+        .flat_map(|projection| &projection.installations)
+        .filter(|installation| lifecycle_choice_is_launchable(&installation.launch_support))
+        .filter(|installation| {
+            !matches!(
+                &installation.exact_binding,
+                archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id }
+                    if archivefs_core::emulator_install_choice::flatpak_start(
+                        &projection.emulator_id,
+                        app_id,
+                    ) == Some(archivefs_core::emulator_install_choice::FlatpakStart::NotYet)
+            )
+        })
+        .collect();
+    match usable.as_slice() {
+        [] => "If you forget this choice, no copy Play can start will be left.".to_owned(),
+        [one] => format!(
+            "If you forget this choice, Play will then use {}.",
+            lifecycle_copy_name(&one.exact_binding)
+        ),
+        many => format!(
+            "If you forget this choice, Play will ask you, because there are {} copies.",
+            many.len()
+        ),
+    }
+}
+
+/// One copy as the player recognises it: its program, or its Flatpak.
+fn lifecycle_copy_name(binding: &archivefs_core::emulator_lifecycle::ExactBinding) -> String {
+    match binding {
+        archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id } => {
+            format!("the Flatpak {app_id}")
+        }
+        _ => lifecycle_executable_path(binding)
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// "Forget this choice": the saved choice goes (only the choices file is
+/// written), and for an emulator that keeps its own program setting that
+/// setting is cleared too, as "Use this installation" sets it. xemu's own
+/// program setting is left as it is (its drive handling is on hold). The
+/// reason, when the choice could not be forgotten.
+fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String> {
+    if let Err(reason) = crate::emulator_install_choice::forget(emulator_id) {
+        return Some(reason);
+    }
+    if let Some(emulator) = overridable_emulator(emulator_id)
+        && emulator != crate::emulator_setup_overrides::OverridableEmulator::Xemu
+        && emulator.supports_executable_override()
+    {
+        app.emulator_readiness.choose_program(emulator, None);
+    }
+    None
+}
+
 /// The "Use this installation" button for one installation: `None` for the
 /// selected installation (no button), otherwise whether it is enabled.
 fn lifecycle_use_button(
@@ -6829,16 +7091,36 @@ fn lifecycle_setup_installations(
                     egui::Color32::from_rgb(235, 120, 100),
                     "Your selected installation can no longer be found.",
                 );
-                // Without this the old choice stayed for ever: nothing else
-                // clears it, and every page kept reporting it as broken.
-                if ui
-                    .button("Forget this choice")
-                    .on_hover_text(
-                        "EmuWiz goes back to the installation it finds. Choose another one below at any time.",
-                    )
-                    .clicked()
+            }
+            // Change, forget or reset: "Use this installation" below switches
+            // copies; this resets to automatic. Shown whenever a choice is
+            // saved, including one whose copy has gone.
+            if lifecycle_forget_offered(choices, &projection.emulator_id) {
+                if let Some(original) = projections
+                    .iter()
+                    .find(|original| original.emulator_id == projection.emulator_id)
                 {
-                    crate::emulator_install_choice::set(&projection.emulator_id, None);
+                    ui.label(lifecycle_after_forget(original, choices));
+                }
+                let clicked = ui
+                    .button(LIFECYCLE_FORGET_BUTTON)
+                    .on_hover_text(LIFECYCLE_FORGET_HOVER)
+                    .clicked();
+                let failed_id = egui::Id::new(("emulator_choice_forget_failed", &projection.emulator_id));
+                if lifecycle_forget_action(choices, &projection.emulator_id, clicked)
+                    == Some(LifecycleChoiceAction::Forget)
+                {
+                    let failed = lifecycle_forget(app, &projection.emulator_id);
+                    ui.data_mut(|data| {
+                        if let Some(reason) = failed {
+                            data.insert_temp(failed_id, reason);
+                        } else {
+                            data.remove::<String>(failed_id);
+                        }
+                    });
+                }
+                if let Some(reason) = ui.data(|data| data.get_temp::<String>(failed_id)) {
+                    ui.label(reason);
                 }
             }
             if let Some(notice) =

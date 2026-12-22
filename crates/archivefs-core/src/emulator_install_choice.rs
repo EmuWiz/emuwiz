@@ -709,6 +709,54 @@ pub fn set(emulator_id: &str, choice: Option<Choice>) {
     *cache = Some(choices);
 }
 
+/// Forgets which copy of `emulator_id` the player chose: removes that one
+/// entry from the choices file, so Play follows its automatic rule again
+/// (and asks when there are several copies). Touches only the choices file:
+/// never an emulator's settings, saves, BIOS files, its program or its
+/// Flatpak, and never a choice made for a single game or system. The file is
+/// replaced whole and flushed first ([`save_at`]); a file that can't be read
+/// is never written over: that is refused with the reason.
+pub fn forget(emulator_id: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if TEST_CHOICES.with(|choices| choices.borrow().is_some()) {
+        if let Some(kept) = TEST_UNREADABLE.with(|kept| kept.borrow().clone()) {
+            return Err(choices_unreadable_sentence(emulator_id, &kept));
+        }
+        set_in_memory_for_test(emulator_id, None);
+        return Ok(());
+    }
+    if let Some(kept) = choices_unreadable() {
+        return Err(choices_unreadable_sentence(emulator_id, &kept));
+    }
+    let file = crate::app_dirs::config_path(FILE_NAME).map_err(|_| {
+        "EmuWiz could not find its settings folder, so it cannot change your choices.".to_owned()
+    })?;
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let choices = forget_at(&file, emulator_id, emulator_id)?;
+    *cache = Some(choices);
+    Ok(())
+}
+
+/// [`forget`] on one choices file: the choices left. A missing file has
+/// nothing to forget and is not created; an unreadable one is left exactly
+/// as it is.
+pub fn forget_at(
+    file: &Path,
+    emulator_id: &str,
+    display_name: &str,
+) -> Result<BTreeMap<String, Choice>, String> {
+    let mut choices = load_checked(file)
+        .map_err(|UnreadableChoices| choices_unreadable_sentence(display_name, file))?;
+    if choices.remove(&key(emulator_id)).is_none() {
+        return Ok(choices);
+    }
+    save_at(file, &choices)
+        .map_err(|error| format!("EmuWiz could not save your choices: {error}."))?;
+    Ok(choices)
+}
+
 /// Tests that set a choice share one process-wide store, so they take turns.
 #[cfg(test)]
 pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -1139,6 +1187,86 @@ mod tests {
             renamed_appimage_among(gone, &[PathBuf::from("/elsewhere/RMG-v1.AppImage")]),
             None
         );
+    }
+
+    /// Forget removes only that emulator's entry, flushed whole; a file that
+    /// can't be read is refused and left byte for byte; a missing file is not
+    /// created.
+    #[test]
+    fn forget_removes_one_entry_and_never_writes_over_an_unreadable_file() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let file = folder.path().join(FILE_NAME);
+        let mut choices = BTreeMap::new();
+        choices.insert(
+            "pcsx2".to_string(),
+            Choice::Flatpak {
+                app_id: "net.pcsx2.PCSX2".into(),
+            },
+        );
+        choices.insert(
+            "mgba".to_string(),
+            Choice::Path {
+                path: "/apps/mGBA/mGBA.AppImage".into(),
+            },
+        );
+        save_at(&file, &choices).unwrap();
+        let left = forget_at(&file, "PCSX2", "PCSX2").unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(left.contains_key("mgba"));
+        assert_eq!(load_checked(&file), Ok(left.clone()));
+        // Forgetting what isn't chosen changes nothing.
+        assert_eq!(forget_at(&file, "PCSX2", "PCSX2"), Ok(left));
+        assert!(
+            !folder
+                .path()
+                .join("emulator_installation_choices.json.part")
+                .exists()
+        );
+
+        let broken = b"{\"mgba\": {\"kind\": \"pa";
+        std::fs::write(&file, broken).unwrap();
+        let refused = forget_at(&file, "mGBA", "mGBA").unwrap_err();
+        assert!(
+            refused.contains("could not read your saved emulator choices"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), broken);
+
+        let missing = folder.path().join("missing.json");
+        assert_eq!(forget_at(&missing, "mGBA", "mGBA"), Ok(BTreeMap::new()));
+        assert!(!missing.exists());
+    }
+
+    /// In memory (tests never touch the real file): forget clears that one
+    /// choice and refuses while the choices are unreadable.
+    #[test]
+    fn forget_in_memory_clears_one_choice_and_refuses_unreadable_choices() {
+        let _guard = test_guard();
+        set_in_memory_for_test(
+            "DuckStation",
+            Some(Choice::Path {
+                path: "/apps/DuckStation.AppImage".into(),
+            }),
+        );
+        set_in_memory_for_test(
+            "PPSSPP",
+            Some(Choice::Flatpak {
+                app_id: "org.ppsspp.PPSSPP".into(),
+            }),
+        );
+        set_unreadable_for_test(Some(PathBuf::from("/cfg/choices.json.unreadable-1")));
+        let refused = forget("DuckStation");
+        set_unreadable_for_test(None);
+        let kept = get("DuckStation");
+        let forgotten = forget("DuckStation");
+        let after = get("DuckStation");
+        let other = get("PPSSPP");
+        set_in_memory_for_test("PPSSPP", None);
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(kept.is_some());
+        assert_eq!(forgotten, Ok(()));
+        assert_eq!(after, None);
+        assert!(other.is_some());
     }
 
     fn native(path: &str) -> ExactBinding {
