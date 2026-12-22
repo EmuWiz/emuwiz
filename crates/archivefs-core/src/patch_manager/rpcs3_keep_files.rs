@@ -210,6 +210,60 @@ pub fn keep_all(
     said
 }
 
+/// The places EmuWiz has written for the game (`address`, width, value).
+pub fn kept_places(config_dir: &Path, title_id: &str) -> Vec<(u32, u8, u32)> {
+    let Ok(Some(bytes)) = read_optional(&config_dir.join(kept_patch_file(title_id))) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = super::rpcs3_patch::parse_rpcs3_patch_yaml(&bytes) else {
+        return Vec::new();
+    };
+    parsed
+        .groups
+        .iter()
+        .flat_map(|g| g.entries.iter())
+        .flat_map(|e| e.operations.iter())
+        .filter_map(|o| {
+            let width = match o.kind.as_str() {
+                "byte" => 1u8,
+                "be16" => 2,
+                "be32" => 4,
+                _ => return None,
+            };
+            let number = |t: &str| u32::from_str_radix(t.trim_start_matches("0x"), 16).ok();
+            Some((number(&o.offset)?, width, number(&o.value)?))
+        })
+        .collect()
+}
+
+/// What a start of the game found of the cheats kept for it: for each place,
+/// the bytes the running game holds. `read` gets the address and width and
+/// returns the bytes. A cheat counts as kept only once it was seen in a
+/// running game that was started after it was written.
+pub fn restart_report(
+    config_dir: &Path,
+    title_id: &str,
+    mut read: impl FnMut(u32, u8) -> Option<Vec<u8>>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (address, width, value) in kept_places(config_dir, title_id) {
+        let want = &value.to_be_bytes()[4 - usize::from(width)..];
+        lines.push(match read(address, width) {
+            Some(now) if now == want => format!(
+                "The cheat kept at {address:#010x} is in place after the restart (checked in \
+                 the running game)."
+            ),
+            Some(_) => format!(
+                "The cheat kept at {address:#010x} is NOT in place in this game: either the game \
+                 is another version, RPCS3 did not load the patch, or the game set the value \
+                 itself. Check Patch Manager in RPCS3."
+            ),
+            None => format!("The cheat kept at {address:#010x} could not be checked."),
+        });
+    }
+    lines
+}
+
 /// Takes back the kept cheat at `address`, only if both files are as EmuWiz
 /// left them and RPCS3 is closed.
 pub fn undo_keep(
@@ -328,6 +382,36 @@ mod tests {
             assert!(!d.join("patches").exists() && !d.join("patch_config.yml").exists());
             std::fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    #[test]
+    fn the_places_written_are_read_back_and_checked_against_a_running_game() {
+        let d = dir("report");
+        keep_all(
+            &d,
+            EmulatorState::Closed,
+            &hash(),
+            "NPEB00526",
+            "01.00",
+            &[(0x0010_0000, 4, 0x63), (0x0010_0010, 1, 7)],
+        );
+        let mut places = kept_places(&d, "NPEB00526");
+        places.sort();
+        assert_eq!(places, [(0x0010_0000, 4, 0x63), (0x0010_0010, 1, 7)]);
+        let said = restart_report(&d, "NPEB00526", |a, w| match (a, w) {
+            (0x0010_0000, 4) => Some(vec![0, 0, 0, 0x63]),
+            (0x0010_0010, 1) => Some(vec![9]),
+            _ => None,
+        });
+        assert!(
+            said.iter()
+                .any(|l| l.contains("0x00100000") && l.contains("in place after"))
+        );
+        assert!(
+            said.iter()
+                .any(|l| l.contains("0x00100010") && l.contains("NOT in place"))
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
