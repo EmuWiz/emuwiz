@@ -125,7 +125,7 @@ pub(super) fn reveal(ui: &egui::Ui, emulator: &str, card: egui::Rect) {
     ui.painter().rect_stroke(
         card,
         6.0,
-        egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+        egui::Stroke::new(2.0_f32, ui.visuals().selection.stroke.color),
         egui::StrokeKind::Inside,
     );
     ui.ctx()
