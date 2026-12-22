@@ -554,7 +554,8 @@ pub fn report_no_intro_lifecycle(snapshots: &[NoIntroPackSnapshot]) -> ManagedNo
         NoIntroLifecycleHealth::Invalid
     } else if summary.conflicts > 0 {
         NoIntroLifecycleHealth::Conflict
-    } else if summary.no_current > 0 {
+    } else if summary.no_current > 0 || platforms.is_empty() {
+        // Nothing covered is never "current".
         NoIntroLifecycleHealth::NoCurrent
     } else if summary.stale > 0 {
         NoIntroLifecycleHealth::Stale

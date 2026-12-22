@@ -1826,3 +1826,52 @@ fn an_export_to_a_folder_keeps_the_clock_beside_the_battery_save() {
         b"clock"
     );
 }
+
+#[test]
+fn on_a_drive_emuwiz_cannot_watch_a_save_choice_keeps_no_checked_copy() {
+    // Owner 2026-12-22 (reviewer A, B1): an uncertain copy must never take
+    // a save choice's place or let an older safe one be pruned.
+    use crate::save_snapshots::tree_restore::safety::{
+        DirectorySaveBinding, EmulatorQuiescence, QuiescenceProvider,
+    };
+    struct CannotTell;
+    impl QuiescenceProvider for CannotTell {
+        fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+            EmulatorQuiescence::Unknown
+        }
+        fn observe_missing_target(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+            EmulatorQuiescence::Unknown
+        }
+    }
+    struct Unwatchable;
+    impl Drop for Unwatchable {
+        fn drop(&mut self) {
+            crate::memory_card_inventory::restore_guard::LEASES_DISABLED.with(|off| off.set(false));
+            crate::save_storage_guard::PRETEND_UNWATCHABLE.with(|on| on.set(false));
+        }
+    }
+    crate::memory_card_inventory::restore_guard::LEASES_DISABLED.with(|off| off.set(true));
+    crate::save_storage_guard::PRETEND_UNWATCHABLE.with(|on| on.set(true));
+    let _drive = Unwatchable;
+
+    let f = Fixture::new();
+    let saves = f.root.join("saves");
+    fs::create_dir_all(&saves).unwrap();
+    let inside = saves.join("Game (USA).srm");
+    fs::write(&inside, b"v1").unwrap();
+    let pair = Pair {
+        name: "Game (USA).srm".into(),
+        outside: f.rom.with_extension("srm"),
+        inside: inside.clone(),
+        save_dir: saves.clone(),
+    };
+    assert!(keep_a_copy(&pair, "snes:abc", &f.roots, &CannotTell, None).is_err());
+    let snapshots = f.roots.data_dir.join("snapshots");
+    assert!(
+        crate::save_snapshots::history::list_snapshots(&snapshots)
+            .snapshots
+            .is_empty()
+    );
+    assert!(!crate::save_snapshots::checked_copy_root_beside(&snapshots).exists());
+    assert_eq!(fs::read(&inside).unwrap(), b"v1");
+}

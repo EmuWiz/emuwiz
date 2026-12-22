@@ -5255,6 +5255,7 @@ fn gui_v2_dat_worker_lifecycle_is_reflected_in_activity() {
         Some(crate::dat_sources_page::DatBackgroundActivity {
             title: "Validating DAT",
             detail: "Reading catalogue entries".into(),
+            cancel: None,
         }),
         None,
     );
@@ -9077,7 +9078,8 @@ fn gui_v2_completed_scan_replaces_the_spinner_with_a_result_and_failures_are_act
         activity::Settled::Failed("Os { code: 13 }".into()),
     );
     app.router.current = Route::Section(Section::Activity);
-    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    // Tall enough for the list below the status, whose Details tests open.
+    let strings = text(&frame(&context, &mut app, [1280.0, 1500.0]));
     assert!(
         strings
             .iter()

@@ -6,13 +6,21 @@
 //! replacing the value, and both forget the summary.
 
 use super::{PersistedTosecPack, TosecPackView, tosec_pack_view};
-use std::cell::OnceCell;
+use archivefs_core::dat::sources::{DatSourceEntry, DatSourcesRevision};
+use archivefs_core::dat::tosec_release_pack::change::{PackChange, pack_change};
+use std::cell::{OnceCell, RefCell};
 use std::ops::{Deref, DerefMut};
+
+type Changes = (String, Option<DatSourcesRevision>, PackChange);
 
 #[derive(Default)]
 pub(super) struct TosecPacks {
     packs: Vec<PersistedTosecPack>,
     summary: OnceCell<Vec<TosecPackView>>,
+    /// Which pack is the newest, and how many of its catalogues are ticked.
+    newest: OnceCell<Option<(usize, usize)>>,
+    /// What using a pack changes in this state of the catalogue list.
+    change: RefCell<Option<Changes>>,
 }
 
 impl TosecPacks {
@@ -28,6 +36,38 @@ impl TosecPacks {
         }
         view
     }
+
+    /// Worked out once for every state of the packs and of the list.
+    pub(super) fn change(
+        &self,
+        pack_id: &str,
+        list: &[DatSourceEntry],
+        revision: &Option<DatSourcesRevision>,
+    ) -> Option<PackChange> {
+        let mut kept = self.change.borrow_mut();
+        if let Some((of, at, change)) = kept.as_ref()
+            && of == pack_id
+            && at == revision
+        {
+            return Some(*change);
+        }
+        let pack = self.packs.iter().find(|pack| pack.pack_id == pack_id)?;
+        let change = pack_change(pack_id, pack.selected_dats(), list);
+        *kept = Some((pack_id.to_string(), revision.clone(), change));
+        Some(change)
+    }
+
+    pub(super) fn newest_ticked(&self) -> Option<(&PersistedTosecPack, usize)> {
+        let (index, ticked) = (*self.newest.get_or_init(|| {
+            let (index, pack) = self
+                .packs
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, pack)| pack.imported_unix_seconds)?;
+            Some((index, pack.selected_dats().count()))
+        }))?;
+        Some((&self.packs[index], ticked))
+    }
 }
 
 impl From<Vec<PersistedTosecPack>> for TosecPacks {
@@ -35,6 +75,8 @@ impl From<Vec<PersistedTosecPack>> for TosecPacks {
         Self {
             packs,
             summary: OnceCell::new(),
+            newest: OnceCell::new(),
+            change: RefCell::default(),
         }
     }
 }
@@ -50,6 +92,8 @@ impl Deref for TosecPacks {
 impl DerefMut for TosecPacks {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.summary.take();
+        self.newest.take();
+        self.change.take();
         &mut self.packs
     }
 }

@@ -42,6 +42,8 @@ pub mod authority;
 pub mod auto_catalogues;
 pub mod auto_identify;
 pub mod bulk_verify;
+pub mod catalogue_change;
+pub mod catalogue_overview;
 pub mod catalogue_recognition;
 pub mod catalogue_selection;
 pub mod catalogue_status;
@@ -108,3 +110,4 @@ pub use mame_input_metadata::{MameControlMetadata, MameInputMetadata};
 
 pub mod configured_catalogues;
 pub mod current_dat_identity;
+pub mod workflow_status;

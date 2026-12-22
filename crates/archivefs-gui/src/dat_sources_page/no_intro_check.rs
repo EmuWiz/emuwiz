@@ -89,8 +89,9 @@ impl DatSourcesPageState {
         };
         self.no_intro_check = None;
         self.no_intro_installed = saved.installed;
-        self.no_intro_status = saved.status;
+        self.no_intro_status = saved.status.map(std::sync::Arc::new);
         self.no_intro_status_error = saved.status_error;
+        self.date_no_intro();
         // A pack staged while the read ran is newer than what it saw.
         if self.no_intro_staged.is_none() {
             self.no_intro_staged = saved.staged;

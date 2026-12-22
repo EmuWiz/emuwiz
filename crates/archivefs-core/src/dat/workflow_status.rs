@@ -1,0 +1,1118 @@
+//! The one status of catalogues and identification.
+//!
+//! The catalogue page, Activity and Mr Wizzy all read this and count nothing
+//! themselves: what is going on, why it waits, the numbers, what needs the
+//! person, and the one next step. There is no drawing in it. The sentences
+//! are here too, so that every place says the same.
+use std::path::{Path, PathBuf};
+
+use super::catalogue_change::ChangeTally;
+use super::catalogue_overview::{CatalogueOverview, OldEntry, ProblemKind, SystemChoice};
+use super::collection_counts::{CollectionCounts, WaitingFor};
+use super::tosec_release_pack::attempts::{AttemptState, ImportAttempt};
+use super::tosec_release_pack::change::PackChange;
+use crate::game_identity::IdentityPlatform;
+use serde::{Deserialize, Serialize};
+
+/// What is known when the status is made. Everything has been counted
+/// before, on a worker; making the status only puts it together.
+#[derive(Debug, Clone, Default)]
+pub struct StatusFacts {
+    pub work: Option<Work>,
+    pub hold: Option<HoldReason>,
+    /// `None` until counted: a zero is never shown for "not counted yet".
+    pub catalogues: Option<CatalogueOverview>,
+    pub games: Option<GameCounts>,
+    /// `games` is the last known count and a newer one is on its way.
+    pub games_updating: bool,
+    /// A newer count waits until the running game has ended.
+    pub games_wait_for_game: bool,
+    /// `games` was counted before EmuWiz was started this time.
+    pub games_last_known: bool,
+    /// Counting them failed, so "counting" would be wrong as well.
+    pub catalogues_unreadable: bool,
+    pub games_unreadable: bool,
+    pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
+    pub unfinished_imports: Vec<ImportAttempt>,
+    /// An imported pack whose catalogues no game is checked against yet.
+    pub ready_pack: Option<ReadyPack>,
+    /// What the last change of the catalogues did to the results.
+    pub change: Option<ChangeTally>,
+    /// The catalogues EmuWiz downloads itself.
+    pub downloads: Downloads,
+}
+
+/// A pack that is imported and waits for the person to start using it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyPack {
+    pub pack_id: String,
+    /// The catalogues in it that are ticked.
+    pub catalogues: usize,
+    /// They are prepared, or starting to use them did not end. Otherwise the
+    /// person may have left it like this on purpose, or undone it.
+    pub prepared: bool,
+    /// What using it changes in the list.
+    pub change: PackChange,
+}
+
+/// Work under way, with real numbers where the total is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    pub kind: WorkKind,
+    pub done: usize,
+    /// `None`: how much there is to do is not known.
+    pub total: Option<usize>,
+    /// The file or system it is at.
+    pub at: Option<String>,
+    pub can_cancel: bool,
+    /// Cancel was asked for; it ends in a moment.
+    pub stopping: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkKind {
+    /// Importing a catalogue pack; `step` says which part.
+    ImportingPack {
+        step: String,
+    },
+    CheckingForUpdates,
+    DownloadingUpdates,
+    CheckingCatalogues,
+    IdentifyingGames,
+    CheckingSavedResults,
+    /// Other catalogue work, in its own words.
+    Other {
+        what: String,
+    },
+}
+
+impl Work {
+    pub fn sentence(&self) -> String {
+        if self.stopping {
+            return "Stopping\u{2026} it ends in a moment. Finished results are kept.".into();
+        }
+        let what = match &self.kind {
+            WorkKind::ImportingPack { step } => format!("Importing a catalogue pack: {step}"),
+            WorkKind::CheckingForUpdates => "Checking for catalogue updates".into(),
+            WorkKind::DownloadingUpdates => "Downloading catalogue updates".into(),
+            WorkKind::CheckingCatalogues => "Checking your catalogues".into(),
+            WorkKind::IdentifyingGames => "Identifying games".into(),
+            WorkKind::CheckingSavedResults => "Checking saved results again".into(),
+            WorkKind::Other { what } => what.trim_end_matches('.').to_string(),
+        };
+        let numbers = match self.total {
+            Some(total) => format!(", {} of {}", number(self.done), number(total)),
+            None => String::new(),
+        };
+        let at = self
+            .at
+            .as_ref()
+            .map(|at| format!(" ({at})"))
+            .unwrap_or_default();
+        format!("{what}{numbers}{at}.")
+    }
+}
+
+/// Why identification does not run although there may be something to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldReason {
+    /// A game or an emulator is running.
+    GameRunning {
+        game: String,
+    },
+    /// The person pressed Pause.
+    PausedByYou,
+    /// Automatic identification is switched off.
+    SwitchedOff,
+    OtherLibraryWork,
+    /// The last run could not go on; it tries again by itself.
+    TriesAgain {
+        why: String,
+    },
+}
+
+impl HoldReason {
+    pub fn sentence(&self) -> String {
+        match self {
+            Self::GameRunning { game } => format!(
+                "Identification is paused while {game} is running, so nothing slows your game. It carries on by itself when it stops."
+            ),
+            Self::PausedByYou => {
+                "Identification is paused because you paused it. Finished results are kept.".into()
+            }
+            Self::SwitchedOff => {
+                "Automatic identification is switched off, so games are checked only when you ask."
+                    .into()
+            }
+            Self::OtherLibraryWork => {
+                "Identification waits for other library work to finish, then carries on by itself."
+                    .into()
+            }
+            Self::TriesAgain { why } => format!(
+                "Identification waits and tries again by itself: {}.",
+                why.trim().trim_end_matches('.')
+            ),
+        }
+    }
+
+    /// What the person can do about it now, where there is something.
+    pub fn step(&self) -> Option<Step> {
+        match self {
+            Self::GameRunning { .. } => Some(Step::IdentifyAnyway),
+            Self::PausedByYou => Some(Step::ResumeIdentification),
+            Self::SwitchedOff => Some(Step::SwitchIdentificationOn),
+            Self::OtherLibraryWork | Self::TriesAgain { .. } => None,
+        }
+    }
+}
+
+/// The games of the library, each in exactly one part.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameCounts {
+    pub games: usize,
+    pub verified: usize,
+    /// Checked, and no catalogue settles them.
+    pub checked_without_match: usize,
+    pub need_choice: usize,
+    /// Can be checked now, or must be checked again.
+    pub to_check: usize,
+    /// Cannot be checked now: no catalogue, no system, or no file.
+    pub waiting: usize,
+    /// Old places a file has left.
+    pub moved: usize,
+    /// Checked since EmuWiz was opened, and how many of those are verified,
+    /// also when they were before.
+    pub checked_now: usize,
+    pub verified_now: usize,
+}
+
+impl GameCounts {
+    pub fn from_collection(counts: &CollectionCounts) -> Self {
+        let all = &counts.all;
+        Self {
+            games: all.current_games,
+            verified: all.verified,
+            checked_without_match: all.arcade_sets_checked
+                + all.checked_no_match
+                + all.checked_unsettled,
+            need_choice: all.needs_choice,
+            to_check: all.ready_to_check + all.needs_checking_again,
+            waiting: all.waiting_total() + all.unplaced,
+            moved: all.file_moved,
+            checked_now: 0,
+            verified_now: 0,
+        }
+    }
+}
+
+/// The last count, kept so that a start shows it at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastCount {
+    pub games: GameCounts,
+    pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
+    pub change: Option<ChangeTally>,
+}
+
+impl LastCount {
+    pub fn from_collection(counts: &CollectionCounts) -> Self {
+        Self {
+            games: GameCounts::from_collection(counts),
+            systems_without_catalogue: systems_without_catalogue(counts),
+            change: counts.change,
+        }
+    }
+
+    /// `None` when there is none, or it cannot be read: then it is counted.
+    pub fn load(path: &Path) -> Option<Self> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+
+    pub fn save(&self, path: &Path) -> crate::Result<()> {
+        crate::atomic_write_text(path, &serde_json::to_string(self).unwrap_or_default())
+    }
+}
+
+/// A system in the library that no installed catalogue covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemWithoutCatalogue {
+    pub system: String,
+    pub games: usize,
+}
+
+/// The systems whose games wait for a catalogue, most games first.
+pub fn systems_without_catalogue(counts: &CollectionCounts) -> Vec<SystemWithoutCatalogue> {
+    let mut systems: Vec<_> = counts
+        .by_system
+        .iter()
+        .filter_map(|(system, part)| {
+            let games = *part.waiting.get(&WaitingFor::Catalogue)?;
+            (games > 0).then(|| SystemWithoutCatalogue {
+                system: system.clone(),
+                games,
+            })
+        })
+        .collect();
+    systems.sort_by(|a, b| b.games.cmp(&a.games).then_with(|| a.system.cmp(&b.system)));
+    systems
+}
+
+/// The catalogues EmuWiz downloads itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Downloads {
+    pub installed: usize,
+    pub not_installed: usize,
+    /// A newer version is known.
+    pub updates: usize,
+    /// Never compared with the provider.
+    pub never_compared: usize,
+    pub failed: usize,
+    /// Days until EmuWiz next looks for updates by itself, 0 for today.
+    /// `None`: it does not, for any of them.
+    pub next_check_in_days: Option<u64>,
+}
+
+/// One thing the person may want to do, with the button that does it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    pub sentence: String,
+    pub step: Step,
+    /// A second way to settle it.
+    pub or: Option<Step>,
+    /// Something is wrong or waits for the person. The others are offers:
+    /// everything works without them.
+    pub needed: bool,
+}
+
+impl Need {
+    /// Only told under Details: nobody has to do anything about it. An offer
+    /// about work that waits stays with the reason for the wait.
+    pub fn in_details(&self) -> bool {
+        !self.needed
+            && matches!(
+                self.step,
+                Step::CheckForUpdates
+                    | Step::GetCatalogues
+                    | Step::ShowUnused
+                    | Step::RemoveOldEntries { .. }
+            )
+    }
+}
+
+/// What a button does. Its label says that, not where it leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Reads the catalogue list and the library once more.
+    ReadAgain,
+    ImportPack {
+        source: PathBuf,
+        label: &'static str,
+    },
+    /// Start using the ticked catalogues of an imported pack.
+    UseImported {
+        pack_id: String,
+    },
+    CheckForUpdates,
+    DownloadUpdates {
+        count: usize,
+    },
+    RetryDownloads,
+    ShowCatalogueProblems,
+    /// Choose the file of this catalogue again; its old one is gone.
+    FindFile {
+        id: String,
+        name: String,
+    },
+    ChooseSystems,
+    ChooseMatches,
+    GetCatalogues,
+    /// The catalogues the library does not need.
+    ShowUnused,
+    /// Take the old entries below this folder off the list, never a file.
+    RemoveOldEntries {
+        folder: PathBuf,
+        count: usize,
+    },
+    /// The folder is somewhere else now.
+    ChooseFolderAgain {
+        folder: PathBuf,
+    },
+    IdentifyAnyway,
+    ResumeIdentification,
+    SwitchIdentificationOn,
+}
+
+impl Step {
+    pub fn label(&self) -> String {
+        match self {
+            Self::ReadAgain => "Read them again".into(),
+            Self::ImportPack { label, .. } => (*label).into(),
+            Self::UseImported { .. } => "Use them now".into(),
+            Self::CheckForUpdates => "Check for updates".into(),
+            Self::DownloadUpdates { count } => {
+                format!("Download {}", counted(*count, "update", "updates"))
+            }
+            Self::RetryDownloads => "Try the downloads again".into(),
+            Self::ShowCatalogueProblems => "Show and repair them".into(),
+            Self::FindFile { .. } => "Find the file".into(),
+            Self::ChooseSystems => "Choose the system".into(),
+            Self::ChooseMatches => "Choose the right match".into(),
+            Self::GetCatalogues => "Find catalogues for them".into(),
+            Self::ShowUnused => "Show them".into(),
+            Self::RemoveOldEntries { count: 1, .. } => "Remove this old entry".into(),
+            Self::RemoveOldEntries { .. } => "Remove these old entries".into(),
+            Self::ChooseFolderAgain { .. } => "Choose the folder again".into(),
+            Self::IdentifyAnyway => "Identify now anyway".into(),
+            Self::ResumeIdentification => "Resume".into(),
+            Self::SwitchIdentificationOn => "Switch it on".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overall {
+    Working,
+    Paused,
+    /// The first count is not done.
+    Counting,
+    NeedsYou,
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowStatus {
+    pub overall: Overall,
+    /// The one sentence at the top.
+    pub headline: String,
+    pub work: Option<Work>,
+    pub hold: Option<HoldReason>,
+    pub catalogues: Option<CatalogueOverview>,
+    pub games: Option<GameCounts>,
+    pub games_updating: bool,
+    /// A newer count waits until the running game has ended.
+    pub games_wait_for_game: bool,
+    /// `games` was counted before EmuWiz was started this time.
+    pub games_last_known: bool,
+    pub catalogues_unreadable: bool,
+    pub games_unreadable: bool,
+    pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
+    pub change: Option<ChangeTally>,
+    pub downloads: Downloads,
+    /// What is needed first, then the offers.
+    pub needs: Vec<Need>,
+}
+
+impl WorkflowStatus {
+    pub fn new(facts: StatusFacts) -> Self {
+        let needs = needs(&facts);
+        let needed = needs.iter().filter(|need| need.needed).count();
+        let counted_all = facts.catalogues.is_some() && facts.games.is_some();
+        let also = match needed {
+            0 => String::new(),
+            n => format!(" {}.", need_you(n)),
+        };
+        let (overall, headline) = if let Some(work) = &facts.work {
+            (
+                Overall::Working,
+                format!("Working: {}{also}", work.sentence()),
+            )
+        } else if let Some(hold) = &facts.hold {
+            (Overall::Paused, format!("{}{also}", hold.sentence()))
+        } else if needed > 0 {
+            (Overall::NeedsYou, format!("{}.", need_you(needed)))
+        } else if !counted_all {
+            (
+                Overall::Counting,
+                "Counting your catalogues and games\u{2026}".into(),
+            )
+        } else {
+            let could = facts.systems_without_catalogue.len();
+            let more = match could {
+                0 => String::new(),
+                n => format!(
+                    " {} could still get a catalogue.",
+                    counted(n, "system", "systems")
+                ),
+            };
+            (Overall::Ready, format!("Everything is ready.{more}"))
+        };
+        Self {
+            overall,
+            headline,
+            work: facts.work,
+            hold: facts.hold,
+            catalogues: facts.catalogues,
+            games: facts.games,
+            games_updating: facts.games_updating,
+            games_wait_for_game: facts.games_wait_for_game,
+            games_last_known: facts.games_last_known,
+            catalogues_unreadable: facts.catalogues_unreadable,
+            games_unreadable: facts.games_unreadable,
+            systems_without_catalogue: facts.systems_without_catalogue,
+            change: facts.change,
+            downloads: facts.downloads,
+            needs,
+        }
+    }
+
+    /// The one button to stand out: the first thing that is needed. `None`
+    /// when nothing is.
+    pub fn next_step(&self) -> Option<&Step> {
+        self.needs
+            .iter()
+            .find(|need| need.needed)
+            .map(|need| &need.step)
+    }
+
+    /// The answer to "Why is identification paused?"; `None` when it is not.
+    pub fn why_paused(&self) -> Option<String> {
+        self.hold.as_ref().map(HoldReason::sentence)
+    }
+
+    /// What the catalogues do, and the games, each on a line of its own.
+    pub fn count_lines(&self) -> [String; 2] {
+        let catalogues = match &self.catalogues {
+            None if self.catalogues_unreadable => {
+                "Your catalogue list could not be read.".to_string()
+            }
+            None => "Counting your catalogues\u{2026}".into(),
+            Some(c) if c.in_use == 0 => "No catalogue checks your games yet.".into(),
+            Some(c) => format!(
+                "{} your games on {}.",
+                counted(c.in_use, "catalogue checks", "catalogues check"),
+                counted(c.systems.len(), "system", "systems"),
+            ),
+        };
+        let games = match &self.games {
+            None if self.games_unreadable => {
+                "Your games could not be counted: the library could not be read.".into()
+            }
+            None => "Counting your games for the first time\u{2026}".into(),
+            Some(g) if g.games == 0 && !self.games_unreadable => {
+                "No games are scanned yet. They are checked by themselves once you add a game folder and scan it.".into()
+            }
+            Some(g) => {
+                let mut line = format!(
+                    "{}: {} verified, {} checked without a match, {} still to check, {} waiting",
+                    counted(g.games, "game", "games"),
+                    number(g.verified),
+                    number(g.checked_without_match),
+                    number(g.to_check),
+                    number(g.waiting),
+                );
+                if g.need_choice > 0 {
+                    line.push_str(&format!(", {} to choose for", number(g.need_choice)));
+                }
+                line.push('.');
+                if self.games_unreadable {
+                    line.push_str(" Last known: the library could not be read just now.");
+                } else {
+                    if self.games_last_known {
+                        line.push_str(" Last known, from before EmuWiz was started.");
+                    }
+                    if self.games_wait_for_game {
+                        line.push_str(" Paused while a game is running.");
+                    } else if self.games_updating {
+                        line.push_str(" Updating\u{2026}");
+                    }
+                }
+                line
+            }
+        };
+        [catalogues, games]
+    }
+
+    /// What the last change of the catalogues did to the results. How many
+    /// games lost theirs is always said, also when none did.
+    pub fn change_line(&self) -> Option<String> {
+        let change = self.change?;
+        let new = counted(change.newly_verified, "game", "games");
+        let done = self.work.is_none()
+            && self.hold.is_none()
+            && !self.games_updating
+            && !self.games_wait_for_game
+            && !self.games_last_known
+            && change.to_recheck == 0;
+        if !done {
+            let still = match change.to_recheck {
+                0 => String::new(),
+                n => format!(", {} still to be checked again", number(n)),
+            };
+            return Some(format!(
+                "So far since the catalogues changed: {new} newly verified{still}."
+            ));
+        }
+        let lost = match change.lost {
+            0 => "none lost a verified result".to_string(),
+            n => format!("{} lost a verified result", number(n)),
+        };
+        let away = match change.not_reachable {
+            0 => String::new(),
+            n => format!(
+                " {} could not be checked again: the files can\u{2019}t be reached now.",
+                number(n)
+            ),
+        };
+        Some(format!(
+            "Since the catalogues changed: {new} newly verified, {lost}.{away}"
+        ))
+    }
+
+    /// The whole list in numbers, for Details.
+    pub fn list_line(&self) -> Option<String> {
+        self.catalogues.as_ref().map(|c| {
+            format!(
+                "Catalogue list: {} in all, {} switched on, {} of them without a system.",
+                number(c.in_list),
+                number(c.switched_on),
+                number(c.without_system),
+            )
+        })
+    }
+}
+
+/// The systems of the library whose games wait for a catalogue, and which a
+/// catalogue without a system may be meant for. Only these are worth a
+/// question to the person.
+fn worth_a_choice<'a>(
+    catalogues: &'a CatalogueOverview,
+    waiting: &[SystemWithoutCatalogue],
+) -> Vec<&'a SystemChoice> {
+    let same = |a: &str, b: &str| {
+        a.eq_ignore_ascii_case(b) || {
+            let known = IdentityPlatform::from_catalogue(Some(a));
+            known == IdentityPlatform::from_catalogue(Some(b))
+                && known != IdentityPlatform::from_catalogue(None)
+        }
+    };
+    catalogues
+        .choices
+        .iter()
+        .filter(|choice| {
+            choice
+                .systems
+                .iter()
+                .any(|system| waiting.iter().any(|one| same(&one.system, system)))
+        })
+        .collect()
+}
+
+fn needs(facts: &StatusFacts) -> Vec<Need> {
+    let mut needs = Vec::new();
+    let mut add = |needed: bool, sentence: String, step: Step| {
+        needs.push(Need {
+            sentence,
+            step,
+            or: None,
+            needed,
+        });
+    };
+    let unreadable = match (facts.catalogues_unreadable, facts.games_unreadable) {
+        (true, true) => Some("Your catalogue list and your library"),
+        (true, false) => Some("Your catalogue list"),
+        (false, true) => Some("Your library"),
+        (false, false) => None,
+    };
+    if let Some(what) = unreadable {
+        add(
+            true,
+            format!("{what} could not be read. Nothing was changed."),
+            Step::ReadAgain,
+        );
+    }
+    for one in &facts.unfinished_imports {
+        let name = one.source.file_name().map_or_else(
+            || one.source.to_string_lossy(),
+            |name| name.to_string_lossy(),
+        );
+        add(
+            // One the person cancelled is settled; they can still have it.
+            one.state != AttemptState::Cancelled,
+            format!("Catalogue pack \u{201c}{name}\u{201d}: {}", one.text()),
+            Step::ImportPack {
+                source: one.source.clone(),
+                label: one.button(),
+            },
+        );
+    }
+    if let Some(pack) = &facts.ready_pack {
+        let what = match (pack.change.added, pack.change.newer) {
+            (_, 0) => format!(
+                "{} not used yet.",
+                counted(
+                    pack.catalogues,
+                    "imported TOSEC catalogue is",
+                    "imported TOSEC catalogues are"
+                )
+            ),
+            (added, newer) => format!(
+                "An imported TOSEC pack is not used yet. If you use it, {} added and {} older ones.",
+                counted(added, "catalogue is", "catalogues are"),
+                counted(newer, "newer version replaces", "newer versions replace"),
+            ),
+        };
+        add(
+            pack.prepared,
+            format!(
+                "{what} Your games are then checked again, and some results can change. You can undo this."
+            ),
+            Step::UseImported {
+                pack_id: pack.pack_id.clone(),
+            },
+        );
+    }
+    let downloads = &facts.downloads;
+    if downloads.failed > 0 {
+        add(
+            true,
+            format!(
+                "{} could not be checked or downloaded.",
+                counted(downloads.failed, "catalogue", "catalogues")
+            ),
+            Step::RetryDownloads,
+        );
+    }
+    if let Some(catalogues) = &facts.catalogues {
+        let count = |kind| {
+            catalogues
+                .problems
+                .iter()
+                .filter(|problem| problem.what == kind)
+                .count()
+        };
+        let parts: Vec<String> = [
+            (count(ProblemKind::Missing), "with a missing file"),
+            (count(ProblemKind::Unusable), "that cannot be read"),
+            (count(ProblemKind::WrongSystem), "set to the wrong system"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{} {what}", number(count)))
+        .collect();
+        match catalogues.problems.as_slice() {
+            [] => {}
+            [one] => {
+                let (why, step) = match one.what {
+                    ProblemKind::Missing => (
+                        format!("its file is missing. It was at {}.", one.path.display()),
+                        Step::FindFile {
+                            id: one.id.clone(),
+                            name: one.name.clone(),
+                        },
+                    ),
+                    ProblemKind::Unusable => (
+                        "its file cannot be read as a catalogue.".into(),
+                        Step::ShowCatalogueProblems,
+                    ),
+                    ProblemKind::WrongSystem => (
+                        "it names something else than the system set for it.".into(),
+                        Step::ShowCatalogueProblems,
+                    ),
+                };
+                add(
+                    true,
+                    format!("\u{201c}{}\u{201d} can\u{2019}t be used: {why}", one.name),
+                    step,
+                );
+            }
+            many => add(
+                true,
+                format!(
+                    "{} can\u{2019}t be used: {}.",
+                    counted(many.len(), "catalogue", "catalogues"),
+                    parts.join(", ")
+                ),
+                Step::ShowCatalogueProblems,
+            ),
+        }
+        let choices = worth_a_choice(catalogues, &facts.systems_without_catalogue);
+        if !choices.is_empty() {
+            add(
+                true,
+                format!(
+                    "{} may be for games you have, but EmuWiz cannot tell the system for certain.",
+                    counted(choices.len(), "catalogue", "catalogues")
+                ),
+                Step::ChooseSystems,
+            );
+        }
+    }
+    if let Some(games) = facts.games.as_ref().filter(|games| games.need_choice > 0) {
+        add(
+            true,
+            format!(
+                "{} more than one catalogue entry.",
+                counted(games.need_choice, "game fits", "games fit")
+            ),
+            Step::ChooseMatches,
+        );
+    }
+    if downloads.updates > 0 {
+        add(
+            true,
+            format!(
+                "{} a newer version.",
+                counted(downloads.updates, "catalogue has", "catalogues have")
+            ),
+            Step::DownloadUpdates {
+                count: downloads.updates,
+            },
+        );
+    }
+
+    if let Some(step) = facts.hold.as_ref().and_then(HoldReason::step) {
+        let sentence = facts.hold.as_ref().map(HoldReason::sentence);
+        add(false, sentence.unwrap_or_default(), step);
+    }
+    if downloads.installed > 0 {
+        let by_itself = downloads.next_check_in_days.map(|days| match days {
+            0 => "EmuWiz looks for catalogue updates by itself, next time today.".to_string(),
+            1 => "EmuWiz looks for catalogue updates by itself, next time tomorrow.".into(),
+            days => {
+                format!("EmuWiz looks for catalogue updates by itself, next time in {days} days.")
+            }
+        });
+        let unknown = (downloads.never_compared > 0).then(|| {
+            format!(
+                "{} not compared with the provider yet, so whether there is a newer version is not known.",
+                counted(downloads.never_compared, "catalogue is", "catalogues are")
+            )
+        });
+        let sentence: Vec<String> = unknown.into_iter().chain(by_itself).collect();
+        if !sentence.is_empty() {
+            add(false, sentence.join(" "), Step::CheckForUpdates);
+        }
+    }
+    if !facts.systems_without_catalogue.is_empty() {
+        let games: usize = facts
+            .systems_without_catalogue
+            .iter()
+            .map(|system| system.games)
+            .sum();
+        add(
+            false,
+            format!(
+                "{} in {} have no catalogue that lists them.",
+                counted(games, "game", "games"),
+                counted(facts.systems_without_catalogue.len(), "system", "systems")
+            ),
+            Step::GetCatalogues,
+        );
+    }
+    if let Some(catalogues) = &facts.catalogues {
+        let choices = worth_a_choice(catalogues, &facts.systems_without_catalogue).len();
+        let unused = catalogues.without_system.saturating_sub(choices);
+        if unused > 0 && facts.games.is_some() {
+            add(
+                false,
+                format!(
+                    "{} not needed for your library: none of your games waits for one of them.",
+                    counted(unused, "catalogue is", "catalogues are")
+                ),
+                Step::ShowUnused,
+            );
+        }
+        let mut folders: Vec<(&Path, Vec<&OldEntry>)> = Vec::new();
+        for entry in &catalogues.old_entries {
+            let folder = entry.missing_folder.as_path();
+            match folders.iter_mut().find(|(one, _)| *one == folder) {
+                Some((_, entries)) => entries.push(entry),
+                None => folders.push((folder, vec![entry])),
+            }
+        }
+        for (folder, entries) in folders {
+            let elsewhere = if entries.iter().all(|entry| entry.elsewhere.is_some()) {
+                " You have the same catalogues elsewhere."
+            } else {
+                ""
+            };
+            needs.push(Need {
+                sentence: format!(
+                    "{} from a folder that is gone: {}. Switched off, and nothing is lost.{elsewhere}",
+                    counted(entries.len(), "old entry", "old entries"),
+                    folder.display()
+                ),
+                step: Step::RemoveOldEntries {
+                    folder: folder.to_path_buf(),
+                    count: entries.len(),
+                },
+                or: Some(Step::ChooseFolderAgain {
+                    folder: folder.to_path_buf(),
+                }),
+                needed: false,
+            });
+        }
+    }
+    needs.sort_by_key(|need| !need.needed);
+    needs
+}
+
+fn need_you(n: usize) -> String {
+    format!("{} you", counted(n, "thing needs", "things need"))
+}
+
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{} {}", number(n), if n == 1 { one } else { many })
+}
+
+/// `146935` as `146,935`.
+fn number(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counted_facts() -> StatusFacts {
+        StatusFacts {
+            catalogues: Some(CatalogueOverview::default()),
+            games: Some(GameCounts::default()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn nothing_is_ready_or_zero_before_it_is_counted() {
+        let status = WorkflowStatus::new(StatusFacts::default());
+        assert_eq!(status.overall, Overall::Counting);
+        for line in status.count_lines() {
+            assert!(line.starts_with("Counting your"), "{line}");
+        }
+        let status = WorkflowStatus::new(counted_facts());
+        assert_eq!(status.overall, Overall::Ready);
+        assert_eq!(status.headline, "Everything is ready.");
+        assert_eq!(status.next_step(), None, "no button stands out");
+        assert_eq!(status.why_paused(), None);
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_not_said_to_be_counting() {
+        let status = WorkflowStatus::new(StatusFacts {
+            catalogues_unreadable: true,
+            ..Default::default()
+        });
+        assert_eq!(status.overall, Overall::NeedsYou);
+        assert_eq!(status.next_step(), Some(&Step::ReadAgain));
+        let [catalogues, games] = status.count_lines();
+        assert!(catalogues.contains("could not be read"), "{catalogues}");
+        assert!(games.starts_with("Counting"), "{games}");
+    }
+
+    #[test]
+    fn one_step_stands_out_and_offers_are_no_needs() {
+        let mut facts = counted_facts();
+        facts.downloads.installed = 11;
+        facts.downloads.never_compared = 11;
+        facts.downloads.next_check_in_days = Some(3);
+        if let Some(catalogues) = &mut facts.catalogues {
+            catalogues.without_system = 278;
+        }
+        let status = WorkflowStatus::new(facts.clone());
+        assert_eq!(status.overall, Overall::Ready);
+        assert_eq!(status.next_step(), None);
+        assert_eq!(status.needs.len(), 2, "still offered");
+        assert_eq!(status.needs[0].step.label(), "Check for updates");
+        assert!(status.needs.iter().all(Need::in_details));
+        assert!(
+            status.needs[1]
+                .sentence
+                .contains("278 catalogues are not needed")
+        );
+
+        // Games without a catalogue are named, though nothing is wrong.
+        facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
+            system: "PC-88".into(),
+            games: 9,
+        }];
+        assert_eq!(
+            WorkflowStatus::new(facts.clone()).headline,
+            "Everything is ready. 1 system could still get a catalogue."
+        );
+
+        facts.downloads.updates = 4;
+        facts.games = Some(GameCounts {
+            games: 146_935,
+            need_choice: 1,
+            ..Default::default()
+        });
+        let status = WorkflowStatus::new(facts);
+        assert_eq!(status.headline, "2 things need you.");
+        assert_eq!(status.next_step(), Some(&Step::ChooseMatches));
+        assert_eq!(status.needs[1].step.label(), "Download 4 updates");
+        assert!(status.count_lines()[1].contains("146,935"));
+    }
+
+    #[test]
+    fn only_a_system_with_waiting_games_is_worth_a_question() {
+        let mut facts = counted_facts();
+        if let Some(catalogues) = &mut facts.catalogues {
+            catalogues.without_system = 280;
+            catalogues.choices = [("md", "Mega Drive"), ("gb", "GameBoy")]
+                .map(|(id, system)| SystemChoice {
+                    id: id.into(),
+                    name: id.into(),
+                    systems: vec![system.into()],
+                })
+                .to_vec();
+        }
+        assert_eq!(WorkflowStatus::new(facts.clone()).next_step(), None);
+        facts.systems_without_catalogue = vec![SystemWithoutCatalogue {
+            system: "GameBoy".into(),
+            games: 5,
+        }];
+        let status = WorkflowStatus::new(facts);
+        assert_eq!(status.headline, "1 thing needs you.");
+        assert_eq!(status.next_step(), Some(&Step::ChooseSystems));
+        assert!(status.needs.iter().any(|need| need.step == Step::ShowUnused
+            && need.sentence.starts_with("279 catalogues are not needed")));
+    }
+
+    #[test]
+    fn old_entries_are_one_line_for_each_folder_with_both_ways_out() {
+        let mut facts = counted_facts();
+        let folder = PathBuf::from("/mnt/Pack");
+        if let Some(catalogues) = &mut facts.catalogues {
+            catalogues.old_entries = ["Atom", "BBC", "ST"]
+                .map(|name| OldEntry {
+                    id: name.into(),
+                    name: name.into(),
+                    path: folder.join(name),
+                    missing_folder: folder.clone(),
+                    elsewhere: Some("in a pack you have imported".into()),
+                })
+                .to_vec();
+        }
+        let status = WorkflowStatus::new(facts);
+        let [need] = status.needs.as_slice() else {
+            panic!("{:?}", status.needs)
+        };
+        assert!(need.in_details());
+        assert!(need.sentence.starts_with("3 old entries from a folder"));
+        assert!(need.sentence.contains("/mnt/Pack."), "{}", need.sentence);
+        assert!(need.sentence.contains("elsewhere"));
+        assert_eq!(need.step.label(), "Remove these old entries");
+        assert_eq!(
+            need.or.as_ref().map(Step::label).as_deref(),
+            Some("Choose the folder again")
+        );
+    }
+
+    #[test]
+    fn the_last_count_is_shown_while_a_new_one_is_made() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("count.json");
+        assert_eq!(LastCount::load(&path), None);
+        let last = LastCount {
+            games: GameCounts {
+                games: 20,
+                verified: 15,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        last.save(&path).unwrap();
+        assert_eq!(LastCount::load(&path), Some(last.clone()));
+        let mut facts = counted_facts();
+        facts.games = Some(last.games);
+        facts.games_updating = true;
+        let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
+        assert!(line.contains("15 verified"), "{line}");
+        assert!(line.ends_with("Updating\u{2026}"), "{line}");
+        facts.games_last_known = true;
+        let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
+        assert!(line.contains("Last known"), "{line}");
+        facts.games_updating = false;
+        facts.games_wait_for_game = true;
+        let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
+        assert!(line.contains("Last known"), "{line}");
+        assert!(line.ends_with("Paused while a game is running."), "{line}");
+        facts.games_unreadable = true;
+        let line = WorkflowStatus::new(facts).count_lines()[1].clone();
+        assert!(line.contains("could not be read just now"), "{line}");
+        std::fs::write(&path, "no count").unwrap();
+        assert_eq!(LastCount::load(&path), None);
+    }
+
+    #[test]
+    fn a_pause_says_why_and_what_can_be_done() {
+        let mut facts = counted_facts();
+        facts.hold = Some(HoldReason::GameRunning {
+            game: "Dolphin".into(),
+        });
+        let status = WorkflowStatus::new(facts.clone());
+        assert_eq!(status.overall, Overall::Paused);
+        assert!(status.why_paused().unwrap().contains("Dolphin is running"));
+        assert_eq!(status.needs[0].step, Step::IdentifyAnyway);
+        // Work under way is what the headline says, with its numbers.
+        facts.work = Some(Work {
+            kind: WorkKind::ImportingPack {
+                step: "unpacking".into(),
+            },
+            done: 1200,
+            total: Some(4743),
+            at: None,
+            can_cancel: true,
+            stopping: false,
+        });
+        assert_eq!(
+            WorkflowStatus::new(facts).headline,
+            "Working: Importing a catalogue pack: unpacking, 1,200 of 4,743."
+        );
+    }
+
+    #[test]
+    fn what_a_change_did_always_says_how_many_lost_their_result() {
+        let mut facts = counted_facts();
+        facts.change = Some(ChangeTally {
+            newly_verified: 120,
+            ..Default::default()
+        });
+        let line = |facts: &StatusFacts| WorkflowStatus::new(facts.clone()).change_line().unwrap();
+        assert_eq!(
+            line(&facts),
+            "Since the catalogues changed: 120 games newly verified, none lost a verified result."
+        );
+        facts.change.as_mut().unwrap().lost = 3;
+        assert!(line(&facts).contains("3 lost a verified result"));
+        facts.change.as_mut().unwrap().to_recheck = 9;
+        let so_far = line(&facts);
+        assert!(so_far.starts_with("So far"), "{so_far}");
+        assert!(so_far.contains("9 still to be checked again"), "{so_far}");
+    }
+
+    #[test]
+    fn an_imported_pack_says_what_using_it_changes() {
+        let mut facts = counted_facts();
+        facts.ready_pack = Some(ReadyPack {
+            pack_id: "pack".into(),
+            catalogues: 2884,
+            prepared: true,
+            change: PackChange {
+                added: 2830,
+                newer: 54,
+                ..Default::default()
+            },
+        });
+        let status = WorkflowStatus::new(facts);
+        let said = &status.needs[0].sentence;
+        for part in [
+            "2,830 catalogues are added",
+            "54 newer versions replace older ones",
+            "some results can change",
+            "You can undo this",
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert_eq!(status.next_step().unwrap().label(), "Use them now");
+    }
+}

@@ -254,7 +254,9 @@ mod tests {
     #[test]
     fn the_date_helper_matches_known_days() {
         assert_eq!(day_of(0), "1970-01-01");
-        assert_eq!(day_of(1_766_448_000), "2025-12-22");
+        assert_eq!(day_of(1_766_448_000), "2025-12-23");
+        // A leap day, checked against an independent tool (`date -u -d @...`).
+        assert_eq!(day_of(1_709_164_800), "2024-02-29");
     }
 
     #[test]
@@ -277,7 +279,7 @@ mod tests {
             &PlayCopy::Known,
         );
         let all = front(&text);
-        assert!(all.contains("2 saves for xemu") && all.contains("newest 2025-12-22"));
+        assert!(all.contains("2 saves for xemu") && all.contains("newest 2025-12-23"));
         assert!(all.contains("confirmed"));
         assert!(!all.contains("/saves/a") && !all.contains("disc code"));
         assert!(text.details.iter().any(|d| d.contains("/saves/a")));

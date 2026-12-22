@@ -36,6 +36,9 @@ const FACTS_REFRESH: Duration = Duration::from_secs(5);
 const ANSWER_LASTS: Duration = Duration::from_secs(20);
 /// Where a path is kept is looked up again after this long.
 const PLACE_LASTS: Duration = Duration::from_secs(2);
+/// The same for a file on a local disk that a list shows in every frame:
+/// finding its drive costs far more than looking at the file.
+const SHOWN_LOCAL_LASTS: Duration = Duration::from_secs(10);
 /// A reader inside this process is overdue after this long, plus a second
 /// for every this many bytes it said it would read.
 const JOB_OVERDUE: Duration = Duration::from_secs(8);
@@ -43,6 +46,8 @@ const JOB_BYTES_PER_SECOND: u64 = 512 * 1024;
 const JOB_OVERDUE_CEILING: Duration = Duration::from_secs(30 * 60);
 const WORKERS: usize = 3;
 const REMEMBERED: usize = 1024;
+/// Places are small, and a list can show thousands of files.
+const PLACES_REMEMBERED: usize = 16 * 1024;
 
 /// An answer that is asked for off the calling thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,14 +283,19 @@ impl StorageWatch {
     /// Where `path` is kept, from the mount table (looked up again every
     /// couple of seconds). Touches only names on local storage.
     pub fn place(&self, path: &Path) -> Place {
+        self.place_held(path, PLACE_LASTS)
+    }
+
+    /// As [`place`](Self::place), but a local place is good for `local`.
+    fn place_held(&self, path: &Path, local: Duration) -> Place {
         if let Some((place, at)) = self.state().places.get(path)
-            && at.elapsed() < PLACE_LASTS
+            && at.elapsed() < if in_place(place) { local } else { PLACE_LASTS }
         {
             return *place;
         }
         let place = (self.0.classify)(path);
         let mut state = self.state();
-        if state.places.len() >= REMEMBERED {
+        if state.places.len() >= PLACES_REMEMBERED {
             state.places.clear();
         }
         state
@@ -489,7 +499,17 @@ impl StorageWatch {
     /// [`Bounded::Stalled`] at once while the mount is remembered as not
     /// answering.
     pub fn stat(&self, path: &Path, follow: bool) -> Held<Bounded<FileFacts>> {
-        let place = self.place(path);
+        self.stat_in(self.place(path), path, follow)
+    }
+
+    /// [`stat`](Self::stat) for a list that is drawn again and again. A
+    /// changed file on a local disk is still seen at once; only where it is
+    /// kept is looked up less often.
+    pub fn stat_shown(&self, path: &Path, follow: bool) -> Held<Bounded<FileFacts>> {
+        self.stat_in(self.place_held(path, SHOWN_LOCAL_LASTS), path, follow)
+    }
+
+    fn stat_in(&self, place: Place, path: &Path, follow: bool) -> Held<Bounded<FileFacts>> {
         if in_place(&place) {
             return Held::Known(self.0.prober.stat_at(path, follow, &LOCAL));
         }

@@ -181,6 +181,10 @@ fn present_target(save_path: &Path) -> Option<PathBuf> {
 /// Whether the save at `save_path` sits on storage where EmuWiz's file-use
 /// check is not trusted. False when that cannot be determined.
 pub fn on_unwatchable_storage(save_path: &Path) -> bool {
+    #[cfg(test)]
+    if PRETEND_UNWATCHABLE.with(std::cell::Cell::get) {
+        return true;
+    }
     present_target(save_path).is_some_and(|target| card_storage_unprotectable(&target))
 }
 
@@ -224,11 +228,6 @@ pub fn unwatchable_given(
             cannot_copy: why_not_copyable(save_path),
         })
 }
-
-/// Shown on a disabled "Create snapshot" on such storage: a backup must not
-/// copy a save while something may be writing it, and EmuWiz cannot check
-/// that here. Points to the copy, which checks itself by reading twice.
-pub const CANNOT_BACK_UP_HERE: &str = "EmuWiz can't make a backup of saves in this folder. It's on a network or special drive where EmuWiz can't make sure that nothing else is writing the save while it copies. Use \"Copy this save to this computer\" instead: it checks the copy against the original.";
 
 /// The largest save copied. Battery saves are KiB and memory cards a few MiB;
 /// this bounds a mistake (a disc image chosen by accident).
@@ -303,6 +302,14 @@ impl std::fmt::Display for CopyStopped {
 
 #[cfg(test)]
 thread_local! {
+    /// Tests: this thread's saves count as on a drive EmuWiz cannot watch,
+    /// whatever drive the test's folder is really on.
+    pub(crate) static PRETEND_UNWATCHABLE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Tests: runs after the copy is written and checked, before the original
     /// is read the second time.
     static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
@@ -316,7 +323,7 @@ fn hex(bytes: &[u8]) -> String {
 /// Reads the regular file at `path` without following a link, bounded.
 /// Returns its content and its identity (device, inode, size, mtime).
 /// Which file was read, as (device, inode, size, mtime seconds, mtime ns).
-type FileIdentity = (u64, u64, u64, i64, i64);
+pub type FileIdentity = (u64, u64, u64, i64, i64);
 
 fn read_original(path: &Path) -> Result<(Vec<u8>, FileIdentity), CopyStopped> {
     let mut file = fs::OpenOptions::new()
@@ -356,6 +363,96 @@ fn read_original(path: &Path) -> Result<(Vec<u8>, FileIdentity), CopyStopped> {
         metadata.mtime_nsec(),
     );
     Ok((bytes, identity))
+}
+
+/// One file of a save as EmuWiz read it: where it is within the save, which
+/// file it is (device, inode), its size and modification time, and a SHA-256
+/// of what was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub relative: PathBuf,
+    pub identity: FileIdentity,
+    pub sha256: String,
+}
+
+/// A whole save (one file or a folder of them), file by file in name order.
+/// Two readings are equal only if the same files are there, none added or
+/// missing, each the same file with the same size, time and content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveFingerprint(pub Vec<FileFingerprint>);
+
+impl SaveFingerprint {
+    /// The SHA-256 read for `relative`, if the save has that file.
+    pub fn sha256_of(&self, relative: &Path) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|file| file.relative == relative)
+            .map(|file| file.sha256.as_str())
+    }
+}
+
+/// Reads the whole save at `path` without following links and without
+/// changing it. A save on a drive EmuWiz cannot watch is read this way twice
+/// (by the working copy and by a snapshot made while EmuWiz could not tell
+/// whether the game was open): anything different between the two readings
+/// means the save was being changed, and nothing is kept.
+pub fn fingerprint_save(path: &Path) -> Result<SaveFingerprint, String> {
+    let files = crate::save_snapshots::collect_files(path).map_err(|error| error.to_string())?;
+    let total = files
+        .iter()
+        .map(|(_, metadata)| metadata.len())
+        .sum::<u64>();
+    if total > crate::save_snapshots::MAX_SNAPSHOT_BYTES {
+        return Err("the save is too large".into());
+    }
+    let single = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    let mut read = Vec::with_capacity(files.len());
+    for (relative, _) in files {
+        let file_path = if single {
+            path.to_path_buf()
+        } else {
+            path.join(&relative)
+        };
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+            .open(&file_path)
+            .map_err(|error| format!("{} could not be read ({error})", file_path.display()))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("{} could not be read ({error})", file_path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("{} is not a file", file_path.display()));
+        }
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let count = file
+                .read(&mut buffer)
+                .map_err(|error| format!("{} could not be read ({error})", file_path.display()))?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+            size = size.saturating_add(count as u64);
+            if size > crate::save_snapshots::MAX_SNAPSHOT_BYTES {
+                return Err("the save is too large".into());
+            }
+        }
+        read.push(FileFingerprint {
+            relative,
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                size,
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+            ),
+            sha256: hex(&digest.finalize()),
+        });
+    }
+    Ok(SaveFingerprint(read))
 }
 
 /// The destination must be a real folder (not a link) on a drive whose
@@ -445,9 +542,14 @@ pub fn copy_save_to_this_computer(
             hook();
         }
     });
-    // The original once more: the same file, unchanged, the same content.
-    let (again, after) = read_original(original).map_err(|_| CopyStopped::OriginalChanged)?;
-    if after != before || hex(&Sha256::digest(&again)) != sha256 {
+    // The original once more, read the same way a snapshot made without a
+    // closure check reads it: the same file, unchanged, the same content.
+    let first = SaveFingerprint(vec![FileFingerprint {
+        relative: PathBuf::from(&file_name),
+        identity: before,
+        sha256: sha256.clone(),
+    }]);
+    if fingerprint_save(original).as_ref() != Ok(&first) {
         return Err(CopyStopped::OriginalChanged);
     }
 

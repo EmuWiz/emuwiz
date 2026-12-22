@@ -226,6 +226,9 @@ pub(super) struct NativeWorkflows {
     dat_verification_seen: u64,
     /// The explicit CUE disc re-check running for one game, if any.
     disc_recheck_job: Option<(PathBuf, std::sync::mpsc::Receiver<String>)>,
+    status_ui: crate::workflow_status_view::StatusUi,
+    /// Open Details at the next drawing of the catalogue page.
+    open_dat_details: bool,
     /// The last re-check's result, for the game it was run on.
     disc_recheck_message: Option<(PathBuf, String)>,
     /// The platform the Check My Games page was last aimed at from a route.
@@ -867,6 +870,8 @@ impl NativeWorkflows {
             dat_identity_reload: false,
             dat_verification_seen: 0,
             disc_recheck_job: None,
+            status_ui: Default::default(),
+            open_dat_details: false,
             disc_recheck_message: None,
             platform_check_applied: None,
             cheat_job: None,
@@ -3607,6 +3612,90 @@ impl NativeWorkflows {
         });
     }
 
+    /// The one status, on the catalogue page and in Activity. Returns what
+    /// is not done here: a step of identification, or a page to open.
+    pub(super) fn show_workflow_status(
+        &mut self,
+        ui: &mut egui::Ui,
+        identification: crate::workflow_status_view::Identification,
+        details: bool,
+    ) -> Option<crate::workflow_status_view::Ask> {
+        use crate::workflow_status_view::Ask;
+        use archivefs_core::dat::workflow_status::Step;
+        // Without a settings folder the page below says so.
+        self.app.ensure_dat_sources_page_loaded().ok()?;
+        let page = self.app.sources_ui.dat_sources_page.as_mut()?;
+        let status = page.workflow_status(identification);
+        let ui_state = &mut self.status_ui;
+        let ask = if details {
+            crate::workflow_status_view::show_details(ui, &status, ui_state)
+        } else {
+            let ask = crate::workflow_status_view::show(ui, &status, ui_state);
+            let (said, removed) = (page.status_said(), page.just_removed());
+            ask.or(crate::workflow_status_view::show_way_back(
+                ui,
+                said,
+                removed,
+                page.pack_just_used(),
+            ))
+        }?;
+        match &ask {
+            Ask::Cancel => {
+                page.apply(crate::dat_sources_page::DatSourcesPageAction::CancelJob);
+                None
+            }
+            Ask::Step(step) => {
+                let done = page.take_status_step(step);
+                if matches!(step, Step::ChooseSystems | Step::ShowUnused) {
+                    let list = &mut self.app.sources_ui.dat_sources_ui;
+                    list.local_source_query.clear();
+                    list.local_source_status =
+                        crate::dat_sources_page::LocalDatStatusFilter::Unassigned;
+                    list.show_unassigned_local_dat_sources = true;
+                    self.open_dat_details = true;
+                }
+                // Reading again also counts the library again.
+                (!done || *step == Step::ReadAgain).then_some(ask)
+            }
+            Ask::FindCatalogue(name) => {
+                let list = &mut self.app.sources_ui.dat_sources_ui;
+                list.local_source_query = name.clone();
+                list.local_source_status = crate::dat_sources_page::LocalDatStatusFilter::All;
+                list.show_all_local_dat_sources = true;
+                self.open_dat_details = true;
+                Some(ask)
+            }
+            Ask::Pause => Some(ask),
+            Ask::FileChosen { id, path } => {
+                page.use_file(id.clone(), path.clone());
+                None
+            }
+            Ask::FolderChosen { gone, chosen } => {
+                page.use_folder(gone.clone(), chosen.clone());
+                None
+            }
+            Ask::UndoPack => {
+                page.apply(crate::dat_sources_page::DatSourcesPageAction::UndoTosecPackUpdate);
+                None
+            }
+            Ask::UndoRemoval(batch) => {
+                page.undo_removal(batch);
+                None
+            }
+        }
+    }
+
+    /// The catalogue page, for History's Undo of removed entries.
+    pub(super) fn dat_page(&mut self) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {
+        self.app.ensure_dat_sources_page_loaded().ok()?;
+        self.app.sources_ui.dat_sources_page.as_mut()
+    }
+
+    /// Whether a button of the status led into the details.
+    pub(super) fn take_open_dat_details(&mut self) -> bool {
+        std::mem::take(&mut self.open_dat_details)
+    }
+
     pub(super) fn show_dat_sources(
         &mut self,
         ui: &mut egui::Ui,
@@ -3626,8 +3715,6 @@ impl NativeWorkflows {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
-        // The main catalogue controls come first; the file inventory and the
-        // import pointer follow them.
         let inventory = if picker.loading {
             "Reading the saved catalogue inventory…".to_owned()
         } else if let Some(error) = &picker.error {
@@ -7976,6 +8063,13 @@ pub(super) fn observe_dat_activity_state(
         }
         if let Some(active) = job.and_then(|id| activity.jobs.get_mut(&id)) {
             active.item = Some(state.detail);
+            // One entry covers the steps of an import; only some can stop.
+            active.cancel_policy = if state.cancel.is_some() {
+                super::activity::CancelPolicy::SafeNow
+            } else {
+                super::activity::CancelPolicy::NotCancellable
+            };
+            active.cancel = state.cancel;
         }
     } else if let Some(id) = job.take() {
         activity.finish(
