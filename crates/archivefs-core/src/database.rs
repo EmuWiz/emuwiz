@@ -82,6 +82,8 @@ mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
 mod installed_games;
+mod unfinished_backups;
+pub use unfinished_backups::remove_unfinished_library_backups;
 mod library_platforms;
 pub mod library_titles;
 mod newer_schema;
@@ -2702,7 +2704,10 @@ pub struct VerifiedLibraryBackup {
 ///
 /// It is not an upgrade backup: it has its own name, so it is never counted
 /// against or confused with those, and it is restored like any other backup
-/// (Database Recovery / `database-restore`). EmuWiz never deletes it.
+/// (Database Recovery / `database-restore`). EmuWiz never deletes it. While
+/// it is being made it lives under a temporary `.unfinished-copy` name, renamed only
+/// once checked; [`remove_unfinished_library_backups`] clears such a copy a
+/// closed EmuWiz left behind.
 pub fn create_verified_library_backup(
     path: impl AsRef<Path>,
     purpose: &str,
@@ -2763,33 +2768,46 @@ pub fn create_verified_library_backup_unless_stopped(
         .ok_or_else(|| ArchiveFsError::Database("the library database has no file name".into()))?
         .to_string_lossy()
         .into_owned();
-    // Claim a name that is not in use; never overwrite anything.
-    let mut backup_path = None;
+    // Claim a name that is not in use; never overwrite anything. The copy is
+    // written under a temporary name beside its final one and given the final
+    // name only after it has been checked and its checksum taken, so a copy
+    // EmuWiz was closed during is never taken for a finished backup. The
+    // claim holds a lock while the copy is made: a later start removes only
+    // a temporary copy nobody holds (see `unfinished_backups`).
+    let mut claimed = None;
     for sequence in 0..100u32 {
         let suffix = if sequence == 0 {
             String::new()
         } else {
             format!(".{sequence}")
         };
-        let candidate = parent.join(format!("{name}.{purpose}-{created_unix}.backup{suffix}"));
+        let final_path = parent.join(format!("{name}.{purpose}-{created_unix}.backup{suffix}"));
+        if fs::symlink_metadata(&final_path).is_ok() {
+            continue;
+        }
+        let partial = parent.join(unfinished_backups::unfinished_name(
+            &format!("{name}.{purpose}-{created_unix}"),
+            &suffix,
+        ));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&candidate)
+            .open(&partial)
         {
-            Ok(_) => {
-                backup_path = Some(candidate);
+            Ok(claim) => {
+                claimed = Some((final_path, partial, claim));
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(ArchiveFsError::io(candidate, error)),
+            Err(error) => return Err(ArchiveFsError::io(partial, error)),
         }
     }
-    let backup_path = backup_path.ok_or_else(|| {
+    let (final_path, backup_path, claim) = claimed.ok_or_else(|| {
         ArchiveFsError::Database("could not find a free backup name. Nothing was changed.".into())
     })?;
+    unfinished_backups::hold_in_progress(&claim);
     let give_up = |message: String| {
         let _ = fs::remove_file(&backup_path);
         ArchiveFsError::Database(message)
@@ -2824,18 +2842,25 @@ pub fn create_verified_library_backup_unless_stopped(
     fs::File::open(&backup_path)
         .and_then(|file| file.sync_all())
         .map_err(|error| give_up(format!("could not flush the backup to disk: {error}")))?;
+    // Checked and checksummed: only now does it get its final name.
+    unfinished_backups::publish_without_replacing(&backup_path, &final_path).map_err(|error| {
+        give_up(format!(
+            "could not put the finished backup in place: {error}. Nothing else was changed."
+        ))
+    })?;
+    drop(claim);
     if let Ok(directory) = fs::File::open(parent) {
         let _ = directory.sync_all();
     }
     // The player's confirmed disc orders live beside the database, so a copy
     // travels with its backup. The database backup is complete without it.
     if let Err(reason) =
-        crate::media_set::player_confirmed::back_up_confirmations(path, &backup_path)
+        crate::media_set::player_confirmed::back_up_confirmations(path, &final_path)
     {
-        log::warn!("library backup {}: {reason}", backup_path.display());
+        log::warn!("library backup {}: {reason}", final_path.display());
     }
     Ok(VerifiedLibraryBackup {
-        backup_path,
+        backup_path: final_path,
         sha256,
         size_bytes,
         schema,
