@@ -420,10 +420,7 @@ impl Pcsx2BiosSelection {
                 tidy(&v.path)
             ),
             Pcsx2BiosVerificationOutcome::Verified(v) => {
-                format!(
-                    "It is there and matches the catalogue ({}).",
-                    v.path.display()
-                )
+                format!("It is there and matches the catalogue ({}).", tidy(&v.path))
             }
             Pcsx2BiosVerificationOutcome::Unknown { path } => format!(
                 "The file {} is there but is not in the catalogue, so it is not verified.",
