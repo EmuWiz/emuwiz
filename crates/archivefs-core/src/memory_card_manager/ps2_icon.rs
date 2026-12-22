@@ -249,4 +249,46 @@ mod tests {
         assert!(render("x", &tiny_icon()[..100]).is_none());
         assert_eq!(icon_file_name(b"nope"), None);
     }
+
+    /// An `icon.sys` naming `icon_name` as its icon file.
+    fn icon_sys(icon_name: &str) -> Vec<u8> {
+        let mut sys = vec![0u8; 0x104 + 64];
+        sys[..4].copy_from_slice(b"PS2D");
+        sys[0x104..0x104 + icon_name.len()].copy_from_slice(icon_name.as_bytes());
+        sys
+    }
+
+    #[test]
+    fn a_folder_card_shows_the_pictures_of_its_saves_and_passes_over_bad_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let card = dir.path().join("Mcd001");
+        let make = |name: &str, icon_name: &str, icon: Option<&[u8]>| {
+            let save = card.join(name);
+            std::fs::create_dir_all(&save).unwrap();
+            std::fs::write(save.join("icon.sys"), icon_sys(icon_name)).unwrap();
+            if let Some(icon) = icon {
+                std::fs::write(save.join(icon_name), icon).unwrap();
+            }
+        };
+        make("BESLES-00000", "list.ico", Some(&tiny_icon()));
+        make("BESLES-11111", "list.ico", Some(b"not an icon"));
+        make("BESLES-22222", "list.ico", None);
+        // An icon file that is a link to somewhere else is not followed.
+        make("BESLES-33333", "list.ico", None);
+        std::os::unix::fs::symlink(
+            card.join("BESLES-00000/list.ico"),
+            card.join("BESLES-33333/list.ico"),
+        )
+        .unwrap();
+        let icons = crate::memory_card_manager::read_icons(
+            &card,
+            crate::memory_card_manager::CardFormat::Pcsx2Folder,
+        )
+        .unwrap();
+        assert_eq!(icons.len(), 1, "{icons:?}");
+        assert_eq!(icons[0].save_name, "BESLES-00000");
+        assert_eq!(icons[0].frames[0].len(), SIDE * SIDE * 4);
+        // Nothing was written into the card folder.
+        assert!(!card.join("BESLES-00000/_written").exists());
+    }
 }
