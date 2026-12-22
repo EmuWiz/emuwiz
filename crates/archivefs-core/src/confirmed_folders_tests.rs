@@ -637,3 +637,44 @@ fn the_preview_and_the_confirmation_use_one_rule_for_games_that_already_have_a_s
     assert_eq!(lib.current(guess), pair(C64, CONFIRMED_FOLDER_SOURCE));
     assert_eq!(lib.current(other), pair(C64, CONFIRMED_FOLDER_SOURCE));
 }
+
+#[test]
+fn confirming_a_parent_never_overwrites_a_subfolder_confirmed_separately_either_way_round() {
+    use crate::database::CONFIRMED_FOLDER_SOURCE;
+    let outer_name = "Commodore";
+    for subfolder_first in [true, false] {
+        let mut lib = Lib::new();
+        let parent_game = lib.game(&format!("{outer_name}/Game.tap"), None);
+        let sub_game = lib.game(&format!("{outer_name}/C128/Disk.prg"), None);
+        let outer = lib.root.join(outer_name);
+        let inner = outer.join("C128");
+        let steps = [(inner.clone(), C128), (outer.clone(), C64)];
+        let order: Vec<_> = if subfolder_first {
+            steps.to_vec()
+        } else {
+            steps.iter().rev().cloned().collect()
+        };
+        for (folder, system) in &order {
+            confirm(
+                &mut lib.db,
+                &lib.store,
+                &[(folder.clone(), (*system).into())],
+            )
+            .unwrap();
+        }
+        // The nearest confirmed folder wins, whichever was confirmed last.
+        assert_eq!(
+            lib.current(sub_game),
+            pair(C128, CONFIRMED_FOLDER_SOURCE),
+            "subfolder_first={subfolder_first}"
+        );
+        assert_eq!(lib.current(parent_game), pair(C64, CONFIRMED_FOLDER_SOURCE));
+        // Undoing the parent leaves the subfolder's own choice alone.
+        undo(&mut lib.db, &lib.store, &[outer.clone()]).unwrap();
+        assert_eq!(lib.current(sub_game), pair(C128, CONFIRMED_FOLDER_SOURCE));
+        assert_eq!(lib.current(parent_game), None);
+        // Undoing the subfolder then takes its game back.
+        undo(&mut lib.db, &lib.store, &[inner]).unwrap();
+        assert_eq!(lib.current(sub_game), None);
+    }
+}
