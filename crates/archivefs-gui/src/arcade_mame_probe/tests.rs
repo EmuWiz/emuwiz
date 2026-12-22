@@ -303,19 +303,24 @@ fn a_changed_set_drops_its_answer_tells_the_card_and_is_checked_again() {
     let before = answers_dropped();
     std::fs::write(&zip, b"an exchanged set, longer").unwrap();
     std::thread::sleep(REVALIDATE_EVERY + Duration::from_millis(100));
-    // The window thread gets the held answer and a worker finds it out of date.
+    // The window thread is given the held answer, a worker finds it out of
+    // date and drops it (the count is shared with other tests, so it only
+    // proves it moved), and the next looks ask MAME again by themselves.
     let deadline = Instant::now() + Duration::from_secs(20);
-    while answers_dropped() == before {
-        let _ = lookup_with(&exe, &zip, &[], &[]);
+    let second = loop {
+        if let Some(Lookup::Done(probe)) = lookup_with(&exe, &zip, &[], &[])
+            && !Arc::ptr_eq(&first, &probe)
+        {
+            break probe;
+        }
         assert!(
             Instant::now() < deadline,
-            "the changed set was never noticed"
+            "the changed set never led to a new check"
         );
         std::thread::sleep(Duration::from_millis(20));
-    }
-    // The card's next look asks MAME again and gets a new answer.
-    let second = settle(&exe, &zip, &[]);
-    assert!(!Arc::ptr_eq(&first, &second), "no new check was made");
+    };
+    assert!(answers_dropped() > before, "the drop was not counted");
+    drop(second);
 }
 
 #[test]
