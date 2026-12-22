@@ -1969,7 +1969,7 @@ fn a_leftover_kept_folder_is_copied_and_named_at_the_next_launch() {
     assert!(is_kept_folder_note(&notes[0]));
     assert!(!notes[0].contains("restarts"));
     // Nothing left for the next launch to find.
-    let again = recover_kept_folders(&[env.roots.approved_root.clone()], &data);
+    let again = recover_kept_folders(std::slice::from_ref(&env.roots.approved_root), &data);
     assert_eq!(again, KeptRecovery::default());
 }
 
@@ -1995,7 +1995,7 @@ fn an_interrupted_copy_is_redone_and_never_shown_as_finished() {
     let busy = durable.join(format!(".staging-busy-system-{}-1", std::process::id()));
     fs::create_dir_all(&busy).unwrap();
 
-    let found = recover_kept_folders(&[approved.clone()], &data);
+    let found = recover_kept_folders(std::slice::from_ref(&approved), &data);
 
     assert!(!half.exists());
     assert_eq!(
