@@ -1429,7 +1429,7 @@ fn sources_page_scan_status_text_is_unchanged_by_the_last_scan_summary_fix() {
     assert!(feedback.succeeded);
     assert_eq!(
         feedback.message,
-        "Scan complete: 0 source(s) scanned, 0 archive(s) found, 0 missing."
+        "Scan complete: 0 game(s) found in 0 folder(s), 0 missing."
     );
 }
 

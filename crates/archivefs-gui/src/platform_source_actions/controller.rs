@@ -1106,11 +1106,17 @@ pub(crate) fn source_action_success_message(outcome: &SourceActionOutcome) -> St
             let succeeded = summary.counts.source_folders_scanned;
             let failed = summary.folder_errors.len();
             if failed == 0 {
+                let left_out = summary.counts.skipped_unsupported_extension
+                    + summary.counts.skipped_ambiguous_platform;
                 let mut message = format!(
-                    "Scan complete: {succeeded} source(s) scanned, {} archive(s) found, {} \
-                     missing.",
+                    "Scan complete: {} game(s) found in {succeeded} folder(s), {} missing.",
                     summary.counts.archives_seen, summary.counts.archives_missing
                 );
+                if left_out > 0 {
+                    message.push_str(&format!(
+                        " {left_out} file(s) left out (not a game, or no clear system)."
+                    ));
+                }
                 for line in crate::status_wording::scummvm_scan_lines(&summary.scummvm) {
                     message.push(' ');
                     message.push_str(&line);
