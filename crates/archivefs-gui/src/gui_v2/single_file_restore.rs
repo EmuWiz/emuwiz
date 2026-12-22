@@ -442,6 +442,7 @@ pub(super) fn played_since_receipt(
     list_single_file_restore_receipts(receipt_root, backup_root)
         .into_iter()
         .find(|receipt| receipt.target_binding.target_path == path)
+        .inspect(|receipt| archivefs_core::save_snapshots::settle_undo_from_save(receipt, &hash))
         .filter(|receipt| {
             receipt.rollback_eligible
                 && !archivefs_core::save_snapshots::single_file_restore_undo_finished(receipt)

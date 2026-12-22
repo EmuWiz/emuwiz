@@ -1474,6 +1474,7 @@ fn undo_single_file_restore_inner(
             return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));
         }
     }
+    mark_undo_not_finished(receipt)?;
     mark_undone(receipt)?;
     if receipt.target_was_missing {
         if !live_is_what_was_kept() {
@@ -1606,29 +1607,63 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-fn undo_finished_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
-    receipt.receipt_path.with_extension("undo-finished")
+/// Written before an Undo starts (before `.undone`) and removed only once it
+/// has put the earlier save back and checked it; also written when a restore
+/// writes a receipt that an earlier Undo marked `.undone`. So `.undone`
+/// without it is a finished Undo, which is also how every record an older
+/// EmuWiz left (`.undone` alone, after its Undo) is read; `.undone` with it
+/// is an Undo that did not finish, or a restore made again since.
+fn undo_not_finished_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
+    receipt.receipt_path.with_extension("undo-not-finished")
 }
 
-/// Recorded only after an Undo put the earlier save back and it was checked:
-/// unlike the `.undone` marker (written before the save is touched), this one
-/// tells a finished Undo from one that failed. Best effort: the Undo has
-/// already happened, so failing to record it is not reported as a failure.
-fn mark_undo_finished(receipt: &SaveRestoreReceipt) {
-    let marker = undo_finished_marker(receipt);
-    if fs::File::create(&marker)
+fn mark_undo_not_finished(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
+    let marker = undo_not_finished_marker(receipt);
+    fs::File::create(&marker)
         .and_then(|file| file.sync_all())
-        .is_ok()
+        .map_err(|error| SaveRestoreError::Io {
+            path: marker.clone(),
+            detail: format!("could not record the Undo: {error}"),
+        })?;
+    if let Some(parent) = marker.parent() {
+        sync_parent(parent).map_err(|error| SaveRestoreError::Io {
+            path: parent.to_path_buf(),
+            detail: error,
+        })?;
+    }
+    Ok(())
+}
+
+/// After an Undo put the earlier save back and it was checked. Best effort:
+/// the Undo has already happened, so failing to record it is not reported
+/// as a failure (the restore is then offered again only through the
+/// explained played-since step, which keeps a verified copy first).
+fn mark_undo_finished(receipt: &SaveRestoreReceipt) {
+    let marker = undo_not_finished_marker(receipt);
+    if fs::remove_file(&marker).is_ok()
         && let Some(parent) = marker.parent()
     {
         let _ = sync_parent(parent);
     }
 }
 
+/// Settles an Undo that put the earlier save back but could not record it
+/// (a crash between the rename and the record, a record that could not be
+/// written): when the save is seen holding exactly the bytes from before the
+/// restore, that Undo is recorded as finished. Changes nothing otherwise.
+pub fn settle_undo_from_save(receipt: &SaveRestoreReceipt, live_sha256: &str) {
+    if single_file_restore_undone(receipt)
+        && receipt.pre_restore_target_sha256.as_deref() == Some(live_sha256)
+    {
+        mark_undo_finished(receipt);
+    }
+}
+
 /// Whether an Undo of this restore really finished (the earlier save was put
-/// back and verified). A later restore that writes this receipt again clears it.
+/// back and verified), including an Undo an older EmuWiz finished.
 pub fn single_file_restore_undo_finished(receipt: &SaveRestoreReceipt) -> bool {
-    fs::symlink_metadata(undo_finished_marker(receipt)).is_ok_and(|metadata| metadata.is_file())
+    single_file_restore_undone(receipt)
+        && fs::symlink_metadata(undo_not_finished_marker(receipt)).is_err()
 }
 
 fn mark_undone(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
@@ -1805,24 +1840,27 @@ fn copy_and_verify(
             path: destination.to_path_buf(),
             detail: error.to_string(),
         })?;
+    // Test only: a disk filling part way, through the same clean-up below.
     #[cfg(test)]
-    if COPY_FAILS_MIDWAY.with(|fail| fail.replace(false)) {
+    let fails_midway = COPY_FAILS_MIDWAY.with(|fail| fail.replace(false));
+    #[cfg(not(test))]
+    let fails_midway = false;
+    let result = if fails_midway {
         use std::io::Write;
         let _ = output.write_all(b"partial");
-        drop(output);
-        let _ = fs::remove_file(destination);
-        return Err(SaveRestoreError::Io {
+        Err(SaveRestoreError::Io {
             path: destination.to_path_buf(),
             detail: std::io::Error::from_raw_os_error(28).to_string(),
-        });
-    }
-    let result = copy_into(
-        &mut input,
-        &mut output,
-        source,
-        destination,
-        expected_sha256,
-    );
+        })
+    } else {
+        copy_into(
+            &mut input,
+            &mut output,
+            source,
+            destination,
+            expected_sha256,
+        )
+    };
     if result.is_err() {
         drop(output);
         let _ = fs::remove_file(destination);
@@ -1980,17 +2018,10 @@ fn rollback_after_failed_restore(
 }
 
 fn persist_receipt(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {
-    // A restore writing this receipt (again) is not undone, whatever an
+    // A restore writing this receipt again is not undone, whatever an
     // earlier Undo of the same record finished.
-    match fs::remove_file(undo_finished_marker(receipt)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(SaveRestoreError::Io {
-                path: undo_finished_marker(receipt),
-                detail: error.to_string(),
-            });
-        }
+    if single_file_restore_undone(receipt) {
+        mark_undo_not_finished(receipt)?;
     }
     let bytes = serde_json::to_vec_pretty(receipt).map_err(|error| SaveRestoreError::Io {
         path: receipt.receipt_path.clone(),

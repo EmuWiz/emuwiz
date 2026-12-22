@@ -714,3 +714,67 @@ fn the_same_restore_again_after_an_undo_is_offered() {
     let offered = offered_after_play(&w).expect("the later restore is offered");
     assert_eq!(offered.transaction_id, again.transaction_id);
 }
+
+/// A restore an older EmuWiz undid (it left `.undone` alone, after its Undo
+/// finished), played since: never offered again after the upgrade.
+#[test]
+fn a_restore_an_older_version_undid_is_not_offered_after_more_play() {
+    let w = world();
+    let receipt = applied(&w);
+    // The record as dev.10.3 and dev.10.4 leave it after their Undo.
+    fs::write(&w.target.location.path, b"later progress").unwrap();
+    fs::write(receipt.receipt_path.with_extension("undone"), b"").unwrap();
+    assert!(
+        !receipt
+            .receipt_path
+            .with_extension("undo-not-finished")
+            .exists()
+    );
+    fs::write(&w.target.location.path, b"played on").unwrap();
+    assert!(offered_after_play(&w).is_none());
+}
+
+/// A finished Undo leaves exactly the record an older EmuWiz leaves, so an
+/// older version reading it behaves as it does today.
+#[test]
+fn a_finished_undo_leaves_the_record_older_versions_know() {
+    let w = world();
+    let receipt = applied(&w);
+    undone(&w, &receipt).unwrap();
+    assert!(receipt.receipt_path.with_extension("undone").is_file());
+    assert!(
+        !receipt
+            .receipt_path
+            .with_extension("undo-not-finished")
+            .exists()
+    );
+}
+
+/// An Undo that put the earlier save back but could not record it is
+/// settled the next time the page sees the save holding those bytes, and is
+/// then not offered after more play.
+#[test]
+fn an_unrecorded_finished_undo_is_settled_from_the_save() {
+    let w = world();
+    let receipt = applied(&w);
+    // As a crash after the rename leaves it: both records, earlier bytes back.
+    fs::write(receipt.receipt_path.with_extension("undone"), b"").unwrap();
+    fs::write(
+        receipt.receipt_path.with_extension("undo-not-finished"),
+        b"",
+    )
+    .unwrap();
+    fs::write(&w.target.location.path, b"later progress").unwrap();
+    assert!(
+        offered_after_play(&w).is_none(),
+        "the save is the earlier one"
+    );
+    assert!(
+        !receipt
+            .receipt_path
+            .with_extension("undo-not-finished")
+            .exists()
+    );
+    fs::write(&w.target.location.path, b"played on").unwrap();
+    assert!(offered_after_play(&w).is_none());
+}
