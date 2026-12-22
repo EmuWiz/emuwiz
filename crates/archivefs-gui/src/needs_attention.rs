@@ -104,7 +104,7 @@ pub(crate) fn load_saved_snapshot() -> AttentionSnapshot {
     let mut saved = SAVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    saved.get_or_insert_with(SavedAttention::default).load(
+    saved.get_or_insert_default().load(
         archivefs_core::default_database_path().ok().as_deref(),
         &archivefs_core::operation::AttentionReceiptPaths {
             rename: archivefs_core::dat::rename_apply::default_rename_transaction_dir().ok(),
