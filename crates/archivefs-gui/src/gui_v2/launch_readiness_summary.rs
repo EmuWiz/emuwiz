@@ -2373,6 +2373,7 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
                 fix,
                 pending: true,
                 more_findings,
+                held_actions: Vec::new(),
             }
         }
         status => {
