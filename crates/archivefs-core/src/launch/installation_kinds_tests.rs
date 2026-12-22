@@ -170,11 +170,13 @@ fn machine() -> Machine {
         melonds: MelonDsProfileDiscoveryRoots {
             home: home.clone(),
             xdg_config_home: home.join(".config"),
+            xdg_data_home: user_data.clone(),
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: Vec::new(),
             known_version_outputs: BTreeMap::new(),
             appimage_directory: None,
+            path_override: Some(vec![bin.clone(), home.join(".local/bin")]),
         },
         dolphin: crate::patch_manager::DolphinLocalDiscoveryRoots {
             home: home.clone(),

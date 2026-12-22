@@ -598,6 +598,7 @@ pub(crate) fn app_with_cheats_mods_context() -> ArchiveFsApp {
         adf_trainer: Default::default(),
         selected_profile_id: Some("native-user".to_string()),
         selected_pcsx2_profile_id: None,
+        pcsx2_play_copy: Default::default(),
         pcsx2_inventory_profile_id: None,
         pcsx2_inventory: CheatStepResource::NotLoaded,
         pcsx2_activation: CheatActivationReadiness::Unknown,

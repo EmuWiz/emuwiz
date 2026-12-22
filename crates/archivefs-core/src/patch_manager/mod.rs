@@ -1062,7 +1062,7 @@ pub use rpcs3_local::{
     Rpcs3PerGameConfig, Rpcs3Profile, Rpcs3ProfileBlocker, Rpcs3ProfileBlockerKind,
     Rpcs3ProfileDiscovery, Rpcs3ProfileDiscoveryRoots, Rpcs3ProfileScope, Rpcs3SaveTrophyInventory,
     Rpcs3Settings, Rpcs3UpdateInfo, discover_rpcs3_profiles, inspect_rpcs3_game,
-    parse_rpcs3_version, resolve_rpcs3_native_launch_binding,
+    parse_rpcs3_version, resolve_rpcs3_each_copy, resolve_rpcs3_native_launch_binding,
 };
 pub use rpcs3_ordinary_mod::{
     RPCS3_ORDINARY_MOD_MAX_FILES, RPCS3_ORDINARY_MOD_MAX_SFO_BYTES,

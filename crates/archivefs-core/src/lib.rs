@@ -1,6 +1,12 @@
 #[cfg(test)]
 crate::install_test_environment!();
 
+// The test-support feature (test-environment isolation and test seams) is
+// enabled only from `[dev-dependencies]`, which never apply to a release
+// build: a shipped program must never contain it.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("the test-support feature must never be enabled in a release build");
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt;

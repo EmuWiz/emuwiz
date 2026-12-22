@@ -317,6 +317,13 @@ enum LocalPcsx2InstallStage {
         profile: Pcsx2Profile,
         preview: Box<Pcsx2InstallPreview>,
     },
+    /// "Confirm install" was pressed: a worker asks which PCSX2 Play uses
+    /// and writes only into that copy.
+    Applying {
+        source_path: PathBuf,
+        destination_root: PathBuf,
+        receiver: Receiver<LocalPcsx2ApplyOutcome>,
+    },
     Applied {
         destination_root: PathBuf,
         journal_path: Option<PathBuf>,
@@ -332,6 +339,80 @@ enum LocalPcsx2InstallStage {
     Error {
         message: String,
     },
+}
+
+/// What the local `.pnach` apply worker reports back.
+enum LocalPcsx2ApplyOutcome {
+    /// Nothing was written: the copy picked here is not the PCSX2 Play
+    /// uses, or Play has no one copy. The sentence says which.
+    Refused(String),
+    /// Nothing was written: the plan could not be built.
+    Failed(String),
+    /// The shared engine ran; its result says how it went.
+    Finished(Box<SharedApplyResult>),
+}
+
+/// The local `.pnach` apply, run on a worker: right before writing, Play's
+/// own answer (`find`) must be the copy the preview was made for, so the
+/// file can never land in another copy while reporting success.
+fn apply_local_pcsx2_into_play_copy(
+    profile: &Pcsx2Profile,
+    preview: &Pcsx2InstallPreview,
+    find: Option<crate::cheats_mods::Pcsx2CheatPlayCopy>,
+    history_root: PathBuf,
+    backup_root: PathBuf,
+) -> LocalPcsx2ApplyOutcome {
+    if let Some(find) = find
+        && let Err(refusal) = crate::emulator_setup::play_copy::writes_into_play_copy(
+            "PCSX2",
+            &profile.configuration_path,
+            &find(),
+        )
+    {
+        return LocalPcsx2ApplyOutcome::Refused(refusal);
+    }
+    let replacement_required = preview
+        .report
+        .entries
+        .iter()
+        .any(|entry| entry.proposed_action == PreviewProposedAction::Replace);
+    let plan = match build_shared_transaction_plan(
+        &preview.report,
+        &profile.profile_id,
+        "pcsx2-local-file",
+        &preview.staged.staging_root,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return LocalPcsx2ApplyOutcome::Failed(error.detail),
+    };
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let result = execute_shared_apply(
+        &plan,
+        &SharedApplyOptions {
+            dry_run: false,
+            confirmation: Some(SharedApplyConfirmation {
+                plan_id: plan.plan_id.clone(),
+                general_approved: true,
+                replacement_approved: replacement_required,
+            }),
+            operation_id: generate_shared_operation_id(),
+            timestamp_unix_seconds: timestamp,
+            current_context: plan.context.clone(),
+            history_root,
+            backup_root,
+        },
+    );
+    if result.journal.status == SharedApplyStatus::Success {
+        // The engine leaves PCSX2 staging for its caller; no migration
+        // follows a local import, so the spent job directory goes now.
+        if let Ok(root) = result.journal.approved_source_root.to_path_buf() {
+            archivefs_core::patch_manager::retire_completed_staging_job(&root);
+        }
+    }
+    LocalPcsx2ApplyOutcome::Finished(Box::new(result))
 }
 
 /// The currently selected game's already-resolved Dolphin candidate
@@ -838,6 +919,7 @@ impl UserCheatImportPageState {
         let page_was_left = self.last_shown_pass.is_some_and(|last| pass > last + 1);
         self.last_shown_pass = Some(pass);
         self.advance_local_install_confirm(page_was_left, context);
+        self.poll_local_pcsx2_apply(context);
         self.sync_onframe_target(local_dolphin_install_context.map(|context| {
             (
                 context.profile_id.clone(),
@@ -1711,7 +1793,10 @@ impl UserCheatImportPageState {
         }
     }
 
-    fn confirm_local_pcsx2_apply(&mut self) {
+    /// "Confirm install": hands the write to a worker that first asks
+    /// which PCSX2 Play uses (the same hook as PCSX2 catalogue cheats), so
+    /// the window never waits on the filesystem.
+    fn confirm_local_pcsx2_apply(&mut self, context: &egui::Context) {
         let LocalPcsx2InstallStage::Preview {
             source_path,
             profile,
@@ -1749,54 +1834,67 @@ impl UserCheatImportPageState {
                 return;
             }
         };
-        let replacement_required = preview
-            .report
-            .entries
-            .iter()
-            .any(|entry| entry.proposed_action == PreviewProposedAction::Replace);
-        let plan = match build_shared_transaction_plan(
-            &preview.report,
-            &profile.profile_id,
-            "pcsx2-local-file",
-            &preview.staged.staging_root,
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.local_pcsx2_install = LocalPcsx2InstallStage::Error {
-                    message: error.detail,
-                };
-                return;
-            }
-        };
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
+        // Asked here (tests set it per thread), called on the worker.
+        let find = crate::cheats_mods::pcsx2_cheat_play_copy_finder();
         let destination_root = profile.configuration_path.clone();
-        let result = execute_shared_apply(
-            &plan,
-            &SharedApplyOptions {
-                dry_run: false,
-                confirmation: Some(SharedApplyConfirmation {
-                    plan_id: plan.plan_id.clone(),
-                    general_approved: true,
-                    replacement_approved: replacement_required,
-                }),
-                operation_id: generate_shared_operation_id(),
-                timestamp_unix_seconds: timestamp,
-                current_context: plan.context.clone(),
+        let (sender, receiver) = mpsc::channel();
+        self.local_pcsx2_install = LocalPcsx2InstallStage::Applying {
+            source_path,
+            destination_root,
+            receiver,
+        };
+        let context = context.clone();
+        thread::spawn(move || {
+            let outcome = apply_local_pcsx2_into_play_copy(
+                &profile,
+                &preview,
+                find,
                 history_root,
                 backup_root,
-            },
-        );
-        if result.journal.status == SharedApplyStatus::Success {
-            // The engine leaves PCSX2 staging for its caller; no migration
-            // follows a local import, so the spent job directory goes now.
-            if let Ok(root) = result.journal.approved_source_root.to_path_buf() {
-                archivefs_core::patch_manager::retire_completed_staging_job(&root);
+            );
+            let _ = sender.send(outcome);
+            context.request_repaint();
+        });
+    }
+
+    /// Takes the local `.pnach` apply worker's answer once it has one.
+    fn poll_local_pcsx2_apply(&mut self, context: &egui::Context) {
+        let LocalPcsx2InstallStage::Applying { receiver, .. } = &self.local_pcsx2_install else {
+            return;
+        };
+        let outcome = match receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => {
+                context.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => LocalPcsx2ApplyOutcome::Failed(
+                "The install stopped unexpectedly, so it may not have finished. Check History & Logs before installing again."
+                    .to_string(),
+            ),
+        };
+        let LocalPcsx2InstallStage::Applying {
+            source_path,
+            destination_root,
+            ..
+        } = std::mem::take(&mut self.local_pcsx2_install)
+        else {
+            return;
+        };
+        match outcome {
+            LocalPcsx2ApplyOutcome::Refused(message) => {
+                self.local_pcsx2_install = LocalPcsx2InstallStage::Blocked {
+                    source_path,
+                    message,
+                };
+            }
+            LocalPcsx2ApplyOutcome::Failed(message) => {
+                self.local_pcsx2_install = LocalPcsx2InstallStage::Error { message };
+            }
+            LocalPcsx2ApplyOutcome::Finished(result) => {
+                self.record_local_pcsx2_apply(destination_root, *result);
             }
         }
-        self.record_local_pcsx2_apply(destination_root, result);
     }
 
     fn record_local_pcsx2_apply(&mut self, destination_root: PathBuf, result: SharedApplyResult) {
@@ -1995,7 +2093,8 @@ impl UserCheatImportPageState {
                         profile,
                         preview,
                     };
-                    self.confirm_local_pcsx2_apply();
+                    let context = ui.ctx().clone();
+                    self.confirm_local_pcsx2_apply(&context);
                 } else if cancelled {
                     self.local_pcsx2_install = LocalPcsx2InstallStage::Idle;
                 } else {
@@ -2005,6 +2104,25 @@ impl UserCheatImportPageState {
                         preview,
                     };
                 }
+            }
+            LocalPcsx2InstallStage::Applying {
+                source_path,
+                destination_root,
+                receiver,
+            } => {
+                ui.add_space(theme_gap());
+                widgets::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking which PCSX2 Play uses, then installing…");
+                    });
+                    ui.label(format!("Source file: {}", source_path.display()));
+                });
+                self.local_pcsx2_install = LocalPcsx2InstallStage::Applying {
+                    source_path,
+                    destination_root,
+                    receiver,
+                };
             }
             LocalPcsx2InstallStage::Applied {
                 destination_root,
@@ -4203,5 +4321,198 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].0.contains("0 files") && lines[0].0.contains("0 cheats"));
         assert!(lines.iter().all(|(_, attention)| !attention));
+    }
+
+    /// Two PCSX2 copies (a native and a Flatpak settings folder) and a
+    /// local `.pnach` imported for the profile picked on the Cheats page.
+    /// Confirm writes on a worker that first asks which PCSX2 Play uses:
+    /// it refuses, writing nothing, while Play uses the other copy or has
+    /// no one copy (none chosen, saved choices unreadable); once the picked
+    /// copy is Play's, the file lands there and the other is untouched.
+    /// (Before, the picked profile was written whatever Play used.)
+    #[test]
+    fn a_local_pnach_goes_only_into_the_pcsx2_play_uses() {
+        use crate::cheats_mods::{Pcsx2CheatPlayCopy, set_pcsx2_cheat_play_copy_for_test};
+        use crate::emulator_setup::play_copy::{PlayCopy, SameCopy};
+        use archivefs_core::launch::installation::LaunchInstallation;
+        use archivefs_core::patch_manager::{
+            Pcsx2IdentityState, Pcsx2InstallationType, Pcsx2PatchCategory, Pcsx2PatchDirectory,
+            Pcsx2PatchDirectoryState,
+        };
+        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_writes_isolated();
+        let root = tempfile::tempdir().unwrap();
+        let native = root.path().join("native/PCSX2");
+        let flatpak = root.path().join("flatpak/net.pcsx2.PCSX2/config/PCSX2");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(flatpak.join("cheats")).unwrap();
+        std::fs::create_dir_all(root.path().join("games")).unwrap();
+        let game = root.path().join("games/game.iso");
+        std::fs::write(&game, b"immutable game image fixture").unwrap();
+        let local_file = root.path().join("downloads/SLUS-20312_A1B2C3D4.pnach");
+        std::fs::create_dir_all(local_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &local_file,
+            "gametitle=Fixture Game\ncomment=Infinite Health\npatch=1,EE,20123456,word,00000064\n",
+        )
+        .unwrap();
+        let identity = Pcsx2GameIdentity {
+            archive_path: game.clone(),
+            title: "Fixture Game".to_string(),
+            region: Some("NTSC-U".to_string()),
+            serial: Some("SLUS-20312".to_string()),
+            executable_crc: Some("A1B2C3D4".to_string()),
+            state: Pcsx2IdentityState::Verified,
+            evidence: vec!["exact fixture bytes".to_string()],
+            plain_failure_reason: None,
+        };
+        let profile_at =
+            |folder: &std::path::Path, id: &str, kind: Pcsx2InstallationType| -> Pcsx2Profile {
+                let mut profile = crate::tests::pcsx2_profile_fixture();
+                profile.profile_id = id.to_string();
+                profile.installation_type = kind;
+                profile.configuration_path = folder.to_path_buf();
+                let cheats = folder.join("cheats");
+                profile.patch_directories = vec![Pcsx2PatchDirectory {
+                    state: if cheats.is_dir() {
+                        Pcsx2PatchDirectoryState::Available
+                    } else {
+                        Pcsx2PatchDirectoryState::Missing
+                    },
+                    path: cheats,
+                    category: Pcsx2PatchCategory::Cheats,
+                    warning: None,
+                    identity: None,
+                }];
+                profile
+            };
+        let picked = profile_at(&native, "pcsx2-native-test", Pcsx2InstallationType::Native);
+        let other = profile_at(
+            &flatpak,
+            "pcsx2-flatpak-test",
+            Pcsx2InstallationType::FlatpakUser,
+        );
+        let play_uses =
+            |profile: &Pcsx2Profile, launch: LaunchInstallation| -> Pcsx2CheatPlayCopy {
+                let profile = profile.clone();
+                std::sync::Arc::new(move || {
+                    PlayCopy::Exact(
+                        profile.clone(),
+                        SameCopy {
+                            folder: profile.configuration_path.clone(),
+                            program: profile.configuration_path.join("pcsx2-qt"),
+                            launch: launch.clone(),
+                            data: None,
+                        },
+                    )
+                })
+            };
+        let destination = native.join("cheats/SLUS-20312_A1B2C3D4.pnach");
+        let ctx = egui::Context::default();
+        // Previews the picked copy, presses Confirm with Play answering
+        // `find`, and waits for the worker's answer.
+        let confirm_with = |find: Pcsx2CheatPlayCopy| -> UserCheatImportPageState {
+            let mut page = UserCheatImportPageState::default();
+            page.start_local_pcsx2_install(local_file.clone(), &identity, picked.clone());
+            assert!(
+                matches!(
+                    page.local_pcsx2_install,
+                    LocalPcsx2InstallStage::Preview { .. }
+                ),
+                "the picked copy previews"
+            );
+            page.local_pcsx2_current_target =
+                Some((picked.profile_id.clone(), picked.configuration_path.clone()));
+            set_pcsx2_cheat_play_copy_for_test(Some(find));
+            page.confirm_local_pcsx2_apply(&ctx);
+            set_pcsx2_cheat_play_copy_for_test(None);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while matches!(
+                page.local_pcsx2_install,
+                LocalPcsx2InstallStage::Applying { .. }
+            ) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the apply worker never answered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                page.poll_local_pcsx2_apply(&ctx);
+            }
+            page
+        };
+        let refusal = |page: &UserCheatImportPageState| -> String {
+            match &page.local_pcsx2_install {
+                LocalPcsx2InstallStage::Blocked { message, .. } => message.clone(),
+                _ => panic!("nothing may be written while Play uses another copy"),
+            }
+        };
+        let nothing_written = || {
+            assert!(!destination.exists());
+            assert!(
+                !native.join("cheats").exists()
+                    || std::fs::read_dir(native.join("cheats"))
+                        .unwrap()
+                        .next()
+                        .is_none()
+            );
+            assert!(
+                std::fs::read_dir(flatpak.join("cheats"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        };
+
+        // Play uses the Flatpak, not the copy picked here.
+        let elsewhere = confirm_with(play_uses(
+            &other,
+            LaunchInstallation::Flatpak {
+                app_id: "net.pcsx2.PCSX2".into(),
+            },
+        ));
+        let message = refusal(&elsewhere);
+        assert!(
+            message.contains(&flatpak.display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("nothing was changed"), "{message}");
+        nothing_written();
+
+        // Play has no one copy: none chosen, or the saved choices unreadable.
+        for undecided in [
+            PlayCopy::<Pcsx2Profile>::ChooseOne { copies: 2 },
+            PlayCopy::<Pcsx2Profile>::ChoicesUnreadable {
+                kept_copy: root.path().join("choices.toml.unreadable"),
+            },
+        ] {
+            let expected = undecided.sentence("PCSX2").unwrap();
+            let find: Pcsx2CheatPlayCopy = std::sync::Arc::new(move || undecided.clone());
+            let page = confirm_with(find);
+            assert_eq!(refusal(&page), expected);
+            nothing_written();
+        }
+
+        // The picked copy is Play's: the file lands only there.
+        let page = confirm_with(play_uses(&picked, LaunchInstallation::Native));
+        assert!(
+            matches!(
+                page.local_pcsx2_install,
+                LocalPcsx2InstallStage::Applied { .. }
+            ),
+            "the copy Play uses is written"
+        );
+        assert!(destination.is_file());
+        assert!(
+            std::fs::read_to_string(&destination)
+                .unwrap()
+                .contains("patch=1,EE,20123456,word,00000064")
+        );
+        assert!(
+            std::fs::read_dir(flatpak.join("cheats"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(local_file.is_file(), "the source file is never moved");
     }
 }

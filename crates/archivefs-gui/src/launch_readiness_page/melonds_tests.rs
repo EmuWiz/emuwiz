@@ -34,11 +34,13 @@ impl Lab {
         let roots = MelonDsProfileDiscoveryRoots {
             home: dir.path().to_path_buf(),
             xdg_config_home: dir.path().join("unused"),
+            xdg_data_home: dir.path().join(".local/share"),
             explicit_configuration_roots: vec![config_dir],
             portable_configuration_roots: vec![],
             explicit_executables: vec![exe.clone()],
             known_version_outputs: BTreeMap::new(),
             appimage_directory: None,
+            path_override: None,
         };
         Self {
             dir,

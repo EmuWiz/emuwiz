@@ -95,6 +95,9 @@ pub(crate) struct CheatWorkflowState {
     /// silently picked.
     pub(crate) selected_profile_id: Option<String>,
     pub(crate) selected_pcsx2_profile_id: Option<String>,
+    /// Which PCSX2 Play uses, found on a worker: the picker's default, and
+    /// when it is not one copy the picker is replaced by Emulator Setup.
+    pub(crate) pcsx2_play_copy: crate::emulator_setup::play_copy::PlayCopyLookup<()>,
     /// The PCSX2 profile identity bound to this archive's inventory.
     pub(crate) pcsx2_inventory_profile_id: Option<String>,
     pub(crate) pcsx2_inventory: CheatStepResource<Pcsx2PnachInventory>,

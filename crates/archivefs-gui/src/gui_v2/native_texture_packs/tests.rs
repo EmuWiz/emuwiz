@@ -23,6 +23,12 @@ fn fixture(
             warnings: vec![],
             complete: true,
         });
+    // Nor ask which PCSX2 Play uses.
+    workflows
+        .app
+        .dolphin_texture_mod
+        .pcsx2_texture_mod
+        .find_play_copy = Some(|| crate::emulator_setup::play_copy::PlayCopy::NotFound);
     workflows.app.emulator_readiness.dolphin_profiles =
         DolphinProfilesState::Ready(DolphinProfileDiscovery {
             profiles: vec![],
@@ -132,12 +138,23 @@ fn missing_or_mismatched_identity_asks_for_review_instead_of_guessing() {
 fn ps2_and_gamecube_without_a_profile_offer_no_install_controls() {
     let context = egui::Context::default();
     for (platform, expected) in [
-        (IdentityPlatform::PlayStation2, "No PCSX2 profile was found"),
+        (
+            IdentityPlatform::PlayStation2,
+            "No PCSX2 that Play can start was found",
+        ),
         (IdentityPlatform::GameCube, "No Dolphin profile was found"),
         (IdentityPlatform::Wii, "No Dolphin profile was found"),
     ] {
         let (mut workflows, game) = fixture(&context, Some(platform));
-        let (text, _) = run(&context, &mut workflows, Some(&game), vec![]);
+        // PCSX2's answer comes from a worker; wait for it.
+        let mut text = String::new();
+        for _ in 0..500 {
+            text = run(&context, &mut workflows, Some(&game), vec![]).0;
+            if text.contains(expected) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(text.contains(expected), "{text}");
         assert!(!text.contains("Choose pack"));
         assert!(!workflows.texture_busy());
