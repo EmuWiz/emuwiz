@@ -3998,6 +3998,43 @@ pub(crate) mod multidisc {
         assert!(blocker.detail.contains("unsafe"), "{}", blocker.detail);
     }
 
+    /// "Play once using …" is offered only where choosing that route once
+    /// really builds a launch request, the gate "Use once" uses: with the
+    /// RetroArch it would start, yes; with no RetroArch to start, no.
+    #[test]
+    fn play_once_needs_a_launch_request_the_route_can_really_build() {
+        let (plan, context, _, _) = fixture(&["m3u"], None);
+        let mut other = plan.candidates[0].clone();
+        other.content = resolved_content("/library/Unrelated.bin");
+        let plan = plan_with(vec![other]);
+        assert!(typed(&plan, &context).is_some());
+        let input = |retroarch: Option<RetroArchLaunchContext>| LaunchReadinessInput::Plan {
+            plan: plan.clone(),
+            retroarch,
+            retroarch_scanned: true,
+            standalone_scans_complete: true,
+            dolphin: None,
+            pcsx2: None,
+            duckstation: None,
+            ppsspp: None,
+            rpcs3: None,
+            xemu: None,
+            xenia: None,
+            melonds: None,
+            cemu: None,
+            flycast: None,
+            xroar: None,
+            azahar: None,
+            vita3k: None,
+            vice: None,
+            amiga_whdload: None,
+            #[cfg(target_os = "linux")]
+            shadps4: None,
+        };
+        assert!(launchable_once(&input(Some(context)), &plan.candidates[0]));
+        assert!(!launchable_once(&input(None), &plan.candidates[0]));
+    }
+
     #[test]
     fn games_outside_any_set_are_unchanged() {
         let (plan, context, _, _) = fixture(&["m3u"], None);
@@ -4797,4 +4834,93 @@ fn sega_pico_controls_note_describes_picodrive_only_when_picodrive_is_selected()
     // Not a Pico plan: no note.
     no_pd.platform_id = Some("MegaDrive".into());
     assert_eq!(sega_pico_controls_note(&no_pd), None);
+}
+
+/// An emulator that can't start this game says why on its Launch card
+/// ("Can't be chosen for this game" and its own reason), through the card
+/// the page really draws, and offers no choice.
+#[test]
+fn an_emulator_that_cannot_start_the_game_says_why_on_its_launch_card() {
+    const REASON: &str = "The copy of DuckStation you chose can't be found.";
+    let mut blocked = ready_candidate();
+    blocked.readiness = LaunchReadiness::Blocked;
+    blocked.preference = CandidatePreference::Undetermined;
+    blocked.blockers = vec![LaunchBlocker::new(
+        LaunchBlockerKind::ProfileIneligible,
+        REASON,
+    )];
+    blocked.target = LaunchTarget::Standalone {
+        adapter_id: "duckstation",
+        profile_id: "duckstation:chosen-copy-unusable".into(),
+        profile_path: None,
+    };
+    let plan = plan_with(vec![blocked]);
+    assert!(!archivefs_core::launch::launch_choice::is_choosable(
+        &plan,
+        &plan.candidates[0]
+    ));
+    let mut retroarch_state = RetroArchLaunchState::default();
+    let mut dolphin_state = DolphinLaunchState::default();
+    let mut pcsx2_state = Pcsx2LaunchState::default();
+    let mut standalone_state = StandaloneLaunchState::default();
+    let mut whdload_state = AmigaWHDLoadLaunchState::default();
+    let choices = launch_choice::LaunchChoiceState::default();
+    let mut choice_action = None;
+    let input = LaunchReadinessInput::Plan {
+        plan: plan.clone(),
+        retroarch: None,
+        retroarch_scanned: true,
+        standalone_scans_complete: true,
+        dolphin: None,
+        pcsx2: None,
+        duckstation: None,
+        ppsspp: None,
+        rpcs3: None,
+        xemu: None,
+        xenia: None,
+        melonds: None,
+        cemu: None,
+        flycast: None,
+        xroar: None,
+        azahar: None,
+        vita3k: None,
+        vice: None,
+        amiga_whdload: None,
+        #[cfg(target_os = "linux")]
+        shadps4: None,
+    };
+    let ctx = egui::Context::default();
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            show_candidate(
+                ui,
+                &input,
+                &plan,
+                &plan.candidates[0],
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &mut retroarch_state,
+                &mut dolphin_state,
+                &mut pcsx2_state,
+                &mut standalone_state,
+                None,
+                &mut whdload_state,
+                &choices,
+                &mut choice_action,
+            );
+        });
+    });
+    assert!(rendered_text_contains(&output, launch_choice::CANT_CHOOSE));
+    assert!(rendered_text_contains(
+        &output,
+        &format!("Can't start this game: {REASON}")
+    ));
+    assert!(choice_action.is_none());
 }

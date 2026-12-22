@@ -298,6 +298,7 @@ fn job36_details_entry_remains_visible_in_a_compact_selected_game_card() {
         fix: Some(readiness::ReadinessAction::SetUpEmulator),
         pending: false,
         more_findings: 0,
+        held_actions: Vec::new(),
     };
     let output = context.run(
         egui::RawInput {

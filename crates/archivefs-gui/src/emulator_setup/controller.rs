@@ -334,6 +334,15 @@ impl ArchiveFsApp {
                 emulator,
                 path,
             )) => {
+                // Browse chooses that program, as "Use this installation"
+                // does: the shared choice every page and Play read, and the
+                // program setting.
+                if let Some(choice_id) = program_choice_id(emulator) {
+                    crate::emulator_install_choice::set(
+                        choice_id,
+                        Some(crate::emulator_install_choice::Choice::Path { path: path.clone() }),
+                    );
+                }
                 self.emulator_readiness.choose_program(emulator, Some(path));
                 #[cfg(target_os = "linux")]
                 if emulator == crate::emulator_setup_overrides::OverridableEmulator::ShadPs4 {
@@ -353,6 +362,12 @@ impl ArchiveFsApp {
                 self.start_doctor_scan(context.clone());
             }
             Some(emulator_setup_page::EmulatorSetupAction::ResetExecutableOverride(emulator)) => {
+                // Clear also forgets the saved choice (only the choices file;
+                // nothing is uninstalled). A choices file that can't be read
+                // is left alone: Emulator Setup already says so.
+                if let Some(choice_id) = program_choice_id(emulator) {
+                    let _ = crate::emulator_install_choice::forget(choice_id);
+                }
                 self.emulator_readiness.choose_program(emulator, None);
                 #[cfg(target_os = "linux")]
                 if emulator == crate::emulator_setup_overrides::OverridableEmulator::ShadPs4 {
@@ -2274,6 +2289,18 @@ pub(crate) fn managed_redump_bios_evidence(
 /// Returns an empty vec whenever no such validated install exists, so
 /// feeding it into `ProfileDiscoveryRoots` is a no-op on any machine that
 /// does not have one - launch readiness there is byte-for-byte unchanged.
+/// The id the shared installation choice is saved under for an emulator
+/// whose program setting Browse and Clear change (the saved file keys it in
+/// lower case, as its adapter id). xemu is left out: its choice handling is
+/// on hold, so Browse and Clear change only its program setting, as before.
+fn program_choice_id(
+    emulator: crate::emulator_setup_overrides::OverridableEmulator,
+) -> Option<&'static str> {
+    (emulator != crate::emulator_setup_overrides::OverridableEmulator::Xemu
+        && emulator.supports_executable_override())
+    .then_some(emulator.adapter_id())
+}
+
 pub(crate) fn managed_appimage_explicit_executables(
     installations: &[LinuxEmulatorInstallationEvidence],
     emulator: &str,
