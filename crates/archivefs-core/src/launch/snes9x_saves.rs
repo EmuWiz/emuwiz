@@ -1018,6 +1018,13 @@ fn use_beside_item_with(
             observer,
         ) {
             SaveQuiescenceRequirement::ConfirmedClosed => Ok(()),
+            SaveQuiescenceRequirement::Unknown => {
+                Err(crate::save_storage_guard::closure_unknown_words(
+                    &target,
+                    "Snes9x is running, or EmuWiz could not confirm it is closed, so nothing \
+                      was copied in. Close Snes9x and try again.",
+                ))
+            }
             _ => Err(
                 "Snes9x is running, or EmuWiz could not confirm it is closed, so nothing \
                       was copied in. Close Snes9x and try again."

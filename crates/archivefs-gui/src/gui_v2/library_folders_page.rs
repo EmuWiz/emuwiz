@@ -302,7 +302,7 @@ impl App {
                 }
             });
             ui.label(match &folder.last_scan_at {
-                Some(when) => format!("Last scanned {when}"),
+                Some(when) => format!("Last scanned {}", friendly_time(when)),
                 None => "Never scanned".to_string(),
             });
             let can = !busy && matches!(folder.reach, FolderReach::Available);
@@ -332,6 +332,17 @@ impl App {
             Some(Some(path)) => self.start_library_folders(FolderAction::Rescan(vec![path])),
             None => {}
         }
+    }
+}
+
+/// A saved time (`2026-12-22T04:57:07Z`) as a person reads it, without the
+/// machine's `T` and `Z`. Anything in another shape is shown as it is.
+fn friendly_time(saved: &str) -> String {
+    match saved.split_once('T') {
+        Some((date, time)) if date.len() == 10 && time.len() >= 5 => {
+            format!("{date} {} (UTC)", &time[..5])
+        }
+        _ => saved.to_string(),
     }
 }
 
@@ -379,5 +390,19 @@ mod tests {
         );
         let none = rescan_each(&folders, &mut |_| Err("not connected".into()));
         assert_eq!(none.unwrap_err(), "not connected");
+    }
+}
+
+#[cfg(test)]
+mod friendly_time_tests {
+    use super::friendly_time;
+
+    #[test]
+    fn a_saved_time_reads_like_a_time_and_odd_text_is_left_alone() {
+        assert_eq!(
+            friendly_time("2026-12-22T04:57:07Z"),
+            "2026-12-22 04:57 (UTC)"
+        );
+        assert_eq!(friendly_time("yesterday"), "yesterday");
     }
 }
