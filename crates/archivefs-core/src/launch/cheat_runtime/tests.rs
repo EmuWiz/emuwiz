@@ -1568,3 +1568,343 @@ fn a_source_replaced_by_a_fifo_before_handoff_is_refused_without_blocking() {
     assert_eq!(session.receipt().handoff, HandoffOutcome::NotReached);
     assert_eq!(session.receipt().cleanup, CleanupOutcome::Completed);
 }
+
+// Scratch system folder: what the game stores there is kept, never deleted.
+
+/// A plan with the RetroArch scratch system folder, optionally holding one
+/// file EmuWiz placed there itself.
+fn build_with_system(env: &Env, id: &str, placed: Option<&[u8]>) -> (Built, PathBuf) {
+    let root = env.root_for(id);
+    let system = root.join("retroarch").join("profile").join("system");
+    let mut parts = parts_for(env, id);
+    parts.directories = vec![
+        root.join("retroarch"),
+        root.join("retroarch").join("profile"),
+        system.clone(),
+    ];
+    if let Some(bytes) = placed {
+        parts.files.push(RuntimeFile::new(
+            system.join("emuwiz-placed.dat"),
+            bytes.to_vec(),
+            RuntimeFileKind::Config,
+        ));
+    }
+    let built = Built {
+        config: root.join("c.cfg"),
+        cheat: root.join("none"),
+        plan: CheatRuntimePlan::new(parts).unwrap(),
+    };
+    (built, system)
+}
+
+fn kept_path(env: &Env, id: &str) -> PathBuf {
+    env.roots
+        .approved_root
+        .join(format!("{KEPT_FOLDER_PREFIX}{}-system", workspace_name(id)))
+}
+
+fn kept_notes(receipt: &CheatRuntimeReceipt) -> Vec<String> {
+    receipt
+        .notes
+        .iter()
+        .filter(|n| n.starts_with(KEPT_FOLDER_NOTE_START))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_file_the_game_stores_in_the_scratch_system_folder_survives_a_normal_end() {
+    let env = Env::new("keep-normal");
+    let (built, system) = build_with_system(&env, "kn", None);
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    fs::create_dir(system.join("core")).unwrap();
+    fs::write(system.join("core").join("memcard.srm"), b"progress").unwrap();
+    fake.exit_with(true);
+    let receipt = session.poll().clone();
+
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed);
+    assert!(
+        !env.root_for("kn").exists(),
+        "the rest of the workspace goes"
+    );
+    let kept = kept_path(&env, "kn");
+    assert_eq!(
+        fs::read(kept.join("core").join("memcard.srm")).unwrap(),
+        b"progress"
+    );
+    // Said once, in plain words, with the path.
+    // With no data folder set it stays in the temporary area, and says so.
+    assert_eq!(
+        kept_notes(&receipt),
+        vec![format!(
+            "This game stored files in a temporary folder. EmuWiz kept them here: {}. \
+             That folder is emptied when the computer restarts; copy them somewhere safe.",
+            kept.display()
+        )]
+    );
+    // Asking again neither repeats the note nor touches the kept folder.
+    session.cleanup_now();
+    assert_eq!(kept_notes(session.receipt()).len(), 1);
+    assert!(kept.join("core").join("memcard.srm").exists());
+    // A later stale scan never lists or removes it.
+    let scan = scan_cheat_runtime_workspaces(&env.roots, now_unix() + 7200, 0);
+    assert!(scan.iter().all(|e| e.path != kept));
+    assert!(cleanup_stale_workspace(&env.roots, &kept, now_unix() + 7200, 0).is_err());
+    assert!(kept.join("core").join("memcard.srm").exists());
+}
+
+#[test]
+fn a_file_in_the_scratch_system_folder_survives_an_early_end_and_a_failed_start() {
+    // Early end: the emulator stopped and clean-up is asked for at once.
+    let env = Env::new("keep-early");
+    let (built, system) = build_with_system(&env, "ke", None);
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    fs::write(system.join("settings.bin"), b"mine").unwrap();
+    fake.exit_with(false);
+    assert_eq!(session.cleanup_now(), CleanupOutcome::Completed);
+    assert_eq!(
+        fs::read(kept_path(&env, "ke").join("settings.bin")).unwrap(),
+        b"mine"
+    );
+    assert_eq!(kept_notes(session.receipt()).len(), 1);
+    assert!(!env.root_for("ke").exists());
+
+    // Failure: the start fails after something was written there.
+    let (built, system) = build_with_system(&env, "kf", None);
+    let session: CheatRuntimeSession<Fake> = execute_cheat_runtime(
+        &built.plan,
+        &binding(),
+        &env.roots,
+        Vec::<OsString>::new(),
+        |c: Args, _| c,
+        |_| {
+            fs::write(system.join("half.sav"), b"partial").unwrap();
+            Err("exec failed".to_string())
+        },
+    );
+    assert_eq!(session.receipt().cleanup, CleanupOutcome::Completed);
+    assert_eq!(
+        fs::read(kept_path(&env, "kf").join("half.sav")).unwrap(),
+        b"partial"
+    );
+    assert_eq!(kept_notes(session.receipt()).len(), 1);
+    assert!(!env.root_for("kf").exists());
+}
+
+#[test]
+fn a_file_in_the_scratch_system_folder_survives_the_stale_clean_up_at_a_later_start() {
+    let env = Env::new("keep-stale");
+    let (built, system) = build_with_system(&env, "ks", None);
+    let (workspace, _) =
+        CheatRuntimeWorkspace::materialise(&built.plan, &binding(), &env.roots).unwrap();
+    fs::write(system.join("game.srm"), b"saved").unwrap();
+    let dead = dead_pid();
+    let mut marker = workspace.marker().clone();
+    marker.created_unix = now_unix().saturating_sub(3600);
+    marker.owner_pid = dead;
+    marker.owner_start_ticks = None;
+    marker.emulator_pid = Some(dead);
+    update_marker(workspace.root(), &marker).unwrap();
+    let root = workspace.root().to_path_buf();
+    drop(workspace);
+
+    let kept = cleanup_stale_workspace(&env.roots, &root, now_unix(), DEFAULT_STALE_GRACE_SECS)
+        .unwrap()
+        .expect("the game's folder is kept");
+    assert_eq!(kept, kept_path(&env, "ks"));
+    assert!(kept_folder_note(&kept).contains(&kept.display().to_string()));
+    assert!(!root.exists());
+    assert_eq!(fs::read(kept.join("game.srm")).unwrap(), b"saved");
+    // The next start's scan and clean-up leave it alone.
+    let scan = scan_cheat_runtime_workspaces(&env.roots, now_unix(), 0);
+    assert!(scan.iter().all(|e| e.path != kept));
+    assert!(cleanup_stale_workspace(&env.roots, &kept, now_unix(), 0).is_err());
+    assert_eq!(fs::read(kept.join("game.srm")).unwrap(), b"saved");
+}
+
+#[test]
+fn an_untouched_scratch_system_folder_is_removed_as_before() {
+    let env = Env::new("keep-none");
+    // Empty (an empty sub-folder does not count).
+    let (built, system) = build_with_system(&env, "ka", None);
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    fs::create_dir(system.join("empty")).unwrap();
+    fake.exit_with(true);
+    let receipt = session.poll().clone();
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed);
+    assert!(!env.root_for("ka").exists());
+    assert!(!kept_path(&env, "ka").exists());
+    assert!(kept_notes(&receipt).is_empty());
+
+    // Only EmuWiz's own file, unchanged.
+    let (built, system) = build_with_system(&env, "kb", Some(b"emuwiz data"));
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    assert_eq!(
+        fs::read(system.join("emuwiz-placed.dat")).unwrap(),
+        b"emuwiz data"
+    );
+    fake.exit_with(true);
+    let receipt = session.poll().clone();
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed);
+    assert!(!env.root_for("kb").exists());
+    assert!(!kept_path(&env, "kb").exists());
+    assert!(kept_notes(&receipt).is_empty());
+    // Nothing else was left under the approved root.
+    assert_eq!(
+        fs::read_dir(&env.roots.approved_root).unwrap().count(),
+        0,
+        "no folder is left behind for an ordinary game"
+    );
+}
+
+#[test]
+fn a_file_emuwiz_placed_that_the_core_changed_is_kept() {
+    let env = Env::new("keep-changed");
+    let (built, system) = build_with_system(&env, "kc", Some(b"emuwiz data"));
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    fs::write(system.join("emuwiz-placed.dat"), b"emuwiz DATA").unwrap();
+    fake.exit_with(true);
+    let receipt = session.poll().clone();
+    assert_eq!(receipt.cleanup, CleanupOutcome::Completed);
+    let kept = kept_path(&env, "kc");
+    assert_eq!(
+        fs::read(kept.join("emuwiz-placed.dat")).unwrap(),
+        b"emuwiz DATA"
+    );
+    assert_eq!(kept_notes(&receipt).len(), 1);
+}
+
+#[test]
+fn a_link_in_the_scratch_system_folder_is_kept_as_a_link_and_never_followed() {
+    let env = Env::new("keep-link");
+    let outside = env.user_file("outside.txt", b"user data");
+    let (built, system) = build_with_system(&env, "kl", None);
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    symlink(&outside, system.join("link")).unwrap();
+    fake.exit_with(true);
+    session.poll();
+    let kept = kept_path(&env, "kl");
+    assert!(
+        fs::symlink_metadata(kept.join("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"user data");
+}
+
+// Durable copy into the EmuWiz data folder.
+
+/// Polls until the background copy has reported, for at most ten seconds.
+fn finish(session: &mut CheatRuntimeSession<Fake>) -> CheatRuntimeReceipt {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !session.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the copy never reported"
+        );
+        session.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    session.receipt().clone()
+}
+
+fn restart_wording(path: &Path) -> String {
+    format!(
+        "This game stored files in a temporary folder. EmuWiz kept them here: {}. \
+         That folder is emptied when the computer restarts; copy them somewhere safe.",
+        path.display()
+    )
+}
+
+#[test]
+fn a_kept_folder_is_copied_to_the_data_folder_and_the_temporary_one_removed() {
+    let env = Env::new("durable-ok");
+    let data = env.base.join("data");
+    let (built, system) = build_with_system(&env, "dok", None);
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    session.keep_durably_in(data.clone());
+    fs::create_dir(system.join("core")).unwrap();
+    fs::write(system.join("core").join("game.srm"), b"progress").unwrap();
+    fs::write(system.join("top.cfg"), b"setting").unwrap();
+    fake.exit_with(true);
+    let receipt = finish(&mut session);
+
+    let durable = data.join(DURABLE_KEPT_DIR).join("dok-system");
+    assert_eq!(
+        fs::read(durable.join("core").join("game.srm")).unwrap(),
+        b"progress"
+    );
+    assert_eq!(fs::read(durable.join("top.cfg")).unwrap(), b"setting");
+    assert!(!kept_path(&env, "dok").exists(), "the temporary copy goes");
+    assert!(!env.root_for("dok").exists());
+    assert_eq!(kept_notes(&receipt), vec![kept_folder_note(&durable)]);
+    assert!(!kept_notes(&receipt)[0].contains("restarts"));
+    // No staging folder is left behind.
+    let names: Vec<_> = fs::read_dir(data.join(DURABLE_KEPT_DIR))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("dok-system")]);
+}
+
+#[test]
+fn a_failed_copy_leaves_the_temporary_folder_and_says_a_restart_empties_it() {
+    let env = Env::new("durable-fail");
+    let data = env.base.join("data");
+    let outside = env.user_file("outside.txt", b"user data");
+    let (built, system) = build_with_system(&env, "dfl", None);
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    session.keep_durably_in(data.clone());
+    fs::write(system.join("game.srm"), b"progress").unwrap();
+    // The verified copy refuses a link, so the copy cannot be whole.
+    symlink(&outside, system.join("link")).unwrap();
+    fake.exit_with(true);
+    let receipt = finish(&mut session);
+
+    let kept = kept_path(&env, "dfl");
+    assert_eq!(fs::read(kept.join("game.srm")).unwrap(), b"progress");
+    assert!(
+        fs::symlink_metadata(kept.join("link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(kept_notes(&receipt), vec![restart_wording(&kept)]);
+    assert!(!data.join(DURABLE_KEPT_DIR).join("dfl-system").exists());
+    // Nothing unfinished is left in the data folder.
+    assert_eq!(
+        fs::read_dir(data.join(DURABLE_KEPT_DIR)).unwrap().count(),
+        0
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"user data");
+}
+
+#[test]
+fn an_existing_destination_is_never_overwritten_and_the_temporary_folder_stays() {
+    let env = Env::new("durable-exists");
+    let data = env.base.join("data");
+    let existing = data.join(DURABLE_KEPT_DIR).join("dex-system");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("game.srm"), b"older").unwrap();
+    let (built, system) = build_with_system(&env, "dex", None);
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    session.keep_durably_in(data.clone());
+    fs::write(system.join("game.srm"), b"newer").unwrap();
+    fake.exit_with(true);
+    let receipt = finish(&mut session);
+
+    assert_eq!(fs::read(existing.join("game.srm")).unwrap(), b"older");
+    let kept = kept_path(&env, "dex");
+    assert_eq!(fs::read(kept.join("game.srm")).unwrap(), b"newer");
+    assert_eq!(kept_notes(&receipt), vec![restart_wording(&kept)]);
+}

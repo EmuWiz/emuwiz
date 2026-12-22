@@ -762,11 +762,20 @@ fn discover_executables_all(roots: &AmigaProfileDiscoveryRoots) -> Vec<AmigaExec
         .into_iter()
         .filter(|(_, path)| regular(path))
         .map(|(_kind, path)| AmigaExecutable {
-            installation_type: if roots
-                .explicit_executables
-                .iter()
-                .any(|(_, candidate)| candidate == &path)
-            {
+            // Only a program set by hand is `Explicit`; the chosen one keeps
+            // its location's type (see `emulator_install_choice::set_by_hand`),
+            // so a chosen FS-UAE still starts the ordinary FS-UAE settings.
+            installation_type: if roots.explicit_executables.iter().any(|(kind, candidate)| {
+                candidate == &path
+                    && crate::emulator_install_choice::set_by_hand(
+                        match kind {
+                            AmigaEmulatorKind::Amiberry => "Amiberry",
+                            AmigaEmulatorKind::FsUae => "FS-UAE",
+                        },
+                        &path,
+                        std::slice::from_ref(candidate),
+                    )
+            }) {
                 AmigaInstallationType::Explicit
             } else {
                 AmigaInstallationType::Native

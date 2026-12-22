@@ -194,11 +194,11 @@ pub struct Pcsx2ProfileDiscoveryRoots {
     pub portable_configuration_roots: Vec<PathBuf>,
     /// Exact, already-known native `pcsx2-qt` executable paths, reported as
     /// [`Pcsx2InstallationType::Native`] candidates alongside whatever a
-    /// `PATH` scan finds - never guessed or searched for. Always empty from
-    /// [`Self::from_environment`]; this exists so a caller that has already
-    /// confirmed an executable (or a test) can supply it deterministically
-    /// without this module ever having to search an arbitrary directory
-    /// tree.
+    /// `PATH` scan finds - never guessed or searched for. From
+    /// [`Self::from_environment`] it holds only the program chosen in
+    /// Emulator Setup; a caller that has already confirmed an executable (or
+    /// a test) can supply more deterministically without this module ever
+    /// having to search an arbitrary directory tree.
     pub explicit_executables: Vec<PathBuf>,
     /// Optional controlled PATH directories for deterministic callers and
     /// tests. `None` means use the process environment in production.
@@ -217,28 +217,22 @@ impl Pcsx2ProfileDiscoveryRoots {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/share"));
         let documents_home = home.join("Documents");
-        let appimage_directory = env::var_os("APPIMAGE")
-            .map(PathBuf::from)
-            .and_then(|appimage| appimage.parent().map(Path::to_path_buf));
         Ok(Self {
             home,
             xdg_config_home,
             xdg_data_home,
             documents_home,
             flatpak_system_root: PathBuf::from("/var/lib/flatpak"),
-            appimage_directory,
-            // The data root of a known portable AppImage is its own
-            // directory; only AppImages with a marker beside them qualify.
-            portable_configuration_roots: KnownInstallRoots::from_environment()
-                .map(|known| {
-                    discover_appimages(&KNOWN_PCSX2, &known)
-                        .into_iter()
-                        .filter(|found| found.portable_marker.is_some())
-                        .filter_map(|found| found.path.parent().map(Path::to_path_buf))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            explicit_executables: Vec::new(),
+            // No settings folder beside any AppImage (EmuWiz's own included):
+            // PCSX2 reads a portable marker only beside its own binary inside
+            // the image, so an AppImage uses `$XDG_CONFIG_HOME/PCSX2` (see
+            // `installation_known::PCSX2`).
+            appimage_directory: None,
+            portable_configuration_roots: Vec::new(),
+            // A program chosen in Emulator Setup outside the known places
+            // (Browse) is found too; it is typed by where it is, like every
+            // other program here, so it starts the ordinary PCSX2 settings.
+            explicit_executables: crate::emulator_install_choice::chosen_programs("PCSX2"),
             path_override: None,
         })
     }
@@ -744,16 +738,12 @@ fn discover_pcsx2_local_executables_all(
             let is_appimage = path
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"));
-            // An AppImage with a portable marker beside it keeps its data
-            // there; without one it uses the default data root like a
-            // native install.
-            let portable = is_appimage && portable_marker_beside(&KNOWN_PCSX2, &path).is_some();
+            // An AppImage uses the default data root like a native install,
+            // whatever marker sits beside it: PCSX2 reads a portable marker
+            // only beside its own binary inside the image (see
+            // `installation_known::PCSX2`).
             Pcsx2Executable {
-                installation_type: if portable {
-                    Pcsx2InstallationType::Portable
-                } else {
-                    Pcsx2InstallationType::Native
-                },
+                installation_type: Pcsx2InstallationType::Native,
                 launch: if is_appimage {
                     LaunchInstallation::AppImage {
                         extract_and_run: false,
@@ -1042,20 +1032,31 @@ fn resolve_flatpak_binding(
     })
 }
 
-/// `portable.ini` next to the executable forces PCSX2 into portable mode,
-/// which redirects directory resolution away from the profile just proven -
-/// the PCSX2 equivalent of Dolphin's `portable.txt` check.
+/// `portable.ini` or `portable.txt` next to a native executable forces
+/// PCSX2 into portable mode, which redirects directory resolution away from
+/// the profile just proven - the PCSX2 equivalent of Dolphin's `portable.txt`
+/// check. Not for an AppImage: PCSX2 reads the marker only beside its own
+/// binary inside the image, so one beside the `.AppImage` file changes
+/// nothing (see `installation_known::PCSX2`).
 fn portable_marker_conflict(executable: &Path) -> Option<Pcsx2LaunchBlocker> {
-    let marker = executable.parent()?.join("portable.ini");
-    is_regular_file_no_follow(&marker).then(|| {
-        launch_blocker(
-            Pcsx2LaunchBlockerKind::PortableMarkerConflict,
-            format!(
-                "{} exists next to the executable and would force portable mode",
-                marker.display()
-            ),
-        )
-    })
+    if executable
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"))
+    {
+        return None;
+    }
+    let folder = executable.parent()?;
+    let marker = ["portable.ini", "portable.txt"]
+        .into_iter()
+        .map(|name| folder.join(name))
+        .find(|marker| is_regular_file_no_follow(marker))?;
+    Some(launch_blocker(
+        Pcsx2LaunchBlockerKind::PortableMarkerConflict,
+        format!(
+            "{} exists next to the executable and would force portable mode",
+            marker.display()
+        ),
+    ))
 }
 
 /// Binds exactly one executable to `profile`, matching candidates only by
@@ -1145,6 +1146,42 @@ fn is_real_directory_no_follow(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// Whether `saved`, a profile id an earlier EmuWiz saved, named the folder
+/// of one of `programs` as a portable PCSX2 (`pcsx2-portable-<hash>`).
+/// Before dev.10.5 a PCSX2 AppImage with a marker beside it was typed
+/// portable with its settings there; it always used the ordinary settings
+/// folder, which is what it is typed now. A default saved for it then is
+/// still the same program, so the player never has to choose again. Only
+/// AppImages: a native pcsx2-qt with a marker is still portable.
+#[must_use]
+pub fn pcsx2_old_portable_id_names(saved: &str, programs: &[PathBuf]) -> bool {
+    saved.starts_with("pcsx2-portable-")
+        && programs
+            .iter()
+            .filter(|program| {
+                program
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("appimage"))
+            })
+            .filter_map(|program| program.parent())
+            .any(|folder| profile_id(Pcsx2InstallationType::Portable, folder) == saved)
+}
+
+/// The PCSX2 AppImages Play can start now: the one chosen in Emulator Setup
+/// and those found at the known places (as `from_environment` finds them).
+#[must_use]
+pub fn pcsx2_appimages_now() -> Vec<PathBuf> {
+    let mut programs = crate::emulator_install_choice::chosen_programs("PCSX2");
+    if let Ok(known) = KnownInstallRoots::from_environment() {
+        programs.extend(
+            discover_appimages(&KNOWN_PCSX2, &known)
+                .into_iter()
+                .map(|found| found.path),
+        );
+    }
+    programs
 }
 
 fn profile_id(kind: Pcsx2InstallationType, path: &Path) -> String {

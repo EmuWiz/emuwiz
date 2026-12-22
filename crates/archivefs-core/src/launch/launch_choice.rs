@@ -197,6 +197,73 @@ pub fn launch_option_id(target: &LaunchTarget) -> String {
     }
 }
 
+/// Whether the saved `option_id` names `target`. Besides the exact id, an
+/// id saved by an earlier EmuWiz for the same program still matches: a
+/// program chosen in Emulator Setup used to be typed "explicit", which is
+/// part of these emulators' profile ids, and is now typed by where it is
+/// (dev.10.5). The saved file is never rewritten, so an older EmuWiz can
+/// still read it after going back.
+/// - VICE and DeSmuME: `<emu>:explicit:<path>` matches `<emu>:native:<path>`
+///   (the same program).
+/// - RMG and Stella: `<emu>:<path>` matches `<emu>:native` only when
+///   `<path>` is the program chosen in Emulator Setup, the one program
+///   that profile can start.
+/// - PCSX2: `pcsx2-portable-<hash>` (dev.10.4 typed an AppImage with a
+///   marker beside it portable) matches the ordinary `pcsx2-native-…`
+///   profile only when `<hash>` is the folder of a PCSX2 AppImage Play can
+///   start now (chosen, or found at the known places).
+#[must_use]
+pub fn option_id_matches(target: &LaunchTarget, option_id: &str) -> bool {
+    let current = launch_option_id(target);
+    if current == option_id {
+        return true;
+    }
+    let LaunchTarget::Standalone {
+        adapter_id,
+        profile_id,
+        ..
+    } = target
+    else {
+        return false;
+    };
+    let Some(saved) = option_id.strip_prefix(&format!("standalone/{adapter_id}/")) else {
+        return false;
+    };
+    match *adapter_id {
+        "vice" | "desmume" => profile_id
+            .strip_prefix(&format!("{adapter_id}:native:"))
+            .is_some_and(|path| saved == format!("{adapter_id}:explicit:{path}")),
+        "rmg" | "stella" => {
+            let choice_id = if *adapter_id == "rmg" {
+                "RMG"
+            } else {
+                "Stella"
+            };
+            *profile_id == format!("{adapter_id}:native")
+                && saved
+                    .strip_prefix(&format!("{adapter_id}:"))
+                    .filter(|path| *path != "native" && *path != "explicit")
+                    .zip(crate::emulator_install_choice::chosen_program(choice_id))
+                    .is_some_and(|(path, chosen)| {
+                        crate::emulator_install_choice::same_program(
+                            std::path::Path::new(path),
+                            &chosen,
+                        )
+                    })
+        }
+        "pcsx2" => {
+            // Only an old portable id costs the (local, bounded) look.
+            profile_id.starts_with("pcsx2-native-")
+                && saved.starts_with("pcsx2-portable-")
+                && crate::patch_manager::pcsx2_old_portable_id_names(
+                    saved,
+                    &crate::patch_manager::pcsx2_appimages_now(),
+                )
+        }
+        _ => false,
+    }
+}
+
 /// The [`launch_option_id`] of the RetroArch candidate `profile` + `core_stem`.
 pub fn retroarch_option_id(
     profile: crate::emulator_environment::retroarch::ProfileRef,
@@ -411,7 +478,7 @@ pub fn apply(plan: &mut LaunchPlan, inputs: LaunchChoiceInputs<'_>) -> LaunchCho
             let option_id = option_id.to_owned();
             let usable = plan.candidates.iter().position(|candidate| {
                 usable_if_chosen(plan, candidate)
-                    && launch_option_id(&candidate.target) == option_id
+                    && option_id_matches(&candidate.target, &option_id)
             });
             match usable {
                 Some(index) => {
@@ -422,7 +489,7 @@ pub fn apply(plan: &mut LaunchPlan, inputs: LaunchChoiceInputs<'_>) -> LaunchCho
                     let state = if plan
                         .candidates
                         .iter()
-                        .any(|candidate| launch_option_id(&candidate.target) == option_id)
+                        .any(|candidate| option_id_matches(&candidate.target, &option_id))
                     {
                         "is blocked"
                     } else {
@@ -456,7 +523,7 @@ pub fn chosen_source(
     }
     let platform_id = plan.platform_id.as_deref()?;
     match effective_choice(platform_id, plan.game_key.as_deref(), inputs) {
-        Ok(Some((source, option_id))) if option_id == launch_option_id(&candidate.target) => {
+        Ok(Some((source, option_id))) if option_id_matches(&candidate.target, option_id) => {
             Some(source)
         }
         _ => None,

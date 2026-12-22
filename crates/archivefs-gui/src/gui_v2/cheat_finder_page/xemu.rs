@@ -11,8 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use archivefs_core::cheat_finder::xemu_session::player::XemuStart;
 use archivefs_core::patch_manager::{
-    XemuInstallationType, XemuProfile, XemuProfileDiscovery, XemuProfileDiscoveryRoots,
-    discover_xemu_profiles,
+    XemuInstallationType, XemuProfile, XemuProfileDiscovery, discover_xemu_profiles,
 };
 
 /// One xemu installation EmuWiz found, by its settings file.
@@ -27,6 +26,9 @@ pub(in crate::gui_v2) struct XemuInstall {
     pub usable: bool,
     /// For an installation that cannot be used: why, in EmuWiz's words.
     pub why_not: String,
+    /// The copy Play starts, chosen in Emulator Setup: the session uses
+    /// this one (even the Flatpak) and no other.
+    pub play: bool,
 }
 
 /// What a look found: the installations, and whether EmuWiz holds the blank
@@ -105,6 +107,41 @@ fn install_of(profile: &XemuProfile) -> XemuInstall {
         flatpak: profile.installation_type == XemuInstallationType::FlatpakUser,
         usable: profile.eligible,
         why_not,
+        play: false,
+    }
+}
+
+/// Said beside a copy Play does not use while another is chosen in
+/// Emulator Setup.
+const NOT_PLAYS_COPY: &str = "Play uses another xemu, chosen in Emulator Setup";
+
+/// Follows the copy chosen in Emulator Setup (`play`, from
+/// `xemu_chosen_copy`): that copy is marked as Play's and every other one
+/// cannot be used here, so the session's settings, hard disk and EEPROM are
+/// Play's. A chosen copy that cannot be started refuses with the reason.
+/// With nothing chosen the list is unchanged.
+fn follow_play(
+    installs: &mut [XemuInstall],
+    play: Option<Result<XemuProfile, String>>,
+) -> Result<(), String> {
+    match play {
+        None => Ok(()),
+        Some(Err(why)) => Err(format!(
+            "Play can't use the xemu chosen in Emulator Setup: {why}. Nothing was started, and \
+             EmuWiz did not switch to another xemu, because its saves would be different. Open \
+             Emulator Setup to fix it or choose another copy"
+        )),
+        Some(Ok(copy)) => {
+            for install in installs {
+                if install.config == copy.config_path {
+                    install.play = true;
+                } else if install.usable {
+                    install.usable = false;
+                    NOT_PLAYS_COPY.clone_into(&mut install.why_not);
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -113,13 +150,21 @@ pub(super) fn installs_from(found: &XemuProfileDiscovery) -> Vec<XemuInstall> {
     found.profiles.iter().map(install_of).collect()
 }
 
-/// The real look: reads the player's xemu settings (never changes them).
+/// The real look: reads the player's xemu settings (never changes them),
+/// where Play looks for xemu, and marks the copy Play starts.
 fn look_at_disk() -> Looked {
-    let roots = XemuProfileDiscoveryRoots::from_environment().map_err(|_| {
-        "EmuWiz could not work out where xemu keeps its settings on this computer".to_string()
-    })?;
+    let roots = crate::emulator_setup::play_copy::XemuPlayInputs::load()
+        .roots()
+        .ok_or_else(|| {
+            "EmuWiz could not work out where xemu keeps its settings on this computer".to_string()
+        })?;
+    let mut installs = installs_from(&discover_xemu_profiles(&roots));
+    follow_play(
+        &mut installs,
+        archivefs_core::launch::play_installation::xemu_chosen_copy(&roots),
+    )?;
     Ok((
-        installs_from(&discover_xemu_profiles(&roots)),
+        installs,
         archivefs_core::xemu_blank_hdd::stored_default().is_some(),
     ))
 }
@@ -194,6 +239,10 @@ impl XemuStandalone {
     /// the Flatpak: Play may use a program this look cannot see, and its hard
     /// disk and saves would be other ones (owner 2026-12-22).
     fn only_usable(&self) -> Option<usize> {
+        // The copy chosen in Emulator Setup is Play's, the Flatpak too.
+        if let Some(play) = self.installs.iter().position(|i| i.play && i.usable) {
+            return Some(play);
+        }
         let mut usable = self
             .installs
             .iter()
@@ -229,7 +278,10 @@ impl XemuStandalone {
         }
         // The player's choices stay theirs, as far as they can still be had.
         self.fresh = fresh && self.fresh_available;
-        if let Some(chosen) = chosen {
+        // A copy chosen in Emulator Setup is the session's: an older pick on
+        // this page never stands against it.
+        let play_chosen = self.installs.iter().any(|i| i.play);
+        if let Some(chosen) = chosen.filter(|_| !play_chosen) {
             self.install = self
                 .installs
                 .iter()
@@ -283,6 +335,7 @@ mod tests {
 
     fn install(name: &str, usable: bool) -> XemuInstall {
         XemuInstall {
+            play: false,
             label: format!("xemu {name}"),
             config: PathBuf::from(format!("/home/p/{name}/xemu.toml")),
             flatpak: false,
@@ -304,6 +357,68 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the look never answered");
+    }
+
+    /// With a copy chosen in Emulator Setup the page uses exactly Play's
+    /// copy, even the Flatpak and even over an older pick on this page; the
+    /// other copies are listed but cannot be used. A chosen copy that can't
+    /// start refuses with the reason; with no choice nothing changes.
+    #[test]
+    fn the_page_uses_the_copy_play_starts() {
+        let profile = |name: &str, kind| XemuProfile {
+            profile_id: format!("xemu:/home/p/{name}"),
+            installation_type: kind,
+            scope: XemuProfileScope::User,
+            configuration_path: PathBuf::from(format!("/home/p/{name}")),
+            config_path: PathBuf::from(format!("/home/p/{name}/xemu.toml")),
+            provenance: "test",
+            eligible: true,
+            blockers: Vec::new(),
+            executable_candidates: Vec::new(),
+        };
+        let mut flatpak = install("flat", true);
+        flatpak.flatpak = true;
+        let all = || vec![install("own", true), flatpak.clone()];
+
+        let mut installs = all();
+        follow_play(
+            &mut installs,
+            Some(Ok(profile("flat", XemuInstallationType::FlatpakUser))),
+        )
+        .unwrap();
+        assert!(installs[1].play && installs[1].usable);
+        assert!(!installs[0].usable && installs[0].why_not == NOT_PLAYS_COPY);
+        // Chosen by itself, though it is the Flatpak, over the page's own
+        // earlier pick of the other copy.
+        let looked = installs.clone();
+        let mut page = XemuStandalone::look(
+            "/g/a.iso".into(),
+            Some("/home/p/own/xemu.toml".into()),
+            move || Ok((looked, true)),
+            || {},
+        );
+        waited(&mut page);
+        assert_eq!(page.install, Some(1));
+        assert!(page.gone.is_none() && page.may_start());
+        assert_eq!(
+            page.start(false).config,
+            Some(PathBuf::from("/home/p/flat/xemu.toml"))
+        );
+
+        let mut installs = all();
+        let why = follow_play(
+            &mut installs,
+            Some(Err("the xemu you chose can't be found".into())),
+        )
+        .unwrap_err();
+        assert!(
+            why.contains("can't be found") && why.contains("Emulator Setup"),
+            "{why}"
+        );
+
+        let mut installs = all();
+        follow_play(&mut installs, None).unwrap();
+        assert_eq!(installs, all());
     }
 
     #[test]
