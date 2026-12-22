@@ -1909,6 +1909,23 @@ enum StandaloneLaunchStage {
     Failed(String),
 }
 
+/// The longest a start waits for the held-answer check (it reads the set, its
+/// parent and BIOS sets and the program, which may be on a drive that hangs).
+const HELD_ANSWER_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs `work` on a helper thread and waits at most `limit` for its result.
+/// A hung `work` is left behind on its own thread; the caller gets `None`.
+fn within<T: Send + 'static>(
+    limit: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver.recv_timeout(limit).ok()
+}
+
 /// On a launch's own worker: the file readiness knew is still that file.
 fn still_as_checked(promise: Option<&media_checks::Promise>) -> Result<(), String> {
     match promise {
@@ -2070,6 +2087,8 @@ impl StandaloneLaunchState {
         ));
     }
 
+    /// (Only the Playing Library panel starts this, and it checks the set for
+    /// itself just before, so no held answer is consulted here either.)
     /// As [`Self::start_mame_revalidated`], but starts MAME through the core's
     /// per-launch cheat runtime with the user's explicit selection. The core
     /// re-reads and re-validates the native cheat file; any refusal stops the
@@ -2372,10 +2391,18 @@ impl StandaloneLaunchState {
                 // window held must still describe the set, the parent and
                 // BIOS sets and the MAME program as they are now.
                 .and_then(|()| match &request {
-                    StandaloneLaunchRequest::Mame(mame) => crate::arcade_mame_probe::still_holds(
-                        &mame.expected_executable,
-                        &mame.selected_content,
-                    ),
+                    StandaloneLaunchRequest::Mame(mame) => {
+                        let (executable, set) =
+                            (mame.expected_executable.clone(), mame.selected_content.clone());
+                        // A drive that stopped answering must not hold every
+                        // launch: the check gets a limited time.
+                        within(HELD_ANSWER_CHECK_LIMIT, move || {
+                            crate::arcade_mame_probe::still_holds(&executable, &set)
+                        })
+                        .unwrap_or_else(|| {
+                            Err("The drive with this game's files isn't answering. Nothing was started.".into())
+                        })
+                    }
                     _ => Ok(()),
                 })
                 .and_then(|()| request.execute());

@@ -1428,6 +1428,28 @@ fn mame_that_ends_with_an_error_message_and_no_machine_data_has_not_answered_eit
 }
 
 #[test]
+fn an_unknown_game_with_an_error_exit_stays_an_unknown_game_for_every_mame_wording() {
+    for line in [
+        "No matching systems found for 'blk'",
+        "No matching machines found for 'blk'",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("mame");
+        write_script(&exe, &format!("#!/bin/sh\necho \"{line}\"\nexit 1\n"));
+        let set_dir = dir.path().join("arcade").join("blk");
+        std::fs::create_dir_all(&set_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (probe, _) =
+            probe_arcade_set_traced(&exe, "blk", &set_dir, &[], Duration::from_secs(10), &cancel);
+        assert_eq!(
+            probe.verdict.block_reason,
+            Some(ArcadeBlockReason::UnknownSet),
+            "{line}: {probe:#?}"
+        );
+    }
+}
+
+#[test]
 fn a_set_folder_that_cannot_be_given_to_mame_says_so_not_that_mame_took_too_long() {
     let dir = tempfile::tempdir().unwrap();
     let exe = fake_mame(dir.path());

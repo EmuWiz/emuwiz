@@ -621,7 +621,7 @@ fn a_set_blocked_by_its_bios_setting_is_checked_again_once_corrected() {
     assert!(again.bios_evidence.is_some());
 }
 
-fn zip_set(root: &Path) -> PathBuf {
+pub(crate) fn zip_set(root: &Path) -> PathBuf {
     let collection = root.join("arcade");
     std::fs::create_dir_all(&collection).unwrap();
     let zip = collection.join("gam.zip");

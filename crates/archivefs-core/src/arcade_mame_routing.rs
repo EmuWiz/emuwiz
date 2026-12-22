@@ -343,7 +343,7 @@ pub fn parse_verify_output(output: &str, set: &str) -> VerifyReport {
     let not_found = format!("romset \"{set}\" not found");
     for line in output.lines() {
         let line = line.trim_end();
-        if line.starts_with("No matching systems found") {
+        if line.starts_with("No matching ") {
             state = VerifyState::UnknownSet;
         } else if line.starts_with(&not_found) {
             state = VerifyState::NoOwnFiles;
