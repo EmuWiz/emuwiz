@@ -1991,6 +1991,7 @@ fn xbox_page(fresh_available: bool) -> FinderPage {
     let install = |label: &str, usable: bool, config: &str| XemuInstall {
         label: label.into(),
         config: PathBuf::from(config),
+        flatpak: config.contains(".var/app"),
         usable,
         why_not: if usable {
             String::new()

@@ -20,6 +20,7 @@ mod bezel_history;
 mod bg_readiness;
 mod big_picture;
 mod browse_play;
+pub(crate) mod busy_symbol;
 mod card_restore;
 mod cheat_assistant_kit;
 mod cheat_extras_page;
@@ -88,6 +89,7 @@ mod identity_review;
 mod identity_review_page;
 mod imagery;
 mod installed_look;
+mod installed_retry;
 mod job_card;
 mod known_discoveries_view;
 mod research_coverage;
@@ -269,6 +271,8 @@ use crate::playing_library_page::{PlayingLibraryPageAction, PlayingLibraryPageSt
 use activity::Activity;
 
 pub(super) const DUPLICATE_SCAN_TITLE: &str = "Finding exact duplicate files";
+/// Most worker messages taken in one frame.
+const EVENTS_A_FRAME: usize = 32;
 /// Shown once the artwork index worker has stopped; it cannot restart.
 pub(super) const ARTWORK_STOPPED: &str =
     "Artwork discovery has stopped. Restart EmuWiz to show pictures again.";
@@ -1277,6 +1281,24 @@ impl App {
             }
         } else if scan {
             self.scan_pause.scan_started();
+        }
+    }
+    /// A retry of the installed-games refresh ended (the library database was
+    /// busy at first): load the Library again to show what it added, or say
+    /// once, in one plain sentence, that it could not.
+    fn installed_games_retry_ended(&mut self, end: installed_retry::End) {
+        match end {
+            // Not `load` itself: a load may be running (the retry can end
+            // before it does) and would be skipped silently. The request is
+            // kept until `library_reload_due` can serve it.
+            installed_retry::End::Refreshed => self.library_reload_wanted = true,
+            installed_retry::End::GaveUp => {
+                self.notice = Some(Notice {
+                    message: installed_retry::GAVE_UP.into(),
+                    done: false,
+                    technical: "The installed-games refresh could not write the library database after several tries.".into(),
+                });
+            }
         }
     }
     /// Whether the embedded native app is writing the catalogue (a Sources
@@ -2814,6 +2836,11 @@ impl App {
             archivefs_core::launch::snes9x_saves::take_retention_notices(),
         );
         self.pbp_export.poll();
+        // A retry of the installed-games refresh (the library database was
+        // busy) ended: show what it added, or say once that it could not.
+        if let Some(end) = installed_retry::RETRIER.take_end() {
+            self.installed_games_retry_ended(end);
+        }
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
         }
@@ -2829,10 +2856,14 @@ impl App {
         let library = self.library.clone();
         self.collections.poll(&library);
         self.one_per_game.poll(&library);
-        for _ in 0..32 {
+        for taken in 1..=EVENTS_A_FRAME {
             let Ok(event) = self.backend.rx.try_recv() else {
                 break;
             };
+            if taken == EVENTS_A_FRAME {
+                // More may be waiting; the next look must not be a slow one.
+                context.request_repaint();
+            }
             match event {
                 Event::Started(id) => self.activity.start(id),
                 Event::Progress { id, progress } => self.activity.update_progress(id, progress),
@@ -3457,12 +3488,14 @@ impl App {
             self.preferences_dirty = None;
             self.send(0, Command::Save(self.saved_preferences()));
         }
-        if self.activity.active() > 0
-            || self.artwork.active() > 0
+        if self.artwork.active() > 0
             || self.filter_dirty.is_some()
             || self.preferences_dirty.is_some()
         {
             context.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(wait) = self.activity.look_again_after() {
+            context.request_repaint_after(wait);
         }
     }
     fn finish_frame(&mut self) {

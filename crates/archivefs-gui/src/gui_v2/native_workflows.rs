@@ -828,8 +828,12 @@ impl NativeWorkflows {
             | self.app.launch_standalone.poll()
             | self.app.launch_amiga_whdload.poll();
         let active = self.launch_active();
-        if changed || active {
+        if changed {
             context.request_repaint();
+        } else if active {
+            // Active covers the whole time a game is played: drawing at full
+            // speed for that long takes processor time from the emulator.
+            context.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.observe_launch_activity(activity);
         self.observe_readiness_activity_now(activity);
@@ -3887,7 +3891,9 @@ impl NativeWorkflows {
                 // Launch see the renewed (or unchanged) evidence.
                 self.dat_identity_reload = true;
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => context.request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                context.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.disc_recheck_message = Some((
                     path.clone(),
@@ -4815,9 +4821,8 @@ impl NativeWorkflows {
 
     fn poll_dat_activity(&mut self, context: &egui::Context, activity: &mut Activity) {
         if let Some(page) = self.app.sources_ui.dat_sources_page.as_mut() {
-            if page.poll() || page.is_busy() {
-                context.request_repaint();
-            }
+            let changed = page.poll();
+            page.look_again(context, changed);
             let generation = page.identity_enrichment_generation();
             if generation != self.dat_identity_seen {
                 self.dat_identity_seen = generation;
