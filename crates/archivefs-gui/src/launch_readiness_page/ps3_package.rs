@@ -538,8 +538,17 @@ impl Controller {
     }
 }
 
+/// The settings folder a package would be installed with for `answer`, or
+/// the sentence shown instead (nothing is started then).
+#[cfg(test)]
+pub(crate) fn package_target_folder(
+    answer: PlayCopy<archivefs_core::patch_manager::Rpcs3Profile>,
+) -> Result<PathBuf, String> {
+    emulator_from(answer).map(|emulator| emulator.configuration_path)
+}
+
 /// `Ok` only when the RPCS3 of the fresh check is the one previewed.
-fn install_target_unchanged(previewed: Option<&Path>, now: &Path) -> Result<(), String> {
+pub(crate) fn install_target_unchanged(previewed: Option<&Path>, now: &Path) -> Result<(), String> {
     if previewed == Some(now) {
         Ok(())
     } else {

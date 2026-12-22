@@ -452,7 +452,7 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
 
 /// `Ok` only when the PPSSPP Play uses now has the settings folder the
 /// install was planned for.
-fn install_target_unchanged(
+pub(crate) fn install_target_unchanged(
     planned_folder: &Path,
     now: &PlayCopy<PpssppProfile>,
 ) -> Result<(), String> {
