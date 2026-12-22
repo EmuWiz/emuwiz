@@ -27,7 +27,10 @@ pub(super) const CONSOLE_CHANGED: &str = "This xemu's console identity (its EEPR
 pub(super) const CONSOLE_UNKNOWN: &str = "EmuWiz cannot tell whether this xemu's console identity (its EEPROM file) is the one this backup was made with.";
 
 /// Above the list in the whole-drive restore confirmation.
-pub(super) const WHOLE_DRIVE_WARNING: &str = "This puts the whole drive back as it was: every game's saves, game data, caches and xemu's own snapshots on it, not only this game's saves. The current drive is backed up first, and Undo puts it back as long as xemu has not been used since.";
+pub(super) const WHOLE_DRIVE_WARNING: &str = "Every game's progress is affected. This restores the entire Xbox virtual drive: the saves of every game on it, not only this one, go back to how they were in this backup, and progress made since in any of them is replaced. Game data, caches and xemu's own snapshots on the drive go back too. The current drive is backed up first, and Undo puts it back as long as xemu has not been used since.";
+
+/// The button that starts a whole-drive restore, and the confirmation's.
+pub(super) const RESTORE_DRIVE_BUTTON: &str = "Restore entire Xbox virtual drive";
 
 const PICK_SLOT: &str = "xbox_save_export";
 
@@ -903,7 +906,7 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
     if let Some((snapshot, preview)) = app.saves_states.xbox.confirm.clone() {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong(format!(
-                "Put back the drive from {}?",
+                "Restore the entire Xbox virtual drive from {}?",
                 super::history_view::format_time(snapshot.manifest.snapshot_unix_seconds)
             ));
             ui.colored_label(theme::warning(ui), WHOLE_DRIVE_WARNING);
@@ -968,7 +971,7 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
             }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy && enough, egui::Button::new("Replace the whole drive"))
+                    .add_enabled(!busy && enough, egui::Button::new(RESTORE_DRIVE_BUTTON))
                     .clicked()
                 {
                     app.saves_states.xbox.confirm = None;
@@ -988,7 +991,7 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                         .and_then(|d| d.used_by.first().cloned())
                         .unwrap_or_default();
                     app.start_xbox_saves(
-                        "Putting an Xbox drive back",
+                        "Restoring the entire Xbox virtual drive",
                         Job::Restore {
                             snapshot: Box::new(snapshot.clone()),
                             preview: Box::new(preview.clone()),
@@ -1152,8 +1155,13 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                     }
                     if history.backup_limit.is_none()
                         && ui
-                        .add_enabled(!busy, egui::Button::new("Put this backup back…"))
-                        .on_hover_text("Shows every save that would change before anything happens.")
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(format!("{RESTORE_DRIVE_BUTTON}…")),
+                        )
+                        .on_hover_text(
+                            "Every Xbox game's saves on this drive go back to this backup. Shows each save that would change before anything happens.",
+                        )
                         .clicked()
                     {
                         app.start_xbox_saves(
@@ -1190,6 +1198,16 @@ fn undo_copies_bytes(drive: &std::path::Path, restores: &[SaveRestoreReceipt]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner's wording (2026-12-22): the restore is named for what it
+    /// is, and its warning says every game's progress is affected.
+    #[test]
+    fn the_drive_restore_says_it_restores_the_entire_drive_for_every_game() {
+        assert_eq!(RESTORE_DRIVE_BUTTON, "Restore entire Xbox virtual drive");
+        assert!(WHOLE_DRIVE_WARNING.starts_with("Every game's progress is affected."));
+        assert!(WHOLE_DRIVE_WARNING.contains("backed up first"));
+        assert!(WHOLE_DRIVE_WARNING.contains("Undo"));
+    }
 
     fn xbox_row(file: &str, kind: &str, source: &str) -> archivefs_core::PersistedArchive {
         archivefs_core::PersistedArchive {
