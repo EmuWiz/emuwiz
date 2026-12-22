@@ -191,7 +191,7 @@ pub(super) fn groups() -> Vec<ToolGroup> {
     });
     verification.tools.push(Tool {
         route: Route::FolderSystems,
-        title: "Confirmed folders",
+        title: "Detect Systems",
         purpose: "Confirm once which system a whole folder of games is for, several folders at once, with Undo. Your choice, never shown as a catalogue match.",
         safety: ToolSafety::AsksFirst,
     });

@@ -599,3 +599,41 @@ fn a_failing_batch_is_rolled_back_whole() {
         ConfirmOutcome::Confirmed
     );
 }
+
+#[test]
+fn the_preview_and_the_confirmation_use_one_rule_for_games_that_already_have_a_system() {
+    use crate::database::{ARCHIVE_MEMBER_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE};
+    let mut lib = Lib::new();
+    // Read from the file's own content, inside an archive: stays.
+    let inside = lib.game(
+        "C64/Inside.tap",
+        Some(("ZX Spectrum", ARCHIVE_MEMBER_PLATFORM_SOURCE)),
+    );
+    // Only a guess from the path: changes to the confirmed system.
+    let guess = lib.game(
+        "C64/Guess.tap",
+        Some(("ZX Spectrum", "heuristic-path-detector")),
+    );
+    // Another folder's confirmation: replaced by the nearer folder.
+    let other = lib.game("C64/Other.tap", Some((C128, CONFIRMED_FOLDER_SOURCE)));
+    let folder = lib.root.join("C64");
+
+    let shown = preview(&lib.db, &lib.store).unwrap();
+    let c64 = shown
+        .iter()
+        .find(|c| c.folder == folder && c.platform == C64)
+        .unwrap();
+    assert_eq!((c64.conflicts, c64.replaced), (1, 2), "{shown:#?}");
+
+    let done = confirm(&mut lib.db, &lib.store, &[(folder, C64.into())]).unwrap();
+    // The confirmation did exactly what the preview said.
+    assert_eq!(done.conflicts.len(), 1);
+    assert_eq!(done.conflicts[0].path, lib.root.join("C64/Inside.tap"));
+    assert_eq!(done.confirmed, 2);
+    assert_eq!(
+        lib.current(inside),
+        pair("ZX Spectrum", ARCHIVE_MEMBER_PLATFORM_SOURCE)
+    );
+    assert_eq!(lib.current(guess), pair(C64, CONFIRMED_FOLDER_SOURCE));
+    assert_eq!(lib.current(other), pair(C64, CONFIRMED_FOLDER_SOURCE));
+}

@@ -1281,7 +1281,7 @@ impl NativeWorkflows {
                     "Are all the games in \"{folder_name}\" for the {name}?"
                 ));
                 ui.label(
-                    "Say yes once and every game in this folder, and any added to it later, plays with one click and no more questions. It is your choice, not identification, and you can change it any time under Confirmed folders.",
+                    "Say yes once and the games in this folder that fit, and any added to it later, play with one click. Games that already have their own system from their content or your choice keep it. It is your choice, not identification, and you can change it any time under Confirmed folders.",
                 );
                 if ui
                     .add(egui::Button::new(format!(
@@ -1294,7 +1294,7 @@ impl NativeWorkflows {
                 }
                 if ui
                     .button("Review several folders at once…")
-                    .on_hover_text("Opens Confirmed folders: every folder of games that is only guessed from its name, with how many games each holds and how many keep a different system. Tick the ones you want and confirm them together. Undo is there too.")
+                    .on_hover_text("Opens Detect Systems: every folder of games that is only guessed from its name, with how many games each holds and how many keep a different system. Tick the ones you want and confirm them together. Undo is there too.")
                     .clicked()
                 {
                     self.folder_review_requested = true;

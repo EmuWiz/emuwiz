@@ -430,6 +430,10 @@ pub struct Candidate {
     /// Games in it whose folder suggests a different system: the folder is
     /// mixed and is not offered.
     pub mixed: usize,
+    /// Games whose system was only a guess from the path (or another
+    /// folder's confirmation): confirming this folder changes them to this
+    /// system. Their own content would not change.
+    pub replaced: usize,
     pub already_confirmed: bool,
     /// Whether the folder can be reached now. A folder that is away (a drive
     /// not mounted, a stale path, storage that is not answering) cannot be
@@ -654,6 +658,7 @@ pub fn preview_with(
                 left_out: 0,
                 conflicts: 0,
                 mixed: 0,
+                replaced: 0,
                 reach: Reach::NotAnswering,
             });
         if format_fits(game.direct, &game.path, platform) {
@@ -668,11 +673,16 @@ pub fn preview_with(
     for (folder, platform) in candidates {
         let mut conflicts = 0;
         let mut mixed = 0;
+        let mut replaced = 0;
         for game in database.games_in_folder(&folder)? {
             let Some((other, source)) = &game.current else {
                 continue;
             };
             if other == &platform {
+                continue;
+            }
+            if crate::database::confirmed_folders::own_content_beats_folder(source) {
+                conflicts += 1;
                 continue;
             }
             match (
@@ -681,12 +691,13 @@ pub fn preview_with(
             ) {
                 (true, true) => {}
                 (true, false) => mixed += 1,
-                (false, _) => conflicts += 1,
+                (false, _) => replaced += 1,
             }
         }
         if let Some(candidate) = found.get_mut(&(folder, platform)) {
             candidate.conflicts = conflicts;
             candidate.mixed = mixed;
+            candidate.replaced = replaced;
             candidate.reach = reach(prober, &candidate.folder);
         }
     }
@@ -789,10 +800,15 @@ pub fn review_samples(
             }
             continue;
         }
-        let target = match (from_folder(source), in_own_folder(&game, folder, platform)) {
-            (true, true) => continue,
-            (true, false) => &mut samples.mixed,
-            (false, _) => &mut samples.conflicts,
+        let target = if crate::database::confirmed_folders::own_content_beats_folder(source) {
+            &mut samples.conflicts
+        } else {
+            match (from_folder(source), in_own_folder(&game, folder, platform)) {
+                (true, true) => continue,
+                (true, false) => &mut samples.mixed,
+                // A guess from the path: the confirmation changes it.
+                (false, _) => continue,
+            }
         };
         if target.len() < SAMPLE_LIMIT {
             target.push(SampleGame {

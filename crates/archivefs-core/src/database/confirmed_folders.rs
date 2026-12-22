@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::{OptionalExtension, params};
 
 use super::{
-    CONFIRMED_FOLDER_SOURCE, Database, MANUAL_PLATFORM_SOURCE, db_error, provenance_priority,
+    ARCHIVE_MEMBER_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE, Database, MANUAL_PLATFORM_SOURCE,
+    db_error, provenance_priority,
 };
 use crate::Result;
 
@@ -168,9 +169,7 @@ impl Database {
             if source == CONFIRMED_FOLDER_SOURCE && current_platform == platform {
                 return Ok(ConfirmOutcome::Already);
             }
-            if source != CONFIRMED_FOLDER_SOURCE
-                && provenance_priority(source) >= provenance_priority(CONFIRMED_FOLDER_SOURCE)
-            {
+            if own_content_beats_folder(source) {
                 return Ok(if current_platform == platform {
                     ConfirmOutcome::Already
                 } else {
@@ -226,6 +225,18 @@ impl Database {
             .map_err(|error| db_error("failed to commit unconfirm", error))?;
         Ok(was_confirmed)
     }
+}
+
+/// The one rule for a game that already has a system when its folder is
+/// confirmed (the preview and the confirmation both use it): a system read
+/// from the game's own content (a file inside an archive, a header, a
+/// catalogue match, RomM) or chosen by the person for that game stays.
+/// A guess from the path or the folder's name, a source default, or another
+/// folder's confirmation does not: the confirmed folder replaces it.
+pub(crate) fn own_content_beats_folder(source: &str) -> bool {
+    source != CONFIRMED_FOLDER_SOURCE
+        && (source == ARCHIVE_MEMBER_PLATFORM_SOURCE
+            || provenance_priority(source) >= provenance_priority(CONFIRMED_FOLDER_SOURCE))
 }
 
 /// The most games written in one transaction by a bulk change.
