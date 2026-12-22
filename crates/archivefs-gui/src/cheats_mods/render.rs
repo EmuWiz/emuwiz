@@ -3405,6 +3405,18 @@ pub(crate) fn show_dolphin_workflow_details(
                 workflow.dolphin_inventory_profile_id = None;
                 workflow.dolphin_inventory = CheatStepResource::NotLoaded;
             }
+            // Cheats go only into the Dolphin Play starts; when none of
+            // these folders is it, Emulator Setup is the way forward.
+            if let Some(reason) = crate::cheats_mods::dolphin::not_play_copy_reason(discovery)
+                && crate::ui::components::empty_state(
+                    ui,
+                    "Cheats go only into the Dolphin Play uses",
+                    reason,
+                    Some(crate::emulator_setup::play_copy::OPEN_SETUP),
+                )
+            {
+                action = Some(CheatWorkflowAction::OpenEmulatorSetup);
+            }
             if discovery.profiles.is_empty() {
                 widgets::banner(
                     ui,

@@ -2677,6 +2677,31 @@ impl ArchiveFsApp {
                 };
                 (folder, pcsx2_cheat_play_copy_finder())
             });
+        // Dolphin cheats (Gecko, GameHacking.org, BSFree) go only into the
+        // folder the Dolphin Play starts uses (an AppImage's `User/`).
+        let dolphin_check = self
+            .cheat_workflow
+            .as_ref()
+            .filter(|workflow| workflow.adapter == CheatEmulatorAdapter::Dolphin)
+            .map(|workflow| {
+                let folder = match &self.emulator_readiness.dolphin_profiles {
+                    DolphinProfilesState::Ready(discovery) => workflow
+                        .selected_dolphin_profile_id
+                        .as_deref()
+                        .and_then(|id| {
+                            discovery
+                                .profiles
+                                .iter()
+                                .find(|profile| profile.profile_id == id)
+                        })
+                        .map(|profile| profile.configuration_path.clone()),
+                    _ => None,
+                };
+                (
+                    folder,
+                    crate::cheats_mods::dolphin::dolphin_cheat_play_copy_finder(),
+                )
+            });
         let Some(workflow) = self.cheat_workflow.as_mut() else {
             return;
         };
@@ -2791,6 +2816,23 @@ impl ArchiveFsApp {
                         &find(),
                     ),
                     None => Err(crate::emulator_setup::play_copy::changed_sentence("PCSX2")),
+                };
+                if let Err(refusal) = checked {
+                    let _ = sender.send(Err(refusal));
+                    context.request_repaint();
+                    return;
+                }
+            }
+            if let Some((folder, find)) = dolphin_check
+                && find.is_some()
+            {
+                let checked = match folder {
+                    Some(folder) => {
+                        crate::cheats_mods::dolphin::writes_into_play_copy(&folder, find.as_ref())
+                    }
+                    None => Err(crate::emulator_setup::play_copy::changed_sentence(
+                        "Dolphin",
+                    )),
                 };
                 if let Err(refusal) = checked {
                     let _ = sender.send(Err(refusal));

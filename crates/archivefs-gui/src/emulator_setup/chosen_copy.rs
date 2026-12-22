@@ -70,6 +70,7 @@ const CHOOSABLE: &[Choosable] = &[
     choosable("rpcs3", "RPCS3", "RPCS3", Rule::Installation),
     choosable("melonds", "melonDS", "melonDS", Rule::Installation),
     choosable("cemu", "Cemu", "Cemu", Rule::Installation),
+    choosable("dolphin", "Dolphin", "Dolphin", Rule::Installation),
     choosable("amiberry", "Amiberry", "Amiberry", Rule::Program),
     choosable("azahar", "Azahar", "Azahar", Rule::Program),
     choosable("desmume", "DeSmuME", "DeSmuME", Rule::Program),
@@ -81,6 +82,7 @@ const CHOOSABLE: &[Choosable] = &[
     choosable("openmsx", "openMSX", "openMSX", Rule::Program),
     choosable("rmg", "RMG", "RMG", Rule::Program),
     choosable("sameboy", "SameBoy", "SameBoy", Rule::Program),
+    choosable("shadps4", "shadPS4", "shadPS4", Rule::Program),
     choosable("snes9x", "Snes9x", "Snes9x", Rule::Program),
     choosable("stella", "Stella", "Stella", Rule::Program),
     choosable("vice", "VICE", "VICE", Rule::Program),
@@ -2052,6 +2054,10 @@ mod tests {
         // The same with the other DS emulator and no core at all.
         ("melonds", "/g/a.nds", StandIn::Standalone("desmume")),
         ("desmume", "/g/a.nds", StandIn::Standalone("melonds")),
+        // RetroArch's reviewed dolphin core already leads for GameCube, so
+        // Dolphin is not the automatic route: a gone Dolphin holds nothing,
+        // because the reviewed core is the route Play takes anyway.
+        ("dolphin", "/g/game.rvz", StandIn::ReviewedCore),
     ];
 
     /// A row's name in [`HELD_ROWS`]: the emulator, the stand-in when it
@@ -2181,12 +2187,16 @@ mod tests {
 
     /// Systems no RetroArch core plays at all (no libretro core exists for
     /// them), so not even an unreviewed core can stand in there.
-    const NO_LIBRETRO_CORE: &[&str] = &["PS3", "WiiU", "PlayStation Vita"];
+    const NO_LIBRETRO_CORE: &[&str] = &["PS3", "PS4", "WiiU", "PlayStation Vita"];
 
     /// Chosen emulators with no stand-in route of any kind: every system
     /// they play is in [`NO_LIBRETRO_CORE`] and offers no other standalone,
     /// so a held game has no "Play once" to offer.
     const NO_STAND_IN: &[(&str, &str)] = &[
+        (
+            "shadps4",
+            "PS4: no RetroArch core exists, reviewed or not, and no other standalone",
+        ),
         (
             "rpcs3",
             "PS3: no RetroArch core exists, reviewed or not, and no other standalone",
@@ -2689,5 +2699,50 @@ mod tests {
                 .sentence
                 .contains("looked for /apps/azahar.AppImage")
         );
+    }
+
+    /// Dolphin, chosen as the owner's AppImage and gone, beside a Flatpak
+    /// settings folder and a native one that cannot start it: its own entry
+    /// says the chosen copy can't be found, and the RetroArch core waits only
+    /// when Dolphin would have been the GameCube game's automatic route.
+    /// With no choice the game plays exactly as today.
+    #[test]
+    fn a_gone_dolphin_is_explained_on_its_entry_and_holds_only_where_it_would_lead() {
+        const APPIMAGE: &str = "/home/player/Applications/Dolphin/Dolphin.AppImage";
+        let folder = |id: &str| StandaloneProfileInput {
+            adapter_id: "dolphin",
+            profile_id: format!("dolphin:{id}"),
+            profile_path: None,
+            eligible: false,
+            firmware: FirmwareReadiness::NotRequired,
+        };
+        let profiles = [
+            folder("/home/player/.config/dolphin-emu"),
+            folder("/home/player/.var/app/org.DolphinEmu.dolphin-emu/config/dolphin-emu"),
+        ];
+        let environment = retroarch(&[("dolphin", "Nintendo - GameCube")]);
+        assert!(offered_for("Dolphin", "GameCube") && offered_for("Dolphin", "Wii"));
+        let (plan, found) = plan_with_choice(
+            "GameCube",
+            "/g/game.rvz",
+            &profiles,
+            &environment,
+            ("Dolphin", ChosenCopyProblem::Gone, Some(APPIMAGE)),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        let said = detail_of(&plan, "dolphin").unwrap_or_default();
+        assert_eq!(said, found[0].sentence);
+        assert!(said.contains(&format!("looked for {APPIMAGE}")), "{said}");
+        assert!(is_refusal(&said) && !is_not_ready(&said), "{said}");
+        let (identity, content) = game("GameCube", "/g/game.rvz");
+        let leads = would_lead(&identity, &content, &profiles, &environment, &[], "dolphin");
+        assert_eq!(held(&plan), leads, "{plan:?}");
+        if !leads {
+            let today = plan_today("GameCube", "/g/game.rvz", &profiles, &environment);
+            assert_eq!(automatic(&plan), automatic(&today));
+        }
+        // No choice: nothing is explained, held or changed.
+        let unchosen = unusable(&profiles, |_| None, |_| None, |_| None);
+        assert!(unchosen.is_empty(), "{unchosen:?}");
     }
 }

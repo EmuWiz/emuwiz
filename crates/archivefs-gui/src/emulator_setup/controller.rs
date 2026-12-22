@@ -342,6 +342,8 @@ impl ArchiveFsApp {
                         choice_id,
                         Some(crate::emulator_install_choice::Choice::Path { path: path.clone() }),
                     );
+                    self.emulator_readiness
+                        .installation_choice_changed(choice_id);
                 }
                 self.emulator_readiness.choose_program(emulator, Some(path));
                 #[cfg(target_os = "linux")]
@@ -367,6 +369,8 @@ impl ArchiveFsApp {
                 // is left alone: Emulator Setup already says so.
                 if let Some(choice_id) = program_choice_id(emulator) {
                     let _ = crate::emulator_install_choice::forget(choice_id);
+                    self.emulator_readiness
+                        .installation_choice_changed(choice_id);
                 }
                 self.emulator_readiness.choose_program(emulator, None);
                 #[cfg(target_os = "linux")]
@@ -1374,15 +1378,29 @@ impl ArchiveFsApp {
             .map(|workflow| workflow.dolphin_explicit_root.trim().to_string())
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
+        // Cheats go only into the Dolphin Play starts: its folder (an
+        // AppImage's `User/` folder too) is added, every other folder is
+        // marked as not Play's copy. Asked here (tests set it per thread).
+        let find_play_copy = crate::cheats_mods::dolphin::dolphin_cheat_play_copy_finder();
         thread::spawn(move || {
+            let play = find_play_copy.map(|find| find());
             let result = DolphinProfileDiscoveryRoots::from_environment().map(|mut roots| {
                 if let Some(explicit_root) = explicit_root {
                     roots.explicit_configuration_roots.push(explicit_root);
                 }
+                roots.play_copy = play
+                    .as_ref()
+                    .and_then(crate::cheats_mods::dolphin::play_copy_folders);
                 roots
             });
             let result = result
                 .and_then(|roots| discover_dolphin_profiles(&roots))
+                .map(|mut discovery| {
+                    if let Some(play) = &play {
+                        crate::cheats_mods::dolphin::keep_only_play_copy(&mut discovery, play);
+                    }
+                    discovery
+                })
                 .map_err(|error| error.to_string());
             let _ = sender.send(result);
             context.request_repaint();
@@ -1484,7 +1502,9 @@ impl ArchiveFsApp {
             let result =
                 archivefs_core::patch_manager::DolphinLocalDiscoveryRoots::from_environment()
                     .map_err(|error| error.to_string())
-                    .map(|roots| {
+                    .map(|mut roots| {
+                        // GUI tests never read the saved choices.
+                        roots.follow_choice = !cfg!(test);
                         let discovery =
                             archivefs_core::patch_manager::discover_dolphin_local_profiles(&roots);
                         DolphinLocalProfilesReady { discovery, roots }

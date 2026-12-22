@@ -254,7 +254,7 @@ pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
 /// test checks that each finder named here really asks with its id.
 pub const PROGRAM_CHOICE_EMULATORS: &[&str] = &[
     "Amiberry", "Azahar", "DeSmuME", "FS-UAE", "Flycast", "Hatari", "Mesen", "mGBA", "openMSX",
-    "RMG", "SameBoy", "Snes9x", "Stella", "VICE", "Vita3K",
+    "RMG", "SameBoy", "shadPS4", "Snes9x", "Stella", "VICE", "Vita3K",
 ];
 
 /// How far EmuWiz can start one emulator's Flatpak yet.
@@ -1175,6 +1175,10 @@ mod tests {
             ("openMSX", include_str!("patch_manager/openmsx_local.rs")),
             ("RMG", include_str!("patch_manager/rmg_local.rs")),
             ("SameBoy", include_str!("patch_manager/sameboy_local.rs")),
+            (
+                "shadPS4",
+                include_str!("emulator_profile_resolver/shadps4.rs"),
+            ),
             ("Snes9x", include_str!("patch_manager/snes9x_local.rs")),
             ("Stella", include_str!("patch_manager/stella_local.rs")),
             ("VICE", include_str!("patch_manager/vice_local.rs")),

@@ -1220,3 +1220,60 @@ fn legacy_manifest_with_missing_temp_source_is_explained_not_installed() {
     assert!(!detail.contains("temporary folder"), "{detail}");
     assert!(!destination.exists());
 }
+
+/// Texture files and packs go only into the Dolphin Play uses: right
+/// before writing, a folder that is not Play's is refused, the worker
+/// stops without writing, and the failure offers Emulator Setup. Play's own
+/// folder passes the check.
+#[test]
+fn a_texture_install_into_another_copy_is_refused_and_offers_emulator_setup() {
+    use crate::cheats_mods::dolphin::{DolphinCheatPlayCopy, play_copy_for_test};
+    let play_uses = |folder: &'static str| -> DolphinCheatPlayCopy {
+        std::sync::Arc::new(move || play_copy_for_test(Path::new(folder)))
+    };
+    let profile = sample_profile(true);
+    let report = verified_game_id_report("GALE01");
+    let game = Path::new("/library/game.iso");
+    let mut state = DolphinTextureModPageState::default();
+    let _ = render_panel(&mut state, game, &profile, Some(&report));
+
+    // The shown profile is Play's: nothing is refused.
+    let check = state
+        .play_copy_check(Some(play_uses("/home/user/.local/share/dolphin-emu")))
+        .expect("a check runs");
+    assert!(!check.refuses());
+
+    for pack in [false, true] {
+        let check = state
+            .play_copy_check(Some(play_uses("/apps/Dolphin/User")))
+            .expect("a check runs");
+        // What the apply worker does first: refuse, then stop unsent.
+        assert!(check.refuses());
+        let destination_root = PathBuf::from("/disposable/destination");
+        state.stage = Some(if pack {
+            let (_, receiver) = std::sync::mpsc::channel();
+            DolphinTextureModStage::PackApplying {
+                receiver,
+                destination_root,
+            }
+        } else {
+            let (_, receiver) = std::sync::mpsc::channel();
+            DolphinTextureModStage::Applying {
+                receiver,
+                destination_root,
+            }
+        });
+        assert!(state.poll());
+        let Some(DolphinTextureModStage::Failed { detail }) = &state.stage else {
+            panic!("expected the refusal");
+        };
+        assert!(
+            detail.contains("Play uses the Dolphin in /apps/Dolphin/User"),
+            "{detail}"
+        );
+        assert!(state.needs_emulator_setup);
+        let output = render_panel(&mut state, game, &profile, Some(&report));
+        assert!(rendered_text_contains(&output, "Open Emulator Setup"));
+        assert!(rendered_text_contains(&output, "Play uses the Dolphin in"));
+    }
+}
