@@ -331,17 +331,7 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
         ),
         Outcome::Restored(result) => {
             state.drives = None;
-            settle(
-                state,
-                result.map(|xemu_started| {
-                    if xemu_started {
-                        "The drive is back as it was in the backup, but a program (probably xemu) opened the drive while it was being replaced. EmuWiz reversed nothing, so as not to pull the drive away from it. Close xemu; if it changed the drive, Undo will say so, and the drive as it was before the restore is kept as a backup either way.".into()
-                    } else {
-                        "The drive is back as it was in the backup. Undo puts the previous drive back.".into()
-                    }
-                }),
-                "The restore did not finish.",
-            )
+            settle(state, result.map(restored_text), RESTORE_FAILED)
         }
         Outcome::Deleted(result) => {
             state.drives = None;
@@ -353,17 +343,7 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
         }
         Outcome::Undone(result) => {
             state.drives = None;
-            settle(
-                state,
-                result.map(|xemu_started| {
-                    if xemu_started {
-                        "The previous drive is back, but a program (probably xemu) opened the drive while it was being put back. EmuWiz reversed nothing. Close xemu before changing anything else.".into()
-                    } else {
-                        "The previous drive is back.".into()
-                    }
-                }),
-                "Undo did not finish. The drive as it was before the restore is also kept as a backup (\"kept before the restore\").",
-            )
+            settle(state, result.map(undone_text), UNDO_FAILED)
         }
         Outcome::Exported(Ok(folder)) => {
             let message = format!(
@@ -381,6 +361,35 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
     }
 }
 
+const RESTORE_FAILED: &str = "The restore did not finish.";
+const UNDO_FAILED: &str = "Undo did not finish. The drive as it was before the restore is also kept as a backup (\"kept before the restore\").";
+
+/// What a finished restore says, `opened` when a program opened the drive
+/// while it was replaced.
+fn restored_text(opened: bool) -> String {
+    if opened {
+        "The drive is back as it was in the backup, but a program (probably xemu) opened the drive while it was being replaced. EmuWiz reversed nothing, so as not to pull the drive away from it. Close xemu; if it changed the drive, Undo will say so, and the drive as it was before the restore is kept as a backup either way.".into()
+    } else {
+        "The drive is back as it was in the backup. Undo puts the previous drive back.".into()
+    }
+}
+
+/// What a finished Undo says.
+fn undone_text(opened: bool) -> String {
+    if opened {
+        "The previous drive is back, but a program (probably xemu) opened the drive while it was being put back. EmuWiz reversed nothing. Close xemu before changing anything else.".into()
+    } else {
+        "The previous drive is back.".into()
+    }
+}
+
+/// What a step that stopped unexpectedly (the worker ended) says.
+fn stopped_text(error: &str) -> String {
+    format!(
+        "The step stopped unexpectedly ({error}). EmuWiz cannot be sure whether the drive was changed, so do not start xemu yet. The drive as it was before is kept under Whole drive backups (\"Kept before the restore\"), if the step got that far; putting that backup back returns the drive to it."
+    )
+}
+
 fn settle(state: &mut State, result: Result<String, String>, failed: &str) -> (String, bool) {
     let (ok, message) = match result {
         Ok(done) => (true, done),
@@ -393,12 +402,7 @@ fn settle(state: &mut State, result: Result<String, String>, failed: &str) -> (S
 pub(super) fn job_failed(app: &mut super::App, error: &str) {
     let state = &mut app.saves_states.xbox;
     state.job = None;
-    state.feedback = Some((
-        false,
-        format!(
-            "The step stopped unexpectedly ({error}). EmuWiz cannot be sure whether the drive was changed, so do not start xemu yet. The drive as it was before is kept under Whole drive backups (\"Kept before the restore\"), if the step got that far; putting that backup back returns the drive to it."
-        ),
-    ));
+    state.feedback = Some((false, stopped_text(error)));
 }
 
 /// Whether this game is an Original Xbox game (not Xbox 360).
@@ -831,4 +835,47 @@ fn undo_copies_bytes(drive: &std::path::Path, restores: &[SaveRestoreReceipt]) -
         .filter(|metadata| metadata.is_file())
         .map(|metadata| metadata.len())
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every result the player reads says what happened to the drive and,
+    /// when something needs doing, what to do.
+    #[test]
+    fn the_drive_messages_say_what_happened_and_what_to_do() {
+        let restored = restored_text(false);
+        assert!(restored.contains("back as it was") && restored.contains("Undo"));
+        let opened = restored_text(true);
+        assert!(opened.contains("opened the drive") && opened.contains("Close xemu"));
+        assert!(!opened.contains("Nothing was changed"));
+        assert_eq!(undone_text(false), "The previous drive is back.");
+        let undo_opened = undone_text(true);
+        assert!(undo_opened.contains("opened the drive") && undo_opened.contains("Close xemu"));
+        let stopped = stopped_text("worker ended");
+        assert!(
+            stopped.contains("cannot be sure")
+                && stopped.contains("do not start xemu")
+                && stopped.contains("Kept before the restore")
+                && !stopped.contains("open Saves again"),
+            "{stopped}"
+        );
+        let mut state = State::default();
+        let (message, ok) = settle(
+            &mut state,
+            Err("Nothing was changed: x.".into()),
+            RESTORE_FAILED,
+        );
+        assert!(!ok);
+        assert_eq!(
+            message,
+            "The restore did not finish. Nothing was changed: x."
+        );
+        let (message, _) = settle(&mut state, Err("why".into()), UNDO_FAILED);
+        assert!(
+            message.starts_with("Undo did not finish.")
+                && message.contains("kept before the restore")
+        );
+    }
 }

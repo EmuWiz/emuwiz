@@ -275,6 +275,21 @@ impl RestoreSpace {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only: the free space every disk reports.
+    pub(super) static FREE_BYTES: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(free) = FREE_BYTES.with(std::cell::Cell::get) {
+        return Some(free);
+    }
+    FilesystemSpace.available_bytes(dir).ok()
+}
+
 fn restore_space(
     drive: &Path,
     image: &Path,
@@ -308,7 +323,7 @@ fn restore_space(
                 DiskNeed {
                     folder: folder.to_path_buf(),
                     needed,
-                    free: existing.and_then(|dir| FilesystemSpace.available_bytes(&dir).ok()),
+                    free: existing.and_then(|dir| free_bytes(&dir)),
                 },
             )),
         }

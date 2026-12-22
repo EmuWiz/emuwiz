@@ -1526,19 +1526,15 @@ fn undo_single_file_restore_inner(
     remove_owned_stale_stages(parent, &prefix);
     let stage = parent.join(unique_stage_name(&prefix));
     copy_and_verify(&backup, &stage, &backup_hash)?;
-    // The file put back keeps the permissions of the one it replaces.
+    // The file put back keeps the permissions of the one it replaces, as
+    // far as the system allows: never a reason for an Undo to fail (the
+    // copy has the usual permissions of a new file if it cannot).
     if let Ok(live) = fs::symlink_metadata(target)
         && live.is_file()
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::Permissions::from_mode(live.permissions().mode() & 0o7777);
-        if let Err(error) = fs::set_permissions(&stage, mode) {
-            let _ = fs::remove_file(&stage);
-            return Err(SaveRestoreError::Io {
-                path: stage.clone(),
-                detail: format!("could not keep the file's permissions: {error}"),
-            });
-        }
+        let _ = fs::set_permissions(&stage, mode);
     }
     if !still_safe() {
         let _ = fs::remove_file(&stage);
@@ -1555,6 +1551,13 @@ fn undo_single_file_restore_inner(
         return Err(SaveRestoreError::Io {
             path: target.clone(),
             detail: format!("atomic undo publication failed: {error}"),
+        });
+    }
+    #[cfg(test)]
+    if UNDO_FAILS_AFTER_RENAME.with(|fail| fail.replace(false)) {
+        return Err(SaveRestoreError::Io {
+            path: parent.to_path_buf(),
+            detail: "test: stopped after the rename".into(),
         });
     }
     sync_parent(parent).map_err(|error| SaveRestoreError::Io {
@@ -1574,6 +1577,13 @@ fn undo_single_file_restore_inner(
 
 fn undone_marker(receipt: &SaveRestoreReceipt) -> PathBuf {
     receipt.receipt_path.with_extension("undone")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: the next single-file Undo fails right after its rename.
+    pub(crate) static UNDO_FAILS_AFTER_RENAME: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 fn mark_undone(receipt: &SaveRestoreReceipt) -> Result<(), SaveRestoreError> {

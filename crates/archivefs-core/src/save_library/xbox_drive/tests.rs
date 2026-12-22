@@ -1239,3 +1239,52 @@ fn a_save_too_big_to_read_is_listed_and_the_drive_still_backed_up() {
     )
     .unwrap();
 }
+
+/// A full disk: the preview says how much is needed where, and the restore
+/// is refused before anything changes.
+#[test]
+fn a_full_disk_stops_the_restore_before_anything_changes() {
+    use super::whole_drive::FREE_BYTES;
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let preview = j.preview(&closed).unwrap();
+    FREE_BYTES.with(|free| free.set(Some(1024)));
+    let short = j.preview(&closed);
+    let refused = j.restore(&preview, &closed);
+    FREE_BYTES.with(|free| free.set(None));
+    let short = short.unwrap();
+    assert!(!short.space.enough(), "{:?}", short.space);
+    let why = refused.unwrap_err();
+    assert!(
+        why.starts_with("Not enough free space") && why.contains("Nothing was changed"),
+        "{why}"
+    );
+    assert_eq!(first_save_bytes(&j.drive), j.played);
+    assert!(drive_restores(&j.drive, &j.backups, &j.receipts).is_empty());
+    assert!(
+        !j.beside_drive()
+            .iter()
+            .any(|n| n.contains("emuwiz-restore")),
+        "{:?}",
+        j.beside_drive()
+    );
+}
+
+/// Undo interrupted right after the earlier drive was put in place: the
+/// player is told the drive WAS changed (it is the earlier drive, complete),
+/// never that nothing changed, and the finished Undo is not offered again.
+#[test]
+fn an_undo_failing_after_its_rename_says_the_drive_was_changed() {
+    use crate::save_snapshots::UNDO_FAILS_AFTER_RENAME;
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let preview = j.preview(&closed).unwrap();
+    let done = j.restore(&preview, &closed).unwrap();
+    UNDO_FAILS_AFTER_RENAME.with(|fail| fail.set(true));
+    let why = undo_drive_restore(&done.swap.receipt, &closed).unwrap_err();
+    UNDO_FAILS_AFTER_RENAME.with(|fail| fail.set(false));
+    assert!(why.contains("WAS changed"), "{why}");
+    assert!(!why.starts_with("Nothing was changed"), "{why}");
+    assert_eq!(first_save_bytes(&j.drive), j.played);
+    assert!(drive_restores(&j.drive, &j.backups, &j.receipts).is_empty());
+}
