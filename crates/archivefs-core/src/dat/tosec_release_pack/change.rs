@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{TosecPackDat, strip_tosec_version_marker};
-use crate::dat::sources::DatSourceEntry;
+use crate::dat::sources::{DatSourceEntry, DatSourceOwnership};
 use crate::dat::tosec_system_projection::{PlatformForTosecSystem, platform_for_tosec_system};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub struct PackChange {
     pub added: usize,
     /// Newer versions of catalogues in the list; those go.
     pub newer: usize,
+    /// Exactly the same as one an earlier pack put in the list; that one goes.
+    pub same: usize,
     /// Of the added ones: for a system that has a catalogue already, or whose
     /// system is not certain. A second catalogue can change a result. One that
     /// is switched off counts too: the person decided about that system.
@@ -25,7 +27,11 @@ impl PackChange {
     /// Nothing in the list is replaced and no result can change: EmuWiz may
     /// use the pack without asking.
     pub fn only_adds(&self) -> bool {
-        self.added > 0 && self.newer == 0 && self.beside_others == 0 && !self.pack_in_list
+        self.added > 0
+            && self.newer == 0
+            && self.same == 0
+            && self.beside_others == 0
+            && !self.pack_in_list
     }
 }
 
@@ -48,6 +54,10 @@ impl<'a, T: Copy> ByName<'a, T> {
     /// name, held once, in the same part of TOSEC, and not older. In any doubt
     /// `None`: both are kept.
     pub(super) fn newer_version_of(&self, name: &str, path: &Path) -> Option<T> {
+        self.version_of(name, path).map(|(_, found)| found)
+    }
+
+    fn version_of(&self, name: &str, path: &Path) -> Option<(&'a str, T)> {
         let [(new_name, new_path, found)] =
             self.0.get(&strip_tosec_version_marker(name))?.as_slice()
         else {
@@ -63,8 +73,64 @@ impl<'a, T: Copy> ByName<'a, T> {
         {
             return None;
         }
-        (release_date(new_name)? >= release_date(name)?).then_some(*found)
+        (release_date(new_name)? >= release_date(name)?).then_some((*new_name, *found))
     }
+}
+
+/// One entry of the catalogue list, as far as [`replaced`] looks at it.
+pub(super) struct Listed<'a> {
+    pub ownership: &'a DatSourceOwnership,
+    pub name: &'a str,
+    pub origin: Option<&'a str>,
+}
+
+/// An entry that makes way for a catalogue of the pack being taken into use.
+pub(super) struct Replaced<T> {
+    /// Its place in the list.
+    pub at: usize,
+    pub by: T,
+    /// Not a newer version but exactly the same file.
+    pub same: bool,
+}
+
+/// Which entries of the list make way for pack `new_id`. The page counts with
+/// this and using the pack removes with this, so they cannot disagree.
+///
+/// Only entries that an earlier TOSEC pack put there, also when the record of
+/// that import is gone. The catalogue of the new pack must be a later version,
+/// or of the same day and provably the same file. Everything else stays: what
+/// the person added, and one of the same day whose content differs or is not
+/// known.
+pub(super) fn replaced<'a, T: Copy>(
+    new_id: &str,
+    new: &ByName<'a, T>,
+    digest_of: impl Fn(T) -> Option<&'a str>,
+    list: impl Iterator<Item = Listed<'a>>,
+) -> Vec<Replaced<T>> {
+    list.enumerate()
+        .filter_map(|(at, entry)| {
+            let (owner, path) = entry.ownership.imported_tosec_release_pack()?;
+            if owner == new_id {
+                return None;
+            }
+            let (new_name, by) = new.version_of(entry.name, path)?;
+            let same = release_date(new_name) == release_date(entry.name);
+            if same && digest_of(by)? != noted_digest(entry.origin?)? {
+                return None;
+            }
+            Some(Replaced { at, by, same })
+        })
+        .collect()
+}
+
+/// The SHA-256 that `TosecDatProvenance::summary` notes in the origin of an
+/// entry.
+pub(super) fn noted_digest(origin: &str) -> Option<&str> {
+    origin.split("; sha256 ").skip(1).find_map(|rest| {
+        let (digest, _) = rest.split_once(';')?;
+        (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(digest)
+    })
 }
 
 /// `2025-03-13` of `Name (TOSEC-v2025-03-13_CM)`.
@@ -96,15 +162,19 @@ pub fn pack_change<'a>(
     }));
     let mut change = PackChange::default();
     let mut newer = vec![false; selected.len()];
+    let mut same = vec![false; selected.len()];
     let mut have = vec![false; selected.len()];
     let mut systems: Vec<&str> = Vec::new();
     for entry in list {
         if let Some((owner, path)) = entry.ownership.imported_tosec_release_pack() {
             change.pack_in_list = true;
-            let same = |dat: &&TosecPackDat| owner == pack_id && dat.relative_path == *path;
-            if let Some(index) = selected.iter().position(same) {
+            let of_this = |dat: &&TosecPackDat| owner == pack_id && dat.relative_path == *path;
+            if let Some(index) = selected.iter().position(of_this) {
                 have[index] = true;
-            } else if let Some(index) = by_name.newer_version_of(&entry.display_name, path) {
+            } else if owner == pack_id
+                && let Some(index) = by_name.newer_version_of(&entry.display_name, path)
+            {
+                // The same pack, changed in its folder.
                 newer[index] = true;
             }
         }
@@ -114,9 +184,24 @@ pub fn pack_change<'a>(
             systems.extend(crate::platform::equivalent_platform_ids(system));
         }
     }
+    let listed = list.iter().map(|entry| Listed {
+        ownership: &entry.ownership,
+        name: &entry.display_name,
+        origin: entry.origin.as_deref(),
+    });
+    let digest_of = |index: usize| selected[index].content_sha256.as_deref();
+    for one in replaced(pack_id, &by_name, digest_of, listed) {
+        let kind = if one.same { &mut same } else { &mut newer };
+        kind[one.by] = true;
+    }
     change.newer = newer.iter().filter(|newer| **newer).count();
+    let only_same = same
+        .iter()
+        .zip(&newer)
+        .filter(|(same, newer)| **same && !**newer);
+    change.same = only_same.count();
     for (index, dat) in selected.iter().enumerate() {
-        if newer[index] || have[index] {
+        if newer[index] || same[index] || have[index] {
             continue;
         }
         change.added += 1;
@@ -210,6 +295,7 @@ mod tests {
         assert!(sure.only_adds());
         for unsure in [
             PackChange { newer: 1, ..sure },
+            PackChange { same: 1, ..sure },
             PackChange {
                 beside_others: 1,
                 ..sure

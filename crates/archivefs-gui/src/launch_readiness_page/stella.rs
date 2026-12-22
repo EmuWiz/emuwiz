@@ -332,6 +332,37 @@ mod tests {
         (dir, roots, plan, candidate)
     }
 
+    /// The card says the builder's own reason (not a guess) for Hatari, RMG,
+    /// Stella, Snes9x and Mesen alike: all five go through `builder_verdict`.
+    #[test]
+    fn the_play_card_gives_the_builders_own_reason_for_a_declined_stella_game() {
+        let _worker = crate::storage_gate::as_worker();
+        let (dir, _roots, plan, mut candidate) = fixture(0);
+        let odd = dir.path().join("homebrew.zzz");
+        std::fs::write(&odd, vec![0x5a_u8; 4096]).unwrap();
+        candidate.content.resolved_path = Some(odd);
+        let reason = offer_for(&plan, &candidate)
+            .expect("a Stella candidate")
+            .err()
+            .expect("an unsupported file is declined");
+        assert_eq!(
+            super::super::builder_verdict(&plan, &candidate),
+            Some(Err(reason))
+        );
+    }
+
+    /// A game the builder accepts is "accepted": the card then builds the
+    /// request once more instead of reading "no safe emulator".
+    #[test]
+    fn a_game_the_builder_accepts_is_reported_as_accepted() {
+        let _worker = crate::storage_gate::as_worker();
+        let (_dir, _roots, plan, candidate) = fixture(0);
+        assert_eq!(
+            super::super::builder_verdict(&plan, &candidate),
+            Some(Ok(()))
+        );
+    }
+
     #[test]
     fn selected_atari2600_starts_and_reports_exit_without_touching_the_game() {
         // Reads the row's link answer as a background worker does.

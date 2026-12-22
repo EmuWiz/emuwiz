@@ -30,6 +30,18 @@ fn throwaway_home() -> &'static Path {
     })
 }
 
+/// Held for the length of one test. Every test here writes to the one Undo seal
+/// store in the shared home, from this process and from the CLIs it starts. Run
+/// together on a slow disk, a writer could wait longer than the 10 s the
+/// program allows and fail with "database is locked", which says nothing
+/// about the rollback under test.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn run_cli(args: &[&str]) -> Output {
     let home = throwaway_home();
     Command::new(env!("CARGO_BIN_EXE_emuwiz-cli"))
@@ -156,6 +168,7 @@ fn scan_and_apply(dir: &Path, dat: &Path, roms: &Path) -> (PathBuf, String) {
 // 1. FullyRolledBack => success (exit code 0).
 #[test]
 fn fully_rolled_back_exits_successfully() {
+    let _alone = one_at_a_time();
     let dir = temp();
     let (dat, roms) = single_fixture(dir.path());
     let (journal_dir, transaction_id) = scan_and_apply(dir.path(), &dat, &roms);
@@ -181,6 +194,7 @@ fn fully_rolled_back_exits_successfully() {
 // still printed.
 #[test]
 fn partially_rolled_back_exits_non_zero() {
+    let _alone = one_at_a_time();
     let dir = temp();
     let (dat, roms) = three_entry_fixture(dir.path());
     let (journal_dir, transaction_id) = scan_and_apply(dir.path(), &dat, &roms);
@@ -220,6 +234,7 @@ fn partially_rolled_back_exits_non_zero() {
 // still printed.
 #[test]
 fn rollback_failed_exits_non_zero() {
+    let _alone = one_at_a_time();
     let dir = temp();
     let (dat, roms) = single_fixture(dir.path());
     let (journal_dir, transaction_id) = scan_and_apply(dir.path(), &dat, &roms);
@@ -250,6 +265,7 @@ fn rollback_failed_exits_non_zero() {
 // 4. JSON output is still emitted before the non-zero exit on failure.
 #[test]
 fn json_output_is_emitted_before_the_non_zero_return_on_failure() {
+    let _alone = one_at_a_time();
     let dir = temp();
     let (dat, roms) = single_fixture(dir.path());
     let (journal_dir, transaction_id) = scan_and_apply(dir.path(), &dat, &roms);
@@ -434,6 +450,7 @@ impl Converted {
 /// back byte-identical first, and only then is the CHD removed.
 #[test]
 fn chd_undo_restores_quarantined_originals_before_removing_the_chd() {
+    let _alone = one_at_a_time();
     let Some(disc) = Converted::new(ChdConversionSourceMode::QuarantineSource) else {
         return;
     };
@@ -479,6 +496,7 @@ fn chd_undo_restores_quarantined_originals_before_removing_the_chd() {
 /// restart still works, and reports itself as a conversion in JSON.
 #[test]
 fn chd_undo_after_restart_with_kept_originals_reports_json() {
+    let _alone = one_at_a_time();
     let Some(disc) = Converted::new(ChdConversionSourceMode::KeepSource) else {
         return;
     };
@@ -505,6 +523,7 @@ fn chd_undo_after_restart_with_kept_originals_reports_json() {
 /// verified CHD is kept byte-identical, and nothing foreign is overwritten.
 #[test]
 fn chd_undo_with_blocked_restoration_keeps_the_chd_and_exits_non_zero() {
+    let _alone = one_at_a_time();
     let Some(disc) = Converted::new(ChdConversionSourceMode::QuarantineSource) else {
         return;
     };
@@ -556,6 +575,7 @@ fn chd_undo_with_blocked_restoration_keeps_the_chd_and_exits_non_zero() {
 /// (files and journals byte-identical), and says what to do instead.
 #[test]
 fn chd_undo_of_a_legacy_unpaired_output_journal_is_refused_untouched() {
+    let _alone = one_at_a_time();
     for mode in [
         ChdConversionSourceMode::QuarantineSource,
         ChdConversionSourceMode::KeepSource,
@@ -614,6 +634,7 @@ fn chd_undo_of_a_legacy_unpaired_output_journal_is_refused_untouched() {
 /// is not labelled as a conversion.
 #[test]
 fn non_chd_rollback_is_unchanged_by_the_chd_route() {
+    let _alone = one_at_a_time();
     let dir = temp();
     let (dat, roms) = single_fixture(dir.path());
     let (journal_dir, transaction_id) = scan_and_apply(dir.path(), &dat, &roms);
@@ -686,6 +707,7 @@ fn json_keys(value: &serde_json::Value) -> Vec<String> {
 /// refused. The `failed` entries stay `{path, reason}` objects.
 #[test]
 fn non_chd_failed_rollback_json_keeps_its_exact_shape_and_exit_code() {
+    let _alone = one_at_a_time();
     type Tamper = fn(&Path);
     let cases: [(&str, Tamper); 3] = [
         ("destination replaced", |roms| {
@@ -733,6 +755,7 @@ fn non_chd_failed_rollback_json_keeps_its_exact_shape_and_exit_code() {
 /// distinguishes the restored originals from the unverified published object.
 #[test]
 fn chd_undo_that_restores_originals_but_cannot_remove_the_chd_says_so() {
+    let _alone = one_at_a_time();
     let Some(disc) = Converted::new(ChdConversionSourceMode::QuarantineSource) else {
         return;
     };
@@ -897,6 +920,7 @@ esac
 
     #[test]
     fn undo_with_the_original_kept_withdraws_only_the_compressed_copy() {
+        let _alone = super::one_at_a_time();
         let Some(converted) = Recompressed::new(RecompressSourceMode::KeepSource) else {
             return;
         };
@@ -910,6 +934,7 @@ esac
 
     #[test]
     fn undo_restores_a_quarantined_original_before_the_copy_is_withdrawn() {
+        let _alone = super::one_at_a_time();
         let Some(converted) = Recompressed::new(RecompressSourceMode::QuarantineSource) else {
             return;
         };
@@ -925,6 +950,7 @@ esac
 
     #[test]
     fn undo_never_withdraws_the_copy_while_the_original_is_unproven() {
+        let _alone = super::one_at_a_time();
         let Some(converted) = Recompressed::new(RecompressSourceMode::QuarantineSource) else {
             return;
         };

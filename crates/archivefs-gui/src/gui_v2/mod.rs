@@ -123,6 +123,7 @@ pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
     remove_as_the_page_does, shown_after_library_load,
 };
+mod controller_panel;
 mod enhancements_panel;
 mod media_sets_tool;
 mod media_sources;
@@ -704,6 +705,7 @@ pub(super) struct App {
     picture_style: picture_style::PictureStyleState,
     ps2_style: ps2_style::Ps2StyleState,
     enhancements: enhancements_panel::EnhancementsState,
+    pcsx2_controller: controller_panel::ControllerState,
     hackhash: hackhash::HackHashPageState,
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
@@ -884,6 +886,7 @@ impl App {
             picture_style: picture_style::PictureStyleState::default(),
             ps2_style: ps2_style::Ps2StyleState::default(),
             enhancements: enhancements_panel::EnhancementsState::default(),
+            pcsx2_controller: controller_panel::ControllerState::default(),
             hackhash: hackhash::HackHashPageState::new(),
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,
@@ -3657,6 +3660,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         archivefs_core::identity_source::hashing::mark_interface_thread();
+        if std::mem::take(&mut self.pcsx2_controller.open_setup)
+            | std::mem::take(&mut self.ps2_style.open_setup)
+        {
+            self.go(Route::Section(Section::Emulators));
+        }
         self.hold_exit_during_apt(ui.ctx());
         // A frame that stalls says where it was (never in tests).
         if !cfg!(test) {

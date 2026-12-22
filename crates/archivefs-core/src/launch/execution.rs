@@ -1472,7 +1472,7 @@ impl LaunchedRetroArchProcess {
             if let Some(layout) = self.linked_media.take() {
                 // Removes only the links EmuWiz made; anything else in the
                 // folder (a save the core wrote there) stays.
-                super::linked_media::retire_linked_media(layout);
+                super::linked_media::retire_linked_media_in_background(layout);
             }
         }
         self.watched.poll()
@@ -2714,11 +2714,17 @@ pub fn prepare_retroarch_launch_with_playlist(
         let media = super::linked_media::resolve_linked_media(content)
             .map_err(refuse)?
             .ok_or_else(|| refuse("it is not a disc sheet or disc list".into()))?;
-        let staged = super::linked_media::stage_linked_media(
-            &super::linked_media::linked_media_root(),
-            &media,
-        )
-        .map_err(refuse)?;
+        let root = super::linked_media::linked_media_root();
+        // Layouts a crashed earlier launch left behind (never one in use),
+        // as the other emulators' launches tidy them.
+        let tidy = super::linked_media::retire_idle_linked_layouts(&root);
+        if !tidy.busy.is_empty() {
+            log::info!(
+                "linked-game clean-up left {} layout(s) that another launch or a running game still uses",
+                tidy.busy.len()
+            );
+        }
+        let staged = super::linked_media::stage_linked_media(&root, &media).map_err(refuse)?;
         swap_content_argument(&mut command.arguments, content, &staged.launch_path)
             .map_err(refuse)?;
         super::linked_media::recheck_linked_media(&staged).map_err(refuse)?;
