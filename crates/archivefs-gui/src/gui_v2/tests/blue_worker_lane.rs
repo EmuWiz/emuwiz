@@ -287,3 +287,19 @@ fn every_list_request_gets_one_answer_with_its_own_generation() {
     // The newest is always worked out in full.
     assert!(answered.contains_key(&120));
 }
+
+/// A list request that cannot be sent leaves no list waiting for ever: the
+/// waiting state ends at once and the notice says why.
+#[test]
+fn a_list_request_that_cannot_start_does_not_leave_the_list_waiting() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.loaded = true;
+    app.filter_inflight = false;
+    app.filter_dirty = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    app.poll(&context);
+    assert!(app.filter_dirty.is_none(), "the request was tried");
+    assert!(!app.filter_inflight, "nothing will answer it");
+    assert!(app.notice.is_some());
+}

@@ -3502,7 +3502,7 @@ impl App {
             self.filter_dirty = None;
             self.filter_inflight = true;
             self.filter_sent = Some(Instant::now());
-            self.send(
+            let sent = self.send(
                 0,
                 Command::Filter {
                     library: self.library.clone(),
@@ -3510,6 +3510,12 @@ impl App {
                     generation: self.filter_generation,
                 },
             );
+            if !sent {
+                // Nothing will answer: the list must not wait for ever. The
+                // notice already says the action could not start.
+                self.filter_inflight = false;
+                self.filter_sent = None;
+            }
         }
         if self.romm_library_load_needed() {
             let id =

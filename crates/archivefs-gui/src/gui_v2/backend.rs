@@ -386,10 +386,6 @@ pub(super) enum Command {
 }
 
 impl Command {
-    /// Undo and recovery commands jump the queue: they run before any other
-    /// command still waiting, though never alongside one (Night Watch S11-04).
-    /// They are all small, and a person asking to put something back should
-    /// not wait behind a long preview queued earlier.
     /// The command's name, for the worker's timing line in the log.
     pub(super) fn label(&self) -> &'static str {
         match self {
@@ -455,6 +451,10 @@ impl Command {
         }
     }
 
+    /// Undo and recovery commands jump the queue: they run before any other
+    /// command still waiting, though never alongside one (Night Watch S11-04).
+    /// They are all small, and a person asking to put something back should
+    /// not wait behind a long preview queued earlier.
     pub(super) fn is_recovery(&self) -> bool {
         matches!(
             self,
