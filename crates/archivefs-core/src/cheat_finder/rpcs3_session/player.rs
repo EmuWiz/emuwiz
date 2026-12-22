@@ -1,0 +1,213 @@
+//! Starting a Cheat Finder session on the player's own RPCS3, from a game
+//! file alone: the one way in for the command line and for Blue.
+
+use std::path::{Path, PathBuf};
+
+use super::super::finder::StartFailure;
+use super::super::kept_log::default_kept_logs_dir;
+use super::super::profiles::{self, RPCS3_PROFILE_ID};
+use super::super::standalone::flatpak::Devices;
+use super::super::standalone::run::{StandaloneArgs, StandaloneRun};
+use super::super::standalone::{Environment, SaveChoice, Waits};
+use super::super::verified_builds::installed_flatpak_commit;
+use super::{APP_ID, Output, Rpcs3Emulator, Rpcs3Files, Rpcs3Flatpak};
+
+/// What the player chose for a session on RPCS3.
+#[derive(Debug, Clone, Default)]
+pub struct Rpcs3Start {
+    /// Search without the frame counter's help.
+    pub blind: bool,
+    /// A test: the picture is drawn on the graphics card on a test display,
+    /// with no input device and no sound. Otherwise RPCS3 is as the player
+    /// has it.
+    pub test_graphics: bool,
+    /// A test with nothing drawn at all.
+    pub test_silent: bool,
+    /// The game's title id, when the caller already knows it.
+    pub title_id: Option<String>,
+}
+
+fn refusal(reason: impl Into<String>) -> StartFailure {
+    StartFailure {
+        reason: reason.into(),
+        closing: None,
+        diagnostics: None,
+        kept_log: None,
+    }
+}
+
+/// How long a session may take to reach a game in play with its heap.
+pub const START_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
+
+/// The title id in a `PARAM.SFO` file's bytes.
+pub fn title_id_from_sfo(bytes: &[u8]) -> Option<String> {
+    let word = |at: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    if bytes.get(..4)? != b"\0PSF" {
+        return None;
+    }
+    let (keys, data, count) = (word(8)?, word(12)?, word(16)?.min(256));
+    for i in 0..count {
+        let entry = 20 + i * 16;
+        let key_at =
+            keys + u16::from_le_bytes(bytes.get(entry..entry + 2)?.try_into().ok()?) as usize;
+        let key = bytes.get(key_at..)?.split(|b| *b == 0).next()?;
+        if key == b"TITLE_ID" {
+            let at = data + word(entry + 12)?;
+            let value = bytes.get(at..at + 16)?.split(|b| *b == 0).next()?;
+            let text = std::str::from_utf8(value).ok()?;
+            return (!text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .then(|| text.to_string());
+        }
+    }
+    None
+}
+
+/// The title id of the game `content` (its program, or a folder holding
+/// it): read from the `PARAM.SFO` beside it, within a small size.
+pub fn title_id_of(content: &Path) -> Option<String> {
+    let mut candidates = Vec::new();
+    let mut at = Some(content);
+    for _ in 0..4 {
+        let Some(dir) = at else { break };
+        candidates.push(dir.join("PARAM.SFO"));
+        candidates.push(dir.join("PS3_GAME").join("PARAM.SFO"));
+        at = dir.parent();
+    }
+    candidates.into_iter().find_map(|file| {
+        let meta = std::fs::symlink_metadata(&file).ok()?;
+        (meta.is_file() && meta.len() <= 64 * 1024)
+            .then(|| std::fs::read(&file).ok())
+            .flatten()
+            .and_then(|bytes| title_id_from_sfo(&bytes))
+    })
+}
+
+/// Starts a Cheat Finder session for `content` on the player's RPCS3.
+/// `parent` is where the session's own folder is made.
+pub fn start_for_player(
+    content: PathBuf,
+    parent: PathBuf,
+    options: &Rpcs3Start,
+) -> Result<StandaloneRun<Rpcs3Emulator>, StartFailure> {
+    let profile = profiles::by_id(RPCS3_PROFILE_ID)
+        .ok_or_else(|| refusal("Cheat Finder has no PlayStation 3 support in this version"))?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .ok_or_else(|| refusal("EmuWiz could not find your home folder"))?;
+    let title_id = options
+        .title_id
+        .clone()
+        .or_else(|| title_id_of(&content))
+        .ok_or_else(|| {
+            refusal(
+                "EmuWiz could not tell which PlayStation 3 game this is (no PARAM.SFO beside \
+                 it), so Cheat Finder cannot make sure RPCS3 runs the same game. Nothing was \
+                 started",
+            )
+        })?;
+    let user_dir = std::env::var_os("FLATPAK_USER_DIR")
+        .map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share/flatpak"));
+    let commit = installed_flatpak_commit(&user_dir, APP_ID).map_err(|_| {
+        refusal(
+            "EmuWiz could not find RPCS3 installed as a Flatpak for you, so it cannot start it \
+             safely. Install RPCS3 first",
+        )
+    })?;
+    let own = home.join(".var/app").join(APP_ID);
+    let config = own.join("config/rpcs3");
+    let dev_flash = config.join("dev_flash");
+    if !dev_flash.is_dir() {
+        return Err(refusal(
+            "RPCS3 has no firmware installed yet. Start RPCS3 once and install the PlayStation 3 \
+             firmware, then try again",
+        ));
+    }
+    let exdata = config.join("dev_hdd0/home/00000001/exdata");
+    let test = options.test_graphics || options.test_silent;
+    let output = match (options.test_graphics, options.test_silent) {
+        (true, _) => Output::Graphics,
+        (false, true) => Output::Silent,
+        _ => Output::AsPlayed,
+    };
+    let emulator = Rpcs3Emulator::new(
+        Rpcs3Flatpak {
+            flatpak: PathBuf::from("/usr/bin/flatpak"),
+            user_dir,
+            commit,
+            devices: if options.test_graphics {
+                Devices::GraphicsOnly
+            } else if test {
+                Devices::Hidden
+            } else {
+                Devices::AsInstalled
+            },
+            protect: vec![own, home.join(".config/rpcs3")],
+            extra_options: Vec::new(),
+        },
+        Rpcs3Files {
+            dev_flash,
+            exdata: exdata.is_dir().then_some(exdata),
+        },
+        &title_id,
+        output,
+    );
+    let mut waits = Waits::default();
+    waits.connect = START_WAIT;
+    StandaloneRun::start(
+        emulator,
+        StandaloneArgs {
+            profile,
+            scratch_parent: parent,
+            content,
+            saves: SaveChoice::Fresh,
+            environment: Environment::from_process(),
+            waits,
+            kept_logs: default_kept_logs_dir(),
+            store_root: StandaloneRun::<Rpcs3Emulator>::default_store(),
+            blind: options.blind,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sfo(title: &str) -> Vec<u8> {
+        // header(20) + one entry(16) + key table + data table
+        let keys = 36usize;
+        let key = b"TITLE_ID\0";
+        let data = keys + key.len();
+        let mut v = Vec::new();
+        v.extend_from_slice(b"\0PSF");
+        v.extend_from_slice(&0x101u32.to_le_bytes());
+        v.extend_from_slice(&(keys as u32).to_le_bytes());
+        v.extend_from_slice(&(data as u32).to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&0x204u16.to_le_bytes());
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(key);
+        let mut value = title.as_bytes().to_vec();
+        value.resize(16, 0);
+        v.extend_from_slice(&value);
+        v
+    }
+
+    #[test]
+    fn the_title_id_is_read_from_a_param_sfo() {
+        assert_eq!(
+            title_id_from_sfo(&sfo("NPEB00526")).as_deref(),
+            Some("NPEB00526")
+        );
+        assert_eq!(title_id_from_sfo(b"nope"), None);
+        assert_eq!(title_id_from_sfo(&sfo("../x")), None);
+    }
+}

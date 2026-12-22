@@ -1,0 +1,351 @@
+//! A Cheat Finder session with RPCS3 (the PlayStation 3), started by EmuWiz
+//! itself: the [`StandaloneEmulator`] for RPCS3.
+//!
+//! EmuWiz starts the player's RPCS3 Flatpak in its own sandbox
+//! ([`super::standalone::flatpak`]) with a profile made in the session's own
+//! folder: RPCS3's settings name a GDB server on a socket inside that
+//! folder, the firmware is a copy, and the game is only read. The
+//! connection to that server is made once and **kept**: RPCS3 stops
+//! answering a new connection while the game runs after one was closed
+//! (measured 2026-12-22, RPCS3 0.0.42).
+//!
+//! What a player should know, and where it is handled:
+//!
+//! - **Every wait is bounded.** Both directions of the socket have a
+//!   timeout ([`ANSWER`]), so no look, write or read waits for a frozen
+//!   RPCS3 for longer than that per step.
+//! - **A game is never left stopped.** Connecting stops the game; it runs
+//!   again as soon as the connection is made, and again after every look.
+//!   When the session closes (or the backend is let go of for any reason)
+//!   the game is told to run first and the connection is closed after.
+//! - **If EmuWiz itself dies** while the game is stopped, RPCS3 freezes
+//!   the game for good. The sandbox ends with EmuWiz (`--die-with-parent`),
+//!   so the frozen RPCS3 does not stay behind; a start that gets no answer
+//!   from RPCS3 says to stop the game in RPCS3 and start it again.
+//! - **A game paused in RPCS3's own window** cannot be told apart from a
+//!   running one by the debugger alone; see [`super::rpcs3_backend`].
+//! - **Saves.** A session starts from a fresh profile: the player's own
+//!   PlayStation 3 saves are neither read nor written, and progress made in
+//!   a session is not kept (see [`NO_SAVES`]).
+
+use std::ffi::OsString;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use archivefs_memscan::MemoryBackend;
+
+use super::gdb_remote::GdbRemote;
+use super::rpcs3_backend::{FRAME_NOTE, Rpcs3Backend};
+use super::rpcs3_work::Rpcs3Work;
+use super::standalone::flatpak::{Devices, FlatpakApp};
+use super::standalone::{LaunchPlan, SaveChoice, StandaloneEmulator};
+
+pub mod player;
+
+/// RPCS3's Flatpak application id.
+pub const APP_ID: &str = "net.rpcs3.RPCS3";
+/// Said to the player once, with every session.
+pub const NO_SAVES: &str = "This session starts with no saves: your own PlayStation 3 saves are not \
+     read or changed, and progress made here is not kept.";
+const DEBUGGER: &str = "gdb.sock";
+/// The longest a socket path may be (`sockaddr_un`).
+pub const SOCKET_PATH_MAX: usize = 107;
+/// The longest RPCS3 may take over one answer, in either direction. A look,
+/// change or read is several answers; none waits longer than this for one.
+pub const ANSWER: Duration = Duration::from_millis(1500);
+/// RPCS3 creates its heap about a minute after boot (measured); a session
+/// is ready only once it exists.
+const HEAP: u64 = 0x3000_0000;
+/// The most licence files copied into a session.
+const MAX_LICENCES: usize = 256;
+/// The largest licence file copied.
+const MAX_LICENCE_BYTES: u64 = 4096;
+
+/// How RPCS3 is installed: the player's Flatpak.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rpcs3Flatpak {
+    pub flatpak: PathBuf,
+    pub user_dir: PathBuf,
+    /// The deployment started (64 hex digits): the one installed.
+    pub commit: String,
+    pub devices: Devices,
+    /// The player's own RPCS3 folders: absent or read-only in the sandbox.
+    pub protect: Vec<PathBuf>,
+    /// Further `flatpak run` options.
+    pub extra_options: Vec<OsString>,
+}
+
+/// What a session reads of the player's RPCS3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rpcs3Files {
+    /// The player's firmware folder (`dev_flash`): copied, never changed.
+    pub dev_flash: PathBuf,
+    /// The player's licence folder (`exdata`): its small `.rap` files are
+    /// copied (0600) for games that need one. Never printed or reported.
+    pub exdata: Option<PathBuf>,
+}
+
+/// How the session shows and plays the game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// The player's own settings for picture and sound (the defaults).
+    AsPlayed,
+    /// A test: nothing is drawn and no sound is made.
+    Silent,
+    /// A test on the graphics card, no sound.
+    Graphics,
+}
+
+/// RPCS3, for one game.
+pub struct Rpcs3Emulator {
+    pub flatpak: Rpcs3Flatpak,
+    pub files: Rpcs3Files,
+    /// The game's title id (for example `NPEB00526`), from its own files.
+    pub title_id: String,
+    pub output: Output,
+    /// The connection, made once and kept while the game starts.
+    pending: Option<Rpcs3Backend<UnixStream>>,
+    notes: Vec<String>,
+}
+
+impl Rpcs3Emulator {
+    pub fn new(flatpak: Rpcs3Flatpak, files: Rpcs3Files, title_id: &str, output: Output) -> Self {
+        Self {
+            flatpak,
+            files,
+            title_id: title_id.to_string(),
+            output,
+            pending: None,
+            notes: vec![FRAME_NOTE.to_string(), NO_SAVES.to_string()],
+        }
+    }
+
+    /// What the player must be told about this session, in plain words.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// Only starting from nothing is offered (see [`NO_SAVES`]).
+    pub fn save_choices(&self) -> Vec<SaveChoice> {
+        vec![SaveChoice::Fresh]
+    }
+}
+
+fn plain_title(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 16 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// `path` as a YAML double-quoted scalar; refuses what cannot be held.
+fn quoted(path: &Path) -> Result<String, String> {
+    match path.to_str() {
+        Some(text) if !text.contains(['"', '\\']) && !text.chars().any(char::is_control) => {
+            Ok(format!("\"{text}\""))
+        }
+        _ => Err(format!(
+            "{} has a name RPCS3's settings cannot hold",
+            path.display()
+        )),
+    }
+}
+
+/// Copies the folder `from` into the new folder `to`, plain files and
+/// folders only; links and anything else are refused, never followed.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    let told = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(to)
+        .map_err(|e| told(to, e))?;
+    for entry in std::fs::read_dir(from).map_err(|e| told(from, e))? {
+        let entry = entry.map_err(|e| told(from, e))?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type().map_err(|e| told(&source, e))?;
+        if kind.is_dir() {
+            copy_tree(&source, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target).map_err(|e| told(&source, e))?;
+        } else {
+            return Err(format!(
+                "{} is not a plain file or folder",
+                source.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Rpcs3Emulator {
+    /// The folder RPCS3 reads its settings from, inside scratch.
+    fn config_dir(&self, app: &FlatpakApp, scratch: &Path) -> PathBuf {
+        app.app_data(scratch).join("config").join("rpcs3")
+    }
+
+    fn settings(&self, socket: &Path) -> Result<String, String> {
+        let mut text = String::from("Miscellaneous:\n");
+        text.push_str(&format!("  GDB Server: {}\n", quoted(socket)?));
+        text.push_str("  Automatically start games after boot: true\n");
+        text.push_str("  Exit RPCS3 when process finishes: false\n");
+        text.push_str("  Show PPU compilation hint: false\n");
+        text.push_str("  Start games in fullscreen mode: false\n");
+        text.push_str("Input/Output:\n  Keyboard: \"Null\"\n  Mouse: \"Null\"\n");
+        match self.output {
+            Output::AsPlayed => {}
+            Output::Silent => {
+                text.push_str("Video:\n  Renderer: \"Null\"\nAudio:\n  Renderer: \"Null\"\n");
+            }
+            Output::Graphics => {
+                text.push_str("Video:\n  Renderer: \"Vulkan\"\nAudio:\n  Renderer: \"Null\"\n");
+            }
+        }
+        Ok(text)
+    }
+
+    /// The small licence files the player's RPCS3 holds, copied into the
+    /// session's own profile.
+    fn bring_licences(&self, into: &Path) -> Result<(), String> {
+        let Some(exdata) = &self.files.exdata else {
+            return Ok(());
+        };
+        let Ok(entries) = std::fs::read_dir(exdata) else {
+            return Ok(());
+        };
+        let mut copied = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else { continue };
+            if !text.ends_with(".rap") || text.contains(['/', '\\']) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_LICENCE_BYTES {
+                continue;
+            }
+            if copied >= MAX_LICENCES {
+                break;
+            }
+            super::standalone::bring_copy(&entry.path(), into, text)?;
+            copied += 1;
+        }
+        Ok(())
+    }
+}
+
+impl StandaloneEmulator for Rpcs3Emulator {
+    type Backend = Rpcs3Work<UnixStream>;
+
+    fn prepare(
+        &mut self,
+        scratch: &Path,
+        content: &Path,
+        saves: SaveChoice,
+    ) -> Result<LaunchPlan, String> {
+        if saves != SaveChoice::Fresh {
+            return Err(NO_SAVES.into());
+        }
+        if !plain_title(&self.title_id) {
+            return Err("the game's title id is not a plain id".into());
+        }
+        let must_not_write = {
+            let mut paths = self.flatpak.protect.clone();
+            paths.push(self.files.dev_flash.clone());
+            paths.extend(self.files.exdata.clone());
+            paths
+        };
+        let app = FlatpakApp {
+            flatpak: self.flatpak.flatpak.clone(),
+            user_dir: self.flatpak.user_dir.clone(),
+            system: false,
+            app_id: APP_ID.into(),
+            commit: Some(self.flatpak.commit.clone()),
+            read_write: vec![scratch.to_path_buf()],
+            read_only: vec![content.to_path_buf()],
+            devices: self.flatpak.devices,
+            must_not_write,
+            inside_environment: Vec::new(),
+            extra_options: self.flatpak.extra_options.clone(),
+        };
+        let config = self.config_dir(&app, scratch);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&config)
+            .map_err(|e| format!("{}: {e}", config.display()))?;
+        let socket = scratch.join(DEBUGGER);
+        let length = socket.as_os_str().len();
+        if length > SOCKET_PATH_MAX {
+            return Err(format!(
+                "the session folder's path is too long for RPCS3's debugger socket ({length} \
+                 bytes, at most {SOCKET_PATH_MAX}): choose a session folder with a shorter path"
+            ));
+        }
+        copy_tree(&self.files.dev_flash, &config.join("dev_flash"))?;
+        let exdata = config
+            .join("dev_hdd0")
+            .join("home")
+            .join("00000001")
+            .join("exdata");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&exdata)
+            .map_err(|e| format!("{}: {e}", exdata.display()))?;
+        self.bring_licences(&exdata)?;
+        let settings = self.settings(&socket)?;
+        std::fs::write(config.join("config.yml"), settings)
+            .map_err(|e| format!("{}: {e}", config.join("config.yml").display()))?;
+        // The game's own program: a folder holding it, or the program itself.
+        let arguments: Vec<OsString> = vec!["--no-gui".into(), content.into()];
+        app.plan(scratch, arguments, vec![socket])
+    }
+
+    /// Made once; then, until the game is in play with its heap, "not yet".
+    /// The connection is kept between tries: closing it would stop RPCS3
+    /// answering.
+    fn connect(&mut self, scratch: &Path, _deadline: Instant) -> Result<Self::Backend, String> {
+        if self.pending.is_none() {
+            let told = |e: std::io::Error| format!("RPCS3's debugger: {e}");
+            let stream = UnixStream::connect(scratch.join(DEBUGGER)).map_err(told)?;
+            stream.set_read_timeout(Some(ANSWER)).map_err(told)?;
+            stream.set_write_timeout(Some(ANSWER)).map_err(told)?;
+            let gdb = GdbRemote::connect(stream).map_err(|e| {
+                format!(
+                    "RPCS3 did not answer ({e}). If EmuWiz stopped unexpectedly just before, \
+                     RPCS3 may be holding the game stopped: stop the game in RPCS3 and start it \
+                     again"
+                )
+            })?;
+            let mut backend = Rpcs3Backend::new(gdb, &self.title_id);
+            // Connecting stopped the game: let it run while it starts.
+            backend.resume().map_err(|e| e.to_string())?;
+            self.pending = Some(backend);
+        }
+        let backend = self.pending.as_mut().ok_or("no connection")?;
+        backend.probe().map_err(|e| e.to_string())?;
+        if !backend.regions().iter().any(|r| r.start >= HEAP) {
+            return Err("the game is still starting".into());
+        }
+        let backend = self.pending.take().ok_or("no connection")?;
+        Ok(Rpcs3Work::new(
+            backend,
+            &self.title_id,
+            &self.flatpak.commit,
+        ))
+    }
+
+    /// The game runs first, then RPCS3 is asked to leave.
+    fn ask_to_quit(&mut self, backend: &mut Self::Backend) -> Result<(), String> {
+        backend.backend().let_run();
+        Ok(())
+    }
+
+    fn quits_when_asked_to_terminate(&self) -> Option<&'static str> {
+        Some("rpcs3")
+    }
+}
+
+#[cfg(test)]
+mod tests;

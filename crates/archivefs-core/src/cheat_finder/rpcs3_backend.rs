@@ -123,6 +123,16 @@ impl<S: Read + Write> Rpcs3Backend<S> {
         self.gdb = GdbRemote::connect(stream).expect("a pretend RPCS3 answers");
     }
 
+    /// Tells the game to run, whatever is known of its state, and ignores a
+    /// failure (the caller is closing, or the connection is already gone).
+    /// Used before the session lets go of the connection, so that a game is
+    /// never left stopped behind it.
+    pub fn let_run(&mut self) {
+        if !self.gdb.is_running() {
+            let _ = self.gdb.resume();
+        }
+    }
+
     /// Remembers the program's start, once a game is loaded; later changes
     /// are refused unless it is unchanged.
     pub fn remember_program(&mut self) -> Result<(), BackendError> {
@@ -357,6 +367,15 @@ impl<S: Read + Write> Rpcs3Backend<S> {
             )),
             Err(other) => Err(other),
         }
+    }
+}
+
+impl<S: Read + Write> Drop for Rpcs3Backend<S> {
+    /// However the session ends, the game is told to run before the
+    /// connection closes: a game left stopped behind a closed connection
+    /// stays frozen.
+    fn drop(&mut self) {
+        self.let_run();
     }
 }
 
