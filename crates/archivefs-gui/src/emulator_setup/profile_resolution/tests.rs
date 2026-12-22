@@ -700,3 +700,23 @@ fn choosing_the_portable_installation_in_setup_keeps_it_launchable() {
     .expect("the chosen pair binds");
     assert_eq!(binding.executable, exe);
 }
+
+#[test]
+fn a_resolved_launch_does_not_also_search_the_folder_of_emuwizs_own_appimage() {
+    let machine = Machine::new();
+    let (exe, _root) = machine.portable("DuckStation");
+    let mut inputs = machine.inputs(&[&exe]);
+    // What `$APPIMAGE` of the running EmuWiz would put here.
+    inputs.roots.appimage_directory = Some(machine.home.join("emuwiz-own-appimage-folder"));
+    let selection = select_for_launch(&inputs);
+    assert!(
+        matches!(
+            selection.authority,
+            DuckStationLaunchAuthority::Authorised { .. }
+        ),
+        "{:?}",
+        selection.authority
+    );
+    assert_eq!(selection.roots.appimage_directory, None);
+    assert_eq!(selection.roots.explicit_executables, vec![exe]);
+}

@@ -278,6 +278,10 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
         "Inspect one cheat-install journal and rollback safety (read-only).",
     ),
     brief(
+        "retroarch-cheat-recover",
+        "List RetroArch cheats an earlier EmuWiz replaced or misplaced; --yes adds them back.",
+    ),
+    brief(
         "retroarch-cheat-rollback",
         "Roll back one cheat-install journal; defaults to dry-run.",
     ),

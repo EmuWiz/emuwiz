@@ -89,6 +89,7 @@ mod identity_review;
 mod identity_review_page;
 mod imagery;
 mod installed_look;
+mod installed_retry;
 mod job_card;
 mod known_discoveries_view;
 mod research_coverage;
@@ -262,6 +263,7 @@ mod whats_new;
 mod whdload_option_preview;
 mod wiiu_disc;
 mod wizzy_line;
+mod xbox_saves;
 mod zip_loose_duplicates;
 
 use crate::optical_conversion_page::OpticalConversionPageState;
@@ -1279,6 +1281,24 @@ impl App {
             self.scan_pause.scan_started();
         }
     }
+    /// A retry of the installed-games refresh ended (the library database was
+    /// busy at first): load the Library again to show what it added, or say
+    /// once, in one plain sentence, that it could not.
+    fn installed_games_retry_ended(&mut self, end: installed_retry::End) {
+        match end {
+            // Not `load` itself: a load may be running (the retry can end
+            // before it does) and would be skipped silently. The request is
+            // kept until `library_reload_due` can serve it.
+            installed_retry::End::Refreshed => self.library_reload_wanted = true,
+            installed_retry::End::GaveUp => {
+                self.notice = Some(Notice {
+                    message: installed_retry::GAVE_UP.into(),
+                    done: false,
+                    technical: "The installed-games refresh could not write the library database after several tries.".into(),
+                });
+            }
+        }
+    }
     /// Whether the embedded native app is writing the catalogue (a Sources
     /// action, an alias or platform change, a missing-entry removal, or a
     /// database load). Blue's own scan must not start meanwhile.
@@ -1443,6 +1463,18 @@ impl App {
             self.saves_states.card_restore.job = None;
         }
     }
+    fn start_xbox_saves(&mut self, label: &'static str, job: xbox_saves::Job) {
+        if self.saves_states.xbox.job.is_some() {
+            return;
+        }
+        let id = self
+            .activity
+            .queue(label, Route::Section(Section::Saves), false);
+        self.saves_states.xbox.job = Some(id);
+        if !self.send(id, Command::XboxSaves(Box::new(job))) {
+            self.saves_states.xbox.job = None;
+        }
+    }
     fn start_single_file_restore(&mut self, label: &'static str, job: single_file_restore::Job) {
         if self.saves_states.single_file.job.is_some() {
             return;
@@ -1480,6 +1512,10 @@ impl App {
         self.saves_states.loading = true;
         self.saves_states.job = Some(id);
         self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
+        // Xbox drives are read again with the saves.
+        self.saves_states.xbox.drives = None;
+        // A failed title-ID read is tried again (its drive may be back).
+        self.saves_states.xbox.forget_failed_title_reads();
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker
@@ -2778,6 +2814,11 @@ impl App {
             archivefs_core::launch::snes9x_saves::take_retention_notices(),
         );
         self.pbp_export.poll();
+        // A retry of the installed-games refresh (the library database was
+        // busy) ended: show what it added, or say once that it could not.
+        if let Some(end) = installed_retry::RETRIER.take_end() {
+            self.installed_games_retry_ended(end);
+        }
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
         }
@@ -2912,6 +2953,10 @@ impl App {
                                         "Save snapshots checked. No files were changed.".into(),
                                         None,
                                     );
+                                }
+                                Payload::XboxSaves(outcome) => {
+                                    let (message, ok) = xbox_saves::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
                                 }
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
@@ -3241,6 +3286,9 @@ impl App {
                             }
                             if self.saves_states.single_file.job == Some(id) {
                                 single_file_restore::job_failed(self, &error);
+                            }
+                            if self.saves_states.xbox.job == Some(id) {
+                                xbox_saves::job_failed(self, &error);
                             }
                             if self.saves_states.snapshots.create_job == Some(id) {
                                 self.saves_states.snapshots.create_job = None;

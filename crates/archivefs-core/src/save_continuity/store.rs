@@ -471,6 +471,9 @@ pub struct StoreHealth {
 pub struct SnapshotStore {
     root: PathBuf,
     budget_bytes: u64,
+    /// Free space a snapshot must leave behind. Always
+    /// [`FREE_SPACE_RESERVE_BYTES`]; only tests on a small RAM disk lower it.
+    reserve_bytes: u64,
 }
 
 static WORK_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -662,6 +665,7 @@ impl SnapshotStore {
         Ok(Self {
             root: root.to_path_buf(),
             budget_bytes,
+            reserve_bytes: FREE_SPACE_RESERVE_BYTES,
         })
     }
 
@@ -686,7 +690,17 @@ impl SnapshotStore {
         Ok(Self {
             root: root.to_path_buf(),
             budget_bytes: DEFAULT_BUDGET_BYTES,
+            reserve_bytes: FREE_SPACE_RESERVE_BYTES,
         })
+    }
+
+    /// The same store keeping `reserve_bytes` spare instead of
+    /// [`FREE_SPACE_RESERVE_BYTES`]. Tests only: a lease test may have to run
+    /// on a 64 MB /dev/shm, which the real reserve would refuse outright.
+    #[cfg(test)]
+    pub(crate) fn with_reserve_for_tests(mut self, reserve_bytes: u64) -> Self {
+        self.reserve_bytes = reserve_bytes;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -1230,9 +1244,10 @@ impl SnapshotStore {
 
     pub(crate) fn require_space(&self, new_bytes: u64) -> Result<(), ContinuityError> {
         let free = free_bytes(&self.root)?;
-        if free < new_bytes.saturating_add(FREE_SPACE_RESERVE_BYTES) {
+        let reserve = self.reserve_bytes;
+        if free < new_bytes.saturating_add(reserve) {
             return Err(ContinuityError::NoSpace(format!(
-                "{free} bytes free where the snapshots are kept; this needs {new_bytes} and EmuWiz keeps {FREE_SPACE_RESERVE_BYTES} spare"
+                "{free} bytes free where the snapshots are kept; this needs {new_bytes} and EmuWiz keeps {reserve} spare"
             )));
         }
         let stored = self.usage().stored_bytes;
