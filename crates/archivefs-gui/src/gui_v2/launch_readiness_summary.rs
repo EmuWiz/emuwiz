@@ -159,6 +159,61 @@ pub(crate) struct GameReadinessSummary {
     /// emulator", which opens the Launch page's per-emulator choice controls;
     /// without it a planner's sole pick left no way to set a default.
     pub(crate) other_emulator_choosable: bool,
+    /// Another route plays this game while the player's chosen copy stops
+    /// its own emulator: said on the game's card before Play, with that
+    /// refusal's own fixes ([`chosen_copy_aside`]).
+    pub(crate) chosen_copy_aside: Option<ChosenCopyAside>,
+}
+
+/// "RetroArch plays this game; your chosen Flycast isn't ready: <reason>.",
+/// with the fixes the chosen copy's refusal offers (Choose another, Look
+/// again, Use … instead, Set up emulator).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChosenCopyAside {
+    pub(crate) line: String,
+    pub(crate) fixes: Vec<(ReadinessAction, String)>,
+}
+
+/// The [`ChosenCopyAside`] for a plan whose automatic route starts the game
+/// while an emulator's option is stopped by the player's chosen copy of it
+/// (`chosen_copy::stopped_by_chosen_copy`). `None` when no such option, or
+/// when nothing starts the game (the refusal then speaks for the game).
+pub(crate) fn chosen_copy_aside(plan: &LaunchPlan) -> Option<ChosenCopyAside> {
+    use crate::emulator_setup::chosen_copy;
+    let route = selected_candidate(plan).filter(|candidate| {
+        candidate.readiness != LaunchReadiness::Blocked
+            && !chosen_copy::stopped_by_chosen_copy(candidate)
+    })?;
+    let route = match &route.target {
+        LaunchTarget::RetroArchCore { .. } => "RetroArch".to_owned(),
+        LaunchTarget::Standalone { adapter_id, .. } => chosen_copy::display_name_of(adapter_id)
+            .map_or_else(|| human_emulator_name(adapter_id), str::to_owned),
+    };
+    plan.candidates.iter().find_map(|candidate| {
+        let LaunchTarget::Standalone { adapter_id, .. } = &candidate.target else {
+            return None;
+        };
+        let display_name = chosen_copy::display_name_of(adapter_id)?;
+        let detail = candidate.blockers.iter().find(|blocker| {
+            blocker.kind == LaunchBlockerKind::ProfileIneligible
+                && chosen_copy::is_chosen_copy_text(&blocker.detail)
+        })?;
+        let mut fixes: Vec<(ReadinessAction, String)> = diagnosis::findings_for(candidate)
+            .iter()
+            .find(|finding| finding.cause == Cause::EmulatorSetupIncomplete)
+            .map(Finding::fixes)
+            .unwrap_or_default();
+        if fixes.is_empty() {
+            fixes.push((
+                ReadinessAction::SetUpEmulator,
+                action_label(ReadinessAction::SetUpEmulator).to_owned(),
+            ));
+        }
+        Some(ChosenCopyAside {
+            line: chosen_copy::plays_instead_sentence(&route, display_name, &detail.detail),
+            fixes,
+        })
+    })
 }
 
 pub(crate) fn project(
@@ -285,6 +340,14 @@ pub(crate) fn project(
     summary.freshness = freshness;
     attach_duckstation_resolver_notices(&mut summary, input);
     attach_findings(&mut summary, input);
+    if let LaunchReadinessInput::Plan { plan, .. } = input
+        && matches!(
+            summary.status,
+            ReadinessPresentationState::Ready | ReadinessPresentationState::ReadyWithWarnings
+        )
+    {
+        summary.chosen_copy_aside = chosen_copy_aside(plan);
+    }
     if freshness == ReadinessFreshness::Stale {
         summary.status = ReadinessPresentationState::Stale;
         summary.headline = "Readiness needs to be checked again".into();
@@ -1257,6 +1320,7 @@ fn base(
         attempt: None,
         cheat_notes: Vec::new(),
         other_emulator_choosable: false,
+        chosen_copy_aside: None,
     }
 }
 
@@ -1690,6 +1754,18 @@ pub(crate) fn show(
         });
         for warning in summary.warnings.iter().take(2) {
             ui.colored_label(crate::ui::theme::warning(ui), warning);
+        }
+        // Before Play: another route plays this game while the chosen copy
+        // stops its own emulator; that refusal's fixes are offered here.
+        if let Some(aside) = &summary.chosen_copy_aside {
+            ui.colored_label(crate::ui::theme::warning(ui), &aside.line);
+            ui.horizontal_wrapped(|ui| {
+                for (fix, label) in &aside.fixes {
+                    if ui.small_button(label.as_str()).clicked() {
+                        action = Some(*fix);
+                    }
+                }
+            });
         }
         for note in &summary.cheat_notes {
             note.show(ui);

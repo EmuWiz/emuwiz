@@ -306,6 +306,30 @@ pub(crate) fn stopped_by_chosen_copy(candidate: &LaunchCandidate) -> bool {
         })
 }
 
+/// The name the player knows the emulator saved under `adapter_id` by, for
+/// an emulator whose finders honour a saved choice.
+#[must_use]
+pub(crate) fn display_name_of(adapter_id: &str) -> Option<&'static str> {
+    CHOOSABLE
+        .iter()
+        .find(|entry| entry.adapter_id == adapter_id)
+        .map(|entry| entry.display_name)
+}
+
+/// The game's own card, when another route plays the game while the chosen
+/// copy stops its emulator: "RetroArch plays this game; your chosen Flycast
+/// isn't ready: <reason>." `detail` is the chosen copy's text on that
+/// emulator's entry.
+#[must_use]
+pub(crate) fn plays_instead_sentence(route: &str, display_name: &str, detail: &str) -> String {
+    let reason = if detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE) {
+        "it isn't used for these games yet"
+    } else {
+        detail.trim().trim_end_matches('.')
+    };
+    format!("{route} plays this game; your chosen {display_name} isn't ready: {reason}.")
+}
+
 /// Whether such a refusal is about a drive or folder that isn't available
 /// (the choice is kept), rather than a copy that has gone.
 #[must_use]
@@ -1422,7 +1446,7 @@ mod tests {
     /// Flycast core is the game's route today.
     fn dreamcast_after_both_steps(
         profiles: &[StandaloneProfileInput],
-        problem: ChosenCopyProblem,
+        problem: Option<ChosenCopyProblem>,
         other: Option<PathBuf>,
         reasons: &[(String, String)],
     ) -> (LaunchPlan, LaunchPlan, Vec<Unusable>) {
@@ -1431,7 +1455,7 @@ mod tests {
         let (identity, content) = game("Dreamcast", FILE);
         let found = unusable(
             profiles,
-            |id| (id == "Flycast").then(|| problem.clone()),
+            |id| problem.clone().filter(|_| id == "Flycast"),
             |id| (id == "Flycast").then(|| "/apps/Flycast/flycast.AppImage".to_owned()),
             |id| other.clone().filter(|_| id == "Flycast"),
         );
@@ -1474,7 +1498,8 @@ mod tests {
             ChosenCopyProblem::Gone,
             ChosenCopyProblem::FlatpakNotStartable,
         ] {
-            let (plan, today, found) = dreamcast_after_both_steps(&[], problem.clone(), None, &[]);
+            let (plan, today, found) =
+                dreamcast_after_both_steps(&[], Some(problem.clone()), None, &[]);
             assert!(is_retroarch(automatic(&today)), "{problem:?}: {today:?}");
             assert!(!held(&plan), "{problem:?}: {plan:?}");
             assert!(is_retroarch(automatic(&plan)), "{problem:?}: {plan:?}");
@@ -1519,7 +1544,7 @@ mod tests {
         )];
         let (plan, today, found) = dreamcast_after_both_steps(
             &[folder],
-            ChosenCopyProblem::Gone,
+            Some(ChosenCopyProblem::Gone),
             Some(other.clone()),
             &reasons,
         );
@@ -1536,6 +1561,106 @@ mod tests {
         assert!(!held(&plan), "{plan:?}");
         assert!(is_retroarch(automatic(&plan)), "{plan:?}");
         assert_eq!(automatic(&plan), automatic(&today));
+    }
+
+    /// The owner's case: a chosen Flycast AppImage that is there but has no
+    /// settings folder Play may use. RetroArch keeps the Dreamcast game, and
+    /// the game's own card says so before Play, with the fix.
+    #[test]
+    fn a_chosen_flycast_not_ready_is_named_on_the_game_card_while_retroarch_plays() {
+        const FOLDER: &str = "flycast:/home/player/.config/flycast";
+        let folder = StandaloneProfileInput {
+            adapter_id: "flycast",
+            profile_id: FOLDER.into(),
+            profile_path: None,
+            eligible: false,
+            firmware: FirmwareReadiness::NotRequired,
+        };
+        let reasons = [(
+            FOLDER.to_owned(),
+            archivefs_core::patch_manager::FLYCAST_NOT_SET_UP.to_owned(),
+        )];
+        let (plan, today, _) = dreamcast_after_both_steps(
+            &[folder],
+            Some(ChosenCopyProblem::NotReady),
+            None,
+            &reasons,
+        );
+        assert!(!held(&plan), "{plan:?}");
+        assert!(is_retroarch(automatic(&plan)), "{plan:?}");
+        assert_eq!(automatic(&plan), automatic(&today));
+        let aside = crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&plan)
+            .expect("the game's card names the chosen Flycast");
+        assert_eq!(
+            aside.line,
+            "RetroArch plays this game; your chosen Flycast isn't ready: it isn't used for these games yet."
+        );
+        assert!(
+            aside.fixes.iter().any(|(fix, _)| *fix
+                == crate::gui_v2::launch_readiness_summary::ReadinessAction::SetUpEmulator),
+            "{:?}",
+            aside.fixes
+        );
+        // A gone copy says its own reason, with Choose another and Look again.
+        let (gone, _, found) =
+            dreamcast_after_both_steps(&[], Some(ChosenCopyProblem::Gone), None, &[]);
+        let aside = crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&gone)
+            .expect("the game's card names the chosen Flycast");
+        assert_eq!(
+            aside.line,
+            format!(
+                "RetroArch plays this game; your chosen Flycast isn't ready: {}.",
+                found[0].sentence.trim_end_matches('.')
+            )
+        );
+        let labels: Vec<&str> = aside
+            .fixes
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect();
+        assert_eq!(labels, ["Choose another", "Look again"]);
+    }
+
+    /// Once the chosen Flycast is ready (a usable settings folder, nothing
+    /// stopped by the choice), `prefer_standalone` makes it the automatic
+    /// route again exactly as on main, and the card says nothing extra.
+    #[test]
+    fn a_ready_chosen_flycast_is_promoted_over_retroarch_as_before() {
+        let folder = StandaloneProfileInput {
+            adapter_id: "flycast",
+            profile_id: "flycast:/home/player/.config/flycast".into(),
+            profile_path: None,
+            eligible: true,
+            firmware: FirmwareReadiness::NotRequired,
+        };
+        let (plan, _, found) = dreamcast_after_both_steps(&[folder], None, None, &[]);
+        assert!(found.is_empty(), "{found:?}");
+        assert!(
+            plan.candidates
+                .iter()
+                .all(|candidate| !stopped_by_chosen_copy(candidate))
+        );
+        assert!(
+            matches!(
+                automatic(&plan),
+                Some(LaunchTarget::Standalone {
+                    adapter_id: "flycast",
+                    ..
+                })
+            ),
+            "{plan:?}"
+        );
+        assert!(
+            plan.candidates
+                .iter()
+                .filter(|candidate| matches!(candidate.target, LaunchTarget::RetroArchCore { .. }))
+                .all(|candidate| candidate.preference != CandidatePreference::SoleEligible),
+            "{plan:?}"
+        );
+        assert_eq!(
+            crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&plan),
+            None
+        );
     }
 
     /// What later steps leave alone is only this module's own text: an
