@@ -393,3 +393,22 @@ fn a_reused_copy_path_belongs_only_to_the_save_copied_there_last() {
     );
     assert_eq!(working_copies(&root).len(), 1);
 }
+
+#[test]
+fn a_refusal_for_a_save_emuwiz_cannot_copy_does_not_say_to_copy_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = original_in(dir.path(), "Game.srm", b"x");
+    let folder = dir.path().join("kept-disks");
+    fs::create_dir(&folder).unwrap();
+    if on_unwatchable_storage(&file) {
+        // GitLab (overlayfs): the drive is the reason.
+        assert_eq!(closure_unknown_words(&file, "other"), refused_here());
+        let said = closure_unknown_words(&folder, "other");
+        assert!(said.starts_with("Nothing was changed."), "{said}");
+        assert!(!said.contains("Copy the save"), "{said}");
+    } else {
+        // A trusted drive: the writer's own words.
+        assert_eq!(closure_unknown_words(&file, "other"), "other");
+        assert_eq!(closure_unknown_words(&folder, "other"), "other");
+    }
+}

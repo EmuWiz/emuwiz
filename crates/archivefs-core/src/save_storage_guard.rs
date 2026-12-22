@@ -77,10 +77,14 @@ pub fn refused_here() -> String {
 /// reason is the drive the save is on (never "close the emulator", which
 /// would not help there). The writer's decision is not changed.
 pub fn closure_unknown_words(save: &Path, otherwise: impl Into<String>) -> String {
-    if on_unwatchable_storage(save) {
-        refused_here()
-    } else {
+    if !on_unwatchable_storage(save) {
         otherwise.into()
+    } else if why_not_copyable(save).is_some() {
+        // A folder (kept disks) or a save EmuWiz cannot copy: never told to
+        // copy it first.
+        format!("Nothing was changed. {CANNOT_CHANGE_HERE_NO_COPY}")
+    } else {
+        refused_here()
     }
 }
 
