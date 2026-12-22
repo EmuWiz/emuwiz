@@ -31,7 +31,9 @@ use super::{
     history::snapshot_closure_supported, undo_single_file_restore_gated,
     undo_single_file_restore_keeping_newer,
 };
-use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+use crate::memory_card_inventory::restore_guard::{
+    CardLeaseAttempt, CardWriteLease, LeasePatience,
+};
 use crate::persistent_state_inventory::StateEmulator;
 use crate::save_snapshots::tree_restore::safety::{EmulatorQuiescence, QuiescenceProvider};
 use std::path::{Path, PathBuf};
@@ -86,7 +88,13 @@ impl<'a> Window<'a> {
         target: &'a Path,
         observer: &'a dyn QuiescenceProvider,
     ) -> Self {
-        Self::open_with(emulator, target, observer, false)
+        Self::open_with(
+            emulator,
+            target,
+            observer,
+            false,
+            &LeasePatience::one_file(),
+        )
     }
 
     /// [`Self::open`] for a restore, which may create a save that does not
@@ -97,7 +105,7 @@ impl<'a> Window<'a> {
         target: &'a Path,
         observer: &'a dyn QuiescenceProvider,
     ) -> Self {
-        Self::open_with(emulator, target, observer, true)
+        Self::open_with(emulator, target, observer, true, &LeasePatience::one_file())
     }
 
     fn open_with(
@@ -105,6 +113,7 @@ impl<'a> Window<'a> {
         target: &'a Path,
         observer: &'a dyn QuiescenceProvider,
         may_create: bool,
+        patience: &LeasePatience,
     ) -> Self {
         let binding = closure_binding(emulator, target);
         let missing = may_create
@@ -133,7 +142,7 @@ impl<'a> Window<'a> {
                 missing,
             };
         }
-        let (lease, state) = match CardWriteLease::acquire(target, None) {
+        let (lease, state) = match CardWriteLease::acquire_within(target, None, patience) {
             CardLeaseAttempt::Held(lease) => {
                 let state = observer.observe_under_card_lease(&binding, &lease);
                 // Broken while observing: something opened the file for
@@ -206,12 +215,17 @@ impl<'a> Window<'a> {
 pub struct HeldClosure<'a>(Window<'a>);
 
 impl<'a> HeldClosure<'a> {
+    /// The Snes9x export asks this on the window's own thread, so it asks
+    /// only briefly whether the file is open elsewhere.
     pub fn open(
         emulator: StateEmulator,
         target: &'a Path,
         observer: &'a dyn QuiescenceProvider,
     ) -> Self {
-        Self(Window::open(emulator, target, observer))
+        let patience = LeasePatience::brief();
+        Self(Window::open_with(
+            emulator, target, observer, false, &patience,
+        ))
     }
 
     /// Proved closed when opened.
