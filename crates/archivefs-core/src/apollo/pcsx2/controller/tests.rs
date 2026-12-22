@@ -726,3 +726,48 @@ fn undo_still_reaches_a_change_made_to_an_earlier_copy_and_knows_its_program() {
     );
     assert!(undoable_files(&earlier.stores).is_empty());
 }
+
+/// A write that fails while the journal is full must not cost the oldest
+/// record or its backup: they are dropped only after a successful write.
+#[test]
+fn a_failed_write_with_a_full_journal_keeps_the_oldest_record_and_its_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
+    let dir = tempfile::tempdir().unwrap();
+    let ini_dir = dir.path().join("ini");
+    fs::create_dir(&ini_dir).unwrap();
+    let ini = ini_dir.join("PCSX2.ini");
+    fs::write(&ini, &original).unwrap();
+    let stores = Pcsx2Stores {
+        journal: dir.path().join("journal.json"),
+        backups: dir.path().join("backups"),
+    };
+    let first = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&stores, &ini, &first, CLOSED).unwrap();
+    // Fill the journal to its limit with records of the same file; the first
+    // one keeps the real backup.
+    let jpath = journal_path(&stores);
+    let mut journal = load_journal(&jpath).unwrap();
+    let oldest = journal.entries[0].clone();
+    let oldest_backup = oldest.backup.clone();
+    journal.entries = vec![oldest; MAX_JOURNAL_ENTRIES];
+    save_journal(&jpath, &journal).unwrap();
+    // The settings folder cannot be written to.
+    fs::set_permissions(&ini_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::File::create(ini_dir.join("probe")).is_ok() {
+        // Running as a user the permission does not stop (such as root): the
+        // failure cannot be made here.
+        fs::set_permissions(&ini_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let now = fs::read_to_string(&ini).unwrap();
+    let more = plan_second_pad(&now, 1).unwrap();
+    let result = apply(&stores, &ini, &more, CLOSED);
+    fs::set_permissions(&ini_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_err());
+    let after = load_journal(&jpath).unwrap();
+    assert_eq!(after.entries.len(), MAX_JOURNAL_ENTRIES);
+    assert_eq!(after.entries[0].backup, oldest_backup);
+    assert!(oldest_backup.exists(), "the oldest backup must still exist");
+    assert_eq!(fs::read_to_string(&ini).unwrap(), now);
+}
