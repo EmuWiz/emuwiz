@@ -338,6 +338,23 @@ struct EmuKey {
 struct EmuBox(Arc<Mutex<EmuState>>);
 
 impl EmuBox {
+    /// Why the installation Play uses for `game` cannot name its save
+    /// folders with certainty, once its exact answer is held.
+    fn unsure_save_folders(&self, game: i64) -> Option<String> {
+        use archivefs_core::launch::play_installation::{PlayInstallation, SaveFoldersState};
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.key.as_ref().map(|key| key.game) != Some(game) {
+            return None;
+        }
+        match &state.result {
+            Some(PlayInstallation::Exact(facts)) => match &facts.save_folders_state {
+                SaveFoldersState::CannotTell(reason) => Some(reason.clone()),
+                SaveFoldersState::Known => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Forget the held answer (the drawer closed). A running look finishes
     /// and is dropped because its key no longer matches.
     fn forget(&self) {
@@ -1022,9 +1039,18 @@ impl App {
                                 ui.separator();
                                 ui.strong("Where are my saves?");
                                 // Held data only: nothing is read from the Ask page.
-                                let saves = archivefs_core::wizzy_saves::saves_text(
-                                    self.tools.save_manager.where_are_saves(game, &[]).as_ref(),
-                                );
+                                let held_saves = self.tools.save_manager.where_are_saves(game, &[]);
+                                let saves = match emu_box.unsure_save_folders(game) {
+                                    Some(reason) => {
+                                        archivefs_core::wizzy_saves::saves_text_with_unsure_folders(
+                                            held_saves.as_ref(),
+                                            &reason,
+                                        )
+                                    }
+                                    None => {
+                                        archivefs_core::wizzy_saves::saves_text(held_saves.as_ref())
+                                    }
+                                };
                                 ui.label(&saves.headline);
                                 for line in &saves.lines {
                                     ui.small(line);

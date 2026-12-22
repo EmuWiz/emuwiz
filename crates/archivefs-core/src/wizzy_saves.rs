@@ -99,6 +99,24 @@ pub fn saves_text(answer: Option<&SavesAnswer>) -> SavesText {
     }
 }
 
+/// When the installation Play uses cannot say where its saves are, that
+/// reason is said instead of a list that might be wrong.
+#[must_use]
+pub fn saves_text_with_unsure_folders(answer: Option<&SavesAnswer>, reason: &str) -> SavesText {
+    let mut text = saves_text(answer);
+    text.lines.insert(
+        0,
+        format!(
+            "I can't tell where this game's saves are for the emulator Play uses: {}.",
+            reason.trim().trim_end_matches('.')
+        ),
+    );
+    if text.headline.starts_with("I haven't found a save") {
+        text.headline = "I can't say for certain whether this game has saves.".into();
+    }
+    text
+}
+
 fn plural_saves(n: usize) -> String {
     if n == 1 {
         "1 save".to_string()
@@ -194,6 +212,16 @@ mod tests {
         assert!(all.contains("2 saves"));
         assert!(all.contains("Not looked in: RetroArch save states"));
         assert!(text.offer_saves_page);
+    }
+
+    #[test]
+    fn folders_that_cannot_be_told_say_why_and_never_claim_none() {
+        let text = saves_text_with_unsure_folders(
+            Some(&answer(Vec::new())),
+            "RetroArch is sorting saves into folders by core.",
+        );
+        assert!(text.headline.contains("can't say for certain"));
+        assert!(text.lines[0].contains("sorting saves into folders by core"));
     }
 
     #[test]
