@@ -1018,6 +1018,7 @@ fn status_reason(status: SavedDatEvidenceStatus) -> &'static str {
 /// Catalogues whose names differ only by a release number in front of one of
 /// them agree: the plain name is used.
 pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
+    use crate::dat::release_names::plain_name;
     use SavedDatEvidenceStatus as S;
     let current: Vec<&SavedDatNameRow> = rows.iter().filter(|r| r.status == S::Current).collect();
     if current.iter().any(|r| {
@@ -1060,7 +1061,14 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
             );
         };
         match names.iter_mut().find(|(r, ..)| *r == rom) {
-            Some(existing) => existing.3 |= row.through_archive_member,
+            Some(existing) => {
+                existing.3 |= row.through_archive_member;
+                // One file name, but one list numbers the game: a ZIP is named
+                // after the game, so the plain one here too.
+                if plain_name(&[existing.1, game]) == Some(1) {
+                    (existing.1, existing.2) = (game, row.dat_source_id.as_str());
+                }
+            }
             None => names.push((
                 rom,
                 game,
@@ -1072,12 +1080,10 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
     let roms: Vec<&str> = names.iter().map(|(rom, ..)| *rom).collect();
     let games: Vec<&str> = names.iter().map(|(_, game, ..)| *game).collect();
     if names.len() > 1
-        && crate::dat::release_names::plain_name(&games).is_some()
-        && let Some(plain) = crate::dat::release_names::plain_name(&roms)
+        && let (Some(rom), Some(game)) = (plain_name(&roms), plain_name(&games))
     {
         let member = names.iter().any(|(.., member)| *member);
-        let (rom, game, source, _) = names[plain];
-        names = vec![(rom, game, source, member)];
+        names = vec![(roms[rom], games[game], names[rom].2, member)];
     }
     if names.len() > 1 {
         return VerifiedDatName::NotUsable(format!(
