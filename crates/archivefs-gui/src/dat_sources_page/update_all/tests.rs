@@ -189,7 +189,10 @@ fn recommended_setup_never_adds_the_optional_libretro_lists() {
 
 #[test]
 fn the_validation_summary_counts_unknown_as_unchecked_and_lists_failures() {
-    let base = DatSourceRowView::default();
+    let base = DatSourceRowView {
+        enabled: true,
+        ..Default::default()
+    };
     let row = |state: DatHealthState, stale: bool| {
         let mut row = base.clone();
         row.catalogue_use = CatalogueUse::InUse;
