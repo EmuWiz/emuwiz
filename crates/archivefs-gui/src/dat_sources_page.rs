@@ -10373,6 +10373,8 @@ pub(crate) struct DatSourcesPageUi {
     pub(crate) local_source_query: String,
     /// Scroll to the list once, as if its matches were asked for.
     pub(crate) go_to_local_source: bool,
+    /// When the page last jumped to the list; see [`keep_jump`].
+    jumped_at: Option<f64>,
     pub(crate) local_source_status: LocalDatStatusFilter,
     /// Which source's detail disclosure is open.
     pub(crate) open_inspect: Option<String>,
@@ -10530,6 +10532,33 @@ fn local_dat_search_opens_list(ui: &egui::Ui, query: &str, show_matches: bool) -
         ui.data_mut(|d| d.insert_temp(id, query.clone()));
     }
     (show_matches || changed && !query.is_empty()).then_some(true)
+}
+
+/// Lets a jump win over a wheel that was turned before it. The wheel rolls on
+/// for a moment, and what is left of it would end the jump on the way: whoever
+/// scrolls and clicks at once would not see the list. After the jump itself a
+/// new turn of the wheel counts again.
+fn keep_jump(ui: &egui::Ui, jumped_at: &mut Option<f64>, jumps_now: bool) {
+    const JUMP: f64 = 0.3;
+    const ROLLS_ON: f64 = 1.0;
+    ui.input_mut(|input| {
+        if jumps_now {
+            *jumped_at = Some(input.time);
+        }
+        let Some(at) = *jumped_at else {
+            return;
+        };
+        let since = input.time - at;
+        let turned = input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::MouseWheel { .. }));
+        if since > ROLLS_ON || since > JUMP && turned {
+            *jumped_at = None;
+        } else {
+            input.smooth_scroll_delta = egui::Vec2::ZERO;
+        }
+    });
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -10748,6 +10777,7 @@ pub(crate) fn show_dat_sources_page(
             show_matches |= matches > 0 && ui.button("Show matches").clicked();
         });
     }
+    keep_jump(ui, &mut ui_state.jumped_at, show_matches);
     ui.add_space(6.0);
 
     if action.is_none()
