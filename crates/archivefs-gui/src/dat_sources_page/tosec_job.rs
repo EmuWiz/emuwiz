@@ -7,11 +7,15 @@
 //! game file; the staged snapshot still needs an explicit activation.
 use super::*;
 use archivefs_core::dat::tosec_release_pack as tosec;
+use archivefs_core::source_availability::{Bounded, StorageWatch};
 
 /// What a finished unpack + inventory hands back to the window thread.
 pub(super) struct Prepared {
     extracted: Option<PathBuf>,
-    inventory: tosec::TosecPackInventory,
+    pub(super) inventory: tosec::TosecPackInventory,
+    /// Packs whose own folder is no longer there: the same release imported
+    /// again takes their place.
+    pub(super) gone: BTreeSet<String>,
     owned: BTreeSet<String>,
     owned_formats: super::update_all::OwnedFormats,
     /// Tick what suits the library and stage it, or leave that to the person.
@@ -39,6 +43,11 @@ type NoIntroStagedParts = Result<
 
 pub(super) enum TosecJobResult {
     Prepared(Result<Prepared, String>),
+    /// Every catalogue of the import is in a pack the person already has.
+    AlreadyHave {
+        catalogues: usize,
+        imported_unix_seconds: u64,
+    },
     /// The person cancelled an import; nothing of it was kept.
     Cancelled,
     Refreshed(super::update_all::RefreshedPacks),
@@ -64,6 +73,7 @@ pub(super) struct RunningTosecJob {
 pub(super) fn prepare_pack(
     source: PathBuf,
     unpack_into: Option<PathBuf>,
+    installed: &[PersistedTosecPack],
     database_path: Option<PathBuf>,
     one_step: bool,
     cancel: &Arc<AtomicBool>,
@@ -90,6 +100,33 @@ pub(super) fn prepare_pack(
         Ok(inventory) => inventory,
         Err(error) => return end(TosecJobResult::Prepared(Err(error.to_string()))),
     };
+    // Before anything about the library is read: the same pack again needs none
+    // of it, and is answered from the contents just listed.
+    let gone: BTreeSet<String> = installed
+        .iter()
+        .filter(|pack| {
+            matches!(
+                StorageWatch::shared().stat_waiting(&pack.root_path, true),
+                Bounded::Absent
+            )
+        })
+        .map(|pack| pack.pack_id.clone())
+        .collect();
+    if inventory.incomplete_reason().is_none()
+        && inventory.unreadable_dats.is_empty()
+        && let Some(have) = installed.iter().find(|pack| {
+            !gone.contains(&pack.pack_id)
+                && tosec::suggest::same_catalogues(&inventory.dats, &pack.dats)
+        })
+    {
+        return end(TosecJobResult::AlreadyHave {
+            catalogues: have.dats.len(),
+            imported_unix_seconds: have.imported_unix_seconds,
+        });
+    }
+    if cancelled() {
+        return end(TosecJobResult::Cancelled);
+    }
     let owned = super::update_all::owned_platforms(database_path.as_deref());
     let owned_formats = super::update_all::owned_formats(database_path.as_deref(), &owned, cancel);
     if cancelled() {
@@ -98,10 +135,23 @@ pub(super) fn prepare_pack(
     TosecJobResult::Prepared(Ok(Prepared {
         extracted,
         inventory,
+        gone,
         owned,
         owned_formats,
         one_step,
     }))
+}
+
+/// What an import of a pack the person already has says.
+pub(super) fn already_have_text(catalogues: usize, imported_unix_seconds: u64) -> String {
+    let at = format_unix_timestamp(imported_unix_seconds);
+    let when = match at.split_once(' ') {
+        Some((date, _)) if imported_unix_seconds > 0 => format!(", imported on {date}"),
+        _ => String::new(),
+    };
+    format!(
+        "You already have this pack. Nothing to import. All {catalogues} catalogues are the same as in the pack you have{when}."
+    )
 }
 
 impl DatSourcesPageState {
@@ -146,6 +196,7 @@ impl DatSourcesPageState {
             None
         };
         let database_path = self.database_path.clone();
+        let installed = self.tosec_packs.to_vec();
         let (sender, messages) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let asked = Arc::clone(&cancel);
@@ -155,6 +206,7 @@ impl DatSourcesPageState {
                 let _ = sender.send(prepare_pack(
                     source,
                     parent,
+                    &installed,
                     database_path,
                     one_step,
                     &asked,
@@ -500,7 +552,7 @@ impl DatSourcesPageState {
         true
     }
 
-    fn apply_tosec_job_result(&mut self, result: TosecJobResult) {
+    pub(super) fn apply_tosec_job_result(&mut self, result: TosecJobResult) {
         match result {
             TosecJobResult::Activated(result) => self.finish_tosec_activation(*result),
             TosecJobResult::NoIntroInspected(result) => match *result {
@@ -510,13 +562,21 @@ impl DatSourcesPageState {
             TosecJobResult::NoIntroStaged(result) => self.finish_no_intro_stage(*result),
             TosecJobResult::NoIntroActivated(result) => self.finish_no_intro_activation(*result),
             TosecJobResult::Refreshed(done) => self.finish_tosec_refresh(done),
+            TosecJobResult::AlreadyHave {
+                catalogues,
+                imported_unix_seconds,
+            } => {
+                let notice = already_have_text(catalogues, imported_unix_seconds);
+                self.update_all.pack_notice = Some(notice.clone());
+                self.update_all.activity_notes.push(notice);
+            }
             TosecJobResult::Cancelled => {
                 self.update_all.pack_notice =
                     Some("Import cancelled. Your catalogues are unchanged.".to_string());
             }
             TosecJobResult::Prepared(Err(error)) => self.tosec_action_error = Some(error),
             TosecJobResult::Prepared(Ok(prepared)) => {
-                match self.register_inventory(prepared.inventory) {
+                match self.register_inventory(prepared.inventory, &prepared.gone) {
                     Some(registered) if prepared.one_step => self.finish_pack_import(
                         registered,
                         prepared.owned,

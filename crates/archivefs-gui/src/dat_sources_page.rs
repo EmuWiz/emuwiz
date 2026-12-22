@@ -6379,6 +6379,7 @@ impl DatSourcesPageState {
     fn register_inventory(
         &mut self,
         inventory: archivefs_core::dat::tosec_release_pack::TosecPackInventory,
+        gone: &BTreeSet<String>,
     ) -> Option<RegisteredPack> {
         self.tosec_action_error = None;
         // A partial inventory must never be saved: staging later treats the
@@ -6422,11 +6423,17 @@ impl DatSourcesPageState {
         newest_first.sort_by_key(|pack| std::cmp::Reverse(pack.imported_unix_seconds));
         for pack in newest_first {
             match compare_pack_dats(&inventory.dats, &pack.dats) {
+                PackRelation::Identical if gone.contains(&pack.pack_id) => {
+                    older.push(pack);
+                    update_note.get_or_insert_with(|| {
+                        "The same release as a pack whose folder is no longer there, so this copy is used from now on. Your previous choices were kept. The older entry stays until you remove it.".to_string()
+                    });
+                }
                 PackRelation::Identical => {
                     // Not a failure: the pack is already installed.
-                    self.update_all.pack_notice = Some(format!(
-                        "Nothing to update: this is the same release as the pack you already have ({} catalogues, identical content). Your catalogues are unchanged.",
-                        pack.dats.len()
+                    self.update_all.pack_notice = Some(tosec_job::already_have_text(
+                        pack.dats.len(),
+                        pack.imported_unix_seconds,
                     ));
                     return None;
                 }

@@ -628,7 +628,7 @@ impl DatSourcesPageState {
         }
         let inventory =
             archivefs_core::dat::tosec_release_pack::inventory_release_pack(&root).unwrap();
-        let Some(registered) = self.register_inventory(inventory) else {
+        let Some(registered) = self.register_inventory(inventory, &BTreeSet::new()) else {
             // Nothing was imported: remove the folder this step just unpacked
             // so a retry is not refused as "already imported".
             if let Some(folder) = extracted {

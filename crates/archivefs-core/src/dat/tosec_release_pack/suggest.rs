@@ -694,6 +694,28 @@ pub enum PackRelation {
     Unrelated,
 }
 
+/// Whether both hold exactly the same catalogue files, wherever the pack puts
+/// them: an unpacked ZIP and a folder chosen by hand can differ by a leading
+/// folder. A digest that was not computed is never "the same".
+pub fn same_catalogues(candidate: &[TosecPackDat], installed: &[TosecPackDat]) -> bool {
+    fn files(dats: &[TosecPackDat]) -> Option<Vec<(Option<&std::ffi::OsStr>, &str)>> {
+        let mut files = dats
+            .iter()
+            .map(|dat| {
+                Some((
+                    dat.relative_path.file_name(),
+                    dat.content_sha256.as_deref()?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        files.sort_unstable();
+        Some(files)
+    }
+    !candidate.is_empty()
+        && candidate.len() == installed.len()
+        && files(candidate).is_some_and(|candidate| files(installed) == Some(candidate))
+}
+
 /// Compares a candidate pack's catalogues with an installed pack's. The same
 /// catalogue has the same path, or the same name without the release marker
 /// (most of an updated release has new dates in its names); whether it changed
@@ -703,6 +725,9 @@ pub fn compare_pack_dats(candidate: &[TosecPackDat], installed: &[TosecPackDat])
     use std::collections::{HashMap, HashSet};
     if candidate.is_empty() || installed.is_empty() {
         return PackRelation::Unrelated;
+    }
+    if same_catalogues(candidate, installed) {
+        return PackRelation::Identical;
     }
     let paths: HashMap<&Path, usize> = installed
         .iter()
@@ -759,8 +784,9 @@ pub fn compare_pack_dats(candidate: &[TosecPackDat], installed: &[TosecPackDat])
 /// Extracts only the `.dat` files of a downloaded TOSEC pack ZIP into a new
 /// folder under `destination_parent` and returns it. Unsafe entry paths
 /// (absolute, `..`), non-DAT entries, oversize entries and zip bombs are
-/// skipped or refused; the ZIP itself is never modified. Refuses when the
-/// target folder already exists.
+/// skipped or refused; the ZIP itself is never modified. An existing folder is
+/// never written into: the new one gets a number, and whether the pack is one
+/// the person already has is decided by its contents, not by its name.
 pub fn extract_pack_zip(
     zip_path: &Path,
     destination_parent: &Path,
@@ -792,16 +818,21 @@ fn extract_pack_zip_capped(
         })
         .take(80)
         .collect();
-    let target = destination_parent.join(format!("tosec-{safe}"));
-    if target.exists() {
-        return Err(unreadable(format!(
-            "This pack was already imported ({}). Remove it first to import it again.",
-            target.display()
-        )));
-    }
+    let target = (1..1000)
+        .map(|number| match number {
+            1 => destination_parent.join(format!("tosec-{safe}")),
+            _ => destination_parent.join(format!("tosec-{safe}-{number}")),
+        })
+        .find(|target| std::fs::symlink_metadata(target).is_err())
+        .ok_or_else(|| {
+            unreadable(format!(
+                "Too many unpacked copies of this pack are in {}.",
+                destination_parent.display()
+            ))
+        })?;
     let file = std::fs::File::open(zip_path)
         .map_err(|e| unreadable(format!("{}: {e}", zip_path.display())))?;
-    let mut archive = zip::ZipArchive::new(file)
+    let mut archive = crate::zip_open::open_zip_for_use(file)
         .map_err(|e| unreadable(format!("This is not a readable ZIP file: {e}")))?;
     if archive.len() > MAX_ZIP_ENTRIES {
         return Err(unreadable(format!(
@@ -906,6 +937,12 @@ mod tests {
             compare_pack_dats(&installed.clone(), &installed),
             PackRelation::Identical
         );
+        // A folder more or less in front does not make it another pack.
+        let moved = vec![dat("TOSEC/b.dat", Some("2")), dat("TOSEC/a.dat", Some("1"))];
+        assert_eq!(
+            compare_pack_dats(&moved, &installed),
+            PackRelation::Identical
+        );
         let updated = vec![
             dat("a.dat", Some("1")),
             dat("b.dat", Some("9")),
@@ -1007,8 +1044,15 @@ mod tests {
             catalogue_formats("Apple II - Games - [DSK, WOZ] (TOSEC)"),
             ["dsk".to_string(), "woz".to_string()].into()
         );
-        // Importing the same ZIP twice is refused, not merged.
-        assert!(extract_pack_zip(&zip_path, &parent).is_err());
+        // The same ZIP again never goes into the first one's folder; its
+        // contents say that it is the same pack.
+        let again = extract_pack_zip(&zip_path, &parent).unwrap();
+        assert_ne!(again, root);
+        let again = inventory_release_pack(&again).unwrap();
+        assert_eq!(
+            compare_pack_dats(&again.dats, &inventory.dats),
+            PackRelation::Identical
+        );
     }
 
     #[test]

@@ -374,8 +374,14 @@ fn cancelling_an_import_keeps_nothing_of_it() {
     let parent = temp.path().join("unpacked");
     std::fs::create_dir_all(&parent).unwrap();
     let cancel = Arc::new(AtomicBool::new(true));
-    let result =
-        tosec_job::prepare_pack(zip_path.clone(), Some(parent.clone()), None, true, &cancel);
+    let result = tosec_job::prepare_pack(
+        zip_path.clone(),
+        Some(parent.clone()),
+        &[],
+        None,
+        true,
+        &cancel,
+    );
     assert!(matches!(result, tosec_job::TosecJobResult::Cancelled));
     assert!(std::fs::read_dir(&parent).unwrap().next().is_none());
     assert!(zip_path.is_file(), "the download stays");
@@ -395,4 +401,96 @@ fn cancelling_an_import_keeps_nothing_of_it() {
     page.apply(DatSourcesPageAction::CancelJob);
     let work = page.view().catalogue_work.expect("until it has stopped");
     assert!(work.cancellation_requested);
+}
+
+/// The pack imported from a folder, and the same release downloaded again as
+/// a ZIP that puts everything under one more folder.
+#[test]
+fn the_same_pack_again_is_said_at_once_and_its_copy_is_removed() {
+    use archivefs_core::dat::tosec_release_pack::suggest::extract_pack_zip;
+    let temp = tempfile::tempdir().unwrap();
+    let first_zip = temp.path().join("first.zip");
+    pack_zip(&first_zip, "", "1");
+    let folder = extract_pack_zip(&first_zip, temp.path()).unwrap();
+    let mut page = page(temp.path());
+    page.start_pack_folder_import(folder.clone());
+    page.wait_tosec_job();
+    assert_eq!(page.tosec_packs.len(), 1, "{:?}", page.tosec_action_error);
+    let before = std::fs::read(&page.tosec_packs_path).unwrap();
+
+    let again = temp.path().join("again.zip");
+    pack_zip(&again, "TOSEC/", "1");
+    let parent = temp.path().join("unpacked");
+    std::fs::create_dir_all(&parent).unwrap();
+    let import = |zip: &Path, installed: &[PersistedTosecPack]| {
+        tosec_job::prepare_pack(
+            zip.to_path_buf(),
+            Some(parent.clone()),
+            installed,
+            Some(temp.path().join("no-such-library.sqlite")),
+            true,
+            &Arc::default(),
+        )
+    };
+    let result = import(&again, &page.tosec_packs);
+    assert!(
+        matches!(
+            result,
+            tosec_job::TosecJobResult::AlreadyHave { catalogues: 3, .. }
+        ),
+        "recognised by its contents"
+    );
+    assert!(
+        std::fs::read_dir(&parent).unwrap().next().is_none(),
+        "the copy this import unpacked is gone"
+    );
+    assert!(folder.is_dir() && again.is_file(), "nothing else is");
+    page.apply_tosec_job_result(result);
+    let notice = page.view().pack_notice.unwrap();
+    assert!(
+        notice.starts_with("You already have this pack. Nothing to import."),
+        "{notice}"
+    );
+    assert_eq!(page.take_activity_notes(), [notice]);
+    assert_eq!(page.tosec_action_error, None);
+    assert_eq!(std::fs::read(&page.tosec_packs_path).unwrap(), before);
+    // The folder itself, chosen once more, is the same answer.
+    page.start_pack_folder_import(folder.clone());
+    page.wait_tosec_job();
+    assert_eq!(page.tosec_action_error, None);
+    assert!(folder.is_dir());
+
+    // One changed catalogue makes it an update, not the same pack.
+    let changed = temp.path().join("changed.zip");
+    pack_zip(&changed, "", "2");
+    assert!(matches!(
+        import(&changed, &page.tosec_packs),
+        tosec_job::TosecJobResult::Prepared(Ok(_))
+    ));
+
+    // The pack's own folder is gone: the same release is needed again, and
+    // the choices made for it are kept.
+    let mut ticked = page.tosec_packs.to_vec();
+    let games = ticked[0].dats[0].selection_key();
+    ticked[0].selections.insert(games);
+    let chosen = ticked[0].selected_dats().count();
+    assert!(chosen > 0);
+    page.tosec_packs = ticked.into();
+    std::fs::rename(&folder, temp.path().join("elsewhere")).unwrap();
+    let result = import(&again, &page.tosec_packs);
+    assert!(matches!(result, tosec_job::TosecJobResult::Prepared(Ok(_))));
+    let tosec_job::TosecJobResult::Prepared(Ok(prepared)) = result else {
+        unreachable!()
+    };
+    let registered = page
+        .register_inventory(prepared.inventory, &prepared.gone)
+        .expect("imported again");
+    let new = page
+        .tosec_packs
+        .iter()
+        .find(|pack| pack.pack_id == registered.pack_id)
+        .unwrap();
+    assert_eq!(new.selected_dats().count(), chosen);
+    let note = registered.update_note.unwrap();
+    assert!(note.contains("folder is no longer there"), "{note}");
 }
