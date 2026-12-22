@@ -308,14 +308,20 @@ fn verified_content_hash(
     if algorithm == crate::dat::chd_track_audit::TRACK_SHA1 || algorithm.contains("header") {
         return None;
     }
-    let value = if saved.archive_member.is_none() {
-        own.cloned()
-    } else if let [entry] = saved.matched_entries.as_slice() {
-        (entry.checksums.iter())
+    // The one matched entry's checksum describes the same bytes: the whole
+    // file matched exactly (header matches are excluded above), or the one
+    // member inside an archive. A loose file's own audited hash comes first;
+    // the audit need not have computed every algorithm the entry lists.
+    let entry = || match saved.matched_entries.as_slice() {
+        [entry] => (entry.checksums.iter())
             .find(|(label, _)| label.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.clone())
+            .map(|(_, value)| value.clone()),
+        _ => None,
+    };
+    let value = if saved.archive_member.is_none() {
+        own.cloned().or_else(entry)
     } else {
-        None
+        entry()
     };
     value
         .map(|value| value.trim().to_ascii_lowercase())

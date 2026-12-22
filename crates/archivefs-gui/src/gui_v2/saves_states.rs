@@ -2114,7 +2114,12 @@ mod tests {
         );
         let other = with_dat(Some(&"0".repeat(64)));
         assert_eq!(
-            game_association(&record, &other, &[other.clone()], &Default::default()),
+            game_association(
+                &record,
+                &other,
+                std::slice::from_ref(&other),
+                &Default::default()
+            ),
             None
         );
         let unverified = with_dat(None);
@@ -2122,7 +2127,7 @@ mod tests {
             game_association(
                 &record,
                 &unverified,
-                &[unverified.clone()],
+                std::slice::from_ref(&unverified),
                 &Default::default()
             ),
             None
@@ -2133,7 +2138,7 @@ mod tests {
             game_association(
                 &record,
                 &disagreeing,
-                &[disagreeing.clone()],
+                std::slice::from_ref(&disagreeing),
                 &Default::default()
             ),
             None,
@@ -2149,7 +2154,12 @@ mod tests {
             },
         );
         assert_eq!(
-            game_association(&record, &zipped, &[zipped.clone()], &Default::default()),
+            game_association(
+                &record,
+                &zipped,
+                std::slice::from_ref(&zipped),
+                &Default::default()
+            ),
             Some(GameAssociation::SameGameContents),
             "the ROM's key from the report matches; the archive's hash is ignored"
         );
@@ -2160,7 +2170,7 @@ mod tests {
             game_association(
                 &record,
                 &catalogue_only_zip,
-                &[catalogue_only_zip.clone()],
+                std::slice::from_ref(&catalogue_only_zip),
                 &Default::default()
             ),
             Some(GameAssociation::SameGameContents),
@@ -2171,7 +2181,7 @@ mod tests {
             game_association(
                 &record,
                 &catalogue_only_zip,
-                &[catalogue_only_zip.clone()],
+                std::slice::from_ref(&catalogue_only_zip),
                 &Default::default()
             ),
             None,
