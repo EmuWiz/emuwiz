@@ -945,3 +945,92 @@ fn real_machine_duckstation_auto_resolution_report() {
         println!("  {} -> {:?}", item.identity, item.standing);
     }
 }
+
+/// A portable DuckStation AppImage (`portable.txt` beside it) chosen in
+/// Emulator Setup, in `~/Applications` or in a folder of its own, with the
+/// Flatpak and an ordinary `~/.local/share/duckstation` also present: the
+/// resolver Play and Cheats ask, and the launch binding, both name the
+/// folder beside it, never the ordinary one or the Flatpak's.
+#[test]
+fn a_chosen_portable_duckstation_appimage_is_named_with_the_folder_beside_it() {
+    use crate::emulator_install_choice::{Choice, chosen_programs, set_in_memory_for_test};
+    use crate::launch::installation_known::{
+        DUCKSTATION as KNOWN, KnownInstallRoots, discover_appimages,
+    };
+    use crate::patch_manager::{
+        discover_duckstation_profiles, duckstation_portable_roots,
+        resolve_duckstation_native_launch_binding,
+    };
+    let _guard = crate::emulator_install_choice::test_guard();
+    for unusual in [false, true] {
+        let machine = Machine::new();
+        let beside = if unusual {
+            let root = machine.home.join("games/psx/DuckStation");
+            executable(&root.join("DuckStation.AppImage"));
+            write(&root.join("portable.txt"), "");
+            write(&root.join("settings.ini"), COMPLETE);
+            root
+        } else {
+            machine.portable("DuckStation", "bios")
+        };
+        let appimage = beside.join("DuckStation.AppImage");
+        machine.native();
+        let bin = machine.home.join("bin-dirs");
+        executable(&bin.join("flatpak"));
+        write(
+            &machine.home.join(
+                ".local/share/flatpak/app/org.duckstation.DuckStation/current/active/metadata",
+            ),
+            "[Application]\n",
+        );
+        write(
+            &machine
+                .home
+                .join(".var/app/org.duckstation.DuckStation/data/duckstation/settings.ini"),
+            COMPLETE,
+        );
+        set_in_memory_for_test(
+            "DuckStation",
+            Some(Choice::Path {
+                path: appimage.clone(),
+            }),
+        );
+        // As `from_environment` builds them.
+        let chosen = chosen_programs("DuckStation");
+        let known = KnownInstallRoots {
+            home: machine.home.clone(),
+            user_data: machine.home.join(".local/share"),
+            system_data: machine.dir.path().join("system"),
+            path_dirs: vec![bin.clone()],
+        };
+        let found: Vec<PathBuf> = discover_appimages(&KNOWN, &known)
+            .into_iter()
+            .map(|found| found.path)
+            .collect();
+        let mut roots = machine.roots();
+        roots.path_override = Some(vec![bin]);
+        roots.portable_configuration_roots = duckstation_portable_roots(&found, &chosen);
+        roots.explicit_executables = chosen;
+
+        let outcome = resolve_emulator_profile(
+            &machine.adapter_with(roots.clone()),
+            &EmulatorSelectionMode::Auto,
+        );
+        let bound: Vec<(PathBuf, PathBuf)> = discover_duckstation_profiles(&roots)
+            .profiles
+            .iter()
+            .filter(|profile| profile.eligible)
+            .filter_map(|profile| {
+                resolve_duckstation_native_launch_binding(profile, &roots)
+                    .ok()
+                    .map(|binding| (binding.executable, profile.configuration_path.clone()))
+            })
+            .collect();
+        set_in_memory_for_test("DuckStation", None);
+        let resolution = resolved(&outcome);
+        assert_eq!(resolution.profile.profile_root, beside, "unusual {unusual}");
+        assert_eq!(resolution.profile.executable, appimage);
+        assert_eq!(resolution.profile.layout, ProfileLayout::Portable);
+        assert_eq!(bound, vec![(appimage, beside)], "unusual {unusual}");
+    }
+}

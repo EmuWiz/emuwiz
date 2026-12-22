@@ -1082,8 +1082,14 @@ fn two_catalogue_inputs(f: &VerifiedGame) -> Inputs {
     let platform = f
         .game()
         .and_then(|game| archivefs_core::canonical_platform_for_alias(&game.platform))
-        .expect("fixture game has a known system")
-        .to_string();
+        .expect("fixture game has a known system");
+    catalogues_with_another_first(f, platform, "Another Game.sfc")
+}
+
+/// Two catalogues of `platform`: first one that lists only `other`, then the
+/// fixture's own.
+fn catalogues_with_another_first(f: &VerifiedGame, platform: &str, other: &str) -> Inputs {
+    let platform = platform.to_string();
     let decoy_dat = f.dat.with_file_name("decoy.dat");
     std::fs::write(
         &decoy_dat,
@@ -1093,7 +1099,7 @@ fn two_catalogue_inputs(f: &VerifiedGame) -> Inputs {
              <description>Nintendo - Super Nintendo Entertainment System</description>\
              <version>2</version><author>No-Intro</author><homepage>No-Intro</homepage>\
              </header><game name=\"Another Game\"><description>Another Game</description>\
-             <rom name=\"Another Game.sfc\" size=\"1\" crc=\"00000000\" sha1=\"{}\"/></game></datafile>",
+             <rom name=\"{other}\" size=\"1\" crc=\"00000000\" sha1=\"{}\"/></game></datafile>",
             "0".repeat(40)
         ),
     )
@@ -1218,4 +1224,187 @@ fn a_fallback_catalogue_that_cannot_be_read_never_turns_no_match_into_an_error()
         "{:?}",
         finished.skipped
     );
+}
+
+/// One press checks the game from start to finish and ends once.
+#[test]
+fn a_check_by_itself_needs_no_further_press() {
+    let f = VerifiedGame::new();
+    let game = game(&f);
+    let loaded = inputs(&f);
+    let mut state = State::default();
+    assert!(state.check_by_itself(Target::of(&game), move || Ok(loaded)));
+    assert!(state.checks_by_itself(game.archive.id));
+    assert_eq!(state.take_ended_by_itself(), None);
+    wait(&mut state, |stage| {
+        matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+    });
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("the check failed");
+    };
+    assert_eq!(finished.finding, Finding::Verified);
+    assert_eq!(state.take_ended_by_itself(), Some(game.archive.id));
+    assert_eq!(state.take_ended_by_itself(), None);
+}
+
+/// A just-downloaded catalogue has no saved system yet: its own header names
+/// it, and the engine proves that again.
+#[test]
+fn a_check_by_itself_uses_a_catalogue_whose_header_names_the_system() {
+    let f = VerifiedGame::new();
+    let game = game(&f);
+    let mut loaded = inputs(&f);
+    for entry in loaded.inventory.local_registry.entries().to_vec() {
+        loaded
+            .inventory
+            .local_registry
+            .get_mut(&entry.id)
+            .unwrap()
+            .set_platform_by_person(None);
+    }
+    let mut state = State::default();
+    state.check_by_itself(Target::of(&game), move || Ok(loaded));
+    wait(&mut state, |stage| {
+        matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+    });
+    let Stage::Finished(finished) = &state.stage else {
+        panic!("the check failed");
+    };
+    assert_eq!(finished.finding, Finding::Verified);
+    assert!(state.assignable.is_some());
+}
+
+/// The fixture's game in a ZIP, in a folder that names its system.
+fn zipped() -> (VerifiedGame, Game) {
+    use std::io::Write;
+    let f = VerifiedGame::unregistered(super::super::verified_game_fixture::RomState::Normal);
+    let bytes = std::fs::read(&f.rom).unwrap();
+    std::fs::remove_file(&f.rom).unwrap();
+    let folder = f.roms.join("snes");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("Synthetic Hero (World).zip");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    writer
+        .start_file(
+            super::super::verified_game_fixture::ROM_FILE,
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+    writer.write_all(&bytes).unwrap();
+    writer.finish().unwrap();
+    f.register_source();
+    f.scan();
+    let game = f
+        .library()
+        .games
+        .first()
+        .cloned()
+        .expect("the ZIP is listed");
+    assert_eq!(game.archive.absolute_path, path);
+    (f, game)
+}
+
+/// As "C64 - Games - [D64]" before "[TAP]": the first catalogue lists another
+/// kind of file, so it cannot answer for this one, loose or in a ZIP.
+#[test]
+fn a_check_by_itself_goes_past_a_catalogue_of_another_format() {
+    for in_zip in [false, true] {
+        let (f, game) = if in_zip {
+            zipped()
+        } else {
+            let f = VerifiedGame::new();
+            strip_proof(&f);
+            let game = game(&f);
+            (f, game)
+        };
+        let loaded = catalogues_with_another_first(&f, "SNES", "Another Game.fig");
+        let mut state = State::default();
+        assert!(state.check_by_itself(Target::of(&game), move || Ok(loaded)));
+        wait(&mut state, |stage| {
+            matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+        });
+        assert_eq!(state.catalogues.len(), 2);
+        let Stage::Finished(finished) = &state.stage else {
+            panic!("in a ZIP: {in_zip}: the first catalogue ended the check");
+        };
+        assert_eq!(finished.finding, Finding::Verified, "in a ZIP: {in_zip}");
+        assert_eq!(
+            state.choice,
+            Some(CatalogueRef::local(
+                super::super::verified_game_fixture::DAT_SOURCE_ID.to_owned()
+            )),
+            "the first one was tried before"
+        );
+    }
+}
+
+/// When no catalogue can answer, the check ends with why.
+#[test]
+fn a_check_by_itself_that_no_catalogue_answers_says_why() {
+    for in_zip in [false, true] {
+        let (f, game) = if in_zip {
+            zipped()
+        } else {
+            let f = VerifiedGame::new();
+            let game = game(&f);
+            (f, game)
+        };
+        let mut loaded = catalogues_with_another_first(&f, "SNES", "Another Game.fig");
+        let own = super::super::verified_game_fixture::DAT_SOURCE_ID;
+        let registry = &mut loaded.inventory.local_registry;
+        registry.get_mut(own).unwrap().enabled = false;
+        let mut state = State::default();
+        state.check_by_itself(Target::of(&game), move || Ok(loaded));
+        wait(&mut state, |stage| {
+            matches!(stage, Stage::Finished(_) | Stage::Failed(_))
+        });
+        match &state.stage {
+            Stage::Failed(why) => {
+                assert!(!in_zip);
+                assert!(why.contains("Format not represented"), "{why}");
+            }
+            Stage::Finished(finished) => {
+                assert!(in_zip);
+                assert!(
+                    matches!(&finished.finding, Finding::NotChecked(why) if !why.is_empty()),
+                    "{:?}",
+                    finished.finding
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(state.take_ended_by_itself(), Some(game.archive.id));
+    }
+}
+
+/// "Cancel check" also works before the game is read.
+#[test]
+fn a_check_by_itself_can_be_cancelled_while_it_is_prepared() {
+    let f = VerifiedGame::new();
+    let game = game(&f);
+    let (go, wait_for) = mpsc::channel::<()>();
+    let mut state = State::default();
+    state.check_by_itself(Target::of(&game), move || {
+        let _ = wait_for.recv();
+        Err("too late".into())
+    });
+    state.cancel();
+    assert!(!state.busy());
+    assert!(!state.checks_by_itself(game.archive.id));
+    drop(go);
+    state.poll();
+    assert!(matches!(state.stage, Stage::Loading), "nothing failed");
+    assert_eq!(state.take_ended_by_itself(), None);
+
+    // It can be started again, and be cancelled while the preview is made.
+    let mut state = opened(&f, &game);
+    state.by_itself = true;
+    state.preview();
+    assert!(matches!(state.stage, Stage::Previewing));
+    state.cancel();
+    state.poll();
+    assert!(!state.busy());
+    assert!(matches!(state.stage, Stage::Choose));
+    assert_eq!(state.take_ended_by_itself(), None);
+    assert!(!state.take_saved());
 }

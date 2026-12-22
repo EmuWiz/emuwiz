@@ -1463,6 +1463,11 @@ impl LaunchedRetroArchProcess {
         self.watched.take_command_channel()
     }
 
+    /// How the process ended, when it has: read only, no polling.
+    pub fn exit_report(&self) -> Option<&LaunchExitReport> {
+        self.watched.exit_report()
+    }
+
     /// Non-blocking: returns the exit report once the background reaper
     /// thread has observed the process exit, `None` while it is still
     /// running. Safe to call every GUI frame.

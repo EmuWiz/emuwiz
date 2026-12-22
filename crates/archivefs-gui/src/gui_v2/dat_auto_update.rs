@@ -6,7 +6,11 @@
 //! are never touched. A changed catalogue reloads the library, so automatic
 //! identification checks again against it (and takes its verified library
 //! backup first, as always).
+use super::identity_review_page::get_catalogue::InList;
+use archivefs_core::dat::auto_catalogues::{self, AutoAdded, AutoState, Entered, Wish};
+use archivefs_core::dat::sources::ListChange;
 use archivefs_core::dat::updates::{ManagedDatSourceId, ManagedDatUpdateOutcome};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[cfg(test)]
@@ -17,6 +21,8 @@ mod tests;
 /// the error of a follow-up step, such as marking old results stale).
 type Outcomes = Result<Vec<(ManagedDatSourceId, Result<ManagedDatUpdateOutcome, String>)>, String>;
 
+pub(super) const WAITS_FOR_PAGE: &str = "A catalogue is waiting to join your list. It does once the DATs page has finished its work and its changes are saved or reverted.";
+
 #[derive(Default)]
 pub(super) struct State {
     started: bool,
@@ -26,24 +32,243 @@ pub(super) struct State {
     packs: Option<Receiver<PackCheck>>,
     /// Compatible catalogues added automatically, run after the pack check.
     catalogues: Option<Receiver<CatalogueRun>>,
+    /// Lists downloaded earlier that are not in the catalogue list, for a
+    /// reason only the person knows. Asked in Activity until answered.
+    unsure: Vec<AutoAdded>,
+    /// What is still to be done with downloaded lists, one at a time.
+    steps: Vec<Step>,
+    /// News of the step under way; it is over when its worker lets go.
+    step: Option<Receiver<StepNews>>,
+    /// The steps so far changed the list; the library is read again once, when
+    /// they are done.
+    list_changed: bool,
+    /// A test's own files; otherwise the person's.
+    files: Option<Files>,
 }
 
-type CatalogueRun = Result<archivefs_core::dat::auto_catalogues::RunReport, String>;
+/// One thing to do with downloaded lists. It waits for locks and disks, so a
+/// worker does it.
+enum Step {
+    Enter(Vec<AutoAdded>, Why),
+    LeaveOut(AutoAdded),
+    /// This catalogue proved itself on a game of the system it was asked for.
+    UseFor {
+        source_id: String,
+        platform: String,
+        name: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// This run downloaded them.
+    Downloaded,
+    /// An earlier start downloaded them, and they never reached the list.
+    Lost,
+    /// The person pressed Add.
+    Asked,
+    /// The person asked for this system's list on this game's page.
+    ForGame(i64),
+}
+
+/// What became of one list, told as soon as it is done: a page that is being
+/// edited must know of every change to the saved list.
+#[derive(Default)]
+struct StepNews {
+    /// (title, text) for Activity.
+    note: Option<(&'static str, String)>,
+    change: Option<ListChange>,
+    /// Whether the list a game's page asked for is there now, or why not.
+    for_game: Option<(i64, Result<InList, String>)>,
+    /// The catalogue whose system was filled in.
+    used_for: Option<String>,
+}
+
+impl Step {
+    fn run(self, files: &Files, tell: impl Fn(StepNews)) {
+        match self {
+            Self::Enter(lists, why) => {
+                let wish = match why {
+                    Why::Downloaded | Why::Lost => Wish::Nobody,
+                    Why::Asked => Wish::Answered,
+                    Why::ForGame(_) => Wish::Button,
+                };
+                let mut for_game = None;
+                for added in lists {
+                    let outcome =
+                        auto_catalogues::enter_in_list(&files.journal, &files.list, &added, wish);
+                    if matches!(outcome, Entered::Failed(_)) {
+                        // It may have been put in and taken out again.
+                        crate::dat_catalogue_picker::note_check_finished(&files.list);
+                    }
+                    if let Why::ForGame(id) = why {
+                        // One list that works is enough for the check.
+                        let result = match &outcome {
+                            Entered::Refused(reason) | Entered::Failed(reason) => {
+                                Err(reason.clone())
+                            }
+                            Entered::Added(_) => Ok(InList::New),
+                            Entered::Settled(_) => Ok(InList::Before),
+                        };
+                        if !matches!(for_game, Some((_, Ok(_)))) {
+                            for_game = Some((id, result));
+                        }
+                    }
+                    let change = match &outcome {
+                        Entered::Added(change) => Some(change.clone()),
+                        _ => None,
+                    };
+                    tell(StepNews {
+                        note: entered_note(&added, why, outcome),
+                        change,
+                        ..StepNews::default()
+                    });
+                }
+                if for_game.is_some() {
+                    tell(StepNews {
+                        for_game,
+                        ..StepNews::default()
+                    });
+                }
+            }
+            Self::LeaveOut(added) => {
+                let undone = auto_catalogues::undo(
+                    &files.journal,
+                    &files.registry(),
+                    &files.list,
+                    &added.list_key,
+                );
+                let text = match undone.result {
+                    Ok(_) => format!("The {} catalogue stays out of your list.", added.label),
+                    Err(error) => format!(
+                        "Your answer about the {} catalogue could not be saved: {error}",
+                        added.label
+                    ),
+                };
+                tell(StepNews {
+                    note: Some(("Catalogue left out", text)),
+                    change: undone.change,
+                    ..StepNews::default()
+                });
+            }
+            Self::UseFor {
+                source_id,
+                platform,
+                name,
+            } => {
+                use archivefs_core::dat::sources::recognition::apply_automatic_match_for;
+                match apply_automatic_match_for(&files.list, &source_id, &platform) {
+                    Ok(None) => {}
+                    Ok(Some(change)) => tell(StepNews {
+                        note: Some((
+                            "Catalogue ready for its system",
+                            format!(
+                                "{name} is used for {platform} from now on: its header names that system and it verified your game. You can undo or change this on the DATs page."
+                            ),
+                        )),
+                        change: Some(change),
+                        used_for: Some(source_id),
+                        ..StepNews::default()
+                    }),
+                    Err(refusal) => tell(StepNews {
+                        note: Some((
+                            "Catalogue has no system yet",
+                            format!("{name} was not saved for {platform}. {refusal}"),
+                        )),
+                        ..StepNews::default()
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// What Activity says about a list that was to join the catalogue list.
+fn entered_note(added: &AutoAdded, why: Why, outcome: Entered) -> Option<(&'static str, String)> {
+    const NOT_ADDED: &str = "Catalogue not added";
+    let label = &added.label;
+    let failed = |reason: String, then: &str| {
+        let text = format!(
+            "EmuWiz downloaded the {label} catalogue, but did not add it to your list: {reason}.{then}"
+        );
+        Some((NOT_ADDED, text))
+    };
+    match outcome {
+        Entered::Added(_) if why == Why::Downloaded => {
+            Some(("Catalogue added automatically", added_text(added)))
+        }
+        Entered::Added(_) if matches!(why, Why::ForGame(_)) => {
+            Some(("Catalogue added", added_text(added)))
+        }
+        // The game's own page says it.
+        _ if matches!(why, Why::ForGame(_)) => None,
+        Entered::Added(_) => Some((
+            "Catalogue added",
+            format!(
+                "EmuWiz downloaded the {label} catalogue earlier, but it had not reached your list. It is there now. Undo it under Add compatible catalogues automatically on the DATs page."
+            ),
+        )),
+        Entered::Settled(reason) => (why == Why::Asked).then(|| {
+            let text = format!("Nothing was added for the {label} catalogue: {reason}.");
+            (NOT_ADDED, text)
+        }),
+        Entered::Refused(reason) => failed(reason, ""),
+        // An old record is not tried again by itself: Activity asks again.
+        Entered::Failed(reason) if added.listed == Some(false) => {
+            failed(reason, " It tries again the next time EmuWiz starts.")
+        }
+        Entered::Failed(reason) => {
+            failed(reason, " Activity asks again the next time EmuWiz starts.")
+        }
+    }
+}
+
+/// The files an automatic addition is recorded in.
+#[derive(Clone)]
+struct Files {
+    /// The catalogue list.
+    list: PathBuf,
+    journal: PathBuf,
+}
+
+impl Files {
+    fn of_the_person() -> archivefs_core::Result<Self> {
+        Ok(Self {
+            list: archivefs_core::dat::sources::default_dat_sources_config_path()?,
+            journal: auto_catalogues::default_state_path()?,
+        })
+    }
+
+    fn registry(&self) -> PathBuf {
+        self.list.with_file_name("custom_dat_sources.json")
+    }
+}
+
+pub(super) type CatalogueRun = Result<auto_catalogues::RunReport, String>;
 
 /// The real run: the eligible libretro lists for the systems in the library,
 /// downloaded one at a time at low priority and added only when the formats
 /// they list overlap the formats of the person's files. Does nothing when the
 /// person has switched the setting off.
 fn production_auto_catalogues() -> CatalogueRun {
-    use archivefs_core::dat::auto_catalogues::{self, AutoState};
+    production_catalogues(None)
+}
+
+/// `asked`: only this system's lists, because the person pressed a button for
+/// it on [`Review identity`](super::identity_review_page).
+pub(super) fn production_catalogues(asked: Option<&str>) -> CatalogueRun {
     archivefs_core::dat::auto_identify::lower_this_thread_priority();
-    let state_path = auto_catalogues::default_state_path().map_err(|e| e.to_string())?;
-    if !AutoState::load(&state_path)
-        .map_err(|e| e.to_string())?
-        .enabled
+    let files = Files::of_the_person().map_err(|e| e.to_string())?;
+    let state_path = files.journal.clone();
+    if asked.is_none()
+        && !AutoState::load(&state_path)
+            .map_err(|e| e.to_string())?
+            .enabled
     {
         return Ok(Default::default());
     }
+    // Before this run adds any. A list that cannot be read is left alone.
+    let unlisted = auto_catalogues::unlisted(&state_path, &files.list).unwrap_or_default();
     let database = archivefs_core::default_database_path()
         .ok()
         .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
@@ -53,9 +278,7 @@ fn production_auto_catalogues() -> CatalogueRun {
         .map_err(|e| e.to_string())?
         .into_keys()
         .collect();
-    let config = archivefs_core::dat::sources::default_dat_sources_config_path()
-        .map_err(|e| e.to_string())?;
-    let registry = config.with_file_name("custom_dat_sources.json");
+    let registry = files.registry();
     let root = archivefs_core::dat::updates::managed_dat_root()
         .map_err(|e| e.to_string())?
         .join("custom");
@@ -63,12 +286,28 @@ fn production_auto_catalogues() -> CatalogueRun {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Nobody waits for this one, so it may take its time.
+    // Nobody waits for the automatic run, so it may take its time.
     let zips = archivefs_core::zip_open::NameReader::new(
-        std::time::Duration::from_secs(600),
+        if asked.is_some() {
+            auto_catalogues::FORMATS_TIME
+        } else {
+            std::time::Duration::from_secs(600)
+        },
         std::sync::Arc::default(),
     );
-    Ok(auto_catalogues::run(
+    if let Some(platform) = asked {
+        return Ok(auto_catalogues::run_asked_for(
+            &state_path,
+            &registry,
+            &root,
+            platform,
+            &|platform| auto_catalogues::owned_formats(&database, platform, &zips),
+            &archivefs_core::identity_source::net_policy::SystemResolver,
+            &archivefs_core::identity_source::managed_snapshot::HttpsManagedSourceTransport::default(),
+            now,
+        ));
+    }
+    let report = auto_catalogues::run(
         &state_path,
         &registry,
         &root,
@@ -77,11 +316,12 @@ fn production_auto_catalogues() -> CatalogueRun {
         &archivefs_core::identity_source::net_policy::SystemResolver,
         &archivefs_core::identity_source::managed_snapshot::HttpsManagedSourceTransport::default(),
         now,
-    ))
+    );
+    Ok(auto_catalogues::RunReport { unlisted, ..report })
 }
 
 /// The Activity line for one list added automatically.
-pub(super) fn added_text(added: &archivefs_core::dat::auto_catalogues::AutoAdded) -> String {
+pub(super) fn added_text(added: &AutoAdded) -> String {
     format!(
         "Added the {} catalogue ({}, from libretro-database): {} entries, {}. Undo it under Add compatible catalogues automatically on the DATs page.",
         added.label,
@@ -284,7 +524,7 @@ fn with_old_results_marked_stale(
 impl super::App {
     /// Called every frame: starts the session's one run once the library and
     /// preferences are ready, and reports it when it ends.
-    pub(super) fn poll_dat_auto_update(&mut self) -> bool {
+    pub(super) fn poll_dat_auto_update(&mut self, context: &eframe::egui::Context) -> bool {
         if !self.dat_auto_update.started && self.loaded && self.preferences_restored {
             self.dat_auto_update.started = true;
             // Tests never reach the network or the person's catalogues.
@@ -304,13 +544,13 @@ impl super::App {
         }
         self.poll_pack_check();
         self.poll_pack_notes();
-        self.poll_auto_catalogues();
+        let entered = self.poll_auto_catalogues(context);
         let Some(receiver) = &self.dat_auto_update.receiver else {
-            return false;
+            return entered;
         };
         let outcomes = match receiver.try_recv() {
             Ok(outcomes) => outcomes,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return entered,
             Err(TryRecvError::Disconnected) => Err("the update worker stopped unexpectedly".into()),
         };
         self.dat_auto_update.receiver = None;
@@ -327,7 +567,7 @@ impl super::App {
                 self.activity.finish(job, text, None);
             }
         }
-        changed
+        changed || entered
     }
 
     pub(super) fn start_dat_auto_update(
@@ -413,38 +653,192 @@ impl super::App {
         }
     }
 
-    /// Takes the automatic catalogue run's answer: each list it registered
-    /// joins the catalogue list and is reported in Activity.
-    fn poll_auto_catalogues(&mut self) {
-        let Some(receiver) = &self.dat_auto_update.catalogues else {
-            return;
-        };
-        let report = match receiver.try_recv() {
-            Ok(report) => report,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("the catalogue worker stopped".into()),
-        };
-        self.dat_auto_update.catalogues = None;
-        let Ok(report) = report else { return };
-        if report.added.is_empty() {
-            return;
-        }
-        let paths: Vec<std::path::PathBuf> =
-            report.added.iter().map(|a| a.dat_path.clone()).collect();
-        if let Some(workflows) = self.native_workflows.as_mut() {
-            let _ = workflows.app.ensure_dat_sources_page_loaded();
-            if let Some(page) = workflows.app.sources_ui.dat_sources_page.as_mut() {
-                page.adopt_auto_added(&paths);
+    /// Takes the automatic catalogue run's answer and has a worker put its lists
+    /// in the catalogue list. True, once at the end, when the library is to be
+    /// read again for it.
+    fn poll_auto_catalogues(&mut self, context: &eframe::egui::Context) -> bool {
+        let state = &mut self.dat_auto_update;
+        if let Some(receiver) = &state.catalogues {
+            let report = match receiver.try_recv() {
+                Ok(report) => Some(report),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("the catalogue worker stopped".into())),
+            };
+            if let Some(report) = report {
+                state.catalogues = None;
+                if let Ok(report) = report {
+                    for (lists, why) in [
+                        (report.added, Why::Downloaded),
+                        (report.unlisted.lost, Why::Lost),
+                    ] {
+                        if !lists.is_empty() {
+                            state.steps.push(Step::Enter(lists, why));
+                        }
+                    }
+                    state.unsure = report.unlisted.unsure;
+                }
             }
         }
-        for added in &report.added {
-            let job = self.activity.queue(
-                "Catalogue added automatically",
-                super::routes::Route::Section(super::routes::Section::Setup),
-                false,
-            );
-            self.activity.start(job);
-            self.activity.finish(job, added_text(added), None);
+        while let Some(news) = self.dat_auto_update.step.as_ref().map(|r| r.try_recv()) {
+            match news {
+                Ok(news) => {
+                    self.dat_auto_update.list_changed |= news.change.is_some();
+                    if let (Some(change), Some(page)) = (news.change, self.catalogue_page()) {
+                        page.hand_over_change(change);
+                    }
+                    if let Some(source_id) = &news.used_for {
+                        self.game_dat_check.system_was_saved(source_id);
+                    }
+                    if let Some((id, result)) = news.for_game {
+                        self.catalogue_entered(id, result);
+                    }
+                    if let Some((title, text)) = news.note {
+                        self.note_catalogue(title, text);
+                    }
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => self.dat_auto_update.step = None,
+            }
         }
+        self.start_catalogue_step(context);
+        // A worker that died, or a list that could not be opened, must not
+        // leave the game's page waiting.
+        let state = &self.dat_auto_update;
+        let for_game = |step: &Step| matches!(step, Step::Enter(_, Why::ForGame(_)));
+        if state.step.is_none()
+            && !state.steps.iter().any(for_game)
+            && let Some(id) = self.review.get_catalogue.entering()
+        {
+            let why = "your catalogue list could not be changed";
+            self.catalogue_entered(id, Err(why.into()));
+        }
+        if self.dat_auto_update.step.is_some()
+            || !std::mem::take(&mut self.dat_auto_update.list_changed)
+        {
+            return false;
+        }
+        // An open page that saw the changes asks for it itself.
+        self.catalogue_page()
+            .is_none_or(|page| !page.list_changes_over())
+    }
+
+    fn catalogue_page(&mut self) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {
+        self.native_workflows
+            .as_mut()
+            .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_mut())
+    }
+
+    /// Has downloaded lists put in the catalogue list for a game's page;
+    /// `catalogue_entered` hears when that is done.
+    pub(super) fn enter_catalogues_for_game(&mut self, id: i64, lists: Vec<AutoAdded>) {
+        let steps = &mut self.dat_auto_update.steps;
+        steps.push(Step::Enter(lists, Why::ForGame(id)));
+    }
+
+    /// Has the system of a catalogue that verified a game saved, by a worker.
+    pub(super) fn use_catalogue_for(&mut self, source_id: String, platform: String, name: String) {
+        self.dat_auto_update.steps.push(Step::UseFor {
+            source_id,
+            platform,
+            name,
+        });
+    }
+
+    /// The list is not changed under a page that is working with it or has
+    /// changes that are not saved: its own save would be refused.
+    pub(super) fn catalogue_page_is_free(&self) -> bool {
+        self.native_workflows
+            .as_ref()
+            .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_ref())
+            .is_none_or(|page| !page.is_busy() && !page.is_dirty())
+    }
+
+    fn start_catalogue_step(&mut self, context: &eframe::egui::Context) {
+        if self.dat_auto_update.steps.is_empty() {
+            return;
+        }
+        let free = self.catalogue_page_is_free();
+        let steps = &mut self.dat_auto_update.steps;
+        let Some(next) = steps
+            .iter()
+            .position(|step| free || matches!(step, Step::LeaveOut(_)))
+        else {
+            return;
+        };
+        let step = steps.remove(next);
+        let Ok(files) = self.catalogue_files() else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.dat_auto_update.step = Some(receiver);
+        let context = context.clone();
+        super::backend::spawn_worker(move || {
+            step.run(&files, |news| {
+                let _ = sender.send(news);
+                context.request_repaint();
+            });
+            drop(sender);
+            context.request_repaint();
+        });
+    }
+
+    fn catalogue_files(&self) -> archivefs_core::Result<Files> {
+        match &self.dat_auto_update.files {
+            Some(files) => Ok(files.clone()),
+            None => Files::of_the_person(),
+        }
+    }
+
+    fn note_catalogue(&mut self, title: &str, text: String) {
+        let job = self.activity.queue(
+            title,
+            super::routes::Route::Section(super::routes::Section::Dat),
+            false,
+        );
+        self.activity.start(job);
+        self.activity.finish(job, text, None);
+    }
+
+    /// Activity's question about lists downloaded earlier that are not in the
+    /// catalogue list: only the person knows whether they took them out.
+    pub(super) fn show_unlisted_catalogues(&mut self, ui: &mut eframe::egui::Ui) {
+        let mut answer = None;
+        for (index, added) in self.dat_auto_update.unsure.iter().enumerate() {
+            ui.push_id(("unlisted-catalogue", index), |ui| {
+                ui.group(|ui| {
+                    ui.label(format!(
+                        "EmuWiz downloaded the {} catalogue, but it isn't in your list.",
+                        added.label
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Add").clicked() {
+                            answer = Some((index, true));
+                        }
+                        if ui.button("Leave it out").clicked() {
+                            answer = Some((index, false));
+                        }
+                    });
+                });
+            });
+        }
+        if let Some((index, add)) = answer {
+            self.answer_unlisted_catalogue(index, add);
+        }
+        let joins = |step: &Step| matches!(step, Step::Enter(..));
+        if self.dat_auto_update.steps.iter().any(joins) && !self.catalogue_page_is_free() {
+            ui.label(WAITS_FOR_PAGE);
+        }
+    }
+
+    /// Both answers are kept: an added list is recorded as being in the list,
+    /// one left out as undone, which is never added again by itself.
+    fn answer_unlisted_catalogue(&mut self, index: usize, add: bool) {
+        let state = &mut self.dat_auto_update;
+        let added = state.unsure.remove(index);
+        state.steps.push(if add {
+            Step::Enter(vec![added], Why::Asked)
+        } else {
+            Step::LeaveOut(added)
+        });
     }
 }

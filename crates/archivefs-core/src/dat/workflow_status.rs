@@ -179,6 +179,8 @@ pub struct GameCounts {
     pub to_check: usize,
     /// Cannot be checked now: no catalogue, no system, or no file.
     pub waiting: usize,
+    /// Why those wait.
+    pub why_waiting: WhyWaiting,
     /// Old places a file has left.
     pub moved: usize,
     /// Checked since EmuWiz was opened, and how many of those are verified,
@@ -187,9 +189,23 @@ pub struct GameCounts {
     pub verified_now: usize,
 }
 
+/// Why games cannot be checked now. All zero in a count that was kept by a
+/// version that did not note it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhyWaiting {
+    /// No catalogue in use lists their system or their kind of file.
+    pub no_catalogue: usize,
+    pub system_unknown: usize,
+    pub file_away: usize,
+    /// Read only when the person allows it.
+    pub on_network: usize,
+}
+
 impl GameCounts {
     pub fn from_collection(counts: &CollectionCounts) -> Self {
         let all = &counts.all;
+        let wait = |why| all.waiting.get(&why).copied().unwrap_or(0);
         Self {
             games: all.current_games,
             verified: all.verified,
@@ -199,6 +215,12 @@ impl GameCounts {
             need_choice: all.needs_choice,
             to_check: all.ready_to_check + all.needs_checking_again,
             waiting: all.waiting_total() + all.unplaced,
+            why_waiting: WhyWaiting {
+                no_catalogue: wait(WaitingFor::Catalogue),
+                system_unknown: wait(WaitingFor::SystemKnown),
+                file_away: wait(WaitingFor::FileAccess),
+                on_network: wait(WaitingFor::NetworkStorage),
+            },
             moved: all.file_moved,
             checked_now: 0,
             verified_now: 0,
@@ -534,6 +556,41 @@ impl WorkflowStatus {
             }
         };
         [catalogues, games]
+    }
+
+    /// Why games wait, most first. `None` when none waits.
+    pub fn waiting_line(&self) -> Option<String> {
+        let why = &self.games.as_ref()?.why_waiting;
+        let named: Vec<&str> = self
+            .systems_without_catalogue
+            .iter()
+            .take(2)
+            .map(|one| one.system.as_str())
+            .collect();
+        let named = match named.is_empty() {
+            true => String::new(),
+            false => format!(", such as {}", named.join(" and ")),
+        };
+        let mut parts = [
+            (
+                why.no_catalogue,
+                format!("no catalogue in use lists their system or kind of file{named}"),
+            ),
+            (why.system_unknown, "their system is not known yet".into()),
+            (why.file_away, "their file can\u{2019}t be reached now".into()),
+            (
+                why.on_network,
+                "they are on network storage or in an archive mount, which is read only if you allow it"
+                    .into(),
+            ),
+        ];
+        parts.sort_by_key(|(games, _)| std::cmp::Reverse(*games));
+        let parts: Vec<String> = parts
+            .iter()
+            .filter(|(games, _)| *games > 0)
+            .map(|(games, why)| format!("{} because {why}", number(*games)))
+            .collect();
+        (!parts.is_empty()).then(|| format!("Waiting: {}.", parts.join("; ")))
     }
 
     /// What the last change of the catalogues did to the results. How many
@@ -905,6 +962,8 @@ fn need_you(n: usize) -> String {
 pub struct PackUsed {
     /// Catalogues of the pack that came to the list.
     pub added: usize,
+    /// How many of those are switched off, and so are not read.
+    pub off: usize,
     /// Entries of earlier packs that made way for one of them.
     pub replaced: usize,
     /// In the list already, so not added again.
@@ -919,6 +978,16 @@ impl PackUsed {
     pub fn sentence(&self) -> String {
         let mut said = match self.added {
             0 => "No catalogue of the pack was added.".to_string(),
+            n if self.off >= n => counted(
+                n,
+                "catalogue of the pack was added. It is switched off.",
+                "catalogues of the pack were added. They are switched off.",
+            ),
+            n if self.off > 0 => format!(
+                "{} catalogues of the pack were added. {} switched off, the rest are being read now.",
+                number(n),
+                counted(self.off, "is", "are")
+            ),
             n => counted(
                 n,
                 "catalogue of the pack was added and is being read now.",
@@ -1111,6 +1180,29 @@ mod tests {
     }
 
     #[test]
+    fn the_page_says_why_games_wait() {
+        let mut counts = CollectionCounts::default();
+        counts.all.waiting = [(WaitingFor::Catalogue, 5_073), (WaitingFor::FileAccess, 3)].into();
+        let mut facts = counted_facts();
+        assert_eq!(WorkflowStatus::new(facts.clone()).waiting_line(), None);
+        facts.games = Some(GameCounts::from_collection(&counts));
+        facts.systems_without_catalogue = [("Sharp X68000", 2_945), ("Amiga", 2_128)]
+            .map(|(system, games)| SystemWithoutCatalogue {
+                system: system.into(),
+                games,
+            })
+            .into();
+        assert_eq!(
+            WorkflowStatus::new(facts).waiting_line().unwrap(),
+            "Waiting: 5,073 because no catalogue in use lists their system or kind of file, \
+             such as Sharp X68000 and Amiga; 3 because their file can\u{2019}t be reached now."
+        );
+        // A count kept by an earlier version has no reasons.
+        let kept: GameCounts = serde_json::from_str(r#"{"games":9,"waiting":4}"#).unwrap();
+        assert_eq!((kept.waiting, kept.why_waiting), (4, WhyWaiting::default()));
+    }
+
+    #[test]
     fn the_last_count_is_shown_while_a_new_one_is_made() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("count.json");
@@ -1232,6 +1324,7 @@ mod tests {
         assert_eq!(status.next_step().unwrap().label(), "Use them now");
         let used = PackUsed {
             added: 2789,
+            off: 0,
             replaced: 54,
             had: 15,
             not_recognised: 80,
@@ -1242,6 +1335,22 @@ mod tests {
             "2,789 catalogues of the pack were added and are being read now. 54 took the place of the same or older \
              ones in your list. 15 were in your list already. 80 were not added: EmuWiz does not \
              recognise them as TOSEC catalogues yet."
+        );
+        let some_off = |added, off| {
+            let used = PackUsed {
+                added,
+                off,
+                ..Default::default()
+            };
+            used.sentence()
+        };
+        assert_eq!(
+            some_off(3, 1),
+            "3 catalogues of the pack were added. 1 is switched off, the rest are being read now."
+        );
+        assert_eq!(
+            some_off(1, 1),
+            "1 catalogue of the pack was added. It is switched off."
         );
     }
 }

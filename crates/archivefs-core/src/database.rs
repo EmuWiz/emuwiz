@@ -141,6 +141,8 @@ mod tosec_disk_identity;
 pub(crate) mod tosec_disk_identity_tests;
 pub use preservation_fingerprint::PreservationFreshness;
 mod disc_order;
+#[cfg(test)]
+pub(crate) use dat_current::verified_content_sha256;
 pub use dat_current::{
     CatalogueSet, CurrentLibraryDatEvidence, DatRecheckAttempt, SavedDatEvidenceRow,
     SavedDatEvidenceStatus, VerifiedDatEvidence, VerifiedDatName, VerifiedSystem, WeakStorageMatch,
@@ -25367,6 +25369,7 @@ echo "$out"
                 disc_members: Vec::new(),
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
+                raw_disks_as_dim: false,
             }
         }
 
@@ -25393,6 +25396,7 @@ echo "$out"
                 disc_members: Vec::new(),
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
+                raw_disks_as_dim: false,
             }
         }
 
