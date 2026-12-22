@@ -427,8 +427,25 @@ impl Activity {
             .count()
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> usize {
         self.queued() + self.running()
+    }
+
+    /// When the window should look at the jobs again: soon while one has just
+    /// started or is being stopped, calmly once it is long background work.
+    /// A worker that starts or finishes a job wakes the window itself.
+    pub fn look_again_after(&self) -> Option<Duration> {
+        const SOON: Duration = Duration::from_millis(100);
+        const SHORT_JOB: Duration = Duration::from_secs(3);
+        let mut wait = None;
+        for job in self.jobs.values().filter(|job| job.active()) {
+            if job.cancelling() || (job.phase == Phase::Running && job.elapsed() < SHORT_JOB) {
+                return Some(SOON);
+            }
+            wait = Some(super::busy_symbol::STEP);
+        }
+        wait
     }
 
     /// Marks `id` as display work that automatic identification need not
@@ -485,6 +502,29 @@ mod grouped_artwork_tests {
         assert!(job.summary.contains("3 could not load"), "{}", job.summary);
         assert!(job.summary.contains("retry"), "{}", job.summary);
         assert!(!job.technical.is_empty(), "failure detail is kept");
+    }
+}
+
+#[cfg(test)]
+mod look_again_tests {
+    use super::*;
+
+    #[test]
+    fn a_job_is_followed_closely_at_first_and_calmly_once_it_is_long() {
+        let mut activity = Activity::default();
+        assert_eq!(activity.look_again_after(), None);
+        let id = activity.queue("Identifying games", Route::BrowsePlay, true);
+        activity.start(id);
+        let soon = activity.look_again_after().unwrap();
+        assert!(soon <= Duration::from_millis(100));
+        activity.jobs.get_mut(&id).unwrap().started =
+            Instant::now().checked_sub(Duration::from_secs(10));
+        let calm = activity.look_again_after().unwrap();
+        assert!(calm >= Duration::from_millis(250));
+        activity.jobs[&id].request_cancel();
+        assert_eq!(activity.look_again_after(), Some(soon), "while stopping");
+        activity.finish(id, "Done.".into(), None);
+        assert_eq!(activity.look_again_after(), None);
     }
 }
 

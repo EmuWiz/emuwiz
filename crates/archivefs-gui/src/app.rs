@@ -15,6 +15,8 @@
 use crate::*;
 
 pub(crate) struct ArchiveFsApp {
+    /// Scheduled emulator maintenance, independent of any page.
+    pub(crate) emulator_scheduler: crate::emulator_scheduler::EmulatorScheduler,
     pub(crate) state: LoadState,
     pub(crate) library_ui: LibraryUiState,
     /// The sole owner of primary archive identity across Library, Selected,
@@ -464,6 +466,7 @@ impl ArchiveFsApp {
             ));
         }
         let mut app = Self {
+            emulator_scheduler: crate::emulator_scheduler::EmulatorScheduler::default(),
             state: if initial_load {
                 start_load(context.clone(), generation, None)
             } else {
@@ -989,6 +992,19 @@ impl ArchiveFsApp {
             },
         );
         app_reactions::apply_shell_request(self, context, navigation_request);
+        let hold_off = busy
+            || loading
+            || self.launch_dolphin.is_active()
+            || self.launch_pcsx2.is_active()
+            || self.launch_standalone.is_active();
+        if let Some(summary) = self.emulator_scheduler.tick(context, hold_off) {
+            self.history.record(HistoryEntry::new(
+                ActivityAction::Refresh,
+                None,
+                ActivityOutcome::Completed,
+                summary,
+            ));
+        }
 
         app_overlays::show_global_overlays(self, context);
 

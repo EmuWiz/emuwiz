@@ -270,13 +270,202 @@ pub struct RetroArchTarget {
     pub cheat_root: PathBuf,
     /// RetroArch's own core file for the machine, when found.
     pub core_file: Option<PathBuf>,
+    /// Every core of this RetroArch: its file name without `_libretro`, and
+    /// the file.
+    pub cores: Vec<(String, PathBuf)>,
     /// The machine.
     pub rule: &'static ExportRule,
+    /// Whether RetroArch switches on a game's enabled cheats by itself when
+    /// the game starts (its own setting, only read); `None` when not known.
+    pub applies_on_load: Option<bool>,
+}
+
+/// The name an installed core gives itself, which RetroArch uses for the core's
+/// cheat folder. Asked from the core in the isolated probe: the `.info` file,
+/// the file name and even which core the file really is can all differ (some
+/// packages install one core under the file name of another).
+pub fn core_own_name(
+    core_file: &Path,
+    probe: &dyn crate::launch::libretro_probe::ProbeLauncher,
+) -> Result<String, String> {
+    use crate::launch::libretro_probe::{ProbeError, probe_core_library_name};
+    let shown = core_file.file_name().unwrap_or_default().to_string_lossy();
+    let (file, helper) = (core_file.to_path_buf(), Helper(probe.child()));
+    let asked = in_time(ASK_TIME, move || {
+        // Packages link one core file to another; the probe takes no links.
+        let real = std::fs::canonicalize(file)?;
+        // Asked once for each core file as it is on disk; a failure is asked again.
+        type Asked = std::collections::HashMap<(PathBuf, u64, i64, i64, u64), String>;
+        static ASKED: std::sync::LazyLock<std::sync::Mutex<Asked>> =
+            std::sync::LazyLock::new(Default::default);
+        let key = std::fs::metadata(&real).ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (real.clone(), m.ino(), m.ctime(), m.ctime_nsec(), m.len())
+        });
+        let known = key
+            .as_ref()
+            .and_then(|key| ASKED.lock().ok()?.get(key).cloned());
+        if let Some(name) = known {
+            return Ok(Ok(name));
+        }
+        let name = probe_core_library_name(&real, &helper).map(|found| found.library_name);
+        if let (Some(key), Ok(name), Ok(mut asked)) = (key, &name, ASKED.lock()) {
+            asked.insert(key, name.clone());
+        }
+        Ok::<_, std::io::Error>(name)
+    });
+    match asked {
+        Ok(Ok(Ok(name))) => Ok(name),
+        Ok(Err(why)) => Err(format!("RetroArch's {shown} could not be read: {why}")),
+        Ok(Ok(Err(ProbeError::IsolationUnavailable(why)))) => Err(format!(
+            "{ISOLATION_MISSING} Nothing was changed. (Core: {shown}. Details: {why}.)"
+        )),
+        Ok(Ok(Err(why))) => Err(format!(
+            "EmuWiz could not ask RetroArch's {shown} which cheat folder it uses, so nothing was \
+             changed ({why:?})."
+        )),
+        Err(why) => Err(why.said(&format!("RetroArch's {shown}"))),
+    }
+}
+
+/// Why a cheat is refused where the locked-down helper cannot run.
+const ISOLATION_MISSING: &str = "RetroArch names its cheat folder after the core, and EmuWiz only \
+     asks a core for its name inside a locked-down helper. This computer does not offer the \
+     protection that needs (Linux Landlock, in the system's kernel), so EmuWiz cannot tell which \
+     folder is right.";
+
+/// Program, arguments and environment of the helper.
+type HelperStart = (PathBuf, Vec<String>, Vec<(String, String)>);
+
+/// How to start the helper, worked out before the core's drive is touched.
+struct Helper(std::io::Result<HelperStart>);
+
+impl crate::launch::libretro_probe::ProbeLauncher for Helper {
+    fn child(&self) -> std::io::Result<HelperStart> {
+        match &self.0 {
+            Ok(child) => Ok(child.clone()),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
+    }
+}
+
+/// The helper itself ends after 5 seconds; the rest is for a slow drive.
+const ASK_TIME: std::time::Duration = std::time::Duration::from_secs(15);
+/// For finding RetroArch's setup and cores, which looks in several folders.
+const FIND_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+/// Questions that may be open at once, those stuck on a drive included.
+const MAX_ASKING: usize = 4;
+static ASKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Why a question got no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoAnswer {
+    /// Not within the limit.
+    Late,
+    /// Not asked: too many earlier ones are still stuck, on whatever drive.
+    Busy,
+}
+
+impl NoAnswer {
+    fn said(self, what: &str) -> String {
+        match self {
+            Self::Late => format!(
+                "The drive with {what} is not answering, so EmuWiz could not check which cheat \
+                 folder to use. Nothing was changed. Reconnect the drive, then try again."
+            ),
+            Self::Busy => "EmuWiz is still waiting for a drive that did not answer earlier, so it \
+                 could not check which cheat folder to use. Nothing was changed. Check that your \
+                 drives are connected, then try again or restart EmuWiz."
+                .into(),
+        }
+    }
+}
+
+/// Runs `work` on its own thread and waits no longer than `limit`.
+fn in_time<T: Send + 'static>(
+    limit: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, NoAnswer> {
+    use std::sync::atomic::Ordering::SeqCst;
+    struct Asking;
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            ASKING.fetch_sub(1, SeqCst);
+        }
+    }
+    let before = ASKING.fetch_add(1, SeqCst);
+    let asking = Asking;
+    if before >= MAX_ASKING {
+        return Err(NoAnswer::Busy);
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = work();
+        drop(asking);
+        let _ = sender.send(answer);
+    });
+    receiver.recv_timeout(limit).map_err(|_| NoAnswer::Late)
+}
+
+/// Refuses a core that does not read `folder`.
+pub fn core_reads_folder(
+    core_file: &Path,
+    folder: &str,
+    probe: &dyn crate::launch::libretro_probe::ProbeLauncher,
+) -> Result<(), String> {
+    let own = core_own_name(core_file, probe)?;
+    if own == folder {
+        return Ok(());
+    }
+    Err(format!(
+        "The {} in your RetroArch calls itself {own}, not {folder}: it is another core, or a \
+         version with a new name. This cheat was tested in {folder}, and RetroArch would not read \
+         it from that core's folder, so nothing was changed.",
+        core_file.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+/// [`discover_target`], with the core asked whether it reads the rule's folder.
+pub fn discover_checked_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
+    let target = discover_target(rule)?;
+    if let Some(core) = &target.core_file {
+        core_reads_folder(
+            core,
+            rule.folder,
+            &crate::launch::libretro_probe::CurrentExecutableLauncher,
+        )?;
+    }
+    Ok(target)
+}
+
+/// Core files that are links to another file. RetroArch loads them like any
+/// other core, but the shared discovery leaves them out; here they are needed,
+/// because such a core is often not the one its file name says.
+fn linked_cores(folder: &Path) -> Vec<(String, PathBuf)> {
+    let mut found: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let stem = name.strip_suffix("_libretro.so")?.to_string();
+            Some((stem, entry.path()))
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// The one RetroArch setup EmuWiz can use (the same discovery and choice as
-/// the RetroArch cheat setup); refused when there is none or more than one.
+/// the RetroArch cheat setup); refused when there is none or more than one, and
+/// when a drive does not answer in time.
 pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
+    in_time(FIND_TIME, move || find_target(rule))
+        .unwrap_or_else(|why| Err(why.said("RetroArch's folders")))
+}
+
+fn find_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
     use crate::patch_manager::{
         discover_retroarch_cheat_setup_profiles, resolve_retroarch_cheat_setup_profile,
@@ -285,8 +474,23 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
     let discovery =
         discover_retroarch_cheat_setup_profiles(&HostReadOnlyFilesystem, &environment, None)
             .map_err(|e| format!("RetroArch could not be found: {}", e.detail))?;
-    let profile = resolve_retroarch_cheat_setup_profile(&discovery, None)
-        .map_err(|e| format!("no single RetroArch setup to use: {}", e.detail))?;
+    let profile = resolve_retroarch_cheat_setup_profile(&discovery, None).map_err(|e| {
+        match e.code.as_str() {
+            "no_eligible_profiles" => {
+                "EmuWiz found no RetroArch it can add cheats to. Install RetroArch, or start it \
+                 once if it is new. If you already use it, check that its cheat folder is set \
+                 and exists (Settings, Directory). Then try again."
+                    .to_string()
+            }
+            "profile_selection_required" => {
+                "You have more than one RetroArch, and EmuWiz cannot tell which one you play \
+                 this in, so nothing was changed. Open Emulators, choose RetroArch, pick the one \
+                 you use, then try again."
+                    .to_string()
+            }
+            _ => format!("This RetroArch cannot be used: {}", e.detail),
+        }
+    })?;
     let root = profile
         .cheat_destination_root
         .as_ref()
@@ -297,17 +501,44 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
         .iter()
         .position(|p| p.profile_id == profile.profile_id)
         .ok_or("RetroArch's setup could not be matched to its cores")?;
-    let core_file = discovery
+    let mut cores: Vec<(String, PathBuf)> = discovery
         .environment
         .profiles
         .get(index)
-        .and_then(|p| p.cores.iter().find(|c| c.core_stem == rule.core_stem))
+        .into_iter()
+        .flat_map(|p| &p.cores)
         .filter(|c| !c.full_path.lossy)
-        .map(|c| PathBuf::from(&c.full_path.display));
+        .map(|c| (c.core_stem.clone(), PathBuf::from(&c.full_path.display)))
+        .collect();
+    let folder = discovery
+        .environment
+        .profiles
+        .get(index)
+        .into_iter()
+        .flat_map(|p| &p.paths)
+        .filter(|p| p.purpose == crate::emulator_environment::retroarch::PathPurpose::Cores)
+        .find_map(|p| p.resolved_path.as_ref().filter(|path| !path.lossy));
+    if let Some(folder) = folder {
+        cores.extend(linked_cores(Path::new(&folder.display)));
+    }
+    let core_file = cores
+        .iter()
+        .find(|(stem, _)| stem == rule.core_stem)
+        .map(|(_, file)| file.clone());
     Ok(RetroArchTarget {
         cheat_root: PathBuf::from(&root.display),
         core_file,
+        cores,
         rule,
+        applies_on_load: Some(&profile.configuration_path)
+            .filter(|path| !path.lossy)
+            .and_then(|path| {
+                crate::patch_manager::read_config_bool(
+                    Path::new(&path.display),
+                    None,
+                    "apply_cheats_after_load",
+                )
+            }),
     })
 }
 
@@ -744,12 +975,15 @@ pub(crate) fn read_certain(bytes: &[u8]) -> Result<ChtDocument, String> {
     Ok(doc)
 }
 
-fn field(e: &ChtEntry, name: &str) -> Option<u32> {
-    let v = &e.extra_fields.iter().find(|(k, _)| k == name)?.1;
+pub(super) fn number(v: &str) -> Option<u32> {
     match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => v.parse().ok(),
     }
+}
+
+pub(super) fn field(e: &ChtEntry, name: &str) -> Option<u32> {
+    number(&e.extra_fields.iter().find(|(k, _)| k == name)?.1)
 }
 
 /// How an existing cheat relates to one of ours.
@@ -797,7 +1031,7 @@ fn relation(rule: &ExportRule, e: &ChtEntry, c: &SavedCheat) -> Relation {
     }
 }
 
-fn fold(name: &str) -> String {
+pub(super) fn fold(name: &str) -> String {
     name.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -899,40 +1133,44 @@ pub fn merge(
     if m.additions.is_empty() {
         return Ok((m, old.to_string()));
     }
-    let text = append(rule, old, doc.entries.len(), &m.additions)?;
+    let text = append(old, doc.entries.len(), m.additions.len(), |i, n| {
+        render_entry(rule, i, &m.additions[n])
+    })?;
     check_merged(rule, &doc, &m, &text)?;
     Ok((m, text))
 }
 
-/// `old` with its `cheats` count raised and `add` after it, in its own line
-/// endings. Nothing else changes.
-fn append(
-    rule: &ExportRule,
+/// The line that says how many cheats there are, saying `count` instead.
+pub(super) fn recounted(line: &str, count: usize) -> Option<String> {
+    let (key, value) = line.split_once('=').filter(|(k, _)| k.trim() == "cheats")?;
+    let start = value.find(|ch: char| ch.is_ascii_digit())?;
+    let end = start
+        + value[start..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+    Some(format!("{key}={}{count}{}", &value[..start], &value[end..]))
+}
+
+/// `old` with its `cheats` count raised and `add` new entries after it, in its
+/// own line endings. Nothing else changes. `render` gives the text of new entry
+/// `n` at file index `i`.
+pub(super) fn append(
     old: &str,
     count: usize,
-    add: &[SavedCheat],
+    add: usize,
+    render: impl Fn(usize, usize) -> String,
 ) -> Result<String, String> {
     let eol = if old.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = String::with_capacity(old.len() + add.len() * 700);
+    let mut out = String::with_capacity(old.len() + add * 700);
     let mut counted = false;
     for line in old.split_inclusive('\n') {
-        match line.split_once('=') {
-            Some((key, value)) if !counted && key.trim() == "cheats" => {
-                let start = value
-                    .find(|ch: char| ch.is_ascii_digit())
-                    .ok_or("its cheat count could not be found")?;
-                let digits = value[start..]
-                    .bytes()
-                    .take_while(u8::is_ascii_digit)
-                    .count();
-                out.push_str(key);
-                out.push('=');
-                out.push_str(&value[..start]);
-                out.push_str(&(count + add.len()).to_string());
-                out.push_str(&value[start + digits..]);
+        match recounted(line, count + add).filter(|_| !counted) {
+            Some(new) => {
+                out.push_str(&new);
                 counted = true;
             }
-            _ => out.push_str(line),
+            None => out.push_str(line),
         }
     }
     if !counted {
@@ -941,11 +1179,26 @@ fn append(
     if !out.ends_with('\n') {
         out.push_str(eol);
     }
-    for (i, c) in add.iter().enumerate() {
+    for n in 0..add {
         out.push_str(eol);
-        out.push_str(&render_entry(rule, count + i, c).replace('\n', eol));
+        out.push_str(&render(count + n, n).replace('\n', eol));
     }
     Ok(out)
+}
+
+/// Every entry of `old` is in `new`, at the same index and unchanged.
+pub(super) fn same_entries(old: &[ChtEntry], new: &[ChtEntry]) -> bool {
+    let values = |e: &ChtEntry| {
+        e.source_fields
+            .iter()
+            .map(|f| (f.field.clone(), f.raw_source.clone(), f.full_value_sha256))
+            .collect::<Vec<_>>()
+    };
+    old.len() <= new.len()
+        && old
+            .iter()
+            .zip(new)
+            .all(|(a, b)| a.index == b.index && values(a) == values(b))
 }
 
 /// The merged text must read back as every old cheat unchanged, then the
@@ -960,17 +1213,7 @@ fn check_merged(rule: &ExportRule, old: &ChtDocument, m: &Merge, text: &str) -> 
     {
         return Err(bad());
     }
-    let values = |e: &ChtEntry| {
-        e.source_fields
-            .iter()
-            .map(|f| (f.field.clone(), f.raw_source.clone(), f.full_value_sha256))
-            .collect::<Vec<_>>()
-    };
-    let same = old
-        .entries
-        .iter()
-        .zip(&new.entries)
-        .all(|(a, b)| a.index == b.index && values(a) == values(b));
+    let same = same_entries(&old.entries, &new.entries);
     let added = m.additions.iter().zip(&new.entries[n..]).all(|(c, e)| {
         !e.enabled_by_default
             && e.description.as_deref() == Some(description(c).as_str())
@@ -1065,80 +1308,126 @@ pub fn describe_change(recorded: &[u8], current: &[u8]) -> Change {
 /// `plan.text`). The match is this game's own file identity: the cheats
 /// were saved for it, never matched by name.
 pub fn installer_entry(plan: &Plan, source: &Path, game_sha256: &str) -> CheatAvailabilityEntry {
-    let stem = plan.file_name.trim_end_matches(".cht").to_string();
-    let hash = sha_hex(plan.text.as_bytes());
-    let (action, state, reason) = match &plan.existing {
-        Existing::Absent => (
-            CheatStagingAction::InstallNew,
-            CheatInstalledState::NotInstalled,
-            "emuwiz_cheat_finder_export",
-        ),
-        Existing::Present(m) if m.additions.is_empty() => (
-            CheatStagingAction::AlreadyInstalled,
-            CheatInstalledState::ExactFilePresent,
-            "emuwiz_cheat_finder_nothing_to_add",
-        ),
-        Existing::Present(_) => (
-            CheatStagingAction::ReplaceDifferent,
-            CheatInstalledState::DestinationOccupiedDifferentContent,
-            "emuwiz_cheat_finder_update",
-        ),
-        Existing::Unreadable(_) => (
-            CheatStagingAction::Conflict,
-            CheatInstalledState::DestinationOccupiedDifferentContent,
-            "existing_cheat_file_not_readable",
-        ),
+    let change = match &plan.existing {
+        Existing::Absent => FileChange::New,
+        Existing::Present(m) if m.additions.is_empty() => {
+            FileChange::Same(m.previous_sha256.clone())
+        }
+        Existing::Present(m) => FileChange::Update(m.previous_sha256.clone()),
+        Existing::Unreadable(_) => FileChange::Refused,
     };
-    let previous = match &plan.existing {
-        Existing::Present(m) => Some(m.previous_sha256.clone()),
-        _ => None,
-    };
-    let record = CheatGameRecord {
-        source_game_name: stem,
-        source_platform: Some(plan.rule.platform.into()),
-        source_region: None,
-        source_revision: None,
-        source_identifier: None,
-        source_content_hash: Some(game_sha256.to_string()),
-        target_emulator: Some(plan.rule.emulator.into()),
-        cheat_count: plan.chosen.included.len(),
-        cheats: Vec::new(),
-        enabled_by_default_count: 0,
-        source_file_path: EncodedPath::from_path(source),
-        source_file_hash: Some(hash.clone()),
-        format: CheatCatalogueFormat::RetroarchChtDirectory,
-        parsing_complete: true,
-        parsing_diagnostics: Vec::new(),
-    };
-    CheatAvailabilityEntry {
-        game: record,
-        game_match: CheatGameMatch {
-            confidence: CheatMatchConfidence::Exact,
-            evidence: vec![CheatMatchEvidence {
-                tier: "exact_content_hash",
-                detail: format!(
-                    "EmuWiz Cheat Finder cheats saved for game file sha256 {game_sha256}"
-                ),
-            }],
-            candidates: Vec::new(),
-        },
-        installed_state: state,
-        installed_state_detail: Vec::new(),
-        staging_candidate: matches!(
-            action,
-            CheatStagingAction::InstallNew
-                | CheatStagingAction::AlreadyInstalled
-                | CheatStagingAction::ReplaceDifferent
-        ),
-        destructive_if_applied: matches!(action, CheatStagingAction::ReplaceDifferent),
-        staging_plan: CheatStagingPlan {
-            source_cheat_path: EncodedPath::from_path(source),
-            proposed_destination_path: Some(EncodedPath::from_path(&plan.destination)),
-            source_file_hash: Some(hash),
-            existing_destination_hash: previous,
-            planned_action: action,
-            reason,
-        },
+    StagedCht {
+        file_name: &plan.file_name,
+        destination: &plan.destination,
+        text: &plan.text,
+        platform: Some(plan.rule.platform),
+        emulator: plan.rule.emulator,
+        cheats: plan.chosen.included.len(),
+        change,
+        game_sha256: Some(game_sha256),
+        evidence: format!("EmuWiz Cheat Finder cheats saved for game file sha256 {game_sha256}"),
+    }
+    .installer_entry(source)
+}
+
+/// What writing a staged file does to the one there now (its SHA-256).
+pub(super) enum FileChange {
+    New,
+    Same(String),
+    Update(String),
+    /// It cannot be read with certainty, so it is never changed.
+    Refused,
+}
+
+/// One cheat file ready for the installer, whoever planned it.
+pub(super) struct StagedCht<'a> {
+    pub file_name: &'a str,
+    pub destination: &'a Path,
+    pub text: &'a str,
+    pub platform: Option<&'a str>,
+    pub emulator: &'a str,
+    pub cheats: usize,
+    pub change: FileChange,
+    pub game_sha256: Option<&'a str>,
+    /// How the exact game was recognised.
+    pub evidence: String,
+}
+
+impl StagedCht<'_> {
+    pub(super) fn installer_entry(self, source: &Path) -> CheatAvailabilityEntry {
+        let stem = self.file_name.trim_end_matches(".cht").to_string();
+        let hash = sha_hex(self.text.as_bytes());
+        let (action, state, reason, previous) = match self.change {
+            FileChange::New => (
+                CheatStagingAction::InstallNew,
+                CheatInstalledState::NotInstalled,
+                "emuwiz_cheat_finder_export",
+                None,
+            ),
+            FileChange::Same(previous) => (
+                CheatStagingAction::AlreadyInstalled,
+                CheatInstalledState::ExactFilePresent,
+                "emuwiz_cheat_finder_nothing_to_add",
+                Some(previous),
+            ),
+            FileChange::Update(previous) => (
+                CheatStagingAction::ReplaceDifferent,
+                CheatInstalledState::DestinationOccupiedDifferentContent,
+                "emuwiz_cheat_finder_update",
+                Some(previous),
+            ),
+            FileChange::Refused => (
+                CheatStagingAction::Conflict,
+                CheatInstalledState::DestinationOccupiedDifferentContent,
+                "existing_cheat_file_not_readable",
+                None,
+            ),
+        };
+        let record = CheatGameRecord {
+            source_game_name: stem,
+            source_platform: self.platform.map(Into::into),
+            source_region: None,
+            source_revision: None,
+            source_identifier: None,
+            source_content_hash: self.game_sha256.map(Into::into),
+            target_emulator: Some(self.emulator.into()),
+            cheat_count: self.cheats,
+            cheats: Vec::new(),
+            enabled_by_default_count: 0,
+            source_file_path: EncodedPath::from_path(source),
+            source_file_hash: Some(hash.clone()),
+            format: CheatCatalogueFormat::RetroarchChtDirectory,
+            parsing_complete: true,
+            parsing_diagnostics: Vec::new(),
+        };
+        CheatAvailabilityEntry {
+            game: record,
+            game_match: CheatGameMatch {
+                confidence: CheatMatchConfidence::Exact,
+                evidence: vec![CheatMatchEvidence {
+                    tier: "exact_content_hash",
+                    detail: self.evidence,
+                }],
+                candidates: Vec::new(),
+            },
+            installed_state: state,
+            installed_state_detail: Vec::new(),
+            staging_candidate: matches!(
+                action,
+                CheatStagingAction::InstallNew
+                    | CheatStagingAction::AlreadyInstalled
+                    | CheatStagingAction::ReplaceDifferent
+            ),
+            destructive_if_applied: matches!(action, CheatStagingAction::ReplaceDifferent),
+            staging_plan: CheatStagingPlan {
+                source_cheat_path: EncodedPath::from_path(source),
+                proposed_destination_path: Some(EncodedPath::from_path(self.destination)),
+                source_file_hash: Some(hash),
+                existing_destination_hash: previous,
+                planned_action: action,
+                reason,
+            },
+        }
     }
 }
 
@@ -1159,27 +1448,88 @@ pub fn install(
     update: bool,
     idle: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<CheatInstallRunOutcome, String> {
+    let entry = installer_entry(plan, source, game_sha256);
+    let into = (plan.cheat_root.as_path(), plan.rule.folder);
+    install_entry(&entry, into, data_dir, (run_id, now), update, idle)
+}
+
+/// [`install`] for a ready entry: `into` is RetroArch's cheat folder and the
+/// core's own folder in it, `run` the run's id and time.
+fn install_entry(
+    entry: &CheatAvailabilityEntry,
+    into: (&Path, &str),
+    data_dir: &Path,
+    run: (&str, u64),
+    update: bool,
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<CheatInstallRunOutcome, String> {
     use crate::patch_manager::{
         CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME, CHEAT_INSTALL_RUNS_DIRECTORY_NAME,
     };
-    let entry = installer_entry(plan, source, game_sha256);
     let options = CheatInstallOptions {
-        destination_root: plan.cheat_root.clone(),
+        destination_root: into.0.to_path_buf(),
         allow_replace_different: update,
         dry_run: false,
         confirmed: true,
         journal_directory: data_dir.join(CHEAT_INSTALL_RUNS_DIRECTORY_NAME),
         backup_directory: data_dir.join(CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME),
-        run_id: run_id.to_string(),
-        started_at_unix_seconds: now,
+        run_id: run.0.to_string(),
+        started_at_unix_seconds: run.1,
         catalogue_source: CATALOGUE_SOURCE.into(),
-        destination_folder: Some(plan.rule.folder.into()),
+        destination_folder: Some(into.1.into()),
     };
-    idle(&plan.cheat_root)?;
+    idle(into.0)?;
     Ok(execute_cheat_install_run(
-        std::slice::from_ref(&entry),
+        std::slice::from_ref(entry),
         &options,
     ))
+}
+
+/// Writes one staged file into `into` (RetroArch's cheat folder and the core's
+/// folder in it) and keeps the copy History compares with where it looks for it.
+pub(super) fn write_staged(
+    staged: StagedCht<'_>,
+    into: (&Path, &str),
+    data_dir: &Path,
+    run: (&str, u64),
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use super::cheat_store;
+    let update = matches!(staged.change, FileChange::Update(_));
+    cheat_store::data_folder(data_dir)?;
+    let kept = cheat_store::default_export_dir(&data_dir.join("cheat-workshop"))?.join("retroarch");
+    cheat_store::real_dir(&kept)?;
+    let stem = staged.file_name.trim_end_matches(".cht");
+    let source = kept.join(format!("{stem}-{}.cht", run.0));
+    cheat_store::write_export_file(&source, staged.text.as_bytes())?;
+    let entry = staged.installer_entry(&source);
+    let outcome = install_entry(&entry, into, data_dir, run, update, idle)?;
+    let written = outcome
+        .run
+        .entries
+        .first()
+        .ok_or("the installer reported nothing")?;
+    // The installer's one failure that leaves the new file in place: the old
+    // one changed in the very moment of the exchange and is kept beside it.
+    if written.reason_code == "displaced_file_kept" {
+        return Err(format!(
+            "The cheat file changed while it was being written, so please check it: {}.",
+            written.detail.join("; ")
+        ));
+    }
+    if !written.applied {
+        return Err(format!(
+            "Nothing was changed: {} ({}).",
+            written.detail.join("; "),
+            written.reason_code
+        ));
+    }
+    match &outcome.journal_error {
+        Some(why) => Err(format!(
+            "The file was changed, but its record could not be completed: {why}. Check History."
+        )),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

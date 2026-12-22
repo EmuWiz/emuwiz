@@ -148,7 +148,9 @@ impl ArchiveFsApp {
         context: &egui::Context,
         action: Option<rpcs3_page::Rpcs3Action>,
     ) {
-        if let Some(rpcs3_page::Rpcs3Action::Load) = action {
+        if let Some(rpcs3_page::Rpcs3Action::OpenEmulatorSetup) = action {
+            self.navigate_to_main_view(crate::navigation::MainView::EmulatorSetup);
+        } else if let Some(rpcs3_page::Rpcs3Action::Load) = action {
             // No selected-ROM identity pipeline reaches this branch of the
             // GUI yet (see `rpcs3_page`'s own module doc) - always `None`
             // for now, so this panel only ever shows RPCS3's own
@@ -233,19 +235,16 @@ impl ArchiveFsApp {
         context: &egui::Context,
         action: Option<pcsx2_page::Pcsx2StatusAction>,
     ) {
-        if let Some(pcsx2_page::Pcsx2StatusAction::ChooseMemoryCard) = action {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose PS2 memory-card image to inspect")
-                .pick_file()
-            {
-                pcsx2_page::save_saved_ps2_card_path(&path);
-                self.start_pcsx2_manual_card_load(context.clone(), path);
-            }
+        if let Some(pcsx2_page::Pcsx2StatusAction::ChooseMemoryCard(path)) = action {
+            pcsx2_page::save_saved_ps2_card_path(&path);
+            self.start_pcsx2_manual_card_load(context.clone(), path);
         } else if let Some(pcsx2_page::Pcsx2StatusAction::UsePcsx2MemoryCard) = action {
             self.emulator_readiness.pcsx2_save_vault.source =
                 pcsx2_page::Pcsx2SaveCardSource::Pcsx2;
             self.emulator_readiness.pcsx2_save_vault.manual_inventory = None;
             self.emulator_readiness.pcsx2_save_vault.manual_loading = None;
+        } else if let Some(pcsx2_page::Pcsx2StatusAction::OpenEmulatorSetup) = action {
+            self.navigate_to_main_view(crate::navigation::MainView::EmulatorSetup);
         } else if let Some(pcsx2_page::Pcsx2StatusAction::Load) = action {
             let identity = self
                 .cheat_workflow
@@ -1524,25 +1523,17 @@ impl ArchiveFsApp {
         self.emulator_readiness.pcsx2_launch_profiles =
             Pcsx2LaunchProfilesState::Scanning { receiver };
         thread::spawn(move || {
-            let result = Pcsx2ProfileDiscoveryRoots::from_environment()
-                .map_err(|error| error.to_string())
-                .and_then(|mut roots| {
-                    // Feed an already-validated EmuWiz-managed PCSX2 AppImage
-                    // (if one exists) as a caller-confirmed explicit
-                    // executable. `discover_managed_appimage_installations`
-                    // (bounded, read-only, no shell - `install.json`-backed
-                    // entries only) is re-run here so this scan does not
-                    // depend on when the Doctor gather ran.
-                    roots
-                        .explicit_executables
-                        .extend(managed_appimage_explicit_executables(
-                            &discover_managed_appimage_installations(),
-                            "PCSX2",
-                        ));
-                    discover_pcsx2_profiles(&roots)
-                        .map_err(|error| error.to_string())
-                        .map(|discovery| Pcsx2LaunchProfilesReady { discovery, roots })
-                });
+            // Play's PCSX2 roots, shared with every page that asks which
+            // PCSX2 Play uses: an already-validated EmuWiz-managed AppImage
+            // (bounded, read-only, re-read here) is a caller-confirmed
+            // explicit executable.
+            let result =
+                super::play_copy::pcsx2_play_roots(&super::play_copy::managed_appimages("PCSX2"))
+                    .and_then(|roots| {
+                        discover_pcsx2_profiles(&roots)
+                            .map_err(|error| error.to_string())
+                            .map(|discovery| Pcsx2LaunchProfilesReady { discovery, roots })
+                    });
             let _ = sender.send(result);
             context.request_repaint();
         });

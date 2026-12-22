@@ -68,6 +68,9 @@ pub(super) struct EnvironmentSnapshot {
     pub lifecycle: Vec<EmulatorLifecycleProjection>,
     /// libretro core names found in the usual core folders (read once, here).
     pub retroarch_cores: std::collections::BTreeSet<String>,
+    /// The same names kept apart per RetroArch (system or Flatpak), so a
+    /// core is counted only for the RetroArch that can load it.
+    pub retroarch_cores_by_install: archivefs_core::emulator_candidates::RetroArchCores,
     pub legacy_config_present: bool,
     pub legacy_data_present: bool,
     pub both_roots_conflict: bool,
@@ -138,6 +141,7 @@ impl Default for EnvironmentSnapshot {
             dat_setup: None,
             lifecycle: Vec::new(),
             retroarch_cores: std::collections::BTreeSet::new(),
+            retroarch_cores_by_install: Default::default(),
             legacy_config_present: false,
             legacy_data_present: false,
             both_roots_conflict: false,
@@ -203,6 +207,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     let identification_data_ready = dat_setup.as_ref().is_some_and(|status| status.ready > 0);
 
     let lifecycle = lifecycle_projections();
+    let retroarch_cores = installed_retroarch_cores();
     let (database_schema, database_error) = if database_present {
         let report = data_path.as_deref().map(archivefs_core::diagnose_database);
         let schema = report.as_ref().and_then(|report| report.schema_version);
@@ -253,7 +258,8 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         identification_data_ready,
         dat_setup,
         lifecycle,
-        retroarch_cores: installed_retroarch_cores(),
+        retroarch_cores: retroarch_cores.merged(),
+        retroarch_cores_by_install: retroarch_cores,
         legacy_config_present,
         legacy_data_present,
         both_roots_conflict,
@@ -264,17 +270,26 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     }
 }
 
-/// Core names (`puae` for `puae_libretro.so`) in the folders RetroArch reads.
+/// Core names (`puae` for `puae_libretro.so`) in the folders each RetroArch
+/// reads: the system or user RetroArch, and the Flatpak in its own sandbox.
 /// Names only; nothing is opened or run.
-fn installed_retroarch_cores() -> std::collections::BTreeSet<String> {
-    let mut folders = vec![
+fn installed_retroarch_cores() -> archivefs_core::emulator_candidates::RetroArchCores {
+    let mut native = vec![
         PathBuf::from("/usr/lib/x86_64-linux-gnu/libretro"),
         PathBuf::from("/usr/lib/libretro"),
     ];
+    let mut flatpak = Vec::new();
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        folders.push(home.join(".config/retroarch/cores"));
-        folders.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
+        native.push(home.join(".config/retroarch/cores"));
+        flatpak.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
     }
+    archivefs_core::emulator_candidates::RetroArchCores {
+        native: core_names(native),
+        flatpak: core_names(flatpak),
+    }
+}
+
+fn core_names(folders: Vec<PathBuf>) -> std::collections::BTreeSet<String> {
     let mut cores = std::collections::BTreeSet::new();
     for folder in folders {
         let Ok(entries) = fs::read_dir(&folder) else {

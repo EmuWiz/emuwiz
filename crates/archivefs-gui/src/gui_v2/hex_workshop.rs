@@ -287,11 +287,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     let mut compare = None;
     ui.horizontal_wrapped(|ui| {
         let can_open = idle && !state.unsaved();
-        if action_button(ui, "Open a file…", ActionStyle::Primary, can_open).clicked() {
-            open = rfd::FileDialog::new()
-                .set_title("Choose a file to look at")
-                .pick_file();
-        }
+        let clicked = action_button(ui, "Open a file…", ActionStyle::Primary, can_open).clicked();
+        // Changes made while the chooser was open are never thrown away.
+        open = crate::ui::picker::Dialog::new()
+            .set_title("Choose a file to look at")
+            .pick_file_if(ui.ctx(), clicked)
+            .filter(|_| can_open);
         if state.unsaved() {
             ui.label("Save a copy, export a patch or revert before opening another file.");
         }
@@ -392,21 +393,28 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
     card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             let can_write = idle && changed > 0;
-            if action_button(ui, "Save a copy…", ActionStyle::Primary, can_write).clicked() {
-                actions.write = rfd::FileDialog::new()
+            let clicked =
+                action_button(ui, "Save a copy…", ActionStyle::Primary, can_write).clicked();
+            if can_write
+                && let Some(path) = crate::ui::picker::Dialog::new()
+                    .of(document.source())
                     .set_title("Save the edited copy as a new file")
                     .set_file_name(suggested_name(document, "-edited.bin"))
-                    .save_file()
-                    .map(|path| (path, None));
+                    .save_file_if(ui.ctx(), clicked)
+            {
+                actions.write = Some((path, None));
             }
             for kind in [PatchKind::Ips, PatchKind::Bps] {
                 let label = format!("Export {} patch…", kind.extension().to_uppercase());
-                if action_button(ui, label, ActionStyle::Secondary, can_write).clicked() {
-                    actions.write = rfd::FileDialog::new()
+                let clicked = action_button(ui, label, ActionStyle::Secondary, can_write).clicked();
+                if can_write
+                    && let Some(path) = crate::ui::picker::Dialog::new()
+                        .of((document.source(), kind.extension()))
                         .set_title("Export the changes as a patch")
                         .set_file_name(suggested_name(document, &format!(".{}", kind.extension())))
-                        .save_file()
-                        .map(|path| (path, Some(kind)));
+                        .save_file_if(ui.ctx(), clicked)
+                {
+                    actions.write = Some((path, Some(kind)));
                 }
             }
             if action_button(
@@ -419,12 +427,13 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
             {
                 actions.sums = true;
             }
-            if action_button(ui, "Compare with another file…", ActionStyle::Quiet, idle).clicked()
-            {
-                compare = rfd::FileDialog::new()
-                    .set_title("Choose a file to compare with")
-                    .pick_file();
-            }
+            let clicked =
+                action_button(ui, "Compare with another file…", ActionStyle::Quiet, idle).clicked();
+            compare = crate::ui::picker::Dialog::new()
+                .of(document.source())
+                .set_title("Choose a file to compare with")
+                .pick_file_if(ui.ctx(), clicked)
+                .filter(|_| idle);
         });
         ui.label("A copy or patch is always a new file; an existing file is never replaced.");
     });

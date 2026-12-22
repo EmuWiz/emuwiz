@@ -1,6 +1,12 @@
 #[cfg(test)]
 crate::install_test_environment!();
 
+// The test-support feature (test-environment isolation and test seams) is
+// enabled only from `[dev-dependencies]`, which never apply to a release
+// build: a shipped program must never contain it.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!("the test-support feature must never be enabled in a release build");
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt;
@@ -75,6 +81,7 @@ pub mod catalogue_health;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;
 pub mod cheat_finder;
+pub mod cheat_placement;
 pub mod collection_intelligence;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
@@ -85,6 +92,7 @@ mod database;
 pub mod diagnostics;
 pub mod dragon_coco_tape;
 pub mod emulator_archive_support;
+pub mod emulator_candidates;
 pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
@@ -92,6 +100,7 @@ pub mod emulator_install_choice;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
+pub mod emulator_maintenance;
 pub mod emulator_profile_resolver;
 pub mod emulator_recommendation;
 pub mod emulator_resolve;
@@ -208,6 +217,8 @@ pub mod uef_tape;
 pub mod verified_game_fixture;
 pub mod vmu_live;
 pub mod whdload_options;
+/// Mr Wizzy's "Where are my saves?" wording.
+pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
@@ -225,8 +236,8 @@ pub use database::{
     DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
     DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
     DiscoveryRunId, DiscoveryRunStatus, GameScanDisposition, InterruptedWrite,
-    JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryDatState,
-    MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
+    JournalRecoveryReceipt, JournalRecoveryState, JournalRecoveryUndo, LibraryAbsence,
+    LibraryDatState, MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
     MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
     PersistedSetAuditResult, PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate,
     PlatformCorrectionGroup, PlatformCorrectionPreview, PlatformCorrectionReceiptSummary,
@@ -244,11 +255,12 @@ pub use database::{
     apply_journal_recovery, changed_since_journal_recovery, check_database_health,
     default_database_path, diagnose_database, format_unix_timestamp_utc,
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
-    journal_recoveries, latest_schema_version, library_database_open_by,
+    journal_recoveries, latest_schema_version, library_absence, library_database_open_by,
     pending_index_only_upgrade, pending_schema_migration_versions,
-    persisted_archive_has_unknown_platform, platform_source_words, prepare_database_restore,
-    prepare_journal_recovery, read_journal_recovery_receipt, restore_database,
-    rollback_database_restore, scan_and_persist, undo_journal_recovery, upgrade_library_database,
+    persisted_archive_has_unknown_platform, platform_source_vouches_for_disc_identity,
+    platform_source_words, prepare_database_restore, prepare_journal_recovery,
+    read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
+    undo_journal_recovery, upgrade_library_database,
 };
 pub use database::{
     ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
@@ -274,7 +286,10 @@ pub use database::{
 };
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
-pub use database::{VerifiedLibraryBackup, create_verified_library_backup};
+pub use database::{
+    VerifiedLibraryBackup, create_verified_library_backup,
+    create_verified_library_backup_unless_stopped,
+};
 
 mod inspector;
 pub use inspector::{
@@ -5280,6 +5295,16 @@ impl Archive {
                         identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
                     }
                 }
+                if kind == ArchiveKind::DirectGameImage
+                    && metadata.is_some()
+                    && may_be_xbox_disc(path, &identity)
+                    && let Ok(safe) = scan_links::open_scanned_row(path)
+                    && xbox_boot_evidence::xbox_title_id_in_disc_image(&mut safe.into_file())
+                        .is_some()
+                {
+                    identity.platform = Some(XBOX_PLATFORM.into());
+                    identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+                }
                 // Folder and registry evidence outrank the header; the header
                 // only fills in a platform nothing else could name.
                 if kind == ArchiveKind::DirectGameImage
@@ -5624,6 +5649,24 @@ fn detect_direct_image_header_platform(path: &Path) -> (Option<&'static str>, Ve
         })
         .map(|item| item.platform);
     (platform, report.inspection_problems)
+}
+
+pub(crate) const XBOX_PLATFORM: &str = "Xbox";
+
+/// Whether an `.iso`/`.xiso` is worth one look for an Original Xbox
+/// `default.xbe`: its system is unknown, or "Xbox" only from its folder or
+/// name. A disc in another system's folder is never opened for this.
+pub(crate) fn may_be_xbox_disc(path: &Path, identity: &ArchiveIdentity) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso") || e.eq_ignore_ascii_case("xiso"))
+        && match identity.platform.as_deref() {
+            None => true,
+            Some(platform) => {
+                platform == XBOX_PLATFORM
+                    && identity.platform_provenance != Some(PlatformProvenance::HeaderIdentity)
+            }
+        }
 }
 
 /// Platform for a loose `.gb`/`.gbc` ROM from its own cartridge header: a

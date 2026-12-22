@@ -323,6 +323,9 @@ impl App {
         // Database status's upgrade may finish while another page is shown.
         self.tools.database.settle(context);
         self.poll_library_upgrade(context);
+        // The saved emulator-maintenance schedule, whichever page is open (on
+        // the one path every frame takes, so tests reach it too).
+        self.tick_emulator_maintenance(context);
         // Blue's folder scan and database upgrade write the catalogue; the
         // native Sources page must not start its own writer meanwhile. Set
         // here, on the one path every frame takes (eframe and tests alike).
@@ -335,10 +338,11 @@ impl App {
         // renamed or moved game is looked for at its path in the database.
         // Here, on the path every frame takes (eframe and tests alike).
         if self.load_job.is_none()
-            && self
-                .native_workflows
-                .as_mut()
-                .is_some_and(|workflows| workflows.take_library_reload())
+            && self.native_workflows.as_mut().is_some_and(|workflows| {
+                // Evaluate both: each flag is taken once.
+                let scanned = workflows.take_scan_finished();
+                workflows.take_library_reload() || scanned
+            })
         {
             self.load(false);
         }
@@ -347,6 +351,9 @@ impl App {
             self.load(false);
         }
         super::simple_shell::prepare_keyboard_reveal(context);
+        // Before anything is drawn: a file chosen for a page the person has
+        // left is dropped, not handed to the page now showing.
+        crate::ui::picker::set_page(context, format!("{:?}", self.router.current));
         if self.show_manual_viewer(context) || self.show_text_guide_viewer(context) {
             return;
         }
@@ -382,7 +389,7 @@ impl App {
                     ui.label("Ready · browsing does not change your game files");
                 } else {
                     if running > 0 {
-                        ui.spinner();
+                        super::busy_symbol::show(ui);
                     }
                     ui.label(format!(
                         "{} active jobs · {running} running · {queued} waiting",
@@ -4045,8 +4052,51 @@ impl App {
                 ui.ctx().clone(),
             ))
         });
+        let setup_game = setup_game(workflows.setup_for_game, &self.library);
+        let panel = setup_game.as_ref().and_then(|game| {
+            let rows = environment.as_ref().map_or_else(
+                || super::setup_for_game::rows(&game.platform, &[], &Default::default()),
+                |environment| {
+                    super::setup_for_game::rows(
+                        &game.platform,
+                        &environment.lifecycle,
+                        &environment.retroarch_cores_by_install,
+                    )
+                },
+            );
+            super::setup_for_game::emulator_panel(ui, game, &rows)
+        });
         // The shared page owns wheel input and keyboard focus reveal.
         workflows.show_setup(ui, environment.as_ref());
+        self.setup_panel_action(ui.ctx(), panel);
+    }
+
+    /// Back to game, Check again or Hide from the "Setting up for" panel.
+    fn setup_panel_action(
+        &mut self,
+        context: &egui::Context,
+        action: Option<super::setup_for_game::Action>,
+    ) {
+        use super::setup_for_game::Action;
+        let Some(action) = action else { return };
+        match action {
+            Action::BackToGame(game) => {
+                self.clear_setup_for_game();
+                // The Launch page checks readiness again on arrival.
+                self.go(Route::Task {
+                    section: Section::Launch,
+                    game,
+                });
+            }
+            Action::CheckAgain => self.refresh_environment(context),
+            Action::Dismiss => self.clear_setup_for_game(),
+        }
+    }
+
+    fn clear_setup_for_game(&mut self) {
+        if let Some(workflows) = self.native_workflows.as_mut() {
+            workflows.setup_for_game = None;
+        }
     }
 
     fn firmware(&mut self, ui: &mut egui::Ui) {
@@ -4055,11 +4105,21 @@ impl App {
                 ui.ctx().clone(),
             ))
         });
+        let setup_game = setup_game(workflows.setup_for_game, &self.library);
         let readiness = &mut workflows.app.emulator_readiness;
         readiness
             .bios_projection_page
             .information()
             .set_installed(readiness.emulator_inventory_page.inventory.as_ref());
+        let panel = setup_game.as_ref().and_then(|game| {
+            if let Some(key) = super::setup_for_game::firmware_key(&game.platform) {
+                readiness
+                    .bios_projection_page
+                    .information()
+                    .show_platform_once(game.id, key);
+            }
+            super::setup_for_game::firmware_panel(ui, game)
+        });
         workflows.show_firmware(ui);
         let navigation = workflows
             .app
@@ -4076,6 +4136,7 @@ impl App {
             }
             None => {}
         }
+        self.setup_panel_action(ui.ctx(), panel);
     }
 
     /// "Find missing artwork": counts what has a picture and which configured
@@ -4737,8 +4798,9 @@ impl App {
         });
         open(ui, "Local manuals and guides", &mut |ui| {
             ui.label(egui::RichText::new("EmuWiz checks each game's folder and these optional folders for documents. It never searches the whole filesystem.").size(page_kit::BODY));
-            if page_kit::secondary_button(ui, "Add documentation root").clicked()
-                && let Some(root) = rfd::FileDialog::new().pick_folder()
+            let pick_clicked = page_kit::secondary_button(ui, "Add documentation root").clicked();
+            if let Some(root) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
                 && !self.document_preferences.roots.contains(&root)
             {
                 self.document_preferences.roots.push(root);
@@ -5137,4 +5199,18 @@ pub(super) fn system_check_summary_label(platform: &str) -> String {
     } else {
         format!("View {platform} check summary")
     }
+}
+
+/// The game a setup page was opened for, while it is still in the library.
+fn setup_game(
+    game: Option<i64>,
+    library: &super::library::Library,
+) -> Option<super::setup_for_game::SetupGame> {
+    let id = game?;
+    let found = library.game(id)?;
+    Some(super::setup_for_game::SetupGame {
+        id,
+        title: found.title.clone(),
+        platform: found.platform.clone(),
+    })
 }

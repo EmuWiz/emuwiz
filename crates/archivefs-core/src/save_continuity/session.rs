@@ -289,6 +289,32 @@ pub struct GameSeenRunning {
     pub observed_unix: i64,
 }
 
+/// What the launcher itself knows about how a session ended, beyond the
+/// exit status: facts only EmuWiz's own launch page has.
+///
+/// A record without these marks (older records, and launches through any
+/// other route) says nothing either way: "not known", never "saved" or
+/// "failed".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmuWizMarks {
+    /// The person confirmed EmuWiz's force-close request and it reached the
+    /// emulator. Whether the emulator then ended *because of it* is decided
+    /// with the exit status ([`SessionRecord::forced_by_emuwiz`]).
+    #[serde(default)]
+    pub forced_close: bool,
+    /// The emulator's own output in this session proved that a save could
+    /// not be written; the words say which. `None`: nothing proved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_write_failed: Option<String>,
+}
+
+impl EmuWizMarks {
+    /// Nothing worth keeping: neither mark is set.
+    pub fn is_empty(&self) -> bool {
+        !self.forced_close && self.save_write_failed.is_none()
+    }
+}
+
 /// One process belonging to a session, identified so that a later process
 /// with the same id is never mistaken for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +393,10 @@ pub struct SessionRecord {
     /// they were consulted. Independent of the exit status.
     #[serde(default)]
     pub crash_evidence: Option<CrashEvidence>,
+    /// What EmuWiz's launch page knew when the launch ended: a close it
+    /// forced, a save the output proved failed. `None`: not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emuwiz_marks: Option<EmuWizMarks>,
     pub end: Option<SessionEnd>,
     pub play_evidence: PlayEvidence,
     pub saves_before: Vec<SaveMark>,
@@ -416,8 +446,45 @@ impl SessionRecord {
         Some((self.ended_unix? - self.started_unix?).max(0))
     }
 
+    /// The person closed the emulator by force through EmuWiz and it ended
+    /// because of that: the request reached it, EmuWiz saw it end, and it did
+    /// not end with status 0 (a normal close that merely coincided with the
+    /// request). An exit status that could not be read proves nothing, so
+    /// that is not counted either.
+    pub fn forced_by_emuwiz(&self) -> bool {
+        self.emuwiz_marks
+            .as_ref()
+            .is_some_and(|marks| marks.forced_close)
+            && self.state == SessionState::Ended
+            && self
+                .observed_status
+                .is_some_and(|status| status != ObservedStatus::ExitCode { code: 0 })
+    }
+
+    /// What the emulator's output proved about a save it could not write.
+    pub fn save_write_failed(&self) -> Option<&str> {
+        self.emuwiz_marks
+            .as_ref()
+            .and_then(|marks| marks.save_write_failed.as_deref())
+    }
+
     /// A one-line, honest status for a list.
     pub fn status_line(&self) -> String {
+        let line = self.status_line_without_marks();
+        match (self.forced_by_emuwiz(), self.save_write_failed()) {
+            (true, Some(failed)) => {
+                format!("You closed this by force. A save could not be written: {failed}")
+            }
+            (true, None) => {
+                "You closed this by force. The last in-game save may not have been written"
+                    .to_string()
+            }
+            (false, Some(failed)) => format!("{line}. A save could not be written: {failed}"),
+            (false, None) => line,
+        }
+    }
+
+    fn status_line_without_marks(&self) -> String {
         match (&self.state, &self.end) {
             (SessionState::Requested, _) => "Starting…".to_string(),
             (SessionState::Started, _) => "Running".to_string(),
@@ -435,6 +502,8 @@ impl SessionRecord {
             self.state,
             SessionState::EndNotSeen | SessionState::NeverStarted
         ) || self.end.as_ref().is_some_and(SessionEnd::abnormal)
+            || self.forced_by_emuwiz()
+            || self.save_write_failed().is_some()
             || self
                 .save_changes
                 .iter()
@@ -1371,6 +1440,7 @@ impl SessionJournal {
             game_seen_running: None,
             observed_status: None,
             crash_evidence: None,
+            emuwiz_marks: None,
             end: None,
             play_evidence: PlayEvidence::None,
             saves_before,
@@ -1497,6 +1567,42 @@ impl SessionJournal {
             what: what.trim().to_string(),
             observed_unix: now_unix(),
         });
+        self.write(&record)?;
+        Ok(record)
+    }
+
+    /// Notes what EmuWiz's launch page knew as the launch ended (a close it
+    /// forced, a save the output proved failed). Empty marks write nothing,
+    /// so a record without them keeps saying "not known". Only for a session
+    /// that started: one that never ran has no close and no save to speak of.
+    pub fn record_emuwiz_marks(
+        &self,
+        session_id: &str,
+        marks: &EmuWizMarks,
+    ) -> Result<SessionRecord, ContinuityError> {
+        let mut record = self.get(session_id)?;
+        if marks.is_empty() {
+            return Ok(record);
+        }
+        if matches!(
+            record.state,
+            SessionState::Requested | SessionState::NeverStarted
+        ) {
+            return Err(ContinuityError::Refused(format!(
+                "session {session_id} never started an emulator"
+            )));
+        }
+        let mut kept = record.emuwiz_marks.take().unwrap_or_default();
+        kept.forced_close |= marks.forced_close;
+        if kept.save_write_failed.is_none() {
+            kept.save_write_failed = marks
+                .save_write_failed
+                .as_deref()
+                .map(str::trim)
+                .filter(|words| !words.is_empty())
+                .map(str::to_string);
+        }
+        record.emuwiz_marks = (!kept.is_empty()).then_some(kept);
         self.write(&record)?;
         Ok(record)
     }
@@ -2145,13 +2251,62 @@ pub fn preceding_session(
             );
         }
     }
+    if latest.forced_by_emuwiz() {
+        // EmuWiz itself sent the request it ended on: SIGTERM, the only
+        // request its Stop and Force close send.
+        return PrecedingSession::ForcedStop {
+            session_id: id,
+            signal: 15,
+            by_emuwiz: true,
+            save_write_failed: latest.save_write_failed().map(str::to_string),
+        };
+    }
+    let preceding = preceding_from_end(latest, id);
+    // A failed write the output proved, in a session that was not forced
+    // closed, goes with whatever end was recorded: a normal close or an
+    // error exit carries it (and warns), an uncertain end adds it to its
+    // words. Older readers of the snapshot know every variant used here.
+    match (preceding, latest.save_write_failed()) {
+        (PrecedingSession::CleanExit { session_id, .. }, Some(failed)) => {
+            PrecedingSession::CleanExit {
+                session_id,
+                save_write_failed: Some(failed.to_string()),
+            }
+        }
+        (
+            PrecedingSession::ErrorExit {
+                session_id, code, ..
+            },
+            Some(failed),
+        ) => PrecedingSession::ErrorExit {
+            session_id,
+            code,
+            save_write_failed: Some(failed.to_string()),
+        },
+        (PrecedingSession::ExitNotSeen { session_id, detail }, Some(failed)) => {
+            PrecedingSession::ExitNotSeen {
+                session_id,
+                detail: format!(
+                    "{detail}; in that session the emulator also reported that a save could not be written ({failed})"
+                ),
+            }
+        }
+        (preceding, _) => preceding,
+    }
+}
+
+/// How the most recent session's recorded end reads for a save it spoke for.
+fn preceding_from_end(latest: &SessionRecord, id: String) -> PrecedingSession {
     match (&latest.state, &latest.end) {
         (SessionState::EndNotSeen, _) => PrecedingSession::ExitNotSeen {
             session_id: id,
             detail: "EmuWiz was not watching when the emulator stopped".to_string(),
         },
         (_, Some(SessionEnd::Clean)) if latest.saves_after.is_some() => {
-            PrecedingSession::CleanExit { session_id: id }
+            PrecedingSession::CleanExit {
+                session_id: id,
+                save_write_failed: None,
+            }
         }
         (_, Some(SessionEnd::Clean)) => PrecedingSession::unknown(
             "the last session ended normally, but the saves were not compared afterwards",
@@ -2171,6 +2326,7 @@ pub fn preceding_session(
         (_, Some(SessionEnd::ExitCode { code })) => PrecedingSession::ErrorExit {
             session_id: id,
             code: *code,
+            save_write_failed: None,
         },
         (
             _,
@@ -2188,6 +2344,8 @@ pub fn preceding_session(
                 PrecedingSession::ForcedStop {
                     session_id: id,
                     signal: *signal,
+                    by_emuwiz: false,
+                    save_write_failed: None,
                 }
             }
         }

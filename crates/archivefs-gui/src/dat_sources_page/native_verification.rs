@@ -264,7 +264,8 @@ impl Controller {
             } else {
                 ui.small("Preparing preview on a worker. No ROM content is read by preview.");
             }
-            ui.ctx().request_repaint();
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
         if let Some(error) = &self.error {

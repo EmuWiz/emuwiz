@@ -38,7 +38,7 @@ emuwiz-cli retroarch-cheat-install /path/to/cheat-catalogue --cheat-destination-
 | `--cheat-destination-root <path>` | The RetroArch cheat root to install into. **Required** for this first milestone - there is no default. |
 | `--dry-run` | Compute and report the complete installation result; write nothing. |
 | `--yes` | Required before *any* filesystem write. Without it, the command behaves exactly like `--dry-run` and prints a refusal notice - it never partially applies anything. |
-| `--replace-different` | Permit replacing an existing destination file whose content differs from the source. Without it, such entries are reported as `skipped_replace_not_allowed` and never touched. |
+| `--replace-different` | Add the catalogue's cheats to an existing destination file whose content differs. Nothing in that file is replaced, despite the name. Without it, such entries are reported as `skipped_replace_not_allowed` and never touched. |
 | `--json` | Print the structured `CheatInstallRun` JSON model (the same shape documented in [`RETROARCH_CHEAT_INSTALL_RESULT.md`](RETROARCH_CHEAT_INSTALL_RESULT.md), now actually populated by a real run instead of only a plan). |
 
 `--dry-run` and omitting `--yes` are equivalent in effect (nothing is ever
@@ -128,35 +128,32 @@ outcome instead.
 No write of any kind happens - not even a timestamp or permission change.
 Existing content is only read, hashed, and compared.
 
+## Where new files go
+
+New files go into a folder named after the game's system, and the command says
+so: it knows no core. RetroArch does not look there by itself. Load such a file
+in RetroArch under Quick Menu, Cheats, Load Cheat File, or use
+`retroarch-cheat-setup --core <core>`, which adds to the file RetroArch reads.
+
 ## Replacing different content (`replace_different`)
 
 Without `--replace-different`, nothing is touched and the entry is
 reported `skipped_replace_not_allowed`.
 
-With `--replace-different`:
+With `--replace-different`, the catalogue's cheats are added to the file that
+is there. The option keeps its old name so existing scripts still work, but it
+no longer replaces anything (since 2026-12-22):
 
-1. The existing destination is re-verified against the hash the preview
-   captured, then copied into a **backup** - written the same
-   temp-file/`fsync`/verify/atomic-rename way as a new install, under a
-   dedicated EmuWiz-managed backup directory (never beside the source
-   or destination files themselves): `<original filename>.<run
-   ID>.<previous-content-hash prefix>.bak`, guaranteeing no collision
-   between runs or between two different previous contents of the same
-   file.
-2. Only once that backup is durably verified in place is the replacement
-   itself written and verified, the same way a new install is, and then
-   atomically substituted for the original.
-3. The original destination is never opened for writing at any point in
-   this sequence - it is only ever read (to create the backup) or
-   ultimately replaced by the one atomic, already-verified rename. There is
-   therefore no code path in this command that can leave the original
-   partially modified: at every point before that final rename, the
-   original is either fully intact or already safely backed up.
+- every cheat already in the file stays, with its on/off setting;
+- a cheat that is there already is not added twice, and one whose name belongs
+  to a different cheat in the file is left out and reported;
+- a file that cannot be read with certainty is left exactly as it is;
+- nothing is written unless RetroArch is known to be closed;
+- each file is backed up first and gets its own record. Undo is in EmuWiz's
+  History and also works after RetroArch has rewritten the file.
 
-If any step after the backup exists fails, the backup is always preserved,
-the original is left exactly as it was, and the specific failure outcome
-(`failed_backup`, `failed_write`, or `failed_verification`) is reported -
-never silently treated as success.
+The installer's own run reports these entries as `skipped_replace_not_allowed`;
+the additions are listed under `added_to_existing` in the JSON output.
 
 ## Journal
 
@@ -256,8 +253,7 @@ This command does not:
   destination file;
 - trust the staging preview's captured hashes or destination state without
   re-verifying them immediately before writing;
-- overwrite an existing destination without `--replace-different` and a
-  verified backup already in place;
+- replace an existing cheat file;
 - overwrite an existing journal file; or
 - claim success when the journal write itself failed.
 

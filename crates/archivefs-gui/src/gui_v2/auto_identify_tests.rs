@@ -687,3 +687,99 @@ fn acceptance_identification_counts() {
     }
     file.flush().unwrap();
 }
+
+#[test]
+fn pause_says_pausing_until_the_pass_and_the_count_have_really_stopped() {
+    let mut state = State::default();
+    let now = Instant::now();
+    state.start_with(|cancel, _, _| {
+        while !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Cancelled),
+            ..AutoPassReport::default()
+        })
+    });
+    state.start_counts(|stop| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err("given up".into())
+    });
+    assert!(!state.pausing());
+    state.stop_for_session();
+    assert!(state.pausing());
+    assert!(state.status_line().starts_with("Pausing"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.pausing() {
+        assert!(Instant::now() < deadline, "Pause never took effect");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+        state.poll_counts();
+    }
+    assert!(state.status_line().starts_with("Paused."));
+    assert_eq!(
+        state.counts_line(),
+        None,
+        "giving up is not shown as an error"
+    );
+    assert!(
+        !state.counts_wanted(ready()),
+        "nothing is read while paused"
+    );
+    state.resume(now);
+    assert!(state.counts_wanted(ready()));
+}
+
+#[test]
+fn the_person_can_identify_beside_a_running_game_until_it_ends() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.tick(now, ready());
+    let playing = Frame {
+        gaming: true,
+        ..ready()
+    };
+    state.note_gaming(Some("Ico (PCSX2)".into()));
+    let later = now + FIRST_DELAY + Duration::from_secs(1);
+    assert!(!state.tick(later, playing));
+    assert_eq!(state.held_by_game(), Some("Ico (PCSX2)"));
+
+    state.identify_anyway(later);
+    assert!(state.tick(later, playing), "starts beside the game");
+    assert_eq!(state.held_by_game(), None);
+    assert!(state.counts_wanted(playing));
+
+    // Another game is another choice.
+    state.ask(later);
+    state.note_gaming(Some("Hades (Steam)".into()));
+    assert!(!state.tick(later, playing));
+    assert_eq!(state.held_by_game(), Some("Hades (Steam)"));
+    // And it carries on by itself once that one has ended.
+    state.note_gaming(None);
+    assert!(state.tick(later, ready()));
+}
+
+#[test]
+fn a_look_for_a_running_game_that_hangs_holds_nothing_up() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.note_gaming(Some("Sonic".into()));
+    let (release, held) = mpsc::channel::<()>();
+    let begun = Instant::now();
+    state.look_for_game(now, move || {
+        let _ = held.recv();
+        None
+    });
+    // The last answer stands, and no second look is started beside it.
+    state.look_for_game(now + GAMING_LOOK * 2, || panic!("a second look"));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(state.gaming.as_deref(), Some("Sonic"));
+    release.send(()).unwrap();
+    while state.gaming.is_some() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "never answered");
+        std::thread::sleep(Duration::from_millis(5));
+        state.look_for_game(now, || None);
+    }
+}

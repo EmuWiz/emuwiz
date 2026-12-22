@@ -10,7 +10,7 @@ use archivefs_core::patch_manager::{
 use eframe::egui;
 
 use super::{KnownView, Load, RowEnv, Thumbs, Want, row};
-use crate::gui_v2::museum_copies::{Copies, Offer, exhibit_explorable};
+use crate::gui_v2::museum_copies::{Copies, Offer, Standing, exhibit_explorable};
 use crate::ui::neon;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
@@ -496,15 +496,8 @@ impl KnownView {
         if let Some(it) = &entry.restoration {
             super::restoration::origin_chip(ui, it);
         }
-        kit::status_chip(
-            ui,
-            entry.tier().unwrap_or(KnownTier::KnownUntested).label(),
-            if entry.tier() == Some(KnownTier::Verified) {
-                Chip::Good
-            } else {
-                Chip::Attention
-            },
-        );
+        let standing = Standing::of(entry);
+        kit::status_chip(ui, standing.label(), standing.tone());
         // A restoration's own chip already says what it is. The others say
         // how they are switched on: by Explore, with the last steps yours, or
         // by hand.
@@ -567,6 +560,14 @@ impl KnownView {
                     self.gallery.open = Some(entry.id.clone());
                 }
             }
+            // Not one Explore opens: the player's own game, with the steps in Details.
+            if offer.is_none()
+                && let Some([own]) = copies.map(|copies| copies.own(entry))
+                && own.exact
+                && kit::secondary_button(ui, "Play").clicked()
+            {
+                self.code.play_file(&own.file);
+            }
             if kit::secondary_button(ui, "Details").clicked() {
                 self.gallery.open = Some(entry.id.clone());
             }
@@ -575,7 +576,7 @@ impl KnownView {
             Some(Offer::No(why)) => Some(why),
             Some(Offer::Copies { .. }) => None,
             None if entry.tier() == Some(KnownTier::Verified) && !can_explore(entry) => {
-                Some("To read: there is no tested way to open this one from here yet.".into())
+                Some("EmuWiz cannot open this one for you yet. Details has what is known.".into())
             }
             None => None,
         };
@@ -631,6 +632,8 @@ impl KnownView {
                 explore: &mut self.explore,
                 copies,
                 want: &mut want,
+                code: &mut self.code,
+                page_game: None,
             };
             match &entry.restoration {
                 Some(it) => super::restoration::page(ui, entry, it, None, &mut env),

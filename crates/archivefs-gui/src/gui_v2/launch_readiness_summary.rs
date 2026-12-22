@@ -1787,7 +1787,9 @@ fn short_words(summary: &GameReadinessSummary) -> Option<&'static str> {
                 .iter()
                 .all(|finding| finding.title == diagnosis::NO_EMULATOR) =>
         {
-            Some("Already have one? Choose it in Emulator Setup.")
+            Some(
+                "Set up emulator shows what plays this game and how to get it. Already have one? Choose it there.",
+            )
         }
         (ReadinessPresentationState::NeedsEmulator, Some(ReadinessAction::ChooseEmulator)) => {
             Some("More than one emulator can run this. Pick the one you like.")
@@ -2010,7 +2012,8 @@ pub(crate) fn show_compact(
         };
         crate::ui::components::status_badge(ui, view.badge, tone);
         if view.spinner {
-            ui.spinner();
+            // A whole-file check can keep this up for minutes.
+            super::busy_symbol::show(ui);
         }
     });
     let mut reason = egui::text::LayoutJob::single_section(

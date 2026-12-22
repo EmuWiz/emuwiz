@@ -76,8 +76,7 @@ use archivefs_core::patch_manager::{
     BsFreeWiiDedupFinding, BsFreeWiiError, BsFreeWiiErrorKind, BsFreeWiiInstallPreviewRequest,
     BsFreeWiiMatch, BsFreeWiiSearchOutcome, BsFreeWiiSearchStatus, CheatCandidate,
     CheatCandidateArchive, CheatCandidateClassification, CheatCandidateList, CheatCandidateOptions,
-    CheatCatalogueStatus, CheatDestinationRequest, CheatInstallPlanError,
-    CheatInstallPlanErrorKind, CheatInstallPreviewRequest, CheatJourneyGameIdentity,
+    CheatCatalogueStatus, CheatDestinationRequest, CheatJourneyGameIdentity,
     CheatJourneyIdentityEvidence, CheatJourneyIdentityEvidenceKind, CheatJourneyIdentityState,
     CheatProviderSourceState, CheatSelection, CheatSourceCancellation, CheatSourceError,
     CheatSourceExclusionKind, CheatSourceFetchOptions, CheatSourceFetchResult,
@@ -112,20 +111,18 @@ use archivefs_core::patch_manager::{
     PreviewIdentityState, PreviewMatchStrength, PreviewProposedAction, PreviewSourceItem,
     PreviewState, ProviderGameMatchConfidence, ReadOnlyCheatCatalogue, RememberedEmulatorProfile,
     ResolvedCheatDestination, RetroArchCheatLibraryInspection, RetroArchCheatLibraryState,
-    RetroArchCheatSetupDiscovery, RetroArchLocalCheatMatchState, RetroArchMaterializationError,
-    RetroArchMaterializationErrorKind, RetroArchMaterializationRequest,
-    RetroArchMaterializedPreview, SharedAdapterWriteSupport, SharedApplyConfirmation,
-    SharedApplyOptions, SharedApplyResult, SharedApplyStatus, SharedHistoryReport,
-    SharedPreviewError, SharedPreviewReport, SharedPreviewRequest, SharedRollbackConfirmation,
-    SharedRollbackOptions, SharedRollbackPreview, SharedRollbackResult, SharedTransactionPlan,
-    StagedCheatFile, StagedDolphinIni, StagedGameCubeCheat, StagedGameCubeIni,
-    StagedXeniaPatchFile, UNKNOWN_CODE_POLICY, WiiCodeFormat, WiiGameIdentity, XeniaCandidate,
-    XeniaCandidateCompatibility, XeniaCandidateOutcome, XeniaInstallPlanError,
+    RetroArchCheatSetupDiscovery, RetroArchLocalCheatMatchState, SharedAdapterWriteSupport,
+    SharedApplyConfirmation, SharedApplyOptions, SharedApplyResult, SharedApplyStatus,
+    SharedHistoryReport, SharedPreviewError, SharedPreviewReport, SharedPreviewRequest,
+    SharedRollbackConfirmation, SharedRollbackOptions, SharedRollbackPreview, SharedRollbackResult,
+    SharedTransactionPlan, StagedCheatFile, StagedDolphinIni, StagedGameCubeCheat,
+    StagedGameCubeIni, StagedXeniaPatchFile, UNKNOWN_CODE_POLICY, WiiCodeFormat, WiiGameIdentity,
+    XeniaCandidate, XeniaCandidateCompatibility, XeniaCandidateOutcome, XeniaInstallPlanError,
     XeniaInstallPreviewRequest, XeniaPatchSelection, XeniaProfile, XeniaProfileDiscovery,
     XeniaProfileDiscoveryRoots, adapter_write_support, bsfree_gamecube_load_confirmed,
     bsfree_gamecube_search, bsfree_wii_load_confirmed, bsfree_wii_search,
     build_bsfree_gamecube_install_preview, build_bsfree_wii_install_preview,
-    build_cheat_candidates, build_cheat_install_preview, build_dolphin_install_preview,
+    build_cheat_candidates, build_dolphin_install_preview,
     build_gamecube_gamehacking_install_preview, build_pcsx2_cheat_candidates,
     build_pcsx2_install_preview, build_pcsx2_legacy_migration_preview, build_shared_preview,
     build_shared_transaction_plan, build_wii_gamehacking_install_preview, build_xenia_candidates,
@@ -144,16 +141,16 @@ use archivefs_core::patch_manager::{
     load_candidate_document, load_cheat_catalogue_snapshot, load_dolphin_catalogue,
     load_dolphin_catalogue_update_state, load_dolphin_destination,
     load_remembered_emulator_profiles_default, load_xenia_destination, match_dolphin_inventory,
-    match_pcsx2_inventory, match_strength_for_candidate, materialize_retroarch_shared_preview,
-    open_gamehacking_url_in_browser, parse_dolphin_ini, plan_gamehacking_browser_import,
-    preview_shared_rollback, rebuild_dolphin_catalogue_index_with_transport, region_for_game_id,
-    remembered_profile_for, remove_dolphin_catalogue, remove_local_bsfree_source,
-    require_dolphin_managed_gamehacking_verification, resolve_cheat_destination,
-    resolve_dolphin_gecko_lookup, select_dolphin_profile, select_emulator_profile,
-    selected_pcsx2_managed_cheats, set_bsfree_enabled, stage_bsfree_gamecube_install,
-    stage_bsfree_wii_install, stage_dolphin_provider_ini, stage_gamecube_gamehacking_install,
-    stage_gamecube_gamehacking_removal, stage_generated_cheat_file, stage_pcsx2_pnach,
-    stage_xenia_patch_file, validate_installed_bsfree_source,
+    match_pcsx2_inventory, match_strength_for_candidate, open_gamehacking_url_in_browser,
+    parse_dolphin_ini, plan_gamehacking_browser_import, preview_shared_rollback,
+    rebuild_dolphin_catalogue_index_with_transport, region_for_game_id, remembered_profile_for,
+    remove_dolphin_catalogue, remove_local_bsfree_source,
+    require_dolphin_managed_gamehacking_verification, resolve_dolphin_gecko_lookup,
+    select_dolphin_profile, select_emulator_profile, selected_pcsx2_managed_cheats,
+    set_bsfree_enabled, stage_bsfree_gamecube_install, stage_bsfree_wii_install,
+    stage_dolphin_provider_ini, stage_gamecube_gamehacking_install,
+    stage_gamecube_gamehacking_removal, stage_pcsx2_pnach, stage_xenia_patch_file,
+    validate_installed_bsfree_source,
 };
 use archivefs_core::patch_manager::{
     XENIA_UPSTREAM_ATTRIBUTION, XENIA_UPSTREAM_LICENSE, XENIA_UPSTREAM_REPOSITORY,
@@ -212,6 +209,7 @@ mod emulator_setup;
 use emulator_setup::*;
 mod emulator_install_choice;
 mod emulator_inventory_page;
+mod emulator_scheduler;
 mod emulator_setup_overrides;
 mod emulator_setup_page;
 mod gamer_platform_shelf;
@@ -555,6 +553,8 @@ pub fn run() -> eframe::Result<()> {
         "EmuWiz",
         options,
         Box::new(|creation_context| {
+            // The window thread: the running check refuses to run here.
+            archivefs_core::memory_card_inventory::restore_guard::mark_window_thread();
             Ok(Box::new(ArchiveFsApp::new(
                 creation_context.egui_ctx.clone(),
             )))

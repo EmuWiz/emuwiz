@@ -17,10 +17,11 @@ use eframe::egui;
 
 use super::library::Game;
 use super::museum_copies::{
-    Copies, Offer, Reach, checked_thing, exhibit_explorable, explorable, reach,
+    Copies, Offer, Reach, Standing, checked_thing, confirmed, exhibit_explorable, explorable, reach,
 };
 use super::museum_explore::Explore;
 
+mod apply_code;
 mod gallery;
 use crate::ui::page_kit::{self as kit, Chip};
 use crate::ui::theme::blue;
@@ -68,6 +69,7 @@ pub(super) struct KnownView {
     list_folder: Option<PathBuf>,
     thumbs: Thumbs,
     explore: Explore,
+    pub(super) code: apply_code::CodeApply,
     gallery: gallery::Gallery,
 }
 
@@ -90,6 +92,7 @@ impl Default for KnownView {
             list_folder: None,
             thumbs: Thumbs::default(),
             explore: Explore::default(),
+            code: Default::default(),
             gallery: gallery::Gallery::default(),
         }
     }
@@ -347,6 +350,7 @@ impl KnownView {
     pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
         self.poll(ui.ctx());
         self.explore.poll(ui.ctx());
+        self.code.poll();
         self.poll_refresh(ui.ctx());
         let Some(game) = self.museum_game.take() else {
             if !self.show_gallery(ui) {
@@ -361,8 +365,12 @@ impl KnownView {
                     .size(kit::H3)
                     .strong(),
             );
+            if kit::primary_button(ui, "Play this game").clicked() {
+                self.code.play_file(&game.archive.absolute_path);
+            }
             whole = kit::secondary_button(ui, "Show the whole Museum").clicked();
         });
+        self.code.say_gone(ui, &game.archive.absolute_path);
         self.show_with(ui, Some(&game), false);
         if !whole {
             self.museum_game = Some(game);
@@ -372,6 +380,7 @@ impl KnownView {
     fn show_with(&mut self, ui: &mut egui::Ui, game: Option<&Game>, heading: bool) {
         self.poll(ui.ctx());
         self.explore.poll(ui.ctx());
+        self.code.poll();
         self.poll_refresh(ui.ctx());
         if heading {
             kit::section_title(ui, "Known discoveries");
@@ -381,8 +390,8 @@ impl KnownView {
             egui::RichText::new(
                 "Hidden developer features, menus, passwords and codes. Each entry says how far it is \
                  established: Verified (tested), Research finding, Unresolved lead, or Known, not \
-                 tested. Nothing here is turned on or installed by EmuWiz: read it, copy it and try \
-                 it yourself, with your saves backed up.",
+                 tested. Nothing in your emulators is changed until you agree to it, and EmuWiz shows \
+                 you the change first. Back up your saves before you try one in your own game.",
             )
             .size(kit::BODY)
             .color(blue::SECONDARY_TEXT),
@@ -439,10 +448,9 @@ impl KnownView {
             }
         }
         self.thumbs.show_enlarged(ui.ctx());
-        if choose
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Discoveries list", &["json"])
-                .pick_file()
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .add_filter("Discoveries list", &["json"])
+            .pick_file_if(ui.ctx(), choose)
         {
             self.load = start_load(ui.ctx(), Some(path));
         }
@@ -541,6 +549,8 @@ impl KnownView {
                     explore: &mut self.explore,
                     copies: copies.as_deref(),
                     want: &mut want,
+                    code: &mut self.code,
+                    page_game: Some(&game.archive.absolute_path),
                 };
                 for (entry, fit, gap) in &self.for_game {
                     row(ui, entry, Some(*fit), gap.as_ref(), &mut env);
@@ -555,6 +565,8 @@ impl KnownView {
                         .size(kit::SMALL),
                     );
                 }
+                let own = game.archive.absolute_path.as_path();
+                self.code.name_copy(Some(own));
                 if let Some((entry, _)) = want {
                     let rom = game.archive.absolute_path.clone();
                     self.explore
@@ -644,6 +656,8 @@ impl KnownView {
                     explore: &mut self.explore,
                     copies: copies.as_deref(),
                     want: &mut want,
+                    code: &mut self.code,
+                    page_game: None,
                 };
                 for entry in &featured {
                     row(ui, entry, None, None, &mut env);
@@ -671,6 +685,8 @@ impl KnownView {
             explore: &mut self.explore,
             copies: copies.as_deref(),
             want: &mut want,
+            code: &mut self.code,
+            page_game: None,
         };
         for entry in &self.found {
             row(ui, entry, None, None, &mut env);
@@ -680,6 +696,7 @@ impl KnownView {
 
     /// Starts the exhibit whose button was pressed, with the copy it named.
     fn start_wanted(&mut self, ctx: &egui::Context, want: Want) {
+        self.code.name_copy(None);
         if let Some((entry, Some(rom))) = want {
             self.explore
                 .start(ctx, &entry, rom, self.list_folder.clone());
@@ -931,6 +948,84 @@ fn explore_section(
     }
 }
 
+/// How far the entry was tested, closed until asked for: the chip above it
+/// already gives the plain answer.
+fn how_tested(ui: &mut egui::Ui, entry: &KnownDiscovery) {
+    let tier = entry.tier().unwrap_or(KnownTier::KnownUntested);
+    egui::CollapsingHeader::new(egui::RichText::new("How this was tested").size(kit::SMALL))
+        .id_salt((&entry.id, "how-tested"))
+        .show(ui, |ui| {
+            let gap = entry.playable_gap().filter(|_| tier == KnownTier::Verified);
+            ui.label(
+                egui::RichText::new(match gap {
+                    Some(gap) => format!("{}. {gap}.", tier.label()),
+                    None => format!("{}.", tier.label()),
+                })
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+            if entry.has_kind(MuseumKind::Playable) {
+                // A complete recipe is not proof that activation worked in EmuWiz.
+                let core = entry.launch.as_ref().map_or("", |l| l.core.as_str());
+                let checked = if core == EXPLORE_MAME {
+                    "Checked with the emulator version named below. Your copy is checked when you \
+                 press Explore."
+                } else if entry.recipe_verified_in_retroarch() {
+                    "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
+                } else if core == "scummvm" {
+                    "Recipe checked in ScummVM itself."
+                } else {
+                    "Recipe checked in the test host only. Not yet shown working through EmuWiz."
+                };
+                ui.label(
+                    egui::RichText::new(checked)
+                        .size(kit::SMALL)
+                        .color(blue::SECONDARY_TEXT),
+                );
+            }
+            let loading = entry.loading_level();
+            if loading != KnownLoading::NotStated {
+                ui.horizontal_wrapped(|ui| {
+                    match loading {
+                        KnownLoading::RetroArch => {
+                            wrap_chip(ui, "Loading verified in RetroArch", Chip::Good)
+                        }
+                        _ => wrap_chip(
+                            ui,
+                            "Verified in the emulator core only, not yet in RetroArch",
+                            Chip::Attention,
+                        ),
+                    };
+                    match entry.exploration_level() {
+                        KnownExploration::Verified => {
+                            wrap_chip(ui, "Playable exploration verified", Chip::Good)
+                        }
+                        KnownExploration::Partly => {
+                            wrap_chip(ui, "Exploration partly verified", Chip::Attention)
+                        }
+                        KnownExploration::NotReproduced => {
+                            wrap_chip(ui, "Exploration not reproduced", Chip::Problem)
+                        }
+                        KnownExploration::Untested => {
+                            wrap_chip(ui, "Exploration not tested", Chip::Neutral)
+                        }
+                    };
+                });
+            }
+            if !entry.tested.is_empty() {
+                long_text(
+                    ui,
+                    &entry.id,
+                    "tested",
+                    "Tested",
+                    &entry.tested,
+                    kit::SMALL,
+                    true,
+                );
+            }
+        });
+}
+
 fn row(
     ui: &mut egui::Ui,
     entry: &KnownDiscovery,
@@ -938,12 +1033,6 @@ fn row(
     gap: Option<&KnownGap>,
     env: &mut RowEnv<'_>,
 ) {
-    let tier = entry.tier().unwrap_or(KnownTier::KnownUntested);
-    let chip = match tier {
-        KnownTier::Verified => Chip::Good,
-        KnownTier::ResearchNote => Chip::Neutral,
-        KnownTier::Lead | KnownTier::KnownUntested => Chip::Attention,
-    };
     kit::card_frame(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -964,26 +1053,10 @@ fn row(
                 }
                 None => {}
             }
-            wrap_chip(ui, tier.label(), chip);
-            for kind in entry.kinds() {
-                match kind {
-                    MuseumKind::Playable => {
-                        wrap_chip(ui, entry.activation_way().label(), Chip::Good)
-                    }
-                    MuseumKind::Documented => wrap_chip(ui, "Documented", Chip::Neutral),
-                    MuseumKind::Mystery => wrap_chip(ui, "Unsolved mystery", Chip::Attention),
-                    MuseumKind::Limited => wrap_chip(ui, "Emulator limit", Chip::Problem),
-                };
-            }
-            if entry.tier() == Some(KnownTier::Verified)
-                && let Some(gap) = entry.playable_gap()
-            {
-                let chip = if gap.starts_with("Verified") {
-                    gap.to_string()
-                } else {
-                    format!("Verified · {gap}")
-                };
-                wrap_chip(ui, &chip, Chip::Attention);
+            let standing = Standing::of(entry);
+            wrap_chip(ui, standing.label(), standing.tone());
+            if entry.has_kind(MuseumKind::Mystery) {
+                wrap_chip(ui, "Unsolved mystery", Chip::Attention);
             }
             if let Some(provenance) = &entry.provenance {
                 match provenance.class.as_str() {
@@ -1035,64 +1108,13 @@ fn row(
                     .color(ui.visuals().warn_fg_color),
             );
         }
-        if entry.has_kind(MuseumKind::Playable) {
-            // A complete recipe is not proof that activation worked in EmuWiz.
-            ui.label(
-                egui::RichText::new(if entry.launch.as_ref().is_some_and(|l| l.core == EXPLORE_MAME) {
-                    "Checked with the emulator version named below. Your copy is checked when \
-                     you press Explore."
-                } else if entry.recipe_verified_in_retroarch() {
-                    "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
-                } else if entry.launch.as_ref().is_some_and(|l| l.core == "scummvm") {
-                    "Recipe checked in ScummVM itself."
-                } else {
-                    "Recipe checked in the test host only. Not yet shown working through EmuWiz."
-                })
+        restoration::facts(ui, entry);
+        ui.label(
+            egui::RichText::new(confirmed(entry))
                 .size(kit::SMALL)
                 .color(blue::SECONDARY_TEXT),
-            );
-        }
-        let loading = entry.loading_level();
-        if loading != KnownLoading::NotStated {
-            ui.horizontal_wrapped(|ui| {
-                match loading {
-                    KnownLoading::RetroArch => {
-                        wrap_chip(ui, "Loading verified in RetroArch", Chip::Good)
-                    }
-                    _ => wrap_chip(
-                        ui,
-                        "Verified in the emulator core only, not yet in RetroArch",
-                        Chip::Attention,
-                    ),
-                };
-                match entry.exploration_level() {
-                    KnownExploration::Verified => {
-                        wrap_chip(ui, "Playable exploration verified", Chip::Good)
-                    }
-                    KnownExploration::Partly => {
-                        wrap_chip(ui, "Exploration partly verified", Chip::Attention)
-                    }
-                    KnownExploration::NotReproduced => {
-                        wrap_chip(ui, "Exploration not reproduced", Chip::Problem)
-                    }
-                    KnownExploration::Untested => {
-                        wrap_chip(ui, "Exploration not tested", Chip::Neutral)
-                    }
-                };
-            });
-        }
-        restoration::facts(ui, entry);
-        if !entry.tested.is_empty() {
-            long_text(
-                ui,
-                &entry.id,
-                "tested",
-                "Tested",
-                &entry.tested,
-                kit::SMALL,
-                true,
-            );
-        }
+        );
+        how_tested(ui, entry);
         if !entry.text.is_empty() {
             long_text(
                 ui,
@@ -1134,10 +1156,18 @@ fn row(
                     super::copy_button::copy_button(ui, "Copy code", code);
                 });
                 if let Some(where_to) = entry.where_it_goes_here() {
+                    // ZX, WHDLoad and VICE codes have their own place.
                     ui.label(
                         egui::RichText::new(format!("Where it goes: {where_to}")).size(kit::SMALL),
                     );
+                } else {
+                    let facts = archivefs_core::cheat_placement::CodeFacts {
+                        format: entry.native.as_ref().map_or("", |n| n.format.as_str()),
+                        tested_core: archivefs_core::cheat_finder::code_export::tested_core(entry),
+                    };
+                    where_it_goes(ui, &entry.id, facts, code, true);
                 }
+                apply_code::section(ui, entry, fit, env);
             }
             None if fit == Some(KnownFit::Other) && entry.code().is_some() => {
                 ui.label(
@@ -1172,6 +1202,7 @@ fn row(
         if let Some(mystery) = &entry.mystery {
             mystery_card(ui, mystery);
         }
+        apply_code::play_section(ui, entry, fit, env);
         explore_section(ui, entry, fit, env);
         let names = entry.evidence_files();
         if !names.is_empty() {
@@ -1227,6 +1258,10 @@ struct RowEnv<'a> {
     copies: Option<&'a Copies>,
     /// Set when the person pressed Explore on an entry.
     want: &'a mut Want,
+    /// The code being added to RetroArch, if one is.
+    code: &'a mut apply_code::CodeApply,
+    /// The game whose page this is, when it is one game's page.
+    page_game: Option<&'a Path>,
 }
 
 fn safe_id(id: &str) -> bool {
@@ -1332,6 +1367,36 @@ impl Thumbs {
     }
 }
 
+/// Under a copyable code: what kind of code it is and exactly where it goes,
+/// with one button that copies those steps too.
+pub(super) fn where_it_goes(
+    ui: &mut egui::Ui,
+    id: &str,
+    facts: archivefs_core::cheat_placement::CodeFacts<'_>,
+    code: &str,
+    open: bool,
+) {
+    let placement = archivefs_core::cheat_placement::placement(facts, code);
+    egui::CollapsingHeader::new(
+        egui::RichText::new(format!("Where this goes ({})", placement.kind)).size(kit::SMALL),
+    )
+    .id_salt(("where-it-goes", id))
+    .default_open(open)
+    .show(ui, |ui| {
+        for (i, step) in placement.steps.iter().enumerate() {
+            ui.label(egui::RichText::new(format!("{}. {step}", i + 1)).size(kit::BODY));
+        }
+        for note in &placement.notes {
+            ui.label(
+                egui::RichText::new(note)
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
+        super::copy_button::copy_button(ui, "Copy where it goes", &placement.text());
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1362,6 +1427,8 @@ mod tests {
                             explore: &mut explore,
                             copies: None,
                             want: &mut want,
+                            code: &mut Default::default(),
+                            page_game: None,
                         };
                         for entry in list.search("", 10) {
                             row(ui, entry, None, None, &mut env);

@@ -340,6 +340,52 @@ impl App {
         true
     }
 
+    /// Starts checking the copy whose "add it to RetroArch" button was pressed,
+    /// with the emulator that copy would play in.
+    pub(super) fn check_pressed_code(&mut self, context: &egui::Context) {
+        let code = &mut self.cheats_centre.known.code;
+        let Some(file) = code.pressed_copy() else {
+            return;
+        };
+        let job = self
+            .library
+            .games
+            .iter()
+            .find(|game| game.archive.absolute_path == file)
+            .map(super::bg_readiness::Job::for_game);
+        let env = self
+            .native_workflows
+            .as_ref()
+            .and_then(|w| super::bg_readiness::EnvSnapshot::capture(w.emulator_readiness()));
+        // Its answer decides whether the code may go in at all, so wait for it.
+        if env.is_none()
+            && code.may_wait()
+            && let Some(workflows) = &mut self.native_workflows
+            && workflows.look_for_emulators(context)
+        {
+            context.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        }
+        code.start_pressed(context, move || {
+            super::bg_readiness::plays_in(env.as_ref(), job.as_ref())
+        });
+    }
+
+    /// Starts the game whose Play was pressed on a discovery, the same way its
+    /// own card does.
+    pub(super) fn play_pressed(&mut self, context: &egui::Context) {
+        let Some(file) = self.cheats_centre.known.code.take_play() else {
+            return;
+        };
+        let game = (self.library.games.iter())
+            .find(|game| game.archive.absolute_path == file)
+            .map(|game| game.archive.id);
+        match game {
+            Some(id) => self.card_play(context, id),
+            None => self.cheats_centre.known.code.game_gone(file),
+        }
+    }
+
     pub(super) fn museum_library(&mut self, ui: &mut egui::Ui) {
         if !self.follow_discoveries(ui.ctx()) {
             return;

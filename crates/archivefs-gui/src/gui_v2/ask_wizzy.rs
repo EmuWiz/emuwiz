@@ -293,10 +293,20 @@ enum Phase {
     Failed(String),
 }
 
+/// Whether the saved address was looked at since the drawer opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Look {
+    #[default]
+    NotYet,
+    Looking,
+    Done(ask_ai::Reach),
+}
+
 #[derive(Default)]
 struct AiState {
     input: String,
     phase: Phase,
+    look: Look,
 }
 
 #[derive(Clone, Default)]
@@ -322,16 +332,93 @@ fn usable(
         })
 }
 
+/// The prompt the person reviews: the question plus Mr Wizzy's verified facts
+/// that fit it, so the model answers from them or says it does not know. Pure
+/// and offline; the person still sees exactly this text before anything is sent.
+fn grounded_prompt(redactor: &AiRedactor, page: &str, page_id: &str, question: &str) -> String {
+    let ctx = facts::PageContext {
+        page_id,
+        ..Default::default()
+    };
+    let known = facts::grounding(&ctx, question, 4);
+    ask_ai::redacted_prompt_with_facts(redactor, page, question, &known)
+}
+
+/// The most the quiet look at the saved address waits.
+const LOOK_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// The local AI could not be reached: say why in plain words, say that the
+/// ordinary help works without it, and offer the two buttons. Returns what was
+/// pressed.
+fn unreachable_block(ui: &mut egui::Ui, message: &str, address: &str) -> (bool, bool) {
+    let (mut again, mut settings) = (false, false);
+    ui.label(message);
+    ui.label(
+        RichText::new("The answers above are Mr Wizzy's ordinary help: they work without AI.")
+            .small()
+            .color(blue::DIM_TEXT),
+    );
+    ui.horizontal(|ui| {
+        again = ui.button("Try again").clicked();
+        settings = ui.button("AI settings").clicked();
+    });
+    if !address.is_empty() {
+        ui.collapsing("Details", |ui| {
+            ui.label(format!("Saved address: {address}"));
+        });
+    }
+    (again, settings)
+}
+
 /// The optional AI part of the window. Nothing is sent until the person has
 /// seen the redacted text and pressed Send; it is advice only and can be
-/// cancelled.
-fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox) {
+/// cancelled. Returns true when the person asked for the AI settings.
+fn ai_section(
+    ui: &mut egui::Ui,
+    provider: &Provider,
+    page: &str,
+    page_id: &str,
+    shared: &AiBox,
+) -> bool {
     let ctx = ui.ctx().clone();
     let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
     let state = &mut *guard;
     let mut next: Option<Phase> = None;
+    let mut open_settings = false;
+    let address = ask_ai::display_address(&provider.base_url);
     ui.separator();
     ui.label(RichText::new("Or ask in your own words (local AI)").strong());
+    // One quiet look when the drawer opens, off the window thread, with a short
+    // limit; never repeated until the drawer is closed and opened again, or
+    // Try again is pressed.
+    if state.look == Look::NotYet {
+        state.look = Look::Looking;
+        let (url, shared, ctx) = (provider.base_url.clone(), shared.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let reach = ask_ai::probe(&url, LOOK_WAIT);
+            shared.0.lock().unwrap_or_else(|e| e.into_inner()).look = Look::Done(reach);
+            ctx.request_repaint();
+        });
+    }
+    let down = match state.look {
+        Look::Done(ask_ai::Reach::Off) => Some(ask_ai::SWITCHED_OFF),
+        Look::Done(ask_ai::Reach::NoAnswer) => Some(ask_ai::NO_REPLY),
+        _ => None,
+    };
+    // The look never hides anything: it adds a note while the person is
+    // writing or reviewing a question, and the question box stays usable
+    // whatever the look says (the real request tries every address itself). A
+    // running or finished answer, or its failure, is shown as it is.
+    if let Some(message) = down
+        && matches!(state.phase, Phase::Idle | Phase::Review(_))
+    {
+        let (again, settings) = unreachable_block(ui, message, &address);
+        if again {
+            // Looks again only; nothing the person wrote or received is dropped.
+            state.look = Look::NotYet;
+        }
+        open_settings = settings;
+    }
     match &state.phase {
         Phase::Idle => {
             let mut text = std::mem::take(&mut state.input);
@@ -347,15 +434,18 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
                 .clicked()
             {
                 let redactor = AiRedactor::for_current_user();
-                next = Some(Phase::Review(ask_ai::redacted_prompt(
+                next = Some(Phase::Review(grounded_prompt(
                     &redactor,
                     page,
+                    page_id,
                     &state.input,
                 )));
             }
         }
         Phase::Review(text) => {
-            ui.label("This is exactly what will be sent to your AI:");
+            ui.label(
+                "This is what will be sent to your AI (the fixed instruction is under Details):",
+            );
             // Buttons first, so Send and Edit never need a scroll to reach.
             ui.horizontal(|ui| {
                 if ui.button("Send").clicked() {
@@ -389,6 +479,9 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
                 }
             });
             ui.group(|ui| ui.label(text));
+            ui.collapsing("Details: the fixed instruction sent with it", |ui| {
+                ui.label(ask_ai::SYSTEM_INSTRUCTION);
+            });
         }
         Phase::Waiting(cancel) => {
             ui.horizontal(|ui| {
@@ -414,15 +507,18 @@ fn ai_section(ui: &mut egui::Ui, provider: &Provider, page: &str, shared: &AiBox
             }
         }
         Phase::Failed(message) => {
-            ui.label(message);
-            if ui.button("Try again").clicked() {
+            let (again, settings) = unreachable_block(ui, message, &address);
+            if again {
                 next = Some(Phase::Idle);
+                state.look = Look::NotYet;
             }
+            open_settings = settings;
         }
     }
     if let Some(phase) = next {
         state.phase = phase;
     }
+    open_settings
 }
 
 /// Ways to try again, shown one per line: each is a separate thing to do.
@@ -450,6 +546,15 @@ fn topics_for(page: Option<&str>) -> &'static [(&'static str, &'static str)] {
         Some("save-centre" | "memory-cards") => &[("saves-and-cards", "Saves and memory cards")],
         Some("rosetta-museum") => &[("museum", "The Museum")],
         _ => &[],
+    }
+}
+
+/// The game whose page is open, if any. Ask Mr Wizzy answers "why won't this
+/// game start?" for that game only.
+fn open_game(route: &Route) -> Option<i64> {
+    match route {
+        Route::Game(id) | Route::BrowsePlayGame(id) => Some(*id),
+        _ => None,
     }
 }
 
@@ -569,6 +674,13 @@ impl App {
             provider.is_none() && (self.rosetta.profiles_loaded || self.rosetta.bridge.is_err());
         let ai_box: AiBox =
             ctx.data_mut(|data| data.get_temp_mut_or_default::<AiBox>(ai_id()).clone());
+        if !open {
+            // Closed: the next opening looks at the saved address once more.
+            let mut state = ai_box.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.look != Look::Looking {
+                state.look = Look::NotYet;
+            }
+        }
         let mut go = None;
         let mut set_up_ai = false;
         let mut now_open = open;
@@ -702,8 +814,16 @@ impl App {
                         if let Some(route) = facts_section(ui, page, &current) {
                             go = Some(route);
                         }
+                        if let Some(game) = open_game(&current) {
+                            ui.separator();
+                            ui.strong("Why won't this game start?");
+                            ui.small("This is what EmuWiz already knows about this game.");
+                            self.show_game_doctor_open(ui, game);
+                        }
                         if let Some(provider) = &provider {
-                            ai_section(ui, provider, page_label, &ai_box);
+                            if ai_section(ui, provider, page_label, page.unwrap_or(""), &ai_box) {
+                                set_up_ai = true;
+                            }
                         } else if ai_known_missing {
                             ui.separator();
                             ui.label(if not_local {
@@ -735,6 +855,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_with_no_matching_fact_is_told_to_say_it_does_not_know() {
+        let redactor = AiRedactor::for_current_user();
+        let prompt = grounded_prompt(&redactor, "Cheats", "cheats", "zxqv plorf wibble");
+        assert!(prompt.contains("I don't know that yet"), "{prompt}");
+        assert!(prompt.contains("zxqv plorf wibble"));
+        // A question the facts cover carries a fact and the same rule.
+        let known = grounded_prompt(&redactor, "Cheats", "cheats", "Are cheats safe to use?");
+        assert!(known.contains("I don't know that yet"));
+        assert!(known.contains("- "), "{known}");
+    }
+
+    #[test]
+    fn the_start_question_is_offered_only_on_a_game_page() {
+        assert_eq!(open_game(&Route::Game(7)), Some(7));
+        assert_eq!(open_game(&Route::BrowsePlayGame(9)), Some(9));
+        assert_eq!(open_game(&Route::Home), None);
+        assert_eq!(open_game(&Route::RenameGames), None);
+    }
 
     #[test]
     fn every_button_lands_on_a_real_page() {

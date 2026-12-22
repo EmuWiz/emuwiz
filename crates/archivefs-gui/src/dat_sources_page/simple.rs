@@ -475,7 +475,8 @@ pub(super) fn show_with_inputs(
         {
             action = Some(DatSourcesPageAction::CancelJob);
         }
-        ui.ctx().request_repaint();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
     }
     const SETUP: &str = "EmuWiz could not finish reading or saving the setup. Your game files have not changed. Open Change setup, check the selected data and folder, then try again.";
     // The check itself stopped: say so, not "the setup", and point at the
@@ -582,9 +583,8 @@ pub(super) fn show_with_inputs(
             });
             ui.add_space(12.0);
         }
-        if ui.button("Import verification data…").clicked()
-            && let Some(path) = choose_local_dat_file("Import verification data")
-        {
+        let clicked = ui.button("Import verification data…").clicked();
+        if let Some(path) = choose_local_dat_file(ui.ctx(), clicked, "Import verification data") {
             action = Some(DatSourcesPageAction::ImportVerificationData { path });
         }
         ui.collapsing("Advanced details", |ui| {
@@ -821,8 +821,10 @@ pub(super) fn show_with_inputs(
         widgets::full_width_card(ui, |ui| {
             ui.heading(format!("Set up {platform}"));
             ui.label("Import verification data you trust, check it, then save the setup. Installing an emulator is a separate task.");
-            if primary_button(ui, "Import verification data…", !view.background_busy).clicked()
-                && let Some(path) = choose_local_dat_file("Import verification data (DAT or XML)")
+            let clicked =
+                primary_button(ui, "Import verification data…", !view.background_busy).clicked();
+            if let Some(path) =
+                choose_local_dat_file(ui.ctx(), clicked, "Import verification data (DAT or XML)")
             {
                 action = Some(DatSourcesPageAction::ImportVerificationData { path });
             }

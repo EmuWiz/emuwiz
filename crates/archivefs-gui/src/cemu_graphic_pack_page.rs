@@ -7,17 +7,16 @@ use std::path::{Path, PathBuf};
 
 use archivefs_core::game_identity::GameIdentityReport;
 use archivefs_core::patch_manager::{
-    CemuGraphicPackInspection, CemuGraphicPackPlan, CemuProfileDiscovery,
-    CemuProfileDiscoveryRoots, SharedApplyConfirmation, SharedApplyOptions, SharedApplyResult,
-    SharedApplyStatus, SharedRollbackConfirmation, SharedRollbackOptions,
-    build_cemu_graphic_pack_plan, build_cemu_graphic_pack_transaction_plan,
+    CemuGraphicPackInspection, CemuGraphicPackPlan, CemuProfile, SharedApplyConfirmation,
+    SharedApplyOptions, SharedApplyResult, SharedApplyStatus, SharedRollbackConfirmation,
+    SharedRollbackOptions, build_cemu_graphic_pack_plan, build_cemu_graphic_pack_transaction_plan,
     cemu_graphic_packs_root, default_shared_backup_root, default_shared_history_root,
-    discover_cemu_profiles, execute_shared_rollback, generate_shared_operation_id,
-    inspect_cemu_graphic_pack, inspect_cemu_graphic_pack_zip, preview_cemu_graphic_pack_rollback,
-    verified_cemu_title_id,
+    execute_shared_rollback, generate_shared_operation_id, inspect_cemu_graphic_pack,
+    inspect_cemu_graphic_pack_zip, preview_cemu_graphic_pack_rollback, verified_cemu_title_id,
 };
 use eframe::egui;
 
+use crate::emulator_setup::play_copy::{self, PlayCopy, PlayCopyLookup};
 use crate::ui::components as widgets;
 
 #[derive(Default)]
@@ -29,8 +28,16 @@ pub struct CemuGraphicPackPageState {
     plan: Option<CemuGraphicPackPlan>,
     applied: Option<SharedApplyResult>,
     error: Option<String>,
-    selected_profile: Option<String>,
     confirm_replace: bool,
+    /// Which Cemu Play uses, found on a worker.
+    play_copy: PlayCopyLookup<CemuProfile>,
+    /// The copy (settings folder, program) the reviewed plan was made for.
+    planned_copy: Option<play_copy::SameCopy>,
+    /// "Open Emulator Setup" was pressed; the host takes it.
+    open_setup: bool,
+    /// The Install click's work on a worker: the check of which Cemu Play
+    /// uses, then the install itself when it is still the reviewed copy.
+    installing: Option<std::sync::mpsc::Receiver<Result<SharedApplyResult, String>>>,
 }
 
 impl Drop for CemuGraphicPackPageState {
@@ -55,8 +62,16 @@ impl CemuGraphicPackPageState {
         self.plan = None;
         self.applied = None;
         self.error = None;
-        self.selected_profile = None;
+        self.planned_copy = None;
         self.confirm_replace = false;
+        // An install already running finishes on its worker with its own
+        // journal; its answer belonged to the previous game's page.
+        self.installing = None;
+    }
+
+    /// Whether "Open Emulator Setup" was pressed since the last call.
+    pub(crate) fn take_open_setup(&mut self) -> bool {
+        std::mem::take(&mut self.open_setup)
     }
 }
 
@@ -70,6 +85,11 @@ pub fn show_cemu_graphic_pack_panel(
         return;
     }
     state.reset_for(archive_path);
+    finish_install(state);
+    if state.installing.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
+    }
     widgets::section_header(
         ui,
         "Cemu graphic pack",
@@ -77,34 +97,30 @@ pub fn show_cemu_graphic_pack_panel(
             "Inspect a Cemu graphic pack, review every file, install it into Cemu's graphicPacks folder, and undo it safely.",
         ),
     );
-    let discovery = CemuProfileDiscoveryRoots::from_environment()
-        .map(|roots| discover_cemu_profiles(&roots))
-        .unwrap_or(CemuProfileDiscovery {
-            profiles: Vec::new(),
-            complete: false,
-        });
     widgets::card(ui, |ui| {
         ui.label("Choose a Cemu graphic-pack folder or ZIP. EmuWiz reads it without changing the package.");
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Inspect graphic-pack folder",
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            .clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
             {
                 inspect_selected(state, path);
             }
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Inspect graphic-pack ZIP",
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_file()
+            .clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked)
             {
                 inspect_selected(state, path);
             }
@@ -130,31 +146,41 @@ pub fn show_cemu_graphic_pack_panel(
         );
         return;
     };
-    let eligible: Vec<_> = discovery
-        .profiles
-        .iter()
-        .filter(|profile| profile.eligible)
-        .collect();
-    if eligible.is_empty() {
-        widgets::banner(
-            ui,
-            "Cemu profile unavailable",
-            "No eligible Cemu profile was discovered. Configure Cemu first; EmuWiz will not invent a destination.",
-            widgets::StatusTone::Warning,
-        );
-        return;
+    // The Cemu Play uses (its binding and the saved choice), found on a
+    // worker; never simply the first copy found.
+    let answer = state
+        .play_copy
+        .answer(std::time::Instant::now(), play_copy::cemu_play_copy_now);
+    if state.play_copy.is_running() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
     }
-    let selected_id = state
-        .selected_profile
-        .clone()
-        .or_else(|| eligible.first().map(|p| p.profile_id.clone()));
-    state.selected_profile = selected_id.clone();
-    let Some(profile) = selected_id
-        .as_deref()
-        .and_then(|id| discovery.profiles.iter().find(|p| p.profile_id == id))
-    else {
-        return;
+    let profile = match answer {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking which Cemu Play uses…");
+            });
+            return;
+        }
+        Some(PlayCopy::Exact(profile, same_copy)) => (profile, same_copy),
+        Some(other) => {
+            if play_copy::show_unanswered(ui, "Cemu", &other) {
+                state.open_setup = true;
+            }
+            return;
+        }
     };
+    let (profile, same_copy) = (&profile.0, &profile.1);
+    if state
+        .planned_copy
+        .as_ref()
+        .is_some_and(|planned| planned != same_copy)
+    {
+        // The copy changed under a reviewed plan: review again.
+        state.plan = None;
+        state.planned_copy = None;
+    }
     let Ok(destination_root) = cemu_graphic_packs_root(profile) else {
         return;
     };
@@ -174,19 +200,6 @@ pub fn show_cemu_graphic_pack_panel(
             "Destination: {}",
             destination_root.join(&inspection.pack_name).display()
         ));
-        if eligible.len() > 1 {
-            egui::ComboBox::from_label("Cemu profile")
-                .selected_text(profile.profile_id.as_str())
-                .show_ui(ui, |ui| {
-                    for candidate in &eligible {
-                        ui.selectable_value(
-                            &mut state.selected_profile,
-                            Some(candidate.profile_id.clone()),
-                            candidate.profile_id.as_str(),
-                        );
-                    }
-                });
-        }
         if state.plan.is_none()
             && widgets::action_button(
                 ui,
@@ -207,6 +220,7 @@ pub fn show_cemu_graphic_pack_panel(
             }) {
                 Ok(plan) => {
                     state.plan = Some(plan);
+                    state.planned_copy = Some(same_copy.clone());
                     state.error = None;
                 }
                 Err(error) => state.error = Some(error.to_string()),
@@ -334,7 +348,12 @@ fn show_plan(
             plan.report.summary.already_installed,
             plan.report.summary.blocked
         ));
-        if plan.report.complete && plan.report.summary.blocked == 0 {
+        if state.installing.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking which Cemu Play uses…");
+            });
+        } else if plan.report.complete && plan.report.summary.blocked == 0 {
             if widgets::action_button(
                 ui,
                 "Install reviewed pack",
@@ -343,21 +362,75 @@ fn show_plan(
             )
             .clicked()
             {
-                match build_cemu_graphic_pack_transaction_plan(plan, profile_id)
-                    .map_err(|error| error.to_string())
-                    .and_then(apply_transaction)
-                {
-                    Ok(result) => {
-                        state.applied = Some(result.apply);
-                        state.plan = None;
-                    }
-                    Err(error) => state.error = Some(error),
-                }
+                // Right before writing: Play must still use the Cemu this
+                // plan was reviewed for. Checked and installed on a worker.
+                let planned = state.planned_copy.clone();
+                let plan = plan.clone();
+                let profile_id = profile_id.to_string();
+                let (sender, receiver) = std::sync::mpsc::channel();
+                crate::gui_v2::backend::spawn_worker(move || {
+                    let now = play_copy::cemu_play_copy_now();
+                    let Some(planned) = planned else {
+                        let _ = sender.send(Err(play_copy::changed_sentence("Cemu")));
+                        return;
+                    };
+                    let result = install_after_check(&planned, &now, || {
+                        build_cemu_graphic_pack_transaction_plan(&plan, &profile_id)
+                            .map_err(|error| error.to_string())
+                            .and_then(apply_transaction)
+                            .map(|result| result.apply)
+                    });
+                    let _ = sender.send(result);
+                });
+                state.installing = Some(receiver);
             }
         } else {
             ui.label("Install is blocked until every file and target is safe and unambiguous.");
         }
     });
+}
+
+/// Takes the Install worker's answer once it has one.
+fn finish_install(state: &mut CemuGraphicPackPageState) {
+    use std::sync::mpsc::TryRecvError;
+    let Some(receiver) = &state.installing else {
+        return;
+    };
+    let result = match receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => {
+            Err("The install stopped before it finished. Look again.".to_string())
+        }
+    };
+    state.installing = None;
+    match result {
+        Ok(applied) => {
+            state.applied = Some(applied);
+            state.plan = None;
+        }
+        Err(error) => state.error = Some(error),
+    }
+}
+
+/// `install` runs only when the Cemu Play uses `now` has the settings
+/// folder the plan was reviewed for; otherwise nothing is written.
+pub(crate) fn install_after_check<R>(
+    planned: &play_copy::SameCopy,
+    now: &PlayCopy<CemuProfile>,
+    install: impl FnOnce() -> Result<R, String>,
+) -> Result<R, String> {
+    install_target_unchanged(planned, now)?;
+    install()
+}
+
+/// `Ok` only when the Cemu Play uses now has the settings folder the plan
+/// was reviewed for.
+pub(crate) fn install_target_unchanged(
+    planned: &play_copy::SameCopy,
+    now: &PlayCopy<CemuProfile>,
+) -> Result<(), String> {
+    play_copy::still_the_copy("Cemu", planned, now)
 }
 
 fn apply_transaction(

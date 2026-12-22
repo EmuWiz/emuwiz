@@ -829,6 +829,8 @@ impl App {
     fn cheats_known(&mut self, ui: &mut egui::Ui, game: Option<&Game>) {
         self.follow_discoveries(ui.ctx());
         self.cheats_centre.known.show(ui, game);
+        self.check_pressed_code(ui.ctx());
+        self.play_pressed(ui.ctx());
     }
 
     /// Technical detail and the other cheat tools, collapsed.

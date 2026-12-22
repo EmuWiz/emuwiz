@@ -15,32 +15,27 @@ use archivefs_core::emulator_environment::{
     BoundedReadResult, HostReadOnlyFilesystem, ReadOnlyHostFilesystem,
 };
 use archivefs_core::patch_manager::{
-    CheatCandidateOptions, CheatCodeDecodeResult, CheatDestinationRequest, CheatDocument,
-    CheatIssue, CheatJourneyApplyApproval, CheatJourneyApplyOptions, CheatJourneyGameIdentity,
-    CheatJourneyPreview, CheatJourneyPreviewAction, CheatJourneyUndoConfirmation,
-    CheatJourneyUndoOptions, CheatJourneyUndoPreview, CheatOperation, CheatPackCatalogueGame,
-    CheatPackLimits, CheatPackPreview, CheatPlatform, CheatSourceFormat, CheatTargetFormat,
-    CheatTargetPlatform, ConversionCapability, DolphinCandidate, DolphinInstallPreview,
-    DolphinInstallPreviewRequest, LocalDolphinInstallState, LocalPcsx2InstallState,
-    LocalXeniaInstallState, Pcsx2GameIdentity, Pcsx2InstallPreview, Pcsx2InstallPreviewRequest,
-    Pcsx2Profile, PreviewProposedAction, SharedApplyConfirmation, SharedApplyOptions,
-    SharedApplyResult, SharedApplyStatus, SharedRollbackConfirmation, SharedRollbackOptions,
-    SharedRollbackPreview, UserCheatCandidate, UserCheatDiagnostic, UserCheatFormat,
-    UserCheatImportError, UserCheatImportReport, UserCheatLibraryGame, UserCheatMatchState,
-    XeniaInstallPreview, XeniaInstallPreviewRequest, XeniaProfile, apply_cheat_journey,
-    build_dolphin_install_preview, build_pcsx2_install_preview, build_shared_transaction_plan,
-    build_xenia_install_preview, check_local_dolphin_install_state,
+    CheatCandidateOptions, CheatCodeDecodeResult, CheatDocument, CheatIssue,
+    CheatJourneyGameIdentity, CheatOperation, CheatPackCatalogueGame, CheatPackLimits,
+    CheatPackPreview, CheatPlatform, CheatSourceFormat, CheatTargetFormat, CheatTargetPlatform,
+    ConversionCapability, DolphinCandidate, DolphinInstallPreview, DolphinInstallPreviewRequest,
+    LocalDolphinInstallState, LocalPcsx2InstallState, LocalXeniaInstallState, Pcsx2GameIdentity,
+    Pcsx2InstallPreview, Pcsx2InstallPreviewRequest, Pcsx2Profile, PreviewProposedAction,
+    SharedApplyConfirmation, SharedApplyOptions, SharedApplyResult, SharedApplyStatus,
+    SharedRollbackConfirmation, SharedRollbackOptions, SharedRollbackPreview, UserCheatCandidate,
+    UserCheatDiagnostic, UserCheatFormat, UserCheatImportError, UserCheatImportReport,
+    UserCheatLibraryGame, UserCheatMatchState, XeniaInstallPreview, XeniaInstallPreviewRequest,
+    XeniaProfile, build_dolphin_install_preview, build_pcsx2_install_preview,
+    build_shared_transaction_plan, build_xenia_install_preview, check_local_dolphin_install_state,
     check_local_pcsx2_install_state, check_local_xenia_install_state, decode_action_replay,
     default_shared_backup_root, default_shared_history_root, detect_action_replay_format,
     discover_local_dolphin_cheat_file, discover_local_pcsx2_pnach_file,
     discover_local_retroarch_cheat_file, discover_local_xenia_patch_file, dolphin_line_to_ir,
     dolphin_on_frame_line_to_ir, execute_shared_apply, execute_shared_rollback,
     generate_shared_operation_id, load_dolphin_destination, load_local_xenia_destination,
-    parse_ds_action_replay_document, pnach_line_to_ir, preview_cheat_journey,
-    preview_cheat_journey_undo, preview_cheat_pack, preview_shared_rollback,
-    retroarch_cheat_replaceable, scan_user_cheat_directory, scan_user_cheat_file,
-    select_cheat_journey_candidate, stage_local_dolphin_codes, stage_local_xenia_patch_file,
-    stage_pcsx2_pnach, supported_targets_for, undo_cheat_journey,
+    parse_ds_action_replay_document, pnach_line_to_ir, preview_cheat_pack, preview_shared_rollback,
+    scan_user_cheat_directory, scan_user_cheat_file, stage_local_dolphin_codes,
+    stage_local_xenia_patch_file, stage_pcsx2_pnach, supported_targets_for,
 };
 #[path = "user_cheat_import_page/verified_conversion.rs"]
 mod verified_conversion;
@@ -48,6 +43,7 @@ mod verified_conversion;
 use archivefs_core::patch_manager::convert_cheat_document;
 use eframe::egui;
 
+use crate::cheats_mods::add_to_retroarch::{AddToRetroArch, Target};
 use crate::ui::components as widgets;
 
 /// The currently selected game's identity and resolved RetroArch cheat
@@ -59,7 +55,7 @@ pub(crate) struct LocalCheatInstallContext {
     /// `None` when no eligible RetroArch profile with a resolved cheat
     /// directory is selected yet; the install action stays disabled with
     /// that exact reason rather than guessing a destination.
-    pub destination: Option<CheatDestinationRequest>,
+    pub destination: Option<Target>,
 }
 
 /// How long a confirmation may wait for its fresh emulator re-check before
@@ -292,49 +288,6 @@ fn native_target_is_current(
     })
 }
 
-/// Whether a local-file install preview built for `previewed` still targets
-/// the destination the current emulator choice resolves to.
-pub(crate) fn local_preview_targets_current_destination(
-    previewed: &CheatDestinationRequest,
-    current: Option<&CheatDestinationRequest>,
-) -> bool {
-    current.is_some_and(|current| current == previewed)
-}
-
-/// One local-file install attempt's current stage. Only one is ever active;
-/// starting a new one (a different file, or "Try again") replaces it.
-#[derive(Default)]
-enum LocalInstallStage {
-    #[default]
-    Idle,
-    Blocked {
-        source_path: PathBuf,
-        message: String,
-    },
-    Preview {
-        source_path: PathBuf,
-        catalogue_root: PathBuf,
-        preview: Box<CheatJourneyPreview>,
-    },
-    Applied {
-        destination_root: PathBuf,
-        journal_path: Option<PathBuf>,
-        transaction_id: String,
-    },
-    UndoPreview {
-        destination_root: PathBuf,
-        journal_path: PathBuf,
-        transaction_id: String,
-        preview: Box<CheatJourneyUndoPreview>,
-    },
-    Done {
-        message: String,
-    },
-    Error {
-        message: String,
-    },
-}
-
 /// The currently selected game's PCSX2 identity and resolved profile,
 /// bound by the caller exactly as `pcsx2_identity_for_workflow` already
 /// binds it for the GameHacking-catalogue journey.
@@ -364,6 +317,13 @@ enum LocalPcsx2InstallStage {
         profile: Pcsx2Profile,
         preview: Box<Pcsx2InstallPreview>,
     },
+    /// "Confirm install" was pressed: a worker asks which PCSX2 Play uses
+    /// and writes only into that copy.
+    Applying {
+        source_path: PathBuf,
+        destination_root: PathBuf,
+        receiver: Receiver<LocalPcsx2ApplyOutcome>,
+    },
     Applied {
         destination_root: PathBuf,
         journal_path: Option<PathBuf>,
@@ -379,6 +339,80 @@ enum LocalPcsx2InstallStage {
     Error {
         message: String,
     },
+}
+
+/// What the local `.pnach` apply worker reports back.
+enum LocalPcsx2ApplyOutcome {
+    /// Nothing was written: the copy picked here is not the PCSX2 Play
+    /// uses, or Play has no one copy. The sentence says which.
+    Refused(String),
+    /// Nothing was written: the plan could not be built.
+    Failed(String),
+    /// The shared engine ran; its result says how it went.
+    Finished(Box<SharedApplyResult>),
+}
+
+/// The local `.pnach` apply, run on a worker: right before writing, Play's
+/// own answer (`find`) must be the copy the preview was made for, so the
+/// file can never land in another copy while reporting success.
+fn apply_local_pcsx2_into_play_copy(
+    profile: &Pcsx2Profile,
+    preview: &Pcsx2InstallPreview,
+    find: Option<crate::cheats_mods::Pcsx2CheatPlayCopy>,
+    history_root: PathBuf,
+    backup_root: PathBuf,
+) -> LocalPcsx2ApplyOutcome {
+    if let Some(find) = find
+        && let Err(refusal) = crate::emulator_setup::play_copy::writes_into_play_copy(
+            "PCSX2",
+            &profile.configuration_path,
+            &find(),
+        )
+    {
+        return LocalPcsx2ApplyOutcome::Refused(refusal);
+    }
+    let replacement_required = preview
+        .report
+        .entries
+        .iter()
+        .any(|entry| entry.proposed_action == PreviewProposedAction::Replace);
+    let plan = match build_shared_transaction_plan(
+        &preview.report,
+        &profile.profile_id,
+        "pcsx2-local-file",
+        &preview.staged.staging_root,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return LocalPcsx2ApplyOutcome::Failed(error.detail),
+    };
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let result = execute_shared_apply(
+        &plan,
+        &SharedApplyOptions {
+            dry_run: false,
+            confirmation: Some(SharedApplyConfirmation {
+                plan_id: plan.plan_id.clone(),
+                general_approved: true,
+                replacement_approved: replacement_required,
+            }),
+            operation_id: generate_shared_operation_id(),
+            timestamp_unix_seconds: timestamp,
+            current_context: plan.context.clone(),
+            history_root,
+            backup_root,
+        },
+    );
+    if result.journal.status == SharedApplyStatus::Success {
+        // The engine leaves PCSX2 staging for its caller; no migration
+        // follows a local import, so the spent job directory goes now.
+        if let Ok(root) = result.journal.approved_source_root.to_path_buf() {
+            archivefs_core::patch_manager::retire_completed_staging_job(&root);
+        }
+    }
+    LocalPcsx2ApplyOutcome::Finished(Box::new(result))
 }
 
 /// The currently selected game's already-resolved Dolphin candidate
@@ -520,18 +554,17 @@ pub(crate) struct UserCheatImportPageState {
     converter_game_confirmed: bool,
     converter_context_key: Option<String>,
     technical_details: bool,
-    local_install: LocalInstallStage,
+    local_install: AddToRetroArch,
     /// Warnings from the last Apply of each local flow, shown by its Applied
     /// stage. Undo previews and Undo cancels rebuild that stage, so they live
     /// beside it, and every Apply replaces them.
-    local_install_warnings: Vec<String>,
     local_pcsx2_install_warnings: Vec<String>,
     local_dolphin_install_warnings: Vec<String>,
     local_xenia_install_warnings: Vec<String>,
     /// The RetroArch destination the current emulator choice resolves to,
     /// refreshed every frame; a local install only writes when its preview
     /// still targets exactly this.
-    local_install_current_destination: Option<CheatDestinationRequest>,
+    local_install_current_destination: Option<Target>,
     /// When "Confirm install" was clicked. The write runs only once the
     /// caller reports a target validation based on emulator discovery that
     /// started after this click; the page waits (without blocking) until
@@ -711,16 +744,11 @@ impl UserCheatImportPageState {
         match validation {
             Some(true) => {
                 self.local_install_confirm_requested_at = None;
-                self.confirm_local_apply();
+                self.confirm_local_apply(context);
             }
             Some(false) => {
                 self.local_install_confirm_requested_at = None;
-                if let LocalInstallStage::Preview { source_path, .. } = &self.local_install {
-                    self.local_install = LocalInstallStage::Blocked {
-                        source_path: source_path.clone(),
-                        message: LOCAL_INSTALL_TARGET_CHANGED.to_string(),
-                    };
-                }
+                self.local_install.refuse(LOCAL_INSTALL_TARGET_CHANGED);
             }
             None => context.request_repaint_after(std::time::Duration::from_millis(100)),
         }
@@ -728,7 +756,7 @@ impl UserCheatImportPageState {
 
     /// Whether a local-file install preview is waiting for confirmation.
     pub(crate) fn has_pending_local_install_preview(&self) -> bool {
-        matches!(self.local_install, LocalInstallStage::Preview { .. })
+        self.local_install.is_ready()
     }
 
     /// Cancels a local-file install preview whose destination is no longer
@@ -739,24 +767,10 @@ impl UserCheatImportPageState {
         &mut self,
         local_install_context: Option<&LocalCheatInstallContext>,
     ) {
-        let LocalInstallStage::Preview {
-            source_path,
-            preview,
-            ..
-        } = &self.local_install
-        else {
-            return;
-        };
-        if local_preview_targets_current_destination(
-            &preview.destination_request,
+        self.local_install.drop_unless(
             local_install_context.and_then(|context| context.destination.as_ref()),
-        ) {
-            return;
-        }
-        self.local_install = LocalInstallStage::Blocked {
-            source_path: source_path.clone(),
-            message: LOCAL_INSTALL_TARGET_CHANGED.to_string(),
-        };
+            LOCAL_INSTALL_TARGET_CHANGED,
+        );
     }
 
     /// Drops any OnFrame binding/preview when the Dolphin target changed:
@@ -848,12 +862,8 @@ impl UserCheatImportPageState {
         self.local_xenia_current_target = None;
         self.local_install_current_destination = None;
         self.invalidate_stale_native_local_installs();
-        if let LocalInstallStage::Preview { source_path, .. } = &self.local_install {
-            self.local_install = LocalInstallStage::Blocked {
-                source_path: source_path.clone(),
-                message: LOCAL_INSTALL_TARGET_CHANGED.to_string(),
-            };
-        }
+        self.local_install
+            .drop_unless(None, LOCAL_INSTALL_TARGET_CHANGED);
         self.onframe_install.reset_for_game_identity_change();
         if self.report_context_key != self.context_key {
             self.generation = self.generation.wrapping_add(1);
@@ -909,6 +919,7 @@ impl UserCheatImportPageState {
         let page_was_left = self.last_shown_pass.is_some_and(|last| pass > last + 1);
         self.last_shown_pass = Some(pass);
         self.advance_local_install_confirm(page_was_left, context);
+        self.poll_local_pcsx2_apply(context);
         self.sync_onframe_target(local_dolphin_install_context.map(|context| {
             (
                 context.profile_id.clone(),
@@ -937,27 +948,28 @@ impl UserCheatImportPageState {
             }
             ui.horizontal_wrapped(|ui| {
                 let can_start = self.task.is_none();
-                if widgets::action_button(
+                let pick_clicked = widgets::action_button(
                     ui,
                     "Add cheat file",
                     widgets::ActionStyle::Primary,
                     can_start,
                 )
-                .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Cheat files", &["cht", "pnach"])
-                        .pick_file()
+                .clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .add_filter("Cheat files", &["cht", "pnach"])
+                    .pick_file_if(ui.ctx(), pick_clicked)
                 {
                     self.start_scan(context, path, false, library.to_vec());
                 }
-                if widgets::action_button(
+                let pick_clicked = widgets::action_button(
                     ui,
                     "Add cheat folder",
                     widgets::ActionStyle::Secondary,
                     can_start,
                 )
-                .clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                .clicked();
+                if let Some(path) =
+                    crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
                 {
                     self.start_scan(context, path, true, library.to_vec());
                 }
@@ -1156,16 +1168,17 @@ impl UserCheatImportPageState {
             ui.label(
                 "Choose a local OnFrame file, review the exact change, then confirm the install.",
             );
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Choose OnFrame file…",
                 widgets::ActionStyle::Primary,
                 !session.source_candidates.discovering,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Dolphin OnFrame", &["ini"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of((&game_id, &profile_id))
+                .add_filter("Dolphin OnFrame", &["ini"])
+                .pick_file_if(ui.ctx(), pick_clicked)
             {
                 session.discover(path, platform.clone());
             }
@@ -1336,16 +1349,20 @@ impl UserCheatImportPageState {
                 return;
             };
             let can_start = matches!(self.local_dolphin_install, LocalDolphinInstallStage::Idle);
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Choose a Dolphin cheat file…",
                 widgets::ActionStyle::Primary,
                 can_start,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Dolphin GameSettings", &["ini"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of((
+                    &install_context.candidate.game_id,
+                    &install_context.profile_id,
+                ))
+                .add_filter("Dolphin GameSettings", &["ini"])
+                .pick_file_if(ui.ctx(), pick_clicked)
             {
                 self.start_local_dolphin_install(
                     path,
@@ -1585,10 +1602,7 @@ impl UserCheatImportPageState {
     }
 
     /// The install action for exactly one matched RetroArch `.cht`
-    /// candidate. Everything downstream of the click - discovery, matching,
-    /// preview, apply, and undo - is the same, unmodified `cheat_journey`
-    /// pipeline the trusted-catalogue flow already uses; this only supplies
-    /// the one file the user picked and the already-bound game identity.
+    /// candidate: the same add, preview and Undo the trusted catalogue uses.
     fn show_install_action(
         &mut self,
         ui: &mut egui::Ui,
@@ -1596,7 +1610,7 @@ impl UserCheatImportPageState {
         local_install_context: Option<&LocalCheatInstallContext>,
     ) {
         let Some(install_context) = local_install_context else {
-            ui.label("Select a game in Cheats & Mods to install this file.");
+            ui.label(no_target_text(candidate.match_state, "a game"));
             return;
         };
         let Some(destination) = install_context.destination.as_ref() else {
@@ -1607,542 +1621,74 @@ impl UserCheatImportPageState {
         };
         let path = candidate.provenance.original_path.clone();
         if ui.button("Install this cheat file").clicked() {
-            self.start_local_install(path, &install_context.game, destination);
+            let (game, target) = (install_context.game.clone(), destination.clone());
+            self.start_local_install(&ui.ctx().clone(), path, game, target);
         }
     }
 
+    /// Reads the file and checks where its cheats go, off the UI thread.
     fn start_local_install(
         &mut self,
+        context: &egui::Context,
         source_path: PathBuf,
-        game: &CheatJourneyGameIdentity,
-        destination: &CheatDestinationRequest,
+        game: CheatJourneyGameIdentity,
+        target: Target,
     ) {
-        let found = match discover_local_retroarch_cheat_file(
-            &HostReadOnlyFilesystem,
-            &source_path,
-            game,
-            &CheatCandidateOptions::default(),
-        ) {
-            Ok(found) => found,
-            Err(error) => {
-                self.local_install = LocalInstallStage::Blocked {
-                    source_path,
-                    message: error.to_string(),
-                };
-                return;
+        self.local_install_confirm_requested_at = None;
+        self.local_install_confirm_notice = None;
+        self.local_install.forget_preview();
+        self.local_install.check(context, target, move || {
+            let found = discover_local_retroarch_cheat_file(
+                &HostReadOnlyFilesystem,
+                &source_path,
+                &game,
+                &CheatCandidateOptions::default(),
+            )
+            .map_err(|error| error.to_string())?;
+            let candidate = found
+                .candidate()
+                .ok_or("This file could not be read back as a supported cheat file.")?;
+            if !candidate.manually_selectable {
+                let evidence = candidate
+                    .evidence
+                    .iter()
+                    .map(|entry| entry.detail.clone())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(format!(
+                    "This file does not fit the selected game. {evidence}"
+                ));
             }
-        };
-        let Some(candidate) = found.candidate() else {
-            self.local_install = LocalInstallStage::Blocked {
-                source_path,
-                message: "This file could not be read back as a supported cheat file.".to_string(),
-            };
-            return;
-        };
-        if !candidate.manually_selectable {
-            let evidence = candidate
-                .evidence
-                .iter()
-                .map(|entry| entry.detail.clone())
-                .collect::<Vec<_>>()
-                .join("; ");
-            self.local_install = LocalInstallStage::Blocked {
-                source_path,
-                message: format!(
-                    "Not installable for the selected game ({:?}). {evidence}",
-                    candidate.classification
-                ),
-            };
-            return;
-        }
-        let mut selection = match select_cheat_journey_candidate(
-            &found.discovery,
-            &found.location.catalogue_root,
-            &found.location.catalogue_relative_path,
-        ) {
-            Ok(selection) => selection,
-            Err(error) => {
-                self.local_install = LocalInstallStage::Blocked {
-                    source_path,
-                    message: error.to_string(),
-                };
-                return;
+            let cheats = archivefs_core::cheat_finder::cht_add::cheats_in_file(&source_path)?;
+            if cheats.is_empty() {
+                return Err("This file has no cheats that can be safely added.".to_string());
             }
-        };
-        selection.cheat_selection.select_all();
-        if selection.cheat_selection.selected_count() == 0 {
-            self.local_install = LocalInstallStage::Blocked {
-                source_path,
-                message: "This file has no cheats that can be safely selected.".to_string(),
-            };
-            return;
-        }
-        match preview_cheat_journey(
-            &selection,
-            &found.location.catalogue_root,
-            destination.clone(),
-            "retroarch-main",
-            "local file",
-        ) {
-            Ok(preview) => {
-                // Cheats of the player's own are never offered for replacement.
-                if preview.action == CheatJourneyPreviewAction::ReplaceExisting
-                    && let Err(message) = default_shared_history_root()
-                        .map_err(|error| error.detail)
-                        .and_then(|history| {
-                            retroarch_cheat_replaceable(&preview.destination.path, &history)
-                        })
-                {
-                    self.local_install = LocalInstallStage::Blocked {
-                        source_path,
-                        message,
-                    };
-                    return;
-                }
-                self.local_install = LocalInstallStage::Preview {
-                    source_path,
-                    catalogue_root: found.location.catalogue_root,
-                    preview: Box::new(preview),
-                };
-                self.local_install_confirm_requested_at = None;
-                self.local_install_confirm_notice = None;
-            }
-            Err(error) => {
-                self.local_install = LocalInstallStage::Blocked {
-                    source_path,
-                    message: error.to_string(),
-                };
-            }
-        }
+            Ok(cheats)
+        });
     }
 
-    fn confirm_local_apply(&mut self) {
-        let LocalInstallStage::Preview {
-            source_path,
-            catalogue_root,
-            preview,
-        } = std::mem::take(&mut self.local_install)
-        else {
-            return;
-        };
-        // Revalidated immediately before writing: a confirmation made for a
+    fn confirm_local_apply(&mut self, context: &egui::Context) {
+        // Asked again immediately before writing: a confirmation made for a
         // previous emulator, core or cheat folder never writes.
-        if !local_preview_targets_current_destination(
-            &preview.destination_request,
+        self.local_install.drop_unless(
             self.local_install_current_destination.as_ref(),
-        ) {
-            self.local_install = LocalInstallStage::Blocked {
-                source_path,
-                message: LOCAL_INSTALL_TARGET_CHANGED.to_string(),
-            };
-            return;
-        }
-        let history_root = match default_shared_history_root() {
-            Ok(root) => root,
-            Err(error) => {
-                self.local_install = LocalInstallStage::Error {
-                    message: format!("History root unavailable: {}", error.detail),
-                };
-                return;
-            }
-        };
-        let backup_root = match default_shared_backup_root() {
-            Ok(root) => root,
-            Err(error) => {
-                self.local_install = LocalInstallStage::Error {
-                    message: format!("Backup root unavailable: {}", error.detail),
-                };
-                return;
-            }
-        };
-        let staging_root = match crate::default_generated_cheat_staging_root() {
-            Ok(root) => root,
-            Err(message) => {
-                self.local_install = LocalInstallStage::Error { message };
-                return;
-            }
-        };
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        let destination_root = preview.destination_request.profile_cheat_root.clone();
-        match apply_cheat_journey(
-            &preview,
-            &catalogue_root,
-            &CheatJourneyApplyApproval {
-                preview_id: preview.preview_id.clone(),
-                approved: true,
-                replacement_approved: matches!(
-                    preview.action,
-                    CheatJourneyPreviewAction::ReplaceExisting
-                ),
-            },
-            &CheatJourneyApplyOptions {
-                staging_root,
-                operation_id: generate_shared_operation_id(),
-                timestamp_unix_seconds: timestamp,
-                history_root,
-                backup_root,
-            },
-        ) {
-            Ok(applied) => {
-                self.record_local_apply(destination_root, applied.result, applied.transaction_id);
-            }
-            Err(error) => {
-                self.local_install = LocalInstallStage::Error {
-                    message: error.to_string(),
-                };
-            }
-        }
-    }
-
-    /// `apply_cheat_journey` returns `Ok` for every result the shared engine
-    /// reports, so `Ok` means only that the Apply ran. `Applied` draws the
-    /// green badge and offers Undo, so it needs a recorded success.
-    fn record_local_apply(
-        &mut self,
-        destination_root: PathBuf,
-        result: SharedApplyResult,
-        transaction_id: String,
-    ) {
-        self.local_install_warnings = crate::shared_apply_warnings::lines(&result);
-        self.local_install = if local_journey_apply_recorded(&result) {
-            LocalInstallStage::Applied {
-                destination_root,
-                journal_path: result.journal_path,
-                transaction_id,
-            }
-        } else {
-            LocalInstallStage::Error {
-                message: local_journey_apply_failure_message(&result),
-            }
-        };
-    }
-
-    fn start_local_undo(&mut self) {
-        let LocalInstallStage::Applied {
-            destination_root,
-            journal_path,
-            transaction_id,
-        } = std::mem::take(&mut self.local_install)
-        else {
-            return;
-        };
-        let Some(journal_path) = journal_path else {
-            self.local_install = LocalInstallStage::Error {
-                message: "No transaction journal was recorded for this apply.".to_string(),
-            };
-            return;
-        };
-        let backup_root = match default_shared_backup_root() {
-            Ok(root) => root,
-            Err(error) => {
-                self.local_install = LocalInstallStage::Error {
-                    message: format!("Backup root unavailable: {}", error.detail),
-                };
-                return;
-            }
-        };
-        let preview = preview_cheat_journey_undo(
-            &transaction_id,
-            &journal_path,
-            &destination_root,
-            &backup_root,
+            LOCAL_INSTALL_TARGET_CHANGED,
         );
-        self.local_install = LocalInstallStage::UndoPreview {
-            destination_root,
-            journal_path,
-            transaction_id,
-            preview: Box::new(preview),
-        };
+        self.local_install.write(context);
     }
 
-    fn confirm_local_undo(&mut self) {
-        let LocalInstallStage::UndoPreview { preview, .. } =
-            std::mem::take(&mut self.local_install)
-        else {
-            return;
-        };
-        let history_root = match default_shared_history_root() {
-            Ok(root) => root,
-            Err(error) => {
-                self.local_install = LocalInstallStage::Error {
-                    message: format!("History root unavailable: {}", error.detail),
-                };
-                return;
-            }
-        };
-        let backup_root = match default_shared_backup_root() {
-            Ok(root) => root,
-            Err(error) => {
-                self.local_install = LocalInstallStage::Error {
-                    message: format!("Backup root unavailable: {}", error.detail),
-                };
-                return;
-            }
-        };
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        match undo_cheat_journey(
-            &preview,
-            &CheatJourneyUndoOptions {
-                confirmation: CheatJourneyUndoConfirmation {
-                    preview_id: preview.preview.preview_id.clone(),
-                    approved: true,
-                },
-                rollback_operation_id: generate_shared_operation_id(),
-                timestamp_unix_seconds: timestamp,
-                history_root,
-                backup_root,
-            },
-        ) {
-            Ok(result) if result.status == SharedApplyStatus::Success => {
-                self.local_install = LocalInstallStage::Done {
-                    message:
-                        "The installed cheat file was removed and the prior state was restored."
-                            .to_string(),
-                };
-            }
-            Ok(result) => {
-                self.local_install = LocalInstallStage::Error {
-                    message: format!("Undo did not fully succeed: {:?}", result.status),
-                };
-            }
-            Err(error) => {
-                self.local_install = LocalInstallStage::Error {
-                    message: error.to_string(),
-                };
-            }
-        }
-    }
-
-    /// Takes ownership of the current stage before rendering it so the
-    /// action buttons below (which need `&mut self` to advance the state
-    /// machine) never conflict with a live borrow of `self.local_install`.
-    /// Every arm puts a stage back before returning.
     fn show_local_install_panel(&mut self, ui: &mut egui::Ui) {
-        let stage = std::mem::take(&mut self.local_install);
-        match stage {
-            LocalInstallStage::Idle => {}
-            LocalInstallStage::Blocked {
-                source_path,
-                message,
-            } => {
-                ui.add_space(theme_gap());
-                widgets::banner(
-                    ui,
-                    &format!("Cannot install {}", source_path.display()),
-                    &message,
-                    widgets::StatusTone::Blocked,
-                );
-                if ui.button("Dismiss").clicked() {
-                    self.local_install = LocalInstallStage::Idle;
-                } else {
-                    self.local_install = LocalInstallStage::Blocked {
-                        source_path,
-                        message,
-                    };
-                }
-            }
-            LocalInstallStage::Preview {
-                source_path,
-                catalogue_root,
-                preview,
-            } => {
-                ui.add_space(theme_gap());
-                let mut confirmed = false;
-                let mut cancelled = false;
-                widgets::card(ui, |ui| {
-                    ui.strong("Review before installing");
-                    ui.label(format!("Source file: {}", source_path.display()));
-                    ui.label(format!(
-                        "Destination: {}",
-                        preview.destination.path.display()
-                    ));
-                    ui.label(match preview.action {
-                        CheatJourneyPreviewAction::InstallNew => {
-                            "This will create a new cheat file at the destination above.".to_string()
-                        }
-                        CheatJourneyPreviewAction::AlreadyInstalled => {
-                            "The exact same content is already installed at this destination - installing again changes nothing.".to_string()
-                        }
-                        CheatJourneyPreviewAction::ReplaceExisting => {
-                            "An earlier cheat file with no cheats of your own is already here. Installing will back it up and replace it.".to_string()
-                        }
-                    });
-                    egui::CollapsingHeader::new("Parsed contents to be written")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.monospace(preview.rendered_contents.as_str());
-                        });
-                    if let Some(notice) = self.local_install_confirm_notice {
-                        widgets::banner(
-                            ui,
-                            "Nothing was installed",
-                            notice,
-                            widgets::StatusTone::Warning,
-                        );
-                    }
-                    let checking = self.local_install_confirm_requested_at.is_some();
-                    ui.horizontal(|ui| {
-                        // One confirmation at a time: repeated clicks while
-                        // it is being checked do nothing.
-                        if widgets::action_button(
-                            ui,
-                            if checking {
-                                "Checking your emulator setup..."
-                            } else {
-                                "Confirm install"
-                            },
-                            widgets::ActionStyle::Primary,
-                            !checking,
-                        )
-                        .clicked()
-                        {
-                            confirmed = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancelled = true;
-                        }
-                    });
-                });
-                if confirmed {
-                    self.local_install = LocalInstallStage::Preview {
-                        source_path,
-                        catalogue_root,
-                        preview,
-                    };
-                    self.request_local_install_confirm();
-                    ui.ctx().request_repaint();
-                } else if cancelled {
-                    self.local_install_confirm_requested_at = None;
-                    self.local_install_confirm_notice = None;
-                    self.local_install = LocalInstallStage::Idle;
-                } else {
-                    self.local_install = LocalInstallStage::Preview {
-                        source_path,
-                        catalogue_root,
-                        preview,
-                    };
-                }
-            }
-            LocalInstallStage::Applied {
-                destination_root,
-                journal_path,
-                transaction_id,
-            } => {
-                ui.add_space(theme_gap());
-                let mut undo = false;
-                let mut dismissed = false;
-                widgets::card(ui, |ui| {
-                    widgets::status_badge(ui, "Installed", widgets::StatusTone::Success);
-                    crate::shared_apply_warnings::show(ui, &self.local_install_warnings);
-                    if let Some(journal_path) = journal_path.as_ref() {
-                        ui.label(format!("Transaction journal: {}", journal_path.display()));
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Undo this install").clicked() {
-                            undo = true;
-                        }
-                        if ui.button("Dismiss").clicked() {
-                            dismissed = true;
-                        }
-                    });
-                });
-                if undo {
-                    self.local_install = LocalInstallStage::Applied {
-                        destination_root,
-                        journal_path,
-                        transaction_id,
-                    };
-                    self.start_local_undo();
-                } else if dismissed {
-                    self.local_install = LocalInstallStage::Idle;
-                } else {
-                    self.local_install = LocalInstallStage::Applied {
-                        destination_root,
-                        journal_path,
-                        transaction_id,
-                    };
-                }
-            }
-            LocalInstallStage::UndoPreview {
-                destination_root,
-                journal_path,
-                transaction_id,
-                preview,
-            } => {
-                ui.add_space(theme_gap());
-                let mut confirmed = false;
-                let mut cancelled = false;
-                widgets::card(ui, |ui| {
-                    ui.strong("Confirm undo");
-                    ui.label("This will remove the installed cheat file and restore any prior file that was backed up.");
-                    ui.horizontal(|ui| {
-                        if widgets::action_button(
-                            ui,
-                            "Confirm undo",
-                            widgets::ActionStyle::Primary,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            confirmed = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancelled = true;
-                        }
-                    });
-                });
-                if confirmed {
-                    self.local_install = LocalInstallStage::UndoPreview {
-                        destination_root,
-                        journal_path,
-                        transaction_id,
-                        preview,
-                    };
-                    self.confirm_local_undo();
-                } else if cancelled {
-                    self.local_install = LocalInstallStage::Applied {
-                        destination_root,
-                        journal_path: Some(journal_path),
-                        transaction_id,
-                    };
-                } else {
-                    self.local_install = LocalInstallStage::UndoPreview {
-                        destination_root,
-                        journal_path,
-                        transaction_id,
-                        preview,
-                    };
-                }
-            }
-            LocalInstallStage::Done { message } => {
-                ui.add_space(theme_gap());
-                widgets::banner(ui, "Undo complete", &message, widgets::StatusTone::Info);
-                if ui.button("Dismiss").clicked() {
-                    self.local_install = LocalInstallStage::Idle;
-                } else {
-                    self.local_install = LocalInstallStage::Done { message };
-                }
-            }
-            LocalInstallStage::Error { message } => {
-                ui.add_space(theme_gap());
-                widgets::banner(
-                    ui,
-                    "Local cheat install error",
-                    &message,
-                    widgets::StatusTone::Blocked,
-                );
-                if ui.button("Dismiss").clicked() {
-                    self.local_install = LocalInstallStage::Idle;
-                } else {
-                    self.local_install = LocalInstallStage::Error { message };
-                }
-            }
+        if self.local_install.is_idle() {
+            return;
+        }
+        ui.add_space(theme_gap());
+        let checking = self.local_install_confirm_requested_at.is_some();
+        if self
+            .local_install
+            .show(ui, checking, self.local_install_confirm_notice)
+        {
+            self.request_local_install_confirm();
+            ui.ctx().request_repaint();
         }
     }
 
@@ -2159,7 +1705,7 @@ impl UserCheatImportPageState {
         local_pcsx2_install_context: Option<&LocalPcsx2InstallContext>,
     ) {
         let Some(install_context) = local_pcsx2_install_context else {
-            ui.label("Select a PCSX2 game in Cheats & Mods to install this file.");
+            ui.label(no_target_text(candidate.match_state, "a PCSX2 game"));
             return;
         };
         let Some(profile) = install_context.profile.as_ref() else {
@@ -2247,7 +1793,10 @@ impl UserCheatImportPageState {
         }
     }
 
-    fn confirm_local_pcsx2_apply(&mut self) {
+    /// "Confirm install": hands the write to a worker that first asks
+    /// which PCSX2 Play uses (the same hook as PCSX2 catalogue cheats), so
+    /// the window never waits on the filesystem.
+    fn confirm_local_pcsx2_apply(&mut self, context: &egui::Context) {
         let LocalPcsx2InstallStage::Preview {
             source_path,
             profile,
@@ -2285,54 +1834,67 @@ impl UserCheatImportPageState {
                 return;
             }
         };
-        let replacement_required = preview
-            .report
-            .entries
-            .iter()
-            .any(|entry| entry.proposed_action == PreviewProposedAction::Replace);
-        let plan = match build_shared_transaction_plan(
-            &preview.report,
-            &profile.profile_id,
-            "pcsx2-local-file",
-            &preview.staged.staging_root,
-        ) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.local_pcsx2_install = LocalPcsx2InstallStage::Error {
-                    message: error.detail,
-                };
-                return;
-            }
-        };
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
+        // Asked here (tests set it per thread), called on the worker.
+        let find = crate::cheats_mods::pcsx2_cheat_play_copy_finder();
         let destination_root = profile.configuration_path.clone();
-        let result = execute_shared_apply(
-            &plan,
-            &SharedApplyOptions {
-                dry_run: false,
-                confirmation: Some(SharedApplyConfirmation {
-                    plan_id: plan.plan_id.clone(),
-                    general_approved: true,
-                    replacement_approved: replacement_required,
-                }),
-                operation_id: generate_shared_operation_id(),
-                timestamp_unix_seconds: timestamp,
-                current_context: plan.context.clone(),
+        let (sender, receiver) = mpsc::channel();
+        self.local_pcsx2_install = LocalPcsx2InstallStage::Applying {
+            source_path,
+            destination_root,
+            receiver,
+        };
+        let context = context.clone();
+        thread::spawn(move || {
+            let outcome = apply_local_pcsx2_into_play_copy(
+                &profile,
+                &preview,
+                find,
                 history_root,
                 backup_root,
-            },
-        );
-        if result.journal.status == SharedApplyStatus::Success {
-            // The engine leaves PCSX2 staging for its caller; no migration
-            // follows a local import, so the spent job directory goes now.
-            if let Ok(root) = result.journal.approved_source_root.to_path_buf() {
-                archivefs_core::patch_manager::retire_completed_staging_job(&root);
+            );
+            let _ = sender.send(outcome);
+            context.request_repaint();
+        });
+    }
+
+    /// Takes the local `.pnach` apply worker's answer once it has one.
+    fn poll_local_pcsx2_apply(&mut self, context: &egui::Context) {
+        let LocalPcsx2InstallStage::Applying { receiver, .. } = &self.local_pcsx2_install else {
+            return;
+        };
+        let outcome = match receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => {
+                context.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => LocalPcsx2ApplyOutcome::Failed(
+                "The install stopped unexpectedly, so it may not have finished. Check History & Logs before installing again."
+                    .to_string(),
+            ),
+        };
+        let LocalPcsx2InstallStage::Applying {
+            source_path,
+            destination_root,
+            ..
+        } = std::mem::take(&mut self.local_pcsx2_install)
+        else {
+            return;
+        };
+        match outcome {
+            LocalPcsx2ApplyOutcome::Refused(message) => {
+                self.local_pcsx2_install = LocalPcsx2InstallStage::Blocked {
+                    source_path,
+                    message,
+                };
+            }
+            LocalPcsx2ApplyOutcome::Failed(message) => {
+                self.local_pcsx2_install = LocalPcsx2InstallStage::Error { message };
+            }
+            LocalPcsx2ApplyOutcome::Finished(result) => {
+                self.record_local_pcsx2_apply(destination_root, *result);
             }
         }
-        self.record_local_pcsx2_apply(destination_root, result);
     }
 
     fn record_local_pcsx2_apply(&mut self, destination_root: PathBuf, result: SharedApplyResult) {
@@ -2531,7 +2093,8 @@ impl UserCheatImportPageState {
                         profile,
                         preview,
                     };
-                    self.confirm_local_pcsx2_apply();
+                    let context = ui.ctx().clone();
+                    self.confirm_local_pcsx2_apply(&context);
                 } else if cancelled {
                     self.local_pcsx2_install = LocalPcsx2InstallStage::Idle;
                 } else {
@@ -2541,6 +2104,25 @@ impl UserCheatImportPageState {
                         preview,
                     };
                 }
+            }
+            LocalPcsx2InstallStage::Applying {
+                source_path,
+                destination_root,
+                receiver,
+            } => {
+                ui.add_space(theme_gap());
+                widgets::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking which PCSX2 Play uses, then installing…");
+                    });
+                    ui.label(format!("Source file: {}", source_path.display()));
+                });
+                self.local_pcsx2_install = LocalPcsx2InstallStage::Applying {
+                    source_path,
+                    destination_root,
+                    receiver,
+                };
             }
             LocalPcsx2InstallStage::Applied {
                 destination_root,
@@ -3217,18 +2799,23 @@ impl UserCheatImportPageState {
             let enabled = context.title_id.is_some()
                 && context.profile.is_some()
                 && matches!(self.local_xenia_install, LocalXeniaInstallStage::Idle);
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Choose a Xenia .patch.toml file…",
                 widgets::ActionStyle::Primary,
                 enabled,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Xenia patches", &["patch.toml"])
-                    .pick_file()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of((
+                    &context.title_id,
+                    context.profile.as_ref().map(|p| format!("{p:?}")),
+                ))
+                .add_filter("Xenia patches", &["patch.toml"])
+                .pick_file_if(ui.ctx(), pick_clicked)
+                && enabled
+                && let Some(profile) = context.profile.clone()
             {
-                let profile = context.profile.clone().expect("enabled picker has profile");
                 self.start_local_xenia_install(path, context.title_id.clone(), profile);
             }
         });
@@ -3260,10 +2847,10 @@ impl UserCheatImportPageState {
                     ui.label(format!("Game: {title} ({game_id}) — {platform_name}"));
                     ui.label("Paste code text or read one local file. Conversion is preview-only; nothing is installed or saved.");
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Choose cheat file…").clicked()
-                            && let Some(path) = rfd::FileDialog::new()
+                        let pick_clicked = ui.button("Choose cheat file…").clicked();
+if let Some(path) = crate::ui::picker::Dialog::new()
                                 .add_filter("Cheat text", &["txt", "ini", "pnach"])
-                                .pick_file()
+                                .pick_file_if(ui.ctx(), pick_clicked)
                         {
                             match HostReadOnlyFilesystem.read_bounded(&path, MAX_CONVERSION_INPUT_BYTES) {
                                 BoundedReadResult::Ok(bytes) => match String::from_utf8(bytes) {
@@ -3939,55 +3526,21 @@ fn format_diagnostic(diagnostic: &UserCheatDiagnostic) -> String {
     format!("{}: {}", diagnostic.path.display(), diagnostic.message)
 }
 
+/// Why a file has no install button: no game chosen, or not surely its game.
+fn no_target_text(state: UserCheatMatchState, game: &str) -> String {
+    match state {
+        UserCheatMatchState::Exact | UserCheatMatchState::Strong => {
+            format!("Select {game} in Cheats & Mods to install this file.")
+        }
+        _ => "EmuWiz is not sure enough which game this file is for, so it cannot add it from \
+              here. If you know it is right, give the file exactly the game's name, put it in a \
+              folder named after its system (for example GameGear), and add it again."
+            .to_string(),
+    }
+}
+
 fn local_apply_failure_message(result: &SharedApplyResult) -> String {
     let mut message = format!("Apply did not fully succeed: {:?}", result.journal.status);
-    crate::shared_apply_warnings::append(&mut message, result);
-    message
-}
-
-/// Status alone is not enough: an already-installed file keeps `Success` when
-/// its journal could not be written, and that Apply has no Undo.
-fn local_journey_apply_recorded(result: &archivefs_core::patch_manager::SharedApplyResult) -> bool {
-    result.journal.status == SharedApplyStatus::Success
-        && result.journal_path.is_some()
-        && result.journal_failure.is_none()
-}
-
-/// What the file is known to have become, from the engine's own per-file
-/// outcomes and details. A failed Apply can still have changed the file, so
-/// this never says nothing happened. This journey has no automatic rollback.
-fn local_journey_apply_failure_message(
-    result: &archivefs_core::patch_manager::SharedApplyResult,
-) -> String {
-    use archivefs_core::patch_manager::SharedApplyOutcome;
-    let written = result.journal.entries.iter().any(|entry| {
-        matches!(
-            entry.outcome,
-            SharedApplyOutcome::InstalledNew | SharedApplyOutcome::ReplacedExisting
-        )
-    });
-    let mut message = if written && result.journal_path.is_none() {
-        "Apply did not finish: the cheat file was written, but EmuWiz could not record it, so \
-         it cannot be undone from here. Check the file before relying on it."
-            .to_string()
-    } else {
-        let status = match result.journal.status {
-            // `DryRun` is the status an interrupted Apply starts with, and
-            // `Success` here means no record was kept.
-            SharedApplyStatus::DryRun | SharedApplyStatus::Success => "Not recorded".to_string(),
-            status => format!("{status:?}"),
-        };
-        format!("Apply did not fully succeed: {status}")
-    };
-    for entry in &result.journal.entries {
-        let path = &entry.plan_entry.destination_relative_path.display;
-        for failure in &entry.failures {
-            message.push_str(&format!("\n{path}: {}", failure.detail));
-        }
-    }
-    if let Some(failure) = &result.journal_failure {
-        message.push_str(&format!("\nHistory record: {}", failure.detail));
-    }
     crate::shared_apply_warnings::append(&mut message, result);
     message
 }
@@ -3995,30 +3548,9 @@ fn local_journey_apply_failure_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cheats_mods::add_to_retroarch::Place;
     use crate::shared_apply_warnings::test_support::{assert_shows_warning, render, warned_result};
-
-    #[test]
-    fn local_journey_apply_shows_shared_transaction_warnings() {
-        let mut page = UserCheatImportPageState::default();
-        let mut recorded = warned_result();
-        recorded.journal_path = Some(PathBuf::from("/disposable/journal.json"));
-        page.record_local_apply(PathBuf::from("/disposable"), recorded, "t".into());
-        assert!(matches!(
-            page.local_install,
-            LocalInstallStage::Applied { .. }
-        ));
-        assert_shows_warning(&render(|ui| page.show_local_install_panel(ui)));
-    }
-
-    #[test]
-    fn an_unrecorded_local_journey_apply_keeps_its_warnings_in_the_error() {
-        let mut page = UserCheatImportPageState::default();
-        page.record_local_apply(PathBuf::from("/disposable"), warned_result(), "t".into());
-        let LocalInstallStage::Error { message } = &page.local_install else {
-            panic!("an Apply with no journal must not show Installed");
-        };
-        assert_shows_warning(message);
-    }
+    use archivefs_core::patch_manager::CheatDestinationRequest;
 
     #[test]
     fn local_pcsx2_apply_shows_shared_transaction_warnings() {
@@ -4049,9 +3581,6 @@ mod tests {
         assert!(message.starts_with("Apply did not fully succeed"));
         assert_shows_warning(&message);
     }
-    use archivefs_core::patch_manager::{
-        CheatJourneyApplyResult, SharedApplyFailure, SharedApplyFailureKind, SharedApplyOutcome,
-    };
 
     #[test]
     fn converter_detects_unique_formats_but_refuses_to_guess_plain_pairs() {
@@ -4141,25 +3670,11 @@ mod tests {
         assert!(state.converter_text.is_empty());
     }
 
-    fn retroarch_destination(core: &str) -> CheatDestinationRequest {
-        CheatDestinationRequest {
-            profile_cheat_root: PathBuf::from("/profile/cheats"),
-            retroarch_core: Some(core.to_string()),
-            retroarch_core_required: true,
-            platform: Some("Arcade".to_string()),
-            content_basename: Some("sf2".to_string()),
-            playlist_name: None,
-            catalogue_name: "sf2".to_string(),
-        }
-    }
-
     /// A real local-file preview for a SNES game, built through the same
     /// discovery/selection/preview pipeline the "Install this cheat file"
     /// button uses. Returns the page in its Preview stage, the previewed
     /// destination and the temporary root (the caller removes it).
-    fn page_with_local_preview(
-        core: &str,
-    ) -> (UserCheatImportPageState, CheatDestinationRequest, PathBuf) {
+    fn page_with_local_preview(core: &str) -> (UserCheatImportPageState, Target, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "emuwiz-stale-local-preview-{}-{}",
             std::process::id(),
@@ -4195,8 +3710,8 @@ mod tests {
             }],
         };
         let cheat_root = root.join("retroarch/cheats");
-        std::fs::create_dir_all(cheat_root.join(core)).unwrap();
-        let destination = CheatDestinationRequest {
+        std::fs::create_dir_all(&cheat_root).unwrap();
+        let request = CheatDestinationRequest {
             profile_cheat_root: cheat_root,
             retroarch_core: Some(core.to_string()),
             retroarch_core_required: true,
@@ -4205,10 +3720,22 @@ mod tests {
             playlist_name: None,
             catalogue_name: "Chrono Quest (USA)".into(),
         };
+        let destination = Target {
+            request,
+            core_file: Some(root.join("snes9x_libretro.so")),
+            configuration: None,
+        };
         let mut page = UserCheatImportPageState::default();
-        page.start_local_install(local_file, &game, &destination);
-        if let LocalInstallStage::Blocked { message, .. } = &page.local_install {
-            panic!("fixture must reach Preview, got Blocked: {message}");
+        page.local_install.test_place = Some(Place {
+            data_dir: root.join("data"),
+            own_name: |_| Ok("Snes9x".into()),
+            idle: |_| Ok(()),
+        });
+        let context = egui::Context::default();
+        page.start_local_install(&context, local_file, game, destination.clone());
+        page.local_install.settle();
+        if let Some(said) = page.local_install.said() {
+            panic!("fixture must reach the preview: {said:?}");
         }
         assert!(
             page.has_pending_local_install_preview(),
@@ -4218,10 +3745,10 @@ mod tests {
     }
 
     fn assert_stale_blocked(page: &UserCheatImportPageState, root: &std::path::Path) {
-        assert!(matches!(
-            &page.local_install,
-            LocalInstallStage::Blocked { message, .. } if message == LOCAL_INSTALL_TARGET_CHANGED
-        ));
+        assert_eq!(
+            page.local_install.said(),
+            Some(&Err(LOCAL_INSTALL_TARGET_CHANGED.to_string()))
+        );
         // Nothing was written under the previewed cheat folder.
         let written = walk_files(&root.join("retroarch/cheats"));
         assert!(written.is_empty(), "{written:?}");
@@ -4248,7 +3775,7 @@ mod tests {
     fn page_frame(
         ctx: &egui::Context,
         page: &mut UserCheatImportPageState,
-        destination: Option<CheatDestinationRequest>,
+        destination: Option<Target>,
         validation: Option<bool>,
     ) {
         let context = destination.map(|destination| LocalCheatInstallContext {
@@ -4303,12 +3830,7 @@ mod tests {
         }
     }
 
-    fn confirm_page() -> (
-        egui::Context,
-        UserCheatImportPageState,
-        CheatDestinationRequest,
-        PathBuf,
-    ) {
+    fn confirm_page() -> (egui::Context, UserCheatImportPageState, Target, PathBuf) {
         let (mut page, destination, root) = page_with_local_preview("snes9x");
         page.context_key = Some("game".into());
         let ctx = egui::Context::default();
@@ -4334,13 +3856,12 @@ mod tests {
         }
         // Fresh validation arrives: exactly one install.
         page_frame(&ctx, &mut page, Some(destination.clone()), Some(true));
-        if let LocalInstallStage::Error { message } = &page.local_install {
-            panic!("install failed: {message}");
-        }
-        assert!(matches!(
-            page.local_install,
-            LocalInstallStage::Applied { .. }
-        ));
+        page.local_install.settle();
+        assert!(
+            page.local_install.is_added(),
+            "{:?}",
+            page.local_install.said()
+        );
         let after_install = written(&root);
         assert!(after_install > 0);
         // Further frames or clicks cannot install again.
@@ -4370,6 +3891,7 @@ mod tests {
         assert!(page.request_local_install_confirm());
         assert_eq!(page.local_install_confirm_notice, None);
         page_frame(&ctx, &mut page, Some(destination), Some(true));
+        page.local_install.settle();
         assert!(written(&root) > 0);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4439,14 +3961,15 @@ mod tests {
 
     #[test]
     fn stale_local_confirmation_never_writes_after_emulator_core_or_folder_change() {
-        let changes: [fn(&mut Option<CheatDestinationRequest>); 3] = [
+        let changes: [fn(&mut Option<Target>); 3] = [
             // Emulator changed away from RetroArch: no RetroArch destination.
             |current| *current = None,
             // RetroArch core changed.
-            |current| current.as_mut().unwrap().retroarch_core = Some("bsnes".into()),
+            |current| current.as_mut().unwrap().request.retroarch_core = Some("bsnes".into()),
             // Cheat folder (profile) changed.
             |current| {
-                current.as_mut().unwrap().profile_cheat_root = PathBuf::from("/elsewhere/cheats")
+                current.as_mut().unwrap().request.profile_cheat_root =
+                    PathBuf::from("/elsewhere/cheats")
             },
         ];
         for change in changes {
@@ -4456,7 +3979,7 @@ mod tests {
             // A confirmation for the old target arrives (e.g. the click was
             // queued before the page re-rendered): it must not write.
             page.local_install_current_destination = current;
-            page.confirm_local_apply();
+            page.confirm_local_apply(&egui::Context::default());
             assert_stale_blocked(&page, &root);
             let _ = std::fs::remove_dir_all(&root);
         }
@@ -4478,6 +4001,66 @@ mod tests {
         page.onframe_install.rollback_available = true;
         page.sync_onframe_target(None);
         assert!(!page.onframe_install.rollback_available);
+    }
+
+    /// The player's own cheats stay, the new ones land in the folder named
+    /// after the core itself, and Undo takes out only the new ones, also after
+    /// RetroArch has rewritten the file.
+    #[test]
+    fn added_cheats_join_the_players_own_and_undo_takes_out_only_them() {
+        let (_, mut page, destination, root) = confirm_page();
+        let file = root.join("retroarch/cheats/Snes9x/Chrono Quest (USA).cht");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mine = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"BBBB\"\n\
+                    cheat0_enable = true\n";
+        std::fs::write(&file, mine).unwrap();
+        let context = egui::Context::default();
+        // The preview was made before that file was there: it must not write.
+        page.local_install_current_destination = Some(destination.clone());
+        page.confirm_local_apply(&context);
+        page.local_install.settle();
+        assert!(matches!(page.local_install.said(), Some(Err(_))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+
+        let cheats = || {
+            archivefs_core::cheat_finder::cht_add::cheats_in_file(
+                &root.join("downloads/Chrono Quest (USA).cht"),
+            )
+        };
+        let given = cheats();
+        page.local_install
+            .check(&context, destination, move || given);
+        page.local_install.settle();
+        page.confirm_local_apply(&context);
+        page.local_install.settle();
+        assert!(page.local_install.is_added());
+        let both = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            both.contains("Mine") && both.contains("Infinite Health"),
+            "{both}"
+        );
+
+        // As RetroArch writes it when it closes: other order, all quoted.
+        std::fs::write(
+            &file,
+            "cheat0_code = \"BBBB\"\ncheat0_desc = \"Mine\"\ncheat0_enable = \"true\"\n\
+             cheat1_code = \"AAAA\"\ncheat1_desc = \"Infinite Health\"\n\
+             cheat1_enable = \"true\"\ncheats = \"2\"\n",
+        )
+        .unwrap();
+        page.local_install.undo_now(&context);
+        page.local_install.settle();
+        assert!(
+            matches!(page.local_install.said(), Some(Ok(_))),
+            "{:?}",
+            page.local_install.said()
+        );
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            after.contains("Mine") && !after.contains("Infinite Health"),
+            "{after}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -4619,29 +4202,6 @@ mod tests {
     }
 
     #[test]
-    fn local_install_preview_is_cancelled_when_the_target_changes() {
-        let previewed = retroarch_destination("fbneo");
-        assert!(local_preview_targets_current_destination(
-            &previewed,
-            Some(&retroarch_destination("fbneo"))
-        ));
-        // Another core, another profile, or no RetroArch target at all (for
-        // example standalone MAME was chosen) invalidates the preview.
-        assert!(!local_preview_targets_current_destination(
-            &previewed,
-            Some(&retroarch_destination("mame2003_plus"))
-        ));
-        let mut other_profile = retroarch_destination("fbneo");
-        other_profile.profile_cheat_root = PathBuf::from("/other/cheats");
-        assert!(!local_preview_targets_current_destination(
-            &previewed,
-            Some(&other_profile)
-        ));
-        assert!(!local_preview_targets_current_destination(&previewed, None));
-        assert!(LOCAL_INSTALL_TARGET_CHANGED.contains("nothing was installed"));
-    }
-
-    #[test]
     fn wording_preserves_backend_confidence() {
         assert!(match_explanation(UserCheatMatchState::Exact).starts_with("Exact match"));
         assert!(match_explanation(UserCheatMatchState::Strong).contains("not confirmed"));
@@ -4657,6 +4217,16 @@ mod tests {
         );
         assert!(match_explanation(UserCheatMatchState::Unsupported).contains("not supported"));
         assert!(match_explanation(UserCheatMatchState::NoMatch).contains("No matching game"));
+    }
+
+    #[test]
+    fn an_unsure_match_does_not_ask_for_a_game_that_is_selected() {
+        let unsure = no_target_text(UserCheatMatchState::Possible, "a game");
+        assert!(
+            unsure.contains("not sure enough") && !unsure.contains("Select"),
+            "{unsure}"
+        );
+        assert!(no_target_text(UserCheatMatchState::Strong, "a game").starts_with("Select a game"));
     }
 
     #[test]
@@ -4753,221 +4323,196 @@ mod tests {
         assert!(lines.iter().all(|(_, attention)| !attention));
     }
 
-    /// What the local install panel draws for the current stage.
-    fn local_panel_text(page: &mut UserCheatImportPageState) -> String {
-        let output = egui::Context::default().run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| page.show_local_install_panel(ui));
-        });
-        crate::transaction_outcome::test_support::rendered_text(&output)
-    }
-
-    /// A real, recorded single-file Apply, not yet given to the page.
-    fn real_apply() -> (
-        UserCheatImportPageState,
-        CheatJourneyApplyResult,
-        PathBuf,
-        PathBuf,
-    ) {
-        let (mut page, destination, root) = page_with_local_preview("snes9x");
-        let LocalInstallStage::Preview {
-            catalogue_root,
-            preview,
-            ..
-        } = std::mem::take(&mut page.local_install)
-        else {
-            panic!("fixture must reach Preview");
+    /// Two PCSX2 copies (a native and a Flatpak settings folder) and a
+    /// local `.pnach` imported for the profile picked on the Cheats page.
+    /// Confirm writes on a worker that first asks which PCSX2 Play uses:
+    /// it refuses, writing nothing, while Play uses the other copy or has
+    /// no one copy (none chosen, saved choices unreadable); once the picked
+    /// copy is Play's, the file lands there and the other is untouched.
+    /// (Before, the picked profile was written whatever Play used.)
+    #[test]
+    fn a_local_pnach_goes_only_into_the_pcsx2_play_uses() {
+        use crate::cheats_mods::{Pcsx2CheatPlayCopy, set_pcsx2_cheat_play_copy_for_test};
+        use crate::emulator_setup::play_copy::{PlayCopy, SameCopy};
+        use archivefs_core::launch::installation::LaunchInstallation;
+        use archivefs_core::patch_manager::{
+            Pcsx2IdentityState, Pcsx2InstallationType, Pcsx2PatchCategory, Pcsx2PatchDirectory,
+            Pcsx2PatchDirectoryState,
         };
-        let applied = apply_cheat_journey(
-            &preview,
-            &catalogue_root,
-            &CheatJourneyApplyApproval {
-                preview_id: preview.preview_id.clone(),
-                approved: true,
-                replacement_approved: false,
-            },
-            &CheatJourneyApplyOptions {
-                staging_root: crate::default_generated_cheat_staging_root().unwrap(),
-                operation_id: generate_shared_operation_id(),
-                timestamp_unix_seconds: 1,
-                history_root: default_shared_history_root().unwrap(),
-                backup_root: default_shared_backup_root().unwrap(),
-            },
+        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_writes_isolated();
+        let root = tempfile::tempdir().unwrap();
+        let native = root.path().join("native/PCSX2");
+        let flatpak = root.path().join("flatpak/net.pcsx2.PCSX2/config/PCSX2");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(flatpak.join("cheats")).unwrap();
+        std::fs::create_dir_all(root.path().join("games")).unwrap();
+        let game = root.path().join("games/game.iso");
+        std::fs::write(&game, b"immutable game image fixture").unwrap();
+        let local_file = root.path().join("downloads/SLUS-20312_A1B2C3D4.pnach");
+        std::fs::create_dir_all(local_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &local_file,
+            "gametitle=Fixture Game\ncomment=Infinite Health\npatch=1,EE,20123456,word,00000064\n",
         )
         .unwrap();
-        assert_eq!(applied.result.journal.status, SharedApplyStatus::Success);
-        (page, applied, destination.profile_cheat_root, root)
-    }
-
-    fn copy_of(
-        result: &archivefs_core::patch_manager::SharedApplyResult,
-    ) -> archivefs_core::patch_manager::SharedApplyResult {
-        archivefs_core::patch_manager::SharedApplyResult {
-            journal: result.journal.clone(),
-            journal_path: result.journal_path.clone(),
-            journal_failure: result.journal_failure.clone(),
-        }
-    }
-
-    fn assert_no_false_install(page: &mut UserCheatImportPageState) -> String {
-        assert!(
-            matches!(page.local_install, LocalInstallStage::Error { .. }),
-            "must be the failure state"
-        );
-        let text = local_panel_text(page);
-        assert!(!text.contains("Installed"), "{text}");
-        assert!(!text.contains("Undo this install"), "{text}");
-        text
-    }
-
-    #[test]
-    fn a_recorded_local_apply_shows_installed_with_undo() {
-        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        assert_writes_isolated();
-        let (mut page, applied, destination_root, root) = real_apply();
-        page.record_local_apply(destination_root, applied.result, applied.transaction_id);
-        let text = local_panel_text(&mut page);
-        assert!(text.contains("Installed"), "{text}");
-        assert!(text.contains("Undo this install"), "{text}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_real_apply_refused_by_the_filesystem_is_not_installed() {
-        use std::os::unix::fs::PermissionsExt;
-        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        assert_writes_isolated();
-        let (ctx, mut page, destination, root) = confirm_page();
-        let folder = destination.profile_cheat_root.join("snes9x");
-        let mode = |mode| std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(&folder, mode(0o555)).unwrap();
-        // Root ignores the mode, so this environment cannot make Apply fail.
-        if std::fs::write(folder.join("probe"), "").is_ok() {
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
-        assert!(page.request_local_install_confirm());
-        page_frame(&ctx, &mut page, Some(destination), Some(true));
-        std::fs::set_permissions(&folder, mode(0o755)).unwrap();
-        let text = assert_no_false_install(&mut page);
-        assert!(
-            text.contains("Apply did not fully succeed: Failed"),
-            "{text}"
-        );
-        assert_eq!(written(&root), 0);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_local_apply_without_a_recorded_success_is_not_installed() {
-        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        assert_writes_isolated();
-        let (mut page, applied, destination_root, root) = real_apply();
-        let journal_failed = SharedApplyFailure {
-            kind: SharedApplyFailureKind::JournalFailed,
-            path: None,
-            detail: "no space left for the journal".into(),
+        let identity = Pcsx2GameIdentity {
+            archive_path: game.clone(),
+            title: "Fixture Game".to_string(),
+            region: Some("NTSC-U".to_string()),
+            serial: Some("SLUS-20312".to_string()),
+            executable_crc: Some("A1B2C3D4".to_string()),
+            state: Pcsx2IdentityState::Verified,
+            evidence: vec!["exact fixture bytes".to_string()],
+            plain_failure_reason: None,
         };
-        let mut cases = Vec::new();
-        for status in [
-            SharedApplyStatus::Failed,
-            SharedApplyStatus::PartialFailure,
-            // The status an Apply interrupted at a checkpoint still carries.
-            SharedApplyStatus::DryRun,
-        ] {
-            let mut result = copy_of(&applied.result);
-            result.journal.status = status;
-            cases.push(result);
-        }
-        // An already-installed file: `Success`, with no record of it.
-        let mut unrecorded = copy_of(&applied.result);
-        unrecorded.journal_path = None;
-        unrecorded.journal_failure = Some(journal_failed.clone());
-        cases.push(unrecorded);
-        let mut no_journal = copy_of(&applied.result);
-        no_journal.journal_path = None;
-        cases.push(no_journal);
-        for result in cases {
-            page.record_local_apply(destination_root.clone(), result, "t".into());
-            assert_no_false_install(&mut page);
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_failed_local_apply_says_what_happened_to_the_file() {
-        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        assert_writes_isolated();
-        let (_page, applied, _destination_root, root) = real_apply();
-        let detail = "destination was replaced but its durable checkpoint failed";
-        // Written, then the journal could not be finished: there is no Undo.
-        let mut unrecorded = copy_of(&applied.result);
-        unrecorded.journal.status = SharedApplyStatus::PartialFailure;
-        unrecorded.journal_path = None;
-        unrecorded.journal_failure = Some(SharedApplyFailure {
-            kind: SharedApplyFailureKind::JournalFailed,
-            path: None,
-            detail: "journal write failed".into(),
-        });
-        let message = local_journey_apply_failure_message(&unrecorded);
-        assert!(message.contains("the cheat file was written"), "{message}");
-        assert!(message.contains("cannot be undone from here"), "{message}");
-        assert!(message.contains("journal write failed"), "{message}");
-        // A `Failed` file that the engine says was still replaced: its detail
-        // reaches the user, and nothing claims the file was left alone.
-        let mut replaced = copy_of(&applied.result);
-        replaced.journal.status = SharedApplyStatus::Failed;
-        replaced.journal.entries[0].outcome = SharedApplyOutcome::WriteFailed;
-        replaced.journal.entries[0]
-            .failures
-            .push(SharedApplyFailure {
-                kind: SharedApplyFailureKind::JournalFailed,
-                path: None,
-                detail: detail.into(),
-            });
-        let message = local_journey_apply_failure_message(&replaced);
-        assert!(message.starts_with("Apply did not fully succeed: Failed"));
-        assert!(message.contains(detail), "{message}");
-        // The starting status never reaches the user as if it were an outcome.
-        let mut interrupted = copy_of(&applied.result);
-        interrupted.journal.status = SharedApplyStatus::DryRun;
-        interrupted.journal.entries[0].outcome = SharedApplyOutcome::WriteFailed;
-        let message = local_journey_apply_failure_message(&interrupted);
-        assert!(!message.contains("DryRun"), "{message}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_undone_local_apply_no_longer_shows_installed() {
-        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        assert_writes_isolated();
-        let (mut page, applied, destination_root, root) = real_apply();
-        page.record_local_apply(destination_root, applied.result, applied.transaction_id);
-        page.start_local_undo();
-        page.confirm_local_undo();
-        assert!(matches!(page.local_install, LocalInstallStage::Done { .. }));
-        let text = local_panel_text(&mut page);
-        assert!(!text.contains("Installed"), "{text}");
-        assert!(!text.contains("Undo this install"), "{text}");
-        assert_eq!(written(&root), 0);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_refused_local_undo_is_not_reported_as_rolled_back() {
-        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        assert_writes_isolated();
-        let (mut page, applied, destination_root, root) = real_apply();
-        page.record_local_apply(destination_root, applied.result, applied.transaction_id);
-        page.start_local_undo();
-        // The user's file changes after the Undo preview: Undo must refuse.
-        let installed = walk_files(&root.join("retroarch/cheats"));
-        std::fs::write(&installed[0], "edited after the preview").unwrap();
-        page.confirm_local_undo();
-        assert_no_false_install(&mut page);
-        assert_eq!(
-            std::fs::read_to_string(&installed[0]).unwrap(),
-            "edited after the preview"
+        let profile_at =
+            |folder: &std::path::Path, id: &str, kind: Pcsx2InstallationType| -> Pcsx2Profile {
+                let mut profile = crate::tests::pcsx2_profile_fixture();
+                profile.profile_id = id.to_string();
+                profile.installation_type = kind;
+                profile.configuration_path = folder.to_path_buf();
+                let cheats = folder.join("cheats");
+                profile.patch_directories = vec![Pcsx2PatchDirectory {
+                    state: if cheats.is_dir() {
+                        Pcsx2PatchDirectoryState::Available
+                    } else {
+                        Pcsx2PatchDirectoryState::Missing
+                    },
+                    path: cheats,
+                    category: Pcsx2PatchCategory::Cheats,
+                    warning: None,
+                    identity: None,
+                }];
+                profile
+            };
+        let picked = profile_at(&native, "pcsx2-native-test", Pcsx2InstallationType::Native);
+        let other = profile_at(
+            &flatpak,
+            "pcsx2-flatpak-test",
+            Pcsx2InstallationType::FlatpakUser,
         );
-        let _ = std::fs::remove_dir_all(&root);
+        let play_uses =
+            |profile: &Pcsx2Profile, launch: LaunchInstallation| -> Pcsx2CheatPlayCopy {
+                let profile = profile.clone();
+                std::sync::Arc::new(move || {
+                    PlayCopy::Exact(
+                        profile.clone(),
+                        SameCopy {
+                            folder: profile.configuration_path.clone(),
+                            program: profile.configuration_path.join("pcsx2-qt"),
+                            launch: launch.clone(),
+                            data: None,
+                        },
+                    )
+                })
+            };
+        let destination = native.join("cheats/SLUS-20312_A1B2C3D4.pnach");
+        let ctx = egui::Context::default();
+        // Previews the picked copy, presses Confirm with Play answering
+        // `find`, and waits for the worker's answer.
+        let confirm_with = |find: Pcsx2CheatPlayCopy| -> UserCheatImportPageState {
+            let mut page = UserCheatImportPageState::default();
+            page.start_local_pcsx2_install(local_file.clone(), &identity, picked.clone());
+            assert!(
+                matches!(
+                    page.local_pcsx2_install,
+                    LocalPcsx2InstallStage::Preview { .. }
+                ),
+                "the picked copy previews"
+            );
+            page.local_pcsx2_current_target =
+                Some((picked.profile_id.clone(), picked.configuration_path.clone()));
+            set_pcsx2_cheat_play_copy_for_test(Some(find));
+            page.confirm_local_pcsx2_apply(&ctx);
+            set_pcsx2_cheat_play_copy_for_test(None);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while matches!(
+                page.local_pcsx2_install,
+                LocalPcsx2InstallStage::Applying { .. }
+            ) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the apply worker never answered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                page.poll_local_pcsx2_apply(&ctx);
+            }
+            page
+        };
+        let refusal = |page: &UserCheatImportPageState| -> String {
+            match &page.local_pcsx2_install {
+                LocalPcsx2InstallStage::Blocked { message, .. } => message.clone(),
+                _ => panic!("nothing may be written while Play uses another copy"),
+            }
+        };
+        let nothing_written = || {
+            assert!(!destination.exists());
+            assert!(
+                !native.join("cheats").exists()
+                    || std::fs::read_dir(native.join("cheats"))
+                        .unwrap()
+                        .next()
+                        .is_none()
+            );
+            assert!(
+                std::fs::read_dir(flatpak.join("cheats"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        };
+
+        // Play uses the Flatpak, not the copy picked here.
+        let elsewhere = confirm_with(play_uses(
+            &other,
+            LaunchInstallation::Flatpak {
+                app_id: "net.pcsx2.PCSX2".into(),
+            },
+        ));
+        let message = refusal(&elsewhere);
+        assert!(
+            message.contains(&flatpak.display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("nothing was changed"), "{message}");
+        nothing_written();
+
+        // Play has no one copy: none chosen, or the saved choices unreadable.
+        for undecided in [
+            PlayCopy::<Pcsx2Profile>::ChooseOne { copies: 2 },
+            PlayCopy::<Pcsx2Profile>::ChoicesUnreadable {
+                kept_copy: root.path().join("choices.toml.unreadable"),
+            },
+        ] {
+            let expected = undecided.sentence("PCSX2").unwrap();
+            let find: Pcsx2CheatPlayCopy = std::sync::Arc::new(move || undecided.clone());
+            let page = confirm_with(find);
+            assert_eq!(refusal(&page), expected);
+            nothing_written();
+        }
+
+        // The picked copy is Play's: the file lands only there.
+        let page = confirm_with(play_uses(&picked, LaunchInstallation::Native));
+        assert!(
+            matches!(
+                page.local_pcsx2_install,
+                LocalPcsx2InstallStage::Applied { .. }
+            ),
+            "the copy Play uses is written"
+        );
+        assert!(destination.is_file());
+        assert!(
+            std::fs::read_to_string(&destination)
+                .unwrap()
+                .contains("patch=1,EE,20123456,word,00000064")
+        );
+        assert!(
+            std::fs::read_dir(flatpak.join("cheats"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(local_file.is_file(), "the source file is never moved");
     }
 }

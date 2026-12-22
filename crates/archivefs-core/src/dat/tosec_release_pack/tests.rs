@@ -653,6 +653,7 @@ fn local_source(id: &str, path: &str) -> DatSourceConfigEntry {
         platform_recognised_batch: None,
         platform_recognised_platform: None,
         platform_set_by: None,
+        platform_automatic_declined: None,
         origin: None,
         added_unix_seconds: None,
         health_state: None,
@@ -669,6 +670,7 @@ fn local_source(id: &str, path: &str) -> DatSourceConfigEntry {
         health_header_name: None,
         health_header_ecosystem: None,
         health_header_observed: None,
+        health_comparable_checksums: None,
         unknown_fields: toml::Table::new(),
     }
 }

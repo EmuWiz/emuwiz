@@ -1,19 +1,16 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use archivefs_core::cheat_finder::{cht_add, native_export, running_guard};
 use archivefs_core::default_database_path;
+use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::{
     DiscoveryEnvironment, ProfileKind, ProfileScope,
 };
-use archivefs_core::emulator_environment::{EncodedPath, HostReadOnlyFilesystem};
 use archivefs_core::patch_manager::{
-    CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME, CHEAT_INSTALL_RUNS_DIRECTORY_NAME, CheatInstallOptions,
-    CheatInstallRunOutcome, CheatInstallRunStatus, RETROARCH_CHEAT_SETUP_SCHEMA_VERSION,
-    RetroArchCheatSetupDiscovery, RetroArchCheatSetupError, RetroArchCheatSetupNextStep,
+    CHEAT_INSTALL_RUNS_DIRECTORY_NAME, RetroArchCheatSetupDiscovery, RetroArchCheatSetupError,
     RetroArchCheatSetupPlan, RetroArchCheatSetupProfile, RetroArchCheatSetupResult,
-    RetroArchCheatSetupStatus, build_retroarch_cheat_setup_plan,
-    discover_retroarch_cheat_setup_profiles, execute_cheat_install_run,
+    build_retroarch_cheat_setup_plan, discover_retroarch_cheat_setup_profiles,
     resolve_retroarch_cheat_setup_profile,
 };
 
@@ -28,8 +25,9 @@ struct SetupCliOptions {
     profile_id: Option<String>,
     dry_run: bool,
     yes: bool,
-    replace_different: bool,
     json: bool,
+    /// The core whose cheat files are added to.
+    core: String,
     database_path: PathBuf,
     configuration_path: Option<PathBuf>,
 }
@@ -132,160 +130,250 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .parent()
         .ok_or("could not determine the EmuWiz data directory")?
         .to_path_buf();
-    let run_id = generate_setup_run_id();
-    let journal_directory = data_directory.join(CHEAT_INSTALL_RUNS_DIRECTORY_NAME);
-    let journal_path = journal_directory.join(format!("{run_id}.json"));
     let plan = match build_retroarch_cheat_setup_plan(
         &filesystem,
         &discovery,
         &selected,
         &options.catalogue_path,
         &options.database_path,
-        &journal_path,
-        options.replace_different,
+        &data_directory.join(CHEAT_INSTALL_RUNS_DIRECTORY_NAME),
+        true,
     ) {
         Ok(plan) => plan,
         Err(error) => return fail(&options, Some(&discovery), error),
     };
 
-    if !options.json {
-        print_preview(&plan, &options);
-    }
+    add_for_core(&options, &discovery, &plan, &data_directory)
+}
 
-    let writes = plan.preview.summary.total_writes_proposed;
+/// The catalogue's cheats go into the file the core reads for each game, beside
+/// the cheats already there, and RetroArch finds them by itself.
+fn add_for_core(
+    options: &SetupCliOptions,
+    discovery: &RetroArchCheatSetupDiscovery,
+    plan: &RetroArchCheatSetupPlan,
+    data_directory: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use archivefs_core::launch::{libretro_probe::CurrentExecutableLauncher, platform_map};
+    let core = options.core.as_str();
+    let no_core = || {
+        format!(
+            "this RetroArch has no core \"{core}\"; give the name of its file without \
+             _libretro.so, for example genesis_plus_gx"
+        )
+    };
+    let id = &plan.selected_profile.profile_id;
+    let file = discovery.core_file(id, core).ok_or_else(no_core)?;
+    let info = (discovery.environment.profiles.iter())
+        .flat_map(|profile| &profile.cores)
+        .find(|found| Path::new(&found.full_path.display) == file)
+        .map(|found| &found.info)
+        .ok_or_else(no_core)?;
+    let name = native_export::core_own_name(&file, &CurrentExecutableLauncher)?;
+    let database = archivefs_core::Database::open_read_only(&options.database_path)?;
+    let games: std::collections::HashMap<i64, PathBuf> = (database.load_archives()?.into_iter())
+        .filter(|game| {
+            game.platform.as_deref().is_some_and(|platform| {
+                platform_map::retroarch_platform_matches(
+                    info,
+                    archivefs_core::patch_manager::canonical_cheat_platform(platform)
+                        .unwrap_or(platform),
+                )
+            })
+        })
+        .map(|game| (game.id, game.absolute_path))
+        .collect();
+    let run = |write: Option<cht_add::Write>| {
+        cht_add::add_for_core(
+            &plan.installer_entries,
+            &|game| games.get(&game).cloned(),
+            &plan.destination_root,
+            &name,
+            write,
+        )
+    };
+    let mut files = run(None);
+    let writes = files.iter().filter(|file| !file.added.is_empty()).count();
+    if !options.json {
+        if let Some(source) = &options.source_result {
+            println!(
+                "Cheats from {} ({}), archive SHA-256 {}",
+                source.source.display_name,
+                source.source.download_url,
+                source.manifest.archive_sha256
+            );
+            for warning in &source.warnings {
+                println!("  warning: {warning}");
+            }
+        }
+        for warning in &plan.warnings {
+            println!("Warning: {} ({})", warning.detail, warning.code);
+        }
+        println!(
+            "RetroArch folder for the {name} core: {}",
+            plan.destination_root.join(&name).display()
+        );
+        print!("{}", format_additions(&files));
+        println!("\nGames that would get new cheats: {writes}. Cheats already there are kept.");
+    }
     let apply = if writes == 0 || options.dry_run || (options.json && !options.yes) {
         false
-    } else if options.yes {
-        true
     } else {
-        println!("Confirmation\n  Apply these changes? Type 'yes' to continue.");
-        let stdin = io::stdin();
-        let mut locked = stdin.lock();
-        confirm_from_reader(&mut locked)?
+        options.yes || confirm_from_reader(&mut io::stdin().lock())?
     };
-
-    if !apply {
-        let status = if writes > 0 && !options.dry_run && !options.json && !options.yes {
-            RetroArchCheatSetupStatus::Cancelled
-        } else {
-            RetroArchCheatSetupStatus::Preview
-        };
-        let result = result_from_plan(&options, &discovery, &plan, status, None, None, Vec::new());
-        if options.json {
-            println!("{}", serde_json::to_string_pretty(&result)?);
-        } else if status == RetroArchCheatSetupStatus::Cancelled {
-            println!("\nSetup cancelled. No changes were made.");
-        } else if options.dry_run {
-            println!("\nDry run complete. No changes were made.");
-            if writes == 0 {
-                print_zero_write_cause(&plan);
-            }
-        } else if writes == 0 {
-            print_zero_write_explanation(&plan);
-        }
-        return Ok(());
+    if apply {
+        files = run(Some((data_directory, &running_guard::retroarch_idle)));
     }
-
-    let installer_options = CheatInstallOptions {
-        destination_root: plan.destination_root.clone(),
-        allow_replace_different: options.replace_different,
-        dry_run: false,
-        confirmed: true,
-        journal_directory,
-        backup_directory: data_directory.join(CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME),
-        run_id,
-        started_at_unix_seconds: unix_seconds_now(),
-        catalogue_source: options
-            .source_id
-            .clone()
-            .unwrap_or_else(|| "local-catalogue".to_string()),
-        destination_folder: None,
-    };
-    let outcome = execute_cheat_install_run(&plan.installer_entries, &installer_options);
-    let failed = matches!(
-        outcome.run.status,
-        CheatInstallRunStatus::Failed | CheatInstallRunStatus::PartialFailure
-    ) || outcome.journal_error.is_some()
-        || outcome.run.summary.writes_succeeded < writes;
-    let mut errors = Vec::new();
-    if let Some(error) = &outcome.journal_error {
-        errors.push(RetroArchCheatSetupError::new(
-            "journal_write_failed",
-            error.clone(),
-        ));
-    }
-    if failed && errors.is_empty() {
-        errors.push(RetroArchCheatSetupError::new(
-            "installation_refused_or_failed",
-            "one or more previewed writes were refused by installer revalidation or did not complete successfully",
-        ));
-    }
-    let status = if failed {
-        RetroArchCheatSetupStatus::Failed
-    } else {
-        RetroArchCheatSetupStatus::Applied
-    };
-    let next_steps = if failed {
-        vec![step(
-            1,
-            "review_failed_installation",
-            "Review the structured installer entries and journal before retrying; refused writes were left unapplied.",
-            outcome.journal_path.as_deref().map(|journal| {
-                vec![
-                    "emuwiz-cli".into(),
-                    "retroarch-cheat-inspect".into(),
-                    journal.display().to_string(),
-                ]
-            }),
-        )]
-    } else {
-        outcome
-            .journal_path
-            .as_deref()
-            .map(|journal| next_steps(journal, &plan.destination_root))
-            .unwrap_or_default()
-    };
-    let result = result_from_plan(
-        &options,
-        &discovery,
-        &plan,
-        status,
-        Some(&outcome),
-        outcome.journal_path.as_deref(),
-        errors,
-    );
-    let mut result = result;
-    result.next_steps = next_steps;
+    let refused = apply && files.iter().any(|file| file.refused.is_some());
     if options.json {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        let status = match (apply, refused) {
+            (false, _) => "preview",
+            (true, false) => "applied",
+            (true, true) => "failed",
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": SETUP_RESULT_SCHEMA_VERSION,
+                "status": status,
+                "core": core,
+                "core_folder": name,
+                "warnings": plan.warnings,
+                "files": files,
+            }))?
+        );
+    } else if apply {
+        println!("\nResult");
+        print!("{}", format_additions(&files));
+        println!(
+            "\nPlay the game with the {name} core. If a cheat does not start by itself, press F1, \
+             choose Quick Menu, then Cheats, switch it on and choose Apply Changes."
+        );
     } else {
-        print_install_result(&outcome);
-        if failed {
-            println!(
-                "  setup outcome: failed - at least one previewed write was safely refused or did not complete"
-            );
-        }
-        if !failed {
-            print_post_install(outcome.journal_path.as_deref(), &plan.destination_root);
-        }
+        println!("\nNo changes were made.");
     }
-    if failed {
-        return Err("retroarch-cheat-setup: installation did not complete safely".into());
+    if refused {
+        return Err("retroarch-cheat-setup: some cheat files were left as they were".into());
     }
     Ok(())
+}
+
+/// Lists the cheats earlier versions replaced or put in a folder RetroArch does
+/// not read; `--yes` adds them to the file it reads, beside what is there.
+pub fn recover(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    use archivefs_core::launch::libretro_probe::CurrentExecutableLauncher;
+    let json = extract_flag(&mut args, "--json");
+    let yes = extract_flag(&mut args, "--yes");
+    if !args.is_empty() {
+        return Err("retroarch-cheat-recover accepts only --yes and --json".into());
+    }
+    let data_directory = default_database_path()?
+        .parent()
+        .ok_or("could not determine the EmuWiz data directory")?
+        .to_path_buf();
+    let discovery = discover_retroarch_cheat_setup_profiles(
+        &HostReadOnlyFilesystem,
+        &DiscoveryEnvironment::from_process_environment(),
+        None,
+    )?;
+    let own_folder = |root: &Path, folder: &str| {
+        let core = (discovery.profiles.iter())
+            .filter(|profile| {
+                (profile.cheat_destination_root.as_ref())
+                    .is_some_and(|now| !now.lossy && Path::new(&now.display) == root)
+            })
+            .find_map(|profile| discovery.core_file(&profile.profile_id, folder))?;
+        native_export::core_own_name(&core, &CurrentExecutableLauncher).ok()
+    };
+    let (lost, notes) = cht_add::lost_cheats(&data_directory, &own_folder);
+    let mut shown = Vec::new();
+    let mut refused = false;
+    for one in &lost {
+        let names: Vec<String> = one.cheats.iter().map(cht_add::named).collect();
+        let now: Vec<String> = one.now.iter().map(cht_add::named).collect();
+        let done =
+            yes.then(|| cht_add::bring_back(one, &data_directory, &running_guard::retroarch_idle));
+        refused |= matches!(done, Some(Err(_)));
+        if !json {
+            println!("{}", one.place.path().display());
+            println!(
+                "  {}: {}",
+                if one.misplaced {
+                    "in a folder RetroArch does not read"
+                } else {
+                    "replaced by an earlier EmuWiz"
+                },
+                names.join(", ")
+            );
+            println!("  kept in: {}", one.backup.display());
+            println!("  in the file now, all kept: {}", or_none(&now));
+            match &done {
+                Some(Ok((_, run))) => println!("  added; undo: in EmuWiz's History, run {run}"),
+                Some(Err(why)) => println!("  not added: {why}"),
+                None => {}
+            }
+        }
+        shown.push(serde_json::json!({
+            "file": one.place.path().display().to_string(),
+            "kept_in": one.backup.display().to_string(),
+            "misplaced": one.misplaced,
+            "cheats": names,
+            "in_the_file_now": now,
+            "run_id": done.as_ref().and_then(|done| Some(&done.as_ref().ok()?.1)),
+            "refused": done.as_ref().and_then(|done| done.as_ref().err()),
+        }));
+    }
+    if json {
+        let all = serde_json::json!({"applied": yes, "files": shown, "notes": notes});
+        println!("{}", serde_json::to_string_pretty(&all)?);
+    } else {
+        notes.iter().for_each(|note| println!("{note}"));
+        if lost.is_empty() {
+            println!("There are no cheats to bring back.");
+        } else if !yes {
+            println!("Nothing was changed. Run it again with --yes to add them.");
+        }
+    }
+    if refused {
+        return Err("retroarch-cheat-recover: some cheats were not added".into());
+    }
+    Ok(())
+}
+
+/// 2: `core_folder` and one entry per cheat file, instead of the installer's run.
+const SETUP_RESULT_SCHEMA_VERSION: u32 = 2;
+
+/// Said by `retroarch-cheat-install`, which knows no core.
+pub const SYSTEM_FOLDER_NOTE: &str = "this command puts new files in a folder named after the \
+     game's system. RetroArch does not look there by itself: load them in RetroArch under Quick \
+     Menu, Cheats, Load Cheat File. For cheats RetroArch finds by itself, use \
+     retroarch-cheat-setup with --core.";
+
+fn or_none(names: &[String]) -> String {
+    if names.is_empty() {
+        return "none".into();
+    }
+    names.join(", ")
 }
 
 fn parse_options(mut args: Vec<String>) -> Result<SetupCliOptions, Box<dyn std::error::Error>> {
     let json = extract_flag(&mut args, "--json");
     let dry_run = extract_flag(&mut args, "--dry-run");
     let yes = extract_flag(&mut args, "--yes");
-    let replace_different = extract_flag(&mut args, "--replace-different");
+    // Accepted from older scripts: adding to a file is now what always happens.
+    if extract_flag(&mut args, "--replace-different") {
+        eprintln!(
+            "--replace-different is no longer needed: cheats are always added beside the ones \
+             already there."
+        );
+    }
     let profile_id = extract_value(&mut args, "--profile")?;
     let database_path = extract_value(&mut args, "--database")?
         .map(PathBuf::from)
         .map(Ok)
         .unwrap_or_else(default_database_path)?;
     let configuration_path = extract_value(&mut args, "--config")?.map(PathBuf::from);
+    let core = extract_value(&mut args, "--core")?;
     let source_id = extract_value(&mut args, "--source")?;
     let force_refresh = extract_flag(&mut args, "--force-refresh");
     let offline = extract_flag(&mut args, "--offline");
@@ -311,6 +399,11 @@ fn parse_options(mut args: Vec<String>) -> Result<SetupCliOptions, Box<dyn std::
     if source_id.is_some() && !args.is_empty() {
         return Err("a local catalogue path cannot be combined with --source".into());
     }
+    let core = core.ok_or(
+        "retroarch-cheat-setup requires --core <core>, the core you play these games with, for \
+         example --core genesis_plus_gx. RetroArch only finds a cheat file by itself in the folder \
+         of the core that runs the game. Nothing was changed.",
+    )?;
     let catalogue_path = args.first().map(PathBuf::from).unwrap_or_default();
     let source_options = source_id.as_ref().map(|_| SourceOptions {
         json,
@@ -328,8 +421,8 @@ fn parse_options(mut args: Vec<String>) -> Result<SetupCliOptions, Box<dyn std::
         profile_id,
         dry_run,
         yes,
-        replace_different,
         json,
+        core,
         database_path,
         configuration_path,
     })
@@ -470,346 +563,31 @@ fn confirm_from_reader<R: BufRead>(reader: &mut R) -> io::Result<bool> {
     Ok(input.trim().eq_ignore_ascii_case("yes"))
 }
 
-fn print_preview(plan: &RetroArchCheatSetupPlan, options: &SetupCliOptions) {
-    let profile = &plan.selected_profile;
-    let summary = &plan.preview.summary;
-    println!(
-        "RetroArch profile\n  selected: {}\n  installation type: {} ({})\n  configuration: {}\n  cheat destination: {}\n",
-        profile.profile_id,
-        profile_kind(profile.installation_type),
-        profile_scope(profile.scope),
-        profile.configuration_path.display,
-        plan.destination_root.display()
-    );
-    if let Some(source) = &options.source_result {
-        println!(
-            "Trusted source provenance\n  source: {} ({})\n  URL: {}\n  fetched: {}\n  archive SHA-256: {}\n  validation complete: {}\n  retrieval: {:?} (cache: {}, stale: {})\n  immutable snapshot: {}\n",
-            source.source.display_name,
-            source.source.source_id,
-            source.source.download_url,
-            source.manifest.fetched_at_unix_seconds,
-            source.manifest.archive_sha256,
-            source.manifest.validation_complete,
-            source.status,
-            source.from_cache,
-            source.stale,
-            source.immutable_snapshot_path.display,
-        );
-        for warning in &source.warnings {
-            println!("  retrieval warning: {warning}");
+/// What happened to the cheat files that were there already.
+pub(crate) fn format_additions(added: &[cht_add::FileAddition]) -> String {
+    let mut text = String::new();
+    for file in added {
+        text.push_str(&format!("\n{}\n", file.destination.display()));
+        if let Some(why) = &file.refused {
+            text.push_str(&format!("  not changed: {why}\n"));
+            continue;
+        }
+        text.push_str(&format!(
+            "  added: {} | already there: {} | kept: {}\n",
+            file.added.len(),
+            file.already_there.len(),
+            file.kept
+        ));
+        for name in &file.name_taken {
+            text.push_str(&format!(
+                "  left out: \"{name}\" (your file has a different cheat of that name)\n"
+            ));
+        }
+        if let Some(run) = &file.run_id {
+            text.push_str(&format!("  undo: in EmuWiz's History, run {run}\n"));
         }
     }
-    println!(
-        "Cheat catalogue\n  path: {}\n  EmuWiz database: {}\n  game records examined: {}\n  cheat records discovered: {}\n",
-        options.catalogue_path.display(),
-        options.database_path.display(),
-        summary.archivefs_game_records_examined,
-        summary.cheat_records_discovered
-    );
-    println!(
-        "Match summary\n  exact/strong matches: {}/{}\n  weak/ambiguous matches (not installable): {}/{}\n  new installations: {}\n  already installed: {}\n  different existing files: {}\n  conflicts: {}\n  malformed or skipped: {}\n  writes proposed: {}\n  backups proposed: {}\n  journal: {}\n",
-        summary.exact_matches,
-        summary.strong_matches,
-        summary.weak_matches,
-        summary.ambiguous_matches,
-        summary.eligible_new_installations,
-        summary.already_installed,
-        summary.different_existing_files,
-        summary.conflicts,
-        summary.malformed_or_skipped_entries,
-        summary.total_writes_proposed,
-        summary.total_backups_proposed,
-        plan.preview.journal_path.display
-    );
-    println!("Planned changes");
-    if plan.preview.planned_entries.is_empty() {
-        println!("  No catalogue cheat records were found.");
-    }
-    let visible_entries = plan
-        .preview
-        .planned_entries
-        .iter()
-        .filter(|entry| {
-            entry.planned_action
-                != archivefs_core::patch_manager::RetroArchCheatSetupPlannedAction::Skipped
-        })
-        .collect::<Vec<_>>();
-    for entry in &visible_entries {
-        println!(
-            "  {} [{}]\n    source: {}\n    destination: {}\n    action: {}\n    confidence/reason: {:?} / {}",
-            entry.display_title,
-            entry.platform.as_deref().unwrap_or("unknown platform"),
-            entry.source_cheat_path.display,
-            entry
-                .destination_cheat_path
-                .as_ref()
-                .map(|path| path.display.as_str())
-                .unwrap_or("not resolved"),
-            planned_action_label(entry.planned_action),
-            entry.match_confidence,
-            entry.reason
-        );
-    }
-    let omitted = plan
-        .preview
-        .planned_entries
-        .len()
-        .saturating_sub(visible_entries.len());
-    if omitted > 0 {
-        println!(
-            "  {omitted} non-actionable catalogue entries omitted; summary counts still include them."
-        );
-    }
-    if !plan.warnings.is_empty() {
-        println!("\nWarnings");
-        for warning in &plan.warnings {
-            println!("  {} ({})", warning.detail, warning.code);
-        }
-    }
-}
-
-fn print_zero_write_explanation(plan: &RetroArchCheatSetupPlan) {
-    println!(
-        "\nPreview complete. No changes were needed or eligible, so confirmation was not requested."
-    );
-    print_zero_write_cause(plan);
-}
-
-fn print_zero_write_cause(plan: &RetroArchCheatSetupPlan) {
-    let summary = &plan.preview.summary;
-    if summary.cheat_records_discovered == 0 {
-        println!("  Cause: the supported catalogue contained no cheat records.");
-    } else if summary.exact_matches + summary.strong_matches == 0 {
-        println!(
-            "  Cause: no exact or strong catalogue-to-game matches were available; weak and ambiguous matches remain non-actionable."
-        );
-    } else if summary.already_installed > 0
-        && summary.already_installed == summary.cheat_records_discovered
-    {
-        println!("  Cause: every matched cheat file is already installed with identical content.");
-    } else if summary.replacement_blocked > 0 {
-        println!(
-            "  Cause: different existing files were protected because --replace-different was not supplied."
-        );
-    } else if summary.conflicts > 0 {
-        println!("  Cause: destination conflicts or unsafe paths prevented installation.");
-    } else {
-        println!(
-            "  Cause: entries were skipped because of matching, platform, parsing, or eligibility rules."
-        );
-    }
-}
-
-fn print_install_result(outcome: &CheatInstallRunOutcome) {
-    println!(
-        "\nInstallation result\n  status: {}\n  installed new: {}\n  replaced: {}\n  already installed: {}\n  skipped: {}\n  failed: {}",
-        install_status_label(outcome.run.status),
-        outcome.run.summary.installed_new,
-        outcome.run.summary.replaced,
-        outcome.run.summary.already_installed,
-        outcome.run.summary.skipped,
-        outcome.run.summary.failed
-    );
-    if let Some(path) = &outcome.journal_path {
-        println!("  install journal: {}", path.display());
-    }
-    if let Some(error) = &outcome.journal_error {
-        if outcome.run.summary.writes_attempted == 0 {
-            println!(
-                "  nothing was written: the install record (journal) could not be created, so no cheat file was touched"
-            );
-        }
-        println!("  install record error: {error}");
-    }
-}
-
-fn print_post_install(journal_path: Option<&Path>, destination_root: &Path) {
-    println!("\nWhat to do in RetroArch");
-    println!("  1. Start the matching game in RetroArch.");
-    println!("  2. Open Quick Menu, then Cheats.");
-    println!("  3. Use Load Cheat File (or the equivalent loading action).");
-    println!("  4. Select the matching cheat file if it was not loaded automatically.");
-    println!("  5. Enable the individual cheat entries you want, then use Apply Changes.");
-    println!(
-        "  6. Optionally use RetroArch's supported auto-apply or game-specific save settings."
-    );
-    println!(
-        "  Installing a file does not enable cheats automatically. Game identity, region, revision, emulator core, and cheat format can affect compatibility."
-    );
-    if let Some(journal_path) = journal_path {
-        println!("\nUndo and history");
-        println!("  journal: {}", journal_path.display());
-        println!("  emuwiz-cli retroarch-cheat-history");
-        println!(
-            "  emuwiz-cli retroarch-cheat-inspect '{}'",
-            journal_path.display()
-        );
-        println!(
-            "  emuwiz-cli retroarch-cheat-rollback '{}' --cheat-destination-root '{}' --dry-run",
-            journal_path.display(),
-            destination_root.display()
-        );
-    }
-}
-
-fn result_from_plan(
-    options: &SetupCliOptions,
-    discovery: &RetroArchCheatSetupDiscovery,
-    plan: &RetroArchCheatSetupPlan,
-    status: RetroArchCheatSetupStatus,
-    install: Option<&CheatInstallRunOutcome>,
-    journal_path: Option<&Path>,
-    errors: Vec<RetroArchCheatSetupError>,
-) -> RetroArchCheatSetupResult {
-    let next_steps = match status {
-        RetroArchCheatSetupStatus::Preview if plan.preview.summary.total_writes_proposed == 0 => {
-            vec![step(
-                1,
-                "no_change",
-                "The preview found no eligible writes; no confirmation or installation is needed.",
-                None,
-            )]
-        }
-        RetroArchCheatSetupStatus::Preview => vec![step(
-            1,
-            "apply_preview",
-            "Review the planned entries, then rerun with --yes to approve installation.",
-            Some(preview_apply_command(options, plan)),
-        )],
-        RetroArchCheatSetupStatus::Cancelled => vec![step(
-            1,
-            "no_change",
-            "The setup was cancelled and made no changes.",
-            None,
-        )],
-        RetroArchCheatSetupStatus::Applied | RetroArchCheatSetupStatus::Failed => Vec::new(),
-    };
-    RetroArchCheatSetupResult {
-        schema_version: RETROARCH_CHEAT_SETUP_SCHEMA_VERSION,
-        status,
-        selected_profile: Some(plan.selected_profile.clone()),
-        discovered_profiles: discovery.profiles.clone(),
-        configuration_path: Some(plan.selected_profile.configuration_path.clone()),
-        cheat_destination_root: Some(EncodedPath::from_path(&plan.destination_root)),
-        catalogue_path: EncodedPath::from_path(&options.catalogue_path),
-        retrieved_source: options
-            .source_result
-            .as_ref()
-            .map(archivefs_core::patch_manager::CheatSourceSetupContext::from),
-        database_path: EncodedPath::from_path(&options.database_path),
-        preview: Some(plan.preview.clone()),
-        planned_entries: plan.preview.planned_entries.clone(),
-        install_result: install.map(|outcome| outcome.run.clone()),
-        journal_path: journal_path.map(archivefs_core::patch_manager::CheatInstallPath::from_path),
-        warnings: plan.warnings.clone(),
-        errors,
-        next_steps,
-    }
-}
-
-fn preview_apply_command(options: &SetupCliOptions, plan: &RetroArchCheatSetupPlan) -> Vec<String> {
-    let mut command = vec!["emuwiz-cli".into(), "retroarch-cheat-setup".into()];
-    if let Some(source_id) = &options.source_id {
-        command.push("--source".into());
-        command.push(source_id.clone());
-        if let Some(source_options) = &options.source_options {
-            if source_options.offline {
-                command.push("--offline".into());
-            }
-            command.push("--cache-root".into());
-            command.push(source_options.cache_root.display().to_string());
-        }
-    } else {
-        command.push(options.catalogue_path.display().to_string());
-    }
-    command.extend([
-        "--profile".into(),
-        plan.selected_profile.profile_id.clone(),
-        "--database".into(),
-        options.database_path.display().to_string(),
-    ]);
-    if let Some(configuration_path) = &options.configuration_path {
-        command.push("--config".into());
-        command.push(configuration_path.display().to_string());
-    }
-    if options.replace_different {
-        command.push("--replace-different".into());
-    }
-    command.push("--yes".into());
-    command
-}
-
-fn next_steps(journal_path: &Path, destination_root: &Path) -> Vec<RetroArchCheatSetupNextStep> {
-    vec![
-        step(
-            1,
-            "start_game",
-            "Start the matching game in RetroArch.",
-            None,
-        ),
-        step(2, "open_quick_menu", "Open Quick Menu, then Cheats.", None),
-        step(
-            3,
-            "load_cheat_file",
-            "Use Load Cheat File and select the matching file if necessary.",
-            None,
-        ),
-        step(
-            4,
-            "enable_entries",
-            "Enable only the wanted cheat entries.",
-            None,
-        ),
-        step(
-            5,
-            "apply_changes",
-            "Use Apply Changes; installation alone does not enable cheats.",
-            None,
-        ),
-        step(
-            6,
-            "view_history",
-            "Review EmuWiz cheat installation history.",
-            Some(vec!["emuwiz-cli".into(), "retroarch-cheat-history".into()]),
-        ),
-        step(
-            7,
-            "inspect_journal",
-            "Inspect the installed destinations before rollback.",
-            Some(vec![
-                "emuwiz-cli".into(),
-                "retroarch-cheat-inspect".into(),
-                journal_path.display().to_string(),
-            ]),
-        ),
-        step(
-            8,
-            "preview_rollback",
-            "Preview a safe rollback with the selected cheat root.",
-            Some(vec![
-                "emuwiz-cli".into(),
-                "retroarch-cheat-rollback".into(),
-                journal_path.display().to_string(),
-                "--cheat-destination-root".into(),
-                destination_root.display().to_string(),
-                "--dry-run".into(),
-            ]),
-        ),
-    ]
-}
-
-fn step(
-    order: u32,
-    action: &str,
-    detail: &str,
-    command: Option<Vec<String>>,
-) -> RetroArchCheatSetupNextStep {
-    RetroArchCheatSetupNextStep {
-        order,
-        action: action.to_string(),
-        detail: detail.to_string(),
-        command,
-    }
+    text
 }
 
 fn profile_kind(kind: ProfileKind) -> &'static str {
@@ -827,46 +605,10 @@ fn profile_scope(scope: ProfileScope) -> &'static str {
     }
 }
 
-fn planned_action_label(
-    action: archivefs_core::patch_manager::RetroArchCheatSetupPlannedAction,
-) -> &'static str {
-    use archivefs_core::patch_manager::RetroArchCheatSetupPlannedAction;
-    match action {
-        RetroArchCheatSetupPlannedAction::InstallNew => "install_new",
-        RetroArchCheatSetupPlannedAction::AlreadyInstalled => "already_installed",
-        RetroArchCheatSetupPlannedAction::ReplaceDifferent => "replace_different",
-        RetroArchCheatSetupPlannedAction::Skipped => "skipped",
-    }
-}
-
-fn install_status_label(status: CheatInstallRunStatus) -> &'static str {
-    match status {
-        CheatInstallRunStatus::Success => "success",
-        CheatInstallRunStatus::PartialFailure => "partial failure",
-        CheatInstallRunStatus::Failed => "failed",
-        CheatInstallRunStatus::DryRun => "dry run",
-        CheatInstallRunStatus::InProgress => "interrupted (not finished)",
-    }
-}
-
-fn generate_setup_run_id() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    format!("cheat-setup-{nanos:x}-{}", std::process::id())
-}
-
-fn unix_seconds_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archivefs_core::emulator_environment::EncodedPath;
     use archivefs_core::emulator_environment::retroarch::Diagnostic;
     use archivefs_core::patch_manager::RetroArchCheatSetupProfileState;
     use std::io::Cursor;
@@ -889,35 +631,6 @@ mod tests {
             }),
             blockers: Vec::new(),
             diagnostics: Vec::<Diagnostic>::new(),
-        }
-    }
-
-    #[test]
-    fn next_step_commands_use_the_emuwiz_binary_name() {
-        let journal_path =
-            Path::new("/home/user/.local/share/emuwiz/retroarch-cheat-journals/x.json");
-        let destination_root = Path::new("/home/user/.config/retroarch/cheats");
-        let steps = next_steps(journal_path, destination_root);
-
-        let commands: Vec<&Vec<String>> = steps
-            .iter()
-            .filter_map(|step| step.command.as_ref())
-            .collect();
-        assert_eq!(
-            commands.len(),
-            3,
-            "history, inspect and rollback steps must each carry a command"
-        );
-        for command in &commands {
-            assert_eq!(
-                command.first().map(String::as_str),
-                Some("emuwiz-cli"),
-                "{command:?}"
-            );
-            assert!(
-                !command.iter().any(|arg| arg == "archivefs"),
-                "no next-step command hint may name the legacy bare \"archivefs\" token: {command:?}"
-            );
         }
     }
 
@@ -949,6 +662,8 @@ mod tests {
     fn parser_supports_setup_options_without_destination_flags() {
         let options = parse_options(vec![
             "/catalogue".into(),
+            "--core".into(),
+            "snes9x".into(),
             "--dry-run".into(),
             "--profile".into(),
             "native-user-id".into(),
@@ -971,6 +686,8 @@ mod tests {
         let source = parse_options(vec![
             "--source".into(),
             "libretro-buildbot-cheats".into(),
+            "--core".into(),
+            "snes9x".into(),
             "--offline".into(),
             "--cache-root".into(),
             "/cache".into(),
@@ -985,5 +702,7 @@ mod tests {
         assert!(parse_options(vec!["/catalogue".into(), "--source".into(), "id".into()]).is_err());
         assert!(parse_options(vec!["/catalogue".into(), "--offline".into()]).is_err());
         assert!(parse_options(vec![]).is_err());
+        let no_core = parse_options(vec!["/catalogue".into(), "--yes".into()]).unwrap_err();
+        assert!(no_core.to_string().contains("requires --core"));
     }
 }

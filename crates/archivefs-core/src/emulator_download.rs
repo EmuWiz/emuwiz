@@ -109,14 +109,17 @@ pub const EMULATOR_DOWNLOAD_CATALOGUE: &[EmulatorDownloadSpec] = &[
         id: "duckstation",
         display_name: "DuckStation",
         profile_name: "DuckStation",
-        distribution: EmulatorDistribution::GithubAppImage,
+        // Link only: its licence does not clearly allow automatic fetching
+        // and its developer objects to third-party packaging, so EmuWiz
+        // offers the official page and never downloads it. A copy the person
+        // (or an earlier EmuWiz) already installed is still found, launched
+        // and rolled back; only fetching stops.
+        distribution: EmulatorDistribution::Manual,
         official_project: "DuckStation",
         project_url: "https://github.com/stenzek/duckstation",
-        github_api_url: Some(
-            "https://api.github.com/repos/stenzek/duckstation/releases/tags/latest",
-        ),
+        github_api_url: None,
         flatpak_id: None,
-        asset_prefix: Some("DuckStation-"),
+        asset_prefix: None,
         installed_binary: "duckstation.AppImage",
     },
     EmulatorDownloadSpec {
@@ -240,6 +243,27 @@ pub const EMULATOR_DOWNLOAD_CATALOGUE: &[EmulatorDownloadSpec] = &[
         installed_binary: "shadps4",
     },
 ];
+
+/// Emulators EmuWiz never downloads: it shows the official page instead.
+/// Existing copies are still found, launched and rolled back.
+pub const LINK_ONLY_EMULATORS: [&str; 1] = ["duckstation"];
+
+/// Whether `id` (a catalogue id or a label, any case) is link-only.
+#[must_use]
+pub fn is_link_only(id: &str) -> bool {
+    LINK_ONLY_EMULATORS
+        .iter()
+        .any(|link_only| link_only.eq_ignore_ascii_case(id))
+}
+
+/// The official page of a link-only emulator.
+#[must_use]
+pub fn official_page(id: &str) -> Option<&'static str> {
+    is_link_only(id)
+        .then(|| emulator_download_spec(&id.to_ascii_lowercase()))
+        .flatten()
+        .map(|spec| spec.project_url)
+}
 
 pub fn emulator_download_spec(id: &str) -> Option<&'static EmulatorDownloadSpec> {
     EMULATOR_DOWNLOAD_CATALOGUE
@@ -757,7 +781,8 @@ pub fn download_and_install_resolved(
     transport: &dyn EmulatorDownloadTransport,
     options: &EmulatorDownloadOptions,
 ) -> Result<EmulatorDownloadReceipt, DownloadError> {
-    if plan.distribution != EmulatorDistribution::GithubAppImage {
+    if plan.distribution != EmulatorDistribution::GithubAppImage || is_link_only(&plan.emulator_id)
+    {
         return Err(DownloadError::Unsupported(
             "this plan is not an automated AppImage install".into(),
         ));
@@ -1260,6 +1285,82 @@ fn create_download_temporary(directory: &Path, binary: &str) -> Result<PathBuf, 
     ))
 }
 
+/// Finishes an install that was cut short between its two renames.
+///
+/// `install_validated_file` renames the verified program into place and then
+/// renames its provenance (`install.json`). A crash between the two leaves the
+/// new program with no current `install.json`, which a later install would
+/// treat as somebody else's program and refuse to touch (and "Clear this
+/// note" in bulk setup must never be able to cause that). The provenance is
+/// written and synced *before* the first rename, so it is still there under
+/// its temporary name. It is adopted only when the program on disk really has
+/// the SHA-256 it records; otherwise nothing is changed. Leftovers that do not
+/// match are removed only if they are EmuWiz's own temporary names.
+fn adopt_interrupted_install(directory: &Path, spec: &EmulatorDownloadSpec) -> bool {
+    let prefix = format!(".install-{}.json-", spec.id);
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    let leftovers: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        // A leftover whose process (any EmuWiz, including this one) is still
+        // running belongs to an install in progress: not ours to touch.
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            !name[prefix.len()..]
+                .parse::<u32>()
+                .is_ok_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+        })
+        .map(|e| e.path())
+        .collect();
+    if leftovers.is_empty() {
+        return false;
+    }
+    let destination = directory.join(spec.installed_binary);
+    let on_disk = fs::symlink_metadata(&destination)
+        .ok()
+        .filter(|m| m.is_file() && !m.file_type().is_symlink())
+        .and_then(|_| {
+            let mut file = fs::File::open(&destination).ok()?;
+            let mut hash = Sha256::new();
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let read = file.read(&mut chunk).ok()?;
+                if read == 0 {
+                    break;
+                }
+                hash.update(&chunk[..read]);
+            }
+            Some(
+                hash.finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            )
+        });
+    let mut adopted = false;
+    for leftover in leftovers {
+        let matches = on_disk.as_ref().is_some_and(|digest| {
+            fs::read(&leftover)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<InstallProvenance>(&b).ok())
+                .is_some_and(|p| {
+                    p.emulator == spec.id
+                        && p.installed_path == spec.installed_binary
+                        && &p.sha256 == digest
+                })
+        });
+        if matches && !adopted {
+            adopted = fs::rename(&leftover, directory.join("install.json")).is_ok();
+        } else {
+            let _ = fs::remove_file(&leftover);
+        }
+    }
+    adopted
+}
+
 fn install_validated_file(
     directory: &Path,
     spec: &EmulatorDownloadSpec,
@@ -1269,6 +1370,9 @@ fn install_validated_file(
     upstream_digest: Option<&str>,
 ) -> Result<PathBuf, DownloadError> {
     let destination = directory.join(spec.installed_binary);
+    // A crash between the two renames below leaves the new program in place
+    // and its provenance beside it, not yet renamed: finish that first.
+    adopt_interrupted_install(directory, spec);
     match fs::symlink_metadata(&destination) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             return Err(DownloadError::Unsupported(
@@ -1356,6 +1460,7 @@ pub fn install_appimage_at(
         });
     }
     let directory = prepare_install_directory(root, spec)?;
+    adopt_interrupted_install(&directory, spec);
     let destination = directory.join(spec.installed_binary);
     if let Ok(metadata) = fs::symlink_metadata(&destination) {
         if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -1435,7 +1540,9 @@ fn is_emuwiz_managed(directory: &Path) -> bool {
 /// A managed install being present does **not** by itself mean the emulator
 /// is launch-ready - that remains the readiness layer's decision.
 pub fn managed_appimage_install(root: &Path, spec: &EmulatorDownloadSpec) -> Option<PathBuf> {
-    if spec.distribution != EmulatorDistribution::GithubAppImage {
+    // A link-only emulator is never fetched, but a managed copy that is
+    // already there is still found.
+    if spec.distribution != EmulatorDistribution::GithubAppImage && !is_link_only(spec.id) {
         return None;
     }
     let directory = root.join("emulators").join(spec.id);
@@ -1827,6 +1934,51 @@ mod tests {
         );
     }
 
+    /// A crash between the two renames of an install: the new program is in
+    /// place and its provenance is still under its temporary name.
+    #[test]
+    fn a_crash_between_the_two_renames_is_finished_by_the_next_install() {
+        let root = tempfile::tempdir().unwrap();
+        let first = install_appimage_at(root.path(), spec(), &image(), None).unwrap();
+        let directory = first.parent().unwrap().to_path_buf();
+        // Simulate the crash: provenance back under its temporary name.
+        std::fs::rename(
+            directory.join("install.json"),
+            directory.join(format!(".install-{}.json-4294960", spec().id)),
+        )
+        .unwrap();
+        assert!(!is_emuwiz_managed(&directory));
+        // The next install does not refuse as "not ours"; it completes.
+        install_appimage_at(root.path(), spec(), &image(), None).unwrap();
+        assert!(directory.join("install.json").is_file());
+        assert!(
+            !std::fs::read_dir(&directory)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".install-"))
+        );
+    }
+
+    /// A user's own program with a stray temporary file that does not match
+    /// it is still never touched.
+    #[test]
+    fn a_stray_temporary_provenance_does_not_make_a_users_file_ours() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("emulators/pcsx2");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(spec().installed_binary), b"user file").unwrap();
+        std::fs::write(
+            directory.join(format!(".install-{}.json-1", spec().id)),
+            b"{}",
+        )
+        .unwrap();
+        assert!(install_appimage_at(root.path(), spec(), &image(), None).is_err());
+        assert_eq!(
+            std::fs::read(directory.join(spec().installed_binary)).unwrap(),
+            b"user file"
+        );
+    }
+
     #[test]
     fn streamed_transport_enforces_the_advertised_and_actual_limits() {
         let transport = MockTransport::new(vec![MockResponse {
@@ -2090,8 +2242,66 @@ mod tests {
     }
 
     #[test]
+    fn duckstation_is_link_only_and_no_route_can_fetch_it() {
+        let duck = emulator_download_spec("duckstation").unwrap();
+        assert_eq!(duck.distribution, EmulatorDistribution::Manual);
+        assert!(duck.github_api_url.is_none());
+        assert!(is_link_only("DuckStation") && !is_link_only("pcsx2"));
+        assert_eq!(official_page("duckstation"), Some(duck.project_url));
+        let root = tempfile::tempdir().unwrap();
+        // Resolving a plan, and selecting an asset, both refuse.
+        let transport = MockTransport::new(Vec::new());
+        assert!(
+            resolve_download_plan(
+                root.path(),
+                duck,
+                &transport,
+                &EmulatorDownloadOptions::default()
+            )
+            .is_err()
+        );
+        assert!(select_x86_64_asset(duck, &[]).is_err());
+        // A hand-built plan that claims to be an AppImage install still refuses.
+        let mut plan = resolve_download_plan(
+            root.path(),
+            spec(),
+            &MockTransport::new(vec![metadata_response(&release(vec![asset(None)]))]),
+            &EmulatorDownloadOptions::default(),
+        )
+        .unwrap();
+        plan.emulator_id = "duckstation".into();
+        assert!(
+            download_and_install_resolved(
+                root.path(),
+                &plan,
+                &transport,
+                &EmulatorDownloadOptions::default()
+            )
+            .is_err()
+        );
+        assert!(!root.path().join("emulators/duckstation").exists());
+    }
+
+    #[test]
+    fn an_existing_managed_duckstation_is_still_found() {
+        let root = tempfile::tempdir().unwrap();
+        let duck = emulator_download_spec("duckstation").unwrap();
+        let directory = root.path().join("emulators/duckstation");
+        std::fs::create_dir_all(&directory).unwrap();
+        let binary = directory.join(duck.installed_binary);
+        std::fs::write(&binary, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(directory.join("install.json"), b"{}").unwrap();
+        assert_eq!(managed_appimage_install(root.path(), duck), Some(binary));
+    }
+
+    #[test]
     fn manual_emulators_have_no_automated_download_lane() {
-        for id in ["dolphin", "scummvm", "shadps4"] {
+        for id in ["dolphin", "scummvm", "shadps4", "duckstation"] {
             assert_eq!(
                 emulator_download_spec(id).unwrap().distribution,
                 EmulatorDistribution::Manual

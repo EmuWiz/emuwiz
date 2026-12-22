@@ -22,7 +22,7 @@ impl DatSourcesPageState {
         if self.is_busy() {
             return Err("other catalogue work was running".into());
         }
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         let mut updated = 0;
         for done in refreshes {
             updated += usize::from(next.iter_mut().any(|pack| done.apply_to(pack)));
@@ -32,7 +32,7 @@ impl DatSourcesPageState {
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
             Ok(()) => {
-                self.tosec_packs = next;
+                self.tosec_packs = next.into();
                 Ok(updated)
             }
             Err(error) => Err(error.to_string()),

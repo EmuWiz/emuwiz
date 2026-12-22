@@ -460,6 +460,8 @@ mod tests {
                         explore: &mut Default::default(),
                         copies: None,
                         want: &mut None,
+                        code: &mut Default::default(),
+                        page_game: None,
                     };
                     super::rooms(ui, &entry, &it, &mut env);
                 });

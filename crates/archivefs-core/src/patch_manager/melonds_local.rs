@@ -94,11 +94,15 @@ pub struct MelonDsProfileDiscovery {
 pub struct MelonDsProfileDiscoveryRoots {
     pub home: PathBuf,
     pub xdg_config_home: PathBuf,
+    /// Where user Flatpaks are deployed from (`$XDG_DATA_HOME`).
+    pub xdg_data_home: PathBuf,
     pub explicit_configuration_roots: Vec<PathBuf>,
     pub portable_configuration_roots: Vec<PathBuf>,
     pub explicit_executables: Vec<PathBuf>,
     pub known_version_outputs: BTreeMap<PathBuf, String>,
     pub appimage_directory: Option<PathBuf>,
+    /// The folders searched instead of `PATH` (tests); `None` reads `PATH`.
+    pub path_override: Option<Vec<PathBuf>>,
 }
 
 impl MelonDsProfileDiscoveryRoots {
@@ -109,16 +113,22 @@ impl MelonDsProfileDiscoveryRoots {
         let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
+        let xdg_data_home = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"));
         let appimage_directory =
             env::var_os("APPIMAGE").and_then(|p| PathBuf::from(p).parent().map(Path::to_path_buf));
         Ok(Self {
             home,
             xdg_config_home,
+            xdg_data_home,
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
             explicit_executables: crate::emulator_install_choice::chosen_programs("melonDS"),
             known_version_outputs: BTreeMap::new(),
             appimage_directory,
+            path_override: None,
         })
     }
 }
@@ -142,10 +152,12 @@ fn regular(path: &Path) -> bool {
 /// The installation the player chose in Emulator Setup wins over every other
 /// one found; see [`crate::emulator_install_choice::prefer_chosen`].
 fn executable_candidates(roots: &MelonDsProfileDiscoveryRoots) -> Vec<MelonDsExecutable> {
-    crate::emulator_install_choice::prefer_chosen(
+    crate::emulator_install_choice::prefer_chosen_installation(
         "melonDS",
         executable_candidates_all(roots),
-        |executable| &executable.path,
+        |executable| {
+            crate::emulator_install_choice::found_by_launch(&executable.path, &executable.launch)
+        },
     )
 }
 
@@ -161,9 +173,11 @@ fn executable_candidates_all(roots: &MelonDsProfileDiscoveryRoots) -> Vec<MelonD
             paths.push((dir.join(name), MelonDsInstallationType::Portable));
         }
     }
-    let path_dirs: Vec<PathBuf> = env::var_os("PATH")
-        .map(|path_env| env::split_paths(&path_env).take(128).collect())
-        .unwrap_or_default();
+    let path_dirs: Vec<PathBuf> = roots.path_override.clone().unwrap_or_else(|| {
+        env::var_os("PATH")
+            .map(|path_env| env::split_paths(&path_env).take(128).collect())
+            .unwrap_or_default()
+    });
     for dir in &path_dirs {
         for name in ["melonDS", "melonds"] {
             paths.push((dir.join(name), MelonDsInstallationType::Native));
@@ -171,10 +185,7 @@ fn executable_candidates_all(roots: &MelonDsProfileDiscoveryRoots) -> Vec<MelonD
     }
     let known = KnownInstallRoots {
         home: roots.home.clone(),
-        user_data: env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| roots.home.join(".local/share")),
+        user_data: roots.xdg_data_home.clone(),
         system_data: PathBuf::from("/var/lib"),
         path_dirs,
     };
@@ -590,6 +601,123 @@ mod tests {
             MelonDsFirmwareState::PresentUnverified
         );
     }
+
+    /// The owner's machine: melonDS saved as the Flatpak in Emulator Setup,
+    /// with a native AppImage also installed. The native profile must lose
+    /// its only program; a saved program that is gone lets neither copy start.
+    ///
+    /// melonDS's finder reads `PATH` and `XDG_DATA_HOME` from the process
+    /// environment (its roots have no override), so the `flatpak` program
+    /// cannot be planted here. The Flatpak profile's successful binding is
+    /// asserted only where the environment provides one; every refusal is
+    /// asserted everywhere.
+    #[test]
+    fn a_saved_flatpak_choice_binds_only_the_flatpak_profile() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let roots = MelonDsProfileDiscoveryRoots {
+            home: home.clone(),
+            xdg_config_home: dir.path().join("config"),
+            xdg_data_home: home.join(".local/share"),
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: BTreeMap::new(),
+            appimage_directory: None,
+            path_override: None,
+        };
+        // Native copy (a known AppImage location) and its settings folder.
+        let appimage = home.join("Applications/melonDS.AppImage");
+        fs::create_dir_all(appimage.parent().unwrap()).unwrap();
+        fs::write(&appimage, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&appimage, fs::Permissions::from_mode(0o755)).unwrap();
+        let native_config = roots.xdg_config_home.join("melonDS");
+        fs::create_dir_all(&native_config).unwrap();
+        fs::write(native_config.join("melonDS.toml"), "").unwrap();
+        // User Flatpak: deployed app (default data folder) and its settings.
+        let metadata = home
+            .join(".local/share/flatpak/app")
+            .join(FLATPAK_APP_ID)
+            .join("current/active/metadata");
+        fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        fs::write(&metadata, b"[Application]\n").unwrap();
+        let flatpak_config = home
+            .join(".var/app")
+            .join(FLATPAK_APP_ID)
+            .join("config/melonDS");
+        fs::create_dir_all(&flatpak_config).unwrap();
+        fs::write(flatpak_config.join("melonDS.toml"), "").unwrap();
+
+        let found = executable_candidates_all(&roots);
+        assert!(found.iter().any(|executable| executable.path == appimage));
+        let flatpak_found = found
+            .iter()
+            .any(|executable| executable.installation_type == MelonDsInstallationType::FlatpakUser);
+        let bindings = |roots: &MelonDsProfileDiscoveryRoots| {
+            let profiles = discover_melonds_profiles(roots).profiles;
+            let bind = |kind: MelonDsInstallationType| {
+                let profile = profiles
+                    .iter()
+                    .find(|profile| profile.installation_type == kind)
+                    .expect("profile discovered");
+                resolve_melonds_native_launch_binding(profile)
+            };
+            (
+                bind(MelonDsInstallationType::FlatpakUser),
+                bind(MelonDsInstallationType::Native),
+            )
+        };
+
+        set_in_memory_for_test("melonDS", None);
+        let (_, native_unchosen) = bindings(&roots);
+        set_in_memory_for_test(
+            "melonDS",
+            Some(Choice::Flatpak {
+                app_id: FLATPAK_APP_ID.into(),
+            }),
+        );
+        let (flatpak_chosen, native_when_flatpak_chosen) = bindings(&roots);
+        set_in_memory_for_test(
+            "melonDS",
+            Some(Choice::Path {
+                path: dir.path().join("gone/melonDS"),
+            }),
+        );
+        let (flatpak_when_gone, native_when_gone) = bindings(&roots);
+        set_in_memory_for_test("melonDS", None);
+
+        // Without a choice the native AppImage is the native profile's program.
+        assert!(
+            native_unchosen
+                .as_ref()
+                .is_ok_and(|binding| binding.executable == appimage)
+                || matches!(
+                    &native_unchosen,
+                    Err(blocker) if blocker.kind == MelonDsLaunchBlockerKind::AmbiguousExecutable
+                ),
+            "{native_unchosen:?}"
+        );
+        if flatpak_found {
+            let binding = flatpak_chosen.expect("the saved Flatpak binds");
+            assert_eq!(
+                binding.installation,
+                LaunchInstallation::Flatpak {
+                    app_id: FLATPAK_APP_ID.into()
+                }
+            );
+        } else {
+            assert!(flatpak_chosen.is_err(), "{flatpak_chosen:?}");
+        }
+        assert!(
+            native_when_flatpak_chosen.is_err(),
+            "the native copy must not bind: {native_when_flatpak_chosen:?}"
+        );
+        assert!(flatpak_when_gone.is_err(), "{flatpak_when_gone:?}");
+        assert!(native_when_gone.is_err(), "{native_when_gone:?}");
+    }
 }
 
 #[cfg(test)]
@@ -643,6 +771,7 @@ mod chosen_installation_tests {
         let fallback = paths(&roots);
         crate::emulator_install_choice::set_in_memory_for_test("melonDS", None);
         assert_eq!(chosen, vec![programs[1].clone()]);
-        assert_eq!(fallback, before);
+        // A chosen copy that has gone never lets another copy start.
+        assert!(fallback.is_empty(), "{fallback:?}");
     }
 }

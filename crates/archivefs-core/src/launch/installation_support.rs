@@ -24,7 +24,8 @@ use crate::patch_manager::{
     discover_pcsx2_profiles, discover_ppsspp_profiles, discover_rpcs3_profiles,
     resolve_dolphin_native_launch_binding, resolve_duckstation_native_launch_binding,
     resolve_melonds_native_launch_binding, resolve_pcsx2_native_launch_binding,
-    resolve_ppsspp_native_launch_binding, resolve_rpcs3_native_launch_binding,
+    resolve_ppsspp_native_launch_binding, resolve_rpcs3_each_copy,
+    resolve_rpcs3_native_launch_binding,
 };
 
 /// Whether an installation can be launched by EmuWiz.
@@ -277,6 +278,12 @@ pub fn discover_known_programs(known: &KnownInstallRoots) -> Vec<KnownAppImage> 
 
 #[must_use]
 pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
+    // Every copy is checked as it is, not through the player's saved choice
+    // (which Play alone follows), so another copy can always be chosen.
+    crate::emulator_install_choice::without_choice(|| assess_every_copy(roots))
+}
+
+fn assess_every_copy(roots: &AssessmentRoots) -> LaunchAssessment {
     let mut out = LaunchAssessment {
         appimages: discover_known_programs(&roots.known),
         ..LaunchAssessment::default()
@@ -361,9 +368,16 @@ pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
             );
             continue;
         }
-        match resolve_rpcs3_native_launch_binding(&profile) {
-            Ok(binding) => out.add_resolved(RPCS3.id, binding.executable, binding.installation),
-            Err(error) => out.add_blocker(RPCS3.id, error.detail),
+        // Each copy on its own: two native copies are a question for Play,
+        // never a reason to offer neither in Setup.
+        let copies = resolve_rpcs3_each_copy(&profile);
+        if copies.is_empty()
+            && let Err(error) = resolve_rpcs3_native_launch_binding(&profile)
+        {
+            out.add_blocker(RPCS3.id, error.detail);
+        }
+        for binding in copies {
+            out.add_resolved(RPCS3.id, binding.executable, binding.installation);
         }
     }
     out
@@ -385,6 +399,86 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    /// Emulator Setup checks every copy as it is: after choosing one copy
+    /// (or when the chosen one has gone) the other can still be chosen.
+    #[cfg(unix)]
+    #[test]
+    fn every_copy_stays_choosable_whatever_is_chosen() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = test_guard();
+        let Some(mut roots) = AssessmentRoots::from_environment() else {
+            return;
+        };
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path();
+        for profile in ["config/PCSX2", "home/.var/app/net.pcsx2.PCSX2/config/PCSX2"] {
+            std::fs::create_dir_all(root.join(profile).join("inis")).unwrap();
+        }
+        let metadata = root.join("data/flatpak/app/net.pcsx2.PCSX2/current/active/metadata");
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        std::fs::write(&metadata, b"[Application]\nname=net.pcsx2.PCSX2\n").unwrap();
+        let native = root.join("bin/pcsx2-qt");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        for program in [native.clone(), root.join("bin/flatpak")] {
+            std::fs::write(&program, b"not executed").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        roots.pcsx2 = Pcsx2ProfileDiscoveryRoots {
+            home: root.join("home"),
+            xdg_config_home: root.join("config"),
+            xdg_data_home: root.join("data"),
+            documents_home: root.join("home/Documents"),
+            flatpak_system_root: root.join("system-flatpak"),
+            appimage_directory: None,
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            path_override: Some(vec![root.join("bin")]),
+        };
+        roots.known = KnownInstallRoots {
+            home: root.join("home"),
+            user_data: root.join("data"),
+            system_data: root.join("system-flatpak"),
+            path_dirs: vec![root.join("bin")],
+        };
+        let flatpak = ExactBinding::FlatpakApp {
+            app_id: "net.pcsx2.PCSX2".into(),
+        };
+        let program = ExactBinding::NativeExecutable {
+            path: native.clone(),
+        };
+        let launchable =
+            |support: LaunchSupport| matches!(support, LaunchSupport::Launchable { .. });
+        let mut results = Vec::new();
+        for choice in [
+            Choice::Flatpak {
+                app_id: "net.pcsx2.PCSX2".into(),
+            },
+            Choice::Path {
+                path: native.clone(),
+            },
+            Choice::Path {
+                path: root.join("gone/pcsx2-qt"),
+            },
+        ] {
+            set_in_memory_for_test("PCSX2", Some(choice.clone()));
+            let assessment = assess(&roots);
+            results.push((
+                choice,
+                launchable(assessment.support_for("PCSX2", &flatpak)),
+                launchable(assessment.support_for("PCSX2", &program)),
+            ));
+        }
+        set_in_memory_for_test("PCSX2", None);
+        for (choice, flatpak_ok, program_ok) in results {
+            assert!(
+                flatpak_ok && program_ok,
+                "{choice:?}: {flatpak_ok} {program_ok}"
+            );
+        }
+    }
 
     fn binding(path: &str) -> ExactBinding {
         ExactBinding::PortableExecutable {

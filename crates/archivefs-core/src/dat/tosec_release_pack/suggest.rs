@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use super::unfinished::UnfinishedCopy;
 use super::{TosecFriendlyCategory, TosecPackDat, TosecPackError, TosecSelectionKey};
 use crate::dat::tosec_system_projection::{PlatformForTosecSystem, platform_for_tosec_system};
 
@@ -694,6 +695,28 @@ pub enum PackRelation {
     Unrelated,
 }
 
+/// Whether both hold exactly the same catalogue files, wherever the pack puts
+/// them: an unpacked ZIP and a folder chosen by hand can differ by a leading
+/// folder. A digest that was not computed is never "the same".
+pub fn same_catalogues(candidate: &[TosecPackDat], installed: &[TosecPackDat]) -> bool {
+    fn files(dats: &[TosecPackDat]) -> Option<Vec<(Option<&std::ffi::OsStr>, &str)>> {
+        let mut files = dats
+            .iter()
+            .map(|dat| {
+                Some((
+                    dat.relative_path.file_name(),
+                    dat.content_sha256.as_deref()?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        files.sort_unstable();
+        Some(files)
+    }
+    !candidate.is_empty()
+        && candidate.len() == installed.len()
+        && files(candidate).is_some_and(|candidate| files(installed) == Some(candidate))
+}
+
 /// Compares a candidate pack's catalogues with an installed pack's. The same
 /// catalogue has the same path, or the same name without the release marker
 /// (most of an updated release has new dates in its names); whether it changed
@@ -703,6 +726,9 @@ pub fn compare_pack_dats(candidate: &[TosecPackDat], installed: &[TosecPackDat])
     use std::collections::{HashMap, HashSet};
     if candidate.is_empty() || installed.is_empty() {
         return PackRelation::Unrelated;
+    }
+    if same_catalogues(candidate, installed) {
+        return PackRelation::Identical;
     }
     let paths: HashMap<&Path, usize> = installed
         .iter()
@@ -759,13 +785,44 @@ pub fn compare_pack_dats(candidate: &[TosecPackDat], installed: &[TosecPackDat])
 /// Extracts only the `.dat` files of a downloaded TOSEC pack ZIP into a new
 /// folder under `destination_parent` and returns it. Unsafe entry paths
 /// (absolute, `..`), non-DAT entries, oversize entries and zip bombs are
-/// skipped or refused; the ZIP itself is never modified. Refuses when the
-/// target folder already exists.
+/// skipped or refused; the ZIP itself is never modified. An existing folder is
+/// never written into: the new one gets a number, and whether the pack is one
+/// the person already has is decided by its contents, not by its name.
 pub fn extract_pack_zip(
     zip_path: &Path,
     destination_parent: &Path,
 ) -> Result<PathBuf, TosecPackError> {
+    unpack_pack_zip(zip_path, destination_parent).map(UnfinishedCopy::finish)
+}
+
+/// [`extract_pack_zip`] for an import that is not finished with it: the folder
+/// stays marked until the caller says that the pack is registered.
+pub fn unpack_pack_zip(
+    zip_path: &Path,
+    destination_parent: &Path,
+) -> Result<UnfinishedCopy, TosecPackError> {
     extract_pack_zip_capped(zip_path, destination_parent, MAX_TOTAL_BYTES)
+}
+
+fn unpacking(error: &dyn std::fmt::Display) -> String {
+    format!("Could not unpack the pack: {error}")
+}
+
+/// Whether reading a ZIP failed because of what is in it, or because of the
+/// disk it is on or is unpacked to.
+fn io_fault(error: &std::io::Error, detail: String) -> TosecPackError {
+    use std::io::ErrorKind::{InvalidData, InvalidInput, UnexpectedEof};
+    match error.kind() {
+        InvalidData | InvalidInput | UnexpectedEof => TosecPackError::Damaged(detail),
+        _ => TosecPackError::Unreadable(detail),
+    }
+}
+
+fn zip_fault(error: &zip::result::ZipError, detail: String) -> TosecPackError {
+    match error {
+        zip::result::ZipError::Io(error) => io_fault(error, detail),
+        _ => TosecPackError::Damaged(detail),
+    }
 }
 
 /// [`extract_pack_zip`] with an explicit cap on the bytes actually written.
@@ -775,8 +832,9 @@ fn extract_pack_zip_capped(
     zip_path: &Path,
     destination_parent: &Path,
     max_total_bytes: u64,
-) -> Result<PathBuf, TosecPackError> {
+) -> Result<UnfinishedCopy, TosecPackError> {
     let unreadable = |detail: String| TosecPackError::Unreadable(detail);
+    let damaged = |detail: String| TosecPackError::Damaged(detail);
     let stem = zip_path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -792,30 +850,43 @@ fn extract_pack_zip_capped(
         })
         .take(80)
         .collect();
-    let target = destination_parent.join(format!("tosec-{safe}"));
-    if target.exists() {
-        return Err(unreadable(format!(
-            "This pack was already imported ({}). Remove it first to import it again.",
-            target.display()
-        )));
-    }
+    let target = (1..1000)
+        .map(|number| match number {
+            1 => destination_parent.join(format!("tosec-{safe}")),
+            _ => destination_parent.join(format!("tosec-{safe}-{number}")),
+        })
+        .find(|target| std::fs::symlink_metadata(target).is_err())
+        .ok_or_else(|| {
+            unreadable(format!(
+                "Too many unpacked copies of this pack are in {}.",
+                destination_parent.display()
+            ))
+        })?;
     let file = std::fs::File::open(zip_path)
         .map_err(|e| unreadable(format!("{}: {e}", zip_path.display())))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| unreadable(format!("This is not a readable ZIP file: {e}")))?;
+    let mut archive = crate::zip_open::open_zip_for_use(file).map_err(|e| {
+        let detail = format!("This is not a readable ZIP file: {e}");
+        if crate::zip_open::is_unsearched(&e) {
+            unreadable(detail)
+        } else {
+            zip_fault(&e, detail)
+        }
+    })?;
     if archive.len() > MAX_ZIP_ENTRIES {
-        return Err(unreadable(format!(
+        return Err(damaged(format!(
             "This ZIP has {} entries, more than EmuWiz will unpack ({MAX_ZIP_ENTRIES}).",
             archive.len()
         )));
     }
-    std::fs::create_dir_all(&target)
+    let copy = UnfinishedCopy::create(&target)
         .map_err(|e| unreadable(format!("{}: {e}", target.display())))?;
-    let result = (|| -> Result<usize, String> {
+    let result = (|| -> Result<usize, TosecPackError> {
         let mut total = 0_u64;
         let mut written = 0_usize;
         for index in 0..archive.len() {
-            let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+            let mut entry = archive
+                .by_index(index)
+                .map_err(|e| zip_fault(&e, unpacking(&e)))?;
             if entry.is_dir() || entry.is_symlink() {
                 continue;
             }
@@ -836,19 +907,22 @@ fn extract_pack_zip_capped(
             }
             let out_path = target.join(&relative);
             if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(parent).map_err(|e| unreadable(unpacking(&e)))?;
             }
-            let mut out = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+            let mut out =
+                std::fs::File::create(&out_path).map_err(|e| unreadable(unpacking(&e)))?;
             let remaining = max_total_bytes.saturating_sub(total);
             // One byte beyond what is allowed proves the cap was exceeded.
             let copied = std::io::copy(
                 &mut (&mut entry).take(MAX_DAT_BYTES.min(remaining.saturating_add(1))),
                 &mut out,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| io_fault(&e, unpacking(&e)))?;
             total = total.saturating_add(copied);
             if total > max_total_bytes {
-                return Err("The DATs in this ZIP are larger than EmuWiz will unpack.".into());
+                return Err(damaged(unpacking(
+                    &"The DATs in this ZIP are larger than EmuWiz will unpack.",
+                )));
             }
             written += 1;
         }
@@ -856,15 +930,15 @@ fn extract_pack_zip_capped(
     })();
     match result {
         Ok(0) => {
-            let _ = std::fs::remove_dir_all(&target);
-            Err(unreadable(
+            copy.discard();
+            Err(damaged(
                 "This ZIP contains no DAT files. Choose the TOSEC release pack ZIP.".into(),
             ))
         }
-        Ok(_) => Ok(target),
+        Ok(_) => Ok(copy),
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&target);
-            Err(unreadable(format!("Could not unpack the pack: {error}")))
+            copy.discard();
+            Err(error)
         }
     }
 }
@@ -904,6 +978,12 @@ mod tests {
         let installed = vec![dat("a.dat", Some("1")), dat("b.dat", Some("2"))];
         assert_eq!(
             compare_pack_dats(&installed.clone(), &installed),
+            PackRelation::Identical
+        );
+        // A folder more or less in front does not make it another pack.
+        let moved = vec![dat("TOSEC/b.dat", Some("2")), dat("TOSEC/a.dat", Some("1"))];
+        assert_eq!(
+            compare_pack_dats(&moved, &installed),
             PackRelation::Identical
         );
         let updated = vec![
@@ -1007,8 +1087,15 @@ mod tests {
             catalogue_formats("Apple II - Games - [DSK, WOZ] (TOSEC)"),
             ["dsk".to_string(), "woz".to_string()].into()
         );
-        // Importing the same ZIP twice is refused, not merged.
-        assert!(extract_pack_zip(&zip_path, &parent).is_err());
+        // The same ZIP again never goes into the first one's folder; its
+        // contents say that it is the same pack.
+        let again = extract_pack_zip(&zip_path, &parent).unwrap();
+        assert_ne!(again, root);
+        let again = inventory_release_pack(&again).unwrap();
+        assert_eq!(
+            compare_pack_dats(&again.dats, &inventory.dats),
+            PackRelation::Identical
+        );
     }
 
     #[test]

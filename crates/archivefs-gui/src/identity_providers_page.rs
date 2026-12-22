@@ -19,11 +19,9 @@ use crate::ui::components as widgets;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProviderAction {
-    ChooseTool,
     CheckForUpdate,
     ReviewStaged,
     Activate,
-    Verify,
 }
 
 pub(crate) struct IdentityProvidersPageState {
@@ -47,6 +45,8 @@ struct ProviderCardState {
     result: Option<ProviderIdentityResult>,
     error: Option<String>,
     needs_recheck: bool,
+    /// The game being read for "Verify".
+    verifying: Option<std::sync::mpsc::Receiver<Result<ProviderIdentityResult, String>>>,
 }
 
 impl Default for ProviderCardState {
@@ -61,6 +61,7 @@ impl Default for ProviderCardState {
             result: None,
             error: None,
             needs_recheck: false,
+            verifying: None,
         }
     }
 }
@@ -101,13 +102,14 @@ impl ProviderCardState {
         }
     }
 
-    fn choose_tool(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+    fn choose_tool(&mut self, context: &egui::Context, clicked: bool) {
+        let Some(path) = crate::ui::picker::Dialog::new()
+            .of(self.provider.label())
             .set_title(format!(
                 "Choose installed {} program (not verification data)",
                 self.provider.label()
             ))
-            .pick_file()
+            .pick_file_if(context, clicked)
         else {
             return;
         };
@@ -147,11 +149,9 @@ impl ProviderCardState {
 
     fn apply(&mut self, action: ProviderAction) {
         match action {
-            ProviderAction::ChooseTool => self.choose_tool(),
             ProviderAction::CheckForUpdate => self.check_for_update(),
             ProviderAction::ReviewStaged => self.review_staged(),
             ProviderAction::Activate => self.activate(),
-            ProviderAction::Verify => self.verify_game(),
         }
     }
 
@@ -203,6 +203,8 @@ impl ProviderCardState {
                 self.staged = None;
                 self.preview = None;
                 self.result = None;
+                // A check still reading compares against the old snapshot.
+                self.verifying = None;
                 self.needs_recheck =
                     matches!(result.change.freshness, VerificationFreshness::NeedsRecheck);
                 self.error = None;
@@ -211,23 +213,47 @@ impl ProviderCardState {
         }
     }
 
-    fn verify_game(&mut self) {
+    fn verify_game(&mut self, context: &egui::Context, clicked: bool) {
+        let Some(path) = crate::ui::picker::Dialog::new()
+            .of(self.provider.label())
+            .set_title("Choose a game or archive to verify")
+            .pick_file_if(context, clicked)
+        else {
+            return;
+        };
         let Some(snapshot) = self.active_snapshot() else {
             self.error =
                 Some("Activate an official provider snapshot before verifying a game.".into());
             return;
         };
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Choose a game or archive to verify")
-            .pick_file()
-        else {
-            return;
-        };
-        match verify(&snapshot, &path) {
-            Ok(result) => {
-                self.result = Some(result);
-                self.error = None;
+        // A whole game is read: never on the window's thread.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let repaint = context.clone();
+        self.result = None;
+        self.error = None;
+        self.verifying = Some(receiver);
+        std::thread::spawn(move || {
+            let _ = sender.send(verify(&snapshot, &path));
+            repaint.request_repaint();
+        });
+    }
+
+    fn poll_verification(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let answer = match self
+            .verifying
+            .as_ref()
+            .map(std::sync::mpsc::Receiver::try_recv)
+        {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok(answer)) => answer,
+            Some(Err(TryRecvError::Disconnected)) => {
+                Err("The check stopped unexpectedly. Nothing was changed.".into())
             }
+        };
+        self.verifying = None;
+        match answer {
+            Ok(result) => self.result = Some(result),
             Err(error) => self.error = Some(error),
         }
     }
@@ -309,6 +335,13 @@ fn show_provider_card(ui: &mut egui::Ui, state: &mut ProviderCardState) {
                 "A validated snapshot is waiting for your explicit activation.",
             );
         }
+        state.poll_verification();
+        if state.verifying.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading the game…");
+            });
+        }
         if let Some(result) = &state.result {
             show_identity_result(ui, result);
         }
@@ -322,7 +355,7 @@ fn show_provider_card(ui: &mut egui::Ui, state: &mut ProviderCardState) {
         }
 
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 if state.provider == IdentityProvider::Mame {
                     "Choose installed MAME"
@@ -332,10 +365,8 @@ fn show_provider_card(ui: &mut egui::Ui, state: &mut ProviderCardState) {
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-            {
-                state.apply(ProviderAction::ChooseTool);
-            }
+            .clicked();
+            state.choose_tool(ui.ctx(), clicked);
             if widgets::action_button(
                 ui,
                 "Check for update",
@@ -366,7 +397,7 @@ fn show_provider_card(ui: &mut egui::Ui, state: &mut ProviderCardState) {
             {
                 state.apply(ProviderAction::Activate);
             }
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 if state.provider == IdentityProvider::Mame {
                     "Verify Arcade"
@@ -374,12 +405,10 @@ fn show_provider_card(ui: &mut egui::Ui, state: &mut ProviderCardState) {
                     "Verify Games"
                 },
                 widgets::ActionStyle::Secondary,
-                state.active.is_some(),
+                state.active.is_some() && state.verifying.is_none(),
             )
-            .clicked()
-            {
-                state.apply(ProviderAction::Verify);
-            }
+            .clicked();
+            state.verify_game(ui.ctx(), clicked);
         });
         if let Some(preview) = &state.preview {
             ui.label(format!("Review: {}", preview.validation_status));

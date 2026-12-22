@@ -473,8 +473,8 @@ impl App {
                 kit::BODY,
             );
         }
-        if ui.button("Pick a game file myself...").clicked()
-            && let Some(file) = rfd::FileDialog::new().pick_file()
+        let pick_clicked = ui.button("Pick a game file myself...").clicked();
+        if let Some(file) = crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked)
             && !self.rosetta.research.manual.contains(&file)
         {
             self.rosetta.research.manual.push(file);
@@ -816,6 +816,8 @@ impl App {
                 );
                 self.museum_library(ui);
                 self.cheats_centre.known.show_in_museum(ui);
+                self.check_pressed_code(ui.ctx());
+                self.play_pressed(ui.ctx());
             });
     }
 }

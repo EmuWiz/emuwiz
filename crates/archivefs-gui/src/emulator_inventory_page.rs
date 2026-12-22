@@ -52,8 +52,7 @@ const ROLLBACK_CONFIRMATION_PREFIX: &str = "ROLL BACK ";
 
 impl EmulatorInventoryPageState {
     pub(crate) fn refresh(&mut self) {
-        let mut inventory = emulator_inventory::discover_installed_emulators();
-        archivefs_core::emulator_resolve::enrich_inventory(&mut inventory);
+        let inventory = emulator_inventory::discover_installed_emulators();
         let remembered = match discovery_roots() {
             Ok(roots) => roots,
             Err(e) => {
@@ -621,6 +620,12 @@ fn update_artifact(
     installation: &EmulatorInstallation,
     update: &UpdateResult,
 ) -> Result<UpdateArtifact, String> {
+    if archivefs_core::emulator_download::is_link_only(installation.emulator.label()) {
+        return Err(format!(
+            "{} is offered from its official page only; EmuWiz does not download it.",
+            installation.emulator.label()
+        ));
+    }
     let id = match installation.emulator {
         InventoryEmulator::Mame => "mame",
         InventoryEmulator::Dolphin => "dolphin",
@@ -643,6 +648,13 @@ fn update_artifact(
         InventoryEmulator::Beebjit => "beebjit",
         InventoryEmulator::Cemu => "cemu",
         InventoryEmulator::Amiberry => "amiberry",
+        InventoryEmulator::Mesen => "mesen",
+        InventoryEmulator::Mgba => "mgba",
+        InventoryEmulator::Vita3k => "vita3k",
+        InventoryEmulator::Xenia => "xenia",
+        InventoryEmulator::Eden => "eden",
+        InventoryEmulator::Rmg => "rmg",
+        InventoryEmulator::MelonDs => "melonds",
     };
     let spec = emulator_download_spec(id).ok_or_else(|| {
         "No official artifact resolver is configured for this emulator.".to_string()
@@ -701,7 +713,7 @@ fn eligibility_label(eligibility: UpdateExecutionEligibility) -> &'static str {
         UpdateExecutionEligibility::Ready => "Ready to update",
         UpdateExecutionEligibility::RunningBlocked => "Blocked: emulator is running",
         UpdateExecutionEligibility::QuiescenceUnknown => {
-            "Blocked: cannot verify the emulator is stopped (some processes cannot be inspected)"
+            "Blocked: EmuWiz can't tell whether the emulator is closed (a program it cannot look at could be it)"
         }
         UpdateExecutionEligibility::UnsupportedInstallType => {
             "Blocked: installation type is not managed by EmuWiz"

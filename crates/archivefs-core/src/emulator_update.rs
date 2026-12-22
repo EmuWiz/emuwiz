@@ -217,7 +217,7 @@ impl std::fmt::Display for UpdateExecutionError {
             Self::TargetChanged(message) => write!(f, "undo refused, executable changed: {message}"),
             Self::BackupChanged(message) => write!(f, "undo refused, backup changed: {message}"),
             Self::QuiescenceUnknown => f.write_str(
-                "could not establish that the emulator is stopped; unknown is not treated as stopped",
+                "EmuWiz can't tell whether the emulator is closed (a program it is not allowed to look at could be it); nothing was changed",
             ),
             Self::Concurrent(message) => write!(f, "another update is in progress: {message}"),
             Self::Record(message) => write!(f, "operation record problem: {message}"),
@@ -364,6 +364,25 @@ pub enum QuiescenceEvidence {
     Unknown,
 }
 
+/// The shared running check's answer (`emulator_running_now`): only
+/// `Closed` becomes `Stopped`; a program holding the save is `Running`.
+impl From<crate::save_snapshots::tree_restore::safety::EmulatorQuiescence> for QuiescenceEvidence {
+    fn from(state: crate::save_snapshots::tree_restore::safety::EmulatorQuiescence) -> Self {
+        use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence as Seen;
+        match state {
+            Seen::Closed => Self::Stopped,
+            Seen::Running | Seen::CardInUse => Self::Running,
+            Seen::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<crate::memory_card_inventory::restore_guard::RunningCheck> for QuiescenceEvidence {
+    fn from(check: crate::memory_card_inventory::restore_guard::RunningCheck) -> Self {
+        check.state.into()
+    }
+}
+
 impl QuiescenceEvidence {
     /// Combines two independent observations: any `Running` wins, then any
     /// `Unknown`; `Stopped` only when both say so.
@@ -393,6 +412,25 @@ pub fn probe_executable_quiescence(executable: &Path) -> QuiescenceEvidence {
 /// evidence only. Environments are never inspected.
 pub fn probe_executable_quiescence_at(executable: &Path, proc_root: &Path) -> QuiescenceEvidence {
     process_probe::normal(executable, proc_root)
+}
+/// [`probe_executable_quiescence`] that keeps Running and Unknown apart for
+/// the message: when Unknown, the first process that could not be ruled out.
+/// `extra_names` are more names the program runs under (an apt package's
+/// binaries). Processes whose exe cannot be read are excused only on a
+/// readable name, command line and cgroup that do not mention the program.
+pub fn probe_executable_quiescence_detail(
+    executable: &Path,
+    extra_names: &[String],
+) -> (QuiescenceEvidence, Option<String>) {
+    probe_executable_quiescence_detail_at(executable, Path::new("/proc"), extra_names)
+}
+/// [`probe_executable_quiescence_detail`] against an explicit proc root.
+pub fn probe_executable_quiescence_detail_at(
+    executable: &Path,
+    proc_root: &Path,
+    extra_names: &[String],
+) -> (QuiescenceEvidence, Option<String>) {
+    process_probe::normal_detail(executable, proc_root, extra_names)
 }
 /// Recovery can inspect a missing install path using its hash-proven backup.
 pub fn probe_update_quiescence(journal: &UpdateJournal) -> QuiescenceEvidence {
@@ -425,7 +463,10 @@ pub fn plan_staged_update(
         Ok(Observed::Hash(hash)) => hash,
         _ => String::new(),
     };
-    let eligibility = if quiescence == QuiescenceEvidence::Running {
+    let eligibility = if crate::emulator_download::is_link_only(installation.emulator.label()) {
+        // Offered from its official page only; never fetched.
+        UpdateExecutionEligibility::UnsupportedInstallType
+    } else if quiescence == QuiescenceEvidence::Running {
         UpdateExecutionEligibility::RunningBlocked
     } else if quiescence == QuiescenceEvidence::Unknown {
         // Unknown is not stopped, but it is not "running" either.
@@ -2525,6 +2566,19 @@ pub fn upstream_release_url(emulator: InventoryEmulator) -> Option<&'static str>
         InventoryEmulator::Cemu => {
             Some("https://api.github.com/repos/cemu-project/Cemu/releases/latest")
         }
+        InventoryEmulator::Vita3k | InventoryEmulator::Xenia | InventoryEmulator::Eden => None,
+        InventoryEmulator::Mesen => {
+            Some("https://api.github.com/repos/SourMesen/Mesen2/releases/latest")
+        }
+        InventoryEmulator::Mgba => {
+            Some("https://api.github.com/repos/mgba-emu/mgba/releases/latest")
+        }
+        InventoryEmulator::Rmg => {
+            Some("https://api.github.com/repos/Rosalie241/RMG/releases/latest")
+        }
+        InventoryEmulator::MelonDs => {
+            Some("https://api.github.com/repos/melonDS-emu/melonDS/releases/latest")
+        }
         InventoryEmulator::Amiberry => {
             Some("https://api.github.com/repos/BlitterStudio/amiberry/releases/latest")
         }
@@ -3187,6 +3241,61 @@ mod tests {
         let undone = rollback_staged_update(&recovered, stopped).unwrap();
         assert_eq!(undone.state, UpdateTransactionState::RolledBack);
         assert_eq!(target(&f), OLD);
+    }
+
+    /// An update of a now link-only emulator that was left unfinished before
+    /// DuckStation became "official page only" is still found, recovered and
+    /// undone from the kept copy: only NEW downloads are refused.
+    #[test]
+    fn an_unfinished_link_only_update_is_still_recovered_and_undone() {
+        // The transaction is DuckStation's from the start (its paths are
+        // derived from the emulator, so a record cannot be edited into one).
+        // A plan made today is refused; this one stands for a plan made
+        // before DuckStation became "official page only".
+        let mut f = fixture();
+        f.installation.emulator = InventoryEmulator::DuckStation;
+        f.update = update_result(&f.installation);
+        f.plan = plan_staged_update(
+            &f.installation,
+            &f.update,
+            artifact(NEW),
+            QuiescenceEvidence::Stopped,
+        );
+        assert_eq!(
+            f.plan.eligibility,
+            UpdateExecutionEligibility::UnsupportedInstallType,
+            "a NEW update for it is refused"
+        );
+        f.plan.eligibility = UpdateExecutionEligibility::Ready;
+        let err = with_fault(
+            Fault::FailPersist(UpdateTransactionState::Published),
+            || run(&f, stopped).unwrap_err(),
+        );
+        assert!(
+            matches!(err, UpdateExecutionError::NeedsReconciliation(_)),
+            "the first update did not stop for reconciliation: {err:?}"
+        );
+        let records = discover_update_records(&f.installation.installation_root);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].needs_attention());
+        let recovered = recover_update(&records[0].path, stopped).unwrap();
+        assert_eq!(recovered.emulator, InventoryEmulator::DuckStation);
+        let undone = rollback_staged_update(&recovered, stopped).unwrap();
+        assert_eq!(undone.state, UpdateTransactionState::RolledBack);
+        assert_eq!(target(&f), OLD);
+        // A NEW update for it is still refused.
+        let mut duck = f.installation.clone();
+        duck.emulator = InventoryEmulator::DuckStation;
+        assert_eq!(
+            plan_staged_update(
+                &duck,
+                &update_result(&duck),
+                artifact(b"new"),
+                QuiescenceEvidence::Stopped
+            )
+            .eligibility,
+            UpdateExecutionEligibility::UnsupportedInstallType
+        );
     }
 
     #[test]

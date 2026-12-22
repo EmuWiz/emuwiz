@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 use archivefs_core::patch_manager::{
     CheatEnablementEvidence, CheatIdentityStrength, CheatLoadPathConvention, CheatLoadabilityInput,
-    CheatLoadabilityReport, CheatRouteRequest, CheatRouteTarget, PreviewMatchStrength,
-    SharedApplyOutcome, assess_cheat_loadability, canonical_cheat_platform,
-    observe_emulator_process, read_config_bool, verify_installed_cheat_file,
+    CheatLoadabilityReport, CheatRouteRequest, CheatRouteTarget, SharedApplyOutcome,
+    assess_cheat_loadability, canonical_cheat_platform, observe_emulator_process, read_config_bool,
+    verify_installed_cheat_file,
 };
 
 use crate::*;
@@ -26,6 +26,8 @@ fn cheat_workflow_in_flight(workflow: &CheatWorkflowState) -> bool {
         workflow.transaction,
         CheatTransactionState::Applying { .. } | CheatTransactionState::NativeApplying { .. }
     ) || matches!(workflow.duckstation.undo, NativeUndoState::Applying { .. })
+        || workflow.add_to_retroarch.busy()
+        || workflow.retroarch_cheats.busy()
         || workflow.melonds.busy()
         || workflow.mgba.busy()
         || workflow.flycast.busy()
@@ -47,6 +49,8 @@ impl ArchiveFsApp {
         if !cheat_workflow_in_flight(retained) {
             return None;
         }
+        retained.add_to_retroarch.poll();
+        retained.retroarch_cheats.poll();
         retained.melonds.poll();
         retained.mgba.poll();
         retained.flycast.poll();
@@ -107,14 +111,7 @@ impl ArchiveFsApp {
     pub(crate) fn catalogued_cheat_game_details(
         &self,
         path: &Path,
-    ) -> Option<(
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        PathBuf,
-        Option<u64>,
-    )> {
+    ) -> Option<(String, Option<String>, Option<String>, PathBuf, Option<u64>)> {
         let row = self
             .catalogued_cheat_game
             .as_ref()
@@ -129,7 +126,6 @@ impl ArchiveFsApp {
             .to_path_buf();
         Some((
             row.display_name.clone(),
-            row.normalized_name.clone(),
             row.platform.clone(),
             None,
             source_root,
@@ -253,7 +249,16 @@ impl ArchiveFsApp {
             context,
         )?;
         let live = archivefs_core::patch_manager::route_cheat_install(&request);
-        Some(live.applicable_target() == Some(built_for))
+        // Built before RetroArch's cores were known: the target reads the same
+        // (no core chosen), but now there are cores to choose from.
+        let choices_changed = matches!(built_for, CheatRouteTarget::RetroArch { core: None })
+            && live.route().map(|route| &route.alternatives)
+                != workflow
+                    .routing
+                    .decision
+                    .route()
+                    .map(|route| &route.alternatives);
+        Some(live.applicable_target() == Some(built_for) && !choices_changed)
     }
 
     /// Classic and Blue both call this every frame on the Cheats & Mods page.
@@ -271,6 +276,8 @@ impl ArchiveFsApp {
             return false;
         };
         if cheat_workflow_in_flight(workflow)
+            // Its Undo is on the page until the player closes it.
+            || workflow.add_to_retroarch.is_added()
             // A RetroArch rescan briefly drops the core list; wait for it
             // rather than rebuilding twice.
             || matches!(
@@ -846,20 +853,7 @@ fn install_identity_strength(workflow: &CheatWorkflowState) -> CheatIdentityStre
         | CheatEmulatorAdapter::Dolphin
         | CheatEmulatorAdapter::Xenia
         | CheatEmulatorAdapter::DuckStation => CheatIdentityStrength::Exact,
-        CheatEmulatorAdapter::RetroArch => {
-            let exact = response.materialized.as_ref().is_some_and(|materialized| {
-                !materialized.sources.is_empty()
-                    && materialized
-                        .sources
-                        .iter()
-                        .all(|source| source.match_strength == PreviewMatchStrength::VerifiedExact)
-            });
-            if exact {
-                CheatIdentityStrength::Exact
-            } else {
-                CheatIdentityStrength::TitleOnly
-            }
-        }
+        CheatEmulatorAdapter::RetroArch => CheatIdentityStrength::TitleOnly,
         CheatEmulatorAdapter::Unsupported => CheatIdentityStrength::Unknown,
     }
 }
