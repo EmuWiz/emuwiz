@@ -1979,6 +1979,8 @@ impl NativeWorkflows {
             self.waiting_for_arcade_check = false;
             self.rechecking_arcade = false;
             self.play_asked = None;
+            // A "Play once using …" that was waiting leaves nothing behind.
+            self.end_play_once();
             return None;
         }
         if let ReadinessAction::UseOtherCopy(emulator_id) = action {
