@@ -473,7 +473,7 @@ pub fn renamed_appimage_among(chosen: &Path, siblings: &[PathBuf]) -> Option<Pat
     let stem = |path: &Path| -> Option<String> {
         let name = path.file_name()?.to_str()?;
         let end = name
-            .find(|c: char| matches!(c, '-' | '_' | '.' | ' '))
+            .find(['-', '_', '.', ' '])
             .unwrap_or(name.len());
         let stem = name[..end].to_ascii_lowercase();
         (!stem.is_empty()).then_some(stem)
@@ -1179,7 +1179,7 @@ mod tests {
         );
         assert_eq!(renamed_appimage_among(gone, &[other_emulator]), None);
         assert_eq!(
-            renamed_appimage_among(Path::new("/apps/RMG/RMG"), &[update.clone()]),
+            renamed_appimage_among(Path::new("/apps/RMG/RMG"), std::slice::from_ref(&update)),
             None
         );
         // Only from the same folder.

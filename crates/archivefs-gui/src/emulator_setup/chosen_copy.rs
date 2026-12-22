@@ -537,7 +537,7 @@ fn route_name(candidate: &LaunchCandidate) -> String {
             .iter()
             .find(|entry| entry.adapter_id == *adapter_id)
             .map_or_else(
-                || (*adapter_id).to_owned(),
+                || adapter_id.to_string(),
                 |entry| entry.display_name.to_owned(),
             ),
     }
@@ -910,16 +910,16 @@ mod tests {
                         full_path: EncodedPath::from_path(&PathBuf::from(format!(
                             "/retroarch/cores/{stem}_libretro.so"
                         ))),
-                        core_stem: (*stem).to_string(),
+                        core_stem: stem.to_string(),
                         info: CoreInfoFinding::Found {
                             display_name: None,
                             display_version: None,
                             system_name: None,
                             supported_extensions: Vec::new(),
-                            core_name: Some((*stem).to_string()),
+                            core_name: Some(stem.to_string()),
                             manufacturer: None,
                             categories: None,
-                            database: Some((*database).to_string()),
+                            database: Some(database.to_string()),
                             firmware: Vec::new(),
                         },
                     })
@@ -989,7 +989,7 @@ mod tests {
             })
             .collect();
         explain(&mut plan, &found, |adapter| {
-            leads.iter().any(|lead| *lead == adapter)
+            leads.contains(&adapter)
         });
         (plan, found)
     }
