@@ -206,6 +206,8 @@ pub(super) enum Outcome {
     Applied {
         target: Box<SnapshotTarget>,
         result: Result<(Box<SaveRestoreReceipt>, bool), String>,
+        /// The restore went into a working copy of this original save.
+        working_copy_of: Option<PathBuf>,
     },
     Undone {
         receipt: Box<SaveRestoreReceipt>,
@@ -254,6 +256,7 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
             Outcome::Applied {
                 target,
                 result: apply(&preview, &dirs, observer),
+                working_copy_of: preview.working_copy_of.clone(),
             }
         }
         Job::Undo { receipt, target } => {
@@ -547,12 +550,25 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             state.feedback = None;
             (error, false)
         }
-        Outcome::Applied { target, result } => match result {
+        Outcome::Applied {
+            target,
+            result,
+            working_copy_of,
+        } => match result {
             Ok((receipt, opened)) => {
-                let message = if opened {
-                    "The save was restored, but a program may have opened it during the restore. Close the emulator and check the save; Undo is available.".to_string()
-                } else {
-                    "Save restored and verified. Your previous save was backed up; Undo is available.".to_string()
+                let message = match (&working_copy_of, opened) {
+                    (Some(original), false) => format!(
+                        "Working copy restored and verified: {}. Its previous contents were backed up; Undo is available. The save the game uses ({}) was not changed.",
+                        target.location.path.display(),
+                        original.display()
+                    ),
+                    (Some(original), true) => format!(
+                        "The working copy at {} was restored, but a program may have opened it during the restore. Check the copy; Undo is available. The save the game uses ({}) was not changed.",
+                        target.location.path.display(),
+                        original.display()
+                    ),
+                    (None, true) => "The save was restored, but a program may have opened it during the restore. Close the emulator and check the save; Undo is available.".to_string(),
+                    (None, false) => "Save restored and verified. Your previous save was backed up; Undo is available.".to_string(),
                 };
                 state.feedback = Some((target.location.path.clone(), !opened, message.clone()));
                 state.flow = Flow::Done {

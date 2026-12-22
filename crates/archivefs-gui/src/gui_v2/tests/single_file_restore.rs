@@ -482,6 +482,7 @@ fn nw2_b03_failed_single_file_restore_is_recorded_as_failed_in_activity() {
                 result: Err(
                     "The restore could not be reversed safely. Do not start the emulator.".into(),
                 ),
+                working_copy_of: None,
             },
         ))),
     );
@@ -603,7 +604,7 @@ fn nw2_b03_restore_or_undo_opened_during_the_write_is_recorded_as_needing_attent
     let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
         panic!("preview expected")
     };
-    let Outcome::Applied { target, result } = sfr::run_with(
+    let Outcome::Applied { target, result, .. } = sfr::run_with(
         Job::Apply {
             preview,
             dirs: world.dirs(),
@@ -635,6 +636,7 @@ fn nw2_b03_restore_or_undo_opened_during_the_write_is_recorded_as_needing_attent
             Outcome::Applied {
                 target: target.clone(),
                 result: Ok((receipt.clone(), true)),
+                working_copy_of: None,
             }
         };
         nw2_deliver(
@@ -921,7 +923,7 @@ fn a_save_on_a_drive_emuwiz_cannot_watch_explains_before_any_preview_and_offers_
         .unwrap()
         .unwatchable = Some(archivefs_core::save_storage_guard::UnwatchableSave {
         filesystem: "NFS".into(),
-        copyable: true,
+        cannot_copy: None,
     });
     let strings = shown(&context, &mut app);
     for expected in [
@@ -962,7 +964,7 @@ fn a_finished_local_copy_is_shown_with_where_it_is_and_that_the_game_uses_the_or
     assert!(ok);
     assert!(message.contains(&copy.path.display().to_string()));
     assert!(message.contains("but the game still uses the original save at"));
-    assert!(message.contains("copy it over the original yourself"));
+    assert!(message.contains("copy the working copy over the original"));
     assert!(app.saves_states.snapshots.local_copy.job.is_none());
     let (message, ok) = save_snapshots::local_copy_received(
         &mut app,
@@ -1007,7 +1009,7 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
     for expected in [
         "Working copy on this computer",
         "but the game still uses the original save at",
-        "copy it over the original yourself",
+        "copy the working copy over the original",
         "Restore into the working copy",
         "Open the copy in Save Editor",
     ] {
@@ -1047,7 +1049,13 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
         },
         &CLOSED,
     );
-    sfr::receive(&mut app, 0, outcome);
+    let (message, ok) = sfr::receive(&mut app, 0, outcome);
+    assert!(ok, "{message}");
+    assert!(
+        message.starts_with("Working copy restored and verified"),
+        "{message}"
+    );
+    assert!(message.contains("was not changed"), "{message}");
     assert_eq!(std::fs::read(&copy_path).unwrap(), b"CHECKPOINT-ONE");
     assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
 
@@ -1106,7 +1114,7 @@ fn a_save_emuwiz_cannot_copy_yet_says_so_instead_of_offering_nothing() {
         .unwrap()
         .unwatchable = Some(archivefs_core::save_storage_guard::UnwatchableSave {
         filesystem: "NFS".into(),
-        copyable: false,
+        cannot_copy: Some(archivefs_core::save_storage_guard::CANNOT_COPY_YET),
     });
     let strings = shown(&context, &mut app);
     assert!(
@@ -1119,5 +1127,9 @@ fn a_save_emuwiz_cannot_copy_yet_says_so_instead_of_offering_nothing() {
     assert!(
         !has(&strings, "Copy this save to this computer"),
         "{strings:?}"
+    );
+    assert!(
+        !has(&strings, "Copy the save to a drive in this computer first"),
+        "a save that cannot be copied is not told to copy it: {strings:?}"
     );
 }

@@ -1456,7 +1456,7 @@ impl App {
         }
     }
     /// "Copy this save to this computer": one copy at a time.
-    fn start_save_local_copy(&mut self, original: PathBuf, folder: PathBuf) {
+    fn start_save_local_copy(&mut self, original: std::path::PathBuf, folder: std::path::PathBuf) {
         let copy = &mut self.saves_states.snapshots.local_copy;
         if copy.job.is_some() {
             return;

@@ -693,7 +693,7 @@ fn a_working_copy_opens_named_as_one_beside_the_original_it_came_from() {
     for expected in [
         "Working copy, not the save the game uses",
         "but the game still uses the original save at",
-        "copy it over the original yourself",
+        "copy the working copy over the original",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }
@@ -713,7 +713,7 @@ fn a_save_on_a_drive_emuwiz_cannot_watch_says_so_before_any_change_is_prepared()
     scene.state.where_for_tests(
         Some(archivefs_core::save_storage_guard::UnwatchableSave {
             filesystem: "SMB".into(),
-            copyable: true,
+            cannot_copy: None,
         }),
         None,
     );

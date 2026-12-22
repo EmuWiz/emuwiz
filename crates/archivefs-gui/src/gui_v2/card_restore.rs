@@ -1029,12 +1029,9 @@ pub(super) fn show(
                         let restore = ui
                             .add_enabled(idle && !blocked, egui::Button::new("Restore a save folder…"))
                             .on_hover_text("Shows the save folders in this snapshot. You choose one and review the change before anything is written.");
-                        let restore = if blocked {
-                            restore.on_disabled_hover_text(
-                                archivefs_core::save_storage_guard::CANNOT_CHANGE_HERE,
-                            )
-                        } else {
-                            restore
+                        let restore = match &history.unwatchable {
+                            Some(reason) => restore.on_disabled_hover_text(reason.sentence()),
+                            None => restore,
                         };
                         if restore.clicked()
                         {

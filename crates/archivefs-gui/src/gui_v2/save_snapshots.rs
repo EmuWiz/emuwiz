@@ -888,8 +888,8 @@ pub(super) fn unwatchable_notice(
     use archivefs_core::save_storage_guard::COPY_IS_SEPARATE;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.label(egui::RichText::new(reason.sentence()).color(theme::warning(ui)));
-        if !reason.copyable {
-            ui.label(archivefs_core::save_storage_guard::CANNOT_COPY_YET);
+        if let Some(why) = reason.cannot_copy {
+            ui.label(why);
             ui.collapsing("Advanced details", |ui| ui.label(reason.advanced()));
             return;
         }

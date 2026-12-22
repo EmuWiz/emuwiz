@@ -66,7 +66,7 @@ fn the_sentence_explains_and_never_says_close_the_emulator() {
     assert!(refused_here().starts_with("Nothing was changed. EmuWiz can't change saves"));
     let reason = UnwatchableSave {
         filesystem: "NFS".into(),
-        copyable: true,
+        cannot_copy: None,
     };
     assert_eq!(reason.sentence(), CANNOT_CHANGE_HERE);
     assert!(reason.advanced().starts_with("Filesystem: NFS."));
@@ -165,7 +165,7 @@ fn a_copy_is_checked_named_like_the_original_and_says_the_game_still_uses_the_or
     let said = copy.summary(&original);
     assert!(said.contains(&copy.path.display().to_string()));
     assert!(said.contains(&original.display().to_string()));
-    assert!(said.contains("copy it over the original yourself"));
+    assert!(said.contains("copy the working copy over the original"));
     assert!(said.contains("never copies changes back"));
     // The original was only read.
     let after = fs::metadata(&original).unwrap();
@@ -318,7 +318,7 @@ fn working_copies_are_remembered_per_original_and_only_while_the_copy_exists() {
     assert!(said.contains(&copy_a.display().to_string()));
     assert!(said.contains("/net/saves/Game.srm"));
     assert!(said.contains("the game still uses the original save"));
-    assert!(said.contains("copy it over the original yourself while the game is not running"));
+    assert!(said.contains("close the emulator on every device that uses this save"));
     assert!(said.contains("never copies changes back"));
     // A copy the person deleted is no longer offered.
     fs::remove_file(&copy_a).unwrap();
@@ -330,20 +330,66 @@ fn working_copies_are_remembered_per_original_and_only_while_the_copy_exists() {
 }
 
 #[test]
-fn only_a_copyable_save_is_offered_the_copy() {
+fn the_reason_a_save_cannot_be_copied_is_the_real_one() {
     let dir = tempfile::tempdir().unwrap();
     let file = original_in(dir.path(), "Game.srm", b"x");
     let folder = dir.path().join("SAVEDATA");
     fs::create_dir(&folder).unwrap();
-    // Reported only on an untrusted drive; there, a folder is not copyable.
-    for (path, copyable) in [(&file, true), (&folder, false)] {
-        if let Some(reason) = unwatchable_given(StateEmulator::RetroArch, path, true) {
-            assert_eq!(reason.copyable, copyable, "{path:?}");
-        }
-    }
-    assert!(
-        CopyStopped::NotASingleFile
-            .to_string()
-            .contains(CANNOT_COPY_YET)
+    let link = dir.path().join("link.srm");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let huge = dir.path().join("disc.img");
+    fs::File::create(&huge)
+        .unwrap()
+        .set_len(MAX_COPY_BYTES + 1)
+        .unwrap();
+    assert_eq!(why_not_copyable(&file), None);
+    assert_eq!(why_not_copyable(&folder), Some(CANNOT_COPY_YET));
+    assert_eq!(why_not_copyable(&huge), Some(CANNOT_COPY_YET));
+    assert_eq!(why_not_copyable(&link), Some(CANNOT_COPY_THIS));
+    assert_eq!(
+        why_not_copyable(&dir.path().join("missing.srm")),
+        Some(NOTHING_TO_COPY)
     );
+    // A save that cannot be copied is not told to copy it first.
+    let cannot = UnwatchableSave {
+        filesystem: "NFS".into(),
+        cannot_copy: Some(CANNOT_COPY_YET),
+    };
+    assert!(!cannot.sentence().contains("Copy the save"));
+    assert!(
+        cannot
+            .sentence()
+            .contains("Make the change in the emulator itself")
+    );
+    let can = UnwatchableSave {
+        cannot_copy: None,
+        ..cannot
+    };
+    assert_eq!(can.sentence(), CANNOT_CHANGE_HERE);
+}
+
+#[test]
+fn a_reused_copy_path_belongs_only_to_the_save_copied_there_last() {
+    // Review 2026-12-22: the newest record per copy path counts, before the
+    // original is looked at, so game A never shows game B's copy.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("save-working-copies");
+    let path = original_in(dir.path(), "copy.srm", b"x");
+    let local = LocalCopy {
+        path: path.clone(),
+        sha256: String::new(),
+        bytes: 1,
+    };
+    record_working_copy(&root, Path::new("/net/A.srm"), &local).unwrap();
+    record_working_copy(&root, Path::new("/net/B.srm"), &local).unwrap();
+    assert!(working_copies_of(&root, Path::new("/net/A.srm")).is_empty());
+    assert_eq!(
+        working_copies_of(&root, Path::new("/net/B.srm"))[0].copy,
+        path
+    );
+    assert_eq!(
+        working_copy_at(&root, &path).unwrap().original,
+        Path::new("/net/B.srm")
+    );
+    assert_eq!(working_copies(&root).len(), 1);
 }

@@ -22,8 +22,8 @@
 //!   Advanced details. It never says "close the emulator": that would not help.
 //! - [`copy_save_to_this_computer`]: the safe alternative. It only reads the
 //!   original, writes a new file on a local drive, checks it by SHA-256 and
-//!   never overwrites anything. The emulator keeps using the original until
-//!   the person points it at the copy, and the result says so.
+//!   never overwrites anything. The game keeps using the original; the
+//!   result says so, and how the person puts the copy in place themselves.
 use crate::memory_card_inventory::restore_guard::card_storage_unprotectable;
 use crate::persistent_state_inventory::StateEmulator;
 use crate::save_snapshots::SaveQuiescenceRequirement;
@@ -42,18 +42,28 @@ pub const CANNOT_CHANGE_HERE: &str = "EmuWiz can't change saves in this folder. 
 /// Said with the copy: the game does not see it by itself.
 pub const COPY_IS_SEPARATE: &str = "The game keeps using the original save. When you want to play with the copy, you put it in place yourself; EmuWiz never copies changes back to the original.";
 
-/// Said when the save cannot be copied to this computer (yet).
-pub const CANNOT_COPY_YET: &str = "EmuWiz can't make a working copy of this save yet: it copies single save files up to 64 MiB, and this save is a folder or a larger file. You can still make the change in the emulator itself.";
+/// Said when the save cannot be copied to this computer (yet): a folder
+/// save, or a file over [`MAX_COPY_BYTES`].
+pub const CANNOT_COPY_YET: &str = "EmuWiz can't make a working copy of this save yet: it copies single save files up to 64 MiB, and this save is a folder or a larger file.";
+
+/// When there is no save file here to copy (it does not exist yet).
+pub const NOTHING_TO_COPY: &str = "There is no save file here to copy yet.";
+
+/// When the save is a link, or its details cannot be read.
+pub const CANNOT_COPY_THIS: &str =
+    "EmuWiz can't copy this save: it is a link to another file, or its details could not be read.";
+
+/// [`CANNOT_CHANGE_HERE`] for a save that cannot be copied: it does not
+/// suggest copying it first.
+pub const CANNOT_CHANGE_HERE_NO_COPY: &str = "EmuWiz can't change saves in this folder. It's on a network or special drive where EmuWiz can't make sure that nothing else is using the save. Make the change in the emulator itself.";
 
 /// The one sentence for a working copy: where it is, that the game still
 /// uses the original, and how the person puts it in place themselves.
 pub fn put_in_place(copy: &Path, original: &Path) -> String {
-    let folder = copy.parent().unwrap_or(copy);
     format!(
-        "Your working copy is at {}, but the game still uses the original save at {}: to play with the copy, copy it over the original yourself while the game is not running (keep a copy of the original first), or set the emulator's save folder to {}.",
+        "Your working copy is at {}, but the game still uses the original save at {}. To play with the copy, close the emulator on every device that uses this save, keep a copy of the original, then copy the working copy over the original, using the original's file name.",
         copy.display(),
-        original.display(),
-        folder.display()
+        original.display()
     )
 }
 
@@ -79,14 +89,18 @@ pub fn closure_unknown_words(save: &Path, otherwise: impl Into<String>) -> Strin
 pub struct UnwatchableSave {
     /// The filesystem the save is on, for Advanced details only.
     pub filesystem: String,
-    /// The save is one regular file EmuWiz can copy to this computer
-    /// ([`copy_save_to_this_computer`]); else [`CANNOT_COPY_YET`] is said.
-    pub copyable: bool,
+    /// Why the save cannot be copied to this computer
+    /// ([`copy_save_to_this_computer`]); `None` when it can.
+    pub cannot_copy: Option<&'static str>,
 }
 
 impl UnwatchableSave {
+    /// The sentence: it suggests the copy only when the copy can be made.
     pub fn sentence(&self) -> &'static str {
-        CANNOT_CHANGE_HERE
+        match self.cannot_copy {
+            None => CANNOT_CHANGE_HERE,
+            Some(_) => CANNOT_CHANGE_HERE_NO_COPY,
+        }
     }
 
     /// One line for Advanced details.
@@ -136,6 +150,20 @@ fn filesystem_magic(path: &Path) -> Option<i64> {
     let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
     ((unsafe { libc::fstatfs(file.as_raw_fd(), &mut filesystem) }) == 0)
         .then_some(filesystem.f_type as i64)
+}
+
+/// Why the save at `path` cannot be copied, read without following a link.
+fn why_not_copyable(path: &Path) -> Option<&'static str> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(NOTHING_TO_COPY),
+        Err(_) => Some(CANNOT_COPY_THIS),
+        Ok(metadata) if metadata.is_dir() => Some(CANNOT_COPY_YET),
+        Ok(metadata) if metadata.is_file() && metadata.len() > MAX_COPY_BYTES => {
+            Some(CANNOT_COPY_YET)
+        }
+        Ok(metadata) if metadata.is_file() => None,
+        Ok(_) => Some(CANNOT_COPY_THIS),
+    }
 }
 
 /// The save, or for a save that does not exist yet its folder.
@@ -189,8 +217,7 @@ pub fn unwatchable_given(
     (closure_unknown && snapshot_closure_supported(emulator) && card_storage_unprotectable(&target))
         .then(|| UnwatchableSave {
             filesystem: filesystem_name(&target).unwrap_or_else(|| "not known".to_string()),
-            copyable: fs::symlink_metadata(save_path)
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_COPY_BYTES),
+            cannot_copy: why_not_copyable(save_path),
         })
 }
 
@@ -244,9 +271,11 @@ pub enum CopyStopped {
 impl std::fmt::Display for CopyStopped {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotASingleFile | Self::TooLarge { .. } => {
-                write!(formatter, "No copy was made. {CANNOT_COPY_YET}")
-            }
+            Self::TooLarge { .. } => write!(formatter, "No copy was made. {CANNOT_COPY_YET}"),
+            Self::NotASingleFile => write!(
+                formatter,
+                "No copy was made: this save is not a single file EmuWiz can copy (a folder, a link or a device)."
+            ),
             Self::OriginalChanged => write!(
                 formatter,
                 "No copy was made: the original save changed while it was being copied. Something is using it now; try again once it has finished."
@@ -518,15 +547,24 @@ pub fn record_working_copy(
 }
 
 /// Every remembered copy whose file is still a regular file, newest first.
-/// Unreadable records are skipped (they are EmuWiz's own notes, not saves).
+/// Only the newest record for each copy path counts (a path reused for
+/// another save's copy is that save's copy now). Unreadable records are
+/// skipped (they are EmuWiz's own notes, not saves).
 pub fn working_copies(root: &Path) -> Vec<WorkingCopy> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
-    let mut found: Vec<WorkingCopy> = entries
+    let mut records: Vec<(WorkingCopy, u32)> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
         .filter_map(|entry| {
+            // `<key>-<seconds>-<attempt>.json`: the attempt orders records
+            // made in the same second.
+            let attempt = entry
+                .path()
+                .file_stem()
+                .and_then(|stem| stem.to_str()?.rsplit('-').next()?.parse().ok())
+                .unwrap_or(0);
             let file = fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -534,19 +572,24 @@ pub fn working_copies(root: &Path) -> Vec<WorkingCopy> {
                 .ok()?;
             let mut body = Vec::new();
             file.take(64 * 1024).read_to_end(&mut body).ok()?;
-            serde_json::from_slice::<WorkingCopy>(&body).ok()
+            Some((serde_json::from_slice::<WorkingCopy>(&body).ok()?, attempt))
         })
+        .collect();
+    records.sort_by(|(a, a_attempt), (b, b_attempt)| {
+        b.made_unix_seconds
+            .cmp(&a.made_unix_seconds)
+            .then_with(|| b_attempt.cmp(a_attempt))
+            .then_with(|| a.copy.cmp(&b.copy))
+    });
+    let mut seen = std::collections::HashSet::new();
+    records
+        .into_iter()
+        .map(|(record, _)| record)
+        .filter(|record| seen.insert(record.copy.clone()))
         .filter(|record| {
             fs::symlink_metadata(&record.copy).is_ok_and(|metadata| metadata.is_file())
         })
-        .collect();
-    found.sort_by(|a, b| {
-        b.made_unix_seconds
-            .cmp(&a.made_unix_seconds)
-            .then_with(|| a.copy.cmp(&b.copy))
-    });
-    found.dedup_by(|a, b| a.copy == b.copy);
-    found
+        .collect()
 }
 
 /// The remembered copies of one original save, newest first.

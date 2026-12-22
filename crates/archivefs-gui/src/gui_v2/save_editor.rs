@@ -1720,8 +1720,10 @@ fn replace_blocked(state: &State) -> bool {
 
 /// The disabled hover for a write: the storage reason only when that is why.
 fn blocked_reason(state: &State) -> &'static str {
-    if replace_blocked(state) {
-        archivefs_core::save_storage_guard::CANNOT_CHANGE_HERE
+    if replace_blocked(state)
+        && let Some(reason) = &state.unwatchable
+    {
+        reason.sentence()
     } else {
         "Waiting for the current step to finish."
     }
