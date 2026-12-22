@@ -181,15 +181,15 @@ pub(crate) fn hero_banner_art(
     );
     if let Some(texture) = art {
         let size = texture.size_vec2();
+        // The banner is short: show most of the picture's height (its
+        // subject sits in the middle) and give it at least ~30% of the width.
         let natural = rect.height() * size.x / size.y;
-        let shown = natural.max(rect.width() * 0.55).min(rect.width());
+        let shown = (natural / 0.72).max(rect.width() * 0.3).min(rect.width());
         let image =
             egui::Rect::from_min_max(egui::pos2(rect.right() - shown, rect.top()), rect.max);
-        let full = shown.max(natural);
-        let uv = egui::Rect::from_min_max(
-            egui::pos2(1.0 - shown / full, 0.0),
-            egui::pos2(1.0, (rect.height() / (full * size.y / size.x)).min(1.0)),
-        );
+        let span = (rect.height() / (shown * size.y / size.x)).min(1.0);
+        let top = (0.46 - span / 2.0).clamp(0.0, 1.0 - span);
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, top), egui::pos2(1.0, top + span));
         let corners = egui::CornerRadius {
             nw: 0,
             sw: 0,
