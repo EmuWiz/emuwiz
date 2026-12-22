@@ -288,36 +288,99 @@ pub fn core_own_name(
     core_file: &Path,
     probe: &dyn crate::launch::libretro_probe::ProbeLauncher,
 ) -> Result<String, String> {
+    use crate::launch::libretro_probe::{ProbeError, probe_core_library_name};
     let shown = core_file.file_name().unwrap_or_default().to_string_lossy();
-    // Packages link one core file to another; the probe takes no links.
-    let real = std::fs::canonicalize(core_file)
-        .map_err(|e| format!("RetroArch's {shown} could not be read: {e}"))?;
-    // Asked once for each core file as it is on disk; a failure is asked again.
-    type Asked = std::collections::HashMap<(PathBuf, u64, i64, i64, u64), String>;
-    static ASKED: std::sync::LazyLock<std::sync::Mutex<Asked>> =
-        std::sync::LazyLock::new(Default::default);
-    let key = std::fs::metadata(&real).ok().map(|m| {
-        use std::os::unix::fs::MetadataExt;
-        (real.clone(), m.ino(), m.ctime(), m.ctime_nsec(), m.len())
+    let (file, helper) = (core_file.to_path_buf(), Helper(probe.child()));
+    let asked = in_time(ASK_TIME, move || {
+        // Packages link one core file to another; the probe takes no links.
+        let real = std::fs::canonicalize(file)?;
+        // Asked once for each core file as it is on disk; a failure is asked again.
+        type Asked = std::collections::HashMap<(PathBuf, u64, i64, i64, u64), String>;
+        static ASKED: std::sync::LazyLock<std::sync::Mutex<Asked>> =
+            std::sync::LazyLock::new(Default::default);
+        let key = std::fs::metadata(&real).ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (real.clone(), m.ino(), m.ctime(), m.ctime_nsec(), m.len())
+        });
+        let known = key
+            .as_ref()
+            .and_then(|key| ASKED.lock().ok()?.get(key).cloned());
+        if let Some(name) = known {
+            return Ok(Ok(name));
+        }
+        let name = probe_core_library_name(&real, &helper).map(|found| found.library_name);
+        if let (Some(key), Ok(name), Ok(mut asked)) = (key, &name, ASKED.lock()) {
+            asked.insert(key, name.clone());
+        }
+        Ok::<_, std::io::Error>(name)
     });
-    let known = key
-        .as_ref()
-        .and_then(|key| ASKED.lock().ok()?.get(key).cloned());
-    if let Some(name) = known {
-        return Ok(name);
+    match asked {
+        Some(Ok(Ok(name))) => Ok(name),
+        Some(Err(why)) => Err(format!("RetroArch's {shown} could not be read: {why}")),
+        Some(Ok(Err(ProbeError::IsolationUnavailable(why)))) => Err(format!(
+            "{ISOLATION_MISSING} Nothing was changed. You can still copy the code and add it in \
+             RetroArch yourself. (Core: {shown}. Details: {why}.)"
+        )),
+        Some(Ok(Err(why))) => Err(format!(
+            "EmuWiz could not ask RetroArch's {shown} which cheat folder it uses, so nothing was \
+             changed ({why:?})."
+        )),
+        None => Err(format!(
+            "The drive with RetroArch's {shown} is not answering, so EmuWiz could not check which \
+             cheat folder it uses. Nothing was changed. Reconnect the drive, then try again."
+        )),
     }
-    let name = crate::launch::libretro_probe::probe_core_library_name(&real, probe)
-        .map(|found| found.library_name)
-        .map_err(|e| {
-            format!(
-                "EmuWiz could not ask RetroArch's {shown} which cheat folder it uses, so nothing \
-                 was changed ({e:?})."
-            )
-        })?;
-    if let (Some(key), Ok(mut asked)) = (key, ASKED.lock()) {
-        asked.insert(key, name.clone());
+}
+
+/// Why a cheat is refused where the locked-down helper cannot run.
+const ISOLATION_MISSING: &str = "RetroArch names its cheat folder after the core, and EmuWiz only \
+     asks a core for its name inside a locked-down helper. This computer does not offer the \
+     protection that needs (Linux Landlock, in the system's kernel), so EmuWiz cannot tell which \
+     folder is right.";
+
+/// How to start the helper, worked out before the core's drive is touched.
+struct Helper(std::io::Result<(PathBuf, Vec<String>, Vec<(String, String)>)>);
+
+impl crate::launch::libretro_probe::ProbeLauncher for Helper {
+    fn child(&self) -> std::io::Result<(PathBuf, Vec<String>, Vec<(String, String)>)> {
+        match &self.0 {
+            Ok(child) => Ok(child.clone()),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
     }
-    Ok(name)
+}
+
+/// The helper itself ends after 5 seconds; the rest is for a slow drive.
+const ASK_TIME: std::time::Duration = std::time::Duration::from_secs(15);
+/// Questions that may be open at once, those stuck on a drive included.
+const MAX_ASKING: usize = 4;
+static ASKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Runs `work` on its own thread and waits no longer than `limit`: `None` when
+/// it did not answer, or when too many earlier ones still have not.
+fn in_time<T: Send + 'static>(
+    limit: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    use std::sync::atomic::Ordering::SeqCst;
+    struct Asking;
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            ASKING.fetch_sub(1, SeqCst);
+        }
+    }
+    let before = ASKING.fetch_add(1, SeqCst);
+    let asking = Asking;
+    if before >= MAX_ASKING {
+        return None;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = work();
+        drop(asking);
+        let _ = sender.send(answer);
+    });
+    receiver.recv_timeout(limit).ok()
 }
 
 /// Refuses a core that does not read `folder`.
@@ -331,9 +394,10 @@ pub fn core_reads_folder(
         return Ok(());
     }
     Err(format!(
-        "The {} in your RetroArch is really the {own} core, not {folder}. This cheat was made for \
-         {folder} and would do nothing there, so nothing was changed. To use it, install the \
-         {folder} core in RetroArch.",
+        "The {} in your RetroArch calls itself {own}, not {folder}: it is another core, or a \
+         version with a new name. This cheat was tested in {folder}, and RetroArch would not read \
+         it from that core's folder, so nothing was changed. You can still copy the code and try \
+         it in RetroArch yourself.",
         core_file.file_name().unwrap_or_default().to_string_lossy()
     ))
 }
@@ -349,6 +413,25 @@ pub fn discover_checked_target(rule: &'static ExportRule) -> Result<RetroArchTar
         )?;
     }
     Ok(target)
+}
+
+/// Core files that are links to another file. RetroArch loads them like any
+/// other core, but the shared discovery leaves them out; here they are needed,
+/// because such a core is often not the one its file name says.
+fn linked_cores(folder: &Path) -> Vec<(String, PathBuf)> {
+    let mut found: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let stem = name.strip_suffix("_libretro.so")?.to_string();
+            Some((stem, entry.path()))
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// The one RetroArch setup EmuWiz can use (the same discovery and choice as
@@ -388,7 +471,7 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
         .iter()
         .position(|p| p.profile_id == profile.profile_id)
         .ok_or("RetroArch's setup could not be matched to its cores")?;
-    let cores: Vec<(String, PathBuf)> = discovery
+    let mut cores: Vec<(String, PathBuf)> = discovery
         .environment
         .profiles
         .get(index)
@@ -397,6 +480,17 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
         .filter(|c| !c.full_path.lossy)
         .map(|c| (c.core_stem.clone(), PathBuf::from(&c.full_path.display)))
         .collect();
+    let folder = discovery
+        .environment
+        .profiles
+        .get(index)
+        .into_iter()
+        .flat_map(|p| &p.paths)
+        .filter(|p| p.purpose == crate::emulator_environment::retroarch::PathPurpose::Cores)
+        .find_map(|p| p.resolved_path.as_ref().filter(|path| !path.lossy));
+    if let Some(folder) = folder {
+        cores.extend(linked_cores(Path::new(&folder.display)));
+    }
     let core_file = cores
         .iter()
         .find(|(stem, _)| stem == rule.core_stem)

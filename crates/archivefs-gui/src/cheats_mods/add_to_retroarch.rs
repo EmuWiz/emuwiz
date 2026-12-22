@@ -118,6 +118,19 @@ fn place_of(target: &Target, place: &Place) -> Result<ChtPlace, String> {
     cht_add::place_for(&target.request, &(place.own_name)(core)?)
 }
 
+/// Asks again just before a change: the core may have been replaced since.
+fn still_there(target: Option<&Target>, shown: &ChtPlace, place: &Place) -> Result<(), String> {
+    let now = place_of(target.ok_or("No game is selected.")?, place)?;
+    if now == *shown {
+        return Ok(());
+    }
+    Err(
+        "RetroArch's core changed while this was shown and now reads another cheat folder. \
+         Nothing was changed. Check again to see the new place."
+            .into(),
+    )
+}
+
 /// The cheats RetroArch has for a game now, each with a switch.
 #[derive(Default)]
 pub(crate) struct GameCheats {
@@ -159,10 +172,14 @@ impl GameCheats {
     }
 
     fn switch(&mut self, ctx: &egui::Context, listed: Listed, index: u32, on: bool) {
+        let target = self.target.clone();
         self.start(ctx, move |here| {
             let Listed { place, cheats, .. } = listed;
-            let said =
-                cht_add::switch(&place, &cheats, index, on, &here.data_dir, &here.idle).map(|_| {
+            let said = still_there(target.as_ref(), &place, here)
+                .and_then(|()| {
+                    cht_add::switch(&place, &cheats, index, on, &here.data_dir, &here.idle)
+                })
+                .map(|_| {
                     let word = if on { "on" } else { "off" };
                     format!("Switched {word}. Undo is in History.")
                 });
@@ -357,8 +374,9 @@ impl AddToRetroArch {
     pub(crate) fn write(&mut self, ctx: &egui::Context) {
         self.step = match std::mem::take(&mut self.step) {
             Step::Ready(checked) if !checked.plan.added.is_empty() => {
-                let plan = checked.plan.clone();
+                let (plan, target) = (checked.plan.clone(), self.target.clone());
                 let answer = self.spawn(ctx, move |place| {
+                    still_there(target.as_ref(), &plan.place, place)?;
                     cht_add::apply(&plan, "cheat page", &place.data_dir, &place.idle)
                 });
                 Step::Writing(checked, answer)
@@ -622,5 +640,18 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             mine.replace("true", "false")
         );
+
+        // The core was replaced while the list was shown.
+        list.test_place.as_mut().unwrap().own_name = |_| Ok("Another Core".into());
+        let Some(Ok(listed)) = list.shown.take() else {
+            unreachable!()
+        };
+        list.switch(&ctx, listed, index, true);
+        settle(&mut list);
+        let Some(Ok(listed)) = &list.shown else {
+            panic!("not listed")
+        };
+        assert!(matches!(&listed.said, Some(Err(why)) if why.contains("core changed")));
+        assert_eq!(cht_add::named(&listed.cheats[0].1), "Mine (off)");
     }
 }
