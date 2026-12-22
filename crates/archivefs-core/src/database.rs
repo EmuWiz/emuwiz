@@ -8615,6 +8615,7 @@ impl Database {
         scan_run_id: i64,
         folder: &RegisteredSourceFolder,
         archives: &[Archive],
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<ScanRunCounts>> {
         let source_folder_id = folder.id;
         let source_root = &folder.path;
@@ -8623,7 +8624,9 @@ impl Database {
             .connection
             .prepare(
                 "SELECT a.id, a.relative_path, a.size_bytes, a.modified_time_unix_seconds, \
-                 a.last_verified_missing_at, a.identity_report_json IS NULL, p.platform, p.source \
+                 a.last_verified_missing_at, \
+                 json_extract(CAST(a.identity_report_json AS TEXT), '$.platform'), \
+                 p.platform, p.source \
                  FROM archives a LEFT JOIN platform_assignments p \
                  ON p.archive_id = a.id AND p.is_current = 1 \
                  WHERE a.source_folder_id = ?1",
@@ -8635,10 +8638,14 @@ impl Database {
         // Rows never read whose system was vouched as Xbox after the last
         // full scan (the player confirmed it): read here, one disc at a time.
         let mut unread_xbox = HashSet::<i64>::new();
+        let (mut read_errors, mut deferred) = (0usize, 0usize);
         let rows = statement
             .query_map(params![source_folder_id], |row| {
                 let path: Vec<u8> = row.get(1)?;
-                let unreported: bool = row.get(5)?;
+                // No report, or one taken for another system (first seen
+                // as PS2, then confirmed Xbox): not yet read as Xbox.
+                let reported_as: Option<String> = row.get(5)?;
+                let unreported = reported_as.as_deref() != Some(XBOX_REPORT_PLATFORM);
                 let assignment = match (row.get(6)?, row.get(7)?) {
                     (Some(platform), Some(source)) => Some((platform, source)),
                     _ => None,
@@ -8700,18 +8707,42 @@ impl Database {
             // Only an Xbox disc confirmed since the last full scan is read
             // here; every other row stays untouched. Checked again after the
             // assignment above, which may have changed it.
+            // Cancel stops further reads at once; a disc not read keeps no
+            // report, so the next scan takes it. After a few read errors
+            // (storage that dropped out) the rest wait for the next scan
+            // rather than each asking a dead drive.
             if archive.kind == ArchiveKind::DirectGameImage && unread_xbox.contains(archive_id) {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    deferred += 1;
+                    continue;
+                }
+                if read_errors >= DISC_READ_ERRORS_PER_SCAN {
+                    deferred += 1;
+                    continue;
+                }
+                crate::exit_hold::progress();
                 let assignment = self.current_platform_assignment(*archive_id)?;
-                if is_vouched_xbox(assignment.as_ref()) {
-                    record_disc_identity(
+                if is_vouched_xbox(assignment.as_ref())
+                    && record_confirmed_xbox_disc(
                         self,
                         folder,
                         archive,
                         *archive_id,
                         assignment.as_ref().map(|(platform, _)| platform.as_str()),
-                    )?;
+                    )? == DiscRead::ReadError
+                {
+                    read_errors += 1;
                 }
+                crate::exit_hold::progress();
             }
+        }
+        if deferred > 0 || read_errors > 0 {
+            info!(
+                "unchanged reconciliation source={} confirmed_xbox_discs_deferred={} read_errors={}",
+                source_root.display(),
+                deferred,
+                read_errors
+            );
         }
 
         // A source can contain catalogue rows no longer present in the
@@ -12502,7 +12533,7 @@ fn scan_and_persist_folders_transaction(
         let persisted = match identities_recorded {
             Err(error) => Err(error),
             Ok(()) if fully_reused => database
-                .reconcile_fully_reused_source(scan_run_id, folder, &archives)?
+                .reconcile_fully_reused_source(scan_run_id, folder, &archives, control.cancel)?
                 .map(Ok)
                 .unwrap_or_else(|| {
                     persist_one_folder(
@@ -13021,6 +13052,84 @@ fn is_vouched_xbox(assignment: Option<&(String, String)>) -> bool {
         IdentityPlatform::from_catalogue(Some(platform)) == IdentityPlatform::Xbox
             && platform_source_vouches_for_disc_identity(source)
     })
+}
+
+/// How the identity report records the original Xbox (`IdentityPlatform`'s
+/// serialized name).
+const XBOX_REPORT_PLATFORM: &str = "xbox";
+
+/// Read errors on one source after which the quick path reads no more
+/// confirmed Xbox discs in this scan.
+const DISC_READ_ERRORS_PER_SCAN: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscRead {
+    /// A report was kept: with a title ID, or saying what the disc is not.
+    Recorded,
+    /// The disc could not be read (storage away or failing): nothing was
+    /// kept, so the next scan tries again.
+    ReadError,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Confirmed Xbox discs the quick path tried to read on this thread.
+    static CONFIRMED_XBOX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reads one confirmed Xbox disc on the quick path. A report is kept unless
+/// the disc could not be read at all: then nothing is kept and the next scan
+/// tries again. A disc that was read but is not an Xbox disc keeps its
+/// report, so it is not read on every scan.
+fn record_confirmed_xbox_disc(
+    database: &mut Database,
+    folder: &RegisteredSourceFolder,
+    archive: &Archive,
+    archive_id: i64,
+    effective_platform: Option<&str>,
+) -> Result<DiscRead> {
+    #[cfg(test)]
+    CONFIRMED_XBOX_READS.with(|reads| reads.set(reads.get() + 1));
+    let trusted = crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
+    let report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
+        &archive.path,
+        effective_platform,
+        &trusted,
+    );
+    if report.verified_xbox_title_id().is_none() && disc_read_failed(&archive.path, &trusted) {
+        return Ok(DiscRead::ReadError);
+    }
+    database.persist_identity_report(archive_id, archive, Some(&report))?;
+    Ok(DiscRead::Recorded)
+}
+
+/// Whether a disc that gave no title ID simply could not be read now: it
+/// cannot be opened (gone, storage dropped out, no permission), or one block
+/// where an Xbox disc keeps its volume cannot be read. A file that opens and
+/// reads is a real answer ("not an Xbox disc"), never a read error.
+fn disc_read_failed(path: &Path, trusted: &crate::safe_read::TrustedRoots) -> bool {
+    use crate::safe_read::SafeReadRefusal;
+    use std::os::unix::fs::FileExt;
+    match crate::safe_read::open_bounded_read(path, trusted) {
+        Err(
+            SafeReadRefusal::Unreadable(_)
+            | SafeReadRefusal::UnresolvableTarget(_)
+            | SafeReadRefusal::OpenFailed(_)
+            | SafeReadRefusal::ChangedWhileOpening,
+        ) => true,
+        Err(_) => false,
+        Ok(file) => {
+            let file = file.into_file();
+            let volume = 0x10000_u64;
+            let at = match file.metadata() {
+                Ok(facts) if facts.len() >= volume + 2048 => volume,
+                Ok(_) => 0,
+                Err(_) => return true,
+            };
+            let mut block = [0_u8; 2048];
+            file.read_at(&mut block, at).is_err()
+        }
+    }
 }
 
 /// Reads one disc's identity and keeps the report, whatever it says: a disc
@@ -17240,6 +17349,197 @@ mod tests {
     /// only that disc: a PS2 disc beside it is not read again, the confirmed
     /// disc is not read again on later scans, and one that cannot be read
     /// keeps a report saying so without failing the scan.
+    /// A synthetic Xbox disc whose default.xbe carries title ID 4D530058.
+    fn synthetic_xbox_disc() -> Vec<u8> {
+        use crate::executable_signatures::XBE_CERTIFICATE_READ_BYTES;
+        let base = 0x10000_u32;
+        let certificate = 0x200_usize;
+        let mut xbe = vec![0_u8; certificate + XBE_CERTIFICATE_READ_BYTES];
+        xbe[0..4].copy_from_slice(b"XBEH");
+        xbe[0x104..0x108].copy_from_slice(&base.to_le_bytes());
+        xbe[0x118..0x11C].copy_from_slice(&(base + certificate as u32).to_le_bytes());
+        xbe[certificate + 8..certificate + 12].copy_from_slice(&0x4D53_0058_u32.to_le_bytes());
+        crate::xdvdfs_traversal::test_support::synthetic_single_root_file_image("DEFAULT.XBE", &xbe)
+    }
+
+    fn recorded_title(database: &Database, path: &str) -> Option<String> {
+        find_archive(&database.load_archives().unwrap(), path)
+            .identity_report
+            .as_ref()
+            .and_then(GameIdentityReport::verified_xbox_title_id)
+            .map(str::to_string)
+    }
+
+    /// A scan of `config` whose `before_persist` step runs `action` first,
+    /// with Cancel pressed or not.
+    fn scan_with(
+        database: &mut Database,
+        config: &Config,
+        cancel: bool,
+        action: impl FnOnce() + 'static,
+    ) {
+        let registered = database
+            .register_source_folders(&config.source_folders)
+            .unwrap();
+        let flag: &'static std::sync::atomic::AtomicBool =
+            Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+        nested_scan::test_hook::before_persist(move || {
+            action();
+            flag.store(cancel, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut ignore = |_: crate::job_progress::JobProgress| {};
+        let mut control = crate::ScanControl::new(flag, &mut ignore);
+        scan_and_persist_folders_controlled(
+            database,
+            &registered,
+            "test-scan",
+            &[],
+            &config.mount_root,
+            &mut control,
+        )
+        .unwrap();
+    }
+
+    fn confirmed_reads() -> usize {
+        super::CONFIRMED_XBOX_READS.with(|reads| reads.replace(0))
+    }
+
+    /// Cancel pressed while the quick path is about to read a confirmed
+    /// Xbox disc: it is not read and keeps no report, so the next scan
+    /// reads it.
+    #[test]
+    fn cancel_leaves_a_confirmed_xbox_disc_for_the_next_scan() {
+        let root = temp_dir("xbox-confirmed-cancel");
+        let (source, mount) = (root.join("source"), root.join("mount"));
+        let game = write_archive_file(&source, "xbox/Some Game (USA).iso", &synthetic_xbox_disc());
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        let id = find_archive(
+            &database.load_archives().unwrap(),
+            "xbox/Some Game (USA).iso",
+        )
+        .id;
+        database.set_manual_platform(id, "Xbox").unwrap();
+
+        confirmed_reads();
+        let watch = OpenWatch::new(&game);
+        scan_with(&mut database, &config, true, || {});
+        assert_eq!(
+            confirmed_reads(),
+            0,
+            "nothing is read once Cancel is pressed"
+        );
+        assert!(!watch.opened());
+        assert!(
+            find_archive(
+                &database.load_archives().unwrap(),
+                "xbox/Some Game (USA).iso"
+            )
+            .identity_report
+            .is_none(),
+            "a disc not read keeps no report"
+        );
+
+        scan_and_persist(&mut database, &config, "next-scan").unwrap();
+        assert_eq!(
+            recorded_title(&database, "xbox/Some Game (USA).iso").as_deref(),
+            Some("4D530058")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Storage that dropped out: a disc that cannot be read keeps no report
+    /// (so the next scan tries again), and after a few read errors the rest
+    /// are left for the next scan instead of each asking a dead drive.
+    #[test]
+    fn a_read_error_keeps_no_report_and_the_tries_per_scan_are_limited() {
+        let root = temp_dir("xbox-confirmed-read-error");
+        let (source, mount) = (root.join("source"), root.join("mount"));
+        let names: Vec<String> = (1..=5)
+            .map(|n| format!("xbox/Game {n} (USA).iso"))
+            .collect();
+        for name in &names {
+            write_archive_file(&source, name, &synthetic_xbox_disc());
+        }
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        for name in &names {
+            let id = find_archive(&database.load_archives().unwrap(), name).id;
+            database.set_manual_platform(id, "Xbox").unwrap();
+        }
+
+        // The folder is gone by the time the discs are read.
+        let (here, away) = (source.join("xbox"), source.join("xbox-away"));
+        let (from, to) = (here.clone(), away.clone());
+        confirmed_reads();
+        scan_with(&mut database, &config, false, move || {
+            fs::rename(&from, &to).unwrap();
+        });
+        assert_eq!(
+            confirmed_reads(),
+            super::DISC_READ_ERRORS_PER_SCAN,
+            "after the limit the rest wait for the next scan"
+        );
+        for name in &names {
+            assert!(
+                find_archive(&database.load_archives().unwrap(), name)
+                    .identity_report
+                    .is_none(),
+                "{name}: a read error keeps no report"
+            );
+        }
+
+        fs::rename(&away, &here).unwrap();
+        scan_and_persist(&mut database, &config, "storage-back").unwrap();
+        for name in &names {
+            assert_eq!(
+                recorded_title(&database, name).as_deref(),
+                Some("4D530058"),
+                "{name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A disc first taken for PS2 (its folder said so) and then confirmed
+    /// as Xbox has a report for the wrong system: it counts as unread.
+    #[test]
+    fn a_report_for_another_system_counts_as_unread_once_confirmed_xbox() {
+        let root = temp_dir("xbox-confirmed-was-ps2");
+        let (source, mount) = (root.join("source"), root.join("mount"));
+        write_archive_file(&source, "ps2/Some Game (USA).iso", &synthetic_xbox_disc());
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        let archive = find_archive(
+            &database.load_archives().unwrap(),
+            "ps2/Some Game (USA).iso",
+        )
+        .clone();
+        assert_eq!(
+            archive.platform.as_deref(),
+            Some("PS2"),
+            "sanity: taken for PS2"
+        );
+        assert_eq!(
+            archive
+                .identity_report
+                .as_ref()
+                .map(|report| report.platform),
+            Some(IdentityPlatform::PlayStation2),
+            "sanity: read as PS2 first"
+        );
+        database.set_manual_platform(archive.id, "Xbox").unwrap();
+        scan_and_persist(&mut database, &config, "rescan").unwrap();
+        assert_eq!(
+            recorded_title(&database, "ps2/Some Game (USA).iso").as_deref(),
+            Some("4D530058")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_scan_records_an_xbox_title_id_only_for_a_vouched_system() {
         use crate::executable_signatures::XBE_CERTIFICATE_READ_BYTES;

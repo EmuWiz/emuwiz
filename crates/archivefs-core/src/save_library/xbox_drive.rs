@@ -1123,6 +1123,10 @@ pub struct DriveSaves {
     pub in_use_by_play: bool,
     /// The saves, or why they were not read (in plain words).
     pub listing: Result<DriveListing, String>,
+    /// Not read because xemu or another program had it open (or that could
+    /// not be ruled out): worth looking again once it is closed, which
+    /// costs only the process check until then.
+    pub busy: bool,
 }
 
 /// The saves on every xemu drive in `drives` ((profile id, drive), the one
@@ -1140,19 +1144,30 @@ pub fn saves_on_drives(
             known.in_use_by_play |= play_profile == Some(profile.as_str());
             continue;
         }
-        let listing = DriveClosed::prove(observer, drive).and_then(|held| {
-            let listing = held.guard(|| list_saves(drive)).map_err(|e| e.to_string())?;
-            if held.still_closed() {
-                Ok(listing)
-            } else {
-                Err("xemu or another program opened the drive while it was being read. Close it and look again.".into())
+        let mut busy = false;
+        let listing = match DriveClosed::prove(observer, drive) {
+            Err(why) => {
+                busy = true;
+                Err(why)
             }
-        });
+            Ok(held) => held
+                .guard(|| list_saves(drive))
+                .map_err(|e| e.to_string())
+                .and_then(|listing| {
+                    if held.still_closed() {
+                        Ok(listing)
+                    } else {
+                        busy = true;
+                        Err("xemu or another program opened the drive while it was being read. Close it and look again.".into())
+                    }
+                }),
+        };
         out.push(DriveSaves {
             drive: drive.clone(),
             used_by: vec![profile.clone()],
             in_use_by_play: play_profile == Some(profile.as_str()),
             listing,
+            busy,
         });
     }
     out
@@ -1179,9 +1194,10 @@ pub fn saves_for_title<'a>(
 mod whole_drive;
 pub use whole_drive::{
     BEFORE_RESTORE_SUFFIX, ConsoleMatch, DRIVE_BACKUP_IDENTITY, DiskNeed, DriveContext,
-    DriveRestoreDone, DriveRestorePreview, DriveUndoDone, RestoreSpace, backup_drive,
-    delete_drive_backup, drive_backup_limit, drive_backups, drive_change_limit, drive_restores,
-    emulator_snapshot_count, preview_drive_restore, restore_drive, undo_drive_restore,
+    DriveRestoreDone, DriveRestorePreview, DriveUndoDone, DriveUndoError, RestoreSpace,
+    backup_drive, delete_drive_backup, drive_backup_limit, drive_backups, drive_change_limit,
+    drive_restores, emulator_snapshot_count, preview_drive_restore, restore_drive,
+    undo_drive_restore,
 };
 
 #[cfg(test)]
