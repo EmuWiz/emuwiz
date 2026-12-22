@@ -461,7 +461,8 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         ("Nintendo - Game Boy (Private)", "platform = \"Game Boy\""),
         ("Nintendo - Game Boy (Private)", "enabled = false"),
     ];
-    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy", "Dreamcast", "DOS"]);
+    let (folder, mut app) = dat_page(&context, &lists, &["Game Boy", "Dreamcast", "DOS"]);
+    let saved = || std::fs::read_to_string(folder.path().join("dat_sources.toml")).unwrap();
     let listed = |output: &egui::FullOutput| {
         let texts = text(output);
         let rows = texts
@@ -497,8 +498,8 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         let ui = &app.native_workflows.as_ref().unwrap().app.sources_ui;
         ui.dat_sources_ui
             .needs_system
-            .keys()
-            .cloned()
+            .iter()
+            .flat_map(|asked| asked.keys().cloned())
             .collect::<Vec<_>>()
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -533,6 +534,84 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(listed(&settled(&context, &mut app)), three);
+
+    assert!(!saved().contains("platform = \"Dreamcast\""));
+    assert!(
+        !saved().contains("platform_automatic_declined"),
+        "EmuWiz may still set it by itself"
+    );
+
+    // The switches of the whole list do not hide those that need a system,
+    // whichever way it was opened.
+    fn list(app: &mut App) -> &mut crate::dat_sources_page::DatSourcesPageUi {
+        let native = app.native_workflows.as_mut().unwrap();
+        &mut native.app.sources_ui.dat_sources_ui
+    }
+    list(&mut app).show_all_local_dat_sources = false;
+    list(&mut app).show_unassigned_local_dat_sources = false;
+    assert_eq!(listed(&settled(&context, &mut app)), three);
+    list(&mut app).needs_system = None;
+    assert_eq!(listed(&settled(&context, &mut app)), three);
+    list(&mut app).local_source_query = "Catalogue 2".into();
+    let output = settled(&context, &mut app);
+    assert_eq!(listed(&output), ["Catalogue 2"]);
+    let texts = text(&output);
+    let line = "Showing 1 of the 3 catalogues that need a system.";
+    assert!(texts.iter().any(|one| one == line), "{texts:#?}");
+    list(&mut app).local_source_query.clear();
+
+    // Saved before another edit: only the choice is taken back, at once.
+    press(&context, &mut app, "Use it for Sega Dreamcast");
+    settled(&context, &mut app);
+    assert!(saved().contains("platform = \"Dreamcast\""));
+    app.catalogue_page().unwrap().apply(
+        crate::dat_sources_page::DatSourcesPageAction::SetEnabled {
+            id: "6".into(),
+            enabled: false,
+        },
+    );
+    settled(&context, &mut app);
+    let undo = |app: &mut App| {
+        for _ in 0..30 {
+            input(&context, app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
+        }
+        press(&context, app, "Undo");
+        while asked(app).len() != 3 {
+            assert!(std::time::Instant::now() < deadline, "{:?}", asked(app));
+            frame(&context, app, DAT_WINDOW);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(listed(&settled(&context, app)), three);
+        assert!(!saved().contains("platform = \"Dreamcast\""));
+        assert!(!saved().contains("platform_automatic_declined"));
+        let page = app.catalogue_page().unwrap();
+        assert!(page.is_dirty(), "the other edit still waits");
+        let rows = page.view().rows;
+        assert!(!rows.iter().find(|row| row.id == "6").unwrap().enabled);
+    };
+    undo(&mut app);
+
+    // Chosen beside the edit: not saved, and taken back the same way.
+    press(&context, &mut app, "Use it for Sega Dreamcast");
+    let output = settled(&context, &mut app);
+    assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
+    undo(&mut app);
+
+    // Or both are saved where the line says so.
+    press(&context, &mut app, "Use it for Sega Dreamcast");
+    settled(&context, &mut app);
+    assert!(app.catalogue_page().unwrap().is_dirty());
+    for _ in 0..30 {
+        input(&context, &mut app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
+    }
+    press(&context, &mut app, "Save now");
+    settled(&context, &mut app);
+    let page = app.catalogue_page().unwrap();
+    assert!(!page.is_dirty());
+    let rows = page.view().rows;
+    let row = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row("1").platform_id.as_deref(), Some("Dreamcast"));
+    assert!(!row("6").enabled);
 
     press(&context, &mut app, "Show all");
     let output = settled(&context, &mut app);

@@ -687,13 +687,16 @@ pub(super) fn play_source_from(
 }
 
 /// The catalogues the status asks a system for, with the systems they name.
+/// `None` before catalogues and games are counted.
 fn needs_system(
     status: &archivefs_core::dat::workflow_status::WorkflowStatus,
-) -> BTreeMap<String, Vec<String>> {
-    let choices = status.systems_to_choose();
-    let ids = choices.iter();
-    ids.map(|one| (one.id.clone(), one.systems.clone()))
-        .collect()
+) -> Option<BTreeMap<String, Vec<String>>> {
+    (status.catalogues.is_some() && status.games.is_some()).then(|| {
+        let choices = status.systems_to_choose();
+        let ids = choices.iter();
+        ids.map(|one| (one.id.clone(), one.systems.clone()))
+            .collect()
+    })
 }
 
 impl NativeWorkflows {
@@ -3736,7 +3739,8 @@ impl NativeWorkflows {
         let status = page.workflow_status(identification);
         let list = &mut self.app.sources_ui.dat_sources_ui;
         if list.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::NeedsSystem {
-            list.needs_system = needs_system(&status);
+            // While it counts anew, the list stays.
+            list.needs_system = needs_system(&status).or(list.needs_system.take());
         }
         let ui_state = &mut self.status_ui;
         let ask = if details {
