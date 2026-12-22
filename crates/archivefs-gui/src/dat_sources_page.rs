@@ -919,7 +919,7 @@ pub(crate) struct DatSourcesPageView {
     /// until they are counted.
     pub(crate) no_intro_in_use: Option<archivefs_core::dat::catalogue_overview::ProviderInUse>,
     pub(crate) no_intro_status:
-        Option<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>,
+        Option<Arc<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>>,
     pub(crate) no_intro_status_error: Option<String>,
     /// The pack is still being read: whether one is installed is not known.
     pub(crate) no_intro_checking: bool,
@@ -3644,7 +3644,9 @@ pub(crate) struct DatSourcesPageState {
     no_intro_delta: Option<NoIntroPackDelta>,
     no_intro_installed: Option<NoIntroPackInspection>,
     no_intro_check: Option<std::sync::mpsc::Receiver<no_intro_check::Saved>>,
-    no_intro_status: Option<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>,
+    /// Shared with the view: it lists every catalogue of the pack.
+    no_intro_status:
+        Option<Arc<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>>,
     no_intro_status_error: Option<String>,
     no_intro_action_error: Option<String>,
     no_intro_import_status: Option<NoIntroPackImportStatus>,

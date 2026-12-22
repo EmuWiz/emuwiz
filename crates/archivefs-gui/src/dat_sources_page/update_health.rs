@@ -75,29 +75,33 @@ pub(super) fn no_intro_versions(
     versions
 }
 
+/// Version, checksum and conflict of every No-Intro catalogue, by the path of
+/// EmuWiz's own copy. Made once for a whole list: looking through all of them
+/// for each entry built over a hundred thousand paths every frame.
+type NoIntroMetadata = std::collections::HashMap<PathBuf, (Option<String>, Option<String>, bool)>;
+
 fn cached_no_intro_metadata(
     status: &archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport,
     root: &Path,
-    path: &Path,
-) -> Option<(Option<String>, Option<String>, bool)> {
+) -> NoIntroMetadata {
+    let mut all = NoIntroMetadata::new();
     for snapshot in &status.snapshots {
+        let dats = root
+            .join("snapshots")
+            .join(&snapshot.snapshot_sha256)
+            .join("dats");
         for (index, member) in snapshot.members.iter().enumerate() {
-            if root
-                .join("snapshots")
-                .join(&snapshot.snapshot_sha256)
-                .join("dats")
-                .join(format!("{index}.dat"))
-                == path
-            {
-                return Some((
-                    member.upstream_version.clone(),
-                    Some(member.dat_member_sha256.clone()),
-                    snapshot.invalid || snapshot.unresolved,
-                ));
-            }
+            all.entry(dats.join(format!("{index}.dat")))
+                .or_insert_with(|| {
+                    (
+                        member.upstream_version.clone(),
+                        Some(member.dat_member_sha256.clone()),
+                        snapshot.invalid || snapshot.unresolved,
+                    )
+                });
         }
     }
-    None
+    all
 }
 
 impl DatSourcesPageState {
@@ -106,13 +110,11 @@ impl DatSourcesPageState {
     fn cached_pack_metadata(
         &self,
         entry: &DatSourceEntry,
+        no_intro: &NoIntroMetadata,
     ) -> (Option<String>, Option<String>, bool) {
         let path = &entry.path;
-        if let Some(status) = &self.no_intro_status
-            && let Ok(root) = archivefs_core::app_dirs::data_path("no_intro_pack")
-            && let Some(metadata) = cached_no_intro_metadata(status, &root, path)
-        {
-            return metadata;
+        if let Some(metadata) = no_intro.get(path) {
+            return metadata.clone();
         }
         if let Some(sha256) = self.tosec_managed_view.active_sha256.as_deref()
             && archivefs_core::dat::update_health::valid_sha256(sha256)
@@ -187,6 +189,13 @@ impl DatSourcesPageState {
             .filter(|entry| conflicting_ids.contains(&entry.id))
             .map(|entry| &entry.path)
             .collect::<BTreeSet<_>>();
+        let no_intro = match (
+            &self.no_intro_status,
+            archivefs_core::app_dirs::data_path("no_intro_pack"),
+        ) {
+            (Some(status), Ok(root)) => cached_no_intro_metadata(status, &root),
+            _ => NoIntroMetadata::new(),
+        };
         let mut rows = Vec::new();
         for row in managed.iter().filter(|row| {
             row.configured
@@ -233,7 +242,8 @@ impl DatSourcesPageState {
                 continue;
             }
             let report = self.validations.get(&entry.id);
-            let (pack_version, pack_sha256, pack_conflict) = self.cached_pack_metadata(entry);
+            let (pack_version, pack_sha256, pack_conflict) =
+                self.cached_pack_metadata(entry, &no_intro);
             let mut versions = report
                 .into_iter()
                 .flat_map(|report| &report.files)

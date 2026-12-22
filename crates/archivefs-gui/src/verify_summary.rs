@@ -72,7 +72,7 @@ pub(crate) fn build(view: &DatSourcesPageView) -> VerifyHealthView {
         coverage_count: view.coverage_sources.len(),
         coverage_loaded,
         no_intro: no_intro_health(
-            view.no_intro_status.as_ref(),
+            view.no_intro_status.as_deref(),
             // Still being read counts as not known, never as "no pack".
             view.no_intro_status_error.is_some() || view.no_intro_checking,
         ),
