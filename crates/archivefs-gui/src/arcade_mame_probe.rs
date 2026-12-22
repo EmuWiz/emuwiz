@@ -123,6 +123,9 @@ struct State {
     inflight: HashMap<Id, Inflight>,
     /// Answers being re-validated on a worker (never on the window thread).
     revalidating: std::collections::HashSet<Id>,
+    /// Answers dropped because the folder changed: until MAME is asked again,
+    /// a start that relied on the old answer is refused.
+    dropped: std::collections::HashSet<Id>,
     running: usize,
 }
 
@@ -444,6 +447,7 @@ fn lookup_inner(
                                 }
                             } else {
                                 state.done.remove(&id);
+                                state.dropped.insert(id.clone());
                             }
                         }
                         wake_ui();
@@ -491,7 +495,8 @@ fn lookup_inner(
         if !may_start {
             return None;
         }
-        // Nothing cached or running: start it.
+        // Nothing cached or running: start it. A dropped answer is replaced.
+        state.dropped.remove(&id);
         let cancel = Arc::new(AtomicBool::new(false));
         state.inflight.insert(
             id.clone(),
@@ -859,6 +864,50 @@ pub(crate) fn cancel_all() {
     {
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Right before MAME starts, on the worker: whether the answer held for this
+/// set folder still describes it. The window may have returned a held answer
+/// while a worker was still re-validating it; a folder that changed since is
+/// refused here with a reason, and its answer is dropped so the next Play asks
+/// MAME again. A set that is not a folder (a ZIP) was never probed this way.
+pub(crate) fn still_holds(executable: &Path, set_dir: &Path) -> Result<(), String> {
+    if !set_dir.is_dir() {
+        return Ok(());
+    }
+    let (extras, _) = configured_extra_rompaths();
+    let id: Id = (
+        executable.to_path_buf(),
+        set_dir.to_path_buf(),
+        extras.clone(),
+    );
+    let (held, was_dropped) = manager().state.lock().map_or((None, false), |state| {
+        (
+            state
+                .done
+                .get(&id)
+                .map(|entry| (entry.fingerprint.clone(), entry.dep_names.clone())),
+            state.dropped.contains(&id),
+        )
+    });
+    let changed = "The game's folder changed since EmuWiz checked it with MAME. Press Play again and it will be checked again.";
+    let Some((known, dep_names)) = held else {
+        // No answer is held. A folder that was never probed (judged another
+        // way) is not this check's to refuse; one whose answer was dropped is.
+        return if was_dropped {
+            Err(changed.into())
+        } else {
+            Ok(())
+        };
+    };
+    if fingerprint(executable, set_dir, &extras, &dep_names) == known {
+        return Ok(());
+    }
+    if let Ok(mut state) = manager().state.lock() {
+        state.done.remove(&id);
+        state.dropped.insert(id);
+    }
+    Err(changed.into())
 }
 
 /// Stops foreground probes for any folder other than `keep`.

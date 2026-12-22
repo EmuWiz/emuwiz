@@ -2057,6 +2057,15 @@ impl StandaloneLaunchState {
         thread::spawn(move || {
             let result = crate::storage_gate::before_launch(&storage)
                 .and_then(|()| prepare())
+                // On this worker, right before MAME starts: the answer the
+                // window held must still describe the folder as it is now.
+                .and_then(|request| {
+                    crate::arcade_mame_probe::still_holds(
+                        &request.expected_executable,
+                        &request.selected_content,
+                    )?;
+                    Ok(request)
+                })
                 .and_then(|request| StandaloneLaunchRequest::Mame(request).execute());
             let _ = sender.send(result);
         });

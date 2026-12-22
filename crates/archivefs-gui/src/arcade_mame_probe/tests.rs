@@ -914,3 +914,20 @@ fn a_second_lookup_joins_the_running_check_and_closing_stops_it() {
     assert!(!state.inflight.contains_key(&id), "check still running");
     assert!(!state.done.contains_key(&id) && !state.failed.contains_key(&id));
 }
+
+#[test]
+fn a_start_is_refused_when_the_folder_changed_since_the_answer_it_relied_on() {
+    let root = tempfile::tempdir().unwrap();
+    let exe = fake(root.path(), "m", "", "", "romset gam is good");
+    let dir = set_dir(root.path());
+    let _ = settle(&exe, &dir, &[]);
+    assert!(still_holds(&exe, &dir).is_ok(), "nothing changed yet");
+    // A ROM file appears (or goes) after the answer was held.
+    std::thread::sleep(Duration::from_millis(40));
+    std::fs::write(dir.join("rom.bin"), b"x").unwrap();
+    let refusal = still_holds(&exe, &dir).unwrap_err();
+    assert!(refusal.contains("changed"), "{refusal}");
+    // Until MAME has been asked again, it keeps refusing; it never starts on
+    // the old answer.
+    assert!(still_holds(&exe, &dir).is_err());
+}
