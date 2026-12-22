@@ -778,13 +778,16 @@ impl App {
                                 });
                             // While it slides open only a strip of it counts as
                             // page, and a jump ends there: jump until all of it
-                            // is there.
+                            // is there. Closed again there is nothing to jump to.
                             if jumps
                                 && !details.fully_open()
                                 && let Some(workflows) = self.native_workflows.as_mut()
                             {
-                                *workflows.jump_to_catalogues() = true;
-                                ui.ctx().request_repaint();
+                                let slides = open || details.body_response.is_some();
+                                *workflows.jump_to_catalogues() = slides;
+                                if slides {
+                                    ui.ctx().request_repaint();
+                                }
                             }
                         }
                         Route::Section(Section::Artwork) => self.artwork_metadata(ui, None),

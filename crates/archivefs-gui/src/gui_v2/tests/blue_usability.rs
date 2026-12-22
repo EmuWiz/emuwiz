@@ -295,80 +295,169 @@ fn page_keys_are_left_to_a_focused_text_field() {
     );
 }
 
-/// "Open it" beside a catalogue that can't be used shows that catalogue, also
-/// when Details was closed: while it slides open there is no page to go down.
-#[test]
-fn a_catalogue_opened_from_the_status_is_in_view_when_details_was_closed() {
+const DAT_WINDOW: [f32; 2] = [1280.0, 720.0];
+
+/// Sixty catalogues in a page whose Details are closed, as a person finds it
+/// (page tests start with them open). Number 40 has the wrong system, number
+/// 50 has none and is for a system whose games wait.
+fn long_dat_page(context: &egui::Context) -> (tempfile::TempDir, App) {
     use std::fmt::Write as _;
     let folder = tempfile::tempdir().unwrap();
     let mut registry = String::new();
     for number in 0..60 {
+        let (header, system) = match number {
+            40 => ("Nintendo - Virtual Boy", "platform = \"Sega Pico\"\n"),
+            50 => ("Nintendo - Game Boy (Private)", ""),
+            _ => ("Nintendo - Virtual Boy", "platform = \"Virtual Boy\"\n"),
+        };
         let file = folder.path().join(format!("{number}.dat"));
         std::fs::write(
             &file,
-            "<datafile><header><name>Nintendo - Virtual Boy</name></header><game name=\"A\">\
-             <rom name=\"a.vb\" size=\"4\" crc=\"00000001\"/></game></datafile>",
+            format!(
+                "<datafile><header><name>{header}</name></header><game name=\"A\">\
+                 <rom name=\"a.bin\" size=\"4\" crc=\"00000001\"/></game></datafile>"
+            ),
         )
         .unwrap();
-        let system = if number == 40 {
-            "Sega Pico"
-        } else {
-            "Virtual Boy"
-        };
         write!(
             registry,
             "[[sources]]\nid = \"{number}\"\ndisplay_name = \"Catalogue {number}\"\n\
-             path = \"{}\"\nkind = \"file\"\nenabled = true\npriority = 100\n\
-             platform = \"{system}\"\n\n",
+             path = \"{}\"\nkind = \"file\"\nenabled = true\npriority = 100\n{system}\n",
             file.display()
         )
         .unwrap();
     }
     let path = folder.path().join("dat_sources.toml");
     std::fs::write(&path, registry).unwrap();
-
-    let context = egui::Context::default();
-    let mut app = blue_app(&context, Vec::new());
+    let mut app = blue_app(context, Vec::new());
     app.router.current = Route::Section(Section::Dat);
-    let size = [1280.0, 720.0];
-    frame(&context, &mut app, size);
+    frame(context, &mut app, DAT_WINDOW);
+    app.auto_identify
+        .games_wait_for_a_catalogue_for_test("Game Boy");
     app.native_workflows
         .as_mut()
         .unwrap()
         .app
         .load_dat_sources_page(path);
-    let press = |app: &mut App, label: &str| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            let output = frame(&context, app, size);
-            if let Some(bounds) = text_bounds(&output, label).first() {
-                return click(&context, app, size, bounds.center());
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no {label}: {:#?}",
-                text(&output)
-            );
-            input(&context, app, size, vec![key(egui::Key::PageDown)]);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    };
-    // Open in page tests, closed for a person.
-    press(&mut app, "Details");
+    press(context, &mut app, "Details");
     for _ in 0..30 {
-        input(&context, &mut app, size, vec![key(egui::Key::PageUp)]);
+        input(context, &mut app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
     }
-    press(&mut app, "Show and repair them");
-    press(&mut app, "Open it");
-    let mut output = frame(&context, &mut app, size);
+    (folder, app)
+}
+
+/// Where `label` is, when all of it can be seen.
+fn seen(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+                clipped.clip_rect.contains_rect(bounds).then_some(bounds)
+            }
+            _ => None,
+        })
+}
+
+/// Goes down the page until `label` is in view, and clicks it.
+fn press(context: &egui::Context, app: &mut App, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let output = frame(context, app, DAT_WINDOW);
+        if let Some(bounds) = seen(&output, label) {
+            return click(context, app, DAT_WINDOW, bounds.center());
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {label}: {:#?}",
+            text(&output)
+        );
+        input(context, app, DAT_WINDOW, vec![key(egui::Key::PageDown)]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn settled(context: &egui::Context, app: &mut App) -> egui::FullOutput {
     for _ in 0..90 {
-        output = frame(&context, &mut app, size);
+        frame(context, app, DAT_WINDOW);
     }
+    frame(context, app, DAT_WINDOW)
+}
+
+fn still_jumps(app: &mut App) -> bool {
+    *app.native_workflows.as_mut().unwrap().jump_to_catalogues()
+}
+
+/// While Details slides open there is no page to go down yet.
+#[test]
+fn a_catalogue_opened_from_the_status_is_in_view_when_details_was_closed() {
+    let context = egui::Context::default();
+    let (_folder, mut app) = long_dat_page(&context);
+    press(&context, &mut app, "Show and repair them");
+    press(&context, &mut app, "Open it");
+    let output = settled(&context, &mut app);
     assert!(
-        top_of(&output, "Catalogue 40 · File").is_some(),
+        seen(&output, "Catalogue 40 · File").is_some(),
         "in view: {:#?}",
         text(&output)
     );
+    assert!(!still_jumps(&mut app));
+}
+
+#[test]
+fn choose_the_system_goes_to_the_list_when_details_was_closed() {
+    let context = egui::Context::default();
+    let (_folder, mut app) = long_dat_page(&context);
+    press(&context, &mut app, "Choose the system");
+    let output = settled(&context, &mut app);
+    assert!(
+        seen(&output, "Catalogue 50 · File").is_some(),
+        "in view: {:#?}",
+        text(&output)
+    );
+    assert!(!still_jumps(&mut app));
+}
+
+/// Nothing keeps the window drawing for a list that is not going to be shown.
+#[test]
+fn details_closed_on_the_way_open_ends_the_jump() {
+    let context = egui::Context::default();
+    let (_folder, mut app) = long_dat_page(&context);
+    press(&context, &mut app, "Show and repair them");
+    press(&context, &mut app, "Open it");
+    assert!(still_jumps(&mut app), "still sliding open");
+    let mut output = frame(&context, &mut app, DAT_WINDOW);
+    for pressed in [true, false] {
+        let header = seen(&output, "Details").expect("its header").center();
+        output = input(
+            &context,
+            &mut app,
+            DAT_WINDOW,
+            vec![
+                egui::Event::PointerMoved(header),
+                egui::Event::PointerButton {
+                    pos: header,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    let closed = |output: &egui::FullOutput, app: &mut App| {
+        assert!(top_of(output, "Verify library games…").is_none(), "closed");
+        assert!(!still_jumps(app));
+        let wait = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!(wait > std::time::Duration::ZERO, "draws on and on");
+    };
+    let output = settled(&context, &mut app);
+    closed(&output, &mut app);
+
+    // Asked for without opening Details at all.
+    *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
+    let output = settled(&context, &mut app);
+    closed(&output, &mut app);
 }
 
 // ------------------------------------------------- D3 Review identity
