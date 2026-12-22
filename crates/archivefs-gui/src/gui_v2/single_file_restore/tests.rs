@@ -72,6 +72,7 @@ fn prepared(w: &World, state: EmulatorQuiescence) -> Result<Box<Preview>, String
             snapshot: Box::new(w.snapshot.clone()),
             target: Box::new(w.target.clone()),
             records: dirs(w).record_root,
+            working_copy: None,
         },
         &Observed(state),
     ) {

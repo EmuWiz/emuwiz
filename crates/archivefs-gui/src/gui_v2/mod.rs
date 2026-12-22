@@ -1469,7 +1469,20 @@ impl App {
         copy.job = Some(id);
         copy.original = Some(original.clone());
         copy.result = None;
-        if !self.send(id, Command::SaveLocalCopy { original, folder }) {
+        let records = self
+            .saves_states
+            .snapshots
+            .root
+            .as_deref()
+            .map(archivefs_core::save_storage_guard::working_copy_root_beside);
+        if !self.send(
+            id,
+            Command::SaveLocalCopy {
+                original,
+                folder,
+                records,
+            },
+        ) {
             self.saves_states.snapshots.local_copy.job = None;
         }
     }

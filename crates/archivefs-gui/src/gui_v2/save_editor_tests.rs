@@ -662,3 +662,75 @@ fn a_file_no_format_knows_offers_the_templates_that_fit_it() {
     wait(&mut scene);
     assert!(visible(&mut scene).contains("Open with “Quest values”"));
 }
+
+#[test]
+fn a_working_copy_opens_named_as_one_beside_the_original_it_came_from() {
+    // Owner 2026-12-22: the copy on this computer opens in the Save Editor,
+    // clearly not the save the game uses, and is found as such however it is
+    // opened (EmuWiz's record of the copy, not its name).
+    let mut scene = scene();
+    read(&mut scene);
+    let local = scene._home.path().join("this-computer");
+    fs::create_dir(&local).unwrap();
+    let copy_path = local.join("Game.srm");
+    fs::write(&copy_path, zelda()).unwrap();
+    let records = scene._home.path().join("emuwiz/save-working-copies");
+    let record = archivefs_core::save_storage_guard::record_working_copy(
+        &records,
+        &scene.save,
+        &archivefs_core::save_storage_guard::LocalCopy {
+            path: copy_path.clone(),
+            sha256: String::new(),
+            bytes: 0,
+        },
+    )
+    .unwrap();
+    scene.state.copies_root = Some(records);
+    scene.state.open_path(&scene.ctx.clone(), copy_path.clone());
+    wait(&mut scene);
+    assert_eq!(scene.state.working_copy.as_ref(), Some(&record));
+    let text = visible(&mut scene);
+    for expected in [
+        "Working copy, not the save the game uses",
+        "The game still uses the original save at",
+        "never copies them back",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    // Opening the original again is the original, not the copy.
+    scene
+        .state
+        .open_path(&scene.ctx.clone(), scene.save.clone());
+    wait(&mut scene);
+    assert!(scene.state.working_copy.is_none());
+    assert!(!visible(&mut scene).contains("Working copy"));
+}
+
+#[test]
+fn a_save_on_a_drive_emuwiz_cannot_watch_says_so_before_any_change_is_prepared() {
+    let mut scene = scene();
+    opened(&mut scene);
+    scene.state.where_for_tests(
+        Some(archivefs_core::save_storage_guard::UnwatchableSave {
+            filesystem: "SMB".into(),
+        }),
+        None,
+    );
+    let document = &mut scene.state.opened.as_mut().unwrap().document;
+    let result = document.set("file.0.rupees", &Value::Number(777));
+    scene.state.edited(result);
+    let text = visible(&mut scene);
+    for expected in [
+        "This save can't be changed here",
+        "EmuWiz can't change saves in this folder.",
+        "Advanced details",
+        "Save an edited copy",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(
+        !text.to_lowercase().contains("close the emulator"),
+        "{text}"
+    );
+    assert_eq!(fs::read(&scene.save).unwrap(), zelda());
+}

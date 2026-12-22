@@ -231,6 +231,7 @@ fn prepare(world: &World, app: &mut App, observer: &dyn QuiescenceProvider) {
             snapshot: Box::new(snapshot),
             target: Box::new(target),
             records: world.dirs().record_root,
+            working_copy: None,
         },
         observer,
     );
@@ -969,4 +970,121 @@ fn a_finished_local_copy_is_shown_with_where_it_is_and_that_the_game_uses_the_or
     );
     assert!(!ok);
     assert!(message.starts_with("No copy was made"));
+}
+
+#[test]
+fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touched() {
+    // Owner 2026-12-22: the verified copy on this computer is genuinely
+    // usable: a backup can be restored into it (and undone) under the normal
+    // rules, the page tells the copy and the original apart, and nothing is
+    // ever written to the save the game uses.
+    use archivefs_core::save_storage_guard::{
+        LocalCopy, record_working_copy, working_copy_root_beside,
+    };
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let local = world.dir.path().join("this-computer");
+    std::fs::create_dir(&local).unwrap();
+    let copy_path = local.join("Synthetic.srm");
+    std::fs::write(&copy_path, b"CHECKPOINT-TWO-LATER").unwrap();
+    let record = record_working_copy(
+        &working_copy_root_beside(&world.root()),
+        &world.save,
+        &LocalCopy {
+            path: copy_path.clone(),
+            sha256: String::new(),
+            bytes: 20,
+        },
+    )
+    .unwrap();
+    let mut app = world.app(&context);
+    let strings = shown(&context, &mut app);
+    for expected in [
+        "Working copy on this computer",
+        "The game still uses the original save at",
+        "never copies them back",
+        "Restore into the working copy",
+        "Open the copy in Save Editor",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+
+    // Preview into the copy names the copy and the untouched original.
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let on_copy = save_snapshots::copy_target(&target, &record);
+    let outcome = sfr::run_with(
+        Job::Prepare {
+            snapshot: Box::new(snapshot.clone()),
+            target: Box::new(on_copy.clone()),
+            records: world.dirs().record_root,
+            working_copy: Some(Box::new(record.clone())),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!(
+            "preview expected: {:?}",
+            app.saves_states.single_file.feedback
+        )
+    };
+    let strings = shown(&context, &mut app);
+    for expected in ["Working copy:", "which is not changed", "Confirm restore"] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    let outcome = sfr::run_with(
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(std::fs::read(&copy_path).unwrap(), b"CHECKPOINT-ONE");
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
+
+    // Its Undo is offered on the copy, and puts the copy back.
+    world.reload_history(&mut app);
+    let entry = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+        .working_copies[0]
+        .clone();
+    assert!(
+        app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+            .undoable
+            .is_none(),
+        "the original has no restore to undo"
+    );
+    let receipt = entry.undoable.expect("undo of the restore into the copy");
+    let outcome = sfr::run_with(
+        Job::Undo {
+            receipt,
+            target: Box::new(on_copy),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(std::fs::read(&copy_path).unwrap(), b"CHECKPOINT-TWO-LATER");
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
+
+    // A backup never goes into a file that is not that save's working copy.
+    let stranger = archivefs_core::save_storage_guard::WorkingCopy {
+        original: world.dir.path().join("saves/Other.srm"),
+        ..record.clone()
+    };
+    let outcome = sfr::run_with(
+        Job::Prepare {
+            snapshot: Box::new(snapshot),
+            target: Box::new(save_snapshots::copy_target(&target, &record)),
+            records: world.dirs().record_root,
+            working_copy: Some(Box::new(stranger)),
+        },
+        &CLOSED,
+    );
+    assert!(matches!(outcome, Outcome::Prepared(Err(_))));
 }

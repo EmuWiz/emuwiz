@@ -17,6 +17,7 @@ use archivefs_core::save_editor::{
     template::store::{Listing, Remembered, SaveContext, Stored, TemplateStore},
 };
 use archivefs_core::save_snapshots::{SaveRestoreReceipt, history::default_closure_observer};
+use archivefs_core::save_storage_guard::{UnwatchableSave, WorkingCopy};
 use eframe::egui;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,12 +51,34 @@ fn failure(error: save_editor::commit::CommitError) -> Failure {
     (error.may_have_changed_the_save(), error.to_string())
 }
 
+/// [`failure`] for a write to `save`: a "cannot tell" refusal caused by the
+/// drive the save is on gets the shared sentence.
+fn failure_at(error: save_editor::commit::CommitError, save: &Path) -> Failure {
+    use archivefs_core::save_snapshots::{SaveRestoreError, SaveRestoreRefusal};
+    let unknown = matches!(
+        &error,
+        save_editor::commit::CommitError::Refused(SaveRestoreError::Refused(
+            SaveRestoreRefusal::EmulatorStateUnknown
+        ))
+    );
+    let (changed, text) = failure(error);
+    if unknown {
+        (
+            changed,
+            archivefs_core::save_storage_guard::closure_unknown_words(save, text),
+        )
+    } else {
+        (changed, text)
+    }
+}
+
 enum Outcome {
     Found(Box<Found>, Box<Listing>),
     Opened(
         PathBuf,
         Result<(Box<Opened>, Option<String>), Unopened>,
         Option<Box<SaveRestoreReceipt>>,
+        Box<Where>,
     ),
     Compared(PathBuf, Result<Box<Compared>, String>),
     Prepared(Result<Box<Prepared>, String>),
@@ -65,6 +88,15 @@ enum Outcome {
     Rom(Result<release::Identified, String>),
     /// A template imported, exported or unlinked, and the templates after.
     Templates(Result<String, String>, Box<Listing>),
+}
+
+/// Where an opened save is, as the worker found when opening it.
+#[derive(Default)]
+struct Where {
+    /// On a drive EmuWiz cannot watch, where replacing it would be refused.
+    unwatchable: Option<UnwatchableSave>,
+    /// EmuWiz's working copy of a save the game uses.
+    working_copy: Option<WorkingCopy>,
 }
 
 /// A file that is not a save EmuWiz can edit, and its bytes if it was read.
@@ -121,9 +153,45 @@ pub(super) struct State {
     /// confirm it is for this save: fitting its size does not show that.
     choosing: Option<Stored>,
     creator: super::save_editor_creator::Creator,
+    /// Where EmuWiz remembers working copies. `None` until first use (then
+    /// beside the profile's snapshot folder); tests set it.
+    copies_root: Option<PathBuf>,
+    /// The working copy the page was asked to open, until it is open.
+    pending_copy: Option<WorkingCopy>,
+    /// The open save is EmuWiz's working copy of this save the game uses.
+    working_copy: Option<WorkingCopy>,
+    /// The open save is on a drive EmuWiz cannot watch.
+    unwatchable: Option<UnwatchableSave>,
 }
 
 impl State {
+    /// Opens EmuWiz's working copy of a save, named as such on the page.
+    pub(super) fn open_working_copy(&mut self, ctx: &egui::Context, copy: WorkingCopy) {
+        let path = copy.copy.clone();
+        self.pending_copy = Some(copy);
+        self.open_path(ctx, path);
+    }
+
+    #[cfg(test)]
+    pub(super) fn where_for_tests(
+        &mut self,
+        unwatchable: Option<UnwatchableSave>,
+        working_copy: Option<WorkingCopy>,
+    ) {
+        self.unwatchable = unwatchable;
+        self.working_copy = working_copy;
+    }
+
+    fn copies_root(&mut self) -> Option<PathBuf> {
+        #[cfg(not(test))]
+        if self.copies_root.is_none() {
+            self.copies_root = archivefs_core::save_snapshots::default_snapshot_root()
+                .ok()
+                .map(|root| archivefs_core::save_storage_guard::working_copy_root_beside(&root));
+        }
+        self.copies_root.clone()
+    }
+
     #[cfg(test)]
     pub(super) fn for_home(home: &Path, dirs: Dirs) -> Self {
         Self {
@@ -218,8 +286,35 @@ impl State {
         self.template = template.clone();
         let dirs = self.dirs().ok();
         let store = self.store();
+        let copies = self.copies_root();
         let (found, database) = (self.found.clone(), self.database.clone());
         self.start(ctx, "Reading the save…", move || {
+            let working_copy = copies
+                .as_deref()
+                .and_then(|root| archivefs_core::save_storage_guard::working_copy_at(root, &path));
+            // Only a save EmuWiz could replace is checked (a RetroArch .srm
+            // discovery found), with the same check the replacement makes.
+            let replaceable =
+                working_copy.is_none() && found.saves.iter().any(|save| save.path == path);
+            #[cfg(not(test))]
+            let unwatchable = replaceable
+                .then(|| {
+                    archivefs_core::save_storage_guard::unwatchable_save(
+                        archivefs_core::persistent_state_inventory::StateEmulator::RetroArch,
+                        &path,
+                        &default_closure_observer(),
+                    )
+                })
+                .flatten();
+            #[cfg(test)]
+            let unwatchable = {
+                let _ = replaceable;
+                None
+            };
+            let place = Box::new(Where {
+                unwatchable,
+                working_copy,
+            });
             let result = match &template {
                 Some(stored) => {
                     let accepted = store.is_some_and(|store| store.accepted(&stored.template));
@@ -237,7 +332,7 @@ impl State {
             let undo = dirs
                 .and_then(|dirs| commit::undoable(&path, &dirs))
                 .map(Box::new);
-            Outcome::Opened(path, result, undo)
+            Outcome::Opened(path, result, undo, place)
         });
     }
 
@@ -261,13 +356,20 @@ impl State {
             return;
         };
         let found = self.found.clone();
+        let copy = self.working_copy.clone();
         match self.dirs() {
             Err(error) => self.message = Some((Notice::NotDone, error)),
             Ok(dirs) => self.start(ctx, "Checking the save is safe to replace…", move || {
                 Outcome::Prepared(
-                    commit::prepare(&opened, &found, &dirs, &default_closure_observer())
-                        .map(Box::new)
-                        .map_err(|error| error.to_string()),
+                    commit::prepare_for(
+                        &opened,
+                        &found,
+                        copy.as_ref(),
+                        &dirs,
+                        &default_closure_observer(),
+                    )
+                    .map(Box::new)
+                    .map_err(|error| error.to_string()),
                 )
             }),
         }
@@ -292,11 +394,15 @@ impl State {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
         self.writing = self.job.is_none();
+        let target = self.opened.as_ref().map(|open| open.path.clone());
         self.start(ctx, "Backing up and replacing the save…", move || {
             Outcome::Applied(
                 commit::apply(&prepared, &dirs, now, &default_closure_observer())
                     .map(Box::new)
-                    .map_err(failure),
+                    .map_err(|error| match &target {
+                        Some(target) => failure_at(error, target),
+                        None => failure(error),
+                    }),
             )
         });
     }
@@ -307,7 +413,10 @@ impl State {
         };
         self.writing = self.job.is_none();
         self.start(ctx, "Putting the previous save back…", move || {
-            Outcome::Undone(commit::undo(&receipt, &default_closure_observer()).map_err(failure))
+            Outcome::Undone(
+                commit::undo(&receipt, &default_closure_observer())
+                    .map_err(|error| failure_at(error, &receipt.target_binding.target_path)),
+            )
         });
     }
 
@@ -391,7 +500,10 @@ impl State {
                 self.found = *found;
                 self.listing = *listing;
             }
-            Outcome::Opened(path, result, undo) => {
+            Outcome::Opened(path, result, undo, place) => {
+                let pending = self.pending_copy.take().filter(|copy| copy.copy == path);
+                self.working_copy = place.working_copy.or(pending);
+                self.unwatchable = place.unwatchable;
                 let kept = self.kept.take();
                 self.prepared = None;
                 self.compared = None;
@@ -1130,6 +1242,7 @@ fn opened_save(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let export_only = opened.document.export_only();
     ui.heading(info.game);
     ui.label(egui::RichText::new(opened.path.display().to_string()).small());
+    where_it_is(ui, state);
     ui.horizontal_wrapped(|ui| {
         status_badge(ui, info.platform, StatusTone::Info);
         let checksums = opened.document.checksums();
@@ -1579,6 +1692,41 @@ fn change_table(ui: &mut egui::Ui, changes: &[Change], before: &str, after: &str
         });
 }
 
+/// A working copy is named as one, with the original it came from; a save on
+/// a drive EmuWiz cannot watch says so before any change is prepared.
+fn where_it_is(ui: &mut egui::Ui, state: &State) {
+    if let Some(copy) = &state.working_copy {
+        banner(
+            ui,
+            "Working copy, not the save the game uses",
+            &copy.explanation(),
+            StatusTone::Info,
+        );
+    } else if let Some(reason) = &state.unwatchable {
+        banner(
+            ui,
+            "This save can't be changed here",
+            reason.sentence(),
+            StatusTone::Blocked,
+        );
+        ui.collapsing("Advanced details", |ui| ui.label(reason.advanced()));
+    }
+}
+
+/// Replacing (and its Undo) would be refused because of where the save is.
+fn replace_blocked(state: &State) -> bool {
+    state.working_copy.is_none() && state.unwatchable.is_some()
+}
+
+/// The disabled hover for a write: the storage reason only when that is why.
+fn blocked_reason(state: &State) -> &'static str {
+    if replace_blocked(state) {
+        archivefs_core::save_storage_guard::CANNOT_CHANGE_HERE
+    } else {
+        "Waiting for the current step to finish."
+    }
+}
+
 /// Original and proposed values, then the ways to keep them.
 fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     let ctx = ui.ctx().clone();
@@ -1587,9 +1735,15 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     if changes.is_empty() {
         ui.label("No changes yet.");
         if state.undo.is_some()
-            && action_button(ui, "Undo last replacement", ActionStyle::Undo, idle)
-                .on_hover_text("Puts back the save from before EmuWiz last replaced this file.")
-                .clicked()
+            && action_button(
+                ui,
+                "Undo last replacement",
+                ActionStyle::Undo,
+                idle && !replace_blocked(state),
+            )
+            .on_hover_text("Puts back the save from before EmuWiz last replaced this file.")
+            .on_disabled_hover_text(blocked_reason(state))
+            .clicked()
         {
             state.undo(&ctx);
         }
@@ -1660,8 +1814,13 @@ fn review(ui: &mut egui::Ui, state: &mut State, idle: bool, export_only: bool) {
     } else {
         (ActionStyle::Secondary, ActionStyle::Primary)
     };
+    let blocked = replace_blocked(state);
     ui.horizontal_wrapped(|ui| {
-        if !export_only && action_button(ui, "Replace the save…", replace, idle).clicked() {
+        if !export_only
+            && action_button(ui, "Replace the save…", replace, idle && !blocked)
+                .on_disabled_hover_text(blocked_reason(state))
+                .clicked()
+        {
             state.message = None;
             state.preview(&ctx);
         }

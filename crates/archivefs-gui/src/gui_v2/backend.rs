@@ -373,6 +373,8 @@ pub(super) enum Command {
     SaveLocalCopy {
         original: std::path::PathBuf,
         folder: std::path::PathBuf,
+        /// Where EmuWiz remembers its working copies.
+        records: Option<std::path::PathBuf>,
     },
     /// Test only: holds the worker until `gate` is released, so queue order
     /// can be observed deterministically.
@@ -1462,12 +1464,21 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
         Command::XboxSaves(job) => Ok(Payload::XboxSaves(Box::new(super::xbox_saves::run(*job)))),
-        Command::SaveLocalCopy { original, folder } => Ok(Payload::SaveLocalCopy {
-            result: archivefs_core::save_storage_guard::copy_save_to_this_computer(
-                &original, &folder,
-            ),
+        Command::SaveLocalCopy {
             original,
-        }),
+            folder,
+            records,
+        } => {
+            use archivefs_core::save_storage_guard as guard;
+            let result = guard::copy_save_to_this_computer(&original, &folder);
+            // Remembered so the page lists it beside the original and Restore
+            // and the Save Editor can work on it. The copy itself is complete
+            // either way; an unremembered copy is only not listed.
+            if let (Ok(copy), Some(records)) = (&result, &records) {
+                let _ = guard::record_working_copy(records, &original, copy);
+            }
+            Ok(Payload::SaveLocalCopy { result, original })
+        }
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),

@@ -285,3 +285,40 @@ fn the_destination_must_be_a_real_local_folder() {
     }
     assert!(listing(local.path()).is_empty());
 }
+
+#[test]
+fn working_copies_are_remembered_per_original_and_only_while_the_copy_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = working_copy_root_beside(&dir.path().join("snapshots"));
+    assert_eq!(root, dir.path().join("save-working-copies"));
+    let copy_a = original_in(dir.path(), "a.srm", b"a");
+    let copy_b = original_in(dir.path(), "b.srm", b"b");
+    let local = |path: &Path| LocalCopy {
+        path: path.to_path_buf(),
+        sha256: "00".repeat(32),
+        bytes: 1,
+    };
+    let original = Path::new("/net/saves/Game.srm");
+    let first = record_working_copy(&root, original, &local(&copy_a)).unwrap();
+    record_working_copy(&root, Path::new("/net/saves/Other.srm"), &local(&copy_b)).unwrap();
+    // Recording the same copy again never replaces the first record.
+    record_working_copy(&root, original, &local(&copy_a)).unwrap();
+    let copies = working_copies_of(&root, original);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(copies[0].copy, copy_a);
+    assert_eq!(
+        working_copy_at(&root, &copy_b).unwrap().original,
+        Path::new("/net/saves/Other.srm")
+    );
+    let said = first.explanation();
+    assert!(said.contains(&copy_a.display().to_string()));
+    assert!(said.contains("/net/saves/Game.srm"));
+    assert!(said.contains("never copies them back"));
+    // A copy the person deleted is no longer offered.
+    fs::remove_file(&copy_a).unwrap();
+    assert!(working_copies_of(&root, original).is_empty());
+    assert!(working_copy_at(&root, &copy_a).is_none());
+    // A record file that is not EmuWiz's JSON is skipped, never fatal.
+    fs::write(root.join("junk.json"), b"not json").unwrap();
+    assert_eq!(working_copies(&root).len(), 1);
+}

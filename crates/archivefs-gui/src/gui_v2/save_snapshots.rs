@@ -37,6 +37,20 @@ use archivefs_core::{
 use eframe::egui;
 use std::{collections::BTreeMap, path::PathBuf};
 
+/// A disabled hover only when there is a reason to give.
+trait DisabledReason {
+    fn on_disabled_hover_text_if(self, reason: Option<&str>) -> Self;
+}
+
+impl DisabledReason for egui::Response {
+    fn on_disabled_hover_text_if(self, reason: Option<&str>) -> Self {
+        match reason {
+            Some(reason) => self.on_disabled_hover_text(reason),
+            None => self,
+        }
+    }
+}
+
 /// Why restore is not offered from this page.
 pub(super) const RESTORE_UNAVAILABLE: &str = "Restoring a snapshot is not available here yet. EmuWiz cannot yet prove the emulator is closed for a safe write, and only a few save types have a reviewed restore with backup and Undo. Your snapshots are kept unchanged.";
 
@@ -69,6 +83,25 @@ pub(super) struct RecordSnapshots {
     /// snapshots would all refuse, so they are disabled with the reason
     /// before any preview, and the copy to this computer is offered.
     pub(super) unwatchable: Option<archivefs_core::save_storage_guard::UnwatchableSave>,
+    /// EmuWiz's verified working copies of this save on this computer,
+    /// newest first, each with the restore into it that can still be undone.
+    pub(super) working_copies: Vec<CopyEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CopyEntry {
+    pub(super) copy: archivefs_core::save_storage_guard::WorkingCopy,
+    pub(super) undoable: Option<Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
+}
+
+/// The restore target for a working copy: the same save, at the copy.
+pub(super) fn copy_target(
+    target: &SnapshotTarget,
+    copy: &archivefs_core::save_storage_guard::WorkingCopy,
+) -> SnapshotTarget {
+    let mut on_copy = target.clone();
+    on_copy.location.path = copy.copy.clone();
+    on_copy
 }
 
 /// "Copy this save to this computer" on the page: one copy at a time.
@@ -275,6 +308,20 @@ pub(super) fn load_history(
             // "cannot change here" is said exactly when they would refuse.
             let emulator_use =
                 snapshot_emulator_use(target.emulator, &target.location.path, observer);
+            let working_copies = archivefs_core::save_storage_guard::working_copies_of(
+                &archivefs_core::save_storage_guard::working_copy_root_beside(root),
+                &target.location.path,
+            )
+            .into_iter()
+            .map(|copy| CopyEntry {
+                undoable: receipt_roots
+                    .filter(|_| super::single_file_restore::restorable(target))
+                    .and_then(|(receipts, backups)| {
+                        super::single_file_restore::undoable_receipt(receipts, backups, &copy.copy)
+                    }),
+                copy,
+            })
+            .collect();
             (
                 target.location.path.clone(),
                 RecordSnapshots {
@@ -284,6 +331,7 @@ pub(super) fn load_history(
                         &target.game_identity,
                     ),
                     emulator_use: Some(emulator_use),
+                    working_copies,
                     unwatchable: archivefs_core::save_storage_guard::unwatchable_given(
                         target.emulator,
                         &target.location.path,
@@ -668,16 +716,22 @@ pub(super) fn show(
     let unwatchable = record_snapshots.unwatchable.clone();
     let blocked = unwatchable.as_ref().map(|reason| reason.sentence());
     let restore_busy = busy || app.saves_states.single_file.job.is_some();
+    let copies = record_snapshots.working_copies.clone();
     let mut preview = None;
+    let mut preview_into_copy = None;
     for entry in &record_snapshots.entries {
         let restore = restorable.then_some(!restore_busy);
-        if ui
+        let into_copy = (restorable && !copies.is_empty()).then_some(!restore_busy);
+        let (original, copy) = ui
             .push_id(&entry.snapshot.storage_path, |ui| {
-                history_row(ui, entry, restore, blocked)
+                history_row(ui, entry, restore, blocked, into_copy)
             })
-            .inner
-        {
+            .inner;
+        if original {
             preview = Some(entry.snapshot.clone());
+        }
+        if copy {
+            preview_into_copy = Some(entry.snapshot.clone());
         }
     }
     let undoable = record_snapshots.undoable.clone();
@@ -723,7 +777,7 @@ pub(super) fn show(
             && let Some(receipt) = played_since
             && ui
                 .add_enabled(!restore_busy && blocked.is_none(), egui::Button::new("Undo last restore…"))
-                .on_disabled_hover_text(blocked.unwrap_or(""))
+                .on_disabled_hover_text_if(blocked)
                 .on_hover_text("You have played this game since the last EmuWiz restore. This shows what would be replaced, and keeps your newer progress in a verified backup first.")
                 .clicked()
         {
@@ -736,7 +790,7 @@ pub(super) fn show(
             && let Some(receipt) = undoable
             && ui
                 .add_enabled(!restore_busy && blocked.is_none(), egui::Button::new("Undo last restore"))
-                .on_disabled_hover_text(blocked.unwrap_or(""))
+                .on_disabled_hover_text_if(blocked)
                 .on_hover_text("Puts back the save you had before the last EmuWiz restore, if the file has not changed since.")
                 .clicked()
         {
@@ -754,6 +808,17 @@ pub(super) fn show(
         && blocked.is_none()
     {
         super::single_file_restore::begin_preview(app, snapshot, target.clone());
+    }
+    if let Some(copy) = copies.first() {
+        working_copy_section(ui, app, target, copy, copies.len() - 1, restore_busy);
+        if let Some(snapshot) = preview_into_copy {
+            super::single_file_restore::begin_preview_into(
+                app,
+                snapshot,
+                copy_target(target, &copy.copy),
+                Some(Box::new(copy.copy.clone())),
+            );
+        }
     }
     if let Some(reason) = &unwatchable {
         unwatchable_notice(ui, app, reason, &target.location.path);
@@ -814,7 +879,7 @@ pub(super) fn closure_message(
 /// reviewed restore; the return value is whether Restore was clicked.
 /// Why this save cannot be changed where it is, what to do instead, and the
 /// copy to this computer.
-fn unwatchable_notice(
+pub(super) fn unwatchable_notice(
     ui: &mut egui::Ui,
     app: &mut super::App,
     reason: &archivefs_core::save_storage_guard::UnwatchableSave,
@@ -897,13 +962,75 @@ pub(super) fn local_copy_received(
     (message, ok)
 }
 
+/// The newest working copy of this save: what it is, that the game does not
+/// use it, and what can be done with it.
+fn working_copy_section(
+    ui: &mut egui::Ui,
+    app: &mut super::App,
+    target: &SnapshotTarget,
+    entry: &CopyEntry,
+    older: usize,
+    restore_busy: bool,
+) {
+    let copy = &entry.copy;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong("Working copy on this computer");
+        ui.label(copy.explanation());
+        if older > 0 {
+            ui.weak(format!(
+                "{older} older working {} of this save {} kept; the newest is shown.",
+                if older == 1 { "copy" } else { "copies" },
+                if older == 1 { "is" } else { "are" },
+            ));
+        }
+        let mut open = false;
+        let mut undo = false;
+        ui.horizontal_wrapped(|ui| {
+            open = ui
+                .button("Open the copy in Save Editor")
+                .on_hover_text("Opens the working copy, not the save the game uses.")
+                .clicked();
+            if entry.undoable.is_some() {
+                undo = ui
+                    .add_enabled(
+                        !restore_busy,
+                        egui::Button::new("Undo last restore into the copy"),
+                    )
+                    .on_hover_text(
+                        "Puts the working copy back as it was before the last restore into it.",
+                    )
+                    .clicked();
+            }
+        });
+        if open {
+            app.tools
+                .save_editor
+                .open_working_copy(ui.ctx(), copy.clone());
+            app.go(super::Route::Tool(super::routes::ToolPage::SaveEditor));
+        }
+        if undo && let Some(receipt) = entry.undoable.clone() {
+            app.start_single_file_restore(
+                "Undoing a restore into a working copy",
+                super::single_file_restore::Job::Undo {
+                    receipt,
+                    target: Box::new(copy_target(target, copy)),
+                },
+            );
+        }
+        super::single_file_restore::show_flow(ui, app, &copy.copy);
+    });
+}
+
+/// Returns (restore the save, restore into the working copy) clicks.
 fn history_row(
     ui: &mut egui::Ui,
     entry: &SnapshotHistoryEntry,
     restore: Option<bool>,
     blocked: Option<&str>,
-) -> bool {
+    into_copy: Option<bool>,
+) -> (bool, bool) {
     let mut clicked = false;
+    let mut clicked_copy = false;
     let manifest = &entry.snapshot.manifest;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -968,11 +1095,22 @@ fn history_row(
                 .on_hover_text(
                     "Shows exactly what would change. Nothing is written until you confirm.",
                 )
-                .on_disabled_hover_text(blocked.unwrap_or(""))
+                .on_disabled_hover_text_if(blocked)
+                .clicked();
+        }
+        if let Some(enabled) = into_copy {
+            clicked_copy = ui
+                .add_enabled(
+                    enabled && entry.compatible(),
+                    egui::Button::new("Restore into the working copy…"),
+                )
+                .on_hover_text(
+                    "Shows what would change in your working copy on this computer. The save the game uses is not touched.",
+                )
                 .clicked();
         }
     });
-    clicked
+    (clicked, clicked_copy)
 }
 
 /// Shown on every kept save state: it is never hidden, and restoring it is

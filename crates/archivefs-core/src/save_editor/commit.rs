@@ -515,13 +515,41 @@ pub fn prepare(
     dirs: &Dirs,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Prepared, CommitError> {
+    prepare_for(opened, found, None, dirs, observer)
+}
+
+/// [`prepare`], where the opened file may be EmuWiz's working copy of a
+/// RetroArch save (`crate::save_storage_guard`): the copy is replaced under
+/// the same rules (closure check at the copy, verified backup, journal,
+/// Undo), and the save the game uses is never touched. The copy is accepted
+/// only when its record names the opened file and discovery proves the
+/// original is a RetroArch `.srm`.
+pub fn prepare_for(
+    opened: &Opened,
+    found: &Found,
+    working_copy: Option<&crate::save_storage_guard::WorkingCopy>,
+    dirs: &Dirs,
+    observer: &dyn QuiescenceProvider,
+) -> Result<Prepared, CommitError> {
     if opened.document.export_only() {
         return Err(CommitError::ExportOnly);
+    }
+    let proved = match working_copy {
+        Some(copy) if copy.copy == opened.path => copy.original.as_path(),
+        Some(_) => return Err(CommitError::NotARetroArchSave),
+        None => opened.path.as_path(),
+    };
+    if !opened
+        .path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("srm"))
+    {
+        return Err(CommitError::NotARetroArchSave);
     }
     let known = found
         .saves
         .iter()
-        .find(|save| save.path == opened.path)
+        .find(|save| save.path == proved)
         .filter(|save| {
             save.path
                 .extension()

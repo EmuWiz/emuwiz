@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// Shown on a disabled write button, before any attempt.
@@ -45,6 +45,18 @@ pub const COPY_IS_SEPARATE: &str = "The emulator keeps using the original save u
 /// The same sentence when a writer has refused.
 pub fn refused_here() -> String {
     format!("Nothing was changed. {CANNOT_CHANGE_HERE}")
+}
+
+/// For a writer about to say it could not tell whether the emulator is
+/// closed for the save at `save`: the shared sentence instead when the
+/// reason is the drive the save is on (never "close the emulator", which
+/// would not help there). The writer's decision is not changed.
+pub fn closure_unknown_words(save: &Path, otherwise: impl Into<String>) -> String {
+    if on_unwatchable_storage(save) {
+        refused_here()
+    } else {
+        otherwise.into()
+    }
 }
 
 /// Why a save cannot be changed where it is.
@@ -410,6 +422,132 @@ pub fn copy_save_to_this_computer(
         }
     }
     Err(CopyStopped::NoFreeName)
+}
+
+/// A verified copy EmuWiz made, remembered so the page can show it beside
+/// the original and Restore and the Save Editor can work on it. It is only
+/// ever written by EmuWiz on a local drive; nothing ever goes back to the
+/// original from it, and no emulator setting points at it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkingCopy {
+    /// The save the game uses (left exactly as it was).
+    pub original: PathBuf,
+    /// The copy on this computer.
+    pub copy: PathBuf,
+    /// The copy as it was made (it may have been edited since).
+    pub sha256: String,
+    pub bytes: u64,
+    pub made_unix_seconds: u64,
+}
+
+impl WorkingCopy {
+    /// How the page and the Save Editor name it, original and copy apart.
+    pub fn explanation(&self) -> String {
+        format!(
+            "This is your working copy at {}. The game still uses the original save at {}. Changes made here stay in this copy: EmuWiz never copies them back to the original.",
+            self.copy.display(),
+            self.original.display()
+        )
+    }
+}
+
+/// Where EmuWiz remembers its working copies: beside its snapshot folder
+/// (`<data>/snapshots` → `<data>/save-working-copies`).
+pub fn working_copy_root_beside(snapshot_root: &Path) -> PathBuf {
+    snapshot_root.with_file_name("save-working-copies")
+}
+
+/// Remembers a copy just made. One new file per copy, never replacing one.
+pub fn record_working_copy(
+    root: &Path,
+    original: &Path,
+    copy: &LocalCopy,
+) -> std::io::Result<WorkingCopy> {
+    let made_unix_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let record = WorkingCopy {
+        original: original.to_path_buf(),
+        copy: copy.path.clone(),
+        sha256: copy.sha256.clone(),
+        bytes: copy.bytes,
+        made_unix_seconds,
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)?;
+    let key = hex(&Sha256::digest(copy.path.as_os_str().as_encoded_bytes()));
+    let body = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    for attempt in 0..100u32 {
+        let name = format!("{}-{made_unix_seconds}-{attempt}.json", &key[..16]);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root.join(name))
+        {
+            Ok(mut file) => {
+                file.write_all(&body)?;
+                file.sync_all()?;
+                return Ok(record);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free record name",
+    ))
+}
+
+/// Every remembered copy whose file is still a regular file, newest first.
+/// Unreadable records are skipped (they are EmuWiz's own notes, not saves).
+pub fn working_copies(root: &Path) -> Vec<WorkingCopy> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<WorkingCopy> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
+        .filter_map(|entry| {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(entry.path())
+                .ok()?;
+            let mut body = Vec::new();
+            file.take(64 * 1024).read_to_end(&mut body).ok()?;
+            serde_json::from_slice::<WorkingCopy>(&body).ok()
+        })
+        .filter(|record| {
+            fs::symlink_metadata(&record.copy).is_ok_and(|metadata| metadata.is_file())
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        b.made_unix_seconds
+            .cmp(&a.made_unix_seconds)
+            .then_with(|| a.copy.cmp(&b.copy))
+    });
+    found.dedup_by(|a, b| a.copy == b.copy);
+    found
+}
+
+/// The remembered copies of one original save, newest first.
+pub fn working_copies_of(root: &Path, original: &Path) -> Vec<WorkingCopy> {
+    working_copies(root)
+        .into_iter()
+        .filter(|record| record.original == original)
+        .collect()
+}
+
+/// The record for a file that is one of EmuWiz's working copies.
+pub fn working_copy_at(root: &Path, copy: &Path) -> Option<WorkingCopy> {
+    working_copies(root)
+        .into_iter()
+        .find(|record| record.copy == copy)
 }
 
 #[cfg(test)]
