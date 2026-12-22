@@ -105,7 +105,7 @@ use archivefs_core::identity_source::no_intro::{
     NoIntroPackComparison, NoIntroPackDelta, NoIntroPackImportReport, NoIntroPackImportStatus,
     NoIntroPackInspection, activate_staged_no_intro_pack_at, compare_no_intro_sources,
     compare_staged_no_intro_pack_at, inspect_no_intro_pack, load_current_no_intro_pack,
-    load_current_no_intro_pack_summary, load_no_intro_pack_snapshots_at,
+    load_current_no_intro_pack_summary, load_no_intro_snapshots_in_use_at,
     load_staged_no_intro_pack_at, load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle,
     rollback_no_intro_pack_at, stage_no_intro_pack,
 };
@@ -9323,7 +9323,7 @@ fn load_no_intro_lifecycle_status() -> (
             );
         }
     };
-    match load_no_intro_pack_snapshots_at(&root) {
+    match load_no_intro_snapshots_in_use_at(&root) {
         Ok(snapshots) => (Some(report_no_intro_lifecycle(&snapshots)), None),
         Err(error) => (None, Some(error.to_string())),
     }

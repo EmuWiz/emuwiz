@@ -600,3 +600,70 @@ fn manual_real_love_pack_verification() {
     let hex2: String = digest2.iter().map(|b| format!("{b:02x}")).collect();
     eprintln!("AFTERMARKET ZIP SHA256 AFTER: {hex2}");
 }
+
+/// A record as EmuWiz wrote it before it kept a registry of packs: no
+/// coverage, no registry file. It used to read as "current, 0 systems".
+#[test]
+fn an_old_record_without_a_registry_still_says_what_it_covers() {
+    use crate::identity_source::no_intro::{
+        NoIntroLifecycleHealth, load_no_intro_snapshots_in_use_at, report_no_intro_lifecycle,
+    };
+    let dir = tempdir().unwrap();
+    let member = |name: &str, system: &str, fill: char| {
+        serde_json::json!({
+            "member": name,
+            "artifact_sha256": fill.to_string().repeat(64),
+            "system_name": system,
+            "variant": serde_json::to_value(
+                crate::identity_source::no_intro::NoIntroVariant::Headerless
+            ).unwrap(),
+            "upstream_version": "20231012-000000",
+            "entry_count": 3,
+            "rom_count": 3,
+        })
+    };
+    let record = serde_json::json!({
+        "schema_version": 1,
+        "pack_sha256": "c".repeat(64),
+        "accepted_members": [
+            member("gb.dat", "Nintendo - Game Boy", 'a'),
+            member("gba.dat", "Nintendo - Game Boy Advance", 'b'),
+            member("scans.dat", "Some Unknown Handheld", 'd'),
+        ],
+    })
+    .to_string();
+    let path = dir.path().join("state.json");
+    fs::write(&path, &record).unwrap();
+
+    // The registry alone knows nothing, which is not "current".
+    let registered = load_no_intro_pack_snapshots_at(dir.path()).unwrap();
+    assert!(registered.is_empty());
+    assert_eq!(
+        report_no_intro_lifecycle(&registered).health,
+        NoIntroLifecycleHealth::NoCurrent
+    );
+
+    let in_use = load_no_intro_snapshots_in_use_at(dir.path()).unwrap();
+    let report = report_no_intro_lifecycle(&in_use);
+    assert_eq!(report.summary.known_platforms, 2, "{report:?}");
+    assert_eq!(report.summary.unknown_platforms, 1);
+    // Never compared with anything newer, so not called current either.
+    assert_eq!(report.health, NoIntroLifecycleHealth::Unknown);
+    assert_eq!(
+        report.snapshots[0].members[0].upstream_version.as_deref(),
+        Some("20231012-000000")
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), record, "left as it is");
+    assert!(
+        fs::read_dir(dir.path()).unwrap().count() == 1,
+        "nothing was written"
+    );
+
+    // No pack at all is still no pack.
+    let empty = tempdir().unwrap();
+    assert!(
+        load_no_intro_snapshots_in_use_at(empty.path())
+            .unwrap()
+            .is_empty()
+    );
+}
