@@ -441,6 +441,15 @@ fn real_folder(path: &Path) -> Result<(), String> {
 }
 
 fn lock_layout(base: &Path, key: &str) -> Result<fs::File, String> {
+    lock_layout_within(base, key, LOCK_PATIENCE)
+}
+
+/// [`lock_layout`] with the wait given (the clean-up pass shares one budget).
+fn lock_layout_within(
+    base: &Path,
+    key: &str,
+    patience: std::time::Duration,
+) -> Result<fs::File, String> {
     let path = base.join(format!("{key}.lock"));
     let file = fs::OpenOptions::new()
         .read(true)
@@ -455,7 +464,7 @@ fn lock_layout(base: &Path, key: &str) -> Result<fs::File, String> {
     // wait covers the moment after a launch let go: a child process that was
     // forked just then (by any thread) still has a copy of the descriptor
     // until it execs, and a flock lives as long as any copy does.
-    let deadline = std::time::Instant::now() + LOCK_PATIENCE;
+    let deadline = std::time::Instant::now() + patience;
     loop {
         // SAFETY: a valid, owned descriptor; result checked.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -810,6 +819,46 @@ fn retire_dir(dir: &Path, entries: &[ManagedEntry], report: &mut RetireReport) {
     }
 }
 
+/// Whether any process of this user still uses the layout folder: it is on
+/// its command line (how the emulator was given the game), is its working
+/// folder, or one of its open files lies inside it. Unreadable processes are
+/// skipped (they are not this user's); this process's own command line does
+/// not count.
+fn layout_in_use(dir: &Path) -> bool {
+    let needle = dir.as_os_str().as_bytes();
+    let own = std::process::id().to_string();
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for process in processes.flatten() {
+        let name = process.file_name();
+        let Some(pid) = name
+            .to_str()
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let base = process.path();
+        if pid != own
+            && fs::read(base.join("cmdline"))
+                .is_ok_and(|command| command.windows(needle.len()).any(|part| part == needle))
+        {
+            return true;
+        }
+        if fs::read_link(base.join("cwd")).is_ok_and(|cwd| cwd.starts_with(dir)) {
+            return true;
+        }
+        if let Ok(descriptors) = fs::read_dir(base.join("fd")) {
+            for descriptor in descriptors.flatten() {
+                if fs::read_link(descriptor.path()).is_ok_and(|target| target.starts_with(dir)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Crash recovery: retires every layout no launch holds (by its lock), using
 /// its own record. A layout without a readable record is left as it is.
 pub fn retire_idle_linked_layouts(root: &Path) -> RetireReport {
@@ -817,6 +866,9 @@ pub fn retire_idle_linked_layouts(root: &Path) -> RetireReport {
     let Ok(listing) = fs::read_dir(root) else {
         return report;
     };
+    // One waiting budget for the whole pass: each game that is really running
+    // would otherwise add its own wait to the start of the next launch.
+    let mut patience = LOCK_PATIENCE;
     for entry in listing.flatten() {
         let dir = entry.path();
         let Some(key) = dir
@@ -829,10 +881,20 @@ pub fn retire_idle_linked_layouts(root: &Path) -> RetireReport {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || key.len() != 16 {
             continue;
         }
-        let Ok(_lock) = lock_layout(root, &key) else {
+        let waited_from = std::time::Instant::now();
+        let locked = lock_layout_within(root, &key, patience);
+        patience = patience.saturating_sub(waited_from.elapsed());
+        let Ok(_lock) = locked else {
             report.busy.push(dir);
             continue;
         };
+        // EmuWiz may have died while the game kept running: a layout that a
+        // program still uses (by its command line, its folder or an open
+        // file) is never taken away from it.
+        if layout_in_use(&dir) {
+            report.busy.push(dir);
+            continue;
+        }
         let manifest = dir.join(MANIFEST);
         let Some(entries) = fs::read(&manifest)
             .ok()

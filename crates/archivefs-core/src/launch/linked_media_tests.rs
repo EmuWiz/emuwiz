@@ -493,6 +493,56 @@ fn a_lock_another_launch_really_holds_is_never_taken_and_is_reported_busy() {
     assert!(error.contains("already starting or running"), "{error}");
 }
 
+/// EmuWiz died while the emulator went on: nothing holds the lock any more,
+/// but the game is still running from its layout.
+#[test]
+fn a_layout_a_program_is_still_using_is_not_taken_after_emuwiz_died() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "StillRunning");
+    let link = f.link("library/psx/StillRunning.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    // The emulator was given the layout's launch file on its command line.
+    let mut emulator = std::process::Command::new("sleep")
+        .arg("2")
+        .arg(&staged.launch_path)
+        .spawn()
+        .unwrap();
+    // EmuWiz is gone: its lock with it, the layout not retired.
+    drop(staged);
+    let report = retire_idle_linked_layouts(&f.managed());
+    assert!(dir.exists(), "{report:?}");
+    assert_eq!(report.busy, vec![dir.clone()], "{report:?}");
+    assert!(report.removed.is_empty(), "{report:?}");
+    // The game ends: the next pass retires it.
+    let _ = emulator.kill();
+    let _ = emulator.wait();
+    let report = retire_idle_linked_layouts(&f.managed());
+    assert!(!dir.exists(), "{report:?}");
+}
+
+/// Two games really running: the clean-up waits once for both, not once each.
+#[test]
+fn the_cleanup_waits_once_however_many_games_are_running() {
+    let f = Fixture::new();
+    let mut held = Vec::new();
+    for title in ["RunningA", "RunningB", "RunningC", "RunningD"] {
+        let cue = f.psx_disc("store", title);
+        let link = f.link(&format!("library/psx/{title}.cue"), &cue);
+        let media = resolve_linked_media(&link).unwrap().unwrap();
+        held.push(stage_linked_media(&f.managed(), &media).unwrap());
+    }
+    let started = std::time::Instant::now();
+    let report = retire_idle_linked_layouts(&f.managed());
+    let took = started.elapsed();
+    assert_eq!(report.busy.len(), 4, "{report:?}");
+    assert!(
+        took < LOCK_PATIENCE * 2,
+        "four running games cost {took:?}; one shared wait is {LOCK_PATIENCE:?}"
+    );
+}
+
 #[test]
 fn a_launch_that_stopped_partway_does_not_block_the_game_for_good() {
     let f = Fixture::new();
