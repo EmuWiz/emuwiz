@@ -3605,8 +3605,6 @@ pub(crate) struct DatSourcesPageState {
     managed_job: Option<RunningManagedDatJob>,
     update_all: update_all::Coordinator,
     status_counts: status::Counter,
-    /// The shared status is shown above this page.
-    status_shown: std::cell::Cell<bool>,
     update_health: update_health::Coordinator,
     /// Persisted, user-selected local TOSEC release packs. This is wholly
     /// separate from both the local DAT registry and managed remote sources.
@@ -3999,7 +3997,6 @@ impl DatSourcesPageState {
             managed_statuses: BTreeMap::new(),
             managed_job: None,
             status_counts: Default::default(),
-            status_shown: Default::default(),
             update_all: update_all::Coordinator {
                 pack_undo_available,
                 attempts: archivefs_core::dat::tosec_release_pack::attempts::load(
@@ -8301,12 +8298,7 @@ impl DatSourcesPageState {
             platform_assignment: self.platform_assignment.clone(),
             recognition,
             last_import: self.last_import.clone(),
-            // Removed ones are offered beside the status, once.
-            put_back: if self.just_removed() > 0 && self.status_shown.get() {
-                Vec::new()
-            } else {
-                self.put_back_lines()
-            },
+            put_back: self.put_back_lines(),
             save_results: self.save_results.values().cloned().collect(),
             load_error: self.load_error.clone(),
             action_error: self.action_error.clone(),
@@ -10012,7 +10004,7 @@ fn verdict_detail(verdict: &archivefs_core::dat::audit::AuditVerdict) -> String 
 /// Hand-rolled rather than pulling in a date library for one label: the build
 /// has no date dependency, and the only requirement here is that the value be
 /// readable and unambiguous.
-fn format_unix_timestamp(seconds: u64) -> String {
+pub(crate) fn format_unix_timestamp(seconds: u64) -> String {
     let days_total = (seconds / 86_400) as i64;
     let time_of_day = seconds % 86_400;
     let (year, month, day) = civil_from_days(days_total);

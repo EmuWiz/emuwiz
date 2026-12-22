@@ -41,8 +41,8 @@ pub(crate) enum Ask {
         gone: PathBuf,
         chosen: PathBuf,
     },
-    /// Put back what was taken off the list last.
-    PutBack,
+    /// Put back what this removal took off the list.
+    UndoRemoval(String),
 }
 
 /// Which list under the status is open.
@@ -211,7 +211,7 @@ fn show_need(
     {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                "Only the list changes; no file is touched. You can put them back until you close EmuWiz.",
+                "Only the list changes; no file is touched. You can put them back later in History & Undo.",
             );
             if widgets::action_button(ui, "Remove", widgets::ActionStyle::Secondary, true).clicked()
             {
@@ -232,23 +232,27 @@ fn show_need(
 }
 
 /// What the last change of the list did, with the way back.
-pub(crate) fn show_way_back(ui: &mut egui::Ui, said: Option<&str>, removed: usize) -> Option<Ask> {
+pub(crate) fn show_way_back(
+    ui: &mut egui::Ui,
+    said: Option<&str>,
+    removed: Option<(String, usize)>,
+) -> Option<Ask> {
     let mut ask = None;
-    if said.is_none() && removed == 0 {
+    if said.is_none() && removed.is_none() {
         return None;
     }
     ui.horizontal_wrapped(|ui| {
         if let Some(said) = said {
             ui.label(said);
         }
-        if removed > 0 {
+        if let Some((batch, removed)) = removed {
             ui.label(if removed == 1 {
                 "1 catalogue was taken off the list. No file was touched.".to_string()
             } else {
                 format!("{removed} catalogues were taken off the list. No file was touched.")
             });
             if widgets::action_button(ui, "Undo", widgets::ActionStyle::Secondary, true).clicked() {
-                ask = Some(Ask::PutBack);
+                ask = Some(Ask::UndoRemoval(batch));
             }
         }
     });

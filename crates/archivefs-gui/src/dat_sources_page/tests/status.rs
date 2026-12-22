@@ -108,8 +108,12 @@ fn page_with_old_entries(root: &Path) -> DatSourcesPageState {
     archivefs_core::dat::sources::config::save_dat_sources_config_to(&list, &registry.to_config())
         .unwrap();
     std::fs::rename(&folder, root.join("moved")).unwrap();
+    open(root)
+}
+
+fn open(root: &Path) -> DatSourcesPageState {
     let mut page = DatSourcesPageState::load_with_transaction_dir(
-        list,
+        root.join("dat_sources.toml"),
         Vec::new(),
         TrustedRoots::none(),
         root.join("journal"),
@@ -151,16 +155,42 @@ fn old_entries_leave_the_list_and_come_back_and_no_file_is_touched() {
     settle(&mut page);
     assert!(page.saved.entries().is_empty());
     assert_eq!(old_entries(&page), None);
-    assert_eq!(page.just_removed(), 2);
-    assert!(page.view().put_back.is_empty(), "offered once, above");
+    let (batch, count) = page.just_removed().unwrap();
+    assert_eq!(count, 2);
+    assert!(page.view().put_back.is_empty(), "one Undo, not two");
     assert!(root.join("moved/Atom.dat").is_file());
 
-    page.apply(DatSourcesPageAction::PutBackCatalogues);
+    // EmuWiz is closed and opened again, and another catalogue is added.
+    let mut page = open(&root);
+    assert_eq!(page.just_removed(), None);
+    let new = root.join("new.dat");
+    std::fs::write(&new, "<datafile/>").unwrap();
+    let added = DatSourceEntry::new("Atom".into(), "New".into(), new, DatSourceKind::File);
+    let mut saved = page.saved.clone();
+    saved.add(added.clone()).unwrap();
+    assert!(page.save_registry(saved.clone(), &[]));
+    page.draft = saved;
     settle(&mut page);
-    assert_eq!(page.saved.entries().len(), 2);
+
+    let removals = page.removals();
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0].batch, batch);
+    assert_eq!(removals[0].names, ["Atom", "BBC"]);
+    page.undo_removal(&batch);
+    settle(&mut page);
+    let said = page.status_said().unwrap();
+    assert!(said.starts_with("2 put back"), "{said}");
+    assert!(page.removals().is_empty());
+    assert!(!page.is_dirty());
+    assert_eq!(page.saved.entries().len(), 3);
+    assert_eq!(page.saved.get("Atom").unwrap().path, added.path);
     for entry in before.entries() {
-        let now = page.saved.get(&entry.id).unwrap();
-        assert_eq!((&now.path, now.enabled), (&entry.path, false));
+        let mut same = page
+            .saved
+            .entries()
+            .iter()
+            .filter(|now| now.path == entry.path);
+        assert!(!same.next().unwrap().enabled);
     }
     assert!(old_entries(&page).is_some());
 }

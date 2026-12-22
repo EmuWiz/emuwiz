@@ -402,9 +402,9 @@ use status_wording::{
 pub(crate) mod tape_analysis_page;
 #[allow(dead_code)]
 mod ui;
-mod workflow_status_view;
 mod view_mode;
 mod vmu_link;
+mod workflow_status_view;
 use view_mode::{GuiMode, load_gui_mode, save_gui_mode};
 
 use crate::romm_config::{

@@ -15,12 +15,6 @@ pub(super) struct PutBack {
     after: Option<Used>,
 }
 
-impl PutBack {
-    pub(super) fn was_removed(&self) -> bool {
-        self.after.is_none()
-    }
-}
-
 fn state_of(registry: &DatSourceRegistry, id: &str) -> Option<Used> {
     registry.get(id).map(|entry| {
         (
@@ -84,6 +78,8 @@ impl DatSourcesPageState {
             .entries()
             .iter()
             .filter(|entry| !(pack_swapped && is_no_intro_pack_list(entry)))
+            // These have a lasting Undo of their own.
+            .filter(|entry| !self.saved.is_recorded_removal(entry))
             .filter_map(|entry| {
                 let after = state_of(&self.saved, &entry.id);
                 let kept = after.as_ref().is_some_and(|(platform, path, _)| {
@@ -100,7 +96,7 @@ impl DatSourcesPageState {
         }
     }
 
-    pub(super) fn standing_put_back(&self) -> impl Iterator<Item = &PutBack> {
+    fn standing_put_back(&self) -> impl Iterator<Item = &PutBack> {
         self.put_back
             .iter()
             .filter(|item| state_of(&self.saved, &item.before.id) == item.after)

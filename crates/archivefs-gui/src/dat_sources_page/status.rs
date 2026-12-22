@@ -2,6 +2,7 @@
 //! show: the catalogues counted, the work under way, and what its buttons do.
 use super::*;
 use archivefs_core::dat::catalogue_overview::{CatalogueOverview, catalogue_overview, found_again};
+use archivefs_core::dat::sources::removed::Removal;
 use archivefs_core::dat::sources::validation::validate_dat_path;
 use archivefs_core::dat::updates::AUTOMATIC_UPDATE_INTERVAL_SECONDS;
 use archivefs_core::dat::workflow_status::{
@@ -25,6 +26,7 @@ pub(super) struct Counter {
     looking: Option<(Receiver<FoundFiles>, usize)>,
     /// What the last change made from the status did, in plain words.
     pub(super) said: Option<String>,
+    just_removed: Option<String>,
 }
 
 /// Entries of the list and where their files are now, or why not.
@@ -197,7 +199,6 @@ impl DatSourcesPageState {
 
     /// The one status, from this page and from automatic identification.
     pub(crate) fn workflow_status(&self, identification: Identification) -> WorkflowStatus {
-        self.status_shown.set(true);
         WorkflowStatus::new(StatusFacts {
             work: self.work().or(identification.work),
             hold: identification.hold,
@@ -234,31 +235,56 @@ impl DatSourcesPageState {
             })
             .map(|entry| entry.id.clone())
             .collect();
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let batch = since.as_nanos().to_string();
         let mut saved = self.saved.clone();
         let mut draft = self.draft.clone();
-        for id in &ids {
-            saved.remove(id);
-            draft.remove(id);
-        }
+        saved.remove_recorded(&ids, &batch, since.as_secs(), folder);
+        draft.remove_recorded(&ids, &batch, since.as_secs(), folder);
         self.status_counts.said = None;
         if self.save_registry(saved, &[]) {
             self.draft = draft;
+            self.status_counts.just_removed = Some(batch);
         } else {
             self.status_counts.said = Some("The list could not be saved. Nothing changed.".into());
         }
     }
 
-    /// How many catalogues the last change took off the list, while that can
-    /// be undone and nothing else was changed with it.
-    pub(crate) fn just_removed(&self) -> usize {
-        let mut removed = 0;
-        for item in self.standing_put_back() {
-            if !item.was_removed() {
-                return 0;
-            }
-            removed += 1;
+    /// Entries taken off the list that can still be put back, for History.
+    pub(crate) fn removals(&self) -> Vec<Removal> {
+        self.saved.removals()
+    }
+
+    /// The removal made last since EmuWiz was opened, while it can be undone:
+    /// which one, and how many catalogues it took.
+    pub(crate) fn just_removed(&self) -> Option<(String, usize)> {
+        let batch = self.status_counts.just_removed.as_ref()?;
+        let removal = self.saved.removals();
+        let removal = removal.iter().find(|one| one.batch == *batch)?;
+        (!removal.names.is_empty()).then(|| (batch.clone(), removal.names.len()))
+    }
+
+    /// Puts a removal back, switched off; what was added since stays.
+    pub(crate) fn undo_removal(&mut self, batch: &str) {
+        if self.is_busy() {
+            self.status_counts.said =
+                Some("Wait for the running catalogue work to finish first.".into());
+            return;
         }
-        removed
+        let mut saved = self.saved.clone();
+        let mut draft = self.draft.clone();
+        let back = saved.undo_removal(batch);
+        draft.undo_removal(batch);
+        self.status_counts.said = Some(if back == 0 {
+            "Nothing was put back: they are in your list again.".into()
+        } else if self.save_registry(saved, &[]) {
+            self.draft = draft;
+            format!("{back} put back in your list, switched off.")
+        } else {
+            "The list could not be saved. Nothing changed.".into()
+        });
     }
 
     pub(crate) fn status_said(&self) -> Option<&str> {

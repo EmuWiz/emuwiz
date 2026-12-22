@@ -42,6 +42,7 @@ pub mod audit_targets;
 pub mod auto_validate;
 pub mod config;
 pub mod recognition;
+pub mod removed;
 pub mod validation;
 
 use std::collections::BTreeMap;
@@ -651,6 +652,8 @@ pub struct DatSourceRegistry {
     /// The DAT matching policy, carried through load/edit/save like any other
     /// user preference. `Default` means the safe defaults apply.
     policy: DatPolicyConfig,
+    /// Entries taken off the list that can be put back (see [`removed`]).
+    removed: Vec<removed::RemovedSource>,
     /// Top-level keys a newer build wrote, re-emitted verbatim on save.
     unknown_top_level: toml::Table,
 }
@@ -670,6 +673,13 @@ impl DatSourceRegistry {
         let mut registry = Self {
             entries: Vec::new(),
             policy: config.policy.clone().unwrap_or_default(),
+            removed: config
+                .removed_sources
+                .iter()
+                .flatten()
+                .cloned()
+                .map(removed::RemovedSource::from_config)
+                .collect(),
             unknown_top_level: config.unknown_fields.clone(),
         };
         let mut problems = Vec::new();
@@ -713,6 +723,12 @@ impl DatSourceRegistry {
             } else {
                 Some(sources)
             },
+            removed_sources: (!self.removed.is_empty()).then(|| {
+                self.removed
+                    .iter()
+                    .map(removed::RemovedSource::to_config)
+                    .collect()
+            }),
             policy: if self.policy == DatPolicyConfig::default() {
                 None
             } else {

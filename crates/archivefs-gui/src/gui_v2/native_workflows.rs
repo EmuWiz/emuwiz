@@ -3318,11 +3318,17 @@ impl NativeWorkflows {
                 page.use_folder(gone.clone(), chosen.clone());
                 None
             }
-            Ask::PutBack => {
-                page.apply(crate::dat_sources_page::DatSourcesPageAction::PutBackCatalogues);
+            Ask::UndoRemoval(batch) => {
+                page.undo_removal(batch);
                 None
             }
         }
+    }
+
+    /// The catalogue page, for History's Undo of removed entries.
+    pub(super) fn dat_page(&mut self) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {
+        self.app.ensure_dat_sources_page_loaded().ok()?;
+        self.app.sources_ui.dat_sources_page.as_mut()
     }
 
     /// Whether a button of the status led into the details.
