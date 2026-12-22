@@ -19,21 +19,30 @@ const SETTLED_AFTER_SECONDS: i64 = 2;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FileStamp {
     path: PathBuf,
-    /// Device, inode, size, and the times of the last write and last change.
-    found: Option<(u64, u64, u64, (i64, i64), (i64, i64))>,
+    found: Option<Found>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Found {
+    device: u64,
+    inode: u64,
+    size: u64,
+    /// Seconds and nanoseconds, as the file system keeps them.
+    written: (i64, i64),
+    changed: (i64, i64),
 }
 
 impl FileStamp {
     /// `None` when the file is there but cannot be looked at.
     pub(super) fn of(path: &Path) -> Option<Self> {
         let found = match std::fs::symlink_metadata(path) {
-            Ok(meta) => Some((
-                meta.dev(),
-                meta.ino(),
-                meta.size(),
-                (meta.mtime(), meta.mtime_nsec()),
-                (meta.ctime(), meta.ctime_nsec()),
-            )),
+            Ok(meta) => Some(Found {
+                device: meta.dev(),
+                inode: meta.ino(),
+                size: meta.size(),
+                written: (meta.mtime(), meta.mtime_nsec()),
+                changed: (meta.ctime(), meta.ctime_nsec()),
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return None,
         };
@@ -45,7 +54,7 @@ impl FileStamp {
 
     fn settled(&self, now: i64, after: i64) -> bool {
         self.found
-            .is_none_or(|(.., (changed, _))| now - changed >= after)
+            .is_none_or(|found| now - found.changed.0 >= after)
     }
 }
 
@@ -58,7 +67,7 @@ fn library_stamps(database: &Path) -> Option<Vec<FileStamp>> {
     };
     let mut log = beside("-wal")?;
     // SQLite makes an empty log just for reading; that is not a change.
-    if log.found.is_some_and(|(_, _, size, ..)| size == 0) {
+    if log.found.is_some_and(|found| found.size == 0) {
         log.found = None;
     }
     Some(vec![FileStamp::of(database)?, log, beside("-journal")?])
