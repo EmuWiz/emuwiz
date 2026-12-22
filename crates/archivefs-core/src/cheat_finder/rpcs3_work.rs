@@ -219,10 +219,19 @@ impl<S: Read + Write> Rpcs3Work<S> {
             // Read-only memory: RPCS3 said no and nothing changed. Writing stays open.
             Err(ChangeError::Refused(why)) => Self::refuse(why),
             Err(ChangeError::Answer { why, before }) => {
-                let reason = "RPCS3 did not take the change as expected".to_string();
+                // The player is told what may have happened: the change may or
+                // may not have landed and EmuWiz cannot put it back itself.
+                let reason = match &before {
+                    Some(old) => format!(
+                        "RPCS3 did not take the change as expected; it may have happened, and EmuWiz cannot put it back. The value at address {:#x} before was {}",
+                        request.address,
+                        hex(old)
+                    ),
+                    None => "RPCS3 did not take the change as expected; it may have happened, and EmuWiz cannot put it back".to_string(),
+                };
                 self.lock.close(&reason);
                 self.held.clear();
-                // The old value is kept in the evidence, so it can be put back.
+                // The old value is also kept in the evidence.
                 let replies = match before {
                     Some(before) => format!("{why}; the bytes there before: {}", hex(&before)),
                     None => why,

@@ -151,9 +151,12 @@ impl<S: Read + Write> Rpcs3Backend<S> {
     ) -> Result<Vec<u8>, ChangeError> {
         let ran = self.gdb.is_running();
         if let Err(e) = self.gdb.interrupt() {
-            let _ = self.gdb.resume();
+            let said = match self.gdb.resume() {
+                Ok(()) => "it was told to run again".to_string(),
+                Err(r) => format!("it could not be told to run again ({r}); its state is unknown"),
+            };
             return Err(ChangeError::answer(
-                format!("RPCS3 did not stop for the change ({e}); it was told to run again"),
+                format!("RPCS3 did not stop for the change ({e}); {said}"),
                 None,
             ));
         }
@@ -168,7 +171,12 @@ impl<S: Read + Write> Rpcs3Backend<S> {
                     format!("{why}; RPCS3 also did not run again ({e})"),
                     before,
                 ),
-                Err(other) => other,
+                // Refused or another game: nothing changed, but the game is
+                // not known to run, which the caller must hear.
+                Err(other) => ChangeError::answer(
+                    format!("{other:?}; and RPCS3 did not run again ({e}); its state is unknown"),
+                    None,
+                ),
             });
         }
         done
@@ -206,6 +214,8 @@ impl<S: Read + Write> Rpcs3Backend<S> {
                     "{e}{}",
                     match now.as_deref() {
                         Some(n) if n == bytes => "; the new bytes are in place",
+                        Some(n) if n == &before[..] =>
+                            "; the write was ignored, the old bytes are still there",
                         Some(_) => "; the bytes there are neither the old nor the new ones",
                         None => "; what is there now could not be read",
                     }

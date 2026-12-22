@@ -137,6 +137,10 @@ impl<S: Read + Write> GdbRemote<S> {
         if self.run == Run::Running {
             return Ok(());
         }
+        // A failed send leaves it unknown: it may or may not have arrived.
+        if self.run == Run::Stopped {
+            self.run = Run::Unknown;
+        }
         self.send(b"vCont;c")?;
         self.run = Run::Running;
         Ok(())
