@@ -10,11 +10,12 @@
 //! * A note says what is *in the ZIP*, never what a catalogue said about it.
 //!   The question is answered from it against the catalogues installed now, so
 //!   a new, changed or removed catalogue counts at once.
-//! * A note holds only while the file itself, looked at now, has the same size,
-//!   modified time and change time. The change time also moves when a file is
-//!   replaced by another of the same size and modified time. Network and FUSE
-//!   storage cannot show that: a note about a file there lasts only until
-//!   EmuWiz closes and is never written.
+//! * A note holds only while the file itself, looked at now, has the same
+//!   inode, size, modified time and change time. The change time also moves
+//!   when a file is replaced by another of the same size and modified time.
+//!   Network and FUSE storage, and the FAT and exFAT of USB sticks and SD
+//!   cards, cannot show that: a note about a file there lasts only until EmuWiz
+//!   closes and is never written.
 //!
 //! The notes are no evidence and no part of the library: they can be removed at
 //! any time, a damaged line is skipped, and when they cannot be written the
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::reaudit::KINDS_NEEDING_THEIR_OWN_LIST;
-use crate::identity_source::hashing::{is_remote, storage_is_weak};
+use crate::identity_source::hashing::storage_shows_every_change;
 
 /// Changes whenever the meaning of a line does; older notes are then dropped.
 const VERSION: u32 = 1;
@@ -43,17 +44,24 @@ const PORTION_EVERY: Duration = Duration::from_secs(10);
 const MOST_NOTES: usize = 1_000_000;
 const MOST_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Size, modified time and change time (seconds, nanoseconds).
-type Stamp = (u64, i64, i64, i64, i64);
+/// Inode, size, modified time and change time (seconds, nanoseconds).
+type Stamp = (u64, u64, i64, i64, i64, i64);
 
 fn stamp(meta: &Metadata) -> Stamp {
     (
+        meta.ino(),
         meta.size(),
         meta.mtime(),
         meta.mtime_nsec(),
         meta.ctime(),
         meta.ctime_nsec(),
     )
+}
+
+/// The stamp without the inode, which means nothing on FUSE: there it can be
+/// another one each time the same file is looked up.
+fn without_inode(stamp: Stamp) -> Stamp {
+    (0, stamp.1, stamp.2, stamp.3, stamp.4, stamp.5)
 }
 
 /// `None`: it holds a file no list is needed for (or nothing at all), so it is
@@ -85,7 +93,8 @@ impl Header {
 #[derive(Default)]
 struct Notes {
     known: HashMap<String, (Stamp, Held)>,
-    /// The same for files on storage that cannot show every change.
+    /// The same for files on storage that cannot show every change, without
+    /// their inodes.
     until_closed: HashMap<String, (Stamp, Held)>,
     /// Paths noted since the last write.
     unwritten: Vec<String>,
@@ -195,11 +204,15 @@ impl ZipKinds {
         };
         {
             let notes = self.notes();
-            let known = notes.known.get(key).or(notes.until_closed.get(key));
-            if let Some((then, held)) = known
-                && *then == stamp(seen)
+            let now = stamp(seen);
+            let holds = |notes: &HashMap<String, (Stamp, Held)>, now: Stamp| {
+                let (then, held) = notes.get(key)?;
+                (*then == now).then(|| unlisted(held, listed))
+            };
+            if let Some(answer) =
+                holds(&notes.known, now).or_else(|| holds(&notes.until_closed, without_inode(now)))
             {
-                return unlisted(held, listed);
+                return answer;
             }
         }
         let Ok(file) = File::open(path) else {
@@ -215,11 +228,17 @@ impl ZipKinds {
         let answer = unlisted(&held, listed);
         // Noted only when the file stayed the same while it was read.
         if let (Ok(before), Ok(after)) = (before, std::fs::metadata(path))
-            && before == stamp(&after)
+            && without_inode(before) == without_inode(stamp(&after))
             && self.settled(&after)
         {
-            let lasting = !storage_is_weak(path) && !is_remote(path);
-            self.note(key, before, held, lasting);
+            // A file put in its place meanwhile has another inode; only on
+            // FUSE that can be the same file.
+            let lasting = storage_shows_every_change(path);
+            if !lasting {
+                self.note(key, without_inode(before), held, false);
+            } else if before == stamp(&after) {
+                self.note(key, before, held, true);
+            }
         }
         answer
     }
@@ -510,6 +529,46 @@ mod tests {
         assert!(ask(&second, &zip, &["adf"]));
         assert_eq!(opened(&second), 1);
         FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+    }
+
+    /// A USB stick or SD card, by the type its filesystem reports.
+    #[test]
+    fn a_note_about_storage_without_change_times_ends_when_emuwiz_closes() {
+        use crate::identity_source::hashing::{FILESYSTEM_TYPE, WITHOUT_CHANGE_TIMES};
+        let place = Place::new();
+        let zip = place.path("game.zip");
+        put(&zip, &[("a.dim", b"disk")]);
+        for (name, kind) in WITHOUT_CHANGE_TIMES {
+            FILESYSTEM_TYPE.with(|pretended| pretended.set(Some(kind)));
+            let first = place.start();
+            assert!(ask(&first, &zip, &["adf"]) && ask(&first, &zip, &["adf"]));
+            assert_eq!(opened(&first), 1, "{name}: once while EmuWiz runs");
+            first.save();
+            let second = place.start();
+            assert!(ask(&second, &zip, &["adf"]));
+            assert_eq!(opened(&second), 1, "{name}: again after a restart");
+        }
+        FILESYSTEM_TYPE.with(|pretended| pretended.set(Some(0xef53)));
+        let first = place.start();
+        assert!(ask(&first, &zip, &["adf"]));
+        first.save();
+        let second = place.start();
+        assert!(ask(&second, &zip, &["adf"]));
+        assert_eq!(opened(&second), 0, "ext4: the note lasts");
+        FILESYSTEM_TYPE.with(|pretended| pretended.set(None));
+    }
+
+    #[test]
+    fn a_note_holds_only_for_the_same_inode() {
+        let place = Place::new();
+        let zip = place.path("game.zip");
+        put(&zip, &[("a.dim", b"disk")]);
+        let notes = place.start();
+        assert!(ask(&notes, &zip, &["adf"]));
+        let key = zip.to_str().unwrap();
+        notes.notes().known.get_mut(key).unwrap().0.0 += 1;
+        assert!(ask(&notes, &zip, &["adf"]));
+        assert_eq!(opened(&notes), 2);
     }
 
     #[test]

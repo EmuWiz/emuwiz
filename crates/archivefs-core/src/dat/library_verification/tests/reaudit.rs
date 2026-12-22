@@ -2522,6 +2522,126 @@ mod first_matching {
             );
         }
 
+        /// A zip replaced after the first list was asked, by another of the
+        /// same size and with its modified time put back: nothing is saved for
+        /// what it held before.
+        #[test]
+        fn an_archive_replaced_between_two_catalogues_saves_nothing_for_the_old_content() {
+            use crate::dat::sources::archive_reads::let_files_settle;
+            let mut c = c64();
+            // As long as "Only Here", which only the first list has.
+            c.dats[1].2.push(("Else Here".into(), tape("Else Here")));
+            c.write();
+            let zip = |name: &str| {
+                crate::synthetic_media::stored_zip(&[("game.tap", tape(name).as_slice())])
+            };
+            c.f.add(51, "swapped.zip", Some(&zip("Only Here")), Some(C64));
+            let path = c.f.root.join("swapped.zip");
+            let_files_settle();
+            let plan = c.plan();
+            let swapped = Cell::new(false);
+            c.run(&plan.plan, &AtomicBool::new(false), &|p| {
+                if let ReauditProgress::CatalogueOfSet { index: 2, .. } = p
+                    && !swapped.replace(true)
+                {
+                    let old = std::fs::metadata(&path).unwrap();
+                    let new = zip("Else Here");
+                    assert_eq!(old.len(), new.len() as u64);
+                    std::fs::write(&path, new).unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_modified(old.modified().unwrap())
+                        .unwrap();
+                }
+            });
+            assert!(swapped.get(), "a second list was asked");
+            // Checking the set again may save what it holds now, never more.
+            let rows = rows_of(&c, 51);
+            let now = vec![(
+                "c64-arcade".to_string(),
+                "verified_single_match".to_string(),
+            )];
+            assert!(rows.is_empty() || rows == now, "{rows:?}");
+            assert!(c.not_listed_rows().iter().all(|row| row.0 != 51));
+        }
+
+        /// Lists that name a file by CRC only, by SHA-1 only or by both are
+        /// answered from one unpacking exactly as from an unpacking each.
+        #[test]
+        fn every_kind_of_list_answers_the_same_from_kept_hashes() {
+            use crate::dat::sources::archive_reads::{KEEP_NOTHING, UNPACKED, let_files_settle};
+            let answers = |keep_nothing: bool| {
+                let mut c = c64();
+                c.dats[1].2.push(("By SHA1".into(), tape("By SHA1")));
+                c.dats[1].2.push(("By Both".into(), tape("By Both")));
+                c.write();
+                for name in ["By CRC", "By Both"] {
+                    let body = tape(name);
+                    let mut crc = crate::identity_source::hashing::Crc32::new();
+                    crc.update(&body);
+                    append_game(
+                        &c,
+                        0,
+                        &format!(
+                            "<game name=\"{name}\"><rom name=\"{name}.tap\" size=\"{}\" crc=\"{:08x}\"/></game>",
+                            body.len(),
+                            crc.finish()
+                        ),
+                    );
+                }
+                for (id, name) in [
+                    (51, "By CRC"),
+                    (52, "By SHA1"),
+                    (53, "By Both"),
+                    (54, "In no list"),
+                ] {
+                    let file = format!("{id}.zip");
+                    c.f.zip(&file, &format!("{name}.tap"), &tape(name));
+                    c.f.add(id, &file, None, Some(C64));
+                }
+                let_files_settle();
+                let plan = c.plan();
+                let before = UNPACKED.with(std::cell::Cell::get);
+                KEEP_NOTHING.with(|switch| switch.set(keep_nothing));
+                let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+                KEEP_NOTHING.with(|switch| switch.set(false));
+                // Each library has a folder of its own.
+                let folder = c.f.dir.path().display().to_string();
+                let mut notes: Vec<(i64, String)> =
+                    c.f.notes()
+                        .into_iter()
+                        .map(|note| (note.archive_id, note.reason.replace(&folder, "")))
+                        .collect();
+                notes.sort();
+                (
+                    UNPACKED.with(std::cell::Cell::get) - before,
+                    (
+                        (report.verified, report.no_match),
+                        c.identity_rows(),
+                        c.not_listed_rows(),
+                        notes,
+                    ),
+                )
+            };
+            let (each, unpacked_for_each) = answers(true);
+            let (once, kept) = answers(false);
+            assert_eq!(kept, unpacked_for_each);
+            assert!(once < each, "{once} unpackings instead of {each}");
+            assert!(
+                kept.1
+                    .iter()
+                    .any(|row| (row.0, row.1.as_str(), row.2.as_str())
+                        == (52, "c64-arcade", "verified_single_match")),
+                "{:#?}",
+                kept.1
+            );
+            let in_none: Vec<i64> = kept.2.iter().map(|row| row.0).collect();
+            assert!(in_none.contains(&54), "{in_none:?}");
+            assert!(!in_none.contains(&51), "a list has its CRC: {in_none:?}");
+        }
+
         /// A record whose file a scan found gone from its place waits as
         /// 'file not reachable', not as 'no catalogue available', even when its
         /// kind is one no installed list covers: it is an old location, not a

@@ -11,7 +11,8 @@
 //!   every change, and holds while file, size, modified time and change time
 //!   are the very same. A file changed just before the read could change once
 //!   more without its times moving: its proof is taken again every time. So is
-//!   every proof on FUSE and network storage.
+//!   every proof on storage without a trustworthy change time: FUSE, network,
+//!   and the FAT and exFAT of USB sticks and SD cards.
 //! * **What unpacking found** (names, sizes and hashes, never contents) is used
 //!   only with a proof of the same content, and kept only when every file in
 //!   the archive was read to its end or is one that is never read.
@@ -27,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dat::archive::{ArchiveMemberStatus, ArchivePassOutcome};
 use crate::dat::rename_apply::{ObjectIdentity, ObjectKind, capture_identity, identity_matches};
-use crate::identity_source::hashing::{is_remote, storage_is_weak};
+use crate::identity_source::hashing::storage_shows_every_change;
 
 /// Beyond this many files inside archives nothing more is kept (some hundred
 /// bytes each, so about 30 MB).
@@ -88,8 +89,7 @@ pub(super) fn identity(path: &Path) -> Option<ObjectIdentity> {
     }
     let identity = capture()?;
     if settled(&before, looked)
-        && !storage_is_weak(path)
-        && !is_remote(path)
+        && storage_shows_every_change(path)
         && std::fs::symlink_metadata(path).is_ok_and(|after| same(&after))
     {
         READS.with_borrow_mut(|reads| {
@@ -147,6 +147,10 @@ pub(super) fn keep(
     format: &'static str,
     pass: &ArchivePassOutcome,
 ) {
+    #[cfg(test)]
+    if KEEP_NOTHING.with(std::cell::Cell::get) {
+        return;
+    }
     // The proof of a link covers the link, not the file it leads to.
     if !whole(pass) || identity.kind != ObjectKind::RegularFile || identity.freshness.is_none() {
         return;
@@ -169,6 +173,8 @@ pub(super) fn keep(
 thread_local! {
     /// Archives unpacked for one catalogue's audit, on this thread.
     pub(crate) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Unpacks for every catalogue again, to compare the answers.
+    pub(crate) static KEEP_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Waits until files written before now can vouch for themselves.
@@ -328,6 +334,30 @@ mod tests {
         let two = identity(&p.path).unwrap();
         assert!(recall(&p.path, &two).is_none());
         FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+    }
+
+    /// USB sticks and SD cards: no real change time, so the same rule.
+    #[test]
+    fn storage_without_change_times_is_proven_every_time() {
+        use crate::identity_source::hashing::{FILESYSTEM_TYPE, WITHOUT_CHANGE_TIMES};
+        let p = place(b"one");
+        let_files_settle();
+        for (name, kind) in WITHOUT_CHANGE_TIMES {
+            FILESYSTEM_TYPE.with(|pretended| pretended.set(Some(kind)));
+            let _screening = Screening::begin();
+            let before = full_reads();
+            identity(&p.path).unwrap();
+            identity(&p.path).unwrap();
+            assert_eq!(full_reads() - before, 2, "{name}");
+        }
+        // The same file on ext4 is proven once.
+        FILESYSTEM_TYPE.with(|pretended| pretended.set(Some(0xef53)));
+        let _screening = Screening::begin();
+        let before = full_reads();
+        identity(&p.path).unwrap();
+        identity(&p.path).unwrap();
+        assert_eq!(full_reads() - before, 1);
+        FILESYSTEM_TYPE.with(|pretended| pretended.set(None));
     }
 
     #[test]

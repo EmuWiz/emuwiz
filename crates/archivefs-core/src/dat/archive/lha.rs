@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use crate::identity_source::hashing::Crc32;
 use crate::safe_read::{TrustedRoots, open_bounded_read};
 
-use super::external_process::{ProcessError, ProcessLimits, run_supervised};
+use super::external_process::{ProcessError, ProcessLimits, run_supervised, run_supervised_until};
 use super::lha_header::{Crc16, LhaEntryKind, LhaRawEntry, scan_headers};
 use super::limits::ArchiveLimits;
 use super::{
@@ -796,7 +796,8 @@ impl LhaArchiveSource {
             }
             Ok(())
         };
-        let outcome = run_supervised(
+        let outcome = run_supervised_until(
+            &|| cancel.load(Ordering::Relaxed),
             command,
             self.process_limits,
             // A little longer for many members, never as long as one by one.
@@ -804,9 +805,6 @@ impl LhaArchiveSource {
                 .saturating_mul(members.len().clamp(1, 6) as u32),
             declared,
             |mut chunk| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("cancelled".to_string());
-                }
                 received = received
                     .checked_add(chunk.len() as u64)
                     .ok_or_else(|| "member byte count overflow".to_string())?;
@@ -832,9 +830,6 @@ impl LhaArchiveSource {
         );
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(ProcessError::Sink { detail }) if detail == "cancelled" => {
-                return Err(LhaError::Cancelled);
-            }
             Err(error) => return Err(refused.unwrap_or_else(|| process_error(error))),
         };
         if !outcome.status.success() {
@@ -1047,6 +1042,7 @@ fn process_error(error: ProcessError) -> LhaError {
     match error {
         ProcessError::Io { detail } => LhaError::Open { detail },
         ProcessError::Timeout => LhaError::Timeout,
+        ProcessError::Cancelled => LhaError::Cancelled,
         ProcessError::OutputLimitExceeded { limit } => LhaError::ProcessOutputLimit { limit },
         ProcessError::InvalidLimits => LhaError::Open {
             detail: "invalid process limits".to_string(),
@@ -1227,12 +1223,10 @@ mod tests {
 
     #[test]
     fn optional_backend_hashes_a_real_lha_member_without_extracting_to_disk() {
-        let Ok(provider) = LhaProvider::discover(Duration::from_secs(10)) else {
-            // LHA remains correctly unavailable on systems where the user
-            // has not installed a capable 7-Zip. The parser tests above
-            // remain deterministic there.
-            return;
-        };
+        // LHA remains correctly unavailable on systems where the user has not
+        // installed a capable 7-Zip. The parser tests above remain
+        // deterministic there.
+        let Some(provider) = provider() else { return };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("game.lha");
         std::fs::write(&path, stored_lha("Game/Game.Slave", b"fixture slave bytes")).unwrap();
@@ -1271,8 +1265,20 @@ mod tests {
 
     const ROM: &[u8] = b"synthetic rom-like payload \x00\x01\x02\xfe\xff";
 
+    /// The installed 7-Zip. Without one the tests of real `.lha` files cannot
+    /// run: said aloud on a person's computer, a failure on a build machine.
     fn provider() -> Option<LhaProvider> {
-        LhaProvider::discover(Duration::from_secs(10)).ok()
+        match LhaProvider::discover(Duration::from_secs(10)) {
+            Ok(provider) => Some(provider),
+            Err(error) => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "a build machine needs a 7-Zip that reads .lha files: {error}"
+                );
+                eprintln!("SKIPPED, NOT TESTED: no 7-Zip here reads .lha files ({error})");
+                None
+            }
+        }
     }
 
     fn open_bytes(
@@ -1681,6 +1687,90 @@ mod tests {
             source.verify_all(&AtomicBool::new(true), &mut ArchiveRunBudget::new(1 << 30));
         assert!(!outcome.is_complete());
         assert!(outcome.members.iter().all(|member| member.hashes.is_none()));
+    }
+
+    /// 7-Zip has handed over half of the files and then says nothing more.
+    #[test]
+    fn a_read_stopped_halfway_ends_at_once_and_keeps_nothing() {
+        let Some(provider) = provider() else { return };
+        let (contents, entries) = package(60);
+        let (dir, source) = open_bytes(&provider, &archive(&entries));
+        let mut source = source.unwrap();
+        let program = dir.path().join("half-7z");
+        let (half, said) = (dir.path().join("half"), dir.path().join("said"));
+        let first: Vec<u8> = contents[..30]
+            .iter()
+            .flat_map(|(_, bytes)| bytes.clone())
+            .collect();
+        std::fs::write(&half, &first).unwrap();
+        let script = format!(
+            "#!/bin/sh\ncat '{}'\ntouch '{}'\nexec sleep 60\n",
+            half.display(),
+            said.display()
+        );
+        std::fs::write(dir.path().join("source"), script).unwrap();
+        // Written by another process: a program this one has open for writing
+        // when another test starts one cannot be run ("Text file busy").
+        let installed = Command::new("install")
+            .args(["-m", "755"])
+            .arg(dir.path().join("source"))
+            .arg(&program)
+            .status()
+            .unwrap();
+        assert!(installed.success());
+        source.executable = program;
+        source.timeout = Duration::from_secs(60);
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !said.exists() && started.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            source.verify_all(&cancel, &mut ArchiveRunBudget::new(1 << 30))
+        });
+        assert!(said.exists(), "it was stopped halfway, not before");
+        assert!(
+            started.elapsed() < Duration::from_secs(45),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            outcome.completion,
+            ArchivePassCompletion::Incomplete {
+                reason: ArchivePassStopReason::Cancelled
+            }
+        );
+        assert!(outcome.members.iter().all(|member| member.hashes.is_none()));
+    }
+
+    #[test]
+    fn files_on_both_sides_of_a_batch_boundary_get_their_own_hashes() {
+        let Some(provider) = provider() else { return };
+        let files = BATCH_MEMBERS + 3;
+        let contents: Vec<(String, Vec<u8>)> = (0..files)
+            .map(|n| (format!("{n:05}"), format!("content of {n}").into_bytes()))
+            .collect();
+        let entries: Vec<Entry> = contents
+            .iter()
+            .map(|(name, bytes)| Entry::unix(name, bytes, 0o100644).level(2))
+            .collect();
+        let (_dir, source) = open_bytes(&provider, &archive(&entries));
+        let mut source = source.unwrap();
+        let mut outcome = None;
+        assert_eq!(starts(|| outcome = Some(verify(&mut source))), 2);
+        let outcome = outcome.unwrap();
+        assert!(outcome.is_complete());
+        assert_eq!(outcome.members.len(), files);
+        for (member, (name, bytes)) in outcome.members.iter().zip(&contents) {
+            let mut expected = StreamingHasher::new();
+            expected.update(bytes);
+            assert_eq!(member.member_name_display, *name);
+            assert_eq!(member.hashes.as_ref(), Some(&expected.finish()), "{name}");
+        }
     }
 
     // ---- backend disagreement: any conflict refuses, never "best effort" ----
