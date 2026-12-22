@@ -80,8 +80,7 @@ fn controls(ui: &mut egui::Ui, state: &mut OpticalConversionPageState) -> [egui:
     } else if !can_preview {
         ui.label("Prepare preview is unavailable until a supported disc set is selected below.");
     }
-    if responses[0].clicked() {
-        choose_source_folder(state);
+    if choose_source_folder(state, ui.ctx(), responses[0].clicked()) {
         state.hero_hint = Some(hero_scan_hint(state, "No folder was chosen."));
     }
     if responses[1].clicked() {

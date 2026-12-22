@@ -53,10 +53,12 @@ pub(super) fn show(
                     Err(e) => s.message = e.clone(),
                 }
             }
-            if button(ui, "Choose collection folder…", !busy && s.can_choose_standard()) {
-                if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                    s.select_root(p);
-                }
+            let can_choose = !busy && s.can_choose_standard();
+            let clicked = button(ui, "Choose collection folder…", can_choose);
+            if let Some(p) = crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), clicked)
+                && can_choose
+            {
+                s.select_root(p);
             }
         });
         if let Some(root) = &s.root {
@@ -287,14 +289,16 @@ pub(super) fn show(
                             label(&retained["path"])
                         ));
                         ui.monospace(label(&retained["sha256"]));
-                        if button(
+                        let clicked = button(
                             ui,
                             &format!("Retrieve retained file {} to a new filename…", e["index"]),
                             !busy,
-                        ) {
-                            if let Some(dest) = rfd::FileDialog::new()
+                        );
+                        if !busy {
+                            if let Some(dest) = crate::ui::picker::Dialog::new()
+                                .of(retained.to_string())
                                 .set_file_name("retained-file-copy")
-                                .save_file()
+                                .save_file_if(ui.ctx(), clicked)
                             {
                                 let h = helper.clone();
                                 let i = info.clone();
@@ -329,8 +333,9 @@ pub(super) fn show(
                         if let Some(retained) = row["retained"].as_array() { for (n, receipt) in retained.iter().enumerate() {
                             ui.label(format!("Preserved retained file: {}",label(&receipt["path"])));
                             ui.monospace(label(&receipt["sha256"]));
-                            if button(ui,&format!("Retrieve historical retained copy {}…",n+1),!busy) {
-                                if let Some(dest)=rfd::FileDialog::new().set_file_name("retained-file-copy").save_file() {
+                            let clicked=button(ui,&format!("Retrieve historical retained copy {}…",n+1),!busy);
+                            if !busy {
+                                if let Some(dest)=crate::ui::picker::Dialog::new().of(receipt.to_string()).set_file_name("retained-file-copy").save_file_if(ui.ctx(),clicked) {
                                     let h=helper.clone();let mut i=info.clone();
                                     if let Some(state)=row["state"].as_str() { i.state=state.into();
                                         let receipt=receipt.clone();s.start(ui.ctx(),move||Ok(ResultValue::Retrieved(backend::retrieve_historical(&h,&i,&receipt,&dest)?)));

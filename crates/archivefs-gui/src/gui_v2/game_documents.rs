@@ -274,8 +274,8 @@ impl App {
             .show(ui, |ui| {
                 ui.label("Local documents and saved associations are shown here. EmuWiz never downloads or changes document files.");
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Associate local document…").clicked()
-                        && let Some(path) = rfd::FileDialog::new().set_title("Associate a manual or guide with this game").add_filter("Manuals and guides", &["pdf", "cbz", "cbr", "txt"]).pick_file()
+                    let pick_clicked = ui.button("Associate local document…").clicked();
+if let Some(path) = crate::ui::picker::Dialog::new().of(game_id).set_title("Associate a manual or guide with this game").add_filter("Manuals and guides", &["pdf", "cbz", "cbr", "txt"]).pick_file_if(ui.ctx(), pick_clicked)
                     {
                         match documents::associate_local_document(&path, game_id, &mut self.document_preferences) {
                             Ok(()) => {

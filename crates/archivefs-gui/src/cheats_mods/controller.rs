@@ -3927,21 +3927,8 @@ impl ArchiveFsApp {
         );
     }
 
-    /// Opens the native file picker for a saved page or export. `rfd`'s
-    /// `pick_file` is synchronous and returns `None` on cancel, so a
-    /// cancelled picker simply does nothing.
-    pub(crate) fn import_browser_saved_file(&mut self, context: egui::Context) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Import a saved GameHacking.org page or export")
-            .add_filter(
-                "Saved page or cheat export",
-                &["html", "htm", "txt", "pnach"],
-            )
-            .add_filter("All files", &["*"])
-            .pick_file()
-        else {
-            return;
-        };
+    /// Imports the saved page or export the person chose.
+    pub(crate) fn import_browser_saved_file(&mut self, context: egui::Context, path: PathBuf) {
         self.import_browser_content(context, BrowserImportSource::File(path));
     }
 

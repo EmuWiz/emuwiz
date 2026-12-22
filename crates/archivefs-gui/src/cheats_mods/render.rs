@@ -5988,15 +5988,27 @@ pub(crate) fn show_browser_import(
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(
+            let clicked = widgets::action_button(
                 ui,
                 "Import saved page",
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
+            .clicked();
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of((
+                    &state.plan.expected_source_url,
+                    &state.plan.local_game_title,
+                ))
+                .set_title("Import a saved GameHacking.org page or export")
+                .add_filter(
+                    "Saved page or cheat export",
+                    &["html", "htm", "txt", "pnach"],
+                )
+                .add_filter("All files", &["*"])
+                .pick_file_if(ui.ctx(), clicked)
             {
-                action = Some(CheatWorkflowAction::ImportBrowserSavedFile);
+                action = Some(CheatWorkflowAction::ImportBrowserSavedFile(path));
             }
             if widgets::action_button(
                 ui,

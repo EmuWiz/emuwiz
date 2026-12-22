@@ -417,8 +417,10 @@ impl State {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 90.0).max(120.0);
                 ui.add(egui::TextEdit::singleline(&mut self.writer).desired_width(width));
-                if ui.button("Browse…").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                let pick_clicked = ui.button("Browse…").clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .of(game.archive.id)
+                    .pick_file_if(ui.ctx(), pick_clicked)
                 {
                     self.writer = path.display().to_string();
                 }
@@ -428,10 +430,11 @@ impl State {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 90.0).max(120.0);
                 ui.add(egui::TextEdit::singleline(&mut self.destination).desired_width(width));
-                if ui.button("Choose…").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("PBP", &["pbp"])
-                        .save_file()
+                let pick_clicked = ui.button("Choose…").clicked();
+                if let Some(path) = crate::ui::picker::Dialog::new()
+                    .of(game.archive.id)
+                    .add_filter("PBP", &["pbp"])
+                    .save_file_if(ui.ctx(), pick_clicked)
                 {
                     self.destination = path.display().to_string();
                 }
