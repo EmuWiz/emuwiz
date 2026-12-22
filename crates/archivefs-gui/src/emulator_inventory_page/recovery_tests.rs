@@ -356,7 +356,7 @@ fn unknown_process_visibility_is_labelled_differently_from_a_running_emulator() 
         label(QuiescenceEvidence::Running),
         "Blocked: emulator is running"
     );
-    assert!(label(QuiescenceEvidence::Unknown).contains("cannot verify"));
+    assert!(label(QuiescenceEvidence::Unknown).contains("can't tell whether"));
     assert_ne!(
         label(QuiescenceEvidence::Unknown),
         label(QuiescenceEvidence::Running)

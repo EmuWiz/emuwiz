@@ -3248,7 +3248,25 @@ mod tests {
     /// undone from the kept copy: only NEW downloads are refused.
     #[test]
     fn an_unfinished_link_only_update_is_still_recovered_and_undone() {
-        let f = fixture();
+        // The transaction is DuckStation's from the start (its paths are
+        // derived from the emulator, so a record cannot be edited into one).
+        // A plan made today is refused; this one stands for a plan made
+        // before DuckStation became "official page only".
+        let mut f = fixture();
+        f.installation.emulator = InventoryEmulator::DuckStation;
+        f.update = update_result(&f.installation);
+        f.plan = plan_staged_update(
+            &f.installation,
+            &f.update,
+            artifact(NEW),
+            QuiescenceEvidence::Stopped,
+        );
+        assert_eq!(
+            f.plan.eligibility,
+            UpdateExecutionEligibility::UnsupportedInstallType,
+            "a NEW update for it is refused"
+        );
+        f.plan.eligibility = UpdateExecutionEligibility::Ready;
         let err = with_fault(
             Fault::FailPersist(UpdateTransactionState::Published),
             || run(&f, stopped).unwrap_err(),
@@ -3257,13 +3275,6 @@ mod tests {
             matches!(err, UpdateExecutionError::NeedsReconciliation(_)),
             "the first update did not stop for reconciliation: {err:?}"
         );
-        let records = discover_update_records(&f.installation.installation_root);
-        assert_eq!(records.len(), 1);
-        // The record says it was DuckStation's.
-        let bytes = fs::read(&records[0].path).unwrap();
-        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        value["emulator"] = serde_json::to_value(InventoryEmulator::DuckStation).unwrap();
-        fs::write(&records[0].path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
         let records = discover_update_records(&f.installation.installation_root);
         assert_eq!(records.len(), 1);
         assert!(records[0].needs_attention());
