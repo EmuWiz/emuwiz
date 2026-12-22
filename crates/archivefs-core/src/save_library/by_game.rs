@@ -7,7 +7,9 @@
 
 use super::associate::{Association, Strength};
 use super::{GameSaves, SaveLibrary};
+use serde::Serialize;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// What one library game has, counted separately because a memory-card save,
 /// a save state and a whole card are different things to restore.
@@ -60,6 +62,171 @@ pub fn saves_by_game(
     }
     out.retain(|_, summary| !summary.is_empty());
     out
+}
+
+/// How sure EmuWiz is that a save belongs to the game, in three words a
+/// player understands. A matching name alone is never more than `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum Certainty {
+    /// Only a name or a catalogue suggestion connects it.
+    Unknown,
+    /// The person linked it themselves; EmuWiz has not checked it.
+    Likely,
+    /// The disc code inside the save matches the game, or the emulator
+    /// recorded this exact game file.
+    Confirmed,
+}
+
+impl Certainty {
+    fn of(strength: Strength) -> Self {
+        if strength >= Strength::RecordedByEmulator {
+            Self::Confirmed
+        } else if strength == Strength::ChosenByYou {
+            Self::Likely
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Likely => "likely",
+            Self::Unknown => "not confirmed",
+        }
+    }
+}
+
+/// One emulator installation, as the caller's worker resolved it (for
+/// example from `launch::play_installation::installations_of`): which
+/// folders are its own and whether Play starts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationLabel {
+    pub emulator: String,
+    /// For example "xemu-kvm" or "PCSX2, Flatpak".
+    pub display_name: String,
+    /// Its settings folder and save folders.
+    pub folders: Vec<PathBuf>,
+    pub play_uses: bool,
+}
+
+/// One card or state file holding saves of the game.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SaveSpot {
+    /// The card (file or folder) or the state file.
+    pub path: PathBuf,
+    pub emulator: String,
+    /// The installation it belongs to, when one was given that owns it.
+    pub installation: Option<String>,
+    /// The installation Play starts owns it.
+    pub play_uses: bool,
+    pub card_saves: usize,
+    pub save_states: usize,
+    pub newest_unix: Option<i64>,
+    pub certainty: Certainty,
+    /// Why, in plain words (the link's own explanation).
+    pub why: &'static str,
+}
+
+/// "Where are my saves?" for one library game.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SavesAnswer {
+    /// A confirmed or likely save was found. Saves only suggested by a name
+    /// are listed but never make this true.
+    pub exists: bool,
+    /// The best certainty among the places listed.
+    pub certainty: Certainty,
+    /// Best first, then newest first.
+    pub spots: Vec<SaveSpot>,
+    /// Save folders that were not looked into, as "what: path (because)",
+    /// so an empty answer is never presented as "no saves".
+    pub not_looked: Vec<String>,
+}
+
+/// Answers "where are this game's saves?" from what the Save Manager already
+/// holds: no card, folder or disc is read, so it is safe on the window
+/// thread. `installations` labels each place with the copy that owns it.
+pub fn where_are_saves(
+    library: &SaveLibrary,
+    games: &[GameSaves],
+    associations: &[Association],
+    game_id: i64,
+    installations: &[InstallationLabel],
+) -> SavesAnswer {
+    let mut spots: Vec<SaveSpot> = Vec::new();
+    for (game, association) in games.iter().zip(associations) {
+        let Some(copy) = association
+            .copies
+            .iter()
+            .filter(|copy| copy.id == game_id && copy.strength >= Strength::PossibleByName)
+            .max_by_key(|copy| copy.strength)
+        else {
+            continue;
+        };
+        let certainty = Certainty::of(copy.strength);
+        for entry in game
+            .entries
+            .iter()
+            .filter_map(|at| library.entries.get(*at))
+        {
+            let known = spots
+                .iter()
+                .position(|spot| spot.path == entry.source && spot.certainty == certainty);
+            let index = known.unwrap_or_else(|| {
+                let owner = installations.iter().find(|label| {
+                    label.emulator.eq_ignore_ascii_case(&entry.emulator)
+                        && label
+                            .folders
+                            .iter()
+                            .any(|folder| entry.source.starts_with(folder))
+                });
+                spots.push(SaveSpot {
+                    path: entry.source.clone(),
+                    emulator: entry.emulator.clone(),
+                    installation: owner.map(|label| label.display_name.clone()),
+                    play_uses: owner.is_some_and(|label| label.play_uses),
+                    card_saves: 0,
+                    save_states: 0,
+                    newest_unix: None,
+                    certainty,
+                    why: copy.strength.explanation(),
+                });
+                spots.len() - 1
+            });
+            let spot = &mut spots[index];
+            if entry.is_state() {
+                spot.save_states += 1;
+            } else {
+                spot.card_saves += 1;
+            }
+            spot.newest_unix = spot.newest_unix.max(entry.modified_unix);
+        }
+    }
+    spots.sort_by(|a, b| {
+        b.certainty
+            .cmp(&a.certainty)
+            .then(b.newest_unix.cmp(&a.newest_unix))
+            .then(a.path.cmp(&b.path))
+    });
+    SavesAnswer {
+        exists: spots.iter().any(|spot| spot.certainty > Certainty::Unknown),
+        certainty: spots
+            .first()
+            .map_or(Certainty::Unknown, |spot| spot.certainty),
+        not_looked: library
+            .skipped
+            .iter()
+            .map(|folder| {
+                format!(
+                    "{}: {} ({})",
+                    folder.what,
+                    folder.path.display(),
+                    folder.because
+                )
+            })
+            .collect(),
+        spots,
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +321,133 @@ mod tests {
             &[matched(7, Strength::ChosenByYou)],
         );
         assert_eq!(out[&7].card_saves, 1);
+    }
+
+    fn at(path: &str, emulator: &str, state: bool, modified: i64) -> SaveEntry {
+        SaveEntry {
+            source: PathBuf::from(path),
+            emulator: emulator.into(),
+            ..entry(state, modified)
+        }
+    }
+
+    fn label(name: &str, folder: &str, play_uses: bool) -> InstallationLabel {
+        InstallationLabel {
+            emulator: "pcsx2".into(),
+            display_name: name.into(),
+            folders: vec![PathBuf::from(folder)],
+            play_uses,
+        }
+    }
+
+    /// Each card is listed once with its own copy of the emulator, the one
+    /// Play starts is marked, and a disc-code match is confirmed.
+    #[test]
+    fn where_are_saves_lists_each_place_with_its_copy_and_what_play_uses() {
+        let library = SaveLibrary {
+            entries: vec![
+                at(
+                    "/home/p/.config/PCSX2/memcards/Mcd001.ps2",
+                    "PCSX2",
+                    false,
+                    100,
+                ),
+                at(
+                    "/home/p/.config/PCSX2/memcards/Mcd001.ps2",
+                    "PCSX2",
+                    false,
+                    300,
+                ),
+                at(
+                    "/home/p/.var/app/net.pcsx2.PCSX2/config/PCSX2/memcards/Mcd001.ps2",
+                    "PCSX2",
+                    false,
+                    200,
+                ),
+            ],
+            ..SaveLibrary::default()
+        };
+        let installations = [
+            label("PCSX2", "/home/p/.config/PCSX2", false),
+            label("PCSX2, Flatpak", "/home/p/.var/app/net.pcsx2.PCSX2", true),
+        ];
+        let answer = where_are_saves(
+            &library,
+            &[group(vec![0, 1, 2])],
+            &[matched(7, Strength::DiscVerified)],
+            7,
+            &installations,
+        );
+        assert!(answer.exists);
+        assert_eq!(answer.certainty, Certainty::Confirmed);
+        assert_eq!(answer.spots.len(), 2);
+        let native = &answer.spots[0];
+        assert_eq!(native.installation.as_deref(), Some("PCSX2"));
+        assert_eq!(
+            (native.card_saves, native.newest_unix, native.play_uses),
+            (2, Some(300), false)
+        );
+        let flatpak = &answer.spots[1];
+        assert_eq!(flatpak.installation.as_deref(), Some("PCSX2, Flatpak"));
+        assert!(flatpak.play_uses);
+    }
+
+    /// A save only a name connects is listed as not confirmed and never
+    /// makes the game "have saves"; a link the person made is "likely".
+    #[test]
+    fn a_name_match_is_never_a_save_and_a_link_by_you_is_likely() {
+        let library = SaveLibrary {
+            entries: vec![at("/c/Mcd001.ps2", "PCSX2", false, 100)],
+            ..SaveLibrary::default()
+        };
+        let by_name = where_are_saves(
+            &library,
+            &[group(vec![0])],
+            &[matched(7, Strength::PossibleByName)],
+            7,
+            &[],
+        );
+        assert!(!by_name.exists);
+        assert_eq!(by_name.certainty, Certainty::Unknown);
+        assert_eq!(by_name.spots.len(), 1);
+        assert_eq!(by_name.spots[0].installation, None);
+        let linked = where_are_saves(
+            &library,
+            &[group(vec![0])],
+            &[matched(7, Strength::ChosenByYou)],
+            7,
+            &[],
+        );
+        assert!(linked.exists);
+        assert_eq!(linked.certainty, Certainty::Likely);
+        let other_game = where_are_saves(
+            &library,
+            &[group(vec![0])],
+            &[matched(8, Strength::DiscVerified)],
+            7,
+            &[],
+        );
+        assert!(!other_game.exists && other_game.spots.is_empty());
+    }
+
+    /// Folders that were not looked into are named, so "nothing found" is
+    /// never said as "no saves".
+    #[test]
+    fn an_empty_answer_names_what_was_not_looked_at() {
+        let library = SaveLibrary {
+            skipped: vec![super::super::SkippedFolder {
+                path: PathBuf::from("/mnt/share/saves"),
+                what: "RetroArch save folder".into(),
+                storage: Storage::Remote,
+                because: "on network storage",
+            }],
+            ..SaveLibrary::default()
+        };
+        let answer = where_are_saves(&library, &[], &[], 7, &[]);
+        assert!(!answer.exists && answer.spots.is_empty());
+        assert_eq!(
+            answer.not_looked,
+            vec!["RetroArch save folder: /mnt/share/saves (on network storage)".to_string()]
+        );
     }
 }
