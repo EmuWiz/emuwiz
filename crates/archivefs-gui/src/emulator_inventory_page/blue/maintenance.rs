@@ -652,7 +652,14 @@ impl EmulatorInventoryPageState {
                 "{}: roll back {} to {}",
                 p.record.emulator, p.preview.to_version, p.preview.from_version
             ));
+            ui.label(format!("Would put back: {}", p.preview.put_back.join(", ")));
             ui.label(format!("Would change: {}", p.preview.changed.join(", ")));
+            if !p.preview.left_in_place.is_empty() {
+                ui.label(format!(
+                    "Left in place (the update installed {}; they are never removed automatically)",
+                    p.preview.left_in_place.join(", ")
+                ));
+            }
             if !p.preview.newly_installed.is_empty() {
                 ui.label(format!(
                     "Would also install: {}",

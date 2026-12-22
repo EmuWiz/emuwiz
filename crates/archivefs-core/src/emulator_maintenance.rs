@@ -383,9 +383,35 @@ fn still_running(error: &str) -> bool {
 
 /// How many apt steps (an install or a put-back run as root) are in progress
 /// in this process, and whether the newest one is really working yet.
-static APT_STEPS: AtomicUsize = AtomicUsize::new(0);
-static APT_WORKING: AtomicBool = AtomicBool::new(false);
-static APT_CANCEL: AtomicBool = AtomicBool::new(false);
+struct AptControl {
+    steps: AtomicUsize,
+    working: AtomicBool,
+    cancel: AtomicBool,
+}
+
+impl AptControl {
+    const fn new() -> Self {
+        Self {
+            steps: AtomicUsize::new(0),
+            working: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+        }
+    }
+
+    fn state(&self) -> AptStepState {
+        if self.steps.load(Ordering::SeqCst) == 0 {
+            AptStepState::Idle
+        } else if self.working.load(Ordering::SeqCst) {
+            AptStepState::Working
+        } else {
+            AptStepState::WaitingForPassword
+        }
+    }
+}
+
+/// The one in use by the program; tests make their own so they never share
+/// it with each other.
+static APT: AptControl = AptControl::new();
 
 /// Where an apt step is. While it only waits for the system password prompt
 /// nothing has been changed and the player can cancel; once apt is working
@@ -401,13 +427,7 @@ pub enum AptStepState {
 
 #[must_use]
 pub fn apt_step_state() -> AptStepState {
-    if APT_STEPS.load(Ordering::SeqCst) == 0 {
-        AptStepState::Idle
-    } else if APT_WORKING.load(Ordering::SeqCst) {
-        AptStepState::Working
-    } else {
-        AptStepState::WaitingForPassword
-    }
+    APT.state()
 }
 
 /// True only once apt is really working: the one moment closing is held.
@@ -419,7 +439,7 @@ pub fn apt_step_running() -> bool {
 /// Asks a step that is still waiting for the password to stop, changing
 /// nothing. Ignored once apt is working (a started change is never cut off).
 pub fn cancel_apt_password_wait() {
-    APT_CANCEL.store(true, Ordering::SeqCst);
+    APT.cancel.store(true, Ordering::SeqCst);
 }
 
 /// The privilege prompt (polkit's `pkexec`) keeps its own process name until
@@ -442,18 +462,18 @@ struct AptStep;
 
 impl AptStep {
     fn enter() -> Self {
-        APT_WORKING.store(false, Ordering::SeqCst);
-        APT_CANCEL.store(false, Ordering::SeqCst);
-        APT_STEPS.fetch_add(1, Ordering::SeqCst);
+        APT.working.store(false, Ordering::SeqCst);
+        APT.cancel.store(false, Ordering::SeqCst);
+        APT.steps.fetch_add(1, Ordering::SeqCst);
         Self
     }
 }
 
 impl Drop for AptStep {
     fn drop(&mut self) {
-        if APT_STEPS.fetch_sub(1, Ordering::SeqCst) == 1 {
-            APT_WORKING.store(false, Ordering::SeqCst);
-            APT_CANCEL.store(false, Ordering::SeqCst);
+        if APT.steps.fetch_sub(1, Ordering::SeqCst) == 1 {
+            APT.working.store(false, Ordering::SeqCst);
+            APT.cancel.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -503,7 +523,7 @@ impl CommandRunner for SystemRunner {
         args: &[&str],
         limit: std::time::Duration,
     ) -> Result<String, String> {
-        run_command_opts(program, args, limit, true)
+        run_command_opts(program, args, limit, true, &APT)
     }
     fn run_privileged(
         &self,
@@ -511,7 +531,7 @@ impl CommandRunner for SystemRunner {
         args: &[&str],
         limit: std::time::Duration,
     ) -> Result<String, String> {
-        run_command_opts(program, args, limit, false)
+        run_command_opts(program, args, limit, false, &APT)
     }
 }
 
@@ -520,6 +540,22 @@ fn run_command_opts(
     args: &[&str],
     limit: std::time::Duration,
     kill_on_timeout: bool,
+    control: &AptControl,
+) -> Result<String, String> {
+    run_command_with(program, args, limit, kill_on_timeout, control, &|child| {
+        child.kill()
+    })
+}
+
+/// [`run_command_opts`] with the way a still-asking prompt is stopped made
+/// injectable (so a refused stop can be tested).
+fn run_command_with(
+    program: &str,
+    args: &[&str],
+    limit: std::time::Duration,
+    kill_on_timeout: bool,
+    control: &AptControl,
+    stop: &dyn Fn(&mut std::process::Child) -> std::io::Result<()>,
 ) -> Result<String, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -558,12 +594,18 @@ fn run_command_opts(
                 // The password was accepted: apt is working. From here a
                 // started change is never cut off.
                 answered = true;
-                APT_WORKING.store(true, Ordering::SeqCst);
-                APT_CANCEL.store(false, Ordering::SeqCst);
-            } else if !answered && APT_CANCEL.swap(false, Ordering::SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("the password prompt was cancelled; nothing was changed".into());
+                control.working.store(true, Ordering::SeqCst);
+                control.cancel.store(false, Ordering::SeqCst);
+            } else if !answered && control.cancel.swap(false, Ordering::SeqCst) {
+                if stop(&mut child).is_ok() {
+                    let _ = child.wait();
+                    return Err("the password prompt was cancelled; nothing was changed".into());
+                }
+                // The stop was refused: the command may still go on, so it
+                // is treated as working (never "nothing was changed") and
+                // the window stays held until it ends.
+                answered = true;
+                control.working.store(true, Ordering::SeqCst);
             }
         }
         if started.elapsed() > limit {
@@ -572,6 +614,16 @@ fn run_command_opts(
                 let _ = child.wait();
                 return Err(format!("{program} did not finish in time"));
             }
+            // Still only the prompt: nothing was changed and nothing could
+            // start later without the hold and the lock, so stop it.
+            if !answered && still_asking(child.id(), program) && stop(&mut child).is_ok() {
+                let _ = child.wait();
+                return Err(
+                    "the password prompt was not answered in time and was closed; nothing was changed"
+                        .into(),
+                );
+            }
+            control.working.store(true, Ordering::SeqCst);
             // Left running on purpose; reap it in the background.
             std::thread::spawn(move || {
                 let _ = child.wait();
@@ -654,6 +706,10 @@ pub struct AptPreview {
     /// The exact old version can be put back.
     pub rollback_available: bool,
     pub rollback_note: String,
+    /// The version each OTHER upgraded package has now (name, version): what
+    /// an Undo must install again, so version-locked companions (a data
+    /// package of exactly the same version) go back with the main one.
+    pub previous_versions: Vec<(String, String)>,
 }
 
 /// More new dependencies than this means a person must look first.
@@ -780,6 +836,7 @@ pub fn apt_preview_with(r: &dyn CommandRunner, package: &str) -> Result<AptPrevi
     // Putting back means every package this update changes, not only the
     // main one (version-locked companions move with it).
     let mut cannot_be_put_back: Vec<String> = Vec::new();
+    let mut previous_versions: Vec<(String, String)> = Vec::new();
     if !policy_serves_version(&policy, &installed_version) {
         cannot_be_put_back.push(package.to_string());
     }
@@ -787,8 +844,14 @@ pub fn apt_preview_with(r: &dyn CommandRunner, package: &str) -> Result<AptPrevi
         .iter()
         .filter(|n| n.split(':').next() != Some(package))
     {
-        if !companion_can_be_put_back(r, name) {
-            cannot_be_put_back.push(name.clone());
+        match companion_state(r, name) {
+            Some((version, served)) => {
+                if !served {
+                    cannot_be_put_back.push(name.clone());
+                }
+                previous_versions.push((name.clone(), version));
+            }
+            None => cannot_be_put_back.push(name.clone()),
         }
     }
     let (rollback_available, rollback_note) = if cannot_be_put_back.is_empty() {
@@ -822,20 +885,21 @@ pub fn apt_preview_with(r: &dyn CommandRunner, package: &str) -> Result<AptPrevi
         removed,
         rollback_available,
         rollback_note,
+        previous_versions,
     })
 }
 
-/// Whether a repository still serves the version of `name` that is installed
-/// now. An unreadable answer counts as "no": a promise is never made on a guess.
-fn companion_can_be_put_back(r: &dyn CommandRunner, name: &str) -> bool {
+/// The version of `name` installed now and whether a repository still serves
+/// it. `None` for an unreadable answer: a promise is never made on a guess.
+fn companion_state(r: &dyn CommandRunner, name: &str) -> Option<(String, bool)> {
     if !valid_apt_name(name) {
-        return false;
+        return None;
     }
-    let Ok(version) = installed_package_version(r, name) else {
-        return false;
-    };
-    r.run("apt-cache", &["policy", name], QUICK_LIMIT)
-        .is_ok_and(|policy| policy_serves_version(&policy, &version))
+    let version = installed_package_version(r, name).ok()?;
+    let served = r
+        .run("apt-cache", &["policy", name], QUICK_LIMIT)
+        .is_ok_and(|policy| policy_serves_version(&policy, &version));
+    Some((version, served))
 }
 
 /// What putting an earlier version back would do, worked out read-only
@@ -850,6 +914,11 @@ pub struct AptRollbackPreview {
     /// Packages apt would change (the target included).
     pub changed: Vec<String>,
     pub newly_installed: Vec<String>,
+    /// Every package put back, as `name=version`, the main package first.
+    pub put_back: Vec<String>,
+    /// Packages the update newly installed. An Undo leaves them in place
+    /// (removing them is never done automatically); the player is told.
+    pub left_in_place: Vec<String>,
 }
 
 /// Read-only: what would putting the earlier version of `record` back do?
@@ -881,18 +950,23 @@ pub fn apt_rollback_preview_with(
             record.package, record.from_version
         ));
     }
-    let target = format!("{}={}", record.package, record.from_version);
-    let simulation = r
-        .run(
-            "apt-get",
-            &["-s", "install", "--no-remove", "--allow-downgrades", &target],
-            UPDATE_LIMIT,
+    let put_back = rollback_targets(record)?;
+    for (name, version) in &record.also_changed {
+        let policy = r.run("apt-cache", &["policy", name], QUICK_LIMIT)?;
+        if !policy_serves_version(&policy, version) {
+            return Err(format!(
+                "rollback not available: the repositories no longer carry {name} {version}"
+            ));
+        }
+    }
+    let target = put_back.join(" ");
+    let mut args = vec!["-s", "install", "--no-remove", "--allow-downgrades"];
+    args.extend(put_back.iter().map(String::as_str));
+    let simulation = r.run("apt-get", &args, UPDATE_LIMIT).map_err(|e| {
+        format!(
+            "apt cannot put {target} back without removing or breaking something ({e}); nothing was changed"
         )
-        .map_err(|e| {
-            format!(
-                "apt cannot put {target} back without removing or breaking something ({e}); nothing was changed"
-            )
-        })?;
+    })?;
     let (changed, newly_installed, removed) = parse_apt_simulation(&simulation)?;
     if !removed.is_empty() {
         return Err(format!(
@@ -912,7 +986,62 @@ pub fn apt_rollback_preview_with(
         to_version: record.to_version.clone(),
         changed,
         newly_installed,
+        put_back,
+        left_in_place: record.newly_installed.clone(),
     })
+}
+
+/// `name=version` for the main package and every other package the update
+/// changed, checked as names apt can be given.
+fn rollback_targets(record: &DistributionUpdateRecord) -> Result<Vec<String>, String> {
+    let mut targets = vec![format!("{}={}", record.package, record.from_version)];
+    for (name, version) in &record.also_changed {
+        if !valid_apt_name(name) || !valid_package_version(version) {
+            return Err("the saved update record is not valid; nothing was rolled back".into());
+        }
+        targets.push(format!("{name}={version}"));
+    }
+    if record.newly_installed.iter().any(|n| !valid_apt_name(n)) {
+        return Err("the saved update record is not valid; nothing was rolled back".into());
+    }
+    Ok(targets)
+}
+
+/// Sent to root with the command: what apt would change, as `Inst name` /
+/// `Remv name` lines in byte order. The root side works the same list out
+/// again once the password is accepted, and stops if it differs.
+fn change_fingerprint(installed: &[String], removed: &[String]) -> String {
+    let mut lines: Vec<String> = installed
+        .iter()
+        .map(|n| format!("Inst {n}"))
+        .chain(removed.iter().map(|n| format!("Remv {n}")))
+        .collect();
+    lines.sort();
+    lines.join("\n")
+}
+
+/// Runs as root after the password was accepted: simulates the same apt
+/// command again, and installs only if the list of packages is exactly the
+/// one that was shown (packages can change while the prompt is open).
+const GUARDED_APT: &str = r#"exp=$1; shift
+now=$(apt-get -s "$@" | awk '/^(Inst|Remv|Purg) /{print $1" "$2}' | LC_ALL=C sort)
+[ "$now" = "$exp" ] || { echo "the packages apt would change are no longer the ones you were shown; nothing was changed" >&2; exit 75; }
+exec apt-get "$@""#;
+
+/// The command line for `pkexec`: the guard script, the expected list and
+/// then apt's own arguments.
+fn guarded_apt_args<'a>(expected: &'a str, apt_args: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "/usr/bin/env",
+        "DEBIAN_FRONTEND=noninteractive",
+        "/bin/sh",
+        "-c",
+        GUARDED_APT,
+        "emuwiz-apt",
+        expected,
+    ];
+    args.extend_from_slice(apt_args);
+    args
 }
 
 /// What an update through the package manager changed.
@@ -923,6 +1052,14 @@ pub struct DistributionUpdateRecord {
     pub from_version: String,
     pub to_version: String,
     pub finished_unix: u64,
+    /// The other packages the update upgraded and the version each had
+    /// before (name, version): an Undo puts them all back. Older records
+    /// have none.
+    #[serde(default)]
+    pub also_changed: Vec<(String, String)>,
+    /// Packages the update newly installed; an Undo leaves them in place.
+    #[serde(default)]
+    pub newly_installed: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -931,6 +1068,10 @@ struct AptPendingRecord {
     emulator: String,
     from_version: String,
     started_unix: u64,
+    #[serde(default)]
+    also_changed: Vec<(String, String)>,
+    #[serde(default)]
+    newly_installed: Vec<String>,
 }
 
 fn apt_pending_path(dir: &Path, package: &str) -> PathBuf {
@@ -971,6 +1112,8 @@ pub fn reconcile_distribution_pending(
             from_version: pending.from_version,
             to_version: now,
             finished_unix: now_unix(),
+            also_changed: pending.also_changed,
+            newly_installed: pending.newly_installed,
         };
         write_json_atomic(
             &apt_record_path(record_dir, package, record.finished_unix),
@@ -1064,6 +1207,9 @@ pub enum Closed {
     Running,
     /// EmuWiz cannot tell; the process that could not be ruled out, if known.
     Cannot(Option<String>),
+    /// The shared running check could not look: its own sentence, shown as
+    /// it is (never wrapped inside another sentence).
+    CannotCheck(String),
 }
 
 impl Closed {
@@ -1096,6 +1242,9 @@ impl Closed {
     pub fn combine(self, other: Self) -> Self {
         match (self, other) {
             (Self::Running, _) | (_, Self::Running) => Self::Running,
+            (Self::CannotCheck(message), _) | (_, Self::CannotCheck(message)) => {
+                Self::CannotCheck(message)
+            }
             (Self::Cannot(a), Self::Cannot(b)) => Self::Cannot(a.or(b)),
             (Self::Cannot(who), Self::Yes) | (Self::Yes, Self::Cannot(who)) => Self::Cannot(who),
             (Self::Yes, Self::Yes) => Self::Yes,
@@ -1107,6 +1256,10 @@ impl Closed {
         match self {
             Self::Yes => None,
             Self::Running => Some(format!("{name} is running; close it and try again")),
+            Self::CannotCheck(message) => Some(format!(
+                "{}; nothing was changed",
+                message.trim_end_matches('.')
+            )),
             Self::Cannot(who) => Some(format!(
                 "EmuWiz can't tell whether {name} is closed{}; nothing was changed",
                 who.as_ref()
@@ -1132,7 +1285,10 @@ fn closed_now(emulator: &str, executable: &Path, extra_names: &[String]) -> Clos
     let shared = match shared.state {
         Seen::Closed => Closed::Yes,
         Seen::Running | Seen::CardInUse => Closed::Running,
-        Seen::Unknown => Closed::Cannot(shared.message),
+        Seen::Unknown => match shared.message {
+            Some(message) => Closed::CannotCheck(message),
+            None => Closed::Cannot(None),
+        },
     };
     Closed::of_program(executable, extra_names).combine(shared)
 }
@@ -1306,6 +1462,8 @@ fn distribution_update_locked(
             emulator: emulator.to_string(),
             from_version: from_version.clone(),
             started_unix: now_unix(),
+            also_changed: preview.previous_versions.clone(),
+            newly_installed: preview.newly_installed.clone(),
         },
     )
     .map_err(|e| format!("could not save the Undo information first: {e}"))?;
@@ -1313,18 +1471,21 @@ fn distribution_update_locked(
     let outcome = {
         // EmuWiz holds its own exit while apt runs.
         let _step = AptStep::enter();
+        let expected = change_fingerprint(
+            &preview
+                .upgraded
+                .iter()
+                .chain(&preview.newly_installed)
+                .cloned()
+                .collect::<Vec<_>>(),
+            &[],
+        );
         r.run_privileged(
             route,
-            &[
-                "/usr/bin/env",
-                "DEBIAN_FRONTEND=noninteractive",
-                "apt-get",
-                "install",
-                "--only-upgrade",
-                "--no-remove",
-                "-y",
-                &target,
-            ],
+            &guarded_apt_args(
+                &expected,
+                &["install", "--only-upgrade", "--no-remove", "-y", &target],
+            ),
             UPDATE_LIMIT,
         )
     };
@@ -1338,6 +1499,8 @@ fn distribution_update_locked(
             from_version,
             to_version: v.clone(),
             finished_unix: now_unix(),
+            also_changed: preview.previous_versions.clone(),
+            newly_installed: preview.newly_installed.clone(),
         };
         write_json_atomic(
             &apt_record_path(record_dir, package, record.finished_unix),
@@ -1363,6 +1526,8 @@ fn distribution_update_locked(
                 from_version: from_version.clone(),
                 to_version: v,
                 finished_unix: now_unix(),
+                also_changed: preview.previous_versions.clone(),
+                newly_installed: preview.newly_installed.clone(),
             })
         }
         // apt outlived the time limit and was left running: what it will do
@@ -1427,8 +1592,10 @@ pub fn distribution_rollback_with(
     }
     let route = route.ok_or_else(|| {
         format!(
-            "no system password prompt (polkit) is available; run: sudo apt-get install --no-remove --allow-downgrades {}={}",
-            record.package, record.from_version
+            "no system password prompt (polkit) is available; run: sudo apt-get install --no-remove --allow-downgrades {}",
+            rollback_targets(record)
+                .unwrap_or_default()
+                .join(" ")
         )
     })?;
     let _lock = DirLock::take(record_dir)?;
@@ -1440,23 +1607,20 @@ pub fn distribution_rollback_with(
             "what apt would change is different from what you were shown; look again".into(),
         );
     }
-    let target = format!("{}={}", record.package, record.from_version);
+    let expected = change_fingerprint(
+        &current
+            .changed
+            .iter()
+            .chain(&current.newly_installed)
+            .cloned()
+            .collect::<Vec<_>>(),
+        &[],
+    );
     let outcome = {
         let _step = AptStep::enter();
-        r.run_privileged(
-            route,
-            &[
-                "/usr/bin/env",
-                "DEBIAN_FRONTEND=noninteractive",
-                "apt-get",
-                "install",
-                "-y",
-                "--no-remove",
-                "--allow-downgrades",
-                &target,
-            ],
-            UPDATE_LIMIT,
-        )
+        let mut apt_args = vec!["install", "-y", "--no-remove", "--allow-downgrades"];
+        apt_args.extend(current.put_back.iter().map(String::as_str));
+        r.run_privileged(route, &guarded_apt_args(&expected, &apt_args), UPDATE_LIMIT)
     };
     let now = installed_package_version(r, &record.package);
     if now.as_deref().ok() != Some(record.from_version.as_str()) {
@@ -3184,6 +3348,208 @@ mod tests {
         );
         assert!(!unknown.contains("close it and try again"));
         assert!(Closed::Yes.refusal("VICE").is_none());
+        // The shared check's own sentence stands as it is, not wrapped in
+        // another sentence's brackets.
+        let shared = Closed::CannotCheck(
+            "EmuWiz could not check whether VICE is running (it was asked at the wrong moment)."
+                .into(),
+        )
+        .refusal("VICE")
+        .unwrap();
+        assert_eq!(
+            shared,
+            "EmuWiz could not check whether VICE is running (it was asked at the wrong moment); nothing was changed"
+        );
+        assert!(!shared.contains("could not be ruled out"));
+        assert_eq!(
+            Closed::CannotCheck("x".into()).combine(Closed::Cannot(None)),
+            Closed::CannotCheck("x".into())
+        );
+        assert_eq!(
+            Closed::CannotCheck("x".into()).combine(Closed::Running),
+            Closed::Running
+        );
+    }
+
+    /// A MAME-style update: the data package must go back at exactly the
+    /// same version, or apt refuses and the promised Undo does not work.
+    const BACK_SIM_WITH_DATA: &str =
+        "Inst vice [2.0] (1.0 x [amd64])\nInst vice-data [2.0] (1.0 x [amd64])\n";
+
+    fn vice_record_with_data() -> DistributionUpdateRecord {
+        DistributionUpdateRecord {
+            also_changed: vec![("vice-data".into(), "1.0".into())],
+            newly_installed: vec!["vice-extra".into()],
+            ..vice_record()
+        }
+    }
+
+    #[test]
+    fn an_update_records_the_old_version_of_every_package_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let sim = "Inst vice [1.0] (2.0 x [amd64])\nInst vice-data [1.0] (2.0 x [amd64])\nInst vice-extra (2.0 x [amd64])\n";
+        let fake = apt_fake(
+            vec![
+                Ok("1.0".into()),
+                Ok("1.0".into()),
+                Ok("1.0".into()),
+                Ok("1.0".into()),
+                Ok("2.0".into()),
+            ],
+            sim,
+            POLICY,
+        );
+        let approved = apt_preview_with(&fake, "vice").unwrap();
+        assert_eq!(
+            approved.previous_versions,
+            vec![("vice-data".to_string(), "1.0".to_string())]
+        );
+        let rec = distribution_update_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            Closed::Yes,
+            "vice",
+            "VICE",
+            dir.path(),
+            UpdateTrigger::User,
+            &approved,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rec.also_changed, vec![("vice-data".into(), "1.0".into())]);
+        assert_eq!(rec.newly_installed, vec!["vice-extra".to_string()]);
+        // The root command guards the same list, and it is the one shown.
+        let real = fake
+            .calls()
+            .into_iter()
+            .find(|l| l.starts_with("/usr/bin/pkexec"))
+            .unwrap();
+        assert!(
+            real.contains("emuwiz-apt Inst vice\nInst vice-data\nInst vice-extra install"),
+            "{real}"
+        );
+        // The record on disk keeps them for Undo after a restart.
+        assert_eq!(latest_distribution_records(dir.path()), vec![rec]);
+    }
+
+    #[test]
+    fn an_old_undo_record_without_the_new_fields_is_still_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = r#"{"package":"vice","emulator":"VICE","from_version":"1.0","to_version":"2.0","finished_unix":9}"#;
+        std::fs::write(apt_record_path(dir.path(), "vice", 9), old).unwrap();
+        let found = latest_distribution_records(dir.path());
+        assert_eq!(found.len(), 1);
+        assert!(found[0].also_changed.is_empty() && found[0].newly_installed.is_empty());
+    }
+
+    #[test]
+    fn an_undo_names_every_changed_package_in_the_simulation_and_the_real_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = vice_record_with_data();
+        let fake = rollback_fake(
+            Ok(BACK_SIM_WITH_DATA.into()),
+            vec![Ok("2.0".into()), Ok("2.0".into()), Ok("1.0".into())],
+        );
+        let approved = apt_rollback_preview_with(&fake, &rec).unwrap();
+        assert_eq!(
+            approved.put_back,
+            vec!["vice=1.0".to_string(), "vice-data=1.0".to_string()]
+        );
+        assert_eq!(approved.left_in_place, vec!["vice-extra".to_string()]);
+        distribution_rollback_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            Closed::Yes,
+            &rec,
+            &approved,
+            None,
+            dir.path(),
+        )
+        .unwrap();
+        let calls = fake.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|l| l
+                    == "apt-get -s install --no-remove --allow-downgrades vice=1.0 vice-data=1.0"),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|l| *l
+                == format!("/usr/bin/pkexec /usr/bin/env DEBIAN_FRONTEND=noninteractive /bin/sh -c {GUARDED_APT} emuwiz-apt Inst vice\nInst vice-data install -y --no-remove --allow-downgrades vice=1.0 vice-data=1.0")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn an_undo_is_refused_when_a_changed_package_is_no_longer_served() {
+        let rec = vice_record_with_data();
+        let gone = "vice-data:\n  Installed: 2.0\n  Version table:\n *** 2.0 100\n        100 /var/lib/dpkg/status\n";
+        let fake = Fake::new()
+            .on("dpkg-query", "-W", vec![Ok("2.0".into())])
+            .on("apt-cache", "policy vice-data", vec![Ok(gone.to_string())])
+            .on("apt-cache", "policy vice", vec![Ok(POLICY.to_string())])
+            .on("apt-get", "-s", vec![Ok(BACK_SIM_WITH_DATA.to_string())]);
+        let err = apt_rollback_preview_with(&fake, &rec).unwrap_err();
+        assert!(err.contains("vice-data 1.0"), "{err}");
+    }
+
+    /// The root side of the command, run for real with a stand-in apt-get:
+    /// packages that changed while the password was being asked stop it.
+    #[test]
+    fn the_root_command_stops_when_the_packages_changed_during_the_password_wait() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let ran = dir.path().join("ran");
+        let sim = dir.path().join("sim");
+        let stub = bin.join("apt-get");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -s ]; then cat '{}'; else echo \"$@\" > '{}'; fi\n",
+                sim.display(),
+                ran.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let run = |expected: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", GUARDED_APT, "emuwiz-apt", expected])
+                .args(["install", "--only-upgrade", "--no-remove", "-y", "vice=2.0"])
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+        // Unchanged: apt runs, with the same arguments.
+        std::fs::write(&sim, "Inst vice [1.0] (2.0 x [amd64])\n").unwrap();
+        let out = run("Inst vice");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&ran).unwrap().trim(),
+            "install --only-upgrade --no-remove -y vice=2.0"
+        );
+        std::fs::remove_file(&ran).unwrap();
+        // Another package joined the change while waiting: nothing runs.
+        std::fs::write(
+            &sim,
+            "Inst vice [1.0] (2.0 x [amd64])\nInst other [1] (2 x [amd64])\n",
+        )
+        .unwrap();
+        let out = run("Inst vice");
+        assert_eq!(out.status.code(), Some(75));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("nothing was changed"),
+            "{out:?}"
+        );
+        assert!(!ran.exists(), "apt was not started");
+        // A removal appearing is stopped the same way.
+        std::fs::write(&sim, "Inst vice [1.0] (2.0 x [amd64])\nRemv libx [1]\n").unwrap();
+        assert_eq!(run("Inst vice").status.code(), Some(75));
+        assert!(!ran.exists());
     }
 
     #[test]
@@ -3382,6 +3748,8 @@ mod tests {
             from_version: "1.0".into(),
             to_version: "2.0".into(),
             finished_unix: 9,
+            also_changed: Vec::new(),
+            newly_installed: Vec::new(),
         }
     }
 
@@ -3449,7 +3817,7 @@ mod tests {
         let ran = calls
             .iter()
             .position(|l| {
-                l == "/usr/bin/pkexec /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --allow-downgrades vice=1.0"
+                *l == format!("/usr/bin/pkexec /usr/bin/env DEBIAN_FRONTEND=noninteractive /bin/sh -c {GUARDED_APT} emuwiz-apt Inst vice install -y --no-remove --allow-downgrades vice=1.0")
             })
             .expect("the privileged step has exactly these arguments");
         assert!(simulated < ran, "simulation first: {calls:?}");
@@ -3475,7 +3843,7 @@ mod tests {
             from_version: "1.0".into(),
             to_version: "2.0".into(),
             changed: vec!["vice".into()],
-            newly_installed: vec![],
+            ..AptRollbackPreview::default()
         };
         let err = distribution_rollback_with(
             &fake,
@@ -3516,7 +3884,7 @@ mod tests {
             from_version: "1.0".into(),
             to_version: "2.0".into(),
             changed: vec!["vice".into()],
-            newly_installed: vec![],
+            ..AptRollbackPreview::default()
         };
         let err = distribution_rollback_with(
             &fake,
@@ -3691,6 +4059,8 @@ mod tests {
                 emulator: "VICE".into(),
                 from_version: "1.0".into(),
                 started_unix: 1,
+                also_changed: Vec::new(),
+                newly_installed: Vec::new(),
             },
         )
         .unwrap();
@@ -3731,15 +4101,21 @@ mod tests {
 
     /// Real child processes (never apt): the prompt stand-in is `sleep`, which
     /// keeps its name like pkexec does while it asks; `sh -c 'exec sleep'`
-    /// changes name like pkexec does once the password is accepted.
-    static PRIVILEGED_RUNS: StdMutex<()> = StdMutex::new(());
+    /// changes name like pkexec does once the password is accepted. Each test
+    /// has its own [`AptControl`], so none shares state with another.
 
     #[test]
     fn cancelling_while_the_password_is_still_being_asked_stops_it_and_changes_nothing() {
-        let _one_at_a_time = PRIVILEGED_RUNS.lock().unwrap();
-        APT_CANCEL.store(true, Ordering::SeqCst);
+        let control = AptControl::new();
+        control.cancel.store(true, Ordering::SeqCst);
         let started = std::time::Instant::now();
-        let outcome = run_command_opts("sleep", &["5"], std::time::Duration::from_secs(60), false);
+        let outcome = run_command_opts(
+            "sleep",
+            &["5"],
+            std::time::Duration::from_secs(60),
+            false,
+            &control,
+        );
         let error = outcome.unwrap_err();
         assert!(error.contains("cancelled; nothing was changed"), "{error}");
         assert!(
@@ -3749,8 +4125,46 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_cancel_is_treated_as_working_and_never_as_nothing_changed() {
+        let control = AptControl::new();
+        control.steps.store(1, Ordering::SeqCst);
+        control.cancel.store(true, Ordering::SeqCst);
+        let outcome = run_command_with(
+            "sleep",
+            &["1"],
+            std::time::Duration::from_secs(60),
+            false,
+            &control,
+            &|_| Err(std::io::Error::other("refused")),
+        );
+        assert_eq!(outcome, Ok(String::new()), "the command went on to the end");
+        assert_eq!(
+            control.state(),
+            AptStepState::Working,
+            "the window stays held"
+        );
+    }
+
+    #[test]
+    fn a_prompt_still_open_at_the_time_limit_is_stopped_and_changes_nothing() {
+        let control = AptControl::new();
+        let started = std::time::Instant::now();
+        let error = run_command_opts(
+            "sleep",
+            &["30"],
+            std::time::Duration::from_millis(600),
+            false,
+            &control,
+        )
+        .unwrap_err();
+        assert!(error.contains("nothing was changed"), "{error}");
+        assert!(!still_running(&error));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
     fn a_cancel_after_the_password_was_accepted_never_cuts_the_work_off() {
-        let _one_at_a_time = PRIVILEGED_RUNS.lock().unwrap();
+        let control = AptControl::new();
         let outcome = std::thread::scope(|scope| {
             let run = scope.spawn(|| {
                 run_command_opts(
@@ -3758,11 +4172,12 @@ mod tests {
                     &["-c", "exec sleep 2"],
                     std::time::Duration::from_secs(60),
                     false,
+                    &control,
                 )
             });
             // The command has changed name (the password was accepted).
             std::thread::sleep(std::time::Duration::from_millis(700));
-            cancel_apt_password_wait();
+            control.cancel.store(true, Ordering::SeqCst);
             run.join().unwrap()
         });
         assert_eq!(outcome, Ok(String::new()), "the started work finished");
@@ -3788,6 +4203,8 @@ mod tests {
                 emulator: "VICE".into(),
                 from_version: "1.0".into(),
                 started_unix: 1,
+                also_changed: Vec::new(),
+                newly_installed: Vec::new(),
             },
         )
         .unwrap();
