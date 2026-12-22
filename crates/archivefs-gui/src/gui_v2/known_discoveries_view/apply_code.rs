@@ -479,6 +479,12 @@ pub(super) fn section(
             });
         });
     }
+    if env.code.busy() || env.code.pressed.is_some() {
+        small(
+            ui,
+            "EmuWiz is still busy with another code. These buttons work again when it is done.",
+        );
+    }
     if let Some(why) = off_only {
         small(ui, why);
     }

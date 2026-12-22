@@ -128,6 +128,13 @@ outcome instead.
 No write of any kind happens - not even a timestamp or permission change.
 Existing content is only read, hashed, and compared.
 
+## Where new files go
+
+New files go into a folder named after the game's system, and the command says
+so: it knows no core. RetroArch does not look there by itself. Load such a file
+in RetroArch under Quick Menu, Cheats, Load Cheat File, or use
+`retroarch-cheat-setup --core <core>`, which adds to the file RetroArch reads.
+
 ## Replacing different content (`replace_different`)
 
 Without `--replace-different`, nothing is touched and the entry is

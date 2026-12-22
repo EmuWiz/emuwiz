@@ -52,6 +52,9 @@ pub(crate) struct Checked {
 }
 
 type Answer<T> = Receiver<Result<T, String>>;
+/// A finished change, or what went wrong although the file was changed; the
+/// outer error means that the file is as it was.
+type Changed<T> = Result<T, String>;
 
 #[derive(Default)]
 enum Step {
@@ -60,12 +63,17 @@ enum Step {
     Checking(Answer<Checked>),
     /// Shown to the player, waiting for a yes.
     Ready(Box<Checked>),
-    Writing(Box<Checked>, Answer<String>),
+    Writing(Box<Checked>, Answer<Changed<String>>),
     /// Written by this run, which Undo needs, and why the last Undo was refused.
     Added(Box<Checked>, String, Option<String>),
-    Undoing(Box<Checked>, String, Answer<String>),
-    Said(Result<String, String>),
+    Undoing(Box<Checked>, String, Answer<Changed<String>>),
+    /// A title that says what happened, and the details.
+    Said(&'static str, Result<String, String>),
 }
+
+const NOT_ADDED: &str = "Nothing was added";
+const ADDED_WITH_TROUBLE: &str = "Added, but something went wrong";
+const UNDONE_WITH_TROUBLE: &str = "The file was changed, but Undo did not finish";
 
 /// The one addition a page is making.
 #[derive(Default)]
@@ -144,7 +152,9 @@ pub(crate) struct GameCheats {
 struct Listed {
     place: ChtPlace,
     cheats: Numbered,
-    /// What the last switch did, or why it did not.
+    /// The file has the last switch.
+    switched: bool,
+    /// What the last switch did, or what went wrong.
     said: Option<Result<String, String>>,
 }
 
@@ -166,6 +176,7 @@ impl GameCheats {
             Ok(Listed {
                 cheats: cht_add::cheats_of(&place)?,
                 place,
+                switched: false,
                 said: None,
             })
         });
@@ -183,9 +194,12 @@ impl GameCheats {
                     let word = if on { "on" } else { "off" };
                     format!("Switched {word}. Undo is in History.")
                 });
+            let cheats = cht_add::cheats_of(&place)?;
+            let done = cheats.iter().any(|(i, c)| *i == index && c.enabled == on);
             Ok(Listed {
-                cheats: cht_add::cheats_of(&place)?,
+                cheats,
                 place,
+                switched: done,
                 said: Some(said),
             })
         });
@@ -208,6 +222,10 @@ impl GameCheats {
             self.shown = None;
         }
         let Some(target) = target else {
+            ui.label(
+                "To see this game's RetroArch cheats and switch them on or off, first choose \
+                 which RetroArch to use, above.",
+            );
             return;
         };
         let ctx = ui.ctx().clone();
@@ -254,7 +272,12 @@ impl GameCheats {
                         ui.label(said);
                     }
                     Some(Err(why)) => {
-                        widgets::banner(ui, "Not switched", why, widgets::StatusTone::Warning)
+                        let title = if listed.switched {
+                            "Switched, but something went wrong"
+                        } else {
+                            "Not switched"
+                        };
+                        widgets::banner(ui, title, why, widgets::StatusTone::Warning)
                     }
                     None => {}
                 }
@@ -312,16 +335,18 @@ impl AddToRetroArch {
             Step::Checking(from) => match answer(&from) {
                 None => Step::Checking(from),
                 Some(Ok(checked)) => Step::Ready(Box::new(checked)),
-                Some(Err(why)) => Step::Said(Err(why)),
+                Some(Err(why)) => Step::Said(NOT_ADDED, Err(why)),
             },
             Step::Writing(checked, from) => match answer(&from) {
                 None => Step::Writing(checked, from),
-                Some(Ok(run)) => Step::Added(checked, run, None),
-                Some(Err(why)) => Step::Said(Err(why)),
+                Some(Ok(Ok(run))) => Step::Added(checked, run, None),
+                Some(Ok(Err(why))) => Step::Said(ADDED_WITH_TROUBLE, Err(why)),
+                Some(Err(why)) => Step::Said(NOT_ADDED, Err(why)),
             },
             Step::Undoing(checked, run, from) => match answer(&from) {
                 None => Step::Undoing(checked, run, from),
-                Some(Ok(said)) => Step::Said(Ok(said)),
+                Some(Ok(Ok(said))) => Step::Said("Undone", Ok(said)),
+                Some(Ok(Err(why))) => Step::Said(UNDONE_WITH_TROUBLE, Err(why)),
                 // Undo stays there, for when RetroArch has been closed.
                 Some(Err(why)) => Step::Added(checked, run, Some(why)),
             },
@@ -367,7 +392,7 @@ impl AddToRetroArch {
     }
 
     pub(crate) fn refuse(&mut self, why: &str) {
-        self.step = Step::Said(Err(why.into()));
+        self.step = Step::Said(NOT_ADDED, Err(why.into()));
     }
 
     /// The page's confirmation holds: writes the change that was shown.
@@ -377,7 +402,10 @@ impl AddToRetroArch {
                 let (plan, target) = (checked.plan.clone(), self.target.clone());
                 let answer = self.spawn(ctx, move |place| {
                     still_there(target.as_ref(), &plan.place, place)?;
-                    cht_add::apply(&plan, "cheat page", &place.data_dir, &place.idle)
+                    match cht_add::apply(&plan, "cheat page", &place.data_dir, &place.idle) {
+                        Err(why) if plan.is_written() => Ok(Err(why)),
+                        done => done.map(Ok),
+                    }
                 });
                 Step::Writing(checked, answer)
             }
@@ -386,9 +414,13 @@ impl AddToRetroArch {
     }
 
     fn undo(&mut self, ctx: &egui::Context, checked: Box<Checked>, run: String) {
-        let id = run.clone();
+        let (id, file) = (run.clone(), checked.plan.place.path());
         let answer = self.spawn(ctx, move |place| {
-            native_undo::undo(&place.data_dir, &id, &place.idle)
+            let before = std::fs::read(&file).ok();
+            match native_undo::undo(&place.data_dir, &id, &place.idle) {
+                Err(why) if std::fs::read(&file).ok() != before => Ok(Err(why)),
+                done => done.map(Ok),
+            }
         });
         self.step = Step::Undoing(checked, run, answer);
     }
@@ -479,14 +511,14 @@ impl AddToRetroArch {
                     next = Some(Step::Added(checked, run, refused));
                 }
             }
-            Step::Said(said) => {
-                let (title, text, tone) = match &said {
-                    Ok(text) => ("Undone", text, widgets::StatusTone::Info),
-                    Err(why) => ("Nothing was added", why, widgets::StatusTone::Blocked),
+            Step::Said(title, said) => {
+                let (text, tone) = match &said {
+                    Ok(text) => (text, widgets::StatusTone::Info),
+                    Err(why) => (why, widgets::StatusTone::Blocked),
                 };
                 widgets::banner(ui, title, text, tone);
                 if !ui.button("Close").clicked() {
-                    next = Some(Step::Said(said));
+                    next = Some(Step::Said(title, said));
                 }
             }
         }
@@ -518,7 +550,7 @@ impl AddToRetroArch {
     #[cfg(test)]
     pub(crate) fn said(&self) -> Option<&Result<String, String>> {
         match &self.step {
-            Step::Said(said) => Some(said),
+            Step::Said(_, said) => Some(said),
             _ => None,
         }
     }
@@ -655,5 +687,50 @@ mod tests {
         };
         assert!(matches!(&listed.said, Some(Err(why)) if why.contains("core changed")));
         assert_eq!(cht_add::named(&listed.cheats[0].1), "Mine (off)");
+    }
+
+    /// The title never says that nothing was added when the file was changed.
+    #[test]
+    fn a_change_whose_record_failed_is_not_called_nothing() {
+        let ended = |answer: Result<Changed<String>, String>, undo: bool| {
+            let (sender, receiver) = channel();
+            sender.send(answer).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let place = ChtPlace {
+                cheat_root: std::fs::canonicalize(dir.path()).unwrap(),
+                folder: "Real Core".into(),
+                file_name: "Game.cht".into(),
+            };
+            let cheat = ChtInstallEntry {
+                description: "New".into(),
+                code: "AA".into(),
+                enabled: true,
+                extra_fields: Vec::new(),
+            };
+            let checked = Box::new(Checked {
+                plan: cht_add::plan(&[cheat], &place).unwrap(),
+                by_itself: None,
+            });
+            assert!(!checked.plan.is_written());
+            let mut add = AddToRetroArch {
+                step: if undo {
+                    Step::Undoing(checked, "run".into(), receiver)
+                } else {
+                    Step::Writing(checked, receiver)
+                },
+                ..Default::default()
+            };
+            add.poll();
+            match add.step {
+                Step::Said(title, _) => title,
+                Step::Added(_, _, Some(_)) => "still added",
+                _ => panic!("not finished"),
+            }
+        };
+        let why = || "the record failed".to_string();
+        assert_eq!(ended(Ok(Err(why())), false), ADDED_WITH_TROUBLE);
+        assert_eq!(ended(Err(why()), false), NOT_ADDED);
+        assert_eq!(ended(Ok(Err(why())), true), UNDONE_WITH_TROUBLE);
+        assert_eq!(ended(Err(why()), true), "still added");
     }
 }

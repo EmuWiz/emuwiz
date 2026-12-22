@@ -1211,10 +1211,12 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             if json {
                 let mut run = serde_json::to_value(&outcome.run)?;
                 run["added_to_existing"] = serde_json::to_value(&added)?;
+                run["note"] = retroarch_cheat_setup::SYSTEM_FOLDER_NOTE.into();
                 println!("{}", serde_json::to_string_pretty(&run)?);
             } else {
                 print!("{}", format_cheat_install_run(&outcome));
                 print!("{}", retroarch_cheat_setup::format_additions(&added));
+                println!("\nNote: {}", retroarch_cheat_setup::SYSTEM_FOLDER_NOTE);
                 if allow_replace_different && outcome.run.dry_run {
                     println!(
                         "\nFiles listed as skipped_replace_not_allowed would get these cheats added; \

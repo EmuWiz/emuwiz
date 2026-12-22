@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 use archivefs_core::patch_manager::{
     CheatEnablementEvidence, CheatIdentityStrength, CheatLoadPathConvention, CheatLoadabilityInput,
-    CheatLoadabilityReport, CheatRouteRequest, CheatRouteTarget, PreviewMatchStrength,
-    SharedApplyOutcome, assess_cheat_loadability, canonical_cheat_platform,
-    observe_emulator_process, read_config_bool, verify_installed_cheat_file,
+    CheatLoadabilityReport, CheatRouteRequest, CheatRouteTarget, SharedApplyOutcome,
+    assess_cheat_loadability, canonical_cheat_platform, observe_emulator_process, read_config_bool,
+    verify_installed_cheat_file,
 };
 
 use crate::*;
@@ -861,20 +861,7 @@ fn install_identity_strength(workflow: &CheatWorkflowState) -> CheatIdentityStre
         | CheatEmulatorAdapter::Dolphin
         | CheatEmulatorAdapter::Xenia
         | CheatEmulatorAdapter::DuckStation => CheatIdentityStrength::Exact,
-        CheatEmulatorAdapter::RetroArch => {
-            let exact = response.materialized.as_ref().is_some_and(|materialized| {
-                !materialized.sources.is_empty()
-                    && materialized
-                        .sources
-                        .iter()
-                        .all(|source| source.match_strength == PreviewMatchStrength::VerifiedExact)
-            });
-            if exact {
-                CheatIdentityStrength::Exact
-            } else {
-                CheatIdentityStrength::TitleOnly
-            }
-        }
+        CheatEmulatorAdapter::RetroArch => CheatIdentityStrength::TitleOnly,
         CheatEmulatorAdapter::Unsupported => CheatIdentityStrength::Unknown,
     }
 }

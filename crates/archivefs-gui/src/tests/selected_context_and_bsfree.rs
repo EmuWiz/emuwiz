@@ -2130,7 +2130,6 @@ fn bsfree_preview_response(profile: DolphinProfile) -> CheatPreviewResponse {
             summary: Default::default(),
             complete: true,
         }),
-        materialized: None,
         generated: None,
         dolphin_generated: None,
         xenia_generated: None,

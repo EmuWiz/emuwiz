@@ -236,7 +236,7 @@ impl State {
         match &self.added {
             Some(Ok(said)) => drop(ui.label(said)),
             Some(Err(why)) => {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("Not added: {why}"));
+                ui.colored_label(ui.visuals().warn_fg_color, why);
             }
             None => {}
         }
@@ -344,6 +344,11 @@ impl State {
                 ui.spinner();
             }
         });
+        if busy {
+            ui.label(
+                "EmuWiz is changing a cheat file. The other buttons work again when it is done.",
+            );
+        }
         ui.label(
             "Cheats EmuWiz added to RetroArch's cheat files, or switched on or off there. While \
              RetroArch is closed, Undo puts back exactly what was there before. Once you have \

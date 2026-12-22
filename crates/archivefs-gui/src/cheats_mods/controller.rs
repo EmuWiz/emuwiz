@@ -861,10 +861,9 @@ impl ArchiveFsApp {
     }
 
     pub(crate) fn start_cheat_preview(&mut self, context: egui::Context) {
-        let Some((key, work)) = self.cheat_workflow.as_ref().and_then(|workflow| {
+        let Some((key, request)) = self.cheat_workflow.as_ref().and_then(|workflow| {
             build_cheat_preview_request(
                 workflow,
-                &self.emulator_readiness.retroarch_profiles,
                 &self.emulator_readiness.pcsx2_profiles,
                 &self.emulator_readiness.dolphin_profiles,
             )
@@ -892,45 +891,13 @@ impl ArchiveFsApp {
             "Read-only Cheats & Mods preview started.",
         ));
         thread::spawn(move || {
-            let (outcome, materialized) = match work {
-                CheatPreviewWork::Shared(request) => (
-                    match build_shared_preview(&request) {
-                        Ok(report) => CheatPreviewOutcome::Ready(report),
-                        Err(error) => {
-                            CheatPreviewOutcome::Failed(CheatPreviewFailure::Shared(error))
-                        }
-                    },
-                    None,
-                ),
-                CheatPreviewWork::RetroArch(request) => {
-                    let made = materialize_retroarch_shared_preview(&request).and_then(|made| {
-                        own_cheats_kept(&made.preview).map_err(|detail| {
-                            RetroArchMaterializationError {
-                                kind: RetroArchMaterializationErrorKind::PreviewFailed,
-                                path: None,
-                                detail,
-                            }
-                        })?;
-                        Ok(made)
-                    });
-                    match made {
-                        Ok(materialized) => (
-                            CheatPreviewOutcome::Ready(materialized.preview.clone()),
-                            Some(materialized),
-                        ),
-                        Err(error) => (
-                            CheatPreviewOutcome::Failed(CheatPreviewFailure::Materialization(
-                                error,
-                            )),
-                            None,
-                        ),
-                    }
-                }
+            let outcome = match build_shared_preview(&request) {
+                Ok(report) => CheatPreviewOutcome::Ready(report),
+                Err(error) => CheatPreviewOutcome::Failed(CheatPreviewFailure::Shared(error)),
             };
             let _ = sender.send(Ok(CheatPreviewResponse {
                 key: worker_key,
                 outcome,
-                materialized,
                 generated: None,
                 dolphin_generated: None,
                 xenia_generated: None,
@@ -1446,7 +1413,6 @@ impl ArchiveFsApp {
             Ok((preview, staged, staging_root)) => CheatPreviewResponse {
                 key: key.clone(),
                 outcome: CheatPreviewOutcome::Ready(preview.report),
-                materialized: None,
                 generated: None,
                 dolphin_generated: Some(GeneratedDolphinInstall {
                     staging_root,
@@ -1475,7 +1441,6 @@ impl ArchiveFsApp {
                     outcome: CheatPreviewOutcome::Failed(CheatPreviewFailure::DolphinInstallPlan(
                         error,
                     )),
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,
@@ -1772,7 +1737,6 @@ impl ArchiveFsApp {
             Ok((preview, staged, staging_root)) => CheatPreviewResponse {
                 key: key.clone(),
                 outcome: CheatPreviewOutcome::Ready(preview.report),
-                materialized: None,
                 generated: None,
                 dolphin_generated: None,
                 xenia_generated: Some(GeneratedXeniaInstall {
@@ -1801,7 +1765,6 @@ impl ArchiveFsApp {
                     outcome: CheatPreviewOutcome::Failed(CheatPreviewFailure::XeniaInstallPlan(
                         error,
                     )),
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,
@@ -2023,12 +1986,6 @@ impl ArchiveFsApp {
                     .bsfree_wii_generated
                     .as_ref()
                     .map(|generated| generated.staging_root.clone())
-            })
-            .or_else(|| {
-                response
-                    .materialized
-                    .as_ref()
-                    .map(|materialized| materialized.snapshot_root.clone())
             })
         else {
             return;
@@ -4056,7 +4013,6 @@ impl ArchiveFsApp {
             Ok((preview, staged)) => CheatPreviewResponse {
                 key: key.clone(),
                 outcome: CheatPreviewOutcome::Ready(preview.report),
-                materialized: None,
                 generated: None,
                 dolphin_generated: None,
                 xenia_generated: None,
@@ -4084,7 +4040,6 @@ impl ArchiveFsApp {
                     outcome: CheatPreviewOutcome::Failed(
                         CheatPreviewFailure::GameCubeGameHackingInstallPlan(error),
                     ),
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,
@@ -4191,7 +4146,6 @@ impl ArchiveFsApp {
             Ok((preview, staged)) => CheatPreviewResponse {
                 key: key.clone(),
                 outcome: CheatPreviewOutcome::Ready(preview.report),
-                materialized: None,
                 generated: None,
                 dolphin_generated: None,
                 xenia_generated: None,
@@ -4219,7 +4173,6 @@ impl ArchiveFsApp {
                     outcome: CheatPreviewOutcome::Failed(
                         CheatPreviewFailure::GameCubeGameHackingInstallPlan(error),
                     ),
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,
@@ -4467,7 +4420,6 @@ impl ArchiveFsApp {
             Ok((preview, staged)) => CheatPreviewResponse {
                 key: key.clone(),
                 outcome: CheatPreviewOutcome::Ready(preview.report),
-                materialized: None,
                 generated: None,
                 dolphin_generated: None,
                 xenia_generated: None,
@@ -4496,7 +4448,6 @@ impl ArchiveFsApp {
                     outcome: CheatPreviewOutcome::Failed(
                         CheatPreviewFailure::BsFreeGameCubeInstallPlan(error),
                     ),
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,
@@ -4730,7 +4681,6 @@ impl ArchiveFsApp {
             Ok((preview, staged)) => CheatPreviewResponse {
                 key: key.clone(),
                 outcome: CheatPreviewOutcome::Ready(preview.report),
-                materialized: None,
                 generated: None,
                 dolphin_generated: None,
                 xenia_generated: None,
@@ -4763,7 +4713,6 @@ impl ArchiveFsApp {
                             detail: error.detail,
                         }),
                     ),
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,
@@ -4906,7 +4855,6 @@ impl ArchiveFsApp {
                 CheatPreviewResponse {
                     key: key.clone(),
                     outcome: CheatPreviewOutcome::Ready(preview.report),
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,
@@ -4943,7 +4891,6 @@ impl ArchiveFsApp {
                     outcome: CheatPreviewOutcome::Failed(CheatPreviewFailure::Pcsx2InstallPlan(
                         failure,
                     )),
-                    materialized: None,
                     generated: None,
                     dolphin_generated: None,
                     xenia_generated: None,
@@ -5497,20 +5444,6 @@ impl ArchiveFsApp {
                                     report.entries.len()
                                 ),
                             ),
-                            CheatPreviewOutcome::Ready(report)
-                                if response.materialized.is_some() =>
-                            {
-                                let materialized = response.materialized.as_ref().unwrap();
-                                (
-                                    ActivityOutcome::Completed,
-                                    format!(
-                                        "Matching ready: {} indexed catalogue entries, {} excluded; preview completed for {} entries.",
-                                        materialized.indexed_file_count,
-                                        materialized.excluded_file_count,
-                                        report.entries.len()
-                                    ),
-                                )
-                            }
                             CheatPreviewOutcome::Ready(report) if response.generated.is_some() => {
                                 let generated = response.generated.as_ref().unwrap();
                                 (
@@ -5530,16 +5463,6 @@ impl ArchiveFsApp {
                                     report.entries.len()
                                 ),
                             ),
-                            CheatPreviewOutcome::Failed(CheatPreviewFailure::Materialization(
-                                error,
-                            )) if error.kind
-                                == RetroArchMaterializationErrorKind::MatchingEntryExcluded =>
-                            {
-                                (
-                                    ActivityOutcome::Rejected,
-                                    format!("Matching entry excluded: {}", error.detail),
-                                )
-                            }
                             CheatPreviewOutcome::Failed(error) => (
                                 ActivityOutcome::Failed,
                                 format!("Read-only preview failed: {error}"),
@@ -6530,11 +6453,6 @@ pub(crate) fn apply_pcsx2_pending_legacy_migration(
 
 /// A replacement that would lose the player's own RetroArch cheats is never
 /// offered for approval.
-fn own_cheats_kept(report: &SharedPreviewReport) -> Result<(), String> {
-    let history = default_shared_history_root().map_err(|error| error.detail)?;
-    archivefs_core::patch_manager::retroarch_preview_replaceable(report, &history)
-}
-
 fn legacy_migration_history_detail(result: &SharedApplyResult) -> String {
     let mut detail = format!(
         "Legacy PNACH migration '{}' finished with {:?} (undo available from History & Logs).",

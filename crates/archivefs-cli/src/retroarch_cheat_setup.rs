@@ -8,10 +8,10 @@ use archivefs_core::emulator_environment::retroarch::{
     DiscoveryEnvironment, ProfileKind, ProfileScope,
 };
 use archivefs_core::patch_manager::{
-    CHEAT_INSTALL_RUNS_DIRECTORY_NAME, RETROARCH_CHEAT_SETUP_SCHEMA_VERSION,
-    RetroArchCheatSetupDiscovery, RetroArchCheatSetupError, RetroArchCheatSetupPlan,
-    RetroArchCheatSetupProfile, RetroArchCheatSetupResult, build_retroarch_cheat_setup_plan,
-    discover_retroarch_cheat_setup_profiles, resolve_retroarch_cheat_setup_profile,
+    CHEAT_INSTALL_RUNS_DIRECTORY_NAME, RetroArchCheatSetupDiscovery, RetroArchCheatSetupError,
+    RetroArchCheatSetupPlan, RetroArchCheatSetupProfile, RetroArchCheatSetupResult,
+    build_retroarch_cheat_setup_plan, discover_retroarch_cheat_setup_profiles,
+    resolve_retroarch_cheat_setup_profile,
 };
 
 use crate::retroarch_cheat_sources::{SourceOptions, fetch_source};
@@ -234,7 +234,7 @@ fn add_for_core(
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "schema_version": RETROARCH_CHEAT_SETUP_SCHEMA_VERSION,
+                "schema_version": SETUP_RESULT_SCHEMA_VERSION,
                 "status": status,
                 "core": core,
                 "core_folder": name,
@@ -340,6 +340,15 @@ pub fn recover(mut args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// 2: `core_folder` and one entry per cheat file, instead of the installer's run.
+const SETUP_RESULT_SCHEMA_VERSION: u32 = 2;
+
+/// Said by `retroarch-cheat-install`, which knows no core.
+pub const SYSTEM_FOLDER_NOTE: &str = "this command puts new files in a folder named after the \
+     game's system. RetroArch does not look there by itself: load them in RetroArch under Quick \
+     Menu, Cheats, Load Cheat File. For cheats RetroArch finds by itself, use \
+     retroarch-cheat-setup with --core.";
+
 fn or_none(names: &[String]) -> String {
     if names.is_empty() {
         return "none".into();
@@ -352,7 +361,12 @@ fn parse_options(mut args: Vec<String>) -> Result<SetupCliOptions, Box<dyn std::
     let dry_run = extract_flag(&mut args, "--dry-run");
     let yes = extract_flag(&mut args, "--yes");
     // Accepted from older scripts: adding to a file is now what always happens.
-    extract_flag(&mut args, "--replace-different");
+    if extract_flag(&mut args, "--replace-different") {
+        eprintln!(
+            "--replace-different is no longer needed: cheats are always added beside the ones \
+             already there."
+        );
+    }
     let profile_id = extract_value(&mut args, "--profile")?;
     let database_path = extract_value(&mut args, "--database")?
         .map(PathBuf::from)

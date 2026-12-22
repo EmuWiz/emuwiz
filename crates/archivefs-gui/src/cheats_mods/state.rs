@@ -617,7 +617,6 @@ pub(crate) enum CheatPreviewFailure {
     /// The DuckStation native planner refused (typed, explainable).
     DuckStationNative(archivefs_core::patch_manager::DuckStationNativeRefusal),
     Shared(SharedPreviewError),
-    Materialization(RetroArchMaterializationError),
     /// Generating, staging, or previewing a Dolphin Gecko install failed.
     DolphinInstallPlan(DolphinInstallPlanError),
     /// Generating, staging, or previewing a Xenia patch install failed.
@@ -637,7 +636,6 @@ impl std::fmt::Display for CheatPreviewFailure {
         match self {
             Self::DuckStationNative(refusal) => formatter.write_str(&refusal.explain()),
             Self::Shared(error) => error.fmt(formatter),
-            Self::Materialization(error) => error.fmt(formatter),
             Self::DolphinInstallPlan(error) => error.fmt(formatter),
             Self::XeniaInstallPlan(error) => error.fmt(formatter),
             Self::Pcsx2InstallPlan(error) => error.fmt(formatter),
@@ -650,7 +648,6 @@ impl std::fmt::Display for CheatPreviewFailure {
 pub(crate) struct CheatPreviewResponse {
     pub(crate) key: CheatPreviewRequestKey,
     pub(crate) outcome: CheatPreviewOutcome,
-    pub(crate) materialized: Option<RetroArchMaterializedPreview>,
     /// Present only for the generated-file install path: the staged bytes
     /// and the destination they were previewed against.
     pub(crate) generated: Option<GeneratedCheatInstall>,
@@ -672,11 +669,6 @@ pub(crate) struct CheatPreviewResponse {
     pub(crate) bsfree_wii_generated: Option<GeneratedBsFreeWiiInstall>,
     /// Present only for the DuckStation native install path.
     pub(crate) duckstation_generated: Option<GeneratedDuckStationInstall>,
-}
-
-pub(crate) enum CheatPreviewWork {
-    Shared(SharedPreviewRequest),
-    RetroArch(RetroArchMaterializationRequest),
 }
 
 pub(crate) enum CheatTransactionState {

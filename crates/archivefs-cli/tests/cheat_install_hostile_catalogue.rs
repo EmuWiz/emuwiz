@@ -431,6 +431,8 @@ fn cheats_already_in_a_file_are_kept_and_new_ones_added_once() {
         let file_report = &run["added_to_existing"][0];
         assert_eq!(file_report["refused"], serde_json::Value::Null, "{run}");
         assert_eq!(file_report["added"].as_array().unwrap().len(), added);
+        let note = run["note"].as_str().unwrap();
+        assert!(note.contains("retroarch-cheat-setup with --core"), "{note}");
         written.push(fs::read_to_string(&file).unwrap());
     }
     assert_eq!(written[0], written[1]);

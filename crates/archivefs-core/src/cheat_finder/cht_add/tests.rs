@@ -328,3 +328,25 @@ fn a_cheat_is_switched_in_the_players_own_file_and_undone_after_play() {
     let back: Vec<_> = cheats_of(&bench.place).unwrap();
     assert_eq!(named(&back[0].1), "Mine (on)");
 }
+
+/// The command line of earlier versions made new files in a folder named after
+/// the core's file; those are offered too, and the Cheat Finder's own are not.
+#[test]
+fn a_file_the_old_command_line_misplaced_is_offered() {
+    let bench = bench(None);
+    bench.add(&[cheat("New", "9999")]);
+    let own = |_: &Path, folder: &str| (folder == "Core").then(|| "Real Core".to_string());
+    assert!(lost_cheats(&bench.data, &own).0.is_empty());
+    // The same record, as the command line wrote it.
+    let runs = history_options(&bench.data).journal_root;
+    let journal = fs::read_dir(runs).unwrap().next().unwrap().unwrap().path();
+    let text = fs::read_to_string(&journal).unwrap();
+    assert!(text.contains(CATALOGUE_SOURCE));
+    fs::write(&journal, text.replace(CATALOGUE_SOURCE, "local-catalogue")).unwrap();
+    let (lost, notes) = lost_cheats(&bench.data, &own);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(lost.len(), 1);
+    assert!(lost[0].misplaced);
+    assert_eq!(lost[0].place.folder, "Real Core");
+    assert_eq!(lost[0].backup, bench.place.path());
+}

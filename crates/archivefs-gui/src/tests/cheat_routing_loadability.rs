@@ -1080,3 +1080,34 @@ fn the_page_offers_the_cores_once_retroarch_has_been_scanned() {
     );
     assert!(!app.refresh_cheat_workflow_after_target_change(&ctx));
 }
+
+/// With the catalogue fetched, neither way of looking at RetroArch cheats
+/// prepares a whole catalogue file to install.
+#[test]
+fn no_retroarch_page_prepares_a_whole_catalogue_file() {
+    use crate::cheats_mods::{CheatSourceMode, CheatStepResource};
+    let dir = tempfile::tempdir().unwrap();
+    let path = PathBuf::from("/roms/ff7.chd");
+    let mut app = app_with_core_and_cheats(dir.path());
+    app.cheat_emulator_selections.insert(
+        path.clone(),
+        CheatRouteTarget::retroarch(Some("mednafen_psx_hw")),
+    );
+    assert!(app.prepare_cheats_mods_workspace(path));
+    for mode in [
+        CheatSourceMode::ExistingRetroArchLibrary,
+        CheatSourceMode::ArchiveFsTrustedCatalogue,
+    ] {
+        let workflow = app.cheat_workflow.as_mut().unwrap();
+        workflow.selected_profile_id = Some("native-user".into());
+        workflow.source_mode = mode;
+        workflow.source_fetch = CheatStepResource::Ready(crate::tests::cheat_fetch_result_for(
+            "source-a",
+            archivefs_core::patch_manager::CheatSourceFetchStatus::OfflineReused,
+        ));
+        app.start_cheat_preview(egui::Context::default());
+        let workflow = app.cheat_workflow.as_ref().unwrap();
+        assert!(matches!(workflow.preview, CheatStepResource::NotLoaded));
+        assert!(workflow.preview_request.is_none());
+    }
+}

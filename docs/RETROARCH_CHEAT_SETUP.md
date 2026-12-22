@@ -121,7 +121,7 @@ emuwiz-cli retroarch-cheat-setup ~/cheats --core genesis_plus_gx \
 
 ## JSON result
 
-`schema_version: 1`, `status` (`preview`, `applied` or `failed`), `core`,
+`schema_version: 2`, `status` (`preview`, `applied` or `failed`), `core`,
 `core_folder`, `warnings`, and `files`. Each file has `destination`, `added`,
 `already_there`, `name_taken`, `kept`, `run_id` (for Undo) and `refused`. A run
 that cannot start has the older failure shape with `errors` and `next_steps`.

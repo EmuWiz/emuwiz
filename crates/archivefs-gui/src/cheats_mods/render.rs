@@ -8164,10 +8164,9 @@ pub(crate) fn default_generated_xenia_staging_root() -> Result<PathBuf, String> 
 
 pub(crate) fn build_cheat_preview_request(
     workflow: &CheatWorkflowState,
-    retroarch_profiles: &RetroArchProfilesState,
     pcsx2_profiles: &Pcsx2ProfilesState,
     dolphin_profiles: &DolphinProfilesState,
-) -> Option<(CheatPreviewRequestKey, CheatPreviewWork)> {
+) -> Option<(CheatPreviewRequestKey, SharedPreviewRequest)> {
     let key = cheat_preview_key(workflow);
     let identity = ready_game_identity(workflow);
     match workflow.adapter {
@@ -8211,7 +8210,7 @@ pub(crate) fn build_cheat_preview_request(
                 .collect();
             Some((
                 key,
-                CheatPreviewWork::Shared(SharedPreviewRequest {
+                SharedPreviewRequest {
                     adapter: PreviewAdapter::Pcsx2,
                     selected_archive: workflow.archive_path.clone(),
                     platform: workflow.platform.clone(),
@@ -8223,7 +8222,7 @@ pub(crate) fn build_cheat_preview_request(
                     ),
                     destination_root: profile.configuration_path.clone(),
                     source_items,
-                }),
+                },
             ))
         }
         CheatEmulatorAdapter::Dolphin => {
@@ -8265,7 +8264,7 @@ pub(crate) fn build_cheat_preview_request(
                 .collect();
             Some((
                 key,
-                CheatPreviewWork::Shared(SharedPreviewRequest {
+                SharedPreviewRequest {
                     adapter: PreviewAdapter::Dolphin,
                     selected_archive: workflow.archive_path.clone(),
                     platform: workflow.platform.clone(),
@@ -8277,60 +8276,18 @@ pub(crate) fn build_cheat_preview_request(
                     ),
                     destination_root: profile.configuration_path.clone(),
                     source_items,
-                }),
+                },
             ))
         }
-        CheatEmulatorAdapter::RetroArch => {
-            // The trusted-catalogue path no longer auto-materializes a whole
-            // catalogue file. It goes through candidate selection and
-            // individual cheat selection first, and its preview is produced
-            // by `start_generated_cheat_preview` on an explicit request -
-            // auto-previewing would re-run on every checkbox toggle and
-            // would preview a file the user had not chosen the contents of.
-            if workflow.source_mode == CheatSourceMode::ArchiveFsTrustedCatalogue {
-                return None;
-            }
-            let selected = workflow.selected_profile_id.as_deref()?;
-            let RetroArchProfilesState::Ready(discovery) = retroarch_profiles else {
-                return None;
-            };
-            let profile = discovery
-                .profiles
-                .iter()
-                .find(|profile| profile.eligible && profile.profile_id == selected)?;
-            let root = profile.cheat_destination_root.as_ref()?;
-            let destination_root = (!root.lossy).then(|| PathBuf::from(&root.display))?;
-            let CheatStepResource::Ready(fetch) = &workflow.source_fetch else {
-                return None;
-            };
-            if fetch.local_catalogue_path.lossy || fetch.immutable_snapshot_path.lossy {
-                return None;
-            }
-            let platform = workflow.platform.clone()?;
-            Some((
-                key,
-                CheatPreviewWork::RetroArch(RetroArchMaterializationRequest {
-                    snapshot_root: PathBuf::from(&fetch.immutable_snapshot_path.display),
-                    expected_snapshot_id: fetch.manifest.archive_sha256.clone(),
-                    source_id: fetch.source.source_id.clone(),
-                    selected_archive: workflow.archive_path.clone(),
-                    archive_display_name: workflow.display_name.clone(),
-                    archive_normalized_name: workflow.normalized_name.clone(),
-                    platform,
-                    region: workflow.region.clone(),
-                    verified_loose_rom_sha256: identity
-                        .and_then(GameIdentityReport::verified_loose_rom_sha256)
-                        .map(str::to_owned),
-                    destination_root,
-                }),
-            ))
-        }
+        // RetroArch cheats are chosen one by one and go in beside the player's
+        // own (`add_to_retroarch`); a whole catalogue file is never installed.
         // Xenia has no local bulk file inventory to match against - its
         // preview is built directly from the chosen provider candidate by
         // `start_xenia_install_preview`, never through this dispatcher.
         // Xenia has no local bulk file inventory to match against; DuckStation
         // previews through its own two-file planner (`start_duckstation_preview`).
-        CheatEmulatorAdapter::Xenia
+        CheatEmulatorAdapter::RetroArch
+        | CheatEmulatorAdapter::Xenia
         | CheatEmulatorAdapter::DuckStation
         | CheatEmulatorAdapter::Unsupported => None,
     }

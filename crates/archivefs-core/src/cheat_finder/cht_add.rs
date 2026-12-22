@@ -95,6 +95,14 @@ pub struct AddPlan {
     previous_sha256: Option<String>,
 }
 
+impl AddPlan {
+    /// The game's file is exactly what this plan writes: also after a write
+    /// that failed later, at its record.
+    pub fn is_written(&self) -> bool {
+        read_cht(&self.place.path()).is_ok_and(|now| now == self.text.as_bytes())
+    }
+}
+
 /// The entry's text at file index `i`, as the catalogue pages render it.
 fn entry_text(entry: &ChtInstallEntry, i: usize) -> String {
     render_cht_file(std::slice::from_ref(entry), &[])
@@ -577,13 +585,21 @@ pub fn lost_cheats(
         }
         let root = Path::new(&root.display);
         for entry in &run.entries {
-            if entry.original_outcome == CheatInstallOutcome::ReplacedWithBackup
-                && entry.applied
-                && let Some(to) = entry.destination_path.as_ref().filter(|p| !p.lossy)
-                && let Ok(below) = Path::new(&to.display).strip_prefix(root)
-                && let Some(backup) = entry.backup_path.as_ref().filter(|p| !p.lossy)
+            let replaced = entry.original_outcome == CheatInstallOutcome::ReplacedWithBackup;
+            if !(replaced || entry.original_outcome == CheatInstallOutcome::InstalledNew)
+                || !entry.applied
             {
-                let at = run.started_at_unix_seconds;
+                continue;
+            }
+            let Some(Ok(below)) = (entry.destination_path.as_ref())
+                .filter(|to| !to.lossy)
+                .map(|to| Path::new(&to.display).strip_prefix(root))
+            else {
+                continue;
+            };
+            let at = run.started_at_unix_seconds;
+            look(root, below, at, None);
+            if replaced && let Some(backup) = entry.backup_path.as_ref().filter(|p| !p.lossy) {
                 let backup = Path::new(&backup.display);
                 let known = (backup, entry.previous_hash.as_deref());
                 look(root, below, at, Some(known));
