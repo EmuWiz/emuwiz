@@ -863,8 +863,10 @@ mod tests {
             }
             panic!("the worker did not finish");
         };
-        let mut cheats = GameCheats::default();
-        cheats.test_place = Some(place.clone());
+        let mut cheats = GameCheats {
+            test_place: Some(place.clone()),
+            ..GameCheats::default()
+        };
         // The list is shown.
         cheats.look(&ctx, target.clone());
         wait(&mut cheats);
@@ -874,7 +876,7 @@ mod tests {
                 cheats.shown.as_ref().map(|s| s.is_ok())
             );
         };
-        let index = listed.cheats.iter().next().map(|(i, _)| *i).unwrap();
+        let index = listed.cheats.first().map(|(i, _)| *i).unwrap();
         // Switching off works and says Undo is in History.
         cheats.switch(&ctx, listed, index, false);
         wait(&mut cheats);
@@ -901,8 +903,10 @@ mod tests {
         );
         assert_eq!(std::fs::read(&file).unwrap(), off);
         // Adding is refused too, and writes nothing.
-        let mut add = AddToRetroArch::default();
-        add.test_place = Some(place);
+        let mut add = AddToRetroArch {
+            test_place: Some(place),
+            ..AddToRetroArch::default()
+        };
         let new = ChtInstallEntry {
             description: "New".into(),
             code: "BB".into(),
