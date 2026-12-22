@@ -1127,7 +1127,9 @@ fn a_one_game_check_with_one_catalogue_leaves_the_others_to_the_background_check
         (13, "gb-one")
     );
 
-    // As if that very catalogue were the installed one.
+    // Set by hand: the saved note gets the fingerprint of the installed
+    // "gb-one", as if the check had used that very file. Otherwise the pass
+    // could read the game again only because the catalogue looks changed.
     let digest = sha256_of(&f.dir.path().join("gb-one.dat"));
     rusqlite::Connection::open(&f.db)
         .unwrap()
