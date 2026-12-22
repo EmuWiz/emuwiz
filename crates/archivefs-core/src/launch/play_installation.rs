@@ -1,0 +1,234 @@
+//! The one answer to "which installation does Play start for this game?".
+//!
+//! Every settings, cheats, mods, saves and firmware panel asks this instead
+//! of finding an emulator by itself. It starts from the candidate Play
+//! selected and runs the same discovery and launch binding Play runs, so it
+//! cannot name a different installation than the one Play starts.
+//!
+//! Read-only: nothing is started, written or repaired.
+//!
+//! [`PlayInstallation::NotYetShared`] means this emulator is not wired yet:
+//! a panel keeps working exactly as it does today. Only
+//! [`PlayInstallation::Ambiguous`] and [`PlayInstallation::Gone`] mean
+//! "offer no changes".
+
+use std::path::PathBuf;
+
+use crate::emulator_install_choice::{self, Choice};
+use crate::launch::installation::LaunchInstallation;
+use crate::launch::planning::{LaunchCandidate, LaunchTarget};
+use crate::patch_manager::{
+    Pcsx2InstallationType, Pcsx2LaunchBlockerKind, Pcsx2ProfileDiscoveryRoots,
+    discover_pcsx2_profiles, resolve_pcsx2_native_launch_binding,
+};
+
+/// What Play starts for one candidate, or why that cannot be said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayInstallation {
+    /// The installation Play starts. Panels read and write here.
+    Exact(PlayInstallationFacts),
+    /// Play itself cannot tell which copy it would start. Offer no changes.
+    Ambiguous { emulator: String, reason: String },
+    /// Play itself cannot start anything for this candidate. Offer no changes.
+    Gone { emulator: String, what: String },
+    /// This emulator is not wired yet: panels keep working as they do today.
+    NotYetShared { emulator: String },
+}
+
+/// How an installation is packaged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallKind {
+    Native,
+    AppImage,
+    Portable,
+    Flatpak { app_id: String, scope: FlatpakScope },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatpakScope {
+    User,
+    System,
+}
+
+/// Where this installation keeps saves. Filled in only from the profile Play
+/// uses, through the save manager's own per-emulator functions; left empty
+/// where none exists yet, so nobody relies on a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveFolder {
+    pub kind: SaveFolderKind,
+    /// A folder, or for [`SaveFolderKind::DriveImage`] the image file.
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveFolderKind {
+    /// PS1/PS2 memory cards.
+    MemoryCards,
+    /// PSP `SAVEDATA` and similar per-game save folders.
+    SaveData,
+    /// RetroArch and other cartridge battery saves.
+    BatterySaves,
+    SaveStates,
+    /// A hard-disk image file, such as xemu's Xbox HDD.
+    DriveImage,
+}
+
+/// Something a panel should tell the player alongside the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayNote {
+    /// The installation chosen in Emulator Setup is no longer there; Play
+    /// starts the copy described here instead.
+    SavedChoiceMissing { saved: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayInstallationFacts {
+    /// The launch adapter id, or `"retroarch"`.
+    pub emulator: String,
+    /// The same profile id as the candidate's [`LaunchTarget`].
+    pub profile_id: String,
+    pub kind: InstallKind,
+    /// The program Play runs; for a Flatpak, the `flatpak` program.
+    pub program: PathBuf,
+    /// Exactly how Play runs [`Self::program`].
+    pub launch: LaunchInstallation,
+    /// The folder holding the settings this installation reads.
+    pub settings_folder: PathBuf,
+    /// The exact settings file Play makes the emulator read, when there is
+    /// one distinct from the emulator's own default.
+    pub config_file: Option<PathBuf>,
+    /// Override files Play applies on top of the settings, if any.
+    pub overrides: Vec<PathBuf>,
+    pub save_folders: Vec<SaveFolder>,
+    /// RetroArch core stem.
+    pub core: Option<String>,
+    pub notes: Vec<PlayNote>,
+}
+
+/// The installation Play starts for `candidate`, discovered from this
+/// user's environment. Blocking filesystem work: call from a worker thread.
+#[must_use]
+pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
+    match &candidate.target {
+        LaunchTarget::Standalone {
+            adapter_id: "pcsx2",
+            profile_id,
+            ..
+        } => match Pcsx2ProfileDiscoveryRoots::from_environment() {
+            Ok(roots) => pcsx2(profile_id, &roots),
+            Err(error) => gone("pcsx2", error.to_string()),
+        },
+        LaunchTarget::Standalone { adapter_id, .. } => PlayInstallation::NotYetShared {
+            emulator: (*adapter_id).to_string(),
+        },
+        LaunchTarget::RetroArchCore { .. } => PlayInstallation::NotYetShared {
+            emulator: "retroarch".into(),
+        },
+    }
+}
+
+fn gone(emulator: &str, what: impl Into<String>) -> PlayInstallation {
+    PlayInstallation::Gone {
+        emulator: emulator.into(),
+        what: what.into(),
+    }
+}
+
+/// [`PlayNote::SavedChoiceMissing`] when the player saved a choice for
+/// `choice_key` that is not the installation Play starts.
+fn saved_choice_note(
+    choice_key: &str,
+    program: &std::path::Path,
+    launch: &LaunchInstallation,
+) -> Vec<PlayNote> {
+    let Some(saved) = emulator_install_choice::get(choice_key) else {
+        return Vec::new();
+    };
+    let honoured = match (&saved, launch) {
+        (Choice::Flatpak { app_id }, LaunchInstallation::Flatpak { app_id: started }) => {
+            app_id == started
+        }
+        (Choice::Path { path }, launch) => {
+            !matches!(launch, LaunchInstallation::Flatpak { .. }) && path == program
+        }
+        _ => false,
+    };
+    if honoured {
+        return Vec::new();
+    }
+    let saved = match saved {
+        Choice::Path { path } => path.display().to_string(),
+        Choice::Flatpak { app_id } => format!("Flatpak {app_id}"),
+    };
+    vec![PlayNote::SavedChoiceMissing { saved }]
+}
+
+fn kind_of(
+    launch: &LaunchInstallation,
+    portable: bool,
+    scope: Option<FlatpakScope>,
+) -> InstallKind {
+    match launch {
+        LaunchInstallation::Flatpak { app_id } => InstallKind::Flatpak {
+            app_id: app_id.clone(),
+            scope: scope.unwrap_or(FlatpakScope::User),
+        },
+        _ if portable => InstallKind::Portable,
+        LaunchInstallation::AppImage { .. } => InstallKind::AppImage,
+        LaunchInstallation::Native => InstallKind::Native,
+    }
+}
+
+/// PCSX2: the same discovery and binding as Play's PCSX2 launch
+/// (`launch_readiness_page::pcsx2_launch_request` and
+/// [`crate::launch::pcsx2_execution`]).
+pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> PlayInstallation {
+    const EMULATOR: &str = "pcsx2";
+    let discovery = match discover_pcsx2_profiles(roots) {
+        Ok(discovery) => discovery,
+        Err(error) => return gone(EMULATOR, error.to_string()),
+    };
+    let Some(profile) = discovery
+        .profiles
+        .iter()
+        .find(|profile| profile.profile_id == profile_id)
+    else {
+        return gone(
+            EMULATOR,
+            format!("the PCSX2 settings folder {profile_id} is no longer there"),
+        );
+    };
+    let binding = match resolve_pcsx2_native_launch_binding(profile, roots) {
+        Ok(binding) => binding,
+        Err(blocker) if blocker.kind == Pcsx2LaunchBlockerKind::AmbiguousExecutable => {
+            return PlayInstallation::Ambiguous {
+                emulator: EMULATOR.into(),
+                reason: blocker.detail,
+            };
+        }
+        Err(blocker) => return gone(EMULATOR, blocker.detail),
+    };
+    let scope = match profile.installation_type {
+        Pcsx2InstallationType::FlatpakUser => Some(FlatpakScope::User),
+        Pcsx2InstallationType::FlatpakSystem => Some(FlatpakScope::System),
+        _ => None,
+    };
+    let portable = profile.installation_type == Pcsx2InstallationType::Portable;
+    PlayInstallation::Exact(PlayInstallationFacts {
+        emulator: EMULATOR.into(),
+        profile_id: profile.profile_id.clone(),
+        kind: kind_of(&binding.installation, portable, scope),
+        notes: saved_choice_note("PCSX2", &binding.executable, &binding.installation),
+        program: binding.executable,
+        launch: binding.installation,
+        settings_folder: profile.configuration_path.clone(),
+        config_file: None,
+        overrides: Vec::new(),
+        save_folders: Vec::new(),
+        core: None,
+    })
+}
+
+#[cfg(test)]
+#[path = "play_installation_tests.rs"]
+mod tests;
