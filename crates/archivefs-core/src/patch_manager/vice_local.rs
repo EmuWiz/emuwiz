@@ -146,13 +146,7 @@ fn profile(
 }
 
 pub fn discover_vice_profiles(roots: &ViceProfileDiscoveryRoots) -> ViceProfileDiscovery {
-    let mut paths: Vec<(PathBuf, ViceInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .take(VICE_MAX_EXPLICIT_EXECUTABLES)
-        .cloned()
-        .map(|p| (p, ViceInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, ViceInstallationType)> = Vec::new();
     if let Some(path_env) = &roots.path_env {
         for directory in env::split_paths(path_env) {
             for name in NATIVE_EXECUTABLES {
@@ -160,11 +154,23 @@ pub fn discover_vice_profiles(roots: &ViceProfileDiscoveryRoots) -> ViceProfileD
             }
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "VICE",
+        &roots.explicit_executables[..roots
+            .explicit_executables
+            .len()
+            .min(VICE_MAX_EXPLICIT_EXECUTABLES)],
+        &paths,
+        ViceInstallationType::Explicit,
+        ViceInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
-    // One profile per program. A program chosen in Emulator Setup that is
-    // also found on PATH keeps its Native profile (sorted first): a second,
-    // Explicit profile for the same program made Play see two eligible
-    // profiles and refuse to pick one.
+    // One profile per program. A program both set by hand and found on PATH
+    // keeps its Native profile (sorted first): two eligible profiles for one
+    // program made Play refuse to pick one.
     paths.dedup_by(|later, kept| later.0 == kept.0);
     let paths =
         crate::emulator_install_choice::prefer_chosen("VICE", paths, |entry| entry.0.as_path());

@@ -125,12 +125,7 @@ fn executables(roots: &MesenProfileDiscoveryRoots) -> Vec<MesenExecutable> {
 }
 
 fn executables_all(roots: &MesenProfileDiscoveryRoots) -> Vec<MesenExecutable> {
-    let mut paths: Vec<(PathBuf, MesenInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .cloned()
-        .map(|p| (p, MesenInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, MesenInstallationType)> = Vec::new();
     if let Some(path) = env::var_os("PATH") {
         for dir in env::split_paths(&path) {
             for name in EXECUTABLE_NAMES {
@@ -138,6 +133,16 @@ fn executables_all(roots: &MesenProfileDiscoveryRoots) -> Vec<MesenExecutable> {
             }
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "Mesen",
+        &roots.explicit_executables,
+        &paths,
+        MesenInstallationType::Explicit,
+        MesenInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| &entry.0);

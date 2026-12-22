@@ -114,13 +114,7 @@ fn profile(
 }
 
 pub fn discover_desmume_profiles(roots: &DesmumeProfileDiscoveryRoots) -> DesmumeProfileDiscovery {
-    let mut paths: Vec<(PathBuf, DesmumeInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .take(DESMUME_MAX_EXPLICIT_EXECUTABLES)
-        .cloned()
-        .map(|p| (p, DesmumeInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, DesmumeInstallationType)> = Vec::new();
     if let Some(path_env) = &roots.path_env {
         // Absolute `PATH` entries only: an empty, `.` or relative entry would
         // make a `desmume` in the working directory a "native installation"
@@ -136,11 +130,23 @@ pub fn discover_desmume_profiles(roots: &DesmumeProfileDiscoveryRoots) -> Desmum
                 }),
         );
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "DeSmuME",
+        &roots.explicit_executables[..roots
+            .explicit_executables
+            .len()
+            .min(DESMUME_MAX_EXPLICIT_EXECUTABLES)],
+        &paths,
+        DesmumeInstallationType::Explicit,
+        DesmumeInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
-    // One profile per program. A program chosen in Emulator Setup that is
-    // also found on PATH keeps its Native profile (sorted first): a second,
-    // Explicit profile for the same program made Play see two eligible
-    // profiles and refuse to pick one.
+    // One profile per program. A program both set by hand and found on PATH
+    // keeps its Native profile (sorted first): two eligible profiles for one
+    // program made Play refuse to pick one.
     paths.dedup_by(|later, kept| later.0 == kept.0);
     let paths =
         crate::emulator_install_choice::prefer_chosen("DeSmuME", paths, |entry| entry.0.as_path());

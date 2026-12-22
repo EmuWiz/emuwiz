@@ -194,11 +194,11 @@ pub struct Pcsx2ProfileDiscoveryRoots {
     pub portable_configuration_roots: Vec<PathBuf>,
     /// Exact, already-known native `pcsx2-qt` executable paths, reported as
     /// [`Pcsx2InstallationType::Native`] candidates alongside whatever a
-    /// `PATH` scan finds - never guessed or searched for. Always empty from
-    /// [`Self::from_environment`]; this exists so a caller that has already
-    /// confirmed an executable (or a test) can supply it deterministically
-    /// without this module ever having to search an arbitrary directory
-    /// tree.
+    /// `PATH` scan finds - never guessed or searched for. From
+    /// [`Self::from_environment`] it holds only the program chosen in
+    /// Emulator Setup; a caller that has already confirmed an executable (or
+    /// a test) can supply more deterministically without this module ever
+    /// having to search an arbitrary directory tree.
     pub explicit_executables: Vec<PathBuf>,
     /// Optional controlled PATH directories for deterministic callers and
     /// tests. `None` means use the process environment in production.
@@ -238,7 +238,10 @@ impl Pcsx2ProfileDiscoveryRoots {
                         .collect()
                 })
                 .unwrap_or_default(),
-            explicit_executables: Vec::new(),
+            // A program chosen in Emulator Setup outside the known places
+            // (Browse) is found too; it is typed by where it is, like every
+            // other program here, so it starts the ordinary PCSX2 settings.
+            explicit_executables: crate::emulator_install_choice::chosen_programs("PCSX2"),
             path_override: None,
         })
     }

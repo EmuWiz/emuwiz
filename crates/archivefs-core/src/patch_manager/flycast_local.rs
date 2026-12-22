@@ -524,9 +524,16 @@ fn discover_executables_all(roots: &FlycastProfileDiscoveryRoots) -> Vec<Flycast
         // it (Portable beside `$APPIMAGE`, Native otherwise): no profile is
         // ever `Explicit` unless a settings folder was given explicitly, so
         // typing the chosen program `Explicit` left it bound to nothing and
-        // choosing Flycast stopped it from starting.
+        // choosing Flycast stopped it from starting. Only a program set by
+        // hand is `Explicit` (see `emulator_install_choice::set_by_hand`).
         .map(|path| FlycastExecutable {
-            installation_type: if roots
+            installation_type: if crate::emulator_install_choice::set_by_hand(
+                "Flycast",
+                &path,
+                &roots.explicit_executables,
+            ) {
+                FlycastInstallationType::Explicit
+            } else if roots
                 .appimage_directory
                 .as_ref()
                 .is_some_and(|root| path.starts_with(root))

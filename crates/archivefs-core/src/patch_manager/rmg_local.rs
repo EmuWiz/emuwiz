@@ -121,18 +121,25 @@ fn executable(path: &Path) -> bool {
 const RMG_EXECUTABLE_NAME: &str = "RMG";
 
 fn candidate_executables(roots: &RmgProfileDiscoveryRoots) -> Vec<RmgExecutable> {
-    let mut paths: Vec<(PathBuf, RmgInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .take(RMG_MAX_EXPLICIT_EXECUTABLES)
-        .cloned()
-        .map(|p| (p, RmgInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, RmgInstallationType)> = Vec::new();
     if let Some(path_env) = &roots.path_env {
         for dir in env::split_paths(path_env) {
             paths.push((dir.join(RMG_EXECUTABLE_NAME), RmgInstallationType::Native));
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "RMG",
+        &roots.explicit_executables[..roots
+            .explicit_executables
+            .len()
+            .min(RMG_MAX_EXPLICIT_EXECUTABLES)],
+        &paths,
+        RmgInstallationType::Explicit,
+        RmgInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| &entry.0);
