@@ -1357,3 +1357,215 @@ fn a_disk_filling_during_the_undo_copy_changes_nothing() {
     undo_drive_restore(&done.swap.receipt, &closed).unwrap();
     assert_eq!(first_save_bytes(&j.drive), j.played);
 }
+
+// ---------------------------------------------------------------------------
+// One game's backup
+// ---------------------------------------------------------------------------
+
+/// The save file's folder entry with an attribute and three timestamps, so
+/// a backup can be seen keeping them byte for byte.
+fn dated_save_entry(size: u32) -> Vec<u8> {
+    let mut e = entry("save.dat", false, 7, size);
+    e[1] = 0x01; // read-only
+    e[0x34..0x38].copy_from_slice(&0x5A21_6C3Bu32.to_le_bytes());
+    e[0x38..0x3C].copy_from_slice(&0x5A22_7D4Cu32.to_le_bytes());
+    e[0x3C..0x40].copy_from_slice(&0x5A23_8E5Du32.to_le_bytes());
+    e
+}
+
+/// `console_drive` plus game data for Halo (`TDATA/4D530004/dlc.bin`) and a
+/// dated save entry.
+fn game_drive() -> (Disk, Vec<u8>, Vec<u8>) {
+    let (mut d, data) = console_drive();
+    let save_meta_len = utf16("Name=Campaign\r\n").len() as u32;
+    let dated = dated_save_entry(data.len() as u32);
+    d.cluster(
+        5,
+        &folder(&[
+            entry("SaveMeta.xbx", false, 6, save_meta_len),
+            entry("SaveImage.xbx", false, 11, 5),
+            dated.clone(),
+        ]),
+    );
+    d.cluster(
+        1,
+        &folder(&[entry("UDATA", true, 2, 0), entry("TDATA", true, 13, 0)]),
+    );
+    d.cluster(13, &folder(&[entry("4D530004", true, 14, 0)]));
+    d.cluster(14, &folder(&[entry("dlc.bin", false, 15, 4)]));
+    d.cluster(15, b"DLC!");
+    for cluster in [13, 14, 15] {
+        d.link(cluster, END);
+    }
+    (d, data, dated)
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn one_games_saves_are_backed_up_with_checksums_and_entries_and_the_drive_is_only_read() {
+    let temp = tempdir().unwrap();
+    let image = temp.path().join("xbox_hdd.qcow2");
+    let (disk, data, dated) = game_drive();
+    disk.qcow2(&image, |_, _| {});
+    let before = digest(&image);
+    let root = temp.path().join(GAME_BACKUP_FOLDER);
+    let closed = Sees(EmulatorQuiescence::Closed);
+
+    let sizes = measure_game(&image, "4d530004").unwrap();
+    assert_eq!(sizes.title_name.as_deref(), Some("Halo"));
+    assert_eq!(sizes.saves_files, 4);
+    let title_data = sizes.title_data.clone().unwrap();
+    assert_eq!((title_data.bytes, title_data.files), (4, 1));
+    assert!(!title_data.is_large() && title_data.too_large.is_none());
+    assert!(
+        measure_game(&image, "41560017")
+            .unwrap()
+            .title_data
+            .is_none(),
+        "a game without game data says so"
+    );
+
+    // Saves only.
+    let saves_only = backup_game(&image, "4d530004", false, &root, 100, &closed).unwrap();
+    let m = &saves_only.manifest;
+    assert_eq!(m.title_id, "4D530004");
+    assert_eq!(m.title_name.as_deref(), Some("Halo"));
+    assert_eq!(m.title_data, TitleDataChoice::NotIncluded);
+    assert_eq!(m.drive, image);
+    assert_eq!(m.drive_sha256, sha_hex(&std::fs::read(&image).unwrap()));
+    assert!(m.items.iter().all(|i| i.path.starts_with("UDATA/4D530004")));
+    let save = m
+        .items
+        .iter()
+        .find(|i| i.path == "UDATA/4D530004/0123456789AB/save.dat")
+        .unwrap();
+    assert_eq!(save.sha256.as_deref(), Some(sha_hex(&data).as_str()));
+    assert_eq!(
+        save.fatx_entry,
+        hex_of(&dated),
+        "attributes and timestamps kept"
+    );
+    assert!(
+        m.items
+            .iter()
+            .any(|i| i.folder && i.path == "UDATA/4D530004/0123456789AB")
+    );
+    assert_eq!(saves_only.save_count(), 1);
+    assert_eq!(
+        std::fs::read(
+            saves_only
+                .folder
+                .join("UDATA/4D530004/0123456789AB/save.dat")
+        )
+        .unwrap(),
+        data
+    );
+    assert_eq!(
+        std::fs::read(saves_only.folder.join(GAME_BACKUP_MANIFEST))
+            .map(|b| serde_json::from_slice::<GameBackupManifest>(&b).unwrap())
+            .unwrap(),
+        *m
+    );
+
+    // With the game's data, as a separate choice; the first backup stays.
+    let with_data = backup_game(&image, "4D530004", true, &root, 200, &closed).unwrap();
+    assert_eq!(with_data.manifest.title_data, TitleDataChoice::Included);
+    assert_eq!(
+        std::fs::read(with_data.folder.join("TDATA/4D530004/dlc.bin")).unwrap(),
+        b"DLC!"
+    );
+    assert_eq!(
+        game_backups(&root, "4d530004"),
+        vec![with_data.clone(), saves_only.clone()],
+        "newest first, nothing replaced"
+    );
+    assert!(game_backups(&root, "41560017").is_empty());
+    // A game folder with settings only has no save to back up.
+    assert!(backup_game(&image, "41560017", true, &root, 300, &closed).is_err());
+
+    // xemu running: refused, nothing new kept.
+    assert!(
+        backup_game(
+            &image,
+            "4D530004",
+            false,
+            &root,
+            400,
+            &Sees(EmulatorQuiescence::Running)
+        )
+        .is_err()
+    );
+    assert_eq!(game_backups(&root, "4D530004").len(), 2);
+    assert_eq!(digest(&image), before, "the drive was only read");
+}
+
+#[test]
+fn a_drive_opened_during_the_copy_is_refused_and_nothing_is_kept() {
+    let temp = tempdir().unwrap();
+    let image = temp.path().join("xbox_hdd.qcow2");
+    game_drive().0.qcow2(&image, |_, _| {});
+    let root = temp.path().join(GAME_BACKUP_FOLDER);
+    // Closed at the start, running by the check after the copy.
+    let starts = StartsAt {
+        asked: std::cell::Cell::new(0),
+        at: 2,
+    };
+    let refused = backup_game(&image, "4D530004", true, &root, 100, &starts);
+    assert!(refused.unwrap_err().contains("was not kept"));
+    assert!(game_backups(&root, "4D530004").is_empty());
+    let left: Vec<_> = std::fs::read_dir(root.join("4D530004"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "no unfinished copy left: {left:?}");
+}
+
+/// EmuWiz dev.10.4 and dev.10.5 list drive backups from the snapshot root
+/// (and its checked copies) only: a game backup must never appear there as
+/// a whole drive, so it is never offered as one to restore.
+#[test]
+fn older_emuwiz_never_lists_a_game_backup_as_a_drive_backup() {
+    use crate::save_snapshots::history::{list_snapshots, list_snapshots_and_checked_copies};
+    let temp = tempdir().unwrap();
+    let image = temp.path().join("xbox_hdd.qcow2");
+    game_drive().0.qcow2(&image, |_, _| {});
+    let snapshots = temp.path().join("snapshots");
+    let root = game_backup_root_beside(&snapshots);
+    assert_eq!(root, temp.path().join(GAME_BACKUP_FOLDER));
+    assert_ne!(
+        root,
+        crate::save_snapshots::checked_copy_root_beside(&snapshots)
+    );
+    let made = backup_game(
+        &image,
+        "4D530004",
+        true,
+        &root,
+        100,
+        &Sees(EmulatorQuiescence::Closed),
+    )
+    .unwrap();
+    assert!(made.folder.starts_with(&root));
+    assert!(list_snapshots(&snapshots).snapshots.is_empty());
+    assert!(
+        list_snapshots_and_checked_copies(&snapshots)
+            .snapshots
+            .is_empty()
+    );
+    // Even pointed straight at the game backups, the snapshot history
+    // (which reads only `manifest.json`) finds nothing to restore.
+    assert!(list_snapshots(&root).snapshots.is_empty());
+    assert!(drive_backups(&image, &snapshots).is_empty());
+    assert!(drive_backups(&image, &root).is_empty());
+}

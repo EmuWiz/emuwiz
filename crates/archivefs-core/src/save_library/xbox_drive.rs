@@ -331,6 +331,9 @@ struct Entry {
     directory: bool,
     first_cluster: u32,
     size: u32,
+    /// The folder entry exactly as it is on the drive (attributes and all
+    /// three timestamps included), for a backup that keeps them.
+    raw: [u8; DIR_ENTRY],
 }
 
 /// A cluster in use pointing at a free one: the chain is broken.
@@ -451,6 +454,7 @@ impl Fatx {
                     directory: raw[1] & 0x10 != 0,
                     first_cluster: le32(raw, 0x2C),
                     size: le32(raw, 0x30),
+                    raw: raw.try_into().expect("a folder entry is 64 bytes"),
                 });
                 if entries.len() > MAX_DIR_ENTRIES {
                     return Err(XboxDriveError::Damaged("too many folder entries".into()));
@@ -491,6 +495,39 @@ impl Fatx {
             drive.read_at(self.cluster_offset(*cluster), &mut out[start..end])?;
         }
         Ok(out)
+    }
+
+    /// Streams a file's bytes into `out`, one cluster at a time, and
+    /// returns their SHA-256. The same checks as [`Fatx::read_file`].
+    fn copy_file(
+        &self,
+        drive: &mut Drive,
+        entry: &Entry,
+        out: &mut dyn std::io::Write,
+    ) -> Result<[u8; 32], XboxDriveError> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let size = u64::from(entry.size);
+        if size > 0 {
+            let clusters = size.div_ceil(self.cluster_size) as usize;
+            let chain = self.chain(drive, entry.first_cluster, clusters)?;
+            if chain.len() < clusters {
+                return Err(XboxDriveError::Damaged(format!(
+                    "{} is cut short",
+                    entry.name
+                )));
+            }
+            let mut buf = vec![0u8; self.cluster_size as usize];
+            let mut left = size;
+            for cluster in chain.iter().take(clusters) {
+                let n = left.min(self.cluster_size) as usize;
+                drive.read_at(self.cluster_offset(*cluster), &mut buf[..n])?;
+                hash.update(&buf[..n]);
+                out.write_all(&buf[..n]).map_err(io)?;
+                left -= n as u64;
+            }
+        }
+        Ok(hash.finalize().into())
     }
 
     fn find(
@@ -1196,6 +1233,12 @@ pub fn saves_for_title<'a>(
         .collect()
 }
 
+mod game_backup;
+pub use game_backup::{
+    GAME_BACKUP_FOLDER, GAME_BACKUP_MANIFEST, GameBackup, GameBackupItem, GameBackupManifest,
+    GameSizes, LARGE_TITLE_DATA_BYTES, TitleDataChoice, TitleDataSize, backup_game,
+    game_backup_root_beside, game_backups, measure_game,
+};
 mod whole_drive;
 pub use whole_drive::{
     BEFORE_RESTORE_SUFFIX, ConsoleMatch, DRIVE_BACKUP_IDENTITY, DiskNeed, DriveContext,
