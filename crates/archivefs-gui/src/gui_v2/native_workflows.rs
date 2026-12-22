@@ -5928,11 +5928,13 @@ impl NativeWorkflows {
         // Emulator scans, firmware evidence, emulator choices and settings.
         environment.hash(&mut hasher);
         // A MAME answer that was dropped (the set changed): ask MAME again.
-        // Only a ZIP set can have had one, so no other game is rebuilt (and no
-        // test sees another test's drop) when some set's answer is dropped.
+        // Only what the probe takes for a set can have had one (a ZIP, or a
+        // folder named like a set: no extension), so no other game is rebuilt
+        // (and no test sees another test's drop) when some set's answer is
+        // dropped. Decided from the name alone: nothing is read while drawing.
         if self.selected.as_deref().is_some_and(|path| {
             path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+                .is_none_or(|extension| extension.eq_ignore_ascii_case("zip"))
         }) {
             crate::arcade_mame_probe::answers_dropped().hash(&mut hasher);
         }

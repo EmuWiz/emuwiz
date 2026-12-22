@@ -507,7 +507,7 @@ fn a_layout_a_program_is_still_using_is_not_taken_after_emuwiz_died() {
     // This one looks at the machine's real processes.
     TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(PathBuf::from("/proc")));
     let mut emulator = std::process::Command::new("sh")
-        .args(["-c", "sleep 2"])
+        .args(["-c", "sleep 2; :"])
         .arg(&staged.launch_path)
         .spawn()
         .unwrap();
@@ -709,7 +709,7 @@ fn a_second_launch_ending_does_not_take_the_layout_from_a_game_still_running() {
     let first = stage_linked_media(&f.managed(), &media).unwrap();
     let dir = first.dir.clone();
     let mut emulator = std::process::Command::new("sh")
-        .args(["-c", "sleep 5"])
+        .args(["-c", "sleep 5; :"])
         .arg(&first.launch_path)
         .spawn()
         .unwrap();
