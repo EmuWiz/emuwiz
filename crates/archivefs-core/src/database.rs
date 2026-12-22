@@ -13215,7 +13215,6 @@ fn look_for_default_xbe(
 ) -> Result<DiscRead> {
     #[cfg(test)]
     DEFAULT_XBE_LOOKS.with(|looks| looks.set(looks.get() + 1));
-    let trusted = crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
     // Opened exactly as scan discovery opens a game file (links the scan
     // followed included), so a disc discovery could read is read here too.
     let title = crate::scan_links::open_scanned_row(&archive.path)
@@ -13224,7 +13223,7 @@ fn look_for_default_xbe(
             crate::xbox_boot_evidence::xbox_title_id_in_disc_image(&mut file.into_file())
         });
     if title.is_none() {
-        if disc_read_failed(&archive.path, &trusted) {
+        if disc_read_failed(&archive.path) {
             return Ok(DiscRead::ReadError);
         }
         if let Ok(mut looked) = NO_DEFAULT_XBE.lock() {
@@ -13260,13 +13259,8 @@ fn record_confirmed_xbox_disc(
 ) -> Result<DiscRead> {
     #[cfg(test)]
     CONFIRMED_XBOX_READS.with(|reads| reads.set(reads.get() + 1));
-    let trusted = crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
-    let report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
-        &archive.path,
-        effective_platform,
-        &trusted,
-    );
-    if report.verified_xbox_title_id().is_none() && disc_read_failed(&archive.path, &trusted) {
+    let report = inspect_row_disc(folder, archive, effective_platform);
+    if report.verified_xbox_title_id().is_none() && disc_read_failed(&archive.path) {
         return Ok(DiscRead::ReadError);
     }
     database.persist_identity_report(archive_id, archive, Some(&report))?;
@@ -13277,10 +13271,11 @@ fn record_confirmed_xbox_disc(
 /// cannot be opened (gone, storage dropped out, no permission), or one block
 /// where an Xbox disc keeps its volume cannot be read. A file that opens and
 /// reads is a real answer ("not an Xbox disc"), never a read error.
-fn disc_read_failed(path: &Path, trusted: &crate::safe_read::TrustedRoots) -> bool {
+fn disc_read_failed(path: &Path) -> bool {
     use crate::safe_read::SafeReadRefusal;
     use std::os::unix::fs::FileExt;
-    match crate::safe_read::open_bounded_read(path, trusted) {
+    // Opened as the scan opens a game file, links it followed included.
+    match crate::scan_links::open_scanned_row(path) {
         Err(
             SafeReadRefusal::Unreadable(_)
             | SafeReadRefusal::UnresolvableTarget(_)
@@ -13313,15 +13308,38 @@ fn record_disc_identity(
     archive_id: i64,
     effective_platform: Option<&str>,
 ) -> Result<()> {
-    // A game reached through a library link is read through it (read-only;
-    // see `TrustedRoots::with_library_links`).
+    let report = inspect_row_disc(folder, archive, effective_platform);
+    database.persist_identity_report(archive_id, archive, Some(&report))
+}
+
+/// One library row's disc identity, read as the scan reads the row. A game
+/// reached through a file link is read through it (read-only; see
+/// `TrustedRoots::with_library_links`). One below a followed folder link is
+/// read at the real file the shared link gate leads to, because the strict
+/// reader refuses any linked folder on the way; the report keeps the row's
+/// path, which the library and saves go by.
+fn inspect_row_disc(
+    folder: &RegisteredSourceFolder,
+    archive: &Archive,
+    effective_platform: Option<&str>,
+) -> GameIdentityReport {
+    if let Ok(real) = crate::launch::linked_content::file_to_check(&archive.path)
+        && real != archive.path
+    {
+        let mut report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
+            &real,
+            effective_platform,
+            &crate::safe_read::TrustedRoots::none(),
+        );
+        report.archive_path = archive.path.clone();
+        return report;
+    }
     let trusted = crate::safe_read::TrustedRoots::from_paths([&folder.path]).with_library_links();
-    let report = crate::game_identity::inspect_catalogued_game_identity_in_roots(
+    crate::game_identity::inspect_catalogued_game_identity_in_roots(
         &archive.path,
         effective_platform,
         &trusted,
-    );
-    database.persist_identity_report(archive_id, archive, Some(&report))
+    )
 }
 
 /// Applies the current platform-assignment precedence to one already-scanned
@@ -17725,6 +17743,122 @@ mod tests {
         );
         scan_and_persist(&mut database, &config, "rescan").unwrap();
         assert_eq!(recorded_title(&database, name).as_deref(), Some("4D5300D1"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A disc reached through a file link is Xbox and gets its title ID on
+    /// the first scan; one the player confirms (in
+    /// another system's folder, so only the confirmation reads it) gets its
+    /// title ID on the next scan.
+    #[test]
+    fn a_linked_disc_gets_its_title_id_recognised_or_confirmed() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("xbe-linked-file");
+        let (source, mount, outside) = (
+            root.join("source"),
+            root.join("mount"),
+            root.join("outside"),
+        );
+        let real = write_archive_file(&outside, "Real One.iso", &synthetic_xbox_disc());
+        let confirmed = write_archive_file(&outside, "Real Two.iso", &synthetic_xbox_disc());
+        fs::create_dir_all(source.join("xbox")).unwrap();
+        fs::create_dir_all(source.join("gamecube")).unwrap();
+        symlink(&real, source.join("xbox/One (USA).iso")).unwrap();
+        symlink(&confirmed, source.join("gamecube/Two (USA).iso")).unwrap();
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        assert_eq!(
+            platform_of(&database, "xbox/One (USA).iso").0.as_deref(),
+            Some("Xbox")
+        );
+        assert_eq!(
+            recorded_title(&database, "xbox/One (USA).iso").as_deref(),
+            Some("4D530058")
+        );
+        let id = find_archive(&database.load_archives().unwrap(), "gamecube/Two (USA).iso").id;
+        database.set_manual_platform(id, "Xbox").unwrap();
+        scan_and_persist(&mut database, &config, "rescan").unwrap();
+        assert_eq!(
+            recorded_title(&database, "gamecube/Two (USA).iso").as_deref(),
+            Some("4D530058")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A row below a followed folder link: the confirmed read and the look
+    /// both read the disc at the real file the link gate leads to (the
+    /// strict reader refuses a linked folder on the way), and the report
+    /// keeps the row's path.
+    #[test]
+    fn a_disc_below_a_folder_link_is_read_by_the_confirmed_read_and_the_look() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("xbe-linked-folder");
+        let (source, mount, outside) = (
+            root.join("source"),
+            root.join("mount"),
+            root.join("outside"),
+        );
+        let names = ["xbox/One (USA).iso", "xbox/Two (USA).iso"];
+        for name in names {
+            write_archive_file(&outside, name, &synthetic_xbox_disc());
+        }
+        fs::create_dir_all(&source).unwrap();
+        symlink(outside.join("xbox"), source.join("xbox")).unwrap();
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        let folder = database
+            .register_source_folders(&config.source_folders)
+            .unwrap()
+            .remove(0);
+        let archives = ArchiveScanner::new(&config)
+            .with_folder_links(true)
+            .scan_archives()
+            .unwrap();
+        let row = |name: &str| {
+            archives
+                .iter()
+                .find(|archive| archive.path == source.join(name))
+                .expect("the row below the folder link")
+        };
+        let mut ids = Vec::new();
+        for name in names {
+            ids.push(
+                database
+                    .upsert_archive(folder.id, &folder.path, row(name))
+                    .unwrap()
+                    .archive_id,
+            );
+        }
+        assert_eq!(
+            super::record_confirmed_xbox_disc(
+                &mut database,
+                &folder,
+                row(names[0]),
+                ids[0],
+                Some("Xbox")
+            )
+            .unwrap(),
+            super::DiscRead::Recorded
+        );
+        assert_eq!(
+            recorded_title(&database, names[0]).as_deref(),
+            Some("4D530058")
+        );
+        let report = find_archive(&database.load_archives().unwrap(), names[0])
+            .identity_report
+            .clone()
+            .unwrap();
+        assert_eq!(
+            report.archive_path,
+            source.join(names[0]),
+            "the row's path is kept"
+        );
+        super::look_for_default_xbe(&mut database, &folder, row(names[1]), ids[1]).unwrap();
+        assert_eq!(
+            recorded_title(&database, names[1]).as_deref(),
+            Some("4D530058")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
