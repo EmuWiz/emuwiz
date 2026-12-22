@@ -2335,6 +2335,36 @@ impl StandaloneLaunchState {
     }
 
     pub(crate) fn failure_detail(&self) -> Option<String> {
+        self.specific_failure_detail().or_else(|| {
+            // Whatever the emulator, a crash is never "finished".
+            self.crash_words()
+                .map(|what| format!("The emulator stopped unexpectedly: {what}."))
+        })
+    }
+
+    /// The launch that just ended, ended by crashing, in words (see
+    /// [`archivefs_core::launch::process_spawn::crash_words`]).
+    fn crash_words(&self) -> Option<String> {
+        let Some((_, _, StandaloneLaunchStage::Exited(process))) = &self.tracked else {
+            return None;
+        };
+        let report = match process {
+            StandaloneProcess::Mgba(p) | StandaloneProcess::Tsugaru(p) => p.exit_report(),
+            StandaloneProcess::Desmume(p) => p.exit_report(),
+            StandaloneProcess::Stella(p) => p.exit_report(),
+            StandaloneProcess::Hatari(p) => p.exit_report(),
+            StandaloneProcess::Beebjit(p) => p.exit_report(),
+            StandaloneProcess::Pocket(_, p) => p.exit_report(),
+            StandaloneProcess::Ryujinx(p) => p.exit_report(),
+            StandaloneProcess::Snes9x(p) => p.exit_report(),
+            StandaloneProcess::SameBoy(p) => p.exit_report(),
+            StandaloneProcess::Rmg(p) => p.exit_report(),
+            _ => None,
+        }?;
+        archivefs_core::launch::process_spawn::crash_words(report.status.as_ref().ok()?)
+    }
+
+    fn specific_failure_detail(&self) -> Option<String> {
         match &self.tracked {
             Some((_, _, StandaloneLaunchStage::Failed(error))) => {
                 (!self.was_cancelled()).then(|| error.clone())
@@ -2412,7 +2442,12 @@ impl StandaloneLaunchState {
             }
             _ => None,
         };
-        early.map(|_| "The emulator closed soon after starting.")
+        early
+            .map(|_| "The emulator closed soon after starting.")
+            .or_else(|| {
+                self.crash_words()
+                    .map(|_| "The emulator stopped unexpectedly.")
+            })
     }
 
     fn start(&mut self, request: StandaloneLaunchRequest) {
