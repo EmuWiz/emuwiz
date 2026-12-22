@@ -2461,12 +2461,16 @@ mod first_matching {
         /// opened once, and one that a list names once more, for the save.
         #[test]
         fn an_archive_is_unpacked_once_for_all_catalogues_of_its_system() {
-            use crate::dat::sources::archive_reads::UNPACKED;
+            use crate::dat::rename_apply::identity::full_reads;
+            use crate::dat::sources::archive_reads::{UNPACKED, let_files_settle};
             let c = c64();
             let zip = |name: &str| {
                 crate::synthetic_media::stored_zip(&[("game.tap", tape(name).as_slice())])
             };
             c.f.add(51, "unlisted.zip", Some(&zip("In no list")), Some(C64));
+            c.f.add(52, "listed.zip", Some(&zip("Arcade Only")), Some(C64));
+            c.f.add(53, "shared.zip", Some(&zip("Shared")), Some(C64));
+            let_files_settle();
             let unpacked = |ids: &[i64]| {
                 let mut plan = c.plan().plan;
                 for group in &mut plan.groups {
@@ -2479,9 +2483,20 @@ mod first_matching {
                 let count = UNPACKED.with(std::cell::Cell::get) - before;
                 (count, report.verified, report.no_match)
             };
+            let reads = full_reads();
             assert_eq!(unpacked(&[51]), (1, 0, 1));
-            c.f.add(52, "listed.zip", Some(&zip("Arcade Only")), Some(C64));
+            assert_eq!(full_reads() - reads, 1, "one proof for all four lists");
             assert_eq!(unpacked(&[52]), (2, 1, 0));
+            // Every list judged the kept hashes for itself.
+            let verified = |list: &str| (list.to_string(), "verified_single_match".to_string());
+            assert_eq!(rows_of(&c, 52), vec![verified("c64-arcade")]);
+            assert_eq!(unpacked(&[53]), (3, 1, 0));
+            let mut both = rows_of(&c, 53);
+            both.sort();
+            assert_eq!(
+                both,
+                vec![verified("c64-adventure"), verified("c64-arcade")]
+            );
         }
 
         /// A record whose file a scan found gone from its place waits as

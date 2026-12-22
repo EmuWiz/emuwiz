@@ -2791,7 +2791,7 @@ fn audit_archives(
         if is_lha_path(path) && lha_provider.is_none() {
             lha_provider = Some(LhaProvider::discover(LHA_DISCOVERY_TIMEOUT));
         }
-        let identity_before = crate::dat::rename_apply::capture_identity(path).ok();
+        let identity_before = super::archive_reads::identity(path);
         // Another catalogue of this screening had the same content unpacked.
         let recalled = identity_before
             .as_ref()
@@ -2834,7 +2834,12 @@ fn audit_archives(
             }
         };
 
-        let identity_after = crate::dat::rename_apply::capture_identity(path).ok();
+        // Nothing was read since the proof when the result was recalled.
+        let identity_after = if was_recalled {
+            identity_before.clone()
+        } else {
+            super::archive_reads::identity(path)
+        };
         let stable_outer_identity = identity_before.filter(|before| {
             identity_after
                 .as_ref()
