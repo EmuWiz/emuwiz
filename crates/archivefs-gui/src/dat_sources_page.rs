@@ -291,6 +291,8 @@ pub(crate) struct DatSourceRowView {
     /// `catalogue_use` is what it will be after Save: the list, its file, its
     /// system or its switch has an unsaved change.
     pub(crate) use_unsaved: bool,
+    /// The person chose its system, so that choice can be taken back.
+    pub(crate) system_by_person: bool,
 }
 
 impl DatSourceRowView {
@@ -340,6 +342,7 @@ impl Default for DatSourceRowView {
             told_apart: None,
             covers: None,
             use_unsaved: false,
+            system_by_person: false,
         }
     }
 }
@@ -3840,7 +3843,7 @@ pub(crate) struct DatSourcesPageState {
     /// The systems last set for many catalogues at once, with their Undo.
     suggested: suggested::Suggested,
     /// Results of catalogues taken back, being marked for another check.
-    marking_stale: Vec<Receiver<Result<(), String>>>,
+    marking_stale: Vec<(Vec<String>, Receiver<Result<(), String>>)>,
     /// Whether EmuWiz was told not to set a system by itself, for each
     /// catalogue the person chose one for. Undo puts it back.
     declined_before_choice: BTreeMap<String, bool>,
@@ -4318,6 +4321,11 @@ impl DatSourcesPageState {
 
     pub(crate) fn with_database_path(mut self, database_path: Option<PathBuf>) -> Self {
         self.database_path = database_path.filter(|path| path.is_file());
+        // What EmuWiz was closed over the last time.
+        let left = self.suggested.still_to_mark();
+        if !left.is_empty() {
+            self.mark_results_stale_in_background(left);
+        }
         self
     }
 
@@ -7701,7 +7709,7 @@ impl DatSourcesPageState {
             take_back(entry);
             let name = entry.display_name.clone();
             self.save_checked(&next)
-                .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+                .map_err(|error| format!("{} Nothing was changed.", not_saved(&error)))?;
             self.take_saved(next);
             if let Some(draft) = self.draft.get_mut(id) {
                 take_back(draft);
@@ -7723,7 +7731,7 @@ impl DatSourcesPageState {
         entry.set_platform_by_person(Some(platform.to_string()));
         let name = entry.display_name.clone();
         self.save_checked(&next)
-            .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+            .map_err(|error| format!("{} Nothing was changed.", not_saved(&error)))?;
         self.take_saved(next);
         if was_without {
             self.declined_before_choice.insert(id.to_string(), declined);
@@ -7802,6 +7810,8 @@ impl DatSourcesPageState {
         let Some(database_path) = self.database_path.clone() else {
             return;
         };
+        // If EmuWiz is closed meanwhile, the next start finishes it.
+        self.suggested.marking(&self.config_path, &source_ids);
         let (sender, receiver) = std::sync::mpsc::channel();
         let ids = source_ids.clone();
         let spawned = std::thread::Builder::new()
@@ -7810,28 +7820,33 @@ impl DatSourcesPageState {
                 let _ = sender.send(results_stale_for(&database_path, &ids));
             });
         match spawned {
-            Ok(_) => self.marking_stale.push(receiver),
-            Err(_) => self.mark_results_stale(&source_ids),
+            Ok(_) => self.marking_stale.push((source_ids, receiver)),
+            // Left for the next start.
+            Err(error) => self.results_marked(Err(error.to_string())),
         }
     }
 
     fn poll_marking_stale(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         let mut answers = Vec::new();
-        self.marking_stale
-            .retain(|receiver| match receiver.try_recv() {
-                Err(TryRecvError::Empty) => true,
-                Ok(answer) => {
-                    answers.push(answer);
-                    false
-                }
-                Err(TryRecvError::Disconnected) => {
-                    answers.push(Err("the work stopped early".to_string()));
-                    false
-                }
-            });
+        self.marking_stale.retain_mut(|(ids, receiver)| {
+            let answer = match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(answer) => answer,
+                Err(TryRecvError::Disconnected) => Err("the work stopped early".to_string()),
+            };
+            answers.push((std::mem::take(ids), answer));
+            false
+        });
         let changed = !answers.is_empty();
-        for answer in answers {
+        for (ids, answer) in answers {
+            if answer.is_ok() {
+                let running = &self.marking_stale;
+                let done = |id: &String| {
+                    ids.contains(id) && !running.iter().any(|(more, _)| more.contains(id))
+                };
+                self.suggested.marked(&self.config_path, done);
+            }
             self.results_marked(answer);
             self.identity_enrichment_generation += 1;
         }
@@ -9784,6 +9799,7 @@ impl DatSourcesPageState {
             named_system: None,
             told_apart: None,
             covers: None,
+            system_by_person: entry.platform_chosen_by_person,
             use_unsaved: saved.is_none_or(|saved| {
                 (saved.enabled, &saved.path, &saved.platform)
                     != (entry.enabled, &entry.path, &entry.platform)
@@ -10578,8 +10594,15 @@ pub(crate) struct DatSourcesPageUi {
     /// The catalogues the status asks a system for, by id, with the systems
     /// their headers name. `None` before they are counted.
     pub(crate) needs_system: Option<BTreeMap<String, Vec<String>>>,
-    /// The catalogue a system was last chosen for in that list.
+    /// The catalogue a system was last chosen for in that list. What became of
+    /// the choice, and Undo, are shown in its place there.
     pub(crate) system_chosen_for: Option<String>,
+    /// The systems it was offered: after Undo it is back at once, before the
+    /// catalogues are counted again.
+    systems_offered: Vec<String>,
+    /// A row that was pressed and how far down it was. What changes above it
+    /// must not move it.
+    keep_in_place: Option<(String, f32)>,
     /// What setting all the suggested systems would do is being shown.
     pub(crate) suggested_shown: bool,
     /// Which source's detail disclosure is open.
@@ -10662,7 +10685,26 @@ impl DatSourcesPageUi {
 
     /// The systems the status offers for a catalogue it asks one for.
     fn systems_for(&self, id: &str) -> Option<&Vec<String>> {
-        self.needs_system.as_ref()?.get(id)
+        let asked = self.needs_system.as_ref()?;
+        asked.get(id).or_else(|| {
+            (self.system_chosen_for.as_deref() == Some(id) && !self.systems_offered.is_empty())
+                .then_some(&self.systems_offered)
+        })
+    }
+
+    /// Remembers that a system was just chosen for `id` in the list.
+    fn chose_a_system_for(&mut self, id: &str) {
+        self.systems_offered = self.systems_for(id).cloned().unwrap_or_default();
+        self.system_chosen_for = Some(id.to_string());
+    }
+
+    /// Whether `row` has the system that was last chosen in the list: what
+    /// became of it is shown where the row was.
+    fn shows_choice(&self, row: &DatSourceRowView) -> bool {
+        self.local_source_status == LocalDatStatusFilter::NeedsSystem
+            && self.system_chosen_for.as_ref() == Some(&row.id)
+            && row.platform_id.is_some()
+            && row.system_by_person
     }
 
     /// Shows the catalogues the status asks a system for, and only those.
@@ -10670,6 +10712,7 @@ impl DatSourcesPageUi {
         self.local_source_query.clear();
         self.local_source_status = LocalDatStatusFilter::NeedsSystem;
         self.suggested_shown = false;
+        self.system_chosen_for = None;
         self.show_unassigned_local_dat_sources = true;
         self.go_to_local_source = true;
     }
@@ -11133,7 +11176,7 @@ pub(crate) fn show_dat_sources_page(
         let visible_rows = view
             .rows
             .iter()
-            .filter(|row| ui_state.lists(row))
+            .filter(|row| ui_state.lists(row) || ui_state.shows_choice(row))
             .collect::<Vec<_>>();
         // The line above the list says it when none needs a system.
         if visible_rows.is_empty() && !(needs_system && !searching) {
@@ -11186,7 +11229,25 @@ pub(crate) fn show_dat_sources_page(
                 ui_state.local_sources_all_changed,
                 needs_system,
             );
+            let top = ui.cursor().min.y;
+            if let Some((_, before)) = ui_state.keep_in_place.take_if(|(id, _)| *id == row.id)
+                && (top - before).abs() > 0.5
+            {
+                ui.scroll_with_delta_animation(
+                    egui::vec2(0.0, before - top),
+                    egui::style::ScrollAnimation::none(),
+                );
+                ui.ctx().request_repaint();
+            }
+            let waiting = action.is_none();
             long_list::row(ui, listed, name, |ui| {
+                if ui_state.shows_choice(row) {
+                    if let Some(pressed) = show_chosen_system(ui, view, row) {
+                        action.get_or_insert(pressed);
+                    }
+                    ui.add_space(8.0);
+                    return;
+                }
                 frame.show(ui, |ui| {
                     egui::CollapsingHeader::new(title)
                         .id_salt(("local-dat-source", row.id.as_str()))
@@ -11199,7 +11260,7 @@ pub(crate) fn show_dat_sources_page(
                                 action = Some(if needs_system {
                                     if matches!(row_action, DatSourcesPageAction::SetPlatform { .. })
                                     {
-                                        ui_state.system_chosen_for = Some(row.id.clone());
+                                        ui_state.chose_a_system_for(&row.id);
                                     }
                                     save_chosen_system_now(view, row, row_action)
                                 } else {
@@ -11216,12 +11277,21 @@ pub(crate) fn show_dat_sources_page(
                             id: row.id.clone(),
                             platform: Some(platform),
                         };
-                        ui_state.system_chosen_for = Some(row.id.clone());
+                        ui_state.chose_a_system_for(&row.id);
                         action = Some(save_chosen_system_now(view, row, chosen));
+                    }
+                    if needs_system
+                        && ui_state.system_chosen_for.as_ref() == Some(&row.id)
+                        && let Some(again) = show_choice_answer(ui, view)
+                    {
+                        action.get_or_insert(again);
                     }
                 });
                 ui.add_space(8.0);
             });
+            if needs_system && waiting && action.is_some() {
+                ui_state.keep_in_place = Some((row.id.clone(), top));
+            }
         }
     }
     });
@@ -14250,8 +14320,8 @@ fn save_chosen_system_now(
     }
 }
 
-/// Which catalogues the list shows after "Choose the system", what the last
-/// choice did with its Undo, and the way back to all of them.
+/// Which catalogues the list shows after "Choose the system", what waits for
+/// Save, and the way back to all of them.
 fn show_needs_system_line(
     ui: &mut egui::Ui,
     view: &DatSourcesPageView,
@@ -14291,8 +14361,13 @@ fn show_needs_system_line(
             ui_state.show_all_local_dat_sources = true;
         }
     });
-    if let Some(Err(error)) = &view.platform_assignment {
-        ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+    // Said at its row, when that is in the list.
+    let at_its_row = view.rows.iter().any(|row| {
+        ui_state.system_chosen_for.as_ref() == Some(&row.id)
+            && (ui_state.lists(row) || ui_state.shows_choice(row))
+    });
+    if !at_its_row && let Some(again) = show_choice_answer(ui, view) {
+        return Some(again);
     }
     if view.dirty {
         let changed = view.rows.iter().filter(|row| row.changed).count() + view.removals_wait;
@@ -14315,38 +14390,68 @@ fn show_needs_system_line(
             return Some(DatSourcesPageAction::Save);
         }
         if let DatSaveState::Failed(error) = &view.save_state {
-            ui.colored_label(
-                widgets::StatusTone::Warning.color(ui),
-                format!("Not saved: {error}."),
-            );
-            let again = ui.horizontal_wrapped(|ui| {
-                ui.label("Try Save again in a moment. If the list was changed elsewhere, read it again and make your changes once more.");
-                ui.button("Read the list again, without these changes")
-                    .clicked()
-            });
-            if again.inner {
-                return Some(DatSourcesPageAction::ReloadSetup);
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), not_saved(error));
+            ui.label("Try Save again in a moment. If the list was changed elsewhere, read it again and make your changes once more.");
+            if let Some(again) = show_read_again(ui, view) {
+                return Some(again);
             }
         }
     }
-    // Taken back, or refused: there is nothing to undo any more.
-    if view.rows.iter().any(|row| {
-        row.platform_id.is_none() && ui_state.system_chosen_for.as_ref() == Some(&row.id)
-    }) {
-        ui_state.system_chosen_for = None;
-    }
-    if let Some(action) = suggested::show(ui, view, ui_state) {
-        return Some(action);
-    }
-    let chosen = view.rows.iter().find(|row| {
-        row.platform_id.is_some() && ui_state.system_chosen_for.as_ref() == Some(&row.id)
-    });
-    let Some(row) = chosen else {
-        if let Some(Ok(saved)) = &view.platform_assignment {
-            ui.label(saved);
-        }
-        return None;
+    suggested::show(ui, view, ui_state)
+}
+
+/// Why a save was refused, as one sentence.
+fn not_saved(error: &str) -> String {
+    let why = error.strip_prefix("Not saving: ").unwrap_or(error);
+    format!("Not saved: {}.", why.trim_end_matches('.'))
+}
+
+/// The way out when the list on disk is not the one this page read.
+fn show_read_again(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
+    let label = if view.dirty {
+        "Read the list again, without these changes"
+    } else {
+        "Read the list again"
     };
+    ui.horizontal_wrapped(|ui| {
+        let again = ui.add_enabled(!view.background_busy, egui::Button::new(label));
+        if view.background_busy {
+            ui.weak("Possible when the work on the catalogues that runs now is done.");
+        }
+        again.clicked()
+    })
+    .inner
+    .then_some(DatSourcesPageAction::ReloadSetup)
+}
+
+/// What became of the last choice or its Undo: refused, with a way on, or done.
+fn show_choice_answer(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+) -> Option<DatSourcesPageAction> {
+    match view.platform_assignment.as_ref()? {
+        Ok(done) => {
+            ui.label(done);
+            None
+        }
+        Err(error) => {
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+            show_read_again(ui, view)
+        }
+    }
+}
+
+/// In place of a row: which system was chosen for it, with Undo.
+fn show_chosen_system(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    row: &DatSourceRowView,
+) -> Option<DatSourcesPageAction> {
+    if let Some(Err(_)) = &view.platform_assignment
+        && let Some(again) = show_choice_answer(ui, view)
+    {
+        return Some(again);
+    }
     let undo = ui.horizontal_wrapped(|ui| {
         ui.label(format!(
             "\u{201c}{}\u{201d}{} {} for {}.",

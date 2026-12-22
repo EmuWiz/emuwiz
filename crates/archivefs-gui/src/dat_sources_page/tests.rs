@@ -1421,7 +1421,19 @@ fn a_refused_save_or_undo_says_so_beside_its_button() {
     let output = render(&page.view(), &mut ui);
     assert!(rendered_text_contains(&output, "changed somewhere else"));
     assert!(rendered_text_contains(&output, "is now used for"));
-    assert_eq!(ui.system_chosen_for.as_deref(), Some("one"), "Undo stays");
+    assert!(rendered_text_contains(&output, "Undo"), "Undo stays");
+    assert!(rendered_text_contains(&output, "Read the list again"));
+    let mut busy = page.view();
+    busy.background_busy = true;
+    let output = render(&busy, &mut ui);
+    let why = "Possible when the work on the catalogues that runs now is done.";
+    assert!(rendered_text_contains(&output, why));
+    // It has a system that is not the person's choice: nothing to take back.
+    let mut read = page.view();
+    let one = read.rows.iter_mut().find(|row| row.id == "one").unwrap();
+    one.system_by_person = false;
+    let output = render(&read, &mut ui);
+    assert!(!rendered_text_contains(&output, "is now used for"));
 
     page.apply(choose("two", "Game Boy"));
     page.apply(DatSourcesPageAction::Remove { id: "one".into() });
@@ -1433,6 +1445,16 @@ fn a_refused_save_or_undo_says_so_beside_its_button() {
     assert!(rendered_text_contains(&output, "Not saved: "));
     assert!(rendered_text_contains(&output, "Read the list again"));
     assert_eq!(std::fs::read(&fixture.config_path).unwrap(), on_disk);
+}
+
+#[test]
+fn a_refusal_is_one_sentence() {
+    for (error, said) in [
+        ("Not saving: it is busy.", "Not saved: it is busy."),
+        ("try again", "Not saved: try again."),
+    ] {
+        assert_eq!(not_saved(error), said);
+    }
 }
 
 #[test]

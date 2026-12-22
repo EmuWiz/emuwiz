@@ -428,7 +428,7 @@ fn undo_of_a_system_has_the_games_of_that_list_checked_again() {
         )
     };
     std::fs::write(&config, list(SOURCE)).unwrap();
-    let mut page = DatSourcesPageState::load(config, Vec::new(), TrustedRoots::none())
+    let mut page = DatSourcesPageState::load(config.clone(), Vec::new(), TrustedRoots::none())
         .with_database_path(Some(fixture.db.clone()));
     for platform in ["Game Boy Color", ""] {
         page.apply(DatSourcesPageAction::AssignPlatformNow {
@@ -457,6 +457,42 @@ fn undo_of_a_system_has_the_games_of_that_list_checked_again() {
         assert_eq!(waits(SOURCE) > 0, platform.is_empty());
         assert_eq!(waits("other"), 0);
     }
+
+    // EmuWiz was closed before a list's results were marked.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let note = config.with_file_name("suggested_systems.json");
+    let noted = || {
+        std::fs::read_to_string(&note)
+            .unwrap()
+            .contains("still_to_mark")
+    };
+    while noted() {
+        assert!(std::time::Instant::now() < deadline, "the note stays");
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::fs::write(&note, r#"{"catalogues":[],"still_to_mark":["other"]}"#).unwrap();
+    assert!(noted());
+    let mut page = DatSourcesPageState::load(config, Vec::new(), TrustedRoots::none())
+        .with_database_path(Some(fixture.db.clone()));
+    while noted() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the next start did not finish it"
+        );
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let connection = rusqlite::Connection::open(&fixture.db).unwrap();
+    let left: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM library_dat_identities
+             WHERE dat_source_id = 'other' AND revision_marked_stale = 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 #[test]

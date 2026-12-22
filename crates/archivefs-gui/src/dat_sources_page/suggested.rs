@@ -28,7 +28,12 @@ impl SetOne {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
+    #[serde(default)]
     catalogues: Vec<SetOne>,
+    /// Lists that were taken back and whose results are not marked for another
+    /// check yet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    still_to_mark: BTreeSet<String>,
 }
 
 /// What was last set for all at once. Kept beside the catalogue list, so that
@@ -54,6 +59,26 @@ impl Suggested {
             .and_then(|text| serde_json::from_slice(&text).ok())
             .unwrap_or_default();
         Self { record, said: None }
+    }
+
+    pub(super) fn still_to_mark(&self) -> Vec<String> {
+        self.record.still_to_mark.iter().cloned().collect()
+    }
+
+    /// Notes the lists before their results are marked. A note that cannot be
+    /// written does not stop the work; it is lost only if EmuWiz ends first.
+    pub(super) fn marking(&mut self, config_path: &Path, ids: &[String]) {
+        let before = self.record.still_to_mark.len();
+        self.record.still_to_mark.extend(ids.iter().cloned());
+        if self.record.still_to_mark.len() != before {
+            let _ = write(config_path, &self.record);
+        }
+    }
+
+    pub(super) fn marked(&mut self, config_path: &Path, done: impl Fn(&String) -> bool) {
+        self.record.still_to_mark.retain(|id| !done(id));
+        // Left behind it would only have those games checked once more.
+        let _ = write(config_path, &self.record);
     }
 
     pub(super) fn forget_said(&mut self) {
@@ -109,7 +134,10 @@ impl DatSourcesPageState {
             return Err("Not saved: save or discard the other changes first.".into());
         }
         let mut next = self.saved.clone();
-        let mut record = Record::default();
+        let mut record = Record {
+            still_to_mark: self.suggested.record.still_to_mark.clone(),
+            ..Record::default()
+        };
         for (id, system) in choices {
             // One that got a system meanwhile keeps it.
             if archivefs_core::canonical_platform_for_alias(system) == Some(system.as_str())
@@ -135,7 +163,7 @@ impl DatSourcesPageState {
         })?;
         if let Err(error) = self.save_checked(&next) {
             let _ = write(&self.config_path, &self.suggested.record);
-            return Err(format!("Not saved: {error}. Nothing was changed."));
+            return Err(format!("{} Nothing was changed.", not_saved(&error)));
         }
         self.draft = next.clone();
         self.take_saved(next);
@@ -180,11 +208,11 @@ impl DatSourcesPageState {
         let mut next = self.saved.clone();
         restore(&mut next);
         self.save_checked(&next)
-            .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+            .map_err(|error| format!("{} Nothing was changed.", not_saved(&error)))?;
         self.take_saved(next);
         // Other changes that wait for Save stay.
         restore(&mut self.draft);
-        self.suggested.record = Record::default();
+        self.suggested.record.catalogues.clear();
         // Left behind it would do nothing: none of them is set as it says.
         let _ = write(&self.config_path, &self.suggested.record);
         let ids = back.iter().map(|one| one.id.clone()).collect();

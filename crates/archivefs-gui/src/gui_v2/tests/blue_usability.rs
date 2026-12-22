@@ -447,6 +447,61 @@ fn choose_the_system_goes_to_the_list_when_details_was_closed() {
     assert!(!still_jumps(&mut app));
 }
 
+/// Far down in a long list: what became of a choice, and Undo, are where the
+/// button was, and the page keeps its place.
+#[test]
+fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
+    let context = egui::Context::default();
+    let lists = [("Nintendo - Game Boy (Private)", ""); 60];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy"]);
+    press(&context, &mut app, "Review these lists");
+    settled(&context, &mut app);
+    const ROW: &str = "Catalogue 40 · DAT file · no system set yet";
+    const CHOSEN: &str = "\u{201c}Catalogue 40\u{201d} is now used for Nintendo Game Boy.";
+    let below = |output: &egui::FullOutput, top: f32, label: &str| {
+        text_bounds(output, label)
+            .into_iter()
+            .filter(|bounds| bounds.min.y >= top)
+            .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+    };
+    // Down until the row and its button are well inside the window.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let (row, button) = loop {
+        let output = settled(&context, &mut app);
+        if let Some(row) = seen(&output, ROW)
+            && let Some(button) = below(&output, row.min.y, "Use it for Nintendo Game Boy")
+            && button.max.y < DAT_WINDOW[1] - 120.0
+        {
+            break (row, button);
+        }
+        assert!(std::time::Instant::now() < deadline, "{:#?}", text(&output));
+        let middle = egui::pos2(DAT_WINDOW[0] / 2.0, DAT_WINDOW[1] / 2.0);
+        let down = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -150.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![egui::Event::PointerMoved(middle), down];
+        input(&context, &mut app, DAT_WINDOW, events);
+    };
+    click(&context, &mut app, DAT_WINDOW, button.center());
+    let output = settled(&context, &mut app);
+    let line = seen(&output, CHOSEN).unwrap_or_else(|| panic!("{:#?}", text(&output)));
+    assert!(
+        (line.center().y - row.center().y).abs() < 20.0,
+        "{line:?} {row:?}"
+    );
+    assert_eq!(seen(&output, ROW), None);
+
+    let undo = below(&output, line.min.y - 10.0, "Undo").unwrap();
+    click(&context, &mut app, DAT_WINDOW, undo.center());
+    let output = settled(&context, &mut app);
+    let back = seen(&output, ROW).unwrap_or_else(|| panic!("{:#?}", text(&output)));
+    assert!((back.min.y - row.min.y).abs() < 20.0, "{back:?} {row:?}");
+    assert_eq!(seen(&output, CHOSEN), None);
+}
+
 /// The button speaks of a number, and the list shows exactly those. One of
 /// each kind: only the first three can be settled by a choice.
 #[test]
@@ -671,8 +726,11 @@ fn details_closed_on_the_way_ends_the_jump() {
     let (_folder, mut app) = long_dat_page(&context);
     press(&context, &mut app, "Details");
     settled(&context, &mut app);
+    let open = |output: &egui::FullOutput| top_of(output, "Verify library games…").is_some();
+    assert!(open(&settled(&context, &mut app)));
     // Sent to the list while Details slides shut.
     press(&context, &mut app, "Details");
+    assert!(open(&frame(&context, &mut app, DAT_WINDOW)), "half open");
     *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
     let closed = |output: &egui::FullOutput, app: &mut App| {
         assert!(top_of(output, "Verify library games…").is_none(), "closed");
