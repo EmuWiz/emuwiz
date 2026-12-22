@@ -6948,8 +6948,27 @@ mod lifecycle_setup_journey_tests {
         LIFECYCLE_AFTER_FORGET, LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction,
         lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_forget_action,
         lifecycle_forget_clears_program, lifecycle_forget_offered, lifecycle_program_after_choice,
-        lifecycle_setup_installations, lifecycle_setup_view, lifecycle_use_button,
+        lifecycle_setup_installations, lifecycle_setup_view, lifecycle_stale_sentence,
+        lifecycle_use_button,
     };
+
+    /// A choice that is saved never reads as "EmuWiz picks another now":
+    /// the forget line says what forgetting does, and a missing copy says
+    /// Play does not start another instead (an unavailable drive by name).
+    #[test]
+    fn a_saved_choice_is_never_described_as_picking_automatically() {
+        assert!(LIFECYCLE_AFTER_FORGET.starts_with("If you forget this choice"));
+        let gone = lifecycle_stale_sentence(None);
+        assert!(gone.contains("can no longer be found"), "{gone}");
+        assert!(gone.contains("does not start another copy"), "{gone}");
+        assert!(!gone.contains("picking automatically"), "{gone}");
+        let away = lifecycle_stale_sentence(Some(std::path::Path::new("/media/usb/emulators")));
+        assert!(
+            away.contains("/media/usb/emulators, which isn't available"),
+            "{away}"
+        );
+        assert!(away.contains("does not start another copy"), "{away}");
+    }
     use crate::emulator_install_choice::Choice;
     use archivefs_core::emulator_inventory::{InstallationType, VersionConfidence, VersionSource};
     use archivefs_core::emulator_lifecycle::{
@@ -7609,11 +7628,30 @@ fn lifecycle_forget_action(
         .then_some(LifecycleChoiceAction::Forget)
 }
 
-/// What Play will do once the choice is forgotten. Which copy Play then
-/// starts is the finders' answer (what is on `PATH`, opt-in emulators,
-/// several copies of one kind), which is not known here, so the card says
-/// only what is certain: EmuWiz picks automatically again.
-const LIFECYCLE_AFTER_FORGET: &str = "EmuWiz goes back to picking automatically.";
+/// What Play will do once the choice is forgotten, said beside the Forget
+/// button as what forgetting does, never as what happens now: while the
+/// choice is saved Play starts only that copy (and refuses when it is not
+/// there). Which copy Play starts afterwards is the finders' answer, which
+/// is not known here, so the card says only what is certain.
+const LIFECYCLE_AFTER_FORGET: &str =
+    "If you forget this choice, EmuWiz goes back to picking automatically.";
+
+/// A saved choice whose program is not there. Play does not start another
+/// copy instead: it asks, until the drive is back or another is chosen.
+fn lifecycle_stale_sentence(unavailable: Option<&std::path::Path>) -> String {
+    match unavailable {
+        Some(folder) => format!(
+            "Your selected installation is in {}, which isn't available. Connect that drive \
+             and press Look again, or choose another installation below. Until then Play \
+             does not start another copy instead.",
+            folder.display()
+        ),
+        None => "Your selected installation can no longer be found. Play does not start \
+                 another copy instead: choose another installation below, or forget this \
+                 choice."
+            .into(),
+    }
+}
 
 /// "Forget this choice": the saved choice goes (only the choices file is
 /// written), and for an emulator that keeps its own program setting that
@@ -7712,9 +7750,15 @@ fn lifecycle_setup_installations(
                 ));
             });
             if projection.stale_selected {
+                let unavailable = app.environment.as_ref().and_then(|environment| {
+                    environment
+                        .lifecycle_unavailable
+                        .get(&projection.emulator_id)
+                        .cloned()
+                });
                 ui.colored_label(
                     egui::Color32::from_rgb(235, 120, 100),
-                    "Your selected installation can no longer be found.",
+                    lifecycle_stale_sentence(unavailable.as_deref()),
                 );
             }
             // A chosen copy that is there but that Play doesn't use for this

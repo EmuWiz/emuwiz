@@ -66,6 +66,10 @@ pub(super) struct EnvironmentSnapshot {
     pub identification_data_ready: bool,
     pub dat_setup: Option<archivefs_core::dat::catalogue_selection::setup_status::DatSetupStatus>,
     pub lifecycle: Vec<EmulatorLifecycleProjection>,
+    /// For a chosen program that is not there: the folder it is in, when
+    /// that folder itself is not available (a drive that isn't connected).
+    /// Read here, off the window thread.
+    pub lifecycle_unavailable: BTreeMap<String, PathBuf>,
     /// libretro core names found in the usual core folders (read once, here).
     pub retroarch_cores: std::collections::BTreeSet<String>,
     /// The same names kept apart per RetroArch (system or Flatpak), so a
@@ -140,6 +144,7 @@ impl Default for EnvironmentSnapshot {
             identification_data_ready: false,
             dat_setup: None,
             lifecycle: Vec::new(),
+            lifecycle_unavailable: BTreeMap::new(),
             retroarch_cores: std::collections::BTreeSet::new(),
             retroarch_cores_by_install: Default::default(),
             legacy_config_present: false,
@@ -207,6 +212,21 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     let identification_data_ready = dat_setup.as_ref().is_some_and(|status| status.ready > 0);
 
     let lifecycle = lifecycle_projections();
+    let lifecycle_unavailable =
+        lifecycle
+            .iter()
+            .filter(|projection| projection.stale_selected)
+            .filter_map(|projection| {
+                match archivefs_core::emulator_install_choice::chosen_copy_problem(
+                &projection.emulator_id,
+            ) {
+                Some(archivefs_core::emulator_install_choice::ChosenCopyProblem::PlaceUnavailable {
+                    folder,
+                }) => Some((projection.emulator_id.clone(), folder)),
+                _ => None,
+            }
+            })
+            .collect();
     let retroarch_cores = installed_retroarch_cores();
     let (database_schema, database_error) = if database_present {
         let report = data_path.as_deref().map(archivefs_core::diagnose_database);
@@ -258,6 +278,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         identification_data_ready,
         dat_setup,
         lifecycle,
+        lifecycle_unavailable,
         retroarch_cores: retroarch_cores.merged(),
         retroarch_cores_by_install: retroarch_cores,
         legacy_config_present,
