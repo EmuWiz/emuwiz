@@ -42,7 +42,7 @@ struct View {
 }
 
 enum Message {
-    Loaded(Result<View, String>),
+    Loaded(Box<Result<View, String>>),
     Done(Result<String, String>),
 }
 
@@ -198,7 +198,7 @@ fn poll(state: &mut ControllerState) {
     match rx.try_recv() {
         Ok(Message::Loaded(view)) => {
             state.loading = false;
-            state.view = Some(view);
+            state.view = Some(*view);
             state.rx = None;
             state.loaded_at = Some(std::time::Instant::now());
             // The copy, or the file, may have changed: never keep a preview
@@ -291,7 +291,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64)
     let open = header.body_returned.is_some();
     if load_due(state, open, std::time::Instant::now()) {
         state.loading = true;
-        spawn(state, ui.ctx(), || Message::Loaded(load()));
+        spawn(state, ui.ctx(), || Message::Loaded(Box::new(load())));
     } else if open {
         ui.ctx().request_repaint_after(REREAD);
     }
@@ -827,7 +827,7 @@ mod tests {
             rx: Some(rx),
             ..ControllerState::default()
         };
-        tx.send(Message::Loaded(Err("x".into()))).unwrap();
+        tx.send(Message::Loaded(Box::new(Err("x".into())))).unwrap();
         poll(&mut state);
         assert!(!state.loading && state.plan.is_none() && state.second_plan.is_none());
         assert!(state.loaded_at.is_some());
