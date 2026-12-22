@@ -1713,3 +1713,34 @@ fn waiting_cheat_finder_saves_are_kept_from_the_save_manager_and_newer_saves_sta
     assert!(good && said.contains("freed"), "{said}");
     assert!(!free.exists());
 }
+
+/// "Where are my saves?" from the page's held lists: no answer before the
+/// page has looked (the asker says "open Saves first", never "no saves"),
+/// then the game's places, confirmed, without reading anything again.
+#[test]
+fn where_are_saves_answers_only_from_what_the_page_has_looked_at() {
+    let mut scene = scene();
+    scene
+        .state
+        .set_library(vec![psx(5, "Star Racer (Europe)", "/games/Star.chd")]);
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    scene.state.library_known = true;
+    draw(&mut scene, 1300.0);
+    wait(&mut scene.state, &ctx);
+    let answer = scene
+        .state
+        .where_are_saves(5, &[])
+        .expect("held once the page has looked and matched");
+    assert!(answer.exists, "{answer:?}");
+    assert_eq!(
+        answer.certainty,
+        archivefs_core::save_library::by_game::Certainty::Confirmed
+    );
+    assert!(!answer.spots.is_empty());
+    let other = scene.state.where_are_saves(999, &[]).unwrap();
+    assert!(!other.exists && other.spots.is_empty());
+}

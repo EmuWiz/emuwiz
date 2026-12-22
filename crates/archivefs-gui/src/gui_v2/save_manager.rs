@@ -399,6 +399,31 @@ pub(super) struct State {
 impl State {
     /// Opens on the game the person came from: its title goes in the search
     /// box once, and clearing the box shows every save again.
+    /// "Where are my saves?" for a library game, from what this page holds:
+    /// nothing is read. `None` until the page has looked for saves and
+    /// matched them to the library in this session (then say "open Saves
+    /// first", never "no saves"), or while it is looking again.
+    pub(super) fn where_are_saves(
+        &self,
+        game_id: i64,
+        installations: &[archivefs_core::save_library::by_game::InstallationLabel],
+    ) -> Option<archivefs_core::save_library::by_game::SavesAnswer> {
+        let settled = self.started
+            && self.job.is_none()
+            && self.match_job.is_none()
+            && !self.match_wanted
+            && self.associations.len() == self.games.len();
+        settled.then(|| {
+            archivefs_core::save_library::by_game::where_are_saves(
+                &self.library,
+                &self.games,
+                &self.associations,
+                game_id,
+                installations,
+            )
+        })
+    }
+
     pub(super) fn start_on_game(&mut self, id: i64, title: &str) {
         if self.started_on == Some(id) {
             return;
