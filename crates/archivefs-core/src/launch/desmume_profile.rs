@@ -137,7 +137,11 @@ pub fn discover_desmume_profiles(roots: &DesmumeProfileDiscoveryRoots) -> Desmum
         );
     }
     paths.sort();
-    paths.dedup();
+    // One profile per program. A program chosen in Emulator Setup that is
+    // also found on PATH keeps its Native profile (sorted first): a second,
+    // Explicit profile for the same program made Play see two eligible
+    // profiles and refuse to pick one.
+    paths.dedup_by(|later, kept| later.0 == kept.0);
     let paths =
         crate::emulator_install_choice::prefer_chosen("DeSmuME", paths, |entry| entry.0.as_path());
 
@@ -213,16 +217,26 @@ mod tests {
         mark_exec(&executable);
         let found = discover_desmume_profiles(&DesmumeProfileDiscoveryRoots {
             path_env: Some(dir.path().as_os_str().to_owned()),
-            explicit_executables: vec![executable],
+            explicit_executables: vec![executable.clone()],
             ..Default::default()
         });
+        // The same program named both ways is one profile (its Native one):
+        // two eligible profiles for one program left Play unable to choose.
+        let eligible: Vec<_> = found
+            .profiles
+            .iter()
+            .filter(|profile| profile.eligible)
+            .collect();
+        assert_eq!(eligible.len(), 1, "{found:?}");
         assert_eq!(
-            found
-                .profiles
-                .iter()
-                .filter(|profile| profile.eligible)
-                .count(),
-            2
+            eligible[0].installation_type,
+            DesmumeInstallationType::Native
+        );
+        assert_eq!(
+            resolve_desmume_native_launch_binding(eligible[0])
+                .unwrap()
+                .executable,
+            executable
         );
     }
     #[test]

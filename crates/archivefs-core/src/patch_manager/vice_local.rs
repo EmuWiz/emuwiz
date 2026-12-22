@@ -161,7 +161,11 @@ pub fn discover_vice_profiles(roots: &ViceProfileDiscoveryRoots) -> ViceProfileD
         }
     }
     paths.sort();
-    paths.dedup();
+    // One profile per program. A program chosen in Emulator Setup that is
+    // also found on PATH keeps its Native profile (sorted first): a second,
+    // Explicit profile for the same program made Play see two eligible
+    // profiles and refuse to pick one.
+    paths.dedup_by(|later, kept| later.0 == kept.0);
     let paths =
         crate::emulator_install_choice::prefer_chosen("VICE", paths, |entry| entry.0.as_path());
     ViceProfileDiscovery {

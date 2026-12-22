@@ -128,8 +128,14 @@ pub fn resolve_fsuae_native_launch_binding(
     let candidates: Vec<&AmigaExecutable> = profile
         .executable_candidates
         .iter()
+        // A program chosen in Emulator Setup is typed `Explicit`; it still
+        // starts the ordinary (Native) FS-UAE settings, as PPSSPP, RPCS3 and
+        // xemu already allow. Only the chosen copy is ever kept by then, so
+        // this never makes the profile ambiguous.
         .filter(|e| {
             e.installation_type == profile.installation_type
+                || (profile.installation_type == AmigaInstallationType::Native
+                    && e.installation_type == AmigaInstallationType::Explicit)
                 || (profile.scope == AmigaProfileScope::Explicit
                     && e.installation_type == AmigaInstallationType::Explicit)
         })

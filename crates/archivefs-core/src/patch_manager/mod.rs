@@ -36,6 +36,8 @@ mod cheat_catalogue;
 mod cheat_compatibility;
 #[cfg(test)]
 mod cheat_consolidation_tests;
+#[cfg(all(test, unix))]
+mod chosen_copy_binding_tests;
 /// Synthetic WHDLoad slave and inspection fixtures shared with the launch tests.
 #[cfg(test)]
 pub(crate) use whdload_trainer_discovery::tests as whdload_trainer_discovery_fixtures;
