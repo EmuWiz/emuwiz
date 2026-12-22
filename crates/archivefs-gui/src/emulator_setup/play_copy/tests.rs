@@ -1032,3 +1032,103 @@ fn every_page_names_the_chosen_copy_and_its_settings_folder() {
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// Portable copies keep the settings folder beside them
+// ---------------------------------------------------------------------
+
+/// The owner's PCSX2: an AppImage with an empty `portable.ini` beside it,
+/// so its settings live in that folder; the PCSX2 Flatpak and an ordinary
+/// `~/.config/PCSX2` are there too. Chosen in Emulator Setup, in
+/// `~/Applications` or in a folder of its own, Play's binding, Setup's play
+/// copy (Cheats and Mods write through it) and the facts Saves and Mr Wizzy
+/// show all name the folder beside the AppImage, never `~/.config/PCSX2`
+/// or the Flatpak's.
+#[test]
+fn a_chosen_portable_pcsx2_appimage_is_named_with_the_folder_beside_it() {
+    use archivefs_core::launch::installation_known::{
+        KnownInstallRoots, PCSX2 as KNOWN, discover_appimages,
+    };
+    for folder in ["home/Applications", "games/ps2"] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let beside = root.join(folder);
+        let appimage = program(beside.join("pcsx2-v2.2.0-linux-appimage-x64-Qt.AppImage"));
+        write_file(&beside.join("portable.ini"), b"");
+        fs::create_dir_all(beside.join("inis")).unwrap();
+        fs::create_dir_all(home.join(".config/PCSX2/inis")).unwrap();
+        fs::create_dir_all(home.join(".var/app/net.pcsx2.PCSX2/config/PCSX2/inis")).unwrap();
+        flatpak_deployed(&home.join(".local/share"), PCSX2_FLATPAK);
+        program(root.join("bin/flatpak"));
+        program(root.join("bin/pcsx2-qt"));
+
+        let named = with_choice("PCSX2", &appimage, || {
+            let picked = emulator_install_choice::chosen_programs("PCSX2");
+            // As `from_environment` builds them.
+            let known = KnownInstallRoots {
+                home: home.clone(),
+                user_data: home.join(".local/share"),
+                system_data: root.join("system"),
+                path_dirs: vec![root.join("bin")],
+            };
+            let found: Vec<PathBuf> = discover_appimages(&KNOWN, &known)
+                .into_iter()
+                .map(|found| found.path)
+                .collect();
+            let roots = Pcsx2ProfileDiscoveryRoots {
+                xdg_config_home: home.join(".config"),
+                xdg_data_home: home.join(".local/share"),
+                documents_home: home.join("Documents"),
+                home: home.clone(),
+                flatpak_system_root: root.join("system/flatpak"),
+                appimage_directory: None,
+                portable_configuration_roots: archivefs_core::patch_manager::pcsx2_portable_roots(
+                    &found, &picked,
+                ),
+                explicit_executables: picked,
+                path_override: Some(vec![root.join("bin")]),
+            };
+            let discovery = archivefs_core::patch_manager::discover_pcsx2_profiles(&roots).unwrap();
+            let play: Vec<(PathBuf, PathBuf)> = discovery
+                .profiles
+                .iter()
+                .filter_map(|profile| {
+                    archivefs_core::patch_manager::resolve_pcsx2_native_launch_binding(
+                        profile, &roots,
+                    )
+                    .ok()
+                    .map(|binding| (binding.executable, profile.configuration_path.clone()))
+                })
+                .collect();
+            let saved = chosen(Choice::Path {
+                path: appimage.clone(),
+            });
+            let setup = pcsx2_play_copy(&roots, &saved)
+                .same_copy()
+                .map(|copy| (copy.program.clone(), copy.folder.clone()));
+            let facts = discovery.profiles.iter().find_map(|profile| {
+                match archivefs_core::launch::play_installation::pcsx2_installation_on_roots(
+                    &profile.profile_id,
+                    &roots,
+                ) {
+                    archivefs_core::launch::play_installation::PlayInstallation::Exact(facts) => {
+                        Some((facts.program.clone(), facts.settings_folder.clone()))
+                    }
+                    _ => None,
+                }
+            });
+            Named { play, setup, facts }
+        });
+        let expected = (appimage.clone(), beside.clone());
+        assert_eq!(
+            named,
+            Named {
+                play: vec![expected.clone()],
+                setup: Some(expected.clone()),
+                facts: Some(expected),
+            },
+            "{folder}"
+        );
+    }
+}

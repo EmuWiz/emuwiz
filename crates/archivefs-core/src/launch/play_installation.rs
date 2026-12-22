@@ -219,6 +219,11 @@ pub fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscoveryRoot
     let mut roots =
         Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())?;
     roots.explicit_executables.extend(managed.iter().cloned());
+    // A managed portable AppImage keeps its settings beside it, as a found
+    // or chosen one does.
+    roots
+        .portable_configuration_roots
+        .extend(crate::patch_manager::pcsx2_portable_roots(managed, &[]));
     Ok(roots)
 }
 

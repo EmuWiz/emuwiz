@@ -205,6 +205,29 @@ pub struct Pcsx2ProfileDiscoveryRoots {
     pub path_override: Option<Vec<PathBuf>>,
 }
 
+/// The folders portable PCSX2 copies keep their data in: the folder of each
+/// AppImage in `found` (found at a known place) or `chosen` (the program
+/// chosen in Emulator Setup, wherever it is) with a portable marker beside
+/// it. The same rule that types such an AppImage `Portable`, so a chosen
+/// portable copy always has its own settings folder to start with, never
+/// `~/.config/PCSX2` or the Flatpak's.
+#[must_use]
+pub fn pcsx2_portable_roots(found: &[PathBuf], chosen: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = found
+        .iter()
+        .chain(chosen)
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"))
+                && portable_marker_beside(&KNOWN_PCSX2, path).is_some()
+        })
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 impl Pcsx2ProfileDiscoveryRoots {
     pub fn from_environment() -> Result<Self, Pcsx2DiscoveryError> {
         let home = env::var_os("HOME")
@@ -229,15 +252,18 @@ impl Pcsx2ProfileDiscoveryRoots {
             appimage_directory,
             // The data root of a known portable AppImage is its own
             // directory; only AppImages with a marker beside them qualify.
-            portable_configuration_roots: KnownInstallRoots::from_environment()
-                .map(|known| {
-                    discover_appimages(&KNOWN_PCSX2, &known)
-                        .into_iter()
-                        .filter(|found| found.portable_marker.is_some())
-                        .filter_map(|found| found.path.parent().map(Path::to_path_buf))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            // The chosen program counts too, wherever it is.
+            portable_configuration_roots: pcsx2_portable_roots(
+                &KnownInstallRoots::from_environment()
+                    .map(|known| {
+                        discover_appimages(&KNOWN_PCSX2, &known)
+                            .into_iter()
+                            .map(|found| found.path)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
+                &crate::emulator_install_choice::chosen_programs("PCSX2"),
+            ),
             // A program chosen in Emulator Setup outside the known places
             // (Browse) is found too; it is typed by where it is, like every
             // other program here, so it starts the ordinary PCSX2 settings.
