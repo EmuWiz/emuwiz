@@ -217,6 +217,8 @@ pub mod uef_tape;
 pub mod verified_game_fixture;
 pub mod vmu_live;
 pub mod whdload_options;
+/// Mr Wizzy's "Which emulator?" wording.
+pub mod wizzy_emulator;
 /// Mr Wizzy's "Where are my saves?" wording.
 pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.

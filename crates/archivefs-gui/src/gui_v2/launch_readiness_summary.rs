@@ -1344,7 +1344,7 @@ fn emulator_for(candidate: &LaunchCandidate) -> Option<EmulatorSummary> {
     }
 }
 
-fn human_emulator_name(adapter_id: &str) -> String {
+pub(crate) fn human_emulator_name(adapter_id: &str) -> String {
     match adapter_id {
         "duckstation" => "DuckStation",
         "pcsx2" => "PCSX2",
@@ -1354,6 +1354,7 @@ fn human_emulator_name(adapter_id: &str) -> String {
         "dolphin" => "Dolphin",
         "mame" => "MAME",
         "amiberry" => "Amiberry",
+        "amiberry_cd" => "Amiberry (CD)",
         "fsuae" => "FS-UAE",
         "freej2me" => "FreeJ2ME-Plus",
         "pumpkinos" => "PumpkinOS",

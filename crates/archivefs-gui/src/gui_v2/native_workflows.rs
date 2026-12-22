@@ -579,6 +579,76 @@ pub(super) struct SavedFileFacts {
     pub file_missing: bool,
 }
 
+/// What the shown game's launch card says about which candidate Play starts.
+pub(super) enum PlaySource {
+    /// The launch check has not been drawn or has not finished.
+    Waiting,
+    /// Only a tie between cores or copies of one kind: Play will ask.
+    WillAsk,
+    /// A kind of game the shared installation answer does not cover.
+    NotCovered,
+    /// The card says Play does not start this game now (nothing installed,
+    /// everything blocked, a chosen emulator gone, a choice to make, the
+    /// source unreachable...). Its own words and action, never an emulator.
+    Card {
+        headline: String,
+        explanation: String,
+        action: Option<launch_readiness_summary::ReadinessAction>,
+    },
+    /// The card offers Play with this candidate. `stamp` moves when the
+    /// emulator environment or its choices do, so an old answer is not kept.
+    Candidate {
+        candidate: Box<archivefs_core::launch::LaunchCandidate>,
+        stamp: Option<u64>,
+    },
+}
+
+/// The pure part of [`NativeWorkflows::play_source`]: an emulator is named
+/// only when the card is Ready (or Ready with warnings) and offers Play;
+/// otherwise the card's own words and action are repeated.
+pub(super) fn play_source_from(
+    summary: &launch_readiness_summary::GameReadinessSummary,
+    input: &launch_readiness_page::LaunchReadinessInput,
+    stamp: Option<u64>,
+) -> PlaySource {
+    use launch_readiness_summary::{ReadinessAction, ReadinessPresentationState as State};
+    let playable = matches!(summary.status, State::Ready | State::ReadyWithWarnings)
+        && summary.primary_action == Some(ReadinessAction::Play);
+    if !playable {
+        return match summary.status {
+            State::Checking => PlaySource::Waiting,
+            _ => PlaySource::Card {
+                headline: summary.headline.clone(),
+                explanation: summary.explanation.clone(),
+                action: summary.primary_action,
+            },
+        };
+    }
+    match input {
+        launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+        | launch_readiness_page::LaunchReadinessInput::RetroArchNotScanned => PlaySource::Waiting,
+        launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
+            let candidate = launch_readiness_summary::selected_candidate(plan)
+                .or_else(|| plan.candidates.first());
+            match candidate {
+                Some(candidate)
+                    if candidate.warnings.iter().any(|w| {
+                        w.kind == archivefs_core::launch::LaunchWarningKind::MultipleEligibleProfiles
+                    }) =>
+                {
+                    PlaySource::WillAsk
+                }
+                Some(candidate) => PlaySource::Candidate {
+                    candidate: Box::new(candidate.clone()),
+                    stamp,
+                },
+                None => PlaySource::NotCovered,
+            }
+        }
+        _ => PlaySource::NotCovered,
+    }
+}
+
 impl NativeWorkflows {
     /// After [`Self::note_catalogue_row`]: what this game's current verified
     /// catalogue match says its system is, when `verified` (the caller's own
@@ -1553,6 +1623,28 @@ impl NativeWorkflows {
         launch_readiness_page::show_dolphin_profile_guidance(ui, &input);
         self.show_game_firmware_guidance(ui, game_id, path, &input);
         self.readiness_action_route(ui.ctx(), action?, game_id)
+    }
+
+    /// What the launch card says Play does for the shown game, for Mr Wizzy's
+    /// "Which emulator?" answer. Reads only held data (the card's own answer
+    /// and the held launch input); the shared installation answer is worked
+    /// out later on a worker. An emulator is named only when the card is
+    /// Ready (or Ready with warnings) and offers Play.
+    pub(super) fn play_source(&self, game_id: i64, path: &Path) -> PlaySource {
+        if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
+            return PlaySource::Waiting;
+        }
+        // The current answer, not the last card drawn: the Library panel does
+        // not record one, and a drive may have gone offline since.
+        let Some(summary) = self.readiness_summary(game_id, path) else {
+            return PlaySource::Waiting;
+        };
+        let input = self.shown_launch_input().input;
+        play_source_from(
+            &summary,
+            &input,
+            self.environment_signature(self.launch_input_memo.now()),
+        )
     }
 
     /// The Library's selected-game panel: the same projection as Game
