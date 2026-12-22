@@ -117,7 +117,10 @@ fn explain(error: ZipExtractError, zip: &Path, size: u64) -> io::Error {
             refuse(UNREADABLE)
         }
         ZipExtractError::Corrupt(_) | ZipExtractError::Preflight(ZipPreflightError::Corrupt(_)) => {
-            refuse("This ZIP is damaged or incomplete")
+            refuse(format!(
+                "This ZIP is damaged or incomplete: {}",
+                zip.file_name().unwrap_or_default().to_string_lossy()
+            ))
         }
         ZipExtractError::Refused(reason)
         | ZipExtractError::Preflight(ZipPreflightError::Refused(reason)) => refuse(format!(
@@ -130,7 +133,7 @@ fn explain(error: ZipExtractError, zip: &Path, size: u64) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Seek, Write};
+    use std::io::Write;
 
     static GO: AtomicBool = AtomicBool::new(false);
 
@@ -174,7 +177,10 @@ mod tests {
         let whole = fs::read(&path).unwrap();
         fs::write(&path, &whole[..whole.len() / 2]).unwrap();
         let cut = UnpackedSaturnZip::unpack(&path, temp.path(), &GO).unwrap_err();
-        assert_eq!(cut.to_string(), "This ZIP is damaged or incomplete");
+        assert_eq!(
+            cut.to_string(),
+            "This ZIP is damaged or incomplete: Game.zip"
+        );
         zip(&path, &[("../game.cue", b"cue")]);
         let escape = UnpackedSaturnZip::unpack(&path, temp.path(), &GO).unwrap_err();
         assert!(escape.to_string().contains("not safe"), "{escape}");

@@ -519,9 +519,11 @@ fn a_copy_taken_out_by_undo_is_not_a_game_for_the_scan() {
     fs::create_dir(&own).unwrap();
     fs::write(own.join("Own.sfc"), b"own").unwrap();
     fs::write(temp.path().join("Game.sfc"), b"game").unwrap();
-    let found = crate::ingestion::discovery::discover_source(temp.path());
-    let found = format!("{found:?}");
-    assert!(found.contains("Game.sfc"), "{found}");
-    assert!(found.contains("Own.sfc"), "{found}");
-    assert!(!found.contains("Kept.sfc"), "{found}");
+    let report = crate::ingestion::discovery::discover_source(temp.path()).unwrap();
+    // A folder holding one game is listed as that folder, not by its file.
+    let mut found: Vec<_> = report.items.into_iter().map(|item| item.path).collect();
+    found.sort();
+    let mut expected = vec![own, temp.path().join("Game.sfc")];
+    expected.sort();
+    assert_eq!(found, expected);
 }

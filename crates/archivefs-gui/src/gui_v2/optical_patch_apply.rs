@@ -120,8 +120,8 @@ fn apply(reviewed: &Reviewed) -> Result<Applied, String> {
             Err(message) => {
                 return Err(if message.starts_with(NOTHING_CHANGED) {
                     format!(
-                        "The patched copy was built and verified but could not be published: \
-                         {error}. It is kept, unpublished, and listed under Patched copies. The \
+                        "The patched copy was built and verified but could not be put in the \
+                         library: {error}. EmuWiz keeps it, listed under Patched copies. The \
                          original is unchanged."
                     )
                 } else {
@@ -252,9 +252,9 @@ enum Action {
     Publish,
 }
 
-const UNDONE: &str = "Undone: the patched copy was moved back out of the library and kept \
-                      unpublished. Nothing was deleted and the original is unchanged.";
-const PUBLISHED: &str = "Published: the verified patched copy is in the library again.";
+const UNDONE: &str = "Undone: the patched copy is no longer in the library. EmuWiz keeps it, \
+                      so you can put it back. The original is unchanged.";
+const PUBLISHED: &str = "Done: the patched copy is in the library again.";
 const NOTHING_CHANGED: &str = "Nothing was changed.";
 
 fn run(action: Action, journal: &Path) -> Result<String, String> {
@@ -594,10 +594,10 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
                         }
                         Ok(TreePatchState::Staged) => {
                             ui.label(format!(
-                                "Not published. The verified copy is kept at {}.",
+                                "Not in your library. EmuWiz keeps this copy at {}.",
                                 record.staging.display()
                             ));
-                            Some((Action::Publish, "Publish this copy"))
+                            Some((Action::Publish, "Put this copy in the library"))
                         }
                         Err(why) => {
                             ui.colored_label(
