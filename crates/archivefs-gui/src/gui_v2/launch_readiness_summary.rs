@@ -286,6 +286,7 @@ pub(crate) fn play_once_choice(
 /// start the game: the plan is held for the player's choice, or the route
 /// Play would use is that emulator, stopped by its chosen copy. `None` when
 /// the game plays or nothing was chosen.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn held_choice(plan: &LaunchPlan) -> Option<HeldChoice> {
     held_choice_gated(plan, &|_| true)
