@@ -818,7 +818,9 @@ fn a_file_replaced_by_one_of_the_same_size_stops_the_move() {
     let key = kept.folder.file_name().unwrap().to_str().unwrap();
     assert!(earlier(&game.root, key).is_empty());
     let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
-    assert_eq!(aside.record.files.len(), 1);
+    // What is recorded now describes the file that was moved.
+    let new = sha256(b"other");
+    assert!(aside.record.files.iter().any(|file| file.sha256 == new));
 }
 
 #[test]
