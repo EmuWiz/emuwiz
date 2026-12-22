@@ -5,7 +5,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use archivefs_core::source_availability::SourceProber;
+use archivefs_core::source_availability::{MAX_LIST_NAMES, SourceProber};
 use eframe::egui;
 
 /// Where one disc's copies go and where its records are looked for.
@@ -92,6 +92,21 @@ impl Place {
         }
     }
 
+    /// `inside`, spelled the way the folder is on the drive: "saturn" and
+    /// "Saturn" are one folder on some drives, and two spellings would list
+    /// its games twice. Call on a worker.
+    fn on_drive(&self, prober: &SourceProber, root: PathBuf) -> PathBuf {
+        let folder = self.inside(root.clone());
+        let (Some(system), true) = (self.system, folder != root) else {
+            return folder;
+        };
+        prober
+            .list_bounded(&root, MAX_LIST_NAMES)
+            .answered()
+            .and_then(|listing| spelled(&listing.names, system).map(|name| root.join(name)))
+            .unwrap_or(folder)
+    }
+
     /// The folder new copies are made in. Nothing is read or created.
     pub(super) fn folder(&self) -> Result<PathBuf, String> {
         self.root().map(|root| self.inside(root))
@@ -108,7 +123,7 @@ impl Place {
                     .into(),
             );
         }
-        let folder = self.inside(root);
+        let folder = self.on_drive(&SourceProber::live(), root);
         std::fs::create_dir_all(&folder)
             .and_then(|()| std::fs::canonicalize(&folder))
             .and_then(|folder| {
@@ -141,16 +156,16 @@ impl Place {
     /// EmuWiz's own, those chosen before, the game folders, and beside the
     /// game. One whose drive doesn't answer is left out. Call on a worker.
     pub(super) fn searched(&self) -> Vec<PathBuf> {
+        let prober = SourceProber::live();
         let mut roots = vec![self.beside.clone()];
-        roots.extend(self.folder());
+        roots.extend(self.root().map(|root| self.on_drive(&prober, root)));
         if self.system.is_some() {
-            roots.extend(own_root().map(|root| self.inside(root)));
+            roots.extend(own_root().map(|root| self.on_drive(&prober, root)));
             roots.extend(remembered());
             for source in archivefs_core::load_source_folder_configs_default().unwrap_or_default() {
-                roots.push(self.inside(source.path));
+                roots.push(self.on_drive(&prober, source.path));
             }
         }
-        let prober = SourceProber::live();
         let mut found = Vec::new();
         for folder in roots.iter().filter_map(|root| real(&prober, root)) {
             if !found.contains(&folder) {
@@ -176,6 +191,31 @@ impl Place {
     }
 }
 
+/// The name among `names` that is `system`: exactly, or else in other case.
+pub(super) fn spelled(names: &[std::ffi::OsString], system: &str) -> Option<std::ffi::OsString> {
+    names
+        .iter()
+        .find(|name| *name == system)
+        .or_else(|| {
+            names
+                .iter()
+                .filter(|name| name.eq_ignore_ascii_case(system))
+                .min()
+        })
+        .cloned()
+}
+
+/// Whether the library has an entry in `folder` that is not marked missing.
+fn is_listed(database: &Path, folder: &Path) -> bool {
+    archivefs_core::Database::open_read_only(database)
+        .and_then(|database| database.load_archives())
+        .is_ok_and(|rows| {
+            rows.iter().any(|row| {
+                row.last_verified_missing_at.is_none() && row.absolute_path.starts_with(folder)
+            })
+        })
+}
+
 /// What the library shows after a copy appeared or went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LibraryUpdate {
@@ -186,7 +226,11 @@ pub(super) enum LibraryUpdate {
     /// This folder holds one of the game folders, so it was not added.
     NotAdded(PathBuf),
     /// The copy is in this game folder, which is switched off.
-    SwitchedOff(PathBuf),
+    SwitchedOff {
+        folder: PathBuf,
+        /// The library has it from when the folder was switched on.
+        listed: bool,
+    },
 }
 
 /// How a folder for copies relates to the game folders.
@@ -295,7 +339,10 @@ pub(super) fn update_library_at(
                 Err(_) => LibraryUpdate::Later,
             }
         }
-        Relation::SwitchedOff(folder) => LibraryUpdate::SwitchedOff(folder),
+        Relation::SwitchedOff(folder) => LibraryUpdate::SwitchedOff {
+            folder,
+            listed: is_listed(database, destination),
+        },
         Relation::Around(folder) => LibraryUpdate::NotAdded(folder),
         // Undo never adds a game folder: there is no copy to list.
         Relation::New(folder) if !destination.is_dir() => LibraryUpdate::NotAdded(folder),

@@ -385,9 +385,16 @@ fn library_note(action: Action, update: Option<&LibraryUpdate>) -> Option<String
             Some("The library lists it after your next Search for Games.".into())
         }
         // Never listed, so nothing is left behind.
-        (LibraryUpdate::NotAdded(_) | LibraryUpdate::SwitchedOff(_), Action::Undo) => None,
+        (LibraryUpdate::NotAdded(_), Action::Undo)
+        | (LibraryUpdate::SwitchedOff { listed: false, .. }, Action::Undo) => None,
+        (LibraryUpdate::SwitchedOff { folder, .. }, Action::Undo) => Some(format!(
+            "The library still lists it until the game folder {} is switched on and searched \
+             again.",
+            folder.display()
+        )),
         (LibraryUpdate::NotAdded(folder), Action::Publish) => Some(not_added(folder)),
-        (LibraryUpdate::SwitchedOff(folder), Action::Publish) => Some(switched_off(folder)),
+        (LibraryUpdate::SwitchedOff { listed: true, .. }, Action::Publish) => None,
+        (LibraryUpdate::SwitchedOff { folder, .. }, Action::Publish) => Some(switched_off(folder)),
     }
 }
 

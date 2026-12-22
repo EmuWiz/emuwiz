@@ -943,13 +943,22 @@ fn a_folder_in_a_switched_off_game_folder_is_not_added() {
     assert_eq!(before.len(), 1);
     archivefs_core::set_source_folder_enabled_at(&config, &database, &games, false).unwrap();
 
+    let inner = put_copy(&f, &games.join("Other"));
     let exact = put_copy(&f, &games);
-    for copy in [&copy, &exact] {
-        let update = place::update_library_at(&config, &database, copy);
-        assert_eq!(update, LibraryUpdate::SwitchedOff(games.clone()));
+    for new in [&inner, &exact] {
+        let update = place::update_library_at(&config, &database, new);
+        let folder = games.clone();
+        let listed = false;
+        assert_eq!(update, LibraryUpdate::SwitchedOff { folder, listed });
         let said = library_note(Action::Publish, Some(&update)).unwrap();
-        assert!(said.contains("switched on"), "{said}");
+        assert!(said.contains("once the game folder"), "{said}");
+        assert_eq!(library_note(Action::Undo, Some(&update)), None);
     }
+    // Listed before the folder was switched off: Undo says it still is.
+    fs::rename(&copy, root.join("kept")).unwrap();
+    let update = place::update_library_at(&config, &database, &copy);
+    let said = library_note(Action::Undo, Some(&update)).unwrap();
+    assert!(said.contains("still lists it"), "{said}");
     assert_eq!(game_folders(&config), [games]);
     assert_eq!(listed(&database), before, "one row per game");
 }
@@ -981,6 +990,29 @@ fn only_a_folder_new_to_the_library_is_added() {
             .unwrap()
             .contains("twice")
     );
+}
+
+/// A drive that ignores case has one "saturn" folder: its own spelling is used.
+#[test]
+fn an_existing_folder_keeps_its_spelling() {
+    let names = |list: &[&str]| list.iter().map(|name| name.into()).collect::<Vec<_>>();
+    let pick = |list: &[&str]| place::spelled(&names(list), "Saturn");
+    assert_eq!(pick(&["Games", "saturn"]), Some("saturn".into()));
+    assert_eq!(pick(&["SATURN", "Saturn"]), Some("Saturn".into()));
+    assert_eq!(pick(&["Saturn 2", "PS1"]), None);
+
+    let _data = archivefs_core::test_environment::isolate_test_data();
+    let f = saturn();
+    let chosen = fs::canonicalize(f.temp.path()).unwrap().join("drive");
+    fs::create_dir_all(chosen.join("saturn")).unwrap();
+    let place = Place {
+        system: Some("Saturn"),
+        chosen: Some(chosen.clone()),
+        ..beside(&f.home(), &f.folder)
+    };
+    assert_eq!(place.prepare().unwrap(), chosen.join("saturn"));
+    assert!(!chosen.join("Saturn").exists());
+    assert!(place.searched().contains(&chosen.join("saturn")));
 }
 
 /// Undo of a copy the library never listed adds no game folder.

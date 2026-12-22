@@ -20,6 +20,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A whole CD set: a 700 MiB disc with room for multi-file and oversized sets.
 /// The tree is hashed and copied in bounded memory.
@@ -60,7 +61,21 @@ pub fn review_saturn_patch(
     destination: &Path,
     binding: &SaturnPatchBinding,
 ) -> io::Result<SaturnPatchPlan> {
-    review(patch, destination, binding, None)
+    review(patch, destination, binding, None, &AtomicBool::new(false))
+}
+/// As `review_saturn_patch` or, with `unpacked`, `review_saturn_zip_patch`.
+/// `cancel` is asked before the patch is tried in memory, the slow part.
+pub fn review_saturn_patch_unless(
+    cancel: &AtomicBool,
+    patch: &Path,
+    destination: &Path,
+    binding: &SaturnPatchBinding,
+    unpacked: Option<&UnpackedSaturnZip>,
+) -> io::Result<SaturnPatchPlan> {
+    match unpacked {
+        Some(unpacked) => review_zip(patch, destination, binding, unpacked, cancel),
+        None => review(patch, destination, binding, None, cancel),
+    }
 }
 /// As `review_saturn_patch`, for a disc unpacked from a ZIP. The receipt binds
 /// the ZIP itself, not the private working folder, so Undo and publishing
@@ -72,10 +87,25 @@ pub fn review_saturn_zip_patch(
     binding: &SaturnPatchBinding,
     unpacked: &UnpackedSaturnZip,
 ) -> io::Result<SaturnPatchPlan> {
+    review_zip(
+        patch,
+        destination,
+        binding,
+        unpacked,
+        &AtomicBool::new(false),
+    )
+}
+fn review_zip(
+    patch: &Path,
+    destination: &Path,
+    binding: &SaturnPatchBinding,
+    unpacked: &UnpackedSaturnZip,
+    cancel: &AtomicBool,
+) -> io::Result<SaturnPatchPlan> {
     if binding.manifest.source_descriptor != unpacked.cue() {
         return Err(refuse("reviewed disc is not the one unpacked from the ZIP"));
     }
-    let plan = review(patch, destination, binding, Some(unpacked.zip()))?;
+    let plan = review(patch, destination, binding, Some(unpacked.zip()), cancel)?;
     // The ZIP bound above is still the one the working folder came from.
     unpacked.require_unchanged()?;
     Ok(plan)
@@ -85,6 +115,7 @@ fn review(
     destination: &Path,
     binding: &SaturnPatchBinding,
     zip: Option<&Path>,
+    cancel: &AtomicBool,
 ) -> io::Result<SaturnPatchPlan> {
     if binding.disc_ordinal == 0 || binding.disc_ordinal != binding.patch_disc_ordinal {
         return Err(refuse("wrong reviewed disc ordinal"));
@@ -221,13 +252,20 @@ fn review(
         MAX_COMPONENT_BYTES,
     )
     .map_err(refuse)?;
-    // Told here, before anything is copied: a refusal later would leave a
+    // Tried here, before anything is copied: a refusal later would leave a
     // whole disc copy behind. The disc and the patch are checked to be these
-    // same ones again before the copy is patched. A patch that cannot be
-    // applied is refused there, as before.
-    if prepare_standalone_patch_output_within(&patch_plan, MAX_COMPONENT_BYTES)
-        .is_ok_and(|output| Content::bytes(&output.bytes) == *content)
-    {
+    // same ones again before the copy is patched.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(refuse("the check was cancelled"));
+    }
+    let output =
+        prepare_standalone_patch_output_within(&patch_plan, MAX_COMPONENT_BYTES).map_err(refuse)?;
+    if output.bytes.len() as u64 != content.size {
+        return Err(refuse("patched component length changes optical layout"));
+    }
+    let unchanged = Content::bytes(&output.bytes) == *content;
+    drop(output);
+    if unchanged {
         return Err(refuse(
             "This patch changes nothing; the disc may already be patched",
         ));

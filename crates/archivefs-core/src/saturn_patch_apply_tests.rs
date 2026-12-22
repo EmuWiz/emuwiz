@@ -211,6 +211,35 @@ fn a_patch_that_changes_nothing_makes_no_copy() {
     assert!(!destination.exists());
     assert!(nothing_staged_beside(&destination));
 }
+/// A patch whose result does not match its own checksum is refused at the
+/// check, not after a whole disc was copied; and a cancelled check stops
+/// before the patch is tried.
+#[test]
+fn a_patch_that_cannot_be_applied_is_refused_before_any_copy() {
+    let (temp, initial, destination) = fixture();
+    let source = fs::read(initial.source.join("data.bin")).unwrap();
+    let good = patch_bytes("bps", &source, 30000, 0x33);
+    let path = temp.path().join("patch.bps");
+    let check = |bytes: &[u8], cancel: bool| {
+        fs::write(&path, bytes).unwrap();
+        let cancel = AtomicBool::new(cancel);
+        let binding = binding(&initial.manifest, &path);
+        review_saturn_patch_unless(&cancel, &path, &destination, &binding, None)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(check(&good, false), Ok(()));
+    assert!(check(&good, true).unwrap_err().contains("cancelled"));
+
+    let mut wrong = good;
+    let end = wrong.len();
+    wrong[end - 8] ^= 0xff;
+    let whole = crc32(&wrong[..end - 4]).to_le_bytes();
+    wrong[end - 4..].copy_from_slice(&whole);
+    assert!(check(&wrong, false).is_err());
+    assert!(!destination.exists());
+    assert!(nothing_staged_beside(&destination));
+}
 #[test]
 fn shared_recovery_collision_undo_republish_and_corruption() {
     let (_temp, plan, destination) = fixture();
@@ -346,10 +375,10 @@ fn explicit_ips_truncation_remains_canonical_and_cannot_publish() {
         &plan.patch,
         &destination,
         &binding(&plan.manifest, &plan.patch),
-    )
-    .unwrap();
-    assert!(review.prepare().is_err());
+    );
+    assert!(review.is_err(), "refused before anything is copied");
     assert!(!destination.exists());
+    assert!(nothing_staged_beside(&destination));
 }
 #[test]
 fn unsupported_ssp_chd_xdelta_malformed_and_image_refused() {

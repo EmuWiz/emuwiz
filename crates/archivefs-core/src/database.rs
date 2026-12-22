@@ -87,6 +87,9 @@ pub use unfinished_backups::remove_unfinished_library_backups;
 mod library_platforms;
 pub mod library_titles;
 mod new_folder;
+#[cfg(test)]
+#[path = "database/new_folder_tests.rs"]
+mod new_folder_tests;
 mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]

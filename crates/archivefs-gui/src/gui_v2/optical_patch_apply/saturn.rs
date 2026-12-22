@@ -8,9 +8,7 @@ use std::sync::{Arc, Mutex};
 use archivefs_core::saturn_disc_manifest::{
     SaturnDiscManifest, SaturnTrackType, inspect_saturn_disc,
 };
-use archivefs_core::saturn_patch_apply::{
-    SaturnPatchBinding, review_saturn_patch, review_saturn_zip_patch,
-};
+use archivefs_core::saturn_patch_apply::{SaturnPatchBinding, review_saturn_patch_unless};
 use archivefs_core::saturn_patch_readiness::SaturnPatchTarget;
 use archivefs_core::saturn_zip_disc::UnpackedSaturnZip;
 use archivefs_core::standalone_patch::{StandalonePatchFormat, inspect_standalone_patch};
@@ -177,11 +175,8 @@ pub(super) fn review(
         patch_disc_ordinal: declared_disc,
         manifest: manifest.clone(),
     };
-    let plan = match &unpacked {
-        Some(zip) => review_saturn_zip_patch(patch, &destination, &binding, zip),
-        None => review_saturn_patch(patch, &destination, &binding),
-    }
-    .map_err(|error| format!("This patch cannot be applied to this disc: {error}"))?;
+    let plan = review_saturn_patch_unless(cancel, patch, &destination, &binding, unpacked.as_ref())
+        .map_err(|error| format!("This patch cannot be applied to this disc: {error}"))?;
     let copy_mib = plan.max_total_bytes() >> 20;
     let mut lines = vec![
         format!(
