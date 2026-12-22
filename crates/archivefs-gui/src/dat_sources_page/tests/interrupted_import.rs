@@ -148,6 +148,7 @@ fn registered_only(page: &mut DatSourcesPageState, pack: DetectedPack) {
     start(page, &pack);
     assert_eq!(page.tosec_action_error, None);
     assert!(page.tosec_managed_staged.is_some(), "still not prepared");
+    assert!(!page.is_busy(), "the finished download is read again");
     assert!(page.view().unfinished_imports.is_empty());
 
     for copy in copies() {
