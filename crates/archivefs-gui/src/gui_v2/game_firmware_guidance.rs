@@ -39,6 +39,9 @@ pub(super) struct Request {
 struct Observed {
     readiness: GameFirmwareReadiness,
     checked_at: Instant,
+    /// Whether the copy Play starts is the saved choice, from the same
+    /// worker as the check (never per frame).
+    shown: Option<super::game_detail_facts::ShownCopy>,
 }
 struct Job {
     key: String,
@@ -54,6 +57,9 @@ pub(super) struct State {
     /// When this panel was last drawn: a gap means the player left the page
     /// and has come back, so the answer is refreshed (and kept meanwhile).
     last_shown: Option<Instant>,
+    pub(super) shown: Option<super::game_detail_facts::ShownCopy>,
+    /// The game `shown` was drawn for.
+    shown_game: Option<i64>,
 }
 impl State {
     fn select(&mut self, key: String) {
@@ -62,6 +68,7 @@ impl State {
             self.result = None;
             self.completed = None;
             self.error = None;
+            self.shown = None;
         }
     }
     fn poll(&mut self) {
@@ -75,6 +82,7 @@ impl State {
         match result {
             Ok(r) => {
                 self.completed = Some(r.checked_at);
+                self.shown = r.shown;
                 self.result = Some(r.readiness);
                 self.error = None;
             }
@@ -98,9 +106,11 @@ impl State {
             receiver: rx,
         });
         crate::gui_v2::backend::spawn_worker(move || {
+            let candidate = request.candidate.clone();
             let result = inspection::inspect(request).map(|readiness| Observed {
                 readiness,
                 checked_at: Instant::now(),
+                shown: shown_copy(&candidate),
             });
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -281,6 +291,26 @@ impl NativeWorkflows {
         path: &Path,
         input: &launch_readiness_page::LaunchReadinessInput,
     ) {
+        self.firmware_guidance.shown_game = Some(game_id);
+        self.show_game_firmware_guidance_inner(ui, game_id, path, input);
+    }
+    /// Whether the copy Play starts for `game_id` is the player's saved
+    /// choice, from the BIOS panel's worker (the Emulator row's words).
+    pub(in crate::gui_v2) fn shown_copy_for(
+        &self,
+        game_id: i64,
+    ) -> Option<super::game_detail_facts::ShownCopy> {
+        self.firmware_guidance
+            .shown
+            .filter(|_| self.firmware_guidance.shown_game == Some(game_id))
+    }
+    fn show_game_firmware_guidance_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        game_id: i64,
+        path: &Path,
+        input: &launch_readiness_page::LaunchReadinessInput,
+    ) {
         let launch_readiness_page::LaunchReadinessInput::Plan {
             plan,
             pcsx2,
@@ -358,6 +388,17 @@ impl NativeWorkflows {
             self.app.emulator_readiness.bios_projection_page.inventory(),
         );
     }
+}
+/// Whether the copy Play starts for `candidate` is the player's saved choice
+/// for that emulator. Blocking file work: worker only.
+fn shown_copy(candidate: &LaunchCandidate) -> Option<super::game_detail_facts::ShownCopy> {
+    let LaunchTarget::Standalone { profile_id, .. } = &candidate.target else {
+        return None;
+    };
+    let id = crate::emulator_setup::chosen_copy::choice_id_for("", profile_id)?;
+    let saved = archivefs_core::emulator_install_choice::get(id)?;
+    let play = archivefs_core::launch::play_installation::installation_for_play(candidate);
+    super::game_detail_facts::compare_with_saved(&saved, &play)
 }
 fn inventory_note(
     inventory: Option<&archivefs_core::bios_projection::BiosMasterInventory>,

@@ -143,6 +143,7 @@ fn changed_selected_profile_discards_an_inflight_result() {
     tx.send(Ok(Observed {
         readiness: result,
         checked_at: Instant::now(),
+        shown: None,
     }))
     .unwrap();
     let mut s = State {
@@ -292,6 +293,7 @@ fn delayed_ready_report_keeps_worker_observation_time_and_is_expired() {
     tx.send(Ok(Observed {
         readiness,
         checked_at: Instant::now() - Duration::from_secs(60),
+        shown: None,
     }))
     .unwrap();
     let mut s = State {

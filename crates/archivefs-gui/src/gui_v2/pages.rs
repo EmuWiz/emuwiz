@@ -3284,9 +3284,13 @@ impl App {
                     .game_detail_facts
                     .discs_for(id, &self.library)
                     .map(|found| found.guidance.headline.as_str()),
-                // Not compared yet: the row names the copy and says nothing
-                // about who chose it.
-                shown_copy: None,
+                // From the BIOS panel's worker; absent until it has answered,
+                // and then the row names the copy and says nothing about
+                // who chose it.
+                shown_copy: self
+                    .native_workflows
+                    .as_ref()
+                    .and_then(|workflows| workflows.shown_copy_for(id)),
             },
         );
         super::game_detail_facts::show(ui, game, &rows);
