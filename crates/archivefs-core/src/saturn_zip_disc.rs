@@ -27,7 +27,7 @@ pub struct UnpackedSaturnZip {
 impl UnpackedSaturnZip {
     /// Unpacks `zip` into a new working folder inside `work_parent`. It must hold exactly
     /// one CUE sheet. Every member is checked against the ZIP's own size and CRC-32 while it is written.
-    pub fn unpack(zip: &Path, work_parent: &Path) -> io::Result<Self> {
+    pub fn unpack(zip: &Path, work_parent: &Path, cancel: &AtomicBool) -> io::Result<Self> {
         let parent = zip
             .parent()
             .ok_or_else(|| refuse("the ZIP has no folder"))?;
@@ -47,8 +47,7 @@ impl UnpackedSaturnZip {
             max_compression_ratio: 1100,
             ..ArchiveLimits::default()
         };
-        let cancel = AtomicBool::new(false);
-        let listed = preflight_zip(&mut File::open(zip)?, content.size, &limits, &cancel)
+        let listed = preflight_zip(&mut File::open(zip)?, content.size, &limits, cancel)
             .map_err(|error| explain(ZipExtractError::Preflight(error)))?;
         let unpacked = listed.entries.iter().fold(0u64, |total, entry| {
             total.saturating_add(entry.logical_size)
@@ -60,7 +59,7 @@ impl UnpackedSaturnZip {
             zip,
             &TrustedRoots::from_paths([parent.to_owned()]),
             &limits,
-            &cancel,
+            cancel,
             work.path(),
         )
         .map_err(explain)?;
@@ -133,6 +132,8 @@ mod tests {
     use super::*;
     use std::io::{Read, Seek, Write};
 
+    static GO: AtomicBool = AtomicBool::new(false);
+
     fn zip(path: &Path, members: &[(&str, &[u8])]) {
         let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
         for (name, bytes) in members {
@@ -150,7 +151,7 @@ mod tests {
         let path = temp.path().join("Game.zip");
         zip(&path, &[("game.cue", b"cue"), ("game.bin", b"data")]);
         let before = fs::read(&path).unwrap();
-        let unpacked = UnpackedSaturnZip::unpack(&path, temp.path()).unwrap();
+        let unpacked = UnpackedSaturnZip::unpack(&path, temp.path(), &GO).unwrap();
         let work = unpacked.work_folder().to_owned();
         assert_eq!(work.parent(), Some(temp.path()));
         assert_eq!(fs::read(unpacked.cue()).unwrap(), b"cue");
@@ -166,16 +167,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("Game.zip");
         zip(&path, &[("a.cue", b"1"), ("b.cue", b"2")]);
-        assert!(UnpackedSaturnZip::unpack(&path, temp.path()).is_err());
+        assert!(UnpackedSaturnZip::unpack(&path, temp.path(), &GO).is_err());
         zip(&path, &[("game.bin", b"data")]);
-        assert!(UnpackedSaturnZip::unpack(&path, temp.path()).is_err());
+        assert!(UnpackedSaturnZip::unpack(&path, temp.path(), &GO).is_err());
         zip(&path, &[("game.cue", b"cue"), ("game.bin", &[7; 4096])]);
         let whole = fs::read(&path).unwrap();
         fs::write(&path, &whole[..whole.len() / 2]).unwrap();
-        let cut = UnpackedSaturnZip::unpack(&path, temp.path()).unwrap_err();
+        let cut = UnpackedSaturnZip::unpack(&path, temp.path(), &GO).unwrap_err();
         assert_eq!(cut.to_string(), "This ZIP is damaged or incomplete");
         zip(&path, &[("../game.cue", b"cue")]);
-        let escape = UnpackedSaturnZip::unpack(&path, temp.path()).unwrap_err();
+        let escape = UnpackedSaturnZip::unpack(&path, temp.path(), &GO).unwrap_err();
         assert!(escape.to_string().contains("not safe"), "{escape}");
         assert!(!temp.path().parent().unwrap().join("game.cue").exists());
         // It promises 100 bytes and unpacks 4096: stopped at what it promised.
@@ -190,7 +191,7 @@ mod tests {
             lying[at..at + 4].copy_from_slice(&100u32.to_le_bytes());
         }
         fs::write(&path, lying).unwrap();
-        let lie = UnpackedSaturnZip::unpack(&path, temp.path()).unwrap_err();
+        let lie = UnpackedSaturnZip::unpack(&path, temp.path(), &GO).unwrap_err();
         assert!(lie.to_string().contains("member size"), "{lie}");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
@@ -215,7 +216,12 @@ mod tests {
     #[test]
     fn a_zip_that_cannot_be_read_is_not_called_damaged() {
         let temp = tempfile::tempdir().unwrap();
-        let gone = UnpackedSaturnZip::unpack(&temp.path().join("Gone.zip"), temp.path());
+        // Cancel stops the unpacking and leaves nothing behind.
+        let path = temp.path().join("Game.zip");
+        zip(&path, &[("game.cue", b"cue")]);
+        assert!(UnpackedSaturnZip::unpack(&path, temp.path(), &AtomicBool::new(true)).is_err());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        let gone = UnpackedSaturnZip::unpack(&temp.path().join("Gone.zip"), temp.path(), &GO);
         assert_eq!(gone.unwrap_err().to_string(), UNREADABLE);
         // Gone after it was first read.
         let late = explain(

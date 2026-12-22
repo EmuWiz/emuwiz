@@ -10,6 +10,7 @@
 //! and Undo moves that folder back out of the library without deleting it.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use archivefs_core::patch_output_recovery::tree::{self, PreparedTreePatch, TreePatchState};
@@ -319,6 +320,8 @@ struct Workflow {
     /// Moves on every input change. A review that started under an older
     /// value describes inputs the person has since changed.
     generation: u64,
+    /// Set while a check runs: Cancel gives it up without waiting for it.
+    checking: Option<Arc<AtomicBool>>,
 }
 type Shared = Arc<Mutex<Workflow>>;
 
@@ -354,7 +357,12 @@ impl Workflow {
     /// does one that is still being worked out.
     fn clear_review(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.reviewed = None;
+        if let Some(reviewed) = self.reviewed.take()
+            && reviewed.work.is_some()
+        {
+            // Removing an unpacked disc is file work: never on the window.
+            crate::gui_v2::backend::spawn_worker(move || drop(reviewed));
+        }
         self.confirmed = false;
         self.applied = None;
         self.error = None;
@@ -368,6 +376,16 @@ impl Workflow {
         self.clear_review();
         self.busy = true;
         Some(self.generation)
+    }
+
+    /// Gives up a running check. Its worker may still wait for a drive that
+    /// does not answer; whatever it brings back is dropped.
+    fn cancel_check(&mut self) {
+        if let Some(cancel) = self.checking.take() {
+            cancel.store(true, Ordering::Relaxed);
+            self.clear_review();
+            self.busy = false;
+        }
     }
 
     /// A review worker finished. Its result is kept only if no input changed
@@ -413,18 +431,49 @@ fn shared_for(ui: &egui::Ui, kind: &str, source: &Path) -> Shared {
     })
 }
 
+/// Asks the shared bounded reader whether every file's drive answers, so a
+/// check does not start reading from one that hangs. Call on a worker.
+fn require_answering(files: &[PathBuf]) -> Result<(), String> {
+    let prober = archivefs_core::source_availability::SourceProber::live();
+    for file in files {
+        if !prober.probe(file).availability.playable() {
+            return Err(format!(
+                "{} could not be read. Check that its drive is connected, then try again. \
+                 Nothing was changed.",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn start_review(
     shared: &Shared,
     ctx: &egui::Context,
-    work: impl FnOnce() -> Result<Reviewed, String> + Send + 'static,
+    files: Vec<PathBuf>,
+    work: impl FnOnce(&AtomicBool) -> Result<Reviewed, String> + Send + 'static,
 ) {
-    let Some(generation) = shared.lock().unwrap().begin_review() else {
-        return;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let generation = {
+        let mut state = shared.lock().unwrap();
+        let Some(generation) = state.begin_review() else {
+            return;
+        };
+        state.checking = Some(cancel.clone());
+        generation
     };
     let (shared, ctx) = (shared.clone(), ctx.clone());
     crate::gui_v2::backend::spawn_worker(move || {
-        let result = work();
-        shared.lock().unwrap().finish_review(generation, result);
+        let result = require_answering(&files).and_then(|()| work(&cancel));
+        {
+            let mut state = shared.lock().unwrap();
+            // Cancelled: another check may be running by now.
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            state.checking = None;
+            state.finish_review(generation, result);
+        }
         ctx.request_repaint();
     });
 }
@@ -462,6 +511,9 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Plac
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Working… large discs take a while to copy and verify.");
+                if state.checking.is_some() && ui.button("Cancel").clicked() {
+                    state.cancel_check();
+                }
             });
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));

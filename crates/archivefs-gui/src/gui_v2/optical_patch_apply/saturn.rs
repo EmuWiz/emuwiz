@@ -2,6 +2,7 @@
 //! CUE set (`archivefs_core::saturn_patch_apply`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use archivefs_core::saturn_disc_manifest::{
@@ -109,10 +110,11 @@ pub(super) fn review(
     patch: &Path,
     declared_disc: Option<u32>,
     home: &Path,
+    cancel: &AtomicBool,
 ) -> Result<Reviewed, String> {
     let unpacked = if is_zip(source) {
         Some(
-            UnpackedSaturnZip::unpack(source, home)
+            UnpackedSaturnZip::unpack(source, home, cancel)
                 .map_err(|error| format!("{error}. Nothing was changed."))?,
         )
     } else {
@@ -323,8 +325,9 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
         .clicked()
     {
         let (cue, patch, place) = (cue.to_owned(), PathBuf::from(patch), place.clone());
-        start_review(&shared, ui.ctx(), move || {
-            review(&cue, &patch, disc, &place.prepare()?)
+        let files = vec![cue.clone(), patch.clone()];
+        start_review(&shared, ui.ctx(), files, move |cancel| {
+            review(&cue, &patch, disc, &place.prepare()?, cancel)
         });
     }
     show_workflow(
