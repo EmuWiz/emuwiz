@@ -90,7 +90,6 @@ pub mod emulator_channel_prefs;
 pub mod emulator_coverage;
 pub mod emulator_download;
 pub mod emulator_install_choice;
-pub mod installation_keep;
 pub mod emulator_inventory;
 /// Provider-neutral, read-only emulator installation lifecycle projection.
 pub mod emulator_lifecycle;
@@ -127,6 +126,7 @@ pub mod homebrew_library;
 pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
+pub mod installation_keep;
 pub mod research_launch;
 pub mod research_launch_mame;
 pub mod retroarch_game_options;
