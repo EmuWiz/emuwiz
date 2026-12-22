@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::model::{DatEcosystem, DatGameEntry};
+use super::model::DatGameEntry;
 
 /// Words for a part of a game, when a number or letter follows them.
 const PARTS: [&str; 14] = [
@@ -87,14 +87,13 @@ const DISC_PIECES: [&str; 7] = ["sub", "mdf", "wav", "ape", "flac", "ogg", "mp3"
 const LARGEST_CARTRIDGE: u64 = 32 << 20;
 
 /// Marks every entry of one catalogue that cannot stand for a whole game.
-pub(crate) fn mark(games: &mut [DatGameEntry], ecosystem: DatEcosystem) {
-    // The chips of an arcade machine are no tracks of a disc.
-    let discs = !matches!(ecosystem, DatEcosystem::MAMEArcade | DatEcosystem::FBNeo);
+pub(crate) fn mark(games: &mut [DatGameEntry]) {
     let whole = whole_by_name(games);
     for (game, whole) in games.iter_mut().zip(whole) {
-        // Only X68000 lists have DIM images, all named the TOSEC way.
+        // DIM images are X68000 or Atari ST disks, and the lists that have them
+        // use TOSEC's names; one with another name is not taken for whole.
         let dim = matches!(&game.roms[..], [rom] if rom.name.to_lowercase().ends_with(".dim"));
-        game.unsupported_structure |= is_part(game, discs) || (dim && !whole);
+        game.unsupported_structure |= is_part(game) || (dim && !whole);
     }
     // Parts that only show next to each other: `[city data 1]`, `[city data 2]`.
     let mut names: HashMap<String, HashSet<String>> = HashMap::new();
@@ -199,7 +198,7 @@ fn is_harmless(mut rest: &str) -> bool {
 }
 
 /// Whether the entry is, or may be, only a part of a game.
-fn is_part(game: &DatGameEntry, discs: bool) -> bool {
+fn is_part(game: &DatGameEntry) -> bool {
     let kind = |name: &str| {
         name.rsplit_once('.')
             .map(|(_, kind)| kind.to_ascii_lowercase())
@@ -218,7 +217,7 @@ fn is_part(game: &DatGameEntry, discs: bool) -> bool {
         DISC_PIECES.contains(&kind.as_str())
             || (matches!(kind.as_str(), "bin" | "img" | "raw") && rom.size_bytes.is_none_or(raw))
     };
-    if (discs && game.roms.iter().any(track)) || names_a_part(&game.name) {
+    if game.roms.iter().any(track) || names_a_part(&game.name) {
         return true;
     }
     match &game.roms[..] {

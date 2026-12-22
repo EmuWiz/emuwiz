@@ -2042,7 +2042,7 @@ struct LoadedCombinedCatalogue {
     /// evidence path.  This is only a performance gate; every positive match
     /// is still cryptographically checked by `merge_combined_evidence`.
     may_match_lha_slave: bool,
-    /// `(game, file)` of entries that cannot stand for a whole game.
+    /// `(game, file)` where that one file is not, or may not be, the whole game.
     not_whole: std::collections::HashSet<(String, String)>,
 }
 
@@ -2106,7 +2106,12 @@ fn load_combined_catalogue(
     let not_whole = parsed
         .games
         .iter()
-        .filter(|game| game.unsupported_structure)
+        .filter(|game| {
+            game.unsupported_structure
+                || game.roms.len() > 1
+                || !game.disks.is_empty()
+                || !game.parts.is_empty()
+        })
         .flat_map(|game| {
             let files = game.roms.iter();
             files.map(|rom| (game.name.clone(), rom.name.clone()))

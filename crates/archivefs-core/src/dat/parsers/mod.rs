@@ -221,7 +221,7 @@ fn parse_with_sink(
     }
     if outcome.dat.source.format == DatFormat::ClrMamePro {
         // An entry read completely can still list only one part of a game.
-        super::entry_parts::mark(&mut outcome.dat.games, outcome.dat.source.ecosystem);
+        super::entry_parts::mark(&mut outcome.dat.games);
     }
     Ok(outcome)
 }

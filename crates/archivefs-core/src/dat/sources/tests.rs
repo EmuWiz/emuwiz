@@ -3881,6 +3881,17 @@ fn combined_audit_proposes_no_name_for_one_part_of_a_game() {
     let (name, why) = proposed(vec![combined_source("part", part.clone())]);
     assert_eq!(name, None);
     assert!(why[0].contains("whole game"), "{why:?}");
+    // Nor for one file of an entry that lists two.
+    let two = write(
+        dir.path(),
+        "two.dat",
+        &format!(
+            r#"<datafile><header><name>Test</name></header><game name="Game (World)"><rom name="Game (Track 01).bin" size="5" sha1="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/><rom name="Game (Track 02).bin" size="4" sha1="{sha1}"/></game></datafile>"#
+        ),
+    );
+    let (name, why) = proposed(vec![combined_source("two", two)]);
+    assert_eq!(name, None);
+    assert!(why[0].contains("whole game"), "{why:?}");
     let both = vec![combined_source("part", part), combined_source("xml", xml)];
     let (name, _) = proposed(both);
     assert_eq!(name.as_deref(), Some("Game (Disk 1 of 2).zip"));

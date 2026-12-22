@@ -407,7 +407,7 @@ impl DownloadedDisks {
     /// other only when its name leaves no doubt that it is the whole game.
     fn of(games: &[super::model::DatGameEntry]) -> Self {
         let mut marked = games.to_vec();
-        super::entry_parts::mark(&mut marked, DatEcosystem::Tosec);
+        super::entry_parts::mark(&mut marked);
         let whole = super::entry_parts::whole_by_name(games);
         let counted = |name: &str| {
             let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
