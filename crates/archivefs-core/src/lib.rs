@@ -194,6 +194,7 @@ pub mod save_migration_planner;
 pub mod save_migration_readiness;
 /// Local immutable emulator-save snapshots and conservative restore previews.
 pub mod save_snapshots;
+pub mod save_storage_guard;
 pub mod self_update;
 /// What Mr Wizzy suggests next from the person's own library state.
 pub mod situation;
@@ -217,6 +218,8 @@ pub mod uef_tape;
 pub mod verified_game_fixture;
 pub mod vmu_live;
 pub mod whdload_options;
+/// Mr Wizzy's "Which emulator?" wording.
+pub mod wizzy_emulator;
 /// Mr Wizzy's "Where are my saves?" wording.
 pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
@@ -872,6 +875,7 @@ pub mod retroarch_playlist_relink;
 pub mod rom_folder_media;
 /// Bounded import of user-supplied local ROM-hack metadata.
 pub mod rom_hack_catalogue;
+pub mod unsystemed_folders;
 
 /// Shared, fail-closed activation planning for enabled mod stacks and previews.
 pub mod mod_activation;
@@ -3786,6 +3790,16 @@ pub fn list_source_folder_views_at(
     config_path: &Path,
     database_path: &Path,
 ) -> Result<Vec<SourceFolderView>> {
+    // A profile that has neither a settings file nor a library has not been
+    // set up yet: no sources, not a failure. A missing file beside an
+    // existing (or possibly lost) library keeps the real error.
+    if matches!(
+        fs::symlink_metadata(config_path),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    ) && library_absence(database_path) == LibraryAbsence::NeverCreated
+    {
+        return Ok(Vec::new());
+    }
     let sources = load_source_folder_configs_from(config_path)?;
     let database = Database::open_read_only(database_path)?;
     let records = database.list_source_folders()?;

@@ -396,6 +396,32 @@ fn a_chosen_xemu_kvm_is_play_s_program_with_its_own_drive_and_eeprom() {
     );
 }
 
+/// Without a game, the xemu Play starts is Play's own pick from the roots
+/// and remembered profile the caller builds as Play does: the program chosen
+/// in Setup is the one copy, with its own drive; a remembered copy that can
+/// no longer start is refused in Play's words, never replaced by another.
+#[test]
+fn a_panel_without_a_game_gets_play_s_own_xemu_pick() {
+    let _guard = test_guard();
+    let mut xbox = xbox();
+    set_in_memory_for_test("xemu", None);
+    // As the GUI's xemu_launch_roots builds them for a chosen program.
+    xbox.roots.explicit_executables = vec![xbox.kvm.clone()];
+    let facts = exact(super::xemu_play_uses(&xbox.roots, None));
+    assert_eq!(facts.program, xbox.kvm);
+    assert!(facts.save_folders.contains(&SaveFolder {
+        kind: SaveFolderKind::DriveImage,
+        path: xbox.kvm_drive.clone(),
+    }));
+    match super::xemu_play_uses(&xbox.roots, Some("not-there")) {
+        PlayInstallation::Gone { emulator, what } => {
+            assert_eq!(emulator, "xemu");
+            assert!(what.contains("cannot be started"), "{what}");
+        }
+        other => panic!("a remembered copy that cannot start is Gone, not {other:?}"),
+    }
+}
+
 #[test]
 fn the_standard_appimage_link_beside_xemu_kvm_is_never_picked_in_its_place() {
     let _guard = test_guard();

@@ -1102,7 +1102,7 @@ impl App {
         }
         // The old list is freed elsewhere: this frame still holds a copy, and
         // freeing it here could hold the window for seconds.
-        free_later::free_shared(std::mem::replace(&mut self.library, library));
+        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
         // Play asks this library which discs make one game: the launch side
         // holds no library snapshot of its own until a scan loads one.
         self.library.publish_launch_media();
@@ -1142,7 +1142,7 @@ impl App {
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
         if let Some(index) = self.artwork.index.take() {
-            free_later::free_shared(index);
+            free_later::free_shared_large(index);
         }
         self.artwork.index_loading = false;
         self.index_job = None;
@@ -1475,6 +1475,37 @@ impl App {
         self.saves_states.xbox.job = Some(id);
         if !self.send(id, Command::XboxSaves(Box::new(job))) {
             self.saves_states.xbox.job = None;
+        }
+    }
+    /// "Copy this save to this computer": one copy at a time.
+    fn start_save_local_copy(&mut self, original: std::path::PathBuf, folder: std::path::PathBuf) {
+        let copy = &mut self.saves_states.snapshots.local_copy;
+        if copy.job.is_some() {
+            return;
+        }
+        let id = self.activity.queue(
+            "Copying a save to this computer",
+            Route::Section(Section::Saves),
+            false,
+        );
+        copy.job = Some(id);
+        copy.original = Some(original.clone());
+        copy.result = None;
+        let records = self
+            .saves_states
+            .snapshots
+            .root
+            .as_deref()
+            .map(archivefs_core::save_storage_guard::working_copy_root_beside);
+        if !self.send(
+            id,
+            Command::SaveLocalCopy {
+                original,
+                folder,
+                records,
+            },
+        ) {
+            self.saves_states.snapshots.local_copy.job = None;
         }
     }
     /// Looks again at Xbox drives that were open, keeping the list shown.
@@ -2989,6 +3020,12 @@ impl App {
                                         single_file_restore::receive(self, id, *outcome);
                                     self.settle_save_step(id, message, ok);
                                 }
+                                Payload::SaveLocalCopy { original, result } => {
+                                    let (message, ok) = save_snapshots::local_copy_received(
+                                        self, id, original, result,
+                                    );
+                                    self.settle_save_step(id, message, ok);
+                                }
                                 Payload::SaveTracking(result) => {
                                     let tracking = &mut self.saves_states.tracking;
                                     if tracking.job == Some(id) {
@@ -3026,6 +3063,10 @@ impl App {
                                     // an Undo): the folder preview and any error
                                     // it showed are read again, ticks kept.
                                     self.folder_systems.loaded = false;
+                                    // A read that is running now started before
+                                    // this change: it is read again when it ends.
+                                    self.folder_systems.library_changed_during_read =
+                                        self.folder_systems.job.is_some();
                                 }
                                 Payload::Filter {
                                     indices,
@@ -3223,7 +3264,11 @@ impl App {
                                     let note = found.note.clone().unwrap_or_else(|| {
                                         "Read the folder systems. Nothing was changed.".into()
                                     });
-                                    self.activity.settle(id, note, activity::Settled::Done);
+                                    let settled = match &found.stopped_part_way {
+                                        Some(error) => activity::Settled::Failed(error.clone()),
+                                        None => activity::Settled::Done,
+                                    };
+                                    self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
                                 Payload::LibraryFolders(found) => {
@@ -3675,6 +3720,7 @@ impl eframe::App for App {
         self.poll_romm_title();
         self.saved_recheck.poll();
         self.poll_auto_identify(ui.ctx());
+        self.note_quiet(ui.ctx());
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {

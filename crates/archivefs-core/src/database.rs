@@ -92,6 +92,7 @@ mod skip_counts;
 #[cfg(test)]
 #[path = "database/skip_counts_tests.rs"]
 mod skip_counts_tests;
+pub mod system_choices;
 pub use collections::{
     CollectionItemKey, CollectionReanchor, GameCollection, GameCollectionItem, GameCollectionKind,
     JournalledMoves, MAX_COLLECTION_NAME_CHARS, validate_collection_name,
@@ -27740,6 +27741,19 @@ mod library_absence_tests {
         // A link to a drive that is not connected.
         std::os::unix::fs::symlink(dir.path().join("unplugged/library.sqlite3"), &path).unwrap();
         assert_eq!(library_absence(&path), LibraryAbsence::MayHaveExisted);
+    }
+
+    #[test]
+    fn source_views_before_any_setup_are_empty_but_a_lost_library_still_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let database = dir.path().join("library.sqlite3");
+        let views = crate::list_source_folder_views_at(&config, &database)
+            .expect("a profile that is not set up yet has no sources");
+        assert!(views.is_empty());
+        // The same missing file beside leftovers of a library is a real error.
+        std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+        assert!(crate::list_source_folder_views_at(&config, &database).is_err());
     }
 
     #[test]

@@ -383,6 +383,9 @@ impl App {
         if button.clicked() {
             self.start_zip_loose_scan();
         }
+        // The list never wraps by itself in a wrapped row, so it starts its
+        // own line instead of running past the window edge.
+        ui.end_row();
         let library = &self.library;
         let scope = &mut self.equiv.zips.scope;
         // The list keeps the height it first had: not the one from before the

@@ -110,6 +110,9 @@ pub(super) struct CardHistory {
     pub(super) snapshots: Vec<CardSnapshot>,
     pub(super) emulator_use: Option<EmulatorUseStatus>,
     pub(super) warnings: Vec<String>,
+    /// The card is on a drive EmuWiz cannot watch and PCSX2's closure cannot
+    /// be told there: restoring and snapshots would be refused.
+    pub(super) unwatchable: Option<archivefs_core::save_storage_guard::UnwatchableSave>,
 }
 
 fn is_card_snapshot_of(snapshot: &SaveSnapshot, location: &SaveLocation) -> bool {
@@ -144,14 +147,16 @@ pub(super) fn load_card_history(
             .cmp(&a.snapshot.manifest.snapshot_unix_seconds)
             .then_with(|| b.snapshot.storage_path.cmp(&a.snapshot.storage_path))
     });
+    let emulator_use = snapshot_emulator_use(StateEmulator::Pcsx2, &location.path, observer);
     CardHistory {
         snapshots,
-        emulator_use: Some(snapshot_emulator_use(
+        emulator_use: Some(emulator_use),
+        warnings: listing.warnings,
+        unwatchable: archivefs_core::save_storage_guard::unwatchable_given(
             StateEmulator::Pcsx2,
             &location.path,
-            observer,
-        )),
-        warnings: listing.warnings,
+            emulator_use == EmulatorUseStatus::Unknown,
+        ),
     }
 }
 
@@ -1002,6 +1007,7 @@ pub(super) fn show(
         return;
     };
     let idle = !busy && matches!(state.flow, Flow::Idle);
+    let blocked = history.unwatchable.is_some();
     if history.snapshots.is_empty() {
         ui.weak("No snapshots of this memory card yet.");
     }
@@ -1020,10 +1026,14 @@ pub(super) fn show(
                 match &entry.integrity {
                     Ok(()) => {
                         status_badge(ui, "Verified", StatusTone::Success);
-                        if ui
-                            .add_enabled(idle, egui::Button::new("Restore a save folder…"))
-                            .on_hover_text("Shows the save folders in this snapshot. You choose one and review the change before anything is written.")
-                            .clicked()
+                        let restore = ui
+                            .add_enabled(idle && !blocked, egui::Button::new("Restore a save folder…"))
+                            .on_hover_text("Shows the save folders in this snapshot. You choose one and review the change before anything is written.");
+                        let restore = match &history.unwatchable {
+                            Some(reason) => restore.on_disabled_hover_text(reason.sentence()),
+                            None => restore,
+                        };
+                        if restore.clicked()
                         {
                             inspect = Some(entry.snapshot.clone());
                         }
@@ -1045,9 +1055,15 @@ pub(super) fn show(
     let create = ui
         .add_enabled(create_allowed, egui::Button::new("Create card snapshot"))
         .on_hover_text("Copies the whole card into EmuWiz's local snapshot folder and verifies it. Your card is only read.")
-        .on_disabled_hover_text(closure_message(StateEmulator::Pcsx2, history.emulator_use))
+        .on_disabled_hover_text(if blocked {
+            archivefs_core::save_storage_guard::CANNOT_BACK_UP_HERE
+        } else {
+            closure_message(StateEmulator::Pcsx2, history.emulator_use)
+        })
         .clicked();
-    if !create_allowed && !busy {
+    if let Some(reason) = &history.unwatchable {
+        super::save_snapshots::unwatchable_notice(ui, app, reason, &location.path);
+    } else if !create_allowed && !busy {
         tip(
             ui,
             "card_restore_closure",
@@ -1067,7 +1083,7 @@ pub(super) fn show(
                 location,
             },
         );
-    } else if let Some(snapshot) = inspect {
+    } else if let Some(snapshot) = inspect.filter(|_| !blocked) {
         app.saves_states.card_restore.feedback = None;
         app.start_card_restore(
             "Reading save folders in a card snapshot",

@@ -110,6 +110,8 @@ pub(super) struct State {
     pub totals: Totals,
     /// Why the last pass could not run (shown until the next one does).
     pub problem: Option<String>,
+    /// The profile has no library yet (never scanned): not a problem.
+    pub nothing_scanned: bool,
     /// The exact technical reason behind `problem`, shown under Advanced.
     pub problem_details: Option<String>,
     /// The Activity entry of the running pass, so a background pass shows up
@@ -171,6 +173,7 @@ impl Default for State {
             running: None,
             totals: Totals::default(),
             problem: None,
+            nothing_scanned: false,
             problem_details: None,
             backup_taken: None,
             up_to_date: false,
@@ -480,12 +483,15 @@ impl State {
                 self.counts_receiver = None;
             }
             Ok(Ok(counts)) => {
+                // A library that can be counted has been scanned.
+                self.nothing_scanned = false;
                 self.counts = Some(counts);
                 self.counts_error = None;
                 self.counts_receiver = None;
             }
             Ok(Err(error)) => {
-                self.counts_error = Some(error);
+                self.nothing_scanned = is_never_scanned(&error);
+                self.counts_error = (!self.nothing_scanned).then_some(error);
                 self.counts_receiver = None;
             }
             Err(TryRecvError::Disconnected) => {
@@ -583,11 +589,14 @@ impl State {
     }
 
     fn finish(&mut self, now: Instant, result: Result<AutoPassReport, String>) {
+        // Finished, stopped or failed: a pass leaves much free memory behind.
+        super::free_later::hand_back_soon();
         self.receiver = None;
         self.cancel = None;
         self.running = None;
         match result {
             Ok(report) => {
+                self.nothing_scanned = false;
                 self.problem = None;
                 self.problem_details = None;
                 if let Some(backup) = &report.backup_taken {
@@ -633,7 +642,8 @@ impl State {
                 }
             }
             Err(error) => {
-                self.problem = Some(error);
+                self.nothing_scanned = is_never_scanned(&error);
+                self.problem = (!self.nothing_scanned).then_some(error);
                 self.problem_details = None;
                 self.ask(now + AFTER_REFUSAL);
             }
@@ -676,6 +686,9 @@ impl State {
         }
         if let Some(problem) = &self.problem {
             return format!("Waiting to try again: {problem}");
+        }
+        if self.nothing_scanned {
+            return NOTHING_SCANNED_SUMMARY.into();
         }
         if self.waiting_for_other_work {
             if let Some(game) = self.held_by_game() {
@@ -1006,6 +1019,22 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
     lines.into_iter().map(|(_, line)| line).take(12).collect()
 }
 
+/// What is said while the profile has not scanned a game folder.
+pub(super) const NOTHING_SCANNED_SUMMARY: &str =
+    "Nothing is scanned yet. This starts by itself once you add a game folder and scan it.";
+
+/// True when `error` is only "there is no library database" and nothing
+/// suggests a library ever existed: a profile that has not scanned yet. Any
+/// other error, or a library that may have gone missing, stays an error.
+fn is_never_scanned(error: &str) -> bool {
+    archivefs_core::default_database_path().is_ok_and(|path| never_scanned_at(error, &path))
+}
+
+fn never_scanned_at(error: &str, database: &std::path::Path) -> bool {
+    error.contains("library database does not exist")
+        && archivefs_core::library_absence(database) == archivefs_core::LibraryAbsence::NeverCreated
+}
+
 fn count(n: usize) -> String {
     super::job_card::count(n as u64)
 }
@@ -1066,9 +1095,13 @@ fn production_pass(
 impl super::App {
     /// Other work a background pass must not run beside.
     fn other_library_work(&self) -> bool {
+        self.activity.library_work_active() || self.library_work_beside_activity()
+    }
+
+    /// Library work that Activity does not list, or not at once.
+    fn library_work_beside_activity(&self) -> bool {
         self.load_job.is_some()
             || self.scan_job.is_some()
-            || self.activity.library_work_active()
             || self.saved_recheck.busy()
             || self.game_dat_check.busy()
             || self.folder_check.busy()
@@ -1120,6 +1153,8 @@ impl super::App {
                 self.auto_identify.activity_job = None;
                 let summary = if self.auto_identify.stopped_for_session {
                     "Paused. Finished results are kept; resume it from Activity.".to_string()
+                } else if self.auto_identify.nothing_scanned {
+                    NOTHING_SCANNED_SUMMARY.to_string()
                 } else if let Some(problem) = &self.auto_identify.problem {
                     format!("Stopped: {problem}")
                 } else {
@@ -1135,6 +1170,24 @@ impl super::App {
             }
             (None, None) => {}
         }
+    }
+
+    /// Tells the worker that gives memory back whether this is a quiet moment.
+    /// A game being played is one, once its start is over.
+    pub(super) fn note_quiet(&self, ctx: &egui::Context) {
+        const STARTING: Duration = Duration::from_secs(30);
+        if ctx.input(|input| !input.raw.events.is_empty() || input.pointer.any_down()) {
+            super::free_later::note_input();
+        }
+        let launch = self.native_workflows.as_ref().and_then(|w| w.launch_job());
+        let job_running = self.activity.jobs.iter().any(|(id, job)| {
+            job.active() && job.library_work && !(Some(*id) == launch && job.elapsed() >= STARTING)
+        });
+        super::free_later::note_working(
+            job_running
+                || self.auto_identify.running.is_some()
+                || self.library_work_beside_activity(),
+        );
     }
 
     pub(super) fn poll_auto_identify(&mut self, ctx: &egui::Context) {
