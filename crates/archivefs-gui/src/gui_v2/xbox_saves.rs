@@ -256,7 +256,23 @@ pub(super) fn title_route(archive: &archivefs_core::PersistedArchive) -> TitleRo
 }
 
 /// Said when the system was guessed from a name.
-pub(super) const TITLE_GUESSED: &str = "EmuWiz worked out this game's system from its folder or file name, and a name cannot say which saves on the drive are its. Confirm that it is an Original Xbox game, for this game or for every game in its folder; EmuWiz then reads the game's title ID from the disc. Saves are never matched by name alone.";
+pub(super) const TITLE_GUESSED: &str = "EmuWiz worked out this game's system from its folder or file name, and a name cannot say which saves on the drive are its. Confirm below that it is an Original Xbox game; EmuWiz then reads the game's title ID from the disc. Saves are never matched by name alone.";
+
+/// The folder Detect Systems can confirm for this game, if any. Detect
+/// Systems offers only folders whose system came from the folder's name
+/// (`folder_alias`); a system the path detector guessed is not offered
+/// there, so no folder button is shown for it (never a button that leads to
+/// "No game folder is waiting").
+pub(super) fn folder_to_offer(
+    archive: &archivefs_core::PersistedArchive,
+    system: &str,
+) -> Option<PathBuf> {
+    (archive.platform_source.as_deref() == Some("folder_alias"))
+        .then(|| {
+            archivefs_core::confirmed_folders::suggested_folder(&archive.absolute_path, system)
+        })
+        .flatten()
+}
 
 /// The two ways to confirm a guessed Xbox system, right where the player
 /// reads why their saves cannot be shown: for this game (the existing
@@ -270,8 +286,7 @@ fn confirm_xbox_buttons(ui: &mut egui::Ui, app: &mut super::App, game: &super::l
         .as_deref()
         .and_then(archivefs_core::canonical_platform_for_alias)
         .unwrap_or("Xbox");
-    let folder =
-        archivefs_core::confirmed_folders::suggested_folder(&game.archive.absolute_path, system);
+    let folder = folder_to_offer(&game.archive, system);
     let mut open_folder = None;
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -1371,13 +1386,23 @@ mod tests {
                 && TITLE_GUESSED.contains("folder")
                 && TITLE_GUESSED.contains("name alone")
         );
-        // The folder button confirms the game's own Xbox folder.
+        // The folder button confirms the game's own Xbox folder, and only
+        // when Detect Systems can offer it.
+        let mut named = xbox_row(
+            "games/xbox/Some Game (USA)/Some Game (USA).iso",
+            "direct_game_image",
+            "folder_alias",
+        );
+        named.absolute_path = "/fixture/games/xbox/Some Game (USA)/Some Game (USA).iso".into();
         assert_eq!(
-            archivefs_core::confirmed_folders::suggested_folder(
-                std::path::Path::new("/fixture/games/xbox/Some Game (USA)/Some Game (USA).iso"),
-                "Xbox"
-            ),
+            folder_to_offer(&named, "Xbox"),
             Some(PathBuf::from("/fixture/games/xbox"))
+        );
+        named.platform_source = Some("heuristic-path-detector".into());
+        assert_eq!(
+            folder_to_offer(&named, "Xbox"),
+            None,
+            "Detect Systems does not offer a path-detector guess"
         );
         // A folder the person confirmed vouches like a choice for one game;
         // a folder-name guess never does.
