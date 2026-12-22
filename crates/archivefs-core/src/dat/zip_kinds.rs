@@ -12,7 +12,9 @@
 //!   a new, changed or removed catalogue counts at once.
 //! * A note holds only while the file itself, looked at now, has the same size,
 //!   modified time and change time. The change time also moves when a file is
-//!   replaced by another of the same size and modified time.
+//!   replaced by another of the same size and modified time. Network and FUSE
+//!   storage cannot show that: a note about a file there lasts only until
+//!   EmuWiz closes and is never written.
 //!
 //! The notes are no evidence and no part of the library: they can be removed at
 //! any time, a damaged line is skipped, and when they cannot be written the
@@ -27,6 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::reaudit::KINDS_NEEDING_THEIR_OWN_LIST;
+use crate::identity_source::hashing::{is_remote, storage_is_weak};
 
 /// Changes whenever the meaning of a line does; older notes are then dropped.
 const VERSION: u32 = 1;
@@ -82,6 +85,8 @@ impl Header {
 #[derive(Default)]
 struct Notes {
     known: HashMap<String, (Stamp, Held)>,
+    /// The same for files on storage that cannot show every change.
+    until_closed: HashMap<String, (Stamp, Held)>,
     /// Paths noted since the last write.
     unwritten: Vec<String>,
     last_write: Option<Instant>,
@@ -188,10 +193,14 @@ impl ZipKinds {
         let Some(key) = path.to_str() else {
             return zip_unlisted(path, listed);
         };
-        if let Some((then, held)) = self.notes().known.get(key)
-            && *then == stamp(seen)
         {
-            return unlisted(held, listed);
+            let notes = self.notes();
+            let known = notes.known.get(key).or(notes.until_closed.get(key));
+            if let Some((then, held)) = known
+                && *then == stamp(seen)
+            {
+                return unlisted(held, listed);
+            }
         }
         let Ok(file) = File::open(path) else {
             return false;
@@ -209,7 +218,8 @@ impl ZipKinds {
             && before == stamp(&after)
             && self.settled(&after)
         {
-            self.note(key, before, held);
+            let lasting = !storage_is_weak(path) && !is_remote(path);
+            self.note(key, before, held, lasting);
         }
         answer
     }
@@ -221,14 +231,20 @@ impl ZipKinds {
         meta.mtime().max(meta.ctime()) <= now - self.settled_after.as_secs() as i64
     }
 
-    fn note(&self, key: &str, stamp: Stamp, held: Held) {
+    fn note(&self, key: &str, stamp: Stamp, held: Held, lasting: bool) {
         let mut notes = self.notes();
-        if notes.known.len() >= MOST_NOTES {
+        if notes.known.len() + notes.until_closed.len() >= MOST_NOTES {
             *notes = Notes {
                 start_over: true,
                 ..Default::default()
             };
         }
+        if !lasting {
+            notes.known.remove(key);
+            notes.until_closed.insert(key.to_string(), (stamp, held));
+            return;
+        }
+        notes.until_closed.remove(key);
         notes.known.insert(key.to_string(), (stamp, held));
         notes.unwritten.push(key.to_string());
         let since = *notes.last_write.get_or_insert_with(Instant::now);
@@ -469,6 +485,31 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&two, &link).unwrap();
         assert!(!ask(&notes, &link, &["tap"]));
+    }
+
+    #[test]
+    fn a_note_about_network_storage_ends_when_emuwiz_closes() {
+        use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
+        let place = Place::new();
+        let zip = place.path("game.zip");
+        put(&zip, &[("a.dim", b"disk")]);
+        FILESYSTEM_OVERRIDE.with(|hook| {
+            let network = |_: &Path| {
+                Some(Filesystem {
+                    id: None,
+                    device: 1,
+                })
+            };
+            *hook.borrow_mut() = Some(Box::new(network));
+        });
+        let first = place.start();
+        assert!(ask(&first, &zip, &["adf"]) && ask(&first, &zip, &["adf"]));
+        assert_eq!(opened(&first), 1);
+        first.save();
+        let second = place.start();
+        assert!(ask(&second, &zip, &["adf"]));
+        assert_eq!(opened(&second), 1);
+        FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
     }
 
     #[test]
