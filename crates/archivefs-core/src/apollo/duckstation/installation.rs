@@ -21,11 +21,14 @@ pub struct PlayInstallation {
     /// whose program is only the `flatpak` launcher.
     pub program: Option<PathBuf>,
     pub label: String,
+    /// The settings file the answer names (`settings.ini` in the folder when
+    /// the answer names none).
+    settings_file: PathBuf,
 }
 
 impl PlayInstallation {
     pub fn settings_file(&self) -> PathBuf {
-        self.config_dir.join("settings.ini")
+        self.settings_file.clone()
     }
 
     pub fn game_settings_dir(&self) -> PathBuf {
@@ -52,8 +55,13 @@ fn from_answer(answer: shared_answer::PlayInstallation) -> Result<PlayInstallati
             } else {
                 format!("DuckStation at {}", facts.program.display())
             };
+            let settings_file = facts
+                .config_file
+                .clone()
+                .unwrap_or_else(|| facts.settings_folder.join("settings.ini"));
             Ok(PlayInstallation {
                 profile_id: facts.profile_id,
+                settings_file,
                 config_dir: facts.settings_folder,
                 program: (!flatpak).then_some(facts.program),
                 label,
@@ -121,6 +129,10 @@ mod tests {
             Some(PathBuf::from("/opt/duck/duckstation-qt"))
         );
         assert!(native.settings_file().ends_with("some/folder/settings.ini"));
+        let mut named = facts(InstallKind::Native, "/opt/duck/duckstation-qt");
+        named.config_file = Some(PathBuf::from("/home/x/some/folder/named.ini"));
+        let named = from_answer(Answer::Exact(Box::new(named))).unwrap();
+        assert!(named.settings_file().ends_with("named.ini"));
         assert!(
             native
                 .game_settings_dir()
