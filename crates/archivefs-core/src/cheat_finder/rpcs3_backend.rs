@@ -33,6 +33,8 @@ pub const SEARCHED: [(u64, u64); 3] = [
 ];
 /// The console's smallest memory mapping.
 const GRAIN: u64 = 0x1_0000;
+/// A page: a mapping can end at any of these.
+const PAGE: u64 = 0x1000;
 /// The most memory believed: the console has 256 MiB of main memory.
 const MAX_MAPPED: u64 = 320 * 1024 * 1024;
 /// Memory asked for in one packet. RPCS3 states a 4.6 KiB packet but was
@@ -318,8 +320,11 @@ impl<S: Read + Write> Rpcs3Backend<S> {
         let mut total = 0u64;
         for (low, high) in SEARCHED {
             let mut at = low;
-            while at < high {
-                if self.mapped(at)? {
+            // The last block found mapped, while the next one is not known yet.
+            let mut last: Option<u64> = None;
+            while at <= high {
+                let here = at < high && self.mapped(at)?;
+                if here {
                     match spans.last_mut() {
                         Some((start, len)) if *start + *len == at => *len += GRAIN,
                         _ => spans.push((at, GRAIN)),
@@ -329,6 +334,20 @@ impl<S: Read + Write> Rpcs3Backend<S> {
                         return Err(BackendError::Protocol(
                             "RPCS3 reports more memory than the console has".into(),
                         ));
+                    }
+                    last = Some(at);
+                } else if let Some(block) = last.take() {
+                    // The span ended in that block, and a mapping can end
+                    // inside a block (measured: a stack ended 0x1000 bytes
+                    // into one): keep only the pages that exist.
+                    let mut pages = 1u64;
+                    while pages < GRAIN / PAGE && self.mapped(block + pages * PAGE)? {
+                        pages += 1;
+                    }
+                    if let Some((_, len)) = spans.last_mut() {
+                        let cut = GRAIN - pages * PAGE;
+                        *len -= cut;
+                        total -= cut;
                     }
                 }
                 at += GRAIN;
