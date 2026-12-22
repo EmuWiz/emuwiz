@@ -765,14 +765,28 @@ fn the_cleanup_waits_once_however_many_games_are_running() {
         let media = resolve_linked_media(&link).unwrap().unwrap();
         held.push(stage_linked_media(&f.managed(), &media).unwrap());
     }
-    let started = std::time::Instant::now();
-    let report = retire_idle_linked_layouts(&f.managed());
-    let took = started.elapsed();
+    // Each lock really is held, so each is refused after the waiting it was
+    // given. What is counted is the waiting handed out, not the time it took.
+    let mut given = Vec::new();
+    let report = retire_idle_linked_layouts_locking(&f.managed(), &mut |key, patience| {
+        given.push(patience);
+        let refused = lock_layout_within(&f.managed(), key, std::time::Duration::ZERO);
+        // As if it had waited out everything it was given.
+        (refused, patience)
+    });
     assert_eq!(report.busy.len(), 4, "{report:?}");
+    assert_eq!(given.len(), 4, "every layout was asked about");
+    assert_eq!(given[0], LOCK_PATIENCE, "the first gets the whole wait");
     assert!(
-        took < LOCK_PATIENCE * 2,
-        "four running games cost {took:?}; one shared wait is {LOCK_PATIENCE:?}"
+        given[1..].iter().all(|left| left.is_zero()),
+        "the rest get none: {given:?}"
     );
+    assert_eq!(
+        given.iter().sum::<std::time::Duration>(),
+        LOCK_PATIENCE,
+        "one shared wait however many games are running"
+    );
+    drop(held);
 }
 
 #[test]
