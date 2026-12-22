@@ -60,8 +60,7 @@ impl Source {
 
     /// Adds one offer to the file RetroArch reads, as that file is now.
     fn bring_back(&self, lost: &LostCheats) -> Result<String, String> {
-        let plan = cht_add::plan(&lost.cheats, &lost.place)?;
-        cht_add::apply(&plan, "recovered cheats", &self.data_dir, &self.idle)?;
+        let (plan, _) = cht_add::bring_back(lost, &self.data_dir, &self.idle)?;
         let mut said = format!("Added: {}.", plan.added.join(", "));
         if !plan.clash.is_empty() {
             said.push_str(&format!(
@@ -257,7 +256,15 @@ impl State {
                     });
                     ui.label(format_time(lost.at));
                     for cheat in &lost.cheats {
-                        ui.label(format!("• {}", cheat.description));
+                        ui.label(format!("• {}", cht_add::named(cheat)));
+                    }
+                    ui.label(if lost.now.is_empty() {
+                        "RetroArch has no cheats for this game now."
+                    } else {
+                        "In RetroArch for this game now, all kept:"
+                    });
+                    for cheat in &lost.now {
+                        ui.label(format!("• {}", cht_add::named(cheat)));
                     }
                     ui.collapsing("Details", |ui| {
                         ui.monospace(format!("From {}", lost.backup.display()));
@@ -265,8 +272,9 @@ impl State {
                     });
                     if self.offer.as_ref() == Some(lost) {
                         ui.label(
-                            "Add them to the cheat file RetroArch reads for this game? The \
-                             cheats in it now stay, and you can undo this. Close RetroArch first.",
+                            "Add them to the cheat file RetroArch reads for this game? Cheats \
+                             marked on may start with the game. The cheats in it now stay, and \
+                             you can undo this. Close RetroArch first.",
                         );
                         ui.horizontal(|ui| {
                             if ui

@@ -295,7 +295,8 @@ fn cheats_in_a_folder_retroarch_does_not_read_are_offered_and_added() {
     source.cores = vec![("genesis_plus_gx".into(), "/cores/g.so".into())];
     source.own_name = |_| Ok("Genesis Plus GX".into());
     page.press("Refresh cheat files");
-    assert!(page.shows("a folder RetroArch does not read") && page.shows("Stray"));
+    assert!(page.shows("a folder RetroArch does not read") && page.shows("Stray (on)"));
+    assert!(page.shows("all kept:") && page.shows("Mine (off)"));
     page.press("Bring back…");
     assert_eq!(std::fs::read_to_string(&real).unwrap(), mine);
     page.press("Yes, add them");

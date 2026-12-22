@@ -214,8 +214,20 @@ fn cheats_an_earlier_version_replaced_come_back_beside_the_new_ones() {
     let old = stray.iter().find(|lost| lost.misplaced).unwrap();
     assert_eq!((&old.backup, old.cheats.len()), (&bench.place.path(), 1));
     let before = bench.now();
-    let add = plan(&old.cheats, &old.place).unwrap();
-    apply(&add, "test", &bench.data, &|_| Ok(())).unwrap();
+    assert!(old.now.is_empty());
+    // Only while the file is what the player was shown.
+    let real = old.place.path();
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    fs::write(&real, OWN).unwrap();
+    let why = bring_back(old, &bench.data, &|_| Ok(())).unwrap_err();
+    assert!(why.contains("has changed"), "{why}");
+    assert_eq!(fs::read_to_string(&real).unwrap(), OWN);
+    let (stray, _) = lost_cheats(&bench.data, &own);
+    let old = stray.iter().find(|lost| lost.misplaced).unwrap();
+    let now: Vec<_> = old.now.iter().map(named).collect();
+    assert_eq!(now, ["Mine (on)", "Memory (off)"]);
+    let (added, _) = bring_back(old, &bench.data, &|_| Ok(())).unwrap();
+    assert_eq!((added.kept, added.added.len()), (2, 1));
     assert!(old.place.path().is_file());
     assert_eq!(bench.now(), before, "the old file stays");
     let (stray, _) = lost_cheats(&bench.data, &own);

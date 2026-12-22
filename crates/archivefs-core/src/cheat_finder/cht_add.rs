@@ -431,6 +431,8 @@ pub struct LostCheats {
     /// In the wrong folder, rather than replaced.
     pub misplaced: bool,
     pub cheats: Vec<ChtInstallEntry>,
+    /// What the file RetroArch reads has now; shown beside `cheats`.
+    pub now: Vec<ChtInstallEntry>,
 }
 
 /// Every recoverable loss, newest first, and what could not be checked. Reads
@@ -514,6 +516,7 @@ pub fn lost_cheats(
                 backup: from.to_path_buf(),
                 misplaced,
                 cheats,
+                now: now.iter().map(to_add).collect(),
             });
         }
     };
@@ -570,6 +573,40 @@ pub fn lost_cheats(
     }
     found.sort_by_key(|lost| std::cmp::Reverse(lost.at));
     (found, notes)
+}
+
+/// A cheat's name with whether it is on, so that nobody is surprised by one
+/// that comes back switched on.
+pub fn named(cheat: &ChtInstallEntry) -> String {
+    let state = if cheat.enabled { "on" } else { "off" };
+    format!("{} ({state})", cheat.description)
+}
+
+/// Adds `lost` to the file RetroArch reads, only while that file has what was
+/// shown beside it. Returns what was done and the run its Undo needs.
+pub fn bring_back(
+    lost: &LostCheats,
+    data_dir: &Path,
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(AddPlan, String), String> {
+    let path = lost.place.path();
+    let now = if path.exists() {
+        let bytes = read_cht(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        read_certain(&bytes)
+            .map_err(|why| format!("{}: {why}", path.display()))?
+            .entries
+    } else {
+        Vec::new()
+    };
+    if !now.iter().map(to_add).eq(lost.now.iter().cloned()) {
+        return Err(
+            "This game's cheat file has changed since it was shown. Look at it again, then choose."
+                .into(),
+        );
+    }
+    let ready = plan(&lost.cheats, &lost.place)?;
+    let run = apply(&ready, "recovered cheats", data_dir, idle)?;
+    Ok((ready, run))
 }
 
 /// `below` is exactly one core folder and one cheat file.

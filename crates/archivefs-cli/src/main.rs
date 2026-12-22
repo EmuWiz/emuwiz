@@ -6728,7 +6728,7 @@ fn print_help() {
         "  retroarch-cheat-install <local-path>  Install eligible RetroArch cheats with revalidation, atomic writes, backups, and a journal (requires --cheat-destination-root and --yes to write anything; --dry-run/--replace-different/--json also accepted)"
     );
     println!(
-        "  retroarch-cheat-setup <local-path>|--source <source-id>  Guided profile discovery, trusted retrieval when selected, preview, confirmation, and safe installation"
+        "  retroarch-cheat-setup <local-path>|--source <source-id> --core <core>  Guided profile discovery, trusted retrieval when selected, preview, confirmation, and safe installation"
     );
     println!(
         "  retroarch-cheat-source-list  List trusted sources and local cache state without networking (--cache-root/--json accepted)"
@@ -6865,8 +6865,12 @@ fn print_help() {
     println!(
         "  emuwiz-cli retroarch-cheat-install /path/to/cheat-catalogue --cheat-destination-root ~/.config/retroarch/cheats --yes --replace-different --json"
     );
-    println!("  emuwiz-cli retroarch-cheat-setup /path/to/cheat-catalogue --dry-run");
-    println!("  emuwiz-cli retroarch-cheat-setup --source libretro-buildbot-cheats --dry-run");
+    println!(
+        "  emuwiz-cli retroarch-cheat-setup /path/to/cheat-catalogue --core genesis_plus_gx --dry-run"
+    );
+    println!(
+        "  emuwiz-cli retroarch-cheat-setup --source libretro-buildbot-cheats --core genesis_plus_gx --dry-run"
+    );
     println!("  emuwiz-cli retroarch-cheat-source-list --json");
     println!("  emuwiz-cli retroarch-cheat-source-fetch libretro-buildbot-cheats");
     println!("  emuwiz-cli retroarch-cheat-source-inspect libretro-buildbot-cheats");
@@ -6875,7 +6879,7 @@ fn print_help() {
     println!("  emuwiz-cli retroarch-cheat-snapshot-pin <snapshot-id>");
     println!("  emuwiz-cli retroarch-cheat-cache-prune --keep 3 --dry-run");
     println!(
-        "  emuwiz-cli retroarch-cheat-setup /path/to/cheat-catalogue --profile <profile-id> --yes"
+        "  emuwiz-cli retroarch-cheat-setup /path/to/cheat-catalogue --core genesis_plus_gx --profile <profile-id> --yes"
     );
     println!("  emuwiz-cli retroarch-cheat-history");
     println!("  emuwiz-cli retroarch-cheat-history --json");
