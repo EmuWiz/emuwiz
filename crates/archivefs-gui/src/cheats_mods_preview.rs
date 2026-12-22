@@ -769,7 +769,8 @@ pub(crate) fn show_cheat_entry_picker(
                 ui,
                 "Preview the installed file",
                 widgets::ActionStyle::Primary,
-                !matches!(workflow.preview, CheatStepResource::Loading { .. }),
+                !matches!(workflow.preview, CheatStepResource::Loading { .. })
+                    && !workflow.add_to_retroarch.busy(),
             )
             .clicked()
             {
@@ -1986,7 +1987,18 @@ pub(crate) fn show_cheats_mods_page(
                     action = show_cheat_candidate_stages(ui, workflow, clipboard).or(action);
                 }
                 ui.add_space(theme::SECTION_GAP);
-                action = show_shared_cheat_preview(ui, workflow, clipboard).or(action);
+                if workflow.source_mode == CheatSourceMode::ArchiveFsTrustedCatalogue {
+                    let target = workflow.candidate_selection.as_ref().and_then(|selection| {
+                        retroarch_target(workflow, profiles, &selection.candidate.display_name)
+                    });
+                    let add = &mut workflow.add_to_retroarch;
+                    add.drop_unless(target.as_ref(), CHEAT_TARGET_CHANGED);
+                    if add.show(ui, false, None) {
+                        action = Some(CheatWorkflowAction::ConfirmApply);
+                    }
+                } else {
+                    action = show_shared_cheat_preview(ui, workflow, clipboard).or(action);
+                }
             }
             CheatEmulatorAdapter::Pcsx2 => {
                 action = show_pcsx2_workflow(ui, workflow, pcsx2_profiles, clipboard).or(action);

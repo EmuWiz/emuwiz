@@ -7816,6 +7816,44 @@ pub(crate) fn selected_retroarch_cheat_root(
     (!root.lossy).then(|| PathBuf::from(&root.display))
 }
 
+/// The RetroArch, core and game that cheats added on these pages are for.
+pub(crate) fn retroarch_target(
+    workflow: &CheatWorkflowState,
+    profiles: &RetroArchProfilesState,
+    catalogue_name: &str,
+) -> Option<crate::cheats_mods::add_to_retroarch::Target> {
+    let root = selected_retroarch_cheat_root(workflow, profiles)?;
+    let RetroArchProfilesState::Ready(discovery) = profiles else {
+        return None;
+    };
+    let selected = workflow.selected_profile_id.as_deref()?;
+    let core = workflow
+        .routing
+        .decision
+        .applicable_target()
+        .and_then(|target| target.retroarch_core().map(str::to_owned));
+    Some(crate::cheats_mods::add_to_retroarch::Target {
+        core_file: core
+            .as_deref()
+            .and_then(|core| discovery.core_file(selected, core)),
+        configuration: discovery
+            .profiles
+            .iter()
+            .find(|profile| profile.profile_id == selected)
+            .filter(|profile| !profile.configuration_path.lossy)
+            .map(|profile| PathBuf::from(&profile.configuration_path.display)),
+        request: CheatDestinationRequest {
+            profile_cheat_root: root,
+            retroarch_core: core,
+            retroarch_core_required: true,
+            platform: workflow.platform.clone(),
+            content_basename: cheat_content_basename(workflow),
+            playlist_name: None,
+            catalogue_name: catalogue_name.to_string(),
+        },
+    })
+}
+
 /// The content file's basename without extension - the strongest filename
 /// identity available, and the name RetroArch itself shows for the content.
 pub(crate) fn cheat_content_basename(workflow: &CheatWorkflowState) -> Option<String> {
@@ -7931,20 +7969,7 @@ pub(crate) fn local_cheat_install_context(
         },
         evidence,
     };
-    let destination =
-        selected_retroarch_cheat_root(workflow, profiles).map(|root| CheatDestinationRequest {
-            profile_cheat_root: root,
-            retroarch_core: workflow
-                .routing
-                .decision
-                .applicable_target()
-                .and_then(|target| target.retroarch_core().map(str::to_owned)),
-            retroarch_core_required: true,
-            platform: workflow.platform.clone(),
-            content_basename: cheat_content_basename(workflow),
-            playlist_name: None,
-            catalogue_name: workflow.display_name.clone(),
-        });
+    let destination = retroarch_target(workflow, profiles, &workflow.display_name);
     user_cheat_import_page::LocalCheatInstallContext { game, destination }
 }
 

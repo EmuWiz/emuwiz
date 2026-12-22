@@ -397,6 +397,7 @@ fn cheat_workflow_step1_shows_blockers_and_requires_explicit_profile_choice() {
         transaction: CheatTransactionState::Idle,
         transaction_notice: None,
         whdload_editor: WhdloadTrainerEditorState::default(),
+        add_to_retroarch: Default::default(),
         adf_trainer: Default::default(),
         selected_profile_id: None,
         selected_pcsx2_profile_id: None,

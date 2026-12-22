@@ -22,10 +22,11 @@ use super::native_export::{
 };
 use super::native_undo::{history_options, read_known, same_cheat};
 use crate::patch_manager::{
-    CheatAvailabilityEntry, CheatCatalogueFormat, CheatGameRecord, CheatInstallOutcome,
-    CheatStagingAction, ChtDocument, ChtEntry, ChtInstallEntry, DestinationState, PreviewAdapter,
-    SharedApplyOutcome, assess_destination, discover_cheat_history, discover_shared_apply_history,
-    render_cht_file, render_installable_cheat_document,
+    CheatAvailabilityEntry, CheatCatalogueFormat, CheatDestinationRequest, CheatGameRecord,
+    CheatInstallOutcome, CheatStagingAction, ChtDocument, ChtEntry, ChtInstallEntry,
+    DestinationState, PreviewAdapter, SharedApplyOutcome, assess_destination,
+    discover_cheat_history, discover_shared_apply_history, render_cht_file,
+    render_installable_cheat_document,
 };
 
 /// Where one game's cheat file is, below RetroArch's cheat folder.
@@ -41,6 +42,39 @@ impl ChtPlace {
     pub fn path(&self) -> PathBuf {
         self.cheat_root.join(&self.folder).join(&self.file_name)
     }
+}
+
+/// The place RetroArch reads for the game of `request`. `core_name` is the
+/// name the core gives itself ([`super::native_export::core_own_name`]), never
+/// its file name: RetroArch names the folder after it.
+pub fn place_for(request: &CheatDestinationRequest, core_name: &str) -> Result<ChtPlace, String> {
+    let root = &request.profile_cheat_root;
+    if !root.is_dir() {
+        return Err(format!(
+            "RetroArch's cheat folder ({}) cannot be used from here. In RetroArch, choose a \
+             folder of your own under Settings, Directory, Cheat Files, then try again.",
+            root.display()
+        ));
+    }
+    let game = request
+        .content_basename
+        .as_deref()
+        .ok_or("The name of the game's file is not known, so nothing was changed.")?;
+    Ok(ChtPlace {
+        cheat_root: root.clone(),
+        folder: core_name.to_string(),
+        // An ending of its own, so a dot in the name is not taken for one.
+        file_name: super::native_export::cht_file_name(Path::new(&format!("{game}.game")))?,
+    })
+}
+
+/// Every usable cheat of a RetroArch cheat file, as it is, on or off.
+pub fn cheats_in_file(path: &Path) -> Result<Vec<ChtInstallEntry>, String> {
+    let bytes = read_cht(path).map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+    let read = read_certain(&bytes).map_err(|why| format!("{}: {why}", path.display()))?;
+    Ok((read.entries.iter().filter(|e| e.is_selectable()))
+        .map(to_add)
+        .collect())
 }
 
 /// One checked addition, exactly as it will be written.

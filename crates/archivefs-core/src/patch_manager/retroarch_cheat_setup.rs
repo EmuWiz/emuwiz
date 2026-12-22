@@ -265,6 +265,24 @@ impl RetroArchCheatSetupResult {
     }
 }
 
+impl RetroArchCheatSetupDiscovery {
+    /// The file of the core `core_stem` in the profile `profile_id`.
+    pub fn core_file(&self, profile_id: &str, core_stem: &str) -> Option<PathBuf> {
+        let index = self
+            .profiles
+            .iter()
+            .position(|profile| profile.profile_id == profile_id)?;
+        let core = self
+            .environment
+            .profiles
+            .get(index)?
+            .cores
+            .iter()
+            .find(|core| core.core_stem == core_stem && !core.full_path.lossy)?;
+        Some(PathBuf::from(&core.full_path.display))
+    }
+}
+
 pub fn discover_retroarch_cheat_setup_profiles(
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
