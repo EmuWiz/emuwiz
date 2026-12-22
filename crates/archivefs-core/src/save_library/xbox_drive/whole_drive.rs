@@ -715,13 +715,14 @@ fn restore_held(
 pub fn undo_drive_restore(
     receipt: &SaveRestoreReceipt,
     observer: &dyn QuiescenceProvider,
-) -> Result<DriveUndoDone, String> {
+) -> Result<DriveUndoDone, DriveUndoError> {
+    use DriveUndoError::{Failed, Refused};
     let drive = receipt.target_binding.target_path.clone();
     if let Some(why) = unchangeable(&drive) {
-        return Err(why);
+        return Err(Refused(why));
     }
-    let held = DriveClosed::prove(observer, &drive)?;
-    needs_kernel_lease(&held, &drive)?;
+    let held = DriveClosed::prove(observer, &drive).map_err(Refused)?;
+    needs_kernel_lease(&held, &drive).map_err(Refused)?;
     let restored = receipt.post_restore_actual_sha256.clone();
     let earlier = receipt
         .pre_restore_target_sha256
@@ -729,14 +730,14 @@ pub fn undo_drive_restore(
         .unwrap_or_default();
     let now = held
         .guard(|| hash_large_file(&drive))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Refused(e.to_string()))?;
     if now.sha256 == earlier {
-        return Err(
+        return Err(Refused(
             "This restore has already been undone: the drive is the one it replaced.".into(),
-        );
+        ));
     }
     if now.sha256 != restored {
-        return Err("The drive has changed since this restore: xemu has been used, or a later restore was made. Undo would put back the drive from before this restore and lose everything since, in every game on the drive, so EmuWiz does not do it. Undo the later restore first, or, to go back anyway, restore the backup \"kept before restoring\" (your current drive is backed up first).".into());
+        return Err(Refused("The drive has changed since this restore: xemu has been used, or a later restore was made. Undo would put back the drive from before this restore and lose everything since, in every game on the drive, so EmuWiz does not do it. Undo the later restore first, or, to go back anyway, restore the backup \"kept before restoring\" (your current drive is backed up first).".into()));
     }
     let still_safe = || held.still_closed();
     held.guard(|| {
@@ -747,11 +748,44 @@ pub fn undo_drive_restore(
             &still_safe,
         )
     })
-    .map_err(|e| what_is_there_after_undo(&drive, &restored, &earlier, &e.to_string()))?;
+    .map_err(|e| {
+        Failed(what_is_there_after_undo(
+            &drive,
+            &restored,
+            &earlier,
+            &e.to_string(),
+        ))
+    })?;
     // Neither drive was opened for writing during the Undo (the lease on the
     // drive it replaced), and the drive put back is provably closed now.
     let opened_during = !held.lease_intact() || DriveClosed::prove(observer, &drive).is_err();
     Ok(DriveUndoDone { opened_during })
+}
+
+/// Why an Undo of a drive restore did not happen as asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DriveUndoError {
+    /// Refused before anything was touched (the drive is open, changed since
+    /// the restore, already undone, ...): the drive was not changed.
+    Refused(String),
+    /// The Undo started and did not finish as asked; the text says what is
+    /// on the drive now and what to do.
+    Failed(String),
+}
+
+impl std::ops::Deref for DriveUndoError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Refused(why) | Self::Failed(why) => why,
+        }
+    }
+}
+
+impl std::fmt::Display for DriveUndoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
 }
 
 /// What an Undo of a drive restore did.

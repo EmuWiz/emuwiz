@@ -172,12 +172,17 @@ impl ScanReview {
     }
 
     fn show(&self, ui: &mut egui::Ui) {
-        ui.label(format!(
-            "Library database: {}",
-            self.database_path.display()
-        ));
-        if !self.database_existed {
-            ui.strong("This first scan creates the library database using the existing scanner. Source roles start with the backend's normal default.");
+        if self.database_existed {
+            ui.label(format!(
+                "Library database: {}",
+                self.database_path.display()
+            ));
+        } else {
+            ui.strong("This is your first scan, so EmuWiz creates its library now. The library is EmuWiz's own list of your games; it is kept separate from your game files.");
+            ui.weak(format!(
+                "It will be saved at {}",
+                self.database_path.display()
+            ));
         }
         ui.label("This scan updates library records: it can add or update games and mark previously catalogued files missing. It does not move, rename or delete game files.");
         if matches!(self.action, SourceAction::SetEnabled { enabled: true, .. }) {

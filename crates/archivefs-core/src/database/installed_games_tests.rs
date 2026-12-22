@@ -479,7 +479,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // (3 with the ignored scale benchmark, which reads a scratch library.)
     ("dat/rom_organisation/name_sources.rs", 3),
     // 39th: the MAME ZIP set audit lookup; read-only and `archive_kind = 'zip'`.
-    ("database.rs", 39),
+    // 40th: `reported_as_xbox`, read-only and by one archive id, deciding only
+    // whether a scan reads an Xbox disc's title ID again.
+    ("database.rs", 40),
     ("database/amiga_adf_identity.rs", 1),
     ("database/attention.rs", 6),
     ("database/authority.rs", 3),
@@ -515,6 +517,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // Title-only changes: every statement reads BY ID; an installed game is refused before
     // any change (a library load takes its title from the install record).
     ("database/library_titles.rs", 3),
+    // Read-only: the games whose current system is the person's own choice, with their ids, so
+    // a batch can be listed and taken back; the undo itself clears by id after re-checking it.
+    ("database/system_choices.rs", 1),
     ("database/tosec_disk_identity.rs", 1),
     ("lib.rs", 1),
 ];

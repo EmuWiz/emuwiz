@@ -214,6 +214,11 @@ impl Stepping {
     }
 }
 
+/// Whether the window is closing, so work that can be left out is.
+pub(crate) fn is_closing() -> bool {
+    WINDOW_CLOSING.load(Ordering::SeqCst)
+}
+
 /// The window is closing: databases are closed before anything is waited
 /// for. Call from the application's exit hook.
 pub(crate) fn window_closing() {

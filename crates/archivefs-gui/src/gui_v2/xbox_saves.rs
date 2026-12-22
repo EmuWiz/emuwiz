@@ -40,12 +40,22 @@ pub(super) struct State {
     /// Every xemu drive and its saves, as the worker last read them. `None`
     /// until read; cleared when the saves are listed again.
     pub(super) drives: Option<Vec<DriveSaves>>,
+    /// When the drives were last read: a drive that was open then is looked
+    /// at again ten seconds later while the page is shown, so "open"
+    /// does not stay after xemu has closed.
+    read_at: Option<std::time::Instant>,
+    /// The one Activity entry those quiet re-checks reuse, so they never
+    /// push real steps out of Activity's history.
+    pub(super) recheck_entry: Option<u64>,
     pub(super) feedback: Option<(bool, String)>,
     /// The save waiting for the person to choose where its copy goes:
     /// (drive, title ID, save ID).
     export: Option<(PathBuf, String, String)>,
     /// Per drive: its whole-drive backups and its restores, newest first.
     pub(super) history: BTreeMap<PathBuf, DriveHistory>,
+    /// Why EmuWiz cannot tell which xemu Play starts, if so: then no drive
+    /// is backed up or restored from here (Undo works from its own record).
+    pub(super) play_undecided: Option<String>,
     /// The whole-drive restore waiting for the person's confirmation.
     confirm: Option<(SaveSnapshot, DriveRestorePreview)>,
     /// The drive backup the person asked to delete, waiting for their
@@ -54,7 +64,8 @@ pub(super) struct State {
     /// Title IDs read from the disc on the worker for games whose library
     /// record has none yet (a library scanned before EmuWiz recorded them),
     /// keyed by the exact file they were read from. Kept for this session;
-    /// the next library scan records them.
+    /// the next library scan records them (once the system is vouched for,
+    /// even when nothing else in the folder changed).
     pub(super) title_ids: BTreeMap<TitleKey, Result<String, String>>,
     /// Title-ID reads under way, one per game, each on its own thread
     /// (never the shared worker, so a disc that stops answering holds
@@ -365,13 +376,19 @@ pub(super) enum Job {
 }
 
 pub(super) enum Outcome {
-    Read(Vec<DriveSaves>, BTreeMap<PathBuf, DriveHistory>),
+    /// The drives, their history, and why Play's xemu cannot be told
+    /// (then nothing is backed up or restored from this page).
+    Read(
+        Vec<DriveSaves>,
+        BTreeMap<PathBuf, DriveHistory>,
+        Option<String>,
+    ),
     Exported(Result<PathBuf, String>),
     BackedUp(Result<(), String>),
     Previewed(Result<(Box<SaveSnapshot>, Box<DriveRestorePreview>), String>),
     /// Ok(true) when xemu was found running again right after the swap.
     Restored(Result<bool, String>),
-    Undone(Result<bool, String>),
+    Undone(Result<bool, xbox_drive::DriveUndoError>),
     Deleted(Result<(), String>),
 }
 
@@ -429,9 +446,9 @@ fn now() -> u64 {
 pub(super) fn run(job: Job) -> Outcome {
     match job {
         Job::Read => {
-            let (drives, eeproms) = read_drives();
+            let (drives, eeproms, undecided) = read_drives();
             let history = history_of(&drives, &eeproms);
-            Outcome::Read(drives, history)
+            Outcome::Read(drives, history, undecided)
         }
         Job::Backup {
             drive,
@@ -562,21 +579,17 @@ pub(super) fn read_title_id(
         ))
 }
 
-fn read_drives() -> (Vec<DriveSaves>, BTreeMap<PathBuf, PathBuf>) {
+fn read_drives() -> (Vec<DriveSaves>, BTreeMap<PathBuf, PathBuf>, Option<String>) {
     #[cfg(test)]
-    return (Vec::new(), BTreeMap::new());
+    return (Vec::new(), BTreeMap::new(), None);
     #[cfg(not(test))]
     {
-        let chosen = crate::emulator_install_choice::chosen_program("xemu");
-        let Some(roots) = crate::emulator_setup::readiness_input::xemu_launch_roots(
-            chosen.as_deref(),
-            Vec::new(),
-        ) else {
-            return (Vec::new(), BTreeMap::new());
+        // Play's own inputs, so the drive marked is the one Play starts.
+        let inputs = crate::emulator_setup::play_copy::XemuPlayInputs::load();
+        let Some(roots) = inputs.roots() else {
+            return (Vec::new(), BTreeMap::new(), None);
         };
-        let play = archivefs_core::launch::xemu_choice(&roots, None)
-            .ok()
-            .map(|choice| choice.profile_id);
+        let (play, undecided) = play_profile(inputs.play_uses(&roots));
         let installs = archivefs_core::launch::xemu_installs(&roots, play.as_deref());
         let mut eeproms = BTreeMap::new();
         for install in &installs {
@@ -595,8 +608,30 @@ fn read_drives() -> (Vec<DriveSaves>, BTreeMap<PathBuf, PathBuf>) {
             play.as_deref(),
             &archivefs_core::save_snapshots::history::default_closure_observer(),
         );
-        (found, eeproms)
+        (found, eeproms, undecided)
     }
+}
+
+/// The settings folder of the xemu Play starts, or why that cannot be said.
+fn play_profile(
+    answer: archivefs_core::launch::play_installation::PlayInstallation,
+) -> (Option<String>, Option<String>) {
+    use archivefs_core::launch::play_installation::PlayInstallation;
+    match answer {
+        PlayInstallation::Exact(facts) => (Some(facts.profile_id), None),
+        PlayInstallation::Ambiguous { reason, .. } => (None, Some(reason)),
+        PlayInstallation::Gone { what, .. } => (None, Some(what)),
+        PlayInstallation::NotYetShared { .. } => (None, None),
+    }
+}
+
+/// Said instead of restore while Play's xemu is undecided. Backing up only
+/// reads a drive, so it stays offered (owner 2026-12-22: never disable a
+/// backup merely because a restore would be unsafe).
+fn play_undecided_text(why: &str) -> String {
+    format!(
+        "EmuWiz cannot tell which xemu Play starts ({why}), so it restores no drive here until that is settled in Emulator Setup. Saves are still shown, drives can still be backed up, and Undo still works."
+    )
 }
 
 pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (String, bool) {
@@ -605,8 +640,10 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
         state.job = None;
     }
     match outcome {
-        Outcome::Read(drives, history) => {
+        Outcome::Read(drives, history, undecided) => {
             state.drives = Some(drives);
+            state.play_undecided = undecided;
+            state.read_at = Some(std::time::Instant::now());
             state.history = history;
             ("Xbox drives checked. No files were changed.".into(), true)
         }
@@ -620,15 +657,17 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
         }
         Outcome::Previewed(Ok((snapshot, preview))) => {
             state.confirm = Some((*snapshot, *preview));
+            // An earlier refusal says nothing about this confirmation.
+            state.feedback = None;
             (
-                "Checked what putting the drive back would change. Nothing was changed yet.".into(),
+                "Checked what restoring the entire Xbox virtual drive would change. Nothing was changed yet.".into(),
                 true,
             )
         }
         Outcome::Previewed(Err(why)) => settle(
             state,
             Err(why),
-            "The backup cannot be put back. Nothing was changed.",
+            "The entire Xbox virtual drive cannot be restored from this backup. Nothing was changed.",
         ),
         Outcome::Restored(result) => {
             state.drives = None;
@@ -644,7 +683,7 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
         }
         Outcome::Undone(result) => {
             state.drives = None;
-            settle(state, result.map(undone_text), UNDO_FAILED)
+            undo_settled(state, result)
         }
         Outcome::Exported(Ok(folder)) => {
             let message = format!(
@@ -665,6 +704,8 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
 const RESTORE_FAILED: &str = "The restore did not finish.";
 /// Undo's own result text (what is on the drive, what to do) follows.
 const UNDO_FAILED: &str = "Undo ran into a problem.";
+/// An Undo EmuWiz declined before touching anything; the reason follows.
+const UNDO_REFUSED: &str = "Undo was not done, and EmuWiz changed nothing on the drive.";
 
 /// What a finished restore says, `opened` when a program opened the drive
 /// while it was replaced.
@@ -673,6 +714,22 @@ fn restored_text(opened: bool) -> String {
         "The drive is back as it was in the backup, but a program (probably xemu) opened the drive while it was being replaced. EmuWiz reversed nothing, so as not to pull the drive away from it. Close xemu; if it changed the drive, Undo will say so, and the drive as it was before the restore is kept as a backup either way.".into()
     } else {
         "The drive is back as it was in the backup. Undo puts the previous drive back.".into()
+    }
+}
+
+/// What an Undo says: done, declined before anything was touched, or
+/// started and not finished as asked.
+fn undo_settled(
+    state: &mut State,
+    result: Result<bool, xbox_drive::DriveUndoError>,
+) -> (String, bool) {
+    match result {
+        Err(xbox_drive::DriveUndoError::Refused(why)) => settle(state, Err(why), UNDO_REFUSED),
+        result => settle(
+            state,
+            result.map(undone_text).map_err(|failed| failed.to_string()),
+            UNDO_FAILED,
+        ),
     }
 }
 
@@ -720,11 +777,42 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+/// How soon a drive that was open is looked at again while the page shows.
+const BUSY_DRIVE_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl State {
+    /// Some drive was not read because it was open.
+    fn waiting_for_a_drive(&self) -> bool {
+        self.drives
+            .as_ref()
+            .is_some_and(|drives| drives.iter().any(|drive| drive.busy))
+    }
+
+    /// Time to look again at a drive that was open (only the process check
+    /// runs until it is closed).
+    fn look_again_when_closed(&self) -> bool {
+        self.waiting_for_a_drive()
+            && self
+                .read_at
+                .is_none_or(|at| at.elapsed() >= BUSY_DRIVE_RECHECK)
+    }
+}
+
 /// The Xbox section of an Xbox game's Saves page.
 pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::library::Game) {
     ui.add_space(theme::SPACE_SM);
     ui.heading("Xbox saves");
     let busy = app.saves_states.xbox.job.is_some();
+    // The list stays on screen while it is read again (no blinking), and
+    // nothing is re-read under an open restore confirmation.
+    if !busy
+        && app.saves_states.xbox.confirm.is_none()
+        && app.saves_states.xbox.look_again_when_closed()
+    {
+        app.start_xbox_recheck();
+    } else if app.saves_states.xbox.waiting_for_a_drive() {
+        ui.ctx().request_repaint_after(BUSY_DRIVE_RECHECK);
+    }
     if app.saves_states.xbox.drives.is_none() && !busy {
         app.start_xbox_saves("Reading Xbox drives", Job::Read);
     }
@@ -847,7 +935,9 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
                     )),
                 };
             });
-            ui.weak(if drive.in_use_by_play {
+            ui.weak(if app.saves_states.xbox.play_undecided.is_some() {
+                format!("On an xemu drive ({})", drive.drive.display())
+            } else if drive.in_use_by_play {
                 format!("On the drive Play uses ({})", drive.drive.display())
             } else {
                 format!(
@@ -969,9 +1059,15 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                     "Not enough free space. Free some space, or delete an old drive backup below, then try again.",
                 );
             }
+            // A look after the confirmation opened may find Play's xemu
+            // undecided: then this restore is not offered either.
+            let decided = app.saves_states.xbox.play_undecided.is_none();
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy && enough, egui::Button::new(RESTORE_DRIVE_BUTTON))
+                    .add_enabled(
+                        !busy && enough && decided,
+                        egui::Button::new(RESTORE_DRIVE_BUTTON),
+                    )
                     .clicked()
                 {
                     app.saves_states.xbox.confirm = None;
@@ -1068,6 +1164,10 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
         });
         return;
     }
+    let undecided = app.saves_states.xbox.play_undecided.clone();
+    if let Some(why) = &undecided {
+        ui.colored_label(theme::warning(ui), play_undecided_text(why));
+    }
     ui.collapsing("Whole drive backups", |ui| {
         for drive in drives {
             let history = app
@@ -1154,6 +1254,7 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                             Some((drive.drive.clone(), snapshot.clone()));
                     }
                     if history.backup_limit.is_none()
+                        && undecided.is_none()
                         && ui
                         .add_enabled(
                             !busy,
@@ -1472,5 +1573,95 @@ mod tests {
         );
         let (message, _) = settle(&mut state, Err("The Undo WAS done: x.".into()), UNDO_FAILED);
         assert_eq!(message, "Undo ran into a problem. The Undo WAS done: x.");
+    }
+
+    /// The drive marked as Play's is the one Play's own answer names; when
+    /// Play cannot tell (several copies, or its copy cannot start), no drive
+    /// is marked and the reason is kept for the page; an emulator not wired
+    /// yet keeps the page as it was.
+    #[test]
+    fn the_drive_marked_as_play_s_follows_play_s_own_answer() {
+        use archivefs_core::launch::play_installation::PlayInstallation;
+        let ambiguous = PlayInstallation::Ambiguous {
+            emulator: "xemu".into(),
+            reason: "there is more than one xemu here".into(),
+        };
+        assert_eq!(
+            play_profile(ambiguous),
+            (None, Some("there is more than one xemu here".into()))
+        );
+        let gone = PlayInstallation::Gone {
+            emulator: "xemu".into(),
+            what: "the xemu you chose to use cannot be started".into(),
+        };
+        assert_eq!(
+            play_profile(gone),
+            (
+                None,
+                Some("the xemu you chose to use cannot be started".into())
+            ),
+            "the reason is what turns restore off"
+        );
+        assert_eq!(
+            play_profile(PlayInstallation::NotYetShared {
+                emulator: "xemu".into()
+            }),
+            (None, None)
+        );
+        let text = play_undecided_text("there is more than one xemu here");
+        assert!(text.contains("there is more than one xemu here"));
+        assert!(text.contains("restores no drive"));
+        assert!(text.contains("can still be backed up"));
+        assert!(text.contains("Undo still works"));
+    }
+
+    /// A drive that was open when read is looked at again ten seconds later
+    /// while the page shows, so "open" does not stay after xemu closes; a
+    /// page whose drives were all read never reads them again by itself.
+    #[test]
+    fn a_drive_that_was_open_is_looked_at_again_after_a_while() {
+        let drive = |busy| xbox_drive::DriveSaves {
+            drive: "/d/xbox_hdd.qcow2".into(),
+            used_by: vec!["xemu".into()],
+            in_use_by_play: true,
+            listing: Err("Another program has this drive open. Close it first.".into()),
+            busy,
+        };
+        let mut state = State {
+            drives: Some(vec![drive(true)]),
+            read_at: Some(std::time::Instant::now()),
+            ..State::default()
+        };
+        assert!(state.waiting_for_a_drive());
+        assert!(!state.look_again_when_closed(), "not at once");
+        state.read_at = std::time::Instant::now().checked_sub(BUSY_DRIVE_RECHECK);
+        assert!(state.look_again_when_closed());
+        state.drives = Some(vec![drive(false)]);
+        assert!(!state.waiting_for_a_drive() && !state.look_again_when_closed());
+    }
+
+    /// A refused Undo (xemu used since, drive open, already undone) is not
+    /// "a problem": it says the Undo was not done and the drive not changed.
+    #[test]
+    fn a_refused_undo_says_it_was_not_done_not_that_it_ran_into_a_problem() {
+        let mut state = State::default();
+        let (message, ok) = undo_settled(
+            &mut state,
+            Err(xbox_drive::DriveUndoError::Refused(
+                "The drive has changed since this restore.".into(),
+            )),
+        );
+        assert!(!ok);
+        assert_eq!(
+            message,
+            "Undo was not done, and EmuWiz changed nothing on the drive. The drive has changed since this restore."
+        );
+        let (message, _) = undo_settled(
+            &mut state,
+            Err(xbox_drive::DriveUndoError::Failed(
+                "The Undo WAS done: x.".into(),
+            )),
+        );
+        assert!(message.starts_with("Undo ran into a problem."), "{message}");
     }
 }

@@ -54,8 +54,8 @@ lower-snake-case result on stdout, and keeps prose diagnostics off stdout.
 emuwiz-cli retroarch-cheat-source-list
 emuwiz-cli retroarch-cheat-source-fetch libretro-buildbot-cheats --json
 emuwiz-cli retroarch-cheat-source-inspect libretro-buildbot-cheats
-emuwiz-cli retroarch-cheat-setup --source libretro-buildbot-cheats --dry-run
-emuwiz-cli retroarch-cheat-setup --source libretro-buildbot-cheats --offline --yes
+emuwiz-cli retroarch-cheat-setup --source libretro-buildbot-cheats --core genesis_plus_gx --dry-run
+emuwiz-cli retroarch-cheat-setup --source libretro-buildbot-cheats --core genesis_plus_gx --offline --yes
 ```
 
 Setup shows source name/ID/URL, exact commit, fetch time, archive SHA-256, validation state,

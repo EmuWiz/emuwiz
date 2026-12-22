@@ -1,0 +1,183 @@
+//! Detect Systems: a library change that arrives while its folders are being
+//! read is read again afterwards, never lost.
+use super::*;
+
+fn nothing_found() -> confirmed_folders_page::FolderSystems {
+    confirmed_folders_page::FolderSystems {
+        rules: Vec::new(),
+        candidates: Vec::new(),
+        note: None,
+        reasons: Vec::new(),
+        review: None,
+        stopped_part_way: None,
+        unsystemed: Default::default(),
+        choices: Vec::new(),
+        effect: None,
+    }
+}
+
+#[test]
+fn a_library_change_during_a_folder_read_is_read_again_when_it_ends() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // A read is running and the library changes meanwhile.
+    app.folder_systems.job = Some(1);
+    app.folder_systems.library_changed_during_read = true;
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(
+        !app.folder_systems.loaded,
+        "the answer predates the library change: it must be read again"
+    );
+    assert!(!app.folder_systems.library_changed_during_read);
+    // An undisturbed read is final.
+    app.folder_systems.job = Some(2);
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(app.folder_systems.loaded);
+}
+
+#[test]
+fn a_refused_library_load_keeps_the_reload_request_and_the_next_one_runs_once() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // Another load is running: the request (a scan finished) is kept.
+    app.load_job = Some(7);
+    assert!(!app.library_reload_due(true));
+    assert!(app.library_reload_wanted, "the request must not be used up");
+    assert!(
+        !app.library_reload_due(false),
+        "still refused while it runs"
+    );
+    assert!(app.library_reload_wanted);
+    // The next possible moment: it runs, exactly once.
+    app.load_job = None;
+    assert!(app.library_reload_due(false));
+    assert!(!app.library_reload_due(false), "one reload per request");
+    assert!(!app.library_reload_wanted);
+}
+
+#[test]
+fn a_library_that_arrives_during_a_folder_read_goes_through_the_event_path() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    // A read of the folders is running when a scan's new library arrives.
+    app.folder_systems.job = Some(11);
+    app.load_job = Some(12);
+    answers
+        .send(Event::Finished {
+            id: 12,
+            outcome: Ok(Payload::Library(std::sync::Arc::new(Library::new(
+                Vec::new(),
+            )))),
+        })
+        .unwrap();
+    // The one place the backend's answers are taken (the page frame calls it
+    // on routes that draw the shell).
+    app.poll(&context);
+    assert!(
+        app.folder_systems.library_changed_during_read,
+        "the arriving library must be remembered, not set by hand"
+    );
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(!app.folder_systems.loaded, "it is read again");
+}
+
+#[test]
+fn something_that_stopped_part_way_is_a_failed_activity_and_still_refreshes_the_page() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let id = app
+        .activity
+        .queue("Confirming folder systems", Route::FolderSystems, false);
+    app.activity.start(id);
+    app.folder_systems.job = Some(id);
+    let mut found = nothing_found();
+    found.note = Some("Confirming stopped part-way (disk full).".into());
+    found.stopped_part_way = Some("disk full".into());
+    answers
+        .send(Event::Finished {
+            id,
+            outcome: Ok(Payload::FolderSystems(found)),
+        })
+        .unwrap();
+    // The one place the backend's answers are taken (the page frame calls it
+    // on routes that draw the shell).
+    app.poll(&context);
+    assert_eq!(app.activity.failed(), 1, "not a finished activity");
+    assert!(app.folder_systems.job.is_none(), "the page took the answer");
+    assert!(
+        app.folder_systems
+            .result
+            .as_deref()
+            .is_some_and(|text| text.contains("part-way")),
+        "the page says part was done"
+    );
+}
+
+#[test]
+fn the_automatic_reread_keeps_an_error_a_person_s_action_left_and_an_outdated_read_keeps_the_folder_to_tick()
+ {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.folder_systems.error = Some("nothing could be confirmed".into());
+    app.folder_systems.error_from_action = true;
+    app.folder_systems.job = Some(1);
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(
+        app.folder_systems.error.is_some(),
+        "the re-read must not wipe it"
+    );
+    // An error from the automatic read itself is cleared by a good read.
+    app.folder_systems.error_from_action = false;
+    app.folder_systems.job = Some(2);
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(app.folder_systems.error.is_none());
+    // A read the library has since outdated does not use up the folder to tick.
+    app.folder_systems.wanted = Some(("/games/C64".into(), "Commodore 64".into()));
+    app.folder_systems.job = Some(3);
+    app.folder_systems.library_changed_during_read = true;
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(app.folder_systems.wanted.is_some());
+    app.folder_systems.job = Some(4);
+    app.finish_folder_systems(Ok(nothing_found()));
+    assert!(
+        app.folder_systems.wanted.is_none(),
+        "the current read uses it"
+    );
+}
+
+#[test]
+fn a_count_taken_while_the_library_changed_is_not_kept_and_the_page_is_read_again() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let key = (
+        std::path::PathBuf::from("/games/Disks"),
+        "Commodore 64".to_string(),
+    );
+    let counted = || {
+        let mut found = nothing_found();
+        found.effect = Some((key.0.clone(), key.1.clone(), Default::default()));
+        found
+    };
+    app.folder_systems.effects_asked.insert(key.clone());
+    app.folder_systems.job = Some(1);
+    app.folder_systems.library_changed_during_read = true;
+    app.finish_folder_systems(Ok(counted()));
+    assert!(
+        app.folder_systems.effects.is_empty(),
+        "an outdated count is not kept"
+    );
+    assert!(!app.folder_systems.loaded, "the page is read again");
+    assert!(!app.folder_systems.effects_asked.contains(&key));
+    // A count with no change meanwhile is kept.
+    app.folder_systems.job = Some(2);
+    app.finish_folder_systems(Ok(counted()));
+    assert!(app.folder_systems.effects.contains_key(&key));
+}
