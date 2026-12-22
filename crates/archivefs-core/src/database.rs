@@ -13085,11 +13085,15 @@ fn persist_one_folder(
                     // An unchanged disc already read as Xbox keeps its
                     // report: one new file in the source does not read
                     // every known Xbox disc again. The rest are read by the
-                    // shared loop below (Cancel, read-error limit); a read
-                    // error keeps no report, so the next scan tries again.
-                    if outcome.change != ArchiveChangeKind::Unchanged
-                        || !database.reported_as_xbox(outcome.archive_id)?
-                    {
+                    // shared loop below (Cancel, read-error limit). A
+                    // changed disc's old report goes first, so a read that
+                    // is skipped or fails leaves none and the next scan
+                    // reads it.
+                    let changed = outcome.change != ArchiveChangeKind::Unchanged;
+                    if changed {
+                        database.persist_identity_report(outcome.archive_id, archive, None)?;
+                    }
+                    if changed || !database.reported_as_xbox(outcome.archive_id)? {
                         xbox_discs.push((archive, outcome.archive_id, XboxDisc::Confirmed));
                     }
                 } else {
@@ -17687,6 +17691,38 @@ mod tests {
             recorded_title(&database, "xbox/Three (USA).iso").as_deref(),
             Some("4D530058")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A recognised disc that changes keeps no old report while its new
+    /// read waits (Cancel here): the next scan reads it and records the new
+    /// title ID.
+    #[test]
+    fn a_changed_disc_whose_read_waits_is_read_by_the_next_scan() {
+        let root = temp_dir("xbe-changed-disc");
+        let (source, mount) = (root.join("source"), root.join("mount"));
+        let name = "xbox/Some Game (USA).iso";
+        let path = write_archive_file(&source, name, &synthetic_xbox_disc());
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        assert_eq!(recorded_title(&database, name).as_deref(), Some("4D530058"));
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, synthetic_xbox_disc_titled(0x4D53_00D1)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(10))
+            .unwrap();
+        scan_with(&mut database, &config, true, || {});
+        assert_eq!(
+            recorded_title(&database, name),
+            None,
+            "the old title ID is not kept for a changed disc"
+        );
+        scan_and_persist(&mut database, &config, "rescan").unwrap();
+        assert_eq!(recorded_title(&database, name).as_deref(), Some("4D5300D1"));
         let _ = fs::remove_dir_all(&root);
     }
 
