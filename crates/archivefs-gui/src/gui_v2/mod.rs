@@ -1102,7 +1102,7 @@ impl App {
         }
         // The old list is freed elsewhere: this frame still holds a copy, and
         // freeing it here could hold the window for seconds.
-        free_later::free_shared(std::mem::replace(&mut self.library, library));
+        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
         // Play asks this library which discs make one game: the launch side
         // holds no library snapshot of its own until a scan loads one.
         self.library.publish_launch_media();
@@ -1142,7 +1142,7 @@ impl App {
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
         if let Some(index) = self.artwork.index.take() {
-            free_later::free_shared(index);
+            free_later::free_shared_large(index);
         }
         self.artwork.index_loading = false;
         self.index_job = None;
@@ -3673,6 +3673,7 @@ impl eframe::App for App {
         self.poll_romm_title();
         self.saved_recheck.poll();
         self.poll_auto_identify(ui.ctx());
+        self.note_quiet(ui.ctx());
         self.folder_check.poll();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {

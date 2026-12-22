@@ -583,6 +583,8 @@ impl State {
     }
 
     fn finish(&mut self, now: Instant, result: Result<AutoPassReport, String>) {
+        // Finished, stopped or failed: a pass leaves much free memory behind.
+        super::free_later::hand_back_soon();
         self.receiver = None;
         self.cancel = None;
         self.running = None;
@@ -1066,9 +1068,13 @@ fn production_pass(
 impl super::App {
     /// Other work a background pass must not run beside.
     fn other_library_work(&self) -> bool {
+        self.activity.library_work_active() || self.library_work_beside_activity()
+    }
+
+    /// Library work that Activity does not list, or not at once.
+    fn library_work_beside_activity(&self) -> bool {
         self.load_job.is_some()
             || self.scan_job.is_some()
-            || self.activity.library_work_active()
             || self.saved_recheck.busy()
             || self.game_dat_check.busy()
             || self.folder_check.busy()
@@ -1135,6 +1141,24 @@ impl super::App {
             }
             (None, None) => {}
         }
+    }
+
+    /// Tells the worker that gives memory back whether this is a quiet moment.
+    /// A game being played is one, once its start is over.
+    pub(super) fn note_quiet(&self, ctx: &egui::Context) {
+        const STARTING: Duration = Duration::from_secs(30);
+        if ctx.input(|input| !input.raw.events.is_empty() || input.pointer.any_down()) {
+            super::free_later::note_input();
+        }
+        let launch = self.native_workflows.as_ref().and_then(|w| w.launch_job());
+        let job_running = self.activity.jobs.iter().any(|(id, job)| {
+            job.active() && job.library_work && !(Some(*id) == launch && job.elapsed() >= STARTING)
+        });
+        super::free_later::note_working(
+            job_running
+                || self.auto_identify.running.is_some()
+                || self.library_work_beside_activity(),
+        );
     }
 
     pub(super) fn poll_auto_identify(&mut self, ctx: &egui::Context) {

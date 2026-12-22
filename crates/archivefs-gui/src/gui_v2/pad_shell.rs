@@ -313,6 +313,9 @@ impl App {
             .filter_map(|e| shell.nav.feed(e, now, focused))
             .collect();
         commands.extend(shell.nav.tick(now, focused));
+        if !commands.is_empty() {
+            super::free_later::note_input();
+        }
         if shell.nav.repeating() {
             context.request_repaint_after(std::time::Duration::from_millis(20));
         }
