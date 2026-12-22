@@ -196,3 +196,53 @@ fn a_running_retroarch_refuses_both_install_and_undo() {
     assert_eq!(undone.status, SharedApplyStatus::Success);
     assert!(!bench.file.exists());
 }
+
+#[test]
+fn only_a_cheat_file_emuwiz_wrote_for_this_game_and_left_unchanged_is_offered() {
+    let bench = bench(None);
+    let game = bench.root.join("Game.zip");
+    fs::write(&game, b"game").unwrap();
+    // Chosen after the game file was last written.
+    fs::File::options()
+        .write(true)
+        .open(&game)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    let history = bench.root.join("history");
+    assert_eq!(written_cht_for_game(&game, &history), WrittenCht::None);
+    bench.apply("first", &closed).unwrap();
+    assert_eq!(
+        written_cht_for_game(&game, &history),
+        WrittenCht::Ours(bench.file.clone())
+    );
+    // Another game is not this one.
+    assert_eq!(
+        written_cht_for_game(&bench.root.join("Other.zip"), &history),
+        WrittenCht::None
+    );
+    // A game file changed after the write.
+    fs::File::options()
+        .write(true)
+        .open(&game)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000))
+        .unwrap();
+    assert!(matches!(
+        written_cht_for_game(&game, &history),
+        WrittenCht::Unusable { why, .. } if why.contains("game file changed")
+    ));
+    fs::File::options()
+        .write(true)
+        .open(&game)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    // The player (or RetroArch) changed the cheat file since.
+    let changed = fs::read_to_string(&bench.file).unwrap() + "\n";
+    fs::write(&bench.file, changed).unwrap();
+    assert!(matches!(
+        written_cht_for_game(&game, &history),
+        WrittenCht::Unusable { why, .. } if why.contains("changed since EmuWiz wrote it")
+    ));
+}

@@ -71,6 +71,102 @@ fn written_by_emuwiz(destination: &Path, digest: &str, history_root: &Path) -> b
     })
 }
 
+/// Why a plain Play does not use the cheat file EmuWiz wrote for a game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrittenCht {
+    /// EmuWiz's own record names this game, and the file is still exactly what
+    /// EmuWiz last wrote there.
+    Ours(std::path::PathBuf),
+    /// EmuWiz wrote no cheat file for this game (nothing to say).
+    None,
+    /// EmuWiz did write one, but it cannot be used as it is: the words say why.
+    Unusable {
+        file: std::path::PathBuf,
+        why: String,
+    },
+}
+
+/// The RetroArch cheat file that Cheats & Mods wrote for exactly `game`, when
+/// it is still byte for byte what EmuWiz last wrote there. The record names
+/// the game file (path), not its checksum, so a game file changed after the
+/// write (newer than the record) is refused: the cheats were chosen for what
+/// the file was then.
+#[must_use]
+pub fn written_cht_for_game(game: &Path, history_root: &Path) -> WrittenCht {
+    let history = discover_shared_apply_history(history_root);
+    let mut newest: Option<(u64, std::path::PathBuf, Option<String>)> = None;
+    for (_, journal) in &history.journals {
+        if journal.context.adapter != PreviewAdapter::RetroArch
+            || journal
+                .context
+                .selected_archive
+                .to_path_buf()
+                .ok()
+                .as_deref()
+                != Some(game)
+        {
+            continue;
+        }
+        let Ok(root) = journal.destination_root.to_path_buf() else {
+            continue;
+        };
+        for entry in &journal.entries {
+            if !matches!(
+                entry.outcome,
+                SharedApplyOutcome::InstalledNew | SharedApplyOutcome::ReplacedExisting
+            ) {
+                continue;
+            }
+            let Ok(below) = entry.plan_entry.destination_relative_path.to_path_buf() else {
+                continue;
+            };
+            let file = root.join(below);
+            if is_cht(&file)
+                && newest
+                    .as_ref()
+                    .is_none_or(|n| journal.timestamp_unix_seconds >= n.0)
+            {
+                newest = Some((
+                    journal.timestamp_unix_seconds,
+                    file,
+                    entry.final_destination_digest.clone(),
+                ));
+            }
+        }
+    }
+    let Some((at, file, digest)) = newest else {
+        return WrittenCht::None;
+    };
+    let Ok(bytes) = read_cht(&file) else {
+        return WrittenCht::Unusable {
+            file,
+            why: "EmuWiz's cheat file for this game cannot be read now".into(),
+        };
+    };
+    if digest.as_deref() != Some(sha_hex(&bytes).as_str()) {
+        return WrittenCht::Unusable {
+            file,
+            why: "this game's cheat file has changed since EmuWiz wrote it, so EmuWiz will not decide for it"
+                .into(),
+        };
+    }
+    let newer = std::fs::metadata(game).and_then(|m| m.modified()).map(|m| {
+        m.duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|d| d.as_secs() > at)
+    });
+    match newer {
+        Ok(false) => WrittenCht::Ours(file),
+        Ok(true) => WrittenCht::Unusable {
+            file,
+            why: "the game file changed after its cheats were chosen".into(),
+        },
+        Err(_) => WrittenCht::Unusable {
+            file,
+            why: "the game file cannot be checked".into(),
+        },
+    }
+}
+
 /// The same question for a preview, so that a replacement which would be
 /// refused is never offered for approval.
 pub fn retroarch_preview_replaceable(

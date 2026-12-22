@@ -100,6 +100,24 @@ fn xenia_activation_status_stays_not_confirmed() {
 }
 
 #[test]
+fn retroarch_activation_says_what_play_in_emuwiz_does_with_a_saved_cheat() {
+    let ctx = egui::Context::default();
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            show_cheat_activation_status(ui, "RetroArch", CheatActivationReadiness::Unknown);
+        });
+    });
+    assert!(rendered_text_contains(
+        &output,
+        "Play in EmuWiz starts RetroArch with the cheats you switched on"
+    ));
+    assert!(!rendered_text_contains(
+        &output,
+        "cannot confirm RetroArch will activate it"
+    ));
+}
+
+#[test]
 fn gamecube_cancel_notice_is_distinct_from_success_and_failure() {
     let directory = std::env::temp_dir().join(format!(
         "archivefs-gui-gamecube-cancel-{}",

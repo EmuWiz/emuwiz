@@ -2317,6 +2317,33 @@ impl NativeWorkflows {
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
                 }
+                // A cheat switched on in Cheats & Mods (RetroArch's own cheat
+                // file, written by EmuWiz and unchanged): RetroArch does not
+                // use it at a plain Play, so it goes through the same checked
+                // cheat launch, only with those cheats. Never after "Play
+                // without cheats"; a refusal says why and plain Play stays.
+                let mut not_used = None;
+                if !plain
+                    && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
+                    && let Ok(history) =
+                        archivefs_core::patch_manager::default_shared_history_root()
+                {
+                    match launch_readiness_page::installed_cheats::offer(r, &history) {
+                        launch_readiness_page::installed_cheats::Offer::Use { choice, note } => {
+                            self.app.launch_retroarch.start_installed_cheats(
+                                r.clone(),
+                                *choice,
+                                note,
+                            );
+                            self.app.launch_system_trial = None;
+                            return PlayOutcome::Started;
+                        }
+                        launch_readiness_page::installed_cheats::Offer::Ordinary(why) => {
+                            not_used = Some((r.clone(), why));
+                        }
+                        launch_readiness_page::installed_cheats::Offer::Nothing => {}
+                    }
+                }
                 // The same for a PlayStation 2 disc: its turned-on cheats as
                 // this game's PNACH, through the checked PCSX2 cheat launch.
                 if !plain
@@ -2334,6 +2361,9 @@ impl NativeWorkflows {
                     &mut self.app.launch_standalone,
                     &mut self.app.launch_amiga_whdload,
                 );
+                if let Some((r, why)) = not_used {
+                    self.app.launch_retroarch.note_not_used(&r, why);
+                }
                 // A one-time "Try anyway" is consumed by this attempt.
                 self.app.launch_system_trial = None;
                 PlayOutcome::Started

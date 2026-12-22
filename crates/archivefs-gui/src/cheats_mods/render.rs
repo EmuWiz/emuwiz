@@ -161,6 +161,11 @@ pub(crate) fn show_cheat_play_target_warning(
     );
 }
 
+/// What the page says about a cheat saved in RetroArch's own cheat file. RetroArch
+/// does not switch such a cheat on by itself; Play in EmuWiz does, for the cheats
+/// switched on in the file EmuWiz wrote and left unchanged.
+pub(crate) const RETROARCH_SAVED_NOTE: &str = "This cheat is saved, but RetroArch won't use it on its own. Play in EmuWiz starts RetroArch with the cheats you switched on (Game Details, Play). Starting RetroArch yourself does not use it.";
+
 pub(crate) fn show_cheat_activation_status(
     ui: &mut egui::Ui,
     emulator: &str,
@@ -197,6 +202,8 @@ pub(crate) fn show_cheat_activation_status(
             widgets::StatusTone::Warning,
             Some(if is_xenia {
                 "Patch files can be installed here, but EmuWiz does not currently confirm Xenia's patch activation state.".to_string()
+            } else if emulator == "RetroArch" {
+                RETROARCH_SAVED_NOTE.to_string()
             } else {
                 format!(
                     "EmuWiz can install the cheat file, but cannot confirm {emulator} will activate it automatically."

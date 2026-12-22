@@ -83,6 +83,7 @@ pub(crate) mod desmume;
 pub(crate) mod dosbox;
 #[path = "launch_readiness_page/flycast.rs"]
 pub(crate) mod flycast;
+pub(crate) mod installed_cheats;
 pub(crate) mod library_cheats;
 mod melonds_cheats;
 mod mgba;
@@ -3736,6 +3737,34 @@ impl RetroArchLaunchState {
             self.start(request, None);
             return;
         };
+        self.start_chosen(request, choice);
+    }
+
+    /// Plain Play of a game whose cheat file EmuWiz wrote and left unchanged:
+    /// the cheats switched on in it start on, through the same checked cheat
+    /// launch. `note` is what the Play card says. Every refusal comes back as
+    /// the launch's own reason, and "Play without cheats" stays one click away.
+    pub(crate) fn start_installed_cheats(
+        &mut self,
+        request: RetroArchLaunchRequest,
+        choice: retroarch_cheats::Choice,
+        note: String,
+    ) {
+        if self.is_active() {
+            return;
+        }
+        let key = RetroArchLaunchKey::from_request(&request);
+        self.start_chosen(request, choice);
+        self.cheats_left_out = Some((key, CheatsLeftOut::Known(note)));
+    }
+
+    /// Says on the card why a plain Play did not use a cheat that is switched on.
+    pub(crate) fn note_not_used(&mut self, request: &RetroArchLaunchRequest, note: String) {
+        let key = RetroArchLaunchKey::from_request(request);
+        self.cheats_left_out = Some((key, CheatsLeftOut::Known(note)));
+    }
+
+    fn start_chosen(&mut self, request: RetroArchLaunchRequest, choice: retroarch_cheats::Choice) {
         let key = RetroArchLaunchKey::from_request(&request);
         self.run_note = Some((request.expected_game_key.clone(), unix_now()));
         let probe = self
