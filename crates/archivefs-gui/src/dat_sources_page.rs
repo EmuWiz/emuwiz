@@ -10570,6 +10570,10 @@ pub(crate) fn local_dat_row_matches_filter(
     text_matches && status_matches
 }
 
+/// The parts of the page's one "Technical details".
+const IDENTITY_PROGRAMS: &str = "Game lists from your MAME and ScummVM programs";
+const OWNED_AND_MISSING: &str = "What you have and what is missing, by system";
+
 /// The one working No-Intro pack chooser; other pages point at it by name.
 pub(crate) const NO_INTRO_CHOOSER: &str = "Choose downloaded ZIP…";
 
@@ -10612,11 +10616,6 @@ pub(crate) fn show_dat_sources_page(
     }
 
     ui.label("Checking a catalogue only reads your games. Changes always require a separate preview and approval.");
-    widgets::technical_details(ui, "dat_source_safety_and_formats", |ui| {
-        ui.label(SAFE_PROMISE);
-        ui.label(READ_ONLY_PROMISE);
-        ui.label(format!("Supported catalogue formats: {SUPPORTED_FORMATS}"));
-    });
     ui.add_space(10.0);
 
     // The front of Verify is a compact health summary. Detailed source
@@ -10625,7 +10624,7 @@ pub(crate) fn show_dat_sources_page(
     verify_summary::show(ui, view);
     ui.add_space(12.0);
     widgets::full_width_card(ui, |ui| {
-        ui.strong("Last verification — match summary");
+        ui.strong("The last folder you checked");
         if let Some(audit) = &view.audit {
             ui.label(format!(
                 "{} · {}",
@@ -10642,10 +10641,9 @@ pub(crate) fn show_dat_sources_page(
                         .on_hover_text(category.meaning);
                 }
             });
-            ui.weak("Needs re-check: freshness is not assessed here. These are results from the last selected audit, not a new scan.");
+            ui.weak("These are the results from that check. Files changed since then are not in it; check the folder again to include them.");
         } else {
-            ui.label("Exact · Probable · Ambiguous · No match — not checked yet");
-            ui.weak("Needs re-check: not assessed. Choose Verify Games to check a folder against a DAT.");
+            ui.label("You have not checked a folder since EmuWiz was started. To compare one with a catalogue, choose Verify Games above.");
         }
     });
 
@@ -10744,7 +10742,6 @@ pub(crate) fn show_dat_sources_page(
     {
         action = Some(coverage_action);
     }
-    show_authority_projection_section(ui, &view.authority_rows, view.no_intro_checking);
     ui.add_space(12.0);
 
     egui::CollapsingHeader::new("Catalogue setup and verification")
@@ -11066,7 +11063,7 @@ fn show_authority_projection_section(
     rows: &[AuthorityProjectionRow],
     no_intro_checking: bool,
 ) {
-    egui::CollapsingHeader::new("Expected authority and freshness")
+    egui::CollapsingHeader::new("Which catalogue each system should have")
         // Keep the existing DAT management cards visible in the initial
         // viewport; the projection is available on demand without changing
         // the established page hierarchy.
@@ -11074,7 +11071,7 @@ fn show_authority_projection_section(
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "Coverage and freshness are separate: an active source is not automatically Current.",
+                    "What EmuWiz expects for each system. A catalogue can be in use and still be out of date.",
                 )
                 .color(theme::muted(ui))
                 .small(),
@@ -13856,13 +13853,6 @@ fn show_toolbar(
         if let Some(chosen) = put_back::show_put_back(ui, view) {
             action = Some(chosen);
         }
-
-        widgets::technical_details(ui, "dat_sources_config_path", |ui| {
-            ui.label(format!(
-                "Catalogue settings file: {}",
-                view.config_path.display()
-            ));
-        });
     });
     action
 }
@@ -17645,13 +17635,23 @@ impl ArchiveFsApp {
             dat_sources_page::show_dat_sources_page(ui, &view, &mut self.sources_ui.dat_sources_ui)
         };
         if !identify_rename && !simple_check {
-            widgets::technical_details(ui, "identity-provider-management", |ui| {
-                self.sources_ui.identity_providers.show(ui);
-            });
-            widgets::technical_details(ui, "dat-authority-dashboard", |ui| {
-                self.sources_ui
-                    .dat_authority
-                    .show(ui, database_state_path(&self.database_state));
+            // One entry for everything technical, each part under its own name.
+            widgets::technical_details(ui, "dat-page-technical", |ui| {
+                show_authority_projection_section(ui, &view.authority_rows, view.no_intro_checking);
+                egui::CollapsingHeader::new(IDENTITY_PROGRAMS).show(ui, |ui| {
+                    self.sources_ui.identity_providers.show(ui);
+                });
+                egui::CollapsingHeader::new(OWNED_AND_MISSING).show(ui, |ui| {
+                    self.sources_ui
+                        .dat_authority
+                        .show(ui, database_state_path(&self.database_state));
+                });
+                ui.label(READ_ONLY_PROMISE);
+                ui.label(format!("Supported catalogue formats: {SUPPORTED_FORMATS}"));
+                ui.label(format!(
+                    "Catalogue settings file: {}",
+                    view.config_path.display()
+                ));
             });
         }
         let action = action.or(assignment_action);

@@ -215,7 +215,7 @@ fn the_organise_hub_keeps_its_organisation_back_label() {
 /// so the card is only found once the page has scrolled.
 const DAT_PAGE_INTRO: &str =
     "Manage the trusted game identification data EmuWiz uses to check releases.";
-const DAT_PAGE_BELOW_FOLD: &str = "Saved catalogue inventory";
+const DAT_PAGE_BELOW_FOLD: &str = "Catalogues on this computer";
 
 /// A long page outside Check (DATs & Verification, the smoke's D5 page) pages
 /// with PageDown and PageUp, even while a button has keyboard focus.
@@ -270,6 +270,39 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
     let focused_paged = frame(&context, &mut app, size);
     assert_ne!(top_of(&focused_paged, DAT_PAGE_INTRO), Some(before));
     assert!(top_of(&focused_paged, DAT_PAGE_BELOW_FOLD).is_some());
+}
+
+/// Everything technical on the catalogue page is behind one entry, and each
+/// part of it has a name of its own.
+#[test]
+fn the_catalogue_page_has_one_technical_entry_that_names_its_parts() {
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, Vec::new());
+    app.router.current = Route::Section(Section::Dat);
+    let size = [1280.0, 9000.0];
+    frame(&context, &mut app, size);
+    let closed = frame(&context, &mut app, size);
+    let entries = text_bounds(&closed, "Technical details");
+    assert_eq!(entries.len(), 1, "one entry");
+    for part in [
+        "Which catalogue each system should have",
+        "Game lists from your MAME and ScummVM programs",
+        "What you have and what is missing, by system",
+    ] {
+        assert!(text_bounds(&closed, part).is_empty(), "{part}");
+    }
+    click(&context, &mut app, size, entries[0].center());
+    for _ in 0..30 {
+        frame(&context, &mut app, size);
+    }
+    let open = frame(&context, &mut app, size);
+    for part in [
+        "Which catalogue each system should have",
+        "Game lists from your MAME and ScummVM programs",
+        "What you have and what is missing, by system",
+    ] {
+        assert_eq!(text_bounds(&open, part).len(), 1, "{part}");
+    }
 }
 
 /// A focused text field keeps PageUp/PageDown for itself.

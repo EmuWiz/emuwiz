@@ -668,6 +668,63 @@ pub(crate) fn reference_inventory() -> Option<archivefs_core::identity_attention
     Some(inventory)
 }
 
+/// How many catalogues there are and where each number comes from, so it
+/// agrees with the list on the page, which holds only the person's own.
+pub(crate) fn in_plain_words(rows: &[InstalledCatalogueSummary]) -> String {
+    let count = |wanted: &dyn Fn(&InstalledCatalogueSummary) -> bool| {
+        rows.iter().filter(|row| wanted(row)).count()
+    };
+    counts_in_words(
+        count(&|row| matches!(row.reference, CatalogueRef::Local { .. })),
+        count(&|row| !matches!(row.reference, CatalogueRef::Local { .. })),
+        count(&|row| row.enabled && row.availability.is_ready()),
+        count(&|row| !row.enabled),
+        count(&|row| {
+            row.enabled
+                && matches!(
+                    row.availability,
+                    CatalogueAvailability::AggregateFolder { .. }
+                )
+        }),
+    )
+}
+
+fn counts_in_words(listed: usize, own: usize, usable: usize, off: usize, folders: usize) -> String {
+    let all = listed + own;
+    if all == 0 {
+        return "There are no catalogues yet. Import one, or let EmuWiz get one for you.".into();
+    }
+    let are = |n: usize| if n == 1 { "is" } else { "are" };
+    let mut text = match (listed, own) {
+        (_, 0) => format!(
+            "{listed} catalogue{} in your list.",
+            if listed == 1 { "" } else { "s" }
+        ),
+        (0, _) => format!(
+            "{own} catalogue{} that EmuWiz downloads itself.",
+            if own == 1 { "" } else { "s" }
+        ),
+        _ => format!(
+            "{all} catalogues: {listed} in your list and {own} that EmuWiz downloads itself."
+        ),
+    };
+    text.push_str(&format!(" {usable} can be used"));
+    if off > 0 {
+        text.push_str(&format!(", {off} {} switched off", are(off)));
+    }
+    match folders {
+        0 => {}
+        1 => text.push_str(", 1 is a folder that can hold several"),
+        n => text.push_str(&format!(", {n} are folders that can hold several")),
+    }
+    let not_now = all.saturating_sub(usable + off + folders);
+    if not_now > 0 {
+        text.push_str(&format!(", {not_now} cannot be used right now"));
+    }
+    text.push('.');
+    text
+}
+
 fn summary_usable(workflow: DatCatalogueWorkflow, summary: &InstalledCatalogueSummary) -> bool {
     summary.enabled
         && workflow.capability(summary)
@@ -783,6 +840,23 @@ fn availability_label(availability: &CatalogueAvailability, usable: bool) -> &'s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_count_says_where_each_number_comes_from() {
+        assert_eq!(
+            counts_in_words(466, 15, 469, 9, 2),
+            "481 catalogues: 466 in your list and 15 that EmuWiz downloads itself. 469 can be used, 9 are switched off, 2 are folders that can hold several, 1 cannot be used right now."
+        );
+        assert_eq!(
+            counts_in_words(1, 0, 0, 1, 0),
+            "1 catalogue in your list. 0 can be used, 1 is switched off."
+        );
+        assert_eq!(
+            counts_in_words(0, 1, 1, 0, 0),
+            "1 catalogue that EmuWiz downloads itself. 1 can be used."
+        );
+        assert!(counts_in_words(0, 0, 0, 0, 0).starts_with("There are no catalogues yet."));
+    }
 
     #[test]
     fn picker_starts_without_an_implicit_selection() {

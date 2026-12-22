@@ -3816,27 +3816,18 @@ impl NativeWorkflows {
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
         let inventory = if picker.loading {
-            "Reading the saved catalogue inventory…".to_owned()
+            "Counting your catalogues…".to_owned()
         } else if let Some(error) = &picker.error {
-            format!("Catalogue inventory unavailable: {error}")
+            format!("Your catalogues could not be counted: {error}")
         } else {
-            let rows = picker.summaries();
-            let ready = rows
-                .iter()
-                .filter(|row| row.enabled && row.availability.is_ready())
-                .count();
-            let disabled = rows.iter().filter(|row| !row.enabled).count();
-            format!(
-                "{} catalogue files on this computer: {ready} usable, {disabled} switched off",
-                rows.len()
-            )
+            crate::dat_catalogue_picker::in_plain_words(picker.summaries())
         };
         self.app.show_dat_sources_with_duel(ui);
         self.observe_dat_activity(activity);
         crate::ui::components::card(ui, |ui| {
-            ui.strong("Saved catalogue inventory");
+            ui.strong("Catalogues on this computer");
             ui.label(inventory);
-            ui.label("These counts describe catalogue files, not compatible selections or Verified games. Choose a platform in Identify Games, select compatible data, Preview, then confirm verification. Installing a catalogue does not check your games.");
+            ui.label("This counts catalogues, not games. EmuWiz checks your games against them in the background while automatic identification is on. To check one system yourself, open Identify Games.");
         });
         ui.heading("Import a catalogue");
         crate::ui::components::card(ui, |ui| {

@@ -10067,7 +10067,7 @@ mod dat_coverage_section {
         assert!(rendered_text_contains(&output, "Collection coverage"));
         assert!(rendered_text_contains(
             &output,
-            "Per-source verification details"
+            "How much of each catalogue you own"
         ));
     }
 }
