@@ -73,6 +73,9 @@ pub(crate) enum ReadinessAction {
     OpenActivity,
     /// A cheat launch was refused: start the same game with no cheats.
     PlayWithoutCheats,
+    /// The cheat file of this game is not as EmuWiz left it: use the cheats
+    /// in it for this game (ties it to the game's contents as they are now).
+    UseSavedCheats,
     /// A disc inside a ZIP: mount or unpack it for this play, then start it.
     PlayFromZip,
     /// Game Details only: bring "Look up online" into view. Never reads a
@@ -160,6 +163,10 @@ pub(crate) struct GameReadinessSummary {
     /// This game's last Play with cheats: cheats left out, and whether its
     /// saves are tracked as made with cheats (owner 2026-12-03).
     pub(crate) cheat_notes: Vec<crate::launch_readiness_page::CheatTrackingNote>,
+    /// The cheats switched on in the cheat file Cheats & Mods keeps for this
+    /// game, worked out from the file as it is now (never from the last
+    /// Play), with the button that goes with it.
+    pub(crate) cheats_line: Option<(String, ReadinessAction)>,
     /// Play is ready and at least one other emulator could also be chosen
     /// for this game (the shared launch-choice gate, so a blocked or
     /// unavailable one never counts). The card then also offers "Choose
@@ -1633,6 +1640,7 @@ fn base(
         findings: Vec::new(),
         attempt: None,
         cheat_notes: Vec::new(),
+        cheats_line: None,
         other_emulator_choosable: false,
         chosen_copy_aside: None,
         held_choice: None,
@@ -1893,6 +1901,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::AddArcadeFolder => "Add a ROM or BIOS folder",
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
+        ReadinessAction::UseSavedCheats => "Use them for this game",
         ReadinessAction::PlayFromZip => "Play from ZIP",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
         ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",
@@ -2135,6 +2144,14 @@ pub(crate) fn show(
                     action = Some(ReadinessAction::PlayOnceInstead);
                 }
                 // "Choose another emulator" is the card's main button.
+            });
+        }
+        if let Some((words, button)) = &summary.cheats_line {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(words);
+                if ui.small_button(action_label(*button)).clicked() {
+                    action = Some(*button);
+                }
             });
         }
         for note in &summary.cheat_notes {

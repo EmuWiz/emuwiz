@@ -1988,7 +1988,28 @@ impl NativeWorkflows {
         }
         summary.attempt = self.launch_attempts.for_game(game_id).cloned();
         summary.cheat_notes = self.app.launch_retroarch.cheat_notes_for_content(path);
+        summary.cheats_line = self.cheats_line(context, path);
         (summary, input)
+    }
+
+    /// The line under Play: the cheats that are on in the file Cheats & Mods
+    /// keeps for this game, from the file as it is now.
+    fn cheats_line(
+        &mut self,
+        context: &egui::Context,
+        path: &Path,
+    ) -> Option<(String, ReadinessAction)> {
+        use launch_readiness_page::installed_cheats::{CardButton, card_words};
+        let state = self
+            .installed_for(context, path, std::time::Duration::from_secs(5), true)?
+            .clone();
+        let (words, button) = card_words(&state)?;
+        let action = match button {
+            CardButton::PlayWithoutCheats => ReadinessAction::PlayWithoutCheats,
+            CardButton::UseForThisGame => ReadinessAction::UseSavedCheats,
+            CardButton::None => return None,
+        };
+        Some((words, action))
     }
 
     /// The switches of the game at `path`, while it runs with cheats.
@@ -2016,6 +2037,16 @@ impl NativeWorkflows {
         }
         if action == ReadinessAction::PlayWithoutCheats {
             return self.play_without_cheats(context, game_id);
+        }
+        if action == ReadinessAction::UseSavedCheats {
+            if let Some(path) = self
+                .selected
+                .clone()
+                .filter(|_| self.selected_game == Some(game_id))
+            {
+                self.use_earlier_cheats(context, &path);
+            }
+            return None;
         }
         if action == ReadinessAction::PlayFromZip {
             self.play_from_zip(game_id);
@@ -2258,15 +2289,21 @@ impl NativeWorkflows {
                 None => {}
             }
         }
+        let written_now = launch_readiness_page::installed_cheats::CHEAT_FILE_WRITES
+            .load(std::sync::atomic::Ordering::SeqCst);
         let needs = match &self.installed {
             None => true,
-            Some(entry) => entry.pending.is_none() && entry.at.elapsed() > fresh,
+            Some(entry) => {
+                entry.pending.is_none()
+                    && (entry.at.elapsed() > fresh || entry.writes != written_now)
+            }
         };
         if needs {
             self.spawn_installed(context, content, false);
         }
         let entry = self.installed.as_ref()?;
-        let current = entry.pending.is_none() && entry.at.elapsed() <= fresh;
+        let current =
+            entry.pending.is_none() && entry.at.elapsed() <= fresh && entry.writes == written_now;
         if current || stale_ok {
             entry.state.as_ref()
         } else {
@@ -2278,6 +2315,8 @@ impl NativeWorkflows {
         let Ok(data_dir) = archivefs_core::app_dirs::data_dir() else {
             return;
         };
+        let writes = launch_readiness_page::installed_cheats::CHEAT_FILE_WRITES
+            .load(std::sync::atomic::Ordering::SeqCst);
         let (sender, receiver) = mpsc::channel();
         let game = content.to_path_buf();
         let repaint = context.clone();
@@ -2296,6 +2335,7 @@ impl NativeWorkflows {
         self.installed = Some(InstalledEntry {
             content: content.to_path_buf(),
             at: std::time::Instant::now(),
+            writes,
             state: old,
             pending: Some((std::time::Instant::now(), receiver)),
         });
@@ -8520,6 +8560,8 @@ fn pending_play_is_live(pending: Option<(i64, u64)>, game: i64, pass: u64) -> bo
 struct InstalledEntry {
     content: PathBuf,
     at: std::time::Instant,
+    /// The write count when the read started; a later write makes it old.
+    writes: u64,
     state: Option<launch_readiness_page::installed_cheats::InstalledState>,
     pending: Option<(
         std::time::Instant,
@@ -8541,6 +8583,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::RecheckReadiness
         | ReadinessAction::CancelCheck
         | ReadinessAction::LookUpOnline
+        | ReadinessAction::UseSavedCheats
         | ReadinessAction::PlayFromZip
         | ReadinessAction::UseOtherCopy(_) => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),

@@ -169,6 +169,9 @@ fn tie_after_write(target: Option<&Target>, data_dir: &Path, file: &Path) {
     if let Some(game) = target.and_then(|t| t.game_file.as_deref()) {
         let _ = archivefs_core::patch_manager::record_tie(data_dir, game, file);
     }
+    // After the tie: a page that reads again now sees the new state.
+    crate::launch_readiness_page::installed_cheats::CHEAT_FILE_WRITES
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The cheats RetroArch has for a game now, each with a switch.
@@ -743,6 +746,11 @@ mod tests {
         // The button's own write is tied to the game's contents, so that Play
         // uses exactly what is on in the file: nothing now, then the cheat.
         let data = root.join("data");
+        let writes = || {
+            crate::launch_readiness_page::installed_cheats::CHEAT_FILE_WRITES
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = writes();
         let state = crate::launch_readiness_page::installed_cheats::state(&game, &data);
         assert_eq!(
             state.written,
@@ -756,6 +764,10 @@ mod tests {
         settle(&mut list);
         let state = crate::launch_readiness_page::installed_cheats::state(&game, &data);
         assert_eq!(state.on, ["Mine"]);
+        assert!(
+            writes() > before,
+            "a write must tell the pages their answer is old"
+        );
         assert!(matches!(
             state.written,
             archivefs_core::patch_manager::WrittenCht::Ours(_)

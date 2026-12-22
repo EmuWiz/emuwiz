@@ -38,6 +38,11 @@ pub(crate) struct InstalledState {
     pub(crate) note: Option<String>,
 }
 
+/// Counts every write EmuWiz makes to a cheat file, so that a page showing
+/// what is on can tell its answer is out of date the moment one happens.
+pub(crate) static CHEAT_FILE_WRITES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// An archive is played through its own staged route, never this one.
 fn is_archive(game: &Path) -> bool {
     game.extension().is_some_and(|e| {

@@ -3364,43 +3364,6 @@ impl App {
     pub(super) fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
         let id = game.archive.id;
         let path = &game.archive.absolute_path;
-        // The cheats switched on in the file Cheats & Mods wrote: how many,
-        // before Play starts, with the way to play without them once.
-        let installed = self.native_workflows.as_mut().and_then(|workflows| {
-            workflows
-                .installed_for(ui.ctx(), path, std::time::Duration::from_secs(20), true)
-                .cloned()
-        });
-        if let Some((words, button)) = installed
-            .as_ref()
-            .and_then(crate::launch_readiness_page::installed_cheats::card_words)
-        {
-            use crate::launch_readiness_page::installed_cheats::CardButton;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(words);
-                match button {
-                    CardButton::PlayWithoutCheats => {
-                        if ui.small_button("Play without cheats").clicked() {
-                            let route = self
-                                .native_workflows
-                                .as_mut()
-                                .and_then(|w| w.play_without_cheats(ui.ctx(), id));
-                            if let Some(route) = route {
-                                self.go(route);
-                            }
-                        }
-                    }
-                    CardButton::UseForThisGame => {
-                        if ui.small_button("Use them for this game").clicked()
-                            && let Some(w) = self.native_workflows.as_mut()
-                        {
-                            w.use_earlier_cheats(ui.ctx(), path);
-                        }
-                    }
-                    CardButton::None => {}
-                }
-            });
-        }
         let running = self
             .native_workflows
             .as_ref()
