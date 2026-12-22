@@ -35,7 +35,7 @@ pub(crate) enum Ask {
     Step(Step),
     Cancel,
     Pause,
-    /// Show this catalogue in the full list.
+    /// Show the catalogue with this id in the full list.
     FindCatalogue(String),
     /// The file the person chose for this catalogue.
     FileChosen {
@@ -317,6 +317,8 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
     egui::ScrollArea::vertical()
         .id_salt("status-list")
         .max_height(280.0)
+        // Without it the list is a strip of two lines, its buttons out of sight.
+        .min_scrolled_height(280.0)
         .auto_shrink([false, true])
         .show(ui, |ui| match step {
             Step::ShowCatalogueProblems => {
@@ -330,7 +332,6 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                                 "It names something else than the system set for it."
                             }
                         });
-                        ui.weak(problem.path.display().to_string());
                         if problem.what == ProblemKind::Missing {
                             let clicked = ui.button("Find the file").clicked();
                             if let Some(path) = crate::ui::picker::Dialog::new()
@@ -344,8 +345,9 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                                 });
                             }
                         } else if ui.button("Open it").clicked() {
-                            ask = Some(Ask::FindCatalogue(problem.name.clone()));
+                            ask = Some(Ask::FindCatalogue(problem.id.clone()));
                         }
+                        ui.weak(problem.path.display().to_string());
                     });
                 }
             }

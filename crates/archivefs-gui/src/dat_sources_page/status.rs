@@ -693,6 +693,39 @@ impl DatSourcesPageState {
         said
     }
 
+    /// Switches these catalogues on, saves the list and reads them. What the
+    /// person was still editing in the list stays as it is.
+    fn switch_on(&mut self, ids: &[String]) {
+        if self.is_busy() {
+            self.status_counts.said =
+                Some("Wait for the running catalogue work to finish first.".into());
+            return;
+        }
+        let mut saved = self.saved.clone();
+        let mut draft = self.draft.clone();
+        let mut on = 0;
+        for id in ids {
+            for registry in [&mut draft, &mut saved] {
+                if let Some(entry) = registry.get_mut(id) {
+                    entry.enabled = true;
+                }
+            }
+            on += usize::from(saved.get(id).is_some());
+        }
+        self.status_counts.said = Some(if on == 0 {
+            "It is not in your list any more.".into()
+        } else if self.save_registry(saved, &[]) {
+            self.draft = draft;
+            self.start_validate_matching(true);
+            match on {
+                1 => "1 catalogue is switched on.".into(),
+                on => format!("{on} catalogues are switched on."),
+            }
+        } else {
+            "The list could not be saved. Nothing changed.".into()
+        });
+    }
+
     /// Does what a button of the status says, where this page does it.
     /// `false`: the step belongs to another part of EmuWiz.
     pub(crate) fn take_status_step(&mut self, step: &Step) -> bool {
@@ -701,6 +734,10 @@ impl DatSourcesPageState {
         let action = match step {
             Step::RemoveOldEntries { folder, .. } => {
                 self.remove_old_entries(folder);
+                return true;
+            }
+            Step::SwitchOn { ids } => {
+                self.switch_on(ids);
                 return true;
             }
             Step::UseImported { pack_id } => {

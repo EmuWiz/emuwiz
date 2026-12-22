@@ -10383,6 +10383,10 @@ pub(crate) struct DatSourcesPageUi {
     pub(crate) show_unassigned_local_dat_sources: bool,
     /// Session-only practical navigation for long local DAT registries.
     pub(crate) local_source_query: String,
+    /// Scroll to the list once, as if its matches were asked for.
+    pub(crate) go_to_local_source: bool,
+    /// When the page last jumped to the list; see [`keep_jump`].
+    jumped_at: Option<f64>,
     pub(crate) local_source_status: LocalDatStatusFilter,
     /// Which source's detail disclosure is open.
     pub(crate) open_inspect: Option<String>,
@@ -10443,6 +10447,14 @@ pub(crate) struct DatSourcesPageUi {
 }
 
 impl DatSourcesPageUi {
+    /// Shows this one catalogue of the list, open and marked, and scrolls to
+    /// it. Details must be open for it to be seen.
+    pub(crate) fn show_entry(&mut self, id: &str) {
+        self.local_source_query = id.to_string();
+        self.local_source_status = LocalDatStatusFilter::All;
+        self.go_to_local_source = true;
+    }
+
     /// Forgets every unsubmitted choice.
     pub(crate) fn clear(&mut self) {
         self.simple = simple::SimpleCheckUi::default();
@@ -10454,6 +10466,7 @@ impl DatSourcesPageUi {
         self.open_platform_picker = None;
         self.platform_query.clear();
         self.local_source_query.clear();
+        self.go_to_local_source = false;
         self.local_source_status = LocalDatStatusFilter::All;
         self.open_audit_picker = None;
         self.open_combined_audit_picker = false;
@@ -10531,6 +10544,33 @@ fn local_dat_search_opens_list(ui: &egui::Ui, query: &str, show_matches: bool) -
         ui.data_mut(|d| d.insert_temp(id, query.clone()));
     }
     (show_matches || changed && !query.is_empty()).then_some(true)
+}
+
+/// Lets a jump win over a wheel that was turned before it. The wheel rolls on
+/// for a moment, and what is left of it would end the jump on the way: whoever
+/// scrolls and clicks at once would not see the list. After the jump itself a
+/// new turn of the wheel counts again.
+fn keep_jump(ui: &egui::Ui, jumped_at: &mut Option<f64>, jumps_now: bool) {
+    const JUMP: f64 = 0.3;
+    const ROLLS_ON: f64 = 1.0;
+    ui.input_mut(|input| {
+        if jumps_now {
+            *jumped_at = Some(input.time);
+        }
+        let Some(at) = *jumped_at else {
+            return;
+        };
+        let since = input.time - at;
+        let turned = input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::MouseWheel { .. }));
+        if since > ROLLS_ON || since > JUMP && turned {
+            *jumped_at = None;
+        } else {
+            input.smooth_scroll_delta = egui::Vec2::ZERO;
+        }
+    });
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -10723,7 +10763,7 @@ pub(crate) fn show_dat_sources_page(
         ui.label("Searches name, path, platform and catalogue id.");
     });
     let searching = !ui_state.local_source_query.trim().is_empty();
-    let mut show_matches = false;
+    let mut show_matches = std::mem::take(&mut ui_state.go_to_local_source);
     if searching {
         let matches = view
             .rows
@@ -10744,9 +10784,10 @@ pub(crate) fn show_dat_sources_page(
             } else {
                 format!("{matches} matching catalogue(s), including unassigned ones.")
             });
-            show_matches = matches > 0 && ui.button("Show matches").clicked();
+            show_matches |= matches > 0 && ui.button("Show matches").clicked();
         });
     }
+    keep_jump(ui, &mut ui_state.jumped_at, show_matches);
     ui.add_space(6.0);
 
     if action.is_none()
@@ -10894,10 +10935,20 @@ pub(crate) fn show_dat_sources_page(
                 format!("{} · {}", row.display_name, row.kind_label)
             };
             let name = (row.id.as_str(), ui_state.local_sources_all_changed);
+            // The one the page was opened for stands out and is open.
+            let asked_for = row.id == ui_state.local_source_query;
+            let mut frame = egui::Frame::NONE;
+            if asked_for {
+                frame = frame
+                    .stroke(ui.visuals().selection.stroke)
+                    .inner_margin(6.0);
+            }
             long_list::row(ui, listed, name, |ui| {
+                frame.show(ui, |ui| {
                 egui::CollapsingHeader::new(title)
                     .id_salt(("local-dat-source", row.id.as_str()))
                     .default_open(open)
+                    .open((asked_for && show_matches).then_some(true))
                     .show(ui, |ui| {
                         if action.is_none()
                             && let Some(row_action) = show_source_row(ui, row, view, ui_state)
@@ -10905,6 +10956,7 @@ pub(crate) fn show_dat_sources_page(
                             action = Some(row_action);
                         }
                     });
+                });
                 ui.add_space(8.0);
             });
         }

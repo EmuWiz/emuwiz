@@ -618,6 +618,19 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn games_wait_for_a_catalogue_for_test(&mut self, system: &str) {
+        self.status_counts = Some(LastCount {
+            systems_without_catalogue: vec![
+                archivefs_core::dat::workflow_status::SystemWithoutCatalogue {
+                    system: system.into(),
+                    games: 3,
+                },
+            ],
+            ..Default::default()
+        });
+    }
+
     pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
         self.enabled = enabled;
         if enabled {

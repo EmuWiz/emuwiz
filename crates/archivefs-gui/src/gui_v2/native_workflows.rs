@@ -3752,16 +3752,14 @@ impl NativeWorkflows {
                     list.local_source_status =
                         crate::dat_sources_page::LocalDatStatusFilter::Unassigned;
                     list.show_unassigned_local_dat_sources = true;
+                    list.go_to_local_source = true;
                     self.open_dat_details = true;
                 }
                 // Reading again also counts the library again.
                 (!done || *step == Step::ReadAgain).then_some(ask)
             }
-            Ask::FindCatalogue(name) => {
-                let list = &mut self.app.sources_ui.dat_sources_ui;
-                list.local_source_query = name.clone();
-                list.local_source_status = crate::dat_sources_page::LocalDatStatusFilter::All;
-                list.show_all_local_dat_sources = true;
+            Ask::FindCatalogue(id) => {
+                self.app.sources_ui.dat_sources_ui.show_entry(id);
                 self.open_dat_details = true;
                 Some(ask)
             }
@@ -3794,6 +3792,11 @@ impl NativeWorkflows {
     /// Whether a button of the status led into the details.
     pub(super) fn take_open_dat_details(&mut self) -> bool {
         std::mem::take(&mut self.open_dat_details)
+    }
+
+    /// Whether the catalogue page goes to its list when it is drawn next.
+    pub(super) fn jump_to_catalogues(&mut self) -> &mut bool {
+        &mut self.app.sources_ui.dat_sources_ui.go_to_local_source
     }
 
     pub(super) fn show_dat_sources(
