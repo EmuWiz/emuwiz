@@ -45,7 +45,7 @@ mod tests {
     #[test]
     fn only_rows_in_view_are_drawn_and_the_length_stays_right() {
         let context = egui::Context::default();
-        let mut frame = |offset: f32| {
+        let frame = |offset: f32| {
             let mut drawn = Vec::new();
             let mut length = 0.0;
             let _ = context.run(
