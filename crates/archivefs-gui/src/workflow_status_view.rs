@@ -110,6 +110,9 @@ pub(crate) fn show(
         for line in status.count_lines() {
             ui.label(line);
         }
+        if let Some(line) = status.waiting_line() {
+            ui.label(line);
+        }
         if let Some(line) = status.change_line() {
             ui.label(line);
         }

@@ -657,6 +657,231 @@ fn a_cheat_launch_runs_through_the_state_machine_and_reports_honestly() {
     assert!(state.cheat_lines(&other).is_empty());
 }
 
+/// Starts a cheat launch whose closed check answers "cannot tell" until
+/// `closed` is set, and whose write-back only counts into `written`; returns
+/// once the launch waits in the background for the close.
+fn launch_waiting_for_close(
+    world: &World,
+    closed: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    written: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    before: impl FnOnce(&mut RetroArchLaunchState),
+) -> RetroArchLaunchState {
+    use archivefs_core::launch::cheat_runtime::EmulatorClosedCheck;
+    use archivefs_core::launch::cheat_runtime_retroarch::RETROARCH_CLOSED_UNKNOWN;
+    use std::sync::atomic::Ordering;
+    let mut state = state_for(world, world.choice(CHT, &["Infinite Lives"]));
+    state.start_with_cheats(world.request.clone());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        state.poll();
+        if let Some((_, super::RetroArchLaunchStage::RunningCheats { session, .. })) =
+            state.tracked.as_mut()
+        {
+            let answer = closed.clone();
+            session.wait_until_emulator_closed(move || {
+                if answer.load(Ordering::SeqCst) {
+                    EmulatorClosedCheck::Closed
+                } else {
+                    EmulatorClosedCheck::Unknown(RETROARCH_CLOSED_UNKNOWN.into())
+                }
+            });
+            session.recheck_closed_at_once_for_test();
+            let count = written.clone();
+            session.after_exit(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                "written back".into()
+            });
+            break;
+        }
+        assert!(Instant::now() < deadline, "the launch never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    before(&mut state);
+    while state.waiting_for_close().is_none() {
+        state.poll();
+        assert!(Instant::now() < deadline, "never waited for the close");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    state
+}
+
+/// While the closed launch's kept folder is still being copied, after the
+/// close was proven, no RetroArch start replaces it (the note of where the
+/// files are would be lost); it is said why, and the note arrives (M1).
+#[test]
+fn no_retroarch_start_replaces_a_launch_still_copying_its_kept_folder() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let world = World::new("Genesis Plus GX");
+    let closed = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicUsize::new(0));
+    let mut state = launch_waiting_for_close(&world, &closed, &written, |_| {});
+    let copy = match state.tracked.as_mut() {
+        Some((_, super::RetroArchLaunchStage::ExitedCheats { session, .. })) => {
+            session.hold_durable_copy_for_test()
+        }
+        _ => panic!("expected the launch to wait in its ended stage"),
+    };
+    closed.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while written.load(Ordering::SeqCst) == 0 {
+        state.poll();
+        assert!(Instant::now() < deadline, "the close was never seen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Closed, written back, but the copy still going: still held.
+    let mut other = world.request.clone();
+    other.core_stem = "someone_else".into();
+    assert!(state.waiting_for_close().is_some());
+    assert!(state.blocked_by_other_launch(&other));
+    let hint = state.busy_hint();
+    assert!(hint.contains("putting away"), "{hint}");
+    state.start(other.clone(), None);
+    assert!(state.waiting_for_close().is_some(), "the launch stays");
+    // The copy ends: its note is kept, and RetroArch games start again.
+    let note = archivefs_core::launch::cheat_runtime::kept_folder_note(&world.root.join("kept"));
+    copy.send(note.clone()).unwrap();
+    while state.waiting_for_close().is_some() {
+        state.poll();
+        assert!(Instant::now() < deadline, "the copy never ended");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let notes = state.cheat_notes_for_content(&world.request.selected_content_path);
+    assert!(notes.iter().any(|n| n.text == note), "{notes:?}");
+    assert!(!state.blocked_by_other_launch(&other));
+}
+
+/// A restart without a cheat that was asked for is dropped once the close
+/// cannot be proven, and the player is told to press Play again: it never
+/// starts later on top of another game (M2).
+#[test]
+fn a_restart_without_a_cheat_is_dropped_when_the_close_cannot_be_proven() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let world = World::new("Genesis Plus GX");
+    let closed = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicUsize::new(0));
+    let request = world.request.clone();
+    let mut state = launch_waiting_for_close(&world, &closed, &written, |state| {
+        state.restart = Some((
+            request,
+            super::library_cheats::RestartWithout {
+                off: "lives".into(),
+                keep: Vec::new(),
+            },
+        ));
+    });
+    assert!(state.restart.is_none(), "dropped");
+    let notes = state.cheat_notes_for_content(&world.request.selected_content_path);
+    assert!(
+        notes.iter().any(|n| n.text == super::RESTART_DROPPED),
+        "{notes:?}"
+    );
+    // Proven closed later: nothing starts on its own.
+    closed.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.waiting_for_close().is_some() {
+        state.poll();
+        assert!(Instant::now() < deadline, "the close was never seen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!state.is_active(), "no restart on its own");
+}
+
+/// When EmuWiz cannot tell whether a launch's RetroArch has closed, the
+/// launch keeps waiting in the background: other emulators are not held up
+/// (the RetroArch launch is no longer active), every RetroArch start is
+/// refused with the reason while the waiting session stays, and once the
+/// close is proven the settings are written back once and RetroArch games
+/// start again.
+#[test]
+fn a_launch_waiting_for_retroarch_to_close_holds_up_only_retroarch_games() {
+    use archivefs_core::launch::cheat_runtime_retroarch::RETROARCH_CLOSED_UNKNOWN;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let world = World::new("Genesis Plus GX");
+    let closed = Arc::new(AtomicBool::new(false));
+    let written = Arc::new(AtomicUsize::new(0));
+    let mut state = launch_waiting_for_close(&world, &closed, &written, |_| {});
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    // Other emulators: not held up.
+    assert!(!state.is_active());
+    // RetroArch games: held, with the reason.
+    let mut other = world.request.clone();
+    other.core_stem = "someone_else".into();
+    assert!(state.blocked_by_other_launch(&other));
+    let hint = state.busy_hint();
+    assert!(hint.contains("still waiting for"), "{hint}");
+    assert!(hint.contains("Close RetroArch"), "{hint}");
+    state.start(other.clone(), None);
+    state.start_with_cheats(world.request.clone());
+    state.start_library_cheats(other.clone());
+    assert!(
+        state.waiting_for_close().is_some(),
+        "the waiting session stays"
+    );
+    let notes = state.cheat_notes_for_content(&world.request.selected_content_path);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.text.starts_with(RETROARCH_CLOSED_UNKNOWN)),
+        "{notes:?}"
+    );
+    assert_eq!(written.load(Ordering::SeqCst), 0, "never written blind");
+
+    // Closed: written back once, and RetroArch games start again.
+    closed.store(true, Ordering::SeqCst);
+    while state.waiting_for_close().is_some() {
+        state.poll();
+        assert!(Instant::now() < deadline, "the close was never seen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..5 {
+        state.poll();
+    }
+    assert_eq!(written.load(Ordering::SeqCst), 1);
+    assert!(!state.blocked_by_other_launch(&other));
+}
+
+#[test]
+fn game_details_shows_where_a_kept_folder_is_for_this_game_only() {
+    use archivefs_core::launch::cheat_runtime::{KEPT_FOLDER_NOTE_START, kept_folder_note};
+    let world = World::new("Genesis Plus GX");
+    let mut state = state_for(&world, world.choice(CHT, &["Infinite Lives"]));
+    state.start_with_cheats(world.request.clone());
+    run_state(&mut state);
+    let content = world.request.selected_content_path.clone();
+    let kept_notes = |state: &mut RetroArchLaunchState, content: &Path| {
+        state
+            .cheat_notes_for_content(content)
+            .into_iter()
+            .filter(|note| note.text.starts_with(KEPT_FOLDER_NOTE_START))
+            .collect::<Vec<_>>()
+    };
+    // Nothing was kept: no note.
+    assert!(kept_notes(&mut state, &content).is_empty());
+
+    // The ended session kept a folder: its note, with the path, for this game.
+    let kept = world.root.join("kept-cheats-example-system");
+    match state.tracked.as_mut() {
+        Some((_, super::RetroArchLaunchStage::ExitedCheats { session, .. })) => {
+            session.note(kept_folder_note(&kept));
+        }
+        _ => panic!("expected an exited cheat launch"),
+    }
+    let notes = kept_notes(&mut state, &content);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].attention);
+    assert!(
+        notes[0].text.contains(&kept.display().to_string()),
+        "{}",
+        notes[0].text
+    );
+    // Never for another game.
+    assert!(kept_notes(&mut state, &world.root.join("another-game.md")).is_empty());
+}
+
 #[test]
 fn a_cheat_launch_through_a_launcher_is_refused_and_keeps_normal_cleanup() {
     // The fixture RetroArch is a small program that execs a shell, so what is

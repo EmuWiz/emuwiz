@@ -42,6 +42,23 @@ pub const CANNOT_CHANGE_HERE: &str = "EmuWiz can't change saves in this folder. 
 /// Said with the copy: the game does not see it by itself.
 pub const COPY_IS_SEPARATE: &str = "The game keeps using the original save. When you want to play with the copy, you put it in place yourself; EmuWiz never copies changes back to the original.";
 
+/// The way out named wherever a writer refuses on such a drive.
+pub const COPY_FROM_SAVES_PAGE: &str = "To keep a checked copy on this computer, use \u{201c}Copy this save to this computer\u{2026}\u{201d} on the game's Saves page.";
+
+/// Shown with a save listed under a game only by its file name: no
+/// ownership is claimed for it or for a copy of it.
+pub const NOT_SURE_WHOSE: &str = "EmuWiz isn't sure this save belongs to this game, so it keeps no backups of it as this game's save. A copy made here is only a copy of this file.";
+
+/// The same, when backups taken before Play with cheats are listed for it.
+pub const BACKUPS_START_WHEN_TRACKED_SOME_KEPT: &str = "EmuWiz isn't sure this save belongs to this game, so it makes no new backups of it yet; the ones kept before Play with cheats are listed with this game's earlier saves. Play the game from EmuWiz: when EmuWiz sees the game read this save, it offers \u{201c}Track this save from now on\u{2026}\u{201d}, and backups start once you confirm.";
+
+/// Said with every copy made from such a drive: what two matching reads
+/// prove, and what they don't (as for checked copies).
+pub const COPY_WHILE_UNSURE: &str = "EmuWiz couldn't tell whether the game was open while it copied. It read the save twice and both readings matched, which shows only that the contents were the same at those two moments; it doesn't prove the save was complete.";
+
+/// The same save on an ordinary drive: how backups can start.
+pub const BACKUPS_START_WHEN_TRACKED: &str = "EmuWiz isn't sure this save belongs to this game, so it keeps no backups of it yet. Play the game from EmuWiz: when EmuWiz sees the game read this save, it offers \u{201c}Track this save from now on\u{2026}\u{201d}, and backups start once you confirm.";
+
 /// Said when the save cannot be copied to this computer (yet): a folder
 /// save, or a file over [`MAX_COPY_BYTES`].
 pub const CANNOT_COPY_YET: &str = "EmuWiz can't make a working copy of this save yet: it copies single save files up to 64 MiB, and this save is a folder or a larger file.";
@@ -82,6 +99,19 @@ pub fn closure_unknown_words(save: &Path, otherwise: impl Into<String>) -> Strin
     } else if why_not_copyable(save).is_some() {
         // A folder (kept disks) or a save EmuWiz cannot copy: never told to
         // copy it first.
+        format!("Nothing was changed. {CANNOT_CHANGE_HERE_NO_COPY}")
+    } else {
+        format!("{} {COPY_FROM_SAVES_PAGE}", refused_here())
+    }
+}
+
+/// [`closure_unknown_words`] for a writer whose save may have no
+/// "Copy this save to this computer" on the Saves page (the Save Editor opens
+/// any file): the shared sentence without naming that button.
+pub fn closure_unknown_words_naming_no_button(save: &Path, otherwise: impl Into<String>) -> String {
+    if !on_unwatchable_storage(save) {
+        otherwise.into()
+    } else if why_not_copyable(save).is_some() {
         format!("Nothing was changed. {CANNOT_CHANGE_HERE_NO_COPY}")
     } else {
         refused_here()
@@ -243,9 +273,19 @@ pub struct LocalCopy {
 
 impl LocalCopy {
     /// What to tell the person, for the save at `original`.
+    /// The result for a save EmuWiz has not tied to the game: where the copy
+    /// is, and that it is nobody's backup.
+    pub fn untied_summary(&self, original: &Path) -> String {
+        format!(
+            "Copied and checked. The copy is at {}. EmuWiz isn't sure this save belongs to this game, so the copy is not kept as the game's save or backup, and nothing restores it. The original file at {} was not changed; EmuWiz never copies anything back to it. {COPY_WHILE_UNSURE}",
+            self.path.display(),
+            original.display()
+        )
+    }
+
     pub fn summary(&self, original: &Path) -> String {
         format!(
-            "Copied and checked. {} EmuWiz never copies changes back to the original.",
+            "Copied and checked. {} EmuWiz never copies changes back to the original. {COPY_WHILE_UNSURE}",
             put_in_place(&self.path, original)
         )
     }

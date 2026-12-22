@@ -146,7 +146,11 @@ pub(crate) struct DatIdentityPresentation {
 /// how far to trust it. It never claims more certainty than the state itself
 /// carries - a probable/filename-only/ambiguous match says so explicitly.
 pub(crate) fn explain_verification(state: &DatVerificationState) -> String {
+    use archivefs_core::dat::dim_contents as dim;
     match state {
+        DatVerificationState::VerifiedSingleMatch { algorithm } if algorithm == dim::ALGORITHM => {
+            format!("{} {}", dim::VERIFIED, dim::VERIFIED_DETAIL)
+        }
         DatVerificationState::VerifiedSingleMatch { algorithm } => format!(
             "Exactly one catalogue entry matched this file's {algorithm} hash. This is a \
              cryptographically verified match."

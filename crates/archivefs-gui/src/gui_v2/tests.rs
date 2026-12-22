@@ -196,6 +196,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         history_view: Default::default(),
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
+        kept_cheat_files: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
         title_history: Default::default(),
@@ -7217,6 +7218,58 @@ fn gui_v2_browse_play_draws_only_visible_rows_of_a_huge_library_and_counts_it() 
         "the active search is shown and clearable"
     );
     assert!(!app.browse_play.reset_scroll_pending());
+}
+
+/// While a game is being checked, Play and what is happening are in
+/// view without scrolling, at the two window sizes people use most.
+#[test]
+fn gui_v2_library_play_cancel_and_the_reason_are_in_view_at_common_sizes() {
+    fn visible(shape: &egui::Shape, clip: egui::Rect, needle: &str, floor: f32) -> bool {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                text.galley.text() == needle && clip.contains_rect(rect) && rect.max.y <= floor
+            }
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .any(|shape| visible(shape, clip, needle, floor)),
+            _ => false,
+        }
+    }
+    for size in [[1280.0, 720.0], [1920.0, 1080.0]] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.library = Arc::new(Library::new(
+            (1..=40)
+                .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))
+                .collect(),
+        ));
+        app.indices = (0..app.library.games.len()).collect();
+        app.artwork.index = Some(Arc::new(MediaIndex::default()));
+        app.router.current = Route::BrowsePlayGame(5);
+        let output = frame(&context, &mut app, size);
+        // The bar at the bottom of the window is not part of the page.
+        let floor = size[1] - 56.0;
+        // Before the check starts there is nothing to cancel yet; Cancel is
+        // the same button row as Play, covered by the layout tests of
+        // `show_compact`.
+        for needle in [
+            "Play",
+            "Game details",
+            "! Checking",
+            "EmuWiz is checking that this game can start. Play is available once the checks pass.",
+        ] {
+            assert!(
+                output.shapes.iter().any(|shape| visible(
+                    &shape.shape,
+                    shape.clip_rect,
+                    needle,
+                    floor
+                )),
+                "{needle} is not in view without scrolling at {size:?}"
+            );
+        }
+    }
 }
 
 #[test]
