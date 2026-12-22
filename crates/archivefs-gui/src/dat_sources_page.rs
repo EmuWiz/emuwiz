@@ -110,6 +110,7 @@ use archivefs_core::identity_source::no_intro::{
     rollback_no_intro_pack_at, stage_no_intro_pack,
 };
 use archivefs_core::safe_read::TrustedRoots;
+use archivefs_core::source_availability::Bounded;
 use eframe::egui;
 use sha2::{Digest, Sha256};
 
@@ -6589,7 +6590,10 @@ impl DatSourcesPageState {
             return;
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next.into(),
+            Ok(()) => {
+                self.tosec_packs = next.into();
+                self.forget_pack_note(pack_id);
+            }
             Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
     }
@@ -7728,7 +7732,18 @@ impl DatSourcesPageState {
                     .is_some_and(|p| p.eq_ignore_ascii_case("Arcade"))
                 && entry.display_name.to_ascii_lowercase().contains("mame")
                 && entry.health.current_header().is_some()
-                && !entry.health.is_stale_for(&entry.path, entry.kind)
+                && !self.is_stale_now(entry)
+        })
+    }
+
+    /// Whether a catalogue's file is another than the one that was checked, as
+    /// far as its drive has said. Never waits.
+    fn is_stale_now(&self, entry: &DatSourceEntry) -> bool {
+        let look = self.storage.stat(&entry.path, true).known();
+        look.and_then(Bounded::answered).is_some_and(|file| {
+            entry
+                .health
+                .is_stale_now(entry.kind, file.size, file.modified)
         })
     }
 
@@ -7748,8 +7763,7 @@ impl DatSourcesPageState {
             .filter(|entry| {
                 !only_unchecked
                     || (entry.kind == DatSourceKind::File
-                        && (entry.health.current_header().is_none()
-                            || entry.health.is_stale_for(&entry.path, entry.kind)))
+                        && (entry.health.current_header().is_none() || self.is_stale_now(entry)))
             })
             .cloned()
             .collect();
@@ -8267,14 +8281,18 @@ impl DatSourcesPageState {
             tosec_last_apply: self.tosec_last_apply.clone(),
             tosec_managed: self.tosec_managed_view.clone(),
             no_intro_selected_pack: self.no_intro_selected_pack.as_ref().and_then(|path| {
-                std::fs::metadata(path).ok().map(|metadata| {
-                    (
-                        path.file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "selected ZIP".to_string()),
-                        metadata.len(),
-                    )
-                })
+                self.storage
+                    .stat(path, true)
+                    .known()?
+                    .answered()
+                    .map(|facts| {
+                        (
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "selected ZIP".to_string()),
+                            facts.size,
+                        )
+                    })
             }),
             no_intro_inspection: self.no_intro_inspection.clone(),
             no_intro_staged: self.no_intro_staged.clone(),
@@ -9219,7 +9237,19 @@ impl DatSourcesPageState {
             })
             .flatten();
         let mame_replacement_available = mame_replacement_contract(entry).is_some();
-        let health_stale = entry.health.is_stale_for(&entry.path, entry.kind);
+        // Never waits: a drive that has not answered says nothing yet.
+        let look = self.storage.stat(&entry.path, true).known();
+        let is_no_file = match &look {
+            Some(Bounded::Answered(facts)) => !facts.is_file(),
+            Some(Bounded::Absent) => true,
+            _ => false,
+        };
+        let file = look.and_then(Bounded::answered);
+        let health_stale = file.is_some_and(|facts| {
+            entry
+                .health
+                .is_stale_now(entry.kind, facts.size, facts.modified)
+        });
         let audit_readiness = if health_stale {
             Some("This DAT has changed since it was validated. Validate it again to refresh source health, or Audit to check games against its current bytes.".to_string())
         } else if entry.health.last_validated_unix_seconds.is_none() {
@@ -9233,10 +9263,13 @@ impl DatSourcesPageState {
             && (matches!(
                 entry.health.state(),
                 DatHealthState::Invalid | DatHealthState::Unreadable
-            ) || !entry.path.is_file()
+            ) || is_no_file
                 || health_stale);
         DatSourceRowView {
-            arcade_verification: simple::arcade_label(entry),
+            arcade_verification: simple::arcade_label(
+                entry,
+                file.is_some() && !is_no_file && !health_stale,
+            ),
             id: entry.id.clone(),
             display_name: entry.display_name.clone(),
             path: entry.path.to_string_lossy().into_owned(),

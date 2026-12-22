@@ -237,7 +237,10 @@ impl DatSourcesPageState {
                 versions.extend(pack_version);
             }
             let conflict = pack_conflict
-                || std::fs::metadata(&entry.path).is_err()
+                || matches!(
+                    self.storage.stat(&entry.path, true).known(),
+                    Some(archivefs_core::source_availability::Bounded::Absent)
+                )
                 || conflicting_ids.contains(&entry.id)
                 || report.is_some_and(|report| !report.duplicate_identities.is_empty())
                 || matches!(

@@ -515,27 +515,31 @@ fn a_pack_whose_drive_is_away_is_looked_for_by_the_worker_and_keeps_its_reason()
 /// A drive that never answers: only the worker waits for it, the window goes
 /// on and Cancel is taken at once.
 #[cfg(unix)]
+/// A drive whose reader never answers, given up on after `deadline`.
+fn hanging_drive(
+    deadline: std::time::Duration,
+) -> archivefs_core::source_availability::StorageWatch {
+    use archivefs_core::save_library::storage::{Place, Storage};
+    use archivefs_core::source_availability::{SourceProber, StorageWatch};
+    let mut reader =
+        SourceProber::new("/bin/sh".into(), vec!["-c".into(), "exec sleep 600".into()])
+            .with_own_ledger();
+    reader.deadline = deadline;
+    StorageWatch::new(
+        reader,
+        Arc::new(|_: &Path| Place {
+            storage: Storage::Remote,
+            mount_id: Some(7),
+            absent: false,
+            through_link: false,
+        }),
+    )
+}
+
 #[test]
 fn a_drive_that_never_answers_holds_up_the_worker_and_not_the_window() {
     use archivefs_core::dat::tosec_release_pack::attempts;
-    use archivefs_core::save_library::storage::{Place, Storage};
-    use archivefs_core::source_availability::{SourceProber, StorageWatch};
     use std::time::{Duration, Instant};
-    let hanging = |deadline: Duration| {
-        let mut reader =
-            SourceProber::new("/bin/sh".into(), vec!["-c".into(), "exec sleep 600".into()])
-                .with_own_ledger();
-        reader.deadline = deadline;
-        StorageWatch::new(
-            reader,
-            Arc::new(|_: &Path| Place {
-                storage: Storage::Remote,
-                mount_id: Some(7),
-                absent: false,
-                through_link: false,
-            }),
-        )
-    };
     let temp = tempfile::tempdir().unwrap();
     let mut page = page(temp.path());
     // There, so that anything asking the file directly would find it.
@@ -543,7 +547,7 @@ fn a_drive_that_never_answers_holds_up_the_worker_and_not_the_window() {
     std::fs::write(&source, b"not a ZIP").unwrap();
 
     let wait = Duration::from_secs(8);
-    page.storage = hanging(wait);
+    page.storage = hanging_drive(wait);
     let pressed = Instant::now();
     page.start_pack_import(source.clone());
     while page.storage.readers() == 0 {
@@ -560,7 +564,7 @@ fn a_drive_that_never_answers_holds_up_the_worker_and_not_the_window() {
 
     // Once the wait is over, the reason is given and the import stays.
     let mut page = self::page(temp.path());
-    page.storage = hanging(Duration::from_millis(200));
+    page.storage = hanging_drive(Duration::from_millis(200));
     page.start_pack_import(source.clone());
     page.wait_tosec_job();
     let error = page.tosec_action_error.clone().unwrap();
@@ -587,4 +591,61 @@ fn an_import_that_cannot_be_noted_starts_only_when_asked() {
     page.wait_tosec_job();
     let error = page.tosec_action_error.clone().unwrap_or_default();
     assert!(!error.contains("could not save a note"), "{error}");
+
+    // The same for a pack that is registered and still to be prepared.
+    let again = attempts::ImportAttempt {
+        source: temp.path().join("pack.zip"),
+        file_key: None,
+        one_step: true,
+        state: attempts::AttemptState::Running,
+        reason: String::new(),
+        interruptions: 1,
+        pack_id: Some("pack".into()),
+    };
+    page.tosec_action_error = None;
+    assert!(!page.import_again(Some(again)));
+    assert!(!page.is_busy(), "started without a note");
+    let error = page.tosec_action_error.clone().unwrap();
+    assert!(error.contains("could not save a note"), "{error}");
+}
+
+/// The page draws rows for catalogues on a drive that hangs, and for a chosen
+/// No-Intro ZIP on it.
+#[test]
+fn a_page_with_files_on_a_drive_that_never_answers_is_drawn_at_once() {
+    use archivefs_core::dat::sources::{DatSourceEntry, DatSourceKind};
+    use std::time::{Duration, Instant};
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    // Changed since it was checked: a direct look would see that.
+    let list = temp.path().join("MAME.dat");
+    std::fs::write(&list, b"changed").unwrap();
+    let mut entry = DatSourceEntry::new(
+        "mame".into(),
+        "MAME".into(),
+        list.clone(),
+        DatSourceKind::File,
+    );
+    entry.health.observed_size_bytes = Some(1);
+    page.draft.put_back(entry).unwrap();
+    page.no_intro_selected_pack = Some(list);
+    let row = |page: &DatSourcesPageState| {
+        let view = page.view();
+        let row = view.rows.iter().find(|row| row.id == "mame").unwrap();
+        (row.health_stale, view.no_intro_selected_pack.is_some())
+    };
+    assert_eq!(row(&page), (true, true), "its drive answers");
+
+    let wait = Duration::from_secs(8);
+    page.storage = hanging_drive(wait);
+    let begun = Instant::now();
+    assert_eq!(row(&page), (false, false), "not known yet, so not said");
+    while page.storage.readers() == 0 {
+        assert!(begun.elapsed() < wait, "the drive was never asked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..20 {
+        let _ = page.view();
+    }
+    assert!(begun.elapsed() < wait, "the window waited for the drive");
 }

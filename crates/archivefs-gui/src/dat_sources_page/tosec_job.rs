@@ -795,6 +795,9 @@ impl DatSourcesPageState {
             } => {
                 if from_import {
                     self.end_preparing(result.as_ref().as_ref().err().cloned());
+                } else if let Ok((candidate, _)) = result.as_ref() {
+                    // By hand: the next start need not do it again.
+                    self.forget_pack_note(&candidate.snapshot.pack_id);
                 }
                 match *result {
                     Ok((candidate, preview)) => {
@@ -910,6 +913,17 @@ impl DatSourcesPageState {
                 self.update_all.importing_download = key;
             }
         }
+    }
+
+    /// The pack is removed or prepared: the next start leaves it alone.
+    pub(super) fn forget_pack_note(&mut self, pack_id: &str) {
+        match attempts::forget_pack(&self.tosec_packs_path, pack_id) {
+            Ok(keys) => {
+                self.remember_downloads(keys);
+            }
+            Err(error) => self.tosec_action_error = Some(error.to_string()),
+        }
+        self.update_all.attempts = attempts::load(&self.tosec_packs_path);
     }
 
     /// Takes an import that did not finish off the page. No file is touched.

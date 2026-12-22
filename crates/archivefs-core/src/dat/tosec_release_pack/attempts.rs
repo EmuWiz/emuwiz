@@ -32,6 +32,9 @@ pub enum AttemptState {
     /// The pack cannot be imported as it is.
     Damaged,
     Cancelled,
+    /// Found in Downloads: an earlier EmuWiz began with it, before it kept
+    /// notes, and its pack is not here.
+    NotImported,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +64,7 @@ impl ImportAttempt {
             AttemptState::Running => changed || self.interruptions < MAX_INTERRUPTIONS,
             AttemptState::Stopped => true,
             AttemptState::Damaged => changed,
-            AttemptState::Cancelled => false,
+            AttemptState::Cancelled | AttemptState::NotImported => false,
         }
     }
 
@@ -101,12 +104,16 @@ impl ImportAttempt {
             AttemptState::Cancelled => {
                 "Not imported: you cancelled it. It does not start again by itself.".into()
             }
+            AttemptState::NotImported => "Not imported yet. It is in your Downloads folder.".into(),
         }
     }
 
     /// What the button that imports it now says.
     pub fn button(&self) -> &'static str {
-        if self.state == AttemptState::Cancelled {
+        if matches!(
+            self.state,
+            AttemptState::Cancelled | AttemptState::NotImported
+        ) {
             "Import now"
         } else {
             "Try again"
@@ -224,6 +231,36 @@ pub fn cancelled(packs_path: &Path, source: &Path, key: Option<String>) -> crate
         source,
         Some((AttemptState::Cancelled, String::new())),
     )
+}
+
+/// Notes a download that is not imported yet, for the person to decide on.
+pub fn not_imported(packs_path: &Path, source: &Path, key: String) -> crate::Result<()> {
+    let mut attempts = load(packs_path);
+    if attempts.iter().any(|one| one.source == source) {
+        return Ok(());
+    }
+    attempts.push(ImportAttempt {
+        source: source.to_path_buf(),
+        file_key: Some(key),
+        one_step: true,
+        state: AttemptState::NotImported,
+        reason: String::new(),
+        interruptions: 0,
+        pack_id: None,
+    });
+    save(packs_path, &attempts)
+}
+
+/// The pack `pack_id` was removed, or its catalogues are prepared: a start
+/// has nothing more to do for it. Returns the keys of the files it was from.
+pub fn forget_pack(packs_path: &Path, pack_id: &str) -> crate::Result<Vec<String>> {
+    let (done, left): (Vec<_>, Vec<_>) = load(packs_path)
+        .into_iter()
+        .partition(|one| one.pack_id.as_deref() == Some(pack_id));
+    if !done.is_empty() {
+        save(packs_path, &left)?;
+    }
+    Ok(done.into_iter().filter_map(|one| one.file_key).collect())
 }
 
 /// Notes how the import of `source` ended; `None` when it is done.
