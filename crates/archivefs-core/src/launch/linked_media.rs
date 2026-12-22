@@ -585,6 +585,46 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
     let previous = read_manifest(&dir, &media.link)?;
     let was_ours = |name: &Path| previous.iter().find(|entry| entry.name() == name);
 
+    // Written before anything is made: if EmuWiz stops partway, the record
+    // already names what may exist, so the next launch (or the crash cleanup)
+    // can prove those links are its own instead of refusing the game for good
+    // over files it cannot tell from someone else's.
+    {
+        let mut planned: Vec<ManagedEntry> = Vec::new();
+        let mut seen_folders = BTreeSet::new();
+        for member in &media.members {
+            let mut parent = PathBuf::new();
+            if let Some(folder) = member.name.parent() {
+                for component in folder.components() {
+                    parent.push(component);
+                    if seen_folders.insert(parent.clone()) {
+                        planned.push(ManagedEntry::Folder {
+                            name: parent.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        for member in &media.members {
+            planned.push(ManagedEntry::Link {
+                name: member.name.clone(),
+                target: member.real.clone(),
+            });
+        }
+        planned.push(ManagedEntry::Descriptor {
+            name: media.launch_name(),
+            sha256: sha256_hex(&media.descriptor_body),
+        });
+        // What was recorded before stays unless this layout names it again.
+        let mut intended: Vec<ManagedEntry> = previous
+            .iter()
+            .filter(|old| !planned.iter().any(|new| new.name() == old.name()))
+            .cloned()
+            .collect();
+        intended.extend(planned);
+        write_manifest(&dir, &media.link, &intended)?;
+    }
+
     let mut entries = Vec::new();
     let mut folders = BTreeSet::new();
     for member in &media.members {

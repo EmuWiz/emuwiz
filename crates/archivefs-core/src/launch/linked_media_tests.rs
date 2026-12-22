@@ -492,3 +492,37 @@ fn a_lock_another_launch_really_holds_is_never_taken_and_is_reported_busy() {
     let error = stage_linked_media(&f.managed(), &media).err().unwrap();
     assert!(error.contains("already starting or running"), "{error}");
 }
+
+#[test]
+fn a_launch_that_stopped_partway_does_not_block_the_game_for_good() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Partway");
+    let link = f.link("library/psx/Partway.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    assert!(media.members.len() >= 2, "the fixture has several tracks");
+    let dir = f.managed().join(layout_key(&link));
+    fs::create_dir_all(&dir).unwrap();
+    // Something else sits where the last member must go: staging makes the
+    // earlier links, then refuses, before it could write its final record.
+    let last = &media.members.last().unwrap().name;
+    fs::write(dir.join(last), b"not ours").unwrap();
+    let refusal = stage_linked_media(&f.managed(), &media).unwrap_err();
+    assert!(refusal.contains("did not put there"), "{refusal}");
+    let first = &media.members[0].name;
+    assert!(
+        fs::symlink_metadata(dir.join(first))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the earlier link was made before the refusal"
+    );
+    // The person (or another program) removes what was in the way: the game
+    // starts again, and the links from the stopped launch are its own.
+    fs::remove_file(dir.join(last)).unwrap();
+    let staged = stage_linked_media(&f.managed(), &media)
+        .unwrap_or_else(|error| panic!("blocked for good: {error}"));
+    retire_linked_media(staged);
+    assert!(!dir.join(first).exists());
+    // The real file is untouched.
+    assert!(f.p("store/Partway (Track 1).bin").is_file());
+}
