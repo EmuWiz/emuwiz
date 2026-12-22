@@ -3329,20 +3329,7 @@ impl RetroArchLaunchState {
     }
 }
 
-#[cfg(test)]
 impl RetroArchLaunchState {
-    /// Hands each ended run to `recorder` instead of recording nothing.
-    pub(crate) fn record_states_with(&mut self, recorder: StateRecorder) {
-        self.state_recorder = Some(recorder);
-    }
-
-    /// Run the core-name probe through `probe` instead of re-executing the
-    /// current binary (a test binary cannot serve the production probe).
-    /// Read cheat sets from `root` instead of EmuWiz's default cheat cache.
-    pub(crate) fn use_cheat_cache(&mut self, root: PathBuf) {
-        self.cheat_cache_root = Some(root);
-    }
-
     /// The launch that just ended, ended by crashing (a fault signal, or the
     /// exit code a sandbox gives for one), in words. A normal close, a plain
     /// failing exit code and the player or EmuWiz stopping it are not.
@@ -3356,6 +3343,21 @@ impl RetroArchLaunchState {
         }?;
         let status = report.status.as_ref().ok()?;
         archivefs_core::launch::process_spawn::crash_words(status)
+    }
+}
+
+#[cfg(test)]
+impl RetroArchLaunchState {
+    /// Hands each ended run to `recorder` instead of recording nothing.
+    pub(crate) fn record_states_with(&mut self, recorder: StateRecorder) {
+        self.state_recorder = Some(recorder);
+    }
+
+    /// Run the core-name probe through `probe` instead of re-executing the
+    /// current binary (a test binary cannot serve the production probe).
+    /// Read cheat sets from `root` instead of EmuWiz's default cheat cache.
+    pub(crate) fn use_cheat_cache(&mut self, root: PathBuf) {
+        self.cheat_cache_root = Some(root);
     }
 
     pub(crate) fn smoke_receipt(
