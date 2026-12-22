@@ -196,6 +196,35 @@ pub(super) fn emulator_panel(ui: &mut egui::Ui, game: &SetupGame, rows: &[Row]) 
     action
 }
 
+/// The same list for Ask Mr Wizzy: read-only text, no panel buttons. Returns
+/// true when the player presses "Set up emulator", which opens the existing
+/// Emulators page for this game.
+pub(super) fn answer(ui: &mut egui::Ui, platform: &str, rows: &[Row]) -> bool {
+    if rows.is_empty() {
+        ui.label(format!(
+            "EmuWiz does not know an emulator for {platform} yet, so it cannot suggest one."
+        ));
+        return false;
+    }
+    if let Some(ready) = rows.iter().find(|row| row.how == How::Ready) {
+        ui.label(format!(
+            "{platform} games can play with {}, which is installed.",
+            ready.name
+        ));
+    } else {
+        ui.label(format!(
+            "Nothing that plays {platform} games is installed yet. Best first:"
+        ));
+    }
+    for row in rows {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&row.name);
+            ui.label(how_text(&row.how));
+        });
+    }
+    ui.button("Set up emulator").clicked()
+}
+
 /// The Firmware page panel: which game, and the way back.
 pub(super) fn firmware_panel(ui: &mut egui::Ui, game: &SetupGame) -> Option<Action> {
     let mut action = None;
