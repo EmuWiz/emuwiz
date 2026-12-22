@@ -92,6 +92,7 @@ mod imagery;
 mod installed_look;
 mod installed_retry;
 mod job_card;
+mod kept_cheat_files;
 mod known_discoveries_view;
 mod research_coverage;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
@@ -433,6 +434,9 @@ pub fn run() -> eframe::Result<()> {
             } else {
                 museum_explore::retire_left_over_sessions();
                 let mut app = App::new(context.egui_ctx.clone());
+                // Files a game stored during an earlier Play with cheats that
+                // a restart would empty: one look, on a worker.
+                app.kept_cheat_files.start(&context.egui_ctx);
                 if big_picture {
                     app.enter_big_picture(&context.egui_ctx);
                 }
@@ -655,6 +659,8 @@ pub(super) struct App {
     history_view: history_view::HistoryViewState,
     discovery_import_history: history_discovery_import::State,
     database_recovery: database_recovery::State,
+    /// Cheat-launch files left in the temporary folder, looked for at start.
+    kept_cheat_files: kept_cheat_files::StartupCheck,
     duckstation_history: history_duckstation::State,
     /// Boxed: `App` values are large and some tests hold several on one stack.
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
@@ -851,6 +857,7 @@ impl App {
             history_view: Default::default(),
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
+            kept_cheat_files: Default::default(),
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
             title_history: Default::default(),
@@ -3706,6 +3713,16 @@ impl eframe::App for App {
         // read and its slot emptied.
         self.poll_finder_and_report();
         self.poll_library_repair();
+        if let Some(found) = self.kept_cheat_files.poll() {
+            // Never replaces a notice already showing.
+            match &mut self.notice {
+                Some(shown) => {
+                    shown.message.push_str("\n\n");
+                    shown.message.push_str(&found.message);
+                }
+                None => self.notice = Some(found),
+            }
+        }
         let mut reload_library = false;
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {

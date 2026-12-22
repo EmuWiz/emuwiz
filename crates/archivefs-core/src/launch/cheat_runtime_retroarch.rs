@@ -1077,6 +1077,7 @@ pub fn launch_prepared_command(
     // RetroArch is found by its app id.
     let program = Some(command.executable.clone())
         .filter(|program| program.file_name().is_none_or(|name| name != "flatpak"));
+    let workspace = launch_root.clone();
     let mut session = execute_cheat_runtime(
         &runtime,
         &binding,
@@ -1154,11 +1155,16 @@ pub fn launch_prepared_command(
     }
     // The watched child can be a launcher (the AppImage runtime) that ends
     // while RetroArch still runs on the launch's copy of the settings: the
-    // write-back and the clean-up wait until no RetroArch is running.
+    // write-back and the clean-up wait until no RetroArch using this
+    // launch's folder is running (one the player opened separately does not
+    // count).
     session.wait_until_emulator_closed(move || {
-        retroarch_closed_check(crate::cheat_finder::running_guard::retroarch_running_now(
-            program.as_deref(),
-        ))
+        retroarch_closed_check(
+            crate::cheat_finder::running_guard::launch_retroarch_running_now(
+                &workspace,
+                program.as_deref(),
+            ),
+        )
     });
     // A folder the game writes in the scratch system folder is kept; copy it
     // to EmuWiz's data folder (EMUWIZ_DATA_HOME in scratch profiles) so it

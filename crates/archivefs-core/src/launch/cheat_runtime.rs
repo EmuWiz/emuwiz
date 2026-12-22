@@ -1360,7 +1360,8 @@ fn staging_may_be_active(pid: u32) -> bool {
 ///   EmuWiz's own and incomplete: it is removed and the copy is made again.
 ///   Otherwise it is left exactly as it is and named.
 /// - Folders a copy in this process (or a staging folder another running
-///   process) is working on are left alone.
+///   process) is working on are left alone, and so is anything not owned
+///   by this user.
 pub fn recover_kept_folders(approved_roots: &[PathBuf], data_root: &Path) -> KeptRecovery {
     let mut out = KeptRecovery::default();
     let source_of = |name: &str| {
@@ -1422,7 +1423,11 @@ pub fn recover_kept_folders(approved_roots: &[PathBuf], data_root: &Path) -> Kep
                 else {
                     continue;
                 };
-                if !is_real_dir(&path) || busy.contains(&path) || busy_names.contains(&name) {
+                // Only this user's own real folders.
+                let ours = fs::symlink_metadata(&path).is_ok_and(|m| {
+                    m.is_dir() && !m.file_type().is_symlink() && m.uid() == effective_uid()
+                });
+                if !ours || busy.contains(&path) || busy_names.contains(&name) {
                     continue;
                 }
                 busy.push(path.clone());
@@ -1592,7 +1597,8 @@ pub enum EmulatorClosedCheck {
 /// How often a running emulator is asked about again.
 const CLOSED_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 /// Unknown answers in a row after which the post-exit step is skipped
-/// (said, never run blind) and the clean-up goes ahead as before.
+/// (said, never run blind) and the workspace is left in place for a later
+/// stale clean-up.
 const MAX_UNKNOWN_CLOSED_CHECKS: u32 = 3;
 
 type ClosedCheckFn = std::sync::Arc<dyn Fn() -> EmulatorClosedCheck + Send + Sync>;
@@ -1605,6 +1611,9 @@ struct ClosedCheck {
     unknown: u32,
     waiting_said: bool,
     closed: bool,
+    /// It could not be told whether the emulator closed: nothing is written
+    /// and the workspace is left for a later stale clean-up.
+    gave_up: bool,
 }
 
 impl<P: RuntimeProcess> CheatRuntimeSession<P> {
@@ -1729,8 +1738,8 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
     /// and still uses the launch's files. `check` runs on its own thread,
     /// never in `poll`. While it is running the player is told once what
     /// EmuWiz is waiting for; if it cannot be told after a few tries, the
-    /// post-exit step is skipped (the receipt says why) and clean-up goes
-    /// ahead.
+    /// post-exit step is skipped (the receipt says why) and the workspace is
+    /// left in place for a later stale clean-up.
     pub fn wait_until_emulator_closed(
         &mut self,
         check: impl Fn() -> EmulatorClosedCheck + Send + Sync + 'static,
@@ -1743,6 +1752,7 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
             unknown: 0,
             waiting_said: false,
             closed: false,
+            gave_up: false,
         });
     }
 
@@ -1783,6 +1793,7 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
                     gate.unknown += 1;
                     if gate.unknown >= MAX_UNKNOWN_CLOSED_CHECKS {
                         gate.closed = true;
+                        gate.gave_up = true;
                         log::warn!("Cheat launch: {words}");
                         if self.after_exit.take().is_some() {
                             self.receipt.note(words);
@@ -1862,7 +1873,7 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
                 summary.exit = Some(exit);
             }
             if self.emulator_closed() {
-                self.finalise();
+                self.finalise_or_leave();
             }
         }
         &self.receipt
@@ -1882,8 +1893,22 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
                 return self.receipt.cleanup.clone();
             }
         }
-        self.finalise();
+        self.finalise_or_leave();
         self.receipt.cleanup.clone()
+    }
+
+    /// [`Self::finalise`], unless it could not be told whether the emulator
+    /// closed: then nothing is run or removed. The workspace stays for the
+    /// stale-workspace clean-up of a later start (dropping the session never
+    /// deletes anything).
+    fn finalise_or_leave(&mut self) {
+        if self.closed_check.as_ref().is_some_and(|gate| gate.gave_up) {
+            self.after_exit = None;
+            self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
+            self.finished = true;
+        } else {
+            self.finalise();
+        }
     }
 
     fn finalise(&mut self) {

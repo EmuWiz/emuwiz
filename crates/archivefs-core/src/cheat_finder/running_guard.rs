@@ -51,25 +51,63 @@ fn idle_in(proc_root: &Path, cheat_root: &Path) -> Result<(), String> {
     }
 }
 
-/// Whether any RetroArch is running now (a Cheat Finder session's own
-/// excepted), through the same process scan, for a step that must wait
-/// until RetroArch has closed. `program`: the RetroArch the launch used, so a
-/// renamed AppImage is found too. Never on the window thread.
-pub fn retroarch_running_now(
+/// Whether a RetroArch started for one launch is still running, through
+/// the same process scan, for a step that must wait until it has closed
+/// (a cheat launch's settings write-back and clean-up). Only a RetroArch
+/// whose command line or open files name `workspace` (the launch's own
+/// folder, which holds its `--config`) counts: one the player opened
+/// separately never holds the launch back. `program`: the RetroArch the
+/// launch used, so a renamed AppImage is found too. Never on the window
+/// thread.
+pub fn launch_retroarch_running_now(
+    workspace: &Path,
     program: Option<&Path>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
-    retroarch_running_in(Path::new("/proc"), program)
+    launch_retroarch_running_in(Path::new("/proc"), workspace, program)
 }
 
-/// [`retroarch_running_now`] against a process list (tests use a fake one).
-pub(crate) fn retroarch_running_in(
+/// [`launch_retroarch_running_now`] against a process list (tests use a
+/// fake one).
+pub(crate) fn launch_retroarch_running_in(
     proc_root: &Path,
+    workspace: &Path,
     program: Option<&Path>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
     let root = proc_root.to_path_buf();
     ProcScanQuiescence::with_root(root.clone())
         .with_executables(program.map(Path::to_path_buf))
-        .running_check("RetroArch", &|pid| is_finder_session(&root, pid))
+        .running_check("RetroArch", &|pid| {
+            !references_workspace(&root, pid, workspace)
+        })
+}
+
+/// Whether process `pid`'s command line, or a file it has open, is inside
+/// `workspace`. Anything unreadable does not name it.
+fn references_workspace(proc_root: &Path, pid: u32, workspace: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = proc_root.join(pid.to_string());
+    let inside = |path: &Path| path.starts_with(workspace);
+    if let Ok(raw) = std::fs::read(dir.join("cmdline")) {
+        let named = raw.split(|b| *b == 0).any(|arg| {
+            let arg = std::ffi::OsStr::from_bytes(arg);
+            let arg = Path::new(arg);
+            // `--config=<path>` as well as a separate argument.
+            inside(arg)
+                || arg
+                    .to_str()
+                    .and_then(|a| a.split_once('='))
+                    .is_some_and(|(_, value)| inside(Path::new(value)))
+        });
+        if named {
+            return true;
+        }
+    }
+    std::fs::read_dir(dir.join("fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .any(|target| inside(&target))
 }
 
 /// A RetroArch started by a finder session: `--config` names that session's

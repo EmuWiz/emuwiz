@@ -2106,12 +2106,21 @@ fn the_write_back_and_clean_up_wait_while_retroarch_still_runs() {
         },
     };
     fs::create_dir_all(&env.base).unwrap();
+    let workspace = env.root_for("wait");
     let proc_root = td.path().join("proc");
+    let config = workspace.join("retroarch").join("profile.cfg");
     fake_proc(
         &proc_root,
         &[
             ("900100", "bash", "/bin/bash"),
-            ("900101", "retroarch", "/usr/bin/retroarch --config x.cfg"),
+            // This launch's RetroArch: its --config is in the workspace.
+            (
+                "900101",
+                "retroarch",
+                &format!("/usr/bin/retroarch --config {}", config.display()),
+            ),
+            // One the player opened separately: never waited for.
+            ("900102", "retroarch", "/usr/bin/retroarch"),
         ],
     );
     let built = build(&env, "wait");
@@ -2124,10 +2133,13 @@ fn the_write_back_and_clean_up_wait_while_retroarch_still_runs() {
         "written back".into()
     });
     let scanned = proc_root.clone();
+    let watched = workspace.clone();
     session.wait_until_emulator_closed(move || {
-        retroarch_closed_check(crate::cheat_finder::running_guard::retroarch_running_in(
-            &scanned, None,
-        ))
+        retroarch_closed_check(
+            crate::cheat_finder::running_guard::launch_retroarch_running_in(
+                &scanned, &watched, None,
+            ),
+        )
     });
     session.closed_check.as_mut().unwrap().every = std::time::Duration::ZERO;
 
@@ -2159,7 +2171,8 @@ fn the_write_back_and_clean_up_wait_while_retroarch_still_runs() {
     );
     assert!(!session.is_finished());
 
-    // RetroArch closed: written back, then cleaned up.
+    // This launch's RetroArch closed (the separate one still runs): written
+    // back, then cleaned up.
     fs::remove_dir_all(proc_root.join("900101")).unwrap();
     let receipt = finish(&mut session);
     assert!(written.load(Ordering::SeqCst));
@@ -2175,4 +2188,98 @@ fn the_write_back_and_clean_up_wait_while_retroarch_still_runs() {
         1
     );
     assert!(receipt.notes.iter().any(|n| n == "written back"));
+}
+
+#[test]
+fn only_a_retroarch_using_this_launchs_folder_is_waited_for() {
+    use crate::cheat_finder::running_guard::launch_retroarch_running_in;
+    use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+    let td = tempfile::TempDir::new().unwrap();
+    let workspace = td.path().join("approved").join("cheats-scope");
+    fs::create_dir_all(&workspace).unwrap();
+    let state = |proc_root: &Path| launch_retroarch_running_in(proc_root, &workspace, None).state;
+
+    // A RetroArch the player opened separately, and another launch's.
+    let separate = td.path().join("proc-separate");
+    fake_proc(
+        &separate,
+        &[
+            ("900200", "retroarch", "/usr/bin/retroarch"),
+            (
+                "900201",
+                "retroarch",
+                &format!(
+                    "/usr/bin/retroarch --config {}",
+                    td.path().join("approved/cheats-other/r.cfg").display()
+                ),
+            ),
+        ],
+    );
+    assert_eq!(state(&separate), EmulatorQuiescence::Closed);
+
+    // Named on its command line (either form).
+    let named = td.path().join("proc-named");
+    fake_proc(
+        &named,
+        &[(
+            "900210",
+            "retroarch",
+            &format!("/usr/bin/retroarch --config={}/r.cfg", workspace.display()),
+        )],
+    );
+    assert_eq!(state(&named), EmulatorQuiescence::Running);
+
+    // Only an open file in the workspace (an AppImage started without it on
+    // the command line it shows).
+    let open = td.path().join("proc-open");
+    fake_proc(&open, &[("900220", "retroarch", "/usr/bin/retroarch")]);
+    symlink(workspace.join("r.cfg"), open.join("900220/fd/3")).unwrap();
+    assert_eq!(state(&open), EmulatorQuiescence::Running);
+}
+
+#[test]
+fn when_it_cannot_be_told_nothing_is_written_and_the_workspace_stays() {
+    use crate::launch::cheat_runtime_retroarch::RETROARCH_CLOSED_UNKNOWN;
+    use std::sync::atomic::AtomicBool;
+    let td = tempfile::TempDir::new().unwrap();
+    let env = Env {
+        base: td.path().join("w"),
+        roots: CheatRuntimeRoots {
+            approved_root: td.path().join("w").join("approved"),
+        },
+    };
+    fs::create_dir_all(&env.base).unwrap();
+    let built = build(&env, "unknown");
+    let fake = Fake::new();
+    let (mut session, _, _) = run(&env, &built, &binding(), &fake);
+    let written = Arc::new(AtomicBool::new(false));
+    let flag = written.clone();
+    session.after_exit(move || {
+        flag.store(true, Ordering::SeqCst);
+        "written back".into()
+    });
+    session.wait_until_emulator_closed(|| {
+        EmulatorClosedCheck::Unknown(RETROARCH_CLOSED_UNKNOWN.into())
+    });
+    session.closed_check.as_mut().unwrap().every = std::time::Duration::ZERO;
+    fake.exit_with(true);
+    let receipt = finish(&mut session);
+
+    assert!(!written.load(Ordering::SeqCst), "never written blind");
+    assert!(
+        receipt.notes.iter().any(|n| n == RETROARCH_CLOSED_UNKNOWN),
+        "{:?}",
+        receipt.notes
+    );
+    assert_eq!(receipt.cleanup, CleanupOutcome::DeferredEmulatorRunning);
+    // Left for a later stale clean-up, still EmuWiz's own.
+    let root = env.root_for("unknown");
+    assert!(root.exists());
+    assert!(verify_owned(&env.roots.approved_root, &root).is_ok());
+    // Asking again changes nothing.
+    assert_eq!(
+        session.cleanup_now(),
+        CleanupOutcome::DeferredEmulatorRunning
+    );
+    assert!(root.exists());
 }
