@@ -30,6 +30,7 @@
 
 use super::*;
 use sha2::{Digest, Sha256};
+use std::result::Result;
 
 /// The patch entry EmuWiz writes; the player sees this name in RPCS3.
 pub const KEPT_DESCRIPTION: &str = "EmuWiz kept cheats";
