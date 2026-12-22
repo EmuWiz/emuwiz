@@ -1600,6 +1600,15 @@ fn project_plan(
         Some(ReadinessAction::Play),
     );
     summary.warnings = warnings;
+    if let Some(open) = candidate.warnings.iter().find(|warning| {
+        warning.kind == archivefs_core::launch::LaunchWarningKind::WhdloadHelperNotChecked
+    }) {
+        summary.headline = NOT_CHECKED_HEADLINE.into();
+        summary.explanation = open.detail.clone();
+        // The card shows the first warning.
+        summary.warnings.retain(|warning| warning != &open.detail);
+        summary.warnings.insert(0, open.detail.clone());
+    }
     summary.details = details;
     summary.other_emulator_choosable = plan.candidates.iter().any(|other| {
         !std::ptr::eq(other, candidate)
@@ -1817,6 +1826,20 @@ pub(crate) fn blue_status_tone(
     }
 }
 
+/// A start whose needs EmuWiz could not look at: Play stays, but it is never
+/// called ready.
+const NOT_CHECKED_HEADLINE: &str = "Not checked";
+
+fn summary_label(summary: &GameReadinessSummary) -> &'static str {
+    if summary.status == ReadinessPresentationState::ReadyWithWarnings
+        && summary.headline == NOT_CHECKED_HEADLINE
+    {
+        NOT_CHECKED_HEADLINE
+    } else {
+        status_label(summary.status)
+    }
+}
+
 pub(crate) fn status_label(status: ReadinessPresentationState) -> &'static str {
     match status {
         ReadinessPresentationState::Checking => "Checking",
@@ -1970,9 +1993,9 @@ pub(crate) fn show(
             } else {
                 status_tone(summary.status)
             };
-            crate::ui::components::status_badge(ui, status_label(summary.status), tone);
+            crate::ui::components::status_badge(ui, summary_label(summary), tone);
             // "Ready to play" is said once, by the badge.
-            if !(brief && summary.headline == status_label(summary.status)) {
+            if !(brief && summary.headline == summary_label(summary)) {
                 ui.strong(&summary.headline);
             }
         });
@@ -2426,7 +2449,11 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
                 status
             };
             CompactReadiness {
-                badge: status_label(status),
+                badge: if status == summary.status {
+                    summary_label(summary)
+                } else {
+                    status_label(status)
+                },
                 tone: status,
                 spinner: false,
                 reason,

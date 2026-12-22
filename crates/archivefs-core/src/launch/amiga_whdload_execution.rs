@@ -96,6 +96,16 @@ pub fn preflight_amiga_whdload_launch(
             )?;
         }
     }
+    // Looked at again here: the file may have gone since the page said "ready".
+    if command.emulator == crate::patch_manager::AmigaEmulatorKind::Amiberry
+        && let super::amiberry_whdload_helpers::HelperCheck::Missing(detail) =
+            super::amiberry_whdload_helpers::check_amiberry_helpers(
+                &command.profile_configuration,
+                &command.slave,
+            )
+    {
+        return Err(AmigaWHDLoadLaunchError { detail });
+    }
     if let Some(trainer) = command.trainer.as_ref().filter(|t| !t.is_empty()) {
         verify_trainer(command, trainer)?;
         // Defence in depth for a caller-constructed command or stale candidate

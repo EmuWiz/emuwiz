@@ -333,6 +333,36 @@ fn a_package_with_as_many_files_as_kings_quest_vi_is_prepared_in_full() {
 }
 
 #[test]
+fn each_missing_amiga_helper_program_is_named() {
+    let mut lab = Lab::new();
+    let folder = lab.manifest.template_root.join("Boot/C");
+    // Listed, but not there; and there, but not listed.
+    std::fs::remove_file(folder.join("SetPatch")).unwrap();
+    let said = inspect_boot(&lab.request).unwrap_err();
+    assert!(is_helper_missing(&said), "{said}");
+    assert!(said.contains("needs: SetPatch is missing"), "{said}");
+    lab.manifest
+        .files
+        .retain(|file| file.path != "Boot/C/uae-configuration");
+    lab.save();
+    let said = inspect_boot(&lab.request).unwrap_err();
+    assert!(
+        said.contains("needs: SetPatch and uae-configuration are missing"),
+        "{said}"
+    );
+    // No start-up set at all: all three are named.
+    std::fs::remove_file(manifest_path(
+        lab.request.profile.configuration.as_ref().unwrap(),
+    ))
+    .unwrap();
+    let said = inspect_boot(&lab.request).unwrap_err();
+    assert!(is_helper_missing(&said), "{said}");
+    for name in ["WHDLoad", "SetPatch", "uae-configuration"] {
+        assert!(said.contains(name), "{said}");
+    }
+}
+
+#[test]
 fn a_package_above_the_limit_says_so_in_words_with_both_numbers() {
     let mut lab = Lab::new();
     repackage_with(&mut lab, MAX_MEMBERS_PER_ARCHIVE, &[]);
