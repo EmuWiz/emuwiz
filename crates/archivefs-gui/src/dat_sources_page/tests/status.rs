@@ -242,6 +242,7 @@ fn a_catalogue_removed_by_hand_can_be_put_back_after_a_restart_too() {
     assert_eq!(page.removals().len(), 1);
     page.apply(DatSourcesPageAction::PutBackCatalogues);
     assert!(page.is_busy(), "the file is looked at on a worker");
+    assert_eq!(page.status_said(), Some("Putting them back\u{2026}"));
     settle(&mut page);
     assert!(page.saved.get("gb").is_some());
     assert!(page.removals().is_empty());

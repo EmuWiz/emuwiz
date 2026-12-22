@@ -2283,6 +2283,20 @@ fn register_dats_keeping(
                             ));
                             continue;
                         }
+                    } else if existing.id == id && existing.ownership == ownership {
+                        // The same pack was taken into use before, so this is
+                        // the same catalogue from then. Unchanged, it stays as
+                        // it is and its games need no new check; otherwise the
+                        // new file takes its place below.
+                        if sha256_file_bounded(Path::new(&existing.path))
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some(imported.artifact_sha256.as_str())
+                        {
+                            outcome.already_registered.push(dat.relative_path.clone());
+                            continue;
+                        }
                     } else {
                         outcome.conflicts.push((
                             dat.relative_path.clone(),
@@ -2291,7 +2305,8 @@ fn register_dats_keeping(
                         continue;
                     }
                 }
-                let entry = DatSourceConfigEntry {
+                let earlier = existing.cloned();
+                let mut entry = DatSourceConfigEntry {
                     id: id.clone(),
                     display_name: dat.raw_catalogue_name.clone(),
                     path: absolute_text,
@@ -2324,6 +2339,9 @@ fn register_dats_keeping(
                     health_comparable_checksums: None,
                     unknown_fields: toml::Table::new(),
                 };
+                if let Some(earlier) = &earlier {
+                    carry_choices(&mut entry, earlier);
+                }
                 let sources_list = sources.sources.get_or_insert_with(Vec::new);
                 sources_list.retain(|existing| existing.id != id);
                 sources_list.push(entry.clone());
@@ -2364,6 +2382,26 @@ fn register_dats_keeping(
             outcome.removed.push(entry.clone());
             false
         });
+        // A newer version under another file name keeps the choices as well.
+        let carry: Vec<(String, usize)> = {
+            let newer = newer_entries(sources_list, &pack.pack_id);
+            let of = |entry: &DatSourceConfigEntry| {
+                let (_, path) = entry.ownership.imported_tosec_release_pack()?;
+                let new = newer.newer_version_of(&entry.display_name, path)?;
+                Some(new.id.clone())
+            };
+            let removed = outcome.removed.iter().enumerate();
+            removed
+                .filter_map(|(at, entry)| Some((of(entry)?, at)))
+                .collect()
+        };
+        for (id, at) in carry {
+            if outcome.registered.iter().any(|new| new.entry.id == id)
+                && let Some(entry) = sources_list.iter_mut().find(|entry| entry.id == id)
+            {
+                carry_choices(entry, &outcome.removed[at]);
+            }
+        }
     }
     outcome
 }
@@ -2779,6 +2817,24 @@ pub fn undo_pack_update(
     Ok(outcome)
 }
 
+/// The on/off, priority and system of the version that `entry` replaces.
+fn carry_choices(entry: &mut DatSourceConfigEntry, from: &DatSourceConfigEntry) {
+    entry.enabled = from.enabled.or(entry.enabled);
+    entry.priority = from.priority.or(entry.priority);
+    if from.platform.is_some() || from.platform_automatic_declined == Some(true) {
+        copy_system(entry, from);
+    }
+}
+
+fn copy_system(entry: &mut DatSourceConfigEntry, from: &DatSourceConfigEntry) {
+    entry.platform = from.platform.clone();
+    entry.platform_set_by = from.platform_set_by.clone();
+    entry.platform_automatic_declined = from.platform_automatic_declined;
+    entry.platform_recognised_from_header = from.platform_recognised_from_header.clone();
+    entry.platform_recognised_batch = from.platform_recognised_batch.clone();
+    entry.platform_recognised_platform = from.platform_recognised_platform.clone();
+}
+
 /// `old` as it comes back, with what the person has chosen for `today`.
 fn with_choices_of_today(
     old: &DatSourceConfigEntry,
@@ -2788,12 +2844,7 @@ fn with_choices_of_today(
     back.enabled = today.enabled.or(back.enabled);
     back.priority = today.priority.or(back.priority);
     if today.platform_set_by.is_some() || today.platform_automatic_declined == Some(true) {
-        back.platform = today.platform.clone();
-        back.platform_set_by = today.platform_set_by.clone();
-        back.platform_automatic_declined = today.platform_automatic_declined;
-        back.platform_recognised_from_header = today.platform_recognised_from_header.clone();
-        back.platform_recognised_batch = today.platform_recognised_batch.clone();
-        back.platform_recognised_platform = today.platform_recognised_platform.clone();
+        copy_system(&mut back, today);
     }
     back
 }

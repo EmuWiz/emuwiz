@@ -989,12 +989,12 @@ fn deselecting_a_group_removes_only_entries_owned_by_that_exact_pack() {
 
     let second = PackFixture::standard();
     let second_inventory = inventory_release_pack(&second.pack_root).unwrap();
-    let mut second_pack = persisted_from_inventory(&second_inventory);
-    select_amiga_floppy(&mut second_pack);
+    let mut pack_of = persisted_from_inventory(&second_inventory);
+    select_amiga_floppy(&mut pack_of);
 
     let registry = first._root.path().join("dat_sources.toml");
     apply_selection_to_registry(&first_pack, &registry, 42).unwrap();
-    apply_selection_to_registry(&second_pack, &registry, 43).unwrap();
+    apply_selection_to_registry(&pack_of, &registry, 43).unwrap();
 
     let mut config = load_dat_sources_config_from(&registry).unwrap();
     let local = local_source("manual-tosec", "/manual/tosec.dat");
@@ -1013,7 +1013,7 @@ fn deselecting_a_group_removes_only_entries_owned_by_that_exact_pack() {
         matches!(
             &entry.ownership,
             DatSourceOwnership::ImportedTosecReleasePack { pack_id, .. }
-                if pack_id == &second_pack.pack_id
+                if pack_id == &pack_of.pack_id
         )
     }));
     assert!(entries.iter().any(|entry| entry.id == "manual-tosec"));
@@ -2869,4 +2869,100 @@ fn a_pack_that_could_not_be_used_leaves_no_undo_behind() {
     std::fs::remove_file(&registry).unwrap();
     drop_unused_undo_record(&registry, &journal);
     assert!(!journal.is_file());
+}
+
+/// How TOSEC is updated: new files over the same folder.
+#[test]
+fn new_files_over_the_same_pack_folder_replace_the_ones_in_use() {
+    let fixture = PackFixture::standard();
+    let registry = fixture.pack_root.parent().unwrap().join("dat_sources.toml");
+    let folder = fixture.pack_root.join("Amiga");
+    let (_store_root, store) = managed_store();
+    let use_the_folder = |at: u64| {
+        let inventory = inventory_release_pack(&fixture.pack_root).unwrap();
+        let ticked = ["Amiga - Games - Floppy", "ZX Spectrum - Demos"]
+            .map(|leaf| find_dat(&inventory, leaf).selection_key());
+        let staged = store
+            .stage_release_pack(&inventory, &ticked.into(), at)
+            .unwrap();
+        let active = store.active_record().unwrap().map(|record| record.sha256);
+        store.activate(&staged, active.as_deref()).unwrap();
+        store
+            .register_active_snapshot_to_registry(&registry, at)
+            .unwrap()
+    };
+    let load = || {
+        let config = load_dat_sources_config_from(&registry).unwrap();
+        config.sources.unwrap()
+    };
+    let amiga = || {
+        let mut list = load();
+        list.retain(|entry| entry.display_name.starts_with("Amiga"));
+        assert_eq!(list.len(), 1);
+        list.remove(0)
+    };
+    assert_eq!(use_the_folder(1).registered.len(), 2);
+    // Closed before it ended, and prepared again: they are there already.
+    let again = use_the_folder(1);
+    assert!(again.conflicts.is_empty() && again.registered.is_empty());
+    assert_eq!(again.already_registered.len(), 2);
+    let mut config = load_dat_sources_config_from(&registry).unwrap();
+    for entry in config.sources.iter_mut().flatten() {
+        entry.enabled = Some(false);
+        entry.priority = Some(7);
+        entry.platform = Some("amiga".into());
+        entry.platform_set_by = Some("person".into());
+    }
+    save_dat_sources_config_to(&registry, &config).unwrap();
+    let chosen = |entry: &DatSourceConfigEntry| {
+        entry.enabled == Some(false)
+            && entry.priority == Some(7)
+            && entry.platform_set_by.as_deref() == Some("person")
+    };
+    let before = load();
+
+    // The same file name with other contents; the other one is untouched.
+    let changed = AMIGA_GAMES_FLOPPY_DAT.replace("Another Game", "Newer Game");
+    let first = amiga();
+    std::fs::write(folder.join(AMIGA_LEAF), &changed).unwrap();
+    let outcome = use_the_folder(2);
+    assert!(outcome.conflicts.is_empty(), "{:?}", outcome.conflicts);
+    assert_eq!(
+        (outcome.registered.len(), outcome.already_registered.len()),
+        (1, 1)
+    );
+    let second = amiga();
+    assert_eq!(second.id, first.id);
+    assert_eq!(std::fs::read_to_string(&second.path).unwrap(), changed);
+    assert!(chosen(&second), "{second:?}");
+    let kept = |list: &[DatSourceConfigEntry]| {
+        list.iter()
+            .find(|entry| entry.id != first.id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(
+        kept(&load()),
+        kept(&before),
+        "unchanged: nothing to recheck"
+    );
+
+    // A newer version comes under another file name, and Undo knows the way.
+    let newer = AMIGA_LEAF.replace("2021-01-09", "2025-03-13");
+    assert_ne!(newer, AMIGA_LEAF);
+    std::fs::rename(folder.join(AMIGA_LEAF), folder.join(&newer)).unwrap();
+    let undo = prepare_undo(&registry, &pack_of(&second), Vec::new(), 3).unwrap();
+    let outcome = use_the_folder(3);
+    finish_undo_record(&registry, &undo).unwrap();
+    assert!(outcome.conflicts.is_empty(), "{:?}", outcome.conflicts);
+    let third = amiga();
+    assert!(third.display_name.contains("2025-03-13"));
+    assert!(chosen(&third), "{third:?}");
+    undo_pack_update(&registry, &undo, 4).unwrap();
+    assert_eq!(amiga(), second);
+}
+
+fn pack_of(entry: &DatSourceConfigEntry) -> String {
+    let (pack, _) = entry.ownership.imported_tosec_release_pack().unwrap();
+    pack.to_string()
 }

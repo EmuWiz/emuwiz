@@ -94,7 +94,10 @@ impl DatSourcesPageState {
                 let _ = sender.send(same.map(|entry| entry.id.clone()).collect());
             });
         match spawned {
-            Ok(_) => self.status_counts.putting_back = Some((what, receiver)),
+            Ok(_) => {
+                self.status_counts.said = Some("Putting them back\u{2026}".into());
+                self.status_counts.putting_back = Some((what, receiver));
+            }
             // Not looked at: their games are checked again.
             Err(_) => self.finish_putting_back(what, &[]),
         }
@@ -117,7 +120,10 @@ impl DatSourcesPageState {
     fn finish_putting_back(&mut self, what: What, unchanged: &[String]) {
         match what {
             What::Removal(batch) => self.finish_undo_removal(&batch, unchanged),
-            What::LastChange => self.finish_put_back_catalogues(unchanged),
+            What::LastChange => {
+                self.status_counts.said = None;
+                self.finish_put_back_catalogues(unchanged);
+            }
         }
     }
 

@@ -101,12 +101,11 @@ pub fn pack_change<'a>(
     for entry in list {
         if let Some((owner, path)) = entry.ownership.imported_tosec_release_pack() {
             change.pack_in_list = true;
-            if owner != pack_id {
-                if let Some(index) = by_name.newer_version_of(&entry.display_name, path) {
-                    newer[index] = true;
-                }
-            } else if let Some(index) = selected.iter().position(|dat| dat.relative_path == *path) {
+            let same = |dat: &&TosecPackDat| owner == pack_id && dat.relative_path == *path;
+            if let Some(index) = selected.iter().position(same) {
                 have[index] = true;
+            } else if let Some(index) = by_name.newer_version_of(&entry.display_name, path) {
+                newer[index] = true;
             }
         }
         if let Some(system) = &entry.platform {
