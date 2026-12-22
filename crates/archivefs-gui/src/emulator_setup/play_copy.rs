@@ -309,19 +309,15 @@ pub(crate) fn still_the_copy<P>(
 
 /// EmuWiz-managed AppImages for `emulator` (catalogue display name), as
 /// Play feeds them to discovery. Bounded and read-only.
+/// The same list core's `installation_play_uses` feeds discovery.
 pub(crate) fn managed_appimages(emulator: &str) -> Vec<PathBuf> {
-    super::managed_appimage_explicit_executables(
-        &archivefs_core::diagnostics::profiles::discover_managed_appimage_installations(),
-        emulator,
-    )
+    archivefs_core::launch::play_installation::managed_appimages(emulator)
 }
 
-/// PCSX2's roots as Play's launch scan builds them.
+/// PCSX2's roots as Play's launch scan builds them: core's one builder, so
+/// these pages and core's `installation_play_uses` see the same copies.
 pub(crate) fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscoveryRoots, String> {
-    let mut roots =
-        Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())?;
-    roots.explicit_executables.extend(managed.iter().cloned());
-    Ok(roots)
+    archivefs_core::launch::play_installation::pcsx2_play_roots(managed)
 }
 
 /// PPSSPP's roots as Play's readiness builds them: Setup's overrides plus

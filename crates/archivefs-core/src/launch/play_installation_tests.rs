@@ -484,3 +484,15 @@ fn a_panel_without_a_game_gets_the_one_copy_play_starts_or_is_asked() {
         "{missing:?}"
     );
 }
+
+/// Core's answer and the GUI pages build PCSX2's roots with one builder,
+/// which adds the EmuWiz-managed AppImage as an explicit program exactly as
+/// Play's launch scan does. Nothing is discovered or started here.
+#[test]
+fn play_s_pcsx2_roots_carry_the_managed_appimage_core_and_pages_share() {
+    let managed = PathBuf::from("/nonexistent/emuwiz-test/PCSX2.AppImage");
+    let with_managed = pcsx2_play_roots(std::slice::from_ref(&managed)).expect("roots");
+    let without = pcsx2_play_roots(&[]).expect("roots");
+    assert_eq!(with_managed.explicit_executables, vec![managed]);
+    assert!(without.explicit_executables.is_empty());
+}

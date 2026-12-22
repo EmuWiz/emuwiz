@@ -139,7 +139,33 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
 
 /// The discovery roots exactly as Play builds them for `emulator`.
 fn pcsx2_roots() -> Result<Pcsx2ProfileDiscoveryRoots, String> {
-    Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())
+    pcsx2_play_roots(&managed_appimages("PCSX2"))
+}
+
+/// The EmuWiz-managed AppImage of `emulator` (catalogue display name, such
+/// as "PCSX2"), as Play feeds it to discovery: at most one, and none when
+/// two are found or its path cannot be read exactly. Bounded and read-only.
+#[must_use]
+pub fn managed_appimages(emulator: &str) -> Vec<PathBuf> {
+    crate::diagnostics::profiles::managed_appimage_executable_for(
+        &crate::diagnostics::profiles::discover_managed_appimage_installations(),
+        emulator,
+    )
+    .into_iter()
+    .collect()
+}
+
+/// PCSX2's discovery roots as Play's launch scan builds them: the
+/// environment's roots plus `managed` (EmuWiz-managed AppImages, from
+/// [`managed_appimages`]) as caller-confirmed explicit programs. The one
+/// builder for Play, the GUI pages and this module, so they cannot see
+/// different copies. Play's PCSX2 launch scan does not add Emulator Setup's
+/// PCSX2 program override, so neither does this.
+pub fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscoveryRoots, String> {
+    let mut roots =
+        Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())?;
+    roots.explicit_executables.extend(managed.iter().cloned());
+    Ok(roots)
 }
 
 fn xemu_roots() -> Result<XemuProfileDiscoveryRoots, String> {
