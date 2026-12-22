@@ -61,9 +61,9 @@ fn stores() -> Result<Pcsx2Stores, String> {
     })
 }
 
-/// The PCSX2 Play uses (the person's chosen program, never switched), the
-/// game's verified identity, and the sizing facts. Reads one game file.
-pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
+/// The PCSX2 program EmuWiz uses and its settings folder, without looking at
+/// any game: the override from Emulator Setup, else `~/.local/bin/pcsx2-qt`.
+pub(super) fn installation() -> Result<(PathBuf, PathBuf), String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is not set")?;
@@ -85,6 +85,13 @@ pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
             .unwrap_or_else(|_| home.join(".config"));
     let data_dir = pcsx2::data_dir_for(&executable, &home, &xdg_config_home)
         .ok_or("PCSX2's settings folder could not be found.")?;
+    Ok((executable, data_dir))
+}
+
+/// The PCSX2 Play uses (the person's chosen program, never switched), the
+/// game's verified identity, and the sizing facts. Reads one game file.
+pub(super) fn discover(path: &Path, title: &str) -> Result<Ps2Setup, String> {
+    let (executable, data_dir) = installation()?;
     let report = inspect_game_identity(path, Some("ps2"));
     let identity = Pcsx2GameIdentity::from_report(title, &report);
     let (Pcsx2IdentityState::Verified, Some(serial), Some(crc)) =

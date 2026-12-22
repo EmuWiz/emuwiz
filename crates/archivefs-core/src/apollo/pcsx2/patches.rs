@@ -491,7 +491,7 @@ pub struct PatchApplyReport {
 
 /// Writes a backup under a name no earlier backup has: a second Apply in the
 /// same second must not replace the first one's original.
-fn new_backup(folder: &Path, stem: &str, text: &str) -> Result<PathBuf, String> {
+pub(super) fn new_backup(folder: &Path, stem: &str, text: &str) -> Result<PathBuf, String> {
     for n in 0..1000 {
         let path = folder.join(format!("{stem}.{n}"));
         match fs::OpenOptions::new()

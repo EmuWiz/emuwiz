@@ -118,6 +118,7 @@ pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
     remove_as_the_page_does, shown_after_library_load,
 };
+mod controller_panel;
 mod enhancements_panel;
 mod media_sets_tool;
 mod media_sources;
@@ -692,6 +693,7 @@ pub(super) struct App {
     picture_style: picture_style::PictureStyleState,
     ps2_style: ps2_style::Ps2StyleState,
     enhancements: enhancements_panel::EnhancementsState,
+    pcsx2_controller: controller_panel::ControllerState,
     hackhash: hackhash::HackHashPageState,
     romm_library: romm_library::RommBrowserState,
     romm_library_job: Option<u64>,
@@ -870,6 +872,7 @@ impl App {
             picture_style: picture_style::PictureStyleState::default(),
             ps2_style: ps2_style::Ps2StyleState::default(),
             enhancements: enhancements_panel::EnhancementsState::default(),
+            pcsx2_controller: controller_panel::ControllerState::default(),
             hackhash: hackhash::HackHashPageState::new(),
             romm_library: romm_library::RommBrowserState::default(),
             romm_library_job: None,

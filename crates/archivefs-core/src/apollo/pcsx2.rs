@@ -836,6 +836,7 @@ pub fn undo(stores: &Pcsx2Stores, game_ini: &Path) -> Result<Option<UndoReport>,
     }))
 }
 
+pub mod controller;
 pub mod patches;
 
 #[cfg(test)]
