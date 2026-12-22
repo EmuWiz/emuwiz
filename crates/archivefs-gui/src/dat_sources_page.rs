@@ -914,6 +914,9 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) no_intro_installed: Option<NoIntroPackInspection>,
     /// Read-only managed No-Intro lifecycle report. This is loaded once when
     /// the page state opens; rendering never walks DATs or reconstructs it.
+    /// The No-Intro catalogues in the list, however they came in; `None`
+    /// until they are counted.
+    pub(crate) no_intro_in_use: Option<archivefs_core::dat::catalogue_overview::ProviderInUse>,
     pub(crate) no_intro_status:
         Option<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>,
     pub(crate) no_intro_status_error: Option<String>,
@@ -8278,6 +8281,7 @@ impl DatSourcesPageState {
             no_intro_staged_comparison: self.no_intro_staged_comparison,
             no_intro_delta: self.no_intro_delta.clone(),
             no_intro_installed: self.no_intro_installed.clone(),
+            no_intro_in_use: self.no_intro_in_use(),
             no_intro_status: self.no_intro_status.clone(),
             no_intro_status_error: self.no_intro_status_error.clone(),
             no_intro_checking: self.no_intro_checking(),

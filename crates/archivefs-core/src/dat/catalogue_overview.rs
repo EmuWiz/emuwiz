@@ -21,7 +21,14 @@ pub struct ProviderInUse {
     /// Of those switched on: a system is set.
     pub with_system: usize,
     pub without_system: usize,
+    /// The systems a switched-on one is set to.
     pub systems: BTreeSet<String>,
+    /// Games are checked against these.
+    pub in_use: usize,
+    /// The oldest and the newest date in the names of those in use.
+    pub dates: Option<(String, String)>,
+    /// Of those in use: the name gives no date.
+    pub without_date: usize,
 }
 
 /// A switched-off entry whose file is gone: left from a folder that was moved
@@ -226,6 +233,19 @@ pub fn catalogue_overview(
             provider.with_system += usize::from(has_system);
             provider.without_system += usize::from(!has_system);
             provider.systems.extend(system);
+            if used == CatalogueUse::InUse {
+                provider.in_use += 1;
+                match date_in_name(&entry.path) {
+                    None => provider.without_date += 1,
+                    Some(date) => {
+                        let (oldest, newest) = provider
+                            .dates
+                            .take()
+                            .unwrap_or_else(|| (date.clone(), date.clone()));
+                        provider.dates = Some((oldest.min(date.clone()), newest.max(date)));
+                    }
+                }
+            }
         }
     }
     if !old.is_empty() {
@@ -301,6 +321,15 @@ pub fn catalogue_date(version: &str) -> Option<String> {
     let (year, month, day) = (number(0, 4)?, number(4, 6)?, number(6, 8)?);
     ((1980..2200).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day))
         .then(|| format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// The date No-Intro puts in a catalogue's file name, as in
+/// `Nintendo - Game Boy (20231012-123456).dat`.
+fn date_in_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    name.rsplit('(')
+        .filter_map(|part| part.split_once(')'))
+        .find_map(|(inside, _)| catalogue_date(inside))
 }
 
 #[cfg(test)]
@@ -418,6 +447,17 @@ mod tests {
             );
         }
         assert!(found_again(&entries, gone, Path::new("/elsewhere"), &there).is_empty());
+    }
+
+    #[test]
+    fn a_catalogue_date_is_found_in_the_file_name() {
+        let date = |name: &str| date_in_name(Path::new(name));
+        assert_eq!(
+            date("/x/Nintendo - Game Boy (Private) (20231012-123456).dat").as_deref(),
+            Some("2023-10-12")
+        );
+        assert_eq!(date("/x/Nintendo - Game Boy (Private).dat"), None);
+        assert_eq!(date("/20231012/Nintendo - Game Boy.dat"), None);
     }
 
     #[test]

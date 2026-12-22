@@ -1,7 +1,9 @@
 //! The catalogue page's part of the one status that this page and Activity
 //! show: the catalogues counted, the work under way, and what its buttons do.
 use super::*;
-use archivefs_core::dat::catalogue_overview::{CatalogueOverview, catalogue_overview, found_again};
+use archivefs_core::dat::catalogue_overview::{
+    CatalogueOverview, ProviderInUse, catalogue_overview, found_again,
+};
 use archivefs_core::dat::sources::removed::{REMOVALS_KEPT, Removal};
 use archivefs_core::dat::sources::validation::validate_dat_path;
 use archivefs_core::dat::updates::AUTOMATIC_UPDATE_INTERVAL_SECONDS;
@@ -211,6 +213,11 @@ impl DatSourcesPageState {
                 what: activity.title.into(),
             })
         })
+    }
+
+    pub(super) fn no_intro_in_use(&self) -> Option<ProviderInUse> {
+        let overview = self.status_counts.overview.as_ref()?;
+        Some(overview.no_intro.clone())
     }
 
     /// The one status, from this page and from automatic identification.
