@@ -1782,6 +1782,111 @@ mod first_matching {
         )
     }
 
+    /// Building the list opens every installed catalogue. Once per catalogue
+    /// looked up made the first count of a large set take minutes.
+    #[test]
+    fn a_count_lists_the_catalogues_no_more_often_when_there_are_more() {
+        use crate::dat::configured_catalogues::LISTS_BUILT;
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &raw_disk(3))]);
+        f.add(1, "game.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
+        f.sized();
+        let mut registry = x68000_lists(&f, 5);
+        // An extras list and its main list are both looked up as well.
+        let path = f.dir.path().join("extras.dat");
+        std::fs::copy(f.dir.path().join("x68k-0.dat"), &path).unwrap();
+        let mut extras = DatSourceEntry::new(
+            "extras".into(),
+            "x68k-0 (Video)".into(),
+            path,
+            DatSourceKind::File,
+        );
+        validated(&mut extras);
+        registry.add(extras).unwrap();
+        let before = LISTS_BUILT.with(|built| built.get());
+        let counts =
+            crate::dat::collection_counts::collection_counts(&f.db, inputs_for(&registry, &f))
+                .unwrap();
+        assert_eq!(counts.ready_to_check, 1, "{counts:?}");
+        // One to count with, one to see that no update arrived meanwhile.
+        assert_eq!(LISTS_BUILT.with(|built| built.get()) - before, 2);
+    }
+
+    /// Rewrites one catalogue as an update would.
+    fn update_list(f: &Fixture, id: &str, version: usize) {
+        let path = f.dir.path().join(format!("{id}.dat"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let end = format!("<!-- update {version} --></datafile>");
+        std::fs::write(&path, text.replace("</datafile>", &end)).unwrap();
+    }
+
+    #[test]
+    fn a_catalogue_updated_after_the_list_was_built_is_read_as_it_is_now() {
+        use crate::dat::configured_catalogues::{
+            configured_catalogues, resolve_configured_catalogue_in, same_catalogues,
+        };
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &raw_disk(3))]);
+        let registry = x68000_lists(&f, 2);
+        let inputs = inputs_for(&registry, &f);
+        let configured = configured_catalogues(inputs);
+        assert!(same_catalogues(&configured, &configured_catalogues(inputs)));
+        update_list(&f, "x68k-0", 1);
+        for id in ["x68k-0", "x68k-1"] {
+            assert!(resolve_configured_catalogue_in(&configured, id, inputs).is_ok());
+        }
+        assert!(!same_catalogues(
+            &configured,
+            &configured_catalogues(inputs)
+        ));
+    }
+
+    /// Nobody has to ask again: a list that arrives while the games are
+    /// counted is used by the same count.
+    #[test]
+    fn a_catalogue_updated_during_a_count_is_used_by_the_same_count() {
+        use crate::dat::collection_counts::{collection_counts, collection_counts_while};
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &raw_disk(3))]);
+        f.add(1, "game.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
+        f.add(2, "x.nes", Some(b"nes game"), Some("NES"));
+        f.sized();
+        // A list is used only as it was when it was validated. Until the
+        // validated one arrives, another content is in its place.
+        let registry = x68000_lists(&f, 1);
+        let inputs = inputs_for(&registry, &f);
+        let path = f.dir.path().join("x68k-0.dat");
+        let validated_at = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let validated = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, validated.replace(".dim\"", ".adf\"")).unwrap();
+        let arrives = || {
+            std::fs::write(&path, &validated).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(validated_at).unwrap();
+        };
+        let before = collection_counts(&f.db, inputs).unwrap();
+        assert_eq!((before.ready_to_check, before.waiting_total()), (0, 2));
+        let mut listed = 0;
+        let counted = collection_counts_while(&f.db, inputs, &mut || {
+            listed += 1;
+            if listed == 1 {
+                arrives();
+            }
+        })
+        .unwrap();
+        assert_eq!(listed, 2, "looked again once, without being asked");
+        assert!(!counted.catalogues_changed);
+        assert_eq!(counted, collection_counts(&f.db, inputs).unwrap());
+        assert_eq!((counted.ready_to_check, counted.waiting_total()), (1, 1));
+
+        // Updates that keep coming neither hold the count up nor fail it. It
+        // says so instead, and the application counts again.
+        let mut version = 1;
+        let counted = collection_counts_while(&f.db, inputs, &mut || {
+            version += 1;
+            update_list(&f, "x68k-0", version);
+        })
+        .unwrap();
+        assert!(counted.catalogues_changed && counted.is_consistent());
+    }
+
     #[test]
     fn an_older_undecided_x68000_answer_is_read_once_more() {
         let disk = raw_disk(3);

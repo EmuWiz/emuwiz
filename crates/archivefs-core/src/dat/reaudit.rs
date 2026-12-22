@@ -883,28 +883,16 @@ pub fn plan_first_matching_in(
                 scope.stop,
             )
         });
-        let (source_id, catalogue_name, catalogue_sha, pool, kinds) = match catalogue {
-            Ok(Choice::One {
-                source_id,
-                name,
-                sha256,
-                kinds,
-            }) => (
-                source_id.clone(),
-                name.clone(),
-                sha256.clone(),
-                Vec::new(),
-                kinds.clone(),
-            ),
-            Ok(Choice::Set { pool, set_sha256 }) => (
-                catalogue_set_key(platform),
-                format!("{} catalogues for {platform}", pool.len()),
-                set_sha256.clone(),
-                pool.clone(),
-                pool.iter()
-                    .flat_map(|c| c.kinds.iter().cloned())
-                    .collect::<BTreeSet<String>>(),
-            ),
+        // Borrowed: most games are skipped below, and a system can have many
+        // catalogues.
+        let Choice {
+            source_id,
+            name: catalogue_name,
+            sha256: catalogue_sha,
+            pool,
+            kinds,
+        } = match &*catalogue {
+            Ok(choice) => choice,
             Err(why) => {
                 wait((Some(platform.to_string()), why.clone()));
                 continue;
@@ -918,7 +906,7 @@ pub fn plan_first_matching_in(
         // an X68000 "not in this catalogue" from before raw disks were
         // compared with DIM images: read once more, then it is marked.
         if saved_here.is_some_and(|sources| {
-            (sources.contains(&source_id)
+            (sources.contains(source_id)
                 && !before_dim.contains(&(archive.id, source_id.clone(), catalogue_sha.clone())))
                 || pool.iter().any(|c| {
                     sources.contains(&c.source_id)
@@ -942,7 +930,7 @@ pub fn plan_first_matching_in(
         // the lists hold floppy images only): it waits as 'no catalogue
         // available', with the import action, instead of costing a read.
         let notes = on_disk.as_ref().map(|seen| (&*zip_kinds.0, seen));
-        if no_catalogue_lists_kind(&archive.absolute_path, &kinds, notes) {
+        if no_catalogue_lists_kind(&archive.absolute_path, kinds, notes) {
             wait((Some(platform.to_string()), FirstMatchWait::KindNotListed));
             continue;
         }
@@ -955,7 +943,7 @@ pub fn plan_first_matching_in(
                     &archive.absolute_path,
                     archive.size_bytes,
                     platform,
-                    &catalogue_sha,
+                    catalogue_sha,
                     archive.last_verified_missing_at.is_some(),
                 )
             })
@@ -992,7 +980,7 @@ pub fn plan_first_matching_in(
             .get(&(archive.id, source_id.clone()))
             .and_then(|note| {
                 let digest = if pool.is_empty() {
-                    super::dim_contents::answer_digest(platform, &catalogue_sha)
+                    super::dim_contents::answer_digest(platform, catalogue_sha)
                 } else {
                     catalogue_sha.clone()
                 };
@@ -1007,8 +995,8 @@ pub fn plan_first_matching_in(
             };
         }
         groups
-            .entry((source_id, platform))
-            .or_insert_with(|| (catalogue_name, pool, Vec::new()))
+            .entry((source_id.clone(), platform))
+            .or_insert_with(|| (catalogue_name.clone(), pool.clone(), Vec::new()))
             .2
             .push(ReauditItem {
                 archive_id: archive.id,
@@ -1047,19 +1035,16 @@ pub fn plan_first_matching_in(
 
 /// The catalogue(s) first-time matching uses for one system.
 #[derive(Clone, Debug)]
-enum Choice {
-    One {
-        source_id: String,
-        name: String,
-        sha256: String,
-        kinds: BTreeSet<String>,
-    },
-    /// Two or more, sorted by source id; `set_sha256` is their
-    /// [`crate::database::CatalogueSet`] digest.
-    Set {
-        pool: Vec<PoolCatalogue>,
-        set_sha256: String,
-    },
+struct Choice {
+    /// The one catalogue, or [`catalogue_set_key`] for a set.
+    source_id: String,
+    name: String,
+    /// Of the one catalogue, or the [`crate::database::CatalogueSet`] digest.
+    sha256: String,
+    /// The set: two or more, sorted by source id. Empty for one catalogue.
+    pool: Vec<PoolCatalogue>,
+    /// The kinds of file any of them lists.
+    kinds: BTreeSet<String>,
 }
 
 /// A catalogue a re-check can resolve again by id, with a content digest to
@@ -1110,10 +1095,11 @@ fn catalogues_for(
             }
             let (source_id, name, sha256) =
                 bindable(&resolved.source_id, catalogues).ok_or_else(unbindable)?;
-            return Ok(Choice::One {
+            return Ok(Choice {
                 source_id,
                 name,
                 sha256,
+                pool: Vec::new(),
                 kinds: rom_kinds(&resolved, platform),
             });
         }
@@ -1182,17 +1168,21 @@ fn catalogues_for(
         )),
         1 => {
             let only = pool.remove(0);
-            Ok(Choice::One {
+            Ok(Choice {
                 source_id: only.source_id,
                 name: only.display_name,
                 sha256: only.sha256,
+                pool: Vec::new(),
                 kinds: only.kinds,
             })
         }
-        _ => {
-            let set_sha256 = pool_set(platform, &pool).sha256();
-            Ok(Choice::Set { pool, set_sha256 })
-        }
+        _ => Ok(Choice {
+            source_id: catalogue_set_key(platform),
+            name: format!("{} catalogues for {platform}", pool.len()),
+            sha256: pool_set(platform, &pool).sha256(),
+            kinds: pool.iter().flat_map(|c| c.kinds.iter().cloned()).collect(),
+            pool,
+        }),
     }
 }
 
@@ -1245,6 +1235,20 @@ impl ReauditCatalogues {
     /// The catalogue saved rows name by `source_id`, as it is right now.
     pub fn resolve(&self, source_id: &str) -> Result<ResolvedCatalogue, String> {
         super::configured_catalogues::resolve_configured_catalogue(source_id, self.inputs())
+    }
+
+    /// [`Self::resolve`] with the list from [`Self::configured`], for a run that
+    /// looks up many catalogues. One whose file changed since is looked up afresh.
+    pub fn resolve_in(
+        &self,
+        configured: &HashMap<String, ConfiguredCatalogue>,
+        source_id: &str,
+    ) -> Result<ResolvedCatalogue, String> {
+        super::configured_catalogues::resolve_configured_catalogue_in(
+            configured,
+            source_id,
+            self.inputs(),
+        )
     }
 
     /// The one usable game catalogue for a system, by the rule Check Games
