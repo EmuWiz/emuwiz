@@ -1,0 +1,287 @@
+//! These run on whatever drive the test's temporary folder is really on:
+//! on GitLab's runners that is overlayfs (no trusted lease), on Fox and a
+//! workstation ext4 or tmpfs (a trusted lease). Each test says which case it
+//! covers, and the storage-dependent ones check both outcomes honestly
+//! instead of assuming one.
+use super::*;
+use crate::save_snapshots::tree_restore::safety::{DirectorySaveBinding, EmulatorQuiescence};
+
+/// A process scan with a fixed answer, for every kind of observation.
+struct Scan(EmulatorQuiescence);
+
+impl QuiescenceProvider for Scan {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.0
+    }
+    fn observe_missing_target(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.0
+    }
+}
+
+/// A folder on a drive whose lease EmuWiz trusts: tmpfs at /dev/shm where
+/// the system has it, else the ordinary temporary folder when that is
+/// trusted. `None` when neither is (then the local-copy success tests have
+/// nowhere honest to write, and say so).
+fn local_folder_for_tests() -> Option<tempfile::TempDir> {
+    let temp = std::env::temp_dir();
+    for base in [Path::new("/dev/shm"), temp.as_path()] {
+        if let Ok(dir) = tempfile::tempdir_in(base)
+            && filesystem_magic(dir.path()).is_some()
+            && !card_storage_unprotectable(dir.path())
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn original_in(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_sentence_explains_and_never_says_close_the_emulator() {
+    for text in [CANNOT_CHANGE_HERE.to_string(), refused_here()] {
+        let lower = text.to_lowercase();
+        assert!(!lower.contains("close"), "{text}");
+        assert!(
+            !lower.contains("fuse") && !lower.contains("overlay"),
+            "{text}"
+        );
+        assert!(text.contains("Copy the save to a drive in this computer first"));
+        assert!(text.contains("make the change in the emulator itself"));
+    }
+    assert!(!CANNOT_CHANGE_HERE.contains("Nothing was changed"));
+    assert!(refused_here().starts_with("Nothing was changed. EmuWiz can't change saves"));
+    let reason = UnwatchableSave {
+        filesystem: "NFS".into(),
+    };
+    assert_eq!(reason.sentence(), CANNOT_CHANGE_HERE);
+    assert!(reason.advanced().starts_with("Filesystem: NFS."));
+}
+
+#[test]
+fn a_save_on_trusted_storage_is_never_reported_whatever_the_scan_says() {
+    let Some(local) = local_folder_for_tests() else {
+        eprintln!("NOT RUN: no lease-trusted folder on this runner");
+        return;
+    };
+    let save = original_in(local.path(), "Game.srm", b"battery");
+    for state in [
+        EmulatorQuiescence::Unknown,
+        EmulatorQuiescence::Closed,
+        EmulatorQuiescence::Running,
+    ] {
+        assert_eq!(
+            unwatchable_save(StateEmulator::RetroArch, &save, &Scan(state)),
+            None
+        );
+    }
+    assert!(!on_unwatchable_storage(&save));
+}
+
+#[test]
+fn on_the_runners_own_drive_the_answer_follows_the_storage_and_the_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let save = original_in(dir.path(), "Game.srm", b"battery");
+    let missing = dir.path().join("New.srm");
+    let unknown = unwatchable_save(
+        StateEmulator::RetroArch,
+        &save,
+        &Scan(EmulatorQuiescence::Unknown),
+    );
+    if on_unwatchable_storage(&save) {
+        // GitLab (overlayfs): no lease, so the writer would refuse.
+        let reason = unknown.expect("an untrusted drive with an incomplete scan is reported");
+        assert_ne!(reason.filesystem, "not known");
+        // A save that does not exist yet is judged by its folder.
+        assert!(
+            unwatchable_save(
+                StateEmulator::RetroArch,
+                &missing,
+                &Scan(EmulatorQuiescence::Unknown)
+            )
+            .is_some()
+        );
+        // A complete scan (root, a container) works today: no new refusal.
+        assert_eq!(
+            unwatchable_save(
+                StateEmulator::RetroArch,
+                &save,
+                &Scan(EmulatorQuiescence::Closed)
+            ),
+            None
+        );
+        // Running or in use is a different reason, said by the writer.
+        assert_eq!(
+            unwatchable_save(
+                StateEmulator::RetroArch,
+                &save,
+                &Scan(EmulatorQuiescence::Running)
+            ),
+            None
+        );
+        // An emulator whose closure is never checkable is not this reason.
+        assert_eq!(
+            unwatchable_save(
+                StateEmulator::Dolphin,
+                &save,
+                &Scan(EmulatorQuiescence::Unknown)
+            ),
+            None
+        );
+    } else {
+        // Fox or a workstation (ext4, tmpfs): a trusted drive is never this.
+        assert_eq!(unknown, None);
+    }
+}
+
+#[test]
+fn a_copy_is_checked_named_like_the_original_and_says_the_game_still_uses_the_original() {
+    let source = tempfile::tempdir().unwrap();
+    let Some(local) = local_folder_for_tests() else {
+        eprintln!("NOT RUN: no lease-trusted folder on this runner");
+        return;
+    };
+    let original = original_in(source.path(), "Game (USA).srm", b"progress 42");
+    let before = fs::metadata(&original).unwrap();
+    let copy = copy_save_to_this_computer(&original, local.path()).unwrap();
+    assert_eq!(copy.path, local.path().join("Game (USA).srm"));
+    assert_eq!(fs::read(&copy.path).unwrap(), b"progress 42");
+    assert_eq!(copy.bytes, 11);
+    assert_eq!(copy.sha256, hex(&Sha256::digest(b"progress 42")));
+    assert!(copy.summary().contains(&copy.path.display().to_string()));
+    assert!(copy.summary().contains(COPY_IS_SEPARATE));
+    // The original was only read.
+    let after = fs::metadata(&original).unwrap();
+    assert_eq!(fs::read(&original).unwrap(), b"progress 42");
+    assert_eq!(
+        (before.ino(), before.mtime(), before.mtime_nsec()),
+        (after.ino(), after.mtime(), after.mtime_nsec())
+    );
+    // Nothing but the copy was left in the folder.
+    assert_eq!(listing(local.path()), ["Game (USA).srm"]);
+}
+
+#[test]
+fn an_existing_file_is_never_overwritten() {
+    let source = tempfile::tempdir().unwrap();
+    let Some(local) = local_folder_for_tests() else {
+        eprintln!("NOT RUN: no lease-trusted folder on this runner");
+        return;
+    };
+    let original = original_in(source.path(), "Game.srm", b"new");
+    fs::write(local.path().join("Game.srm"), b"someone else's").unwrap();
+    let copy = copy_save_to_this_computer(&original, local.path()).unwrap();
+    assert_eq!(copy.path, local.path().join("Game (copy 2).srm"));
+    assert_eq!(
+        fs::read(local.path().join("Game.srm")).unwrap(),
+        b"someone else's"
+    );
+    assert_eq!(listing(local.path()), ["Game (copy 2).srm", "Game.srm"]);
+}
+
+#[test]
+fn an_original_that_changes_during_the_copy_leaves_nothing_called_a_copy() {
+    let source = tempfile::tempdir().unwrap();
+    let Some(local) = local_folder_for_tests() else {
+        eprintln!("NOT RUN: no lease-trusted folder on this runner");
+        return;
+    };
+    let original = original_in(source.path(), "Game.srm", b"before");
+    let target = original.clone();
+    BETWEEN_READS.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || fs::write(&target, b"changed").unwrap()));
+    });
+    let result = copy_save_to_this_computer(&original, local.path());
+    BETWEEN_READS.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(result, Err(CopyStopped::OriginalChanged));
+    assert!(
+        listing(local.path()).is_empty(),
+        "{:?}",
+        listing(local.path())
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .starts_with("No copy was made")
+    );
+}
+
+#[test]
+fn only_a_single_regular_file_within_the_limit_is_copied() {
+    let source = tempfile::tempdir().unwrap();
+    let Some(local) = local_folder_for_tests() else {
+        eprintln!("NOT RUN: no lease-trusted folder on this runner");
+        return;
+    };
+    let folder_save = source.path().join("SAVEDATA");
+    fs::create_dir(&folder_save).unwrap();
+    assert_eq!(
+        copy_save_to_this_computer(&folder_save, local.path()),
+        Err(CopyStopped::NotASingleFile)
+    );
+    let real = original_in(source.path(), "real.srm", b"x");
+    let link = source.path().join("link.srm");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(
+        copy_save_to_this_computer(&link, local.path()),
+        Err(CopyStopped::NotASingleFile)
+    );
+    let huge = source.path().join("disc.iso");
+    fs::File::create(&huge)
+        .unwrap()
+        .set_len(MAX_COPY_BYTES + 1)
+        .unwrap();
+    assert_eq!(
+        copy_save_to_this_computer(&huge, local.path()),
+        Err(CopyStopped::TooLarge {
+            bytes: MAX_COPY_BYTES + 1
+        })
+    );
+    assert!(listing(local.path()).is_empty());
+}
+
+#[test]
+fn the_destination_must_be_a_real_local_folder() {
+    let source = tempfile::tempdir().unwrap();
+    let original = original_in(source.path(), "Game.srm", b"x");
+    // A link to a folder is refused whatever it points at.
+    let Some(local) = local_folder_for_tests() else {
+        eprintln!("NOT RUN: no lease-trusted folder on this runner");
+        return;
+    };
+    let link = source.path().join("to-local");
+    std::os::unix::fs::symlink(local.path(), &link).unwrap();
+    assert_eq!(
+        copy_save_to_this_computer(&original, &link),
+        Err(CopyStopped::DestinationNotLocal)
+    );
+    assert_eq!(
+        copy_save_to_this_computer(&original, &source.path().join("absent")),
+        Err(CopyStopped::DestinationNotLocal)
+    );
+    // On a runner whose own drive is untrusted (GitLab), a folder there is
+    // refused as a destination; on a trusted drive it is accepted.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let result = copy_save_to_this_computer(&original, elsewhere.path());
+    if card_storage_unprotectable(elsewhere.path()) {
+        assert_eq!(result, Err(CopyStopped::DestinationNotLocal));
+        assert!(listing(elsewhere.path()).is_empty());
+    } else {
+        assert!(result.is_ok(), "{result:?}");
+    }
+    assert!(listing(local.path()).is_empty());
+}

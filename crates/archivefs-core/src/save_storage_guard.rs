@@ -1,0 +1,397 @@
+//! Saves on storage where EmuWiz cannot watch the file (owner 2026-12-22).
+//!
+//! On network drives and on drives made by a program (FUSE such as
+//! mergerfs or rclone, overlayfs, ZFS), a kernel lease cannot prove that
+//! nothing else is writing the save: a write through another path, a backing
+//! store or another computer never breaks it. There, every save writer falls
+//! back to the strict process scan, which on an ordinary desktop cannot read
+//! every process and so answers "not known". Unknown is never treated as
+//! closed, so the writers refuse. That protection stays exactly as it is.
+//!
+//! What this module adds is only:
+//!
+//! - [`unwatchable_save`]: asked by a page when it loads a save, so the write
+//!   button can be disabled with the reason *before* the person goes through
+//!   a preview and a confirmation. It answers with the writers' own closure
+//!   decision ([`restore_quiescence_creating`]), so it says "cannot" exactly
+//!   when the writer would refuse because of the storage, and never on a
+//!   setup where the writer works today (a complete scan as root or in a
+//!   container).
+//! - One shared sentence, before an attempt ([`CANNOT_CHANGE_HERE`]) and when
+//!   a writer refuses ([`refused_here`]); the filesystem's name goes under
+//!   Advanced details. It never says "close the emulator": that would not help.
+//! - [`copy_save_to_this_computer`]: the safe alternative. It only reads the
+//!   original, writes a new file on a local drive, checks it by SHA-256 and
+//!   never overwrites anything. The emulator keeps using the original until
+//!   the person points it at the copy, and the result says so.
+use crate::memory_card_inventory::restore_guard::card_storage_unprotectable;
+use crate::persistent_state_inventory::StateEmulator;
+use crate::save_snapshots::SaveQuiescenceRequirement;
+use crate::save_snapshots::history::{restore_quiescence_creating, snapshot_closure_supported};
+use crate::save_snapshots::tree_restore::safety::QuiescenceProvider;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// Shown on a disabled write button, before any attempt.
+pub const CANNOT_CHANGE_HERE: &str = "EmuWiz can't change saves in this folder. It's on a network or special drive where EmuWiz can't make sure that nothing else is using the save. Copy the save to a drive in this computer first, or make the change in the emulator itself.";
+
+/// Said with the copy: the game does not see it by itself.
+pub const COPY_IS_SEPARATE: &str = "The emulator keeps using the original save until you point it to this copy. Changes made to the copy are not seen by the game until then.";
+
+/// The same sentence when a writer has refused.
+pub fn refused_here() -> String {
+    format!("Nothing was changed. {CANNOT_CHANGE_HERE}")
+}
+
+/// Why a save cannot be changed where it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwatchableSave {
+    /// The filesystem the save is on, for Advanced details only.
+    pub filesystem: String,
+}
+
+impl UnwatchableSave {
+    pub fn sentence(&self) -> &'static str {
+        CANNOT_CHANGE_HERE
+    }
+
+    /// One line for Advanced details.
+    pub fn advanced(&self) -> String {
+        format!(
+            "Filesystem: {}. EmuWiz trusts its file-use check only on local Linux filesystems (ext4, XFS, Btrfs, F2FS, tmpfs).",
+            self.filesystem
+        )
+    }
+}
+
+/// The filesystem's name, from the filesystem of the file itself (never its
+/// path). `None` when it cannot be read.
+pub fn filesystem_name(path: &Path) -> Option<String> {
+    let magic = filesystem_magic(path)?;
+    Some(
+        match magic {
+            0xEF53 => "ext4",
+            0x5846_5342 => "XFS",
+            0x9123_683E => "Btrfs",
+            0xF2F5_2010 => "F2FS",
+            0x0102_1994 => "tmpfs",
+            0x6969 => "NFS",
+            0x517B => "SMB",
+            0xFF53_4D42 => "CIFS (SMB)",
+            0xFE53_4D42 => "SMB2",
+            0x6573_5546 => "FUSE",
+            0x794C_7630 => "overlay",
+            0x2FC1_2FC1 => "ZFS",
+            0x7366_746E => "NTFS",
+            0x2011_BAB0 => "exFAT",
+            0x4D44 => "FAT",
+            0x0027_e0eb => "cgroup",
+            other => return Some(format!("unrecognised (0x{other:x})")),
+        }
+        .to_string(),
+    )
+}
+
+fn filesystem_magic(path: &Path) -> Option<i64> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    // SAFETY: statfs into zeroed storage for a descriptor we own.
+    let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+    ((unsafe { libc::fstatfs(file.as_raw_fd(), &mut filesystem) }) == 0)
+        .then_some(filesystem.f_type as i64)
+}
+
+/// The save, or for a save that does not exist yet its folder.
+fn present_target(save_path: &Path) -> Option<PathBuf> {
+    if fs::symlink_metadata(save_path).is_ok() {
+        return Some(save_path.to_path_buf());
+    }
+    save_path.parent().map(Path::to_path_buf)
+}
+
+/// Whether the save at `save_path` sits on storage where EmuWiz's file-use
+/// check is not trusted. False when that cannot be determined.
+pub fn on_unwatchable_storage(save_path: &Path) -> bool {
+    present_target(save_path).is_some_and(|target| card_storage_unprotectable(&target))
+}
+
+/// For a page, when it loads a save, **on a worker thread** (it scans every
+/// process): `Some` when the save's writer would refuse because of where the
+/// save is. That is: the storage is not lease-trusted, the emulator is one
+/// whose closure EmuWiz can check at all, and the writers' own closure check
+/// cannot tell right now. Running or in use is not this reason, and a setup
+/// whose scan sees everything (root, a container) gets `None`.
+///
+/// The writers keep their own checks; this only lets the page say it first.
+pub fn unwatchable_save(
+    emulator: StateEmulator,
+    save_path: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> Option<UnwatchableSave> {
+    let target = present_target(save_path)?;
+    if !card_storage_unprotectable(&target) || !snapshot_closure_supported(emulator) {
+        return None;
+    }
+    match restore_quiescence_creating(emulator, save_path, observer) {
+        SaveQuiescenceRequirement::Unknown => Some(UnwatchableSave {
+            filesystem: filesystem_name(&target).unwrap_or_else(|| "not known".to_string()),
+        }),
+        _ => None,
+    }
+}
+
+/// The largest save copied. Battery saves are KiB and memory cards a few MiB;
+/// this bounds a mistake (a disc image chosen by accident).
+pub const MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A verified copy on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCopy {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+impl LocalCopy {
+    /// What to tell the person.
+    pub fn summary(&self) -> String {
+        format!(
+            "A checked copy of the save is at {}. {COPY_IS_SEPARATE}",
+            self.path.display()
+        )
+    }
+}
+
+/// Why no copy was made. Nothing is left under the copy's name in any case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyStopped {
+    /// The original is not a single regular file (a folder, a link, a device).
+    NotASingleFile,
+    TooLarge {
+        bytes: u64,
+    },
+    /// The original changed while it was being copied.
+    OriginalChanged,
+    /// The destination is not a real folder on a drive in this computer whose
+    /// file-use check EmuWiz trusts.
+    DestinationNotLocal,
+    /// The copy did not read back as the original.
+    CopyDidNotMatch,
+    /// No free name for the copy in the destination.
+    NoFreeName,
+    Io(String),
+}
+
+impl std::fmt::Display for CopyStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotASingleFile => write!(
+                formatter,
+                "No copy was made: this save is not a single file EmuWiz can copy here."
+            ),
+            Self::TooLarge { bytes } => write!(
+                formatter,
+                "No copy was made: the file is {bytes} bytes, larger than any save EmuWiz copies ({MAX_COPY_BYTES} bytes)."
+            ),
+            Self::OriginalChanged => write!(
+                formatter,
+                "No copy was made: the original save changed while it was being copied. Something is using it now; try again once it has finished."
+            ),
+            Self::DestinationNotLocal => write!(
+                formatter,
+                "No copy was made: the chosen folder is not on a drive in this computer that EmuWiz can watch. Choose a folder on this computer's own drive."
+            ),
+            Self::CopyDidNotMatch => write!(
+                formatter,
+                "No copy was made: the copy did not read back the same as the original, so it was not kept."
+            ),
+            Self::NoFreeName => write!(
+                formatter,
+                "No copy was made: the chosen folder already has copies under every name EmuWiz tries. Nothing there was overwritten."
+            ),
+            Self::Io(why) => write!(formatter, "No copy was made: {why}"),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: runs after the copy is written and checked, before the original
+    /// is read the second time.
+    static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Reads the regular file at `path` without following a link, bounded.
+/// Returns its content and its identity (device, inode, size, mtime).
+fn read_original(path: &Path) -> Result<(Vec<u8>, (u64, u64, u64, i64, i64)), CopyStopped> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP) => CopyStopped::NotASingleFile,
+            _ => CopyStopped::Io(format!("the save could not be read ({error})")),
+        })?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| CopyStopped::Io(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(CopyStopped::NotASingleFile);
+    }
+    if metadata.len() > MAX_COPY_BYTES {
+        return Err(CopyStopped::TooLarge {
+            bytes: metadata.len(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    (&mut file)
+        .take(MAX_COPY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| CopyStopped::Io(format!("the save could not be read ({error})")))?;
+    if bytes.len() as u64 > MAX_COPY_BYTES {
+        return Err(CopyStopped::TooLarge {
+            bytes: bytes.len() as u64,
+        });
+    }
+    let identity = (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+    );
+    Ok((bytes, identity))
+}
+
+/// The destination must be a real folder (not a link) on a drive whose
+/// file-use check EmuWiz trusts.
+fn local_folder(folder: &Path) -> Result<(), CopyStopped> {
+    let metadata = fs::symlink_metadata(folder).map_err(|_| CopyStopped::DestinationNotLocal)?;
+    if !metadata.is_dir()
+        || filesystem_magic(folder).is_none()
+        || card_storage_unprotectable(folder)
+    {
+        return Err(CopyStopped::DestinationNotLocal);
+    }
+    Ok(())
+}
+
+/// Candidate names: the original name, then "name (copy 2).ext" and so on.
+fn candidate_names(file_name: &std::ffi::OsStr) -> impl Iterator<Item = std::ffi::OsString> + '_ {
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "save".to_string());
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    std::iter::once(file_name.to_os_string()).chain(
+        (2..=99).map(move |n| std::ffi::OsString::from(format!("{stem} (copy {n}){extension}"))),
+    )
+}
+
+/// Copies the save at `original` into `folder` on this computer.
+///
+/// - The original is only read: before and after the copy, and the copy
+///   counts only if both reads are the same file with the same content.
+/// - The copy is written to a private name, fsynced and read back, then
+///   given its name with a hard link, which never replaces an existing file.
+///   The private name is removed whatever happens.
+/// - Nothing is written anywhere else, and no emulator setting is changed.
+pub fn copy_save_to_this_computer(
+    original: &Path,
+    folder: &Path,
+) -> Result<LocalCopy, CopyStopped> {
+    let file_name = original
+        .file_name()
+        .ok_or(CopyStopped::NotASingleFile)?
+        .to_os_string();
+    local_folder(folder)?;
+    let (bytes, before) = read_original(original)?;
+    let sha256 = hex(&Sha256::digest(&bytes));
+
+    // A private name of our own, created new: never anyone else's file.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let private = folder.join(format!(
+        ".emuwiz-save-copy-{}-{}.partial",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    struct Private<'a>(&'a Path);
+    impl Drop for Private<'_> {
+        fn drop(&mut self) {
+            // Only ever the private file this call created.
+            let _ = fs::remove_file(self.0);
+        }
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&private)
+        .map_err(|error| CopyStopped::Io(format!("the copy could not be written ({error})")))?;
+    let _private = Private(&private);
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| CopyStopped::Io(format!("the copy could not be written ({error})")))?;
+    drop(file);
+    let written = fs::read(&private)
+        .map_err(|error| CopyStopped::Io(format!("the copy could not be read back ({error})")))?;
+    if hex(&Sha256::digest(&written)) != sha256 {
+        return Err(CopyStopped::CopyDidNotMatch);
+    }
+
+    #[cfg(test)]
+    BETWEEN_READS.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+    // The original once more: the same file, unchanged, the same content.
+    let (again, after) = read_original(original).map_err(|_| CopyStopped::OriginalChanged)?;
+    if after != before || hex(&Sha256::digest(&again)) != sha256 {
+        return Err(CopyStopped::OriginalChanged);
+    }
+
+    for name in candidate_names(&file_name) {
+        let destination = folder.join(&name);
+        match fs::hard_link(&private, &destination) {
+            Ok(()) => {
+                if let Ok(directory) = fs::File::open(folder) {
+                    let _ = directory.sync_all();
+                }
+                return Ok(LocalCopy {
+                    path: destination,
+                    sha256,
+                    bytes: bytes.len() as u64,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(CopyStopped::Io(format!(
+                    "the copy could not be named ({error})"
+                )));
+            }
+        }
+    }
+    Err(CopyStopped::NoFreeName)
+}
+
+#[cfg(test)]
+#[path = "save_storage_guard/tests.rs"]
+mod tests;
