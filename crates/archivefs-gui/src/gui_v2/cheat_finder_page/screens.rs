@@ -6,6 +6,7 @@
 use eframe::egui::{self, RichText};
 
 use super::launch::{finder_args, game_head, start_choices};
+use super::ps3::Ps3Standalone;
 use super::xemu::XemuStandalone;
 use super::{
     Action, Answer, Availability, CANDIDATES_AT, CHECK_VERSION, CHT_NOTE, FREEZE_NOTE, FinderPage,
@@ -138,6 +139,17 @@ impl App {
                 (Some(_), Some(profile)) => Availability::for_standalone(profile),
                 _ => availability,
             };
+            // A PlayStation 3 game runs on the player's own RPCS3 (a read-only
+            // look at the firmware and this game's saves).
+            let ps3 = (standalone.is_none()
+                && xemu.is_none()
+                && !matches!(availability, Availability::Search { .. })
+                && is_playstation_3(&platform))
+            .then(|| Ps3Standalone::look_at_players(content.clone()));
+            let availability = match (&ps3, profiles::by_id(profiles::RPCS3_PROFILE_ID)) {
+                (Some(_), Some(profile)) => Availability::for_standalone(profile),
+                _ => availability,
+            };
             if let Err(other) = self.mods.open_finder_page(game_id, || availability) {
                 self.finder_running_elsewhere(ui, other);
                 return;
@@ -147,6 +159,9 @@ impl App {
             }
             if let (Some(xemu), Some(page)) = (xemu, self.mods.finder_page_mut()) {
                 page.xemu = Some(xemu);
+            }
+            if let (Some(ps3), Some(page)) = (ps3, self.mods.finder_page_mut()) {
+                page.ps3 = Some(ps3);
             }
             if let (Some(start), Some(page)) = (start, self.mods.finder_page_mut()) {
                 page.pick = match (start.saves.is_empty(), start.states.is_empty()) {
@@ -223,6 +238,40 @@ impl App {
                                 }
                             })?;
                         archivefs_core::cheat_finder::xemu_session::player::start_for_player(
+                            content, parent, &options,
+                        )
+                    },
+                    move || repaint.request_repaint(),
+                )
+            });
+            return;
+        }
+        // A session on the player's own RPCS3: its own start, on the lane's
+        // thread (it waits for the emulator; never on this one).
+        if let Some((content, ps3)) = self
+            .mods
+            .finder_page()
+            .and_then(|page| page.ps3.as_ref())
+            .map(|ps3| (ps3.content.clone(), ps3.clone()))
+        {
+            let options = ps3.start(
+                std::env::var_os("EMUWIZ_CHEAT_FINDER_TEST_DISPLAY").is_some_and(|v| v == "1"),
+            );
+            let repaint = ctx.clone();
+            self.mods.finder_act_standalone(action, move |session| {
+                FinderLane::start_with(
+                    session,
+                    move || {
+                        let parent =
+                            scratch_parent(None, default_scratch_parent).map_err(|reason| {
+                                StartFailure {
+                                    reason,
+                                    closing: None,
+                                    diagnostics: None,
+                                    kept_log: None,
+                                }
+                            })?;
+                        archivefs_core::cheat_finder::rpcs3_session::player::start_for_player(
                             content, parent, &options,
                         )
                     },
@@ -466,6 +515,8 @@ fn page_ui(ui: &mut egui::Ui, page: &FinderPage) -> Option<Action> {
                 CLOSING_PCSX2
             } else if page.xemu.is_some() {
                 CLOSING_XEMU
+            } else if page.ps3.is_some() {
+                "Asking RPCS3 to close… Please do not close EmuWiz."
             } else {
                 "Closing the game…"
             });
@@ -517,6 +568,10 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
                  copies of your memory cards and this game's save states. Your own cards, \
                  states and PCSX2 settings are only read. Searching only reads memory; a value \
                  changes only when you choose Set value."
+            } else if page.ps3.is_some() {
+                "A separate RPCS3 window will open with this game, in a temporary folder of its \
+                 own. Your own RPCS3 files and saves are only read, never changed. Searching \
+                 only reads memory; a value changes only when you choose Set value."
             } else if page.xemu.is_some() {
                 "A separate xemu window will open with this game, in a temporary folder of its \
                  own. Your own hard disk image and xemu settings are only read, never \
@@ -534,6 +589,10 @@ fn before(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) 
             }
             if let Some(xemu) = &page.xemu {
                 xemu_before(ui, page, xemu, click);
+                return;
+            }
+            if let Some(ps3) = &page.ps3 {
+                ps3_before(ui, page, ps3, click);
                 return;
             }
             start_from(ui, page, click);
@@ -621,6 +680,56 @@ pub(in crate::gui_v2) fn is_xbox(platform: &str) -> bool {
         .collect::<String>()
         .to_ascii_lowercase();
     matches!(platform.as_str(), "xbox" | "microsoftxbox" | "originalxbox")
+}
+
+/// The PlayStation 3 (RPCS3).
+pub(in crate::gui_v2) fn is_playstation_3(platform: &str) -> bool {
+    let platform = platform.to_ascii_lowercase();
+    platform == "ps3" || platform.contains("playstation 3") || platform.contains("playstation3")
+}
+
+/// "Before you start" for a session on the player's own RPCS3.
+fn ps3_before(
+    ui: &mut egui::Ui,
+    page: &FinderPage,
+    ps3: &Ps3Standalone,
+    click: &mut impl FnMut(Action),
+) {
+    if let Some(why) = &ps3.problem {
+        ui.colored_label(ui.visuals().warn_fg_color, why);
+        if ui.button("Check again").clicked() {
+            click(Action::StartAgain);
+        }
+        return;
+    }
+    ui.strong("Start from");
+    let mut fresh = ps3.fresh || !ps3.has_saves;
+    if ps3.has_saves {
+        if ui
+            .radio_value(&mut fresh, false, "Copies of my saves of this game")
+            .clicked()
+            || ui
+                .radio_value(&mut fresh, true, "A fresh game (no saves)")
+                .clicked()
+        {
+            click(Action::SetFresh(fresh));
+        }
+    }
+    ui.label(ps3.saves_line());
+    ui.weak(
+        "Values you find can be changed while the game runs. A found value in the program's \
+         data can be kept for the next start; one in the heap can only be used while the \
+         game is running.",
+    );
+    let may_start = !page.waiting && ps3.may_start();
+    if may_start && primary(ui, "Start the game") {
+        click(Action::Start);
+    }
+    ui.add_space(6.0);
+    ui.label("Or play with your saved cheats for this game (same separate window).");
+    if may_start && ui.button("Play with saved cheats").clicked() {
+        click(Action::PlayWithCheats);
+    }
 }
 
 /// "Before you start" for a session on the player's own xemu (original Xbox).

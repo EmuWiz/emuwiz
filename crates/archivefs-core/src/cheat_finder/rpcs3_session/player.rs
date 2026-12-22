@@ -103,6 +103,52 @@ pub fn program_of(content: &Path) -> Option<PathBuf> {
         .find(|file| std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()))
 }
 
+/// What a look at the player's RPCS3 found for one game (read only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    pub title_id: String,
+    /// The player has saves of this game that a session can start from.
+    pub has_saves: bool,
+}
+
+fn rpcs3_config() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .map(|h| h.join(".var/app").join(APP_ID).join("config/rpcs3"))
+        .ok_or_else(|| "EmuWiz could not find your home folder".to_string())
+}
+
+/// A read-only look at the player's RPCS3 for `content`: the game, the
+/// firmware and the game's saves. Starts nothing and changes nothing.
+pub fn look(content: &Path) -> Result<Look, String> {
+    let config = rpcs3_config()?;
+    let program = program_of(content).ok_or_else(|| {
+        "EmuWiz found no PlayStation 3 program (EBOOT.BIN) at that place".to_string()
+    })?;
+    let title_id = title_id_of(&program).ok_or_else(|| {
+        "EmuWiz could not tell which PlayStation 3 game this is (no PARAM.SFO beside it)"
+            .to_string()
+    })?;
+    if !config.join("dev_flash").is_dir() {
+        return Err(
+            "RPCS3 has no firmware installed yet. Start RPCS3 once and install the PlayStation 3 \
+             firmware, then check again"
+                .into(),
+        );
+    }
+    let saves = config.join("dev_hdd0/home/00000001/savedata");
+    let has_saves = std::fs::read_dir(&saves).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(&title_id))
+    });
+    Ok(Look {
+        title_id,
+        has_saves,
+    })
+}
+
 /// Starts a Cheat Finder session for `content` on the player's RPCS3.
 /// `parent` is where the session's own folder is made.
 pub fn start_for_player(
