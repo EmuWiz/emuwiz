@@ -2506,6 +2506,58 @@ mod first_matching {
             assert!(!no_catalogue_lists_kind(&dim, &["dim".to_string()].into()));
         }
 
+        /// Judging a large zip reads its directory, not the disks in it.
+        /// Counted in bytes read by this thread.
+        #[test]
+        fn judging_a_large_zip_reads_only_its_directory() {
+            use crate::dat::reaudit::no_catalogue_lists_kind;
+            fn read_so_far() -> u64 {
+                let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+                io.lines()
+                    .find_map(|line| line.strip_prefix("rchar: "))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap()
+            }
+            let c = c64();
+            let path = c.f.dir.path().join("large.zip");
+            let disk = vec![7_u8; 8 * 1024 * 1024];
+            let zip = crate::synthetic_media::stored_zip(&[("a.dim", &disk), ("b.dim", b"b")]);
+            std::fs::write(&path, zip).unwrap();
+            let before = read_so_far();
+            let refused = no_catalogue_lists_kind(&path, &["tap".to_string()].into());
+            let read = read_so_far() - before;
+            assert!(refused);
+            assert!(read < 300 * 1024, "{read} bytes");
+        }
+
+        /// A zip with something before or after it is still searched for its
+        /// directory, so it is judged exactly as before.
+        #[test]
+        fn a_zip_with_a_prefix_or_trailing_bytes_is_judged_as_before() {
+            use crate::dat::reaudit::no_catalogue_lists_kind;
+            let c = c64();
+            let zip = crate::synthetic_media::stored_zip(&[("game.dim", b"disk")]);
+            let odd = [
+                ("prefix.zip", [&[0x55_u8; 5000][..], &zip].concat()),
+                ("trailing.zip", [&zip[..], &[0_u8; 9]].concat()),
+            ];
+            for (name, bytes) in odd {
+                let path = c.f.dir.path().join(name);
+                std::fs::write(&path, bytes).unwrap();
+                zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+                assert!(
+                    no_catalogue_lists_kind(&path, &["tap".to_string()].into()),
+                    "{name}"
+                );
+                assert!(
+                    !no_catalogue_lists_kind(&path, &["dim".to_string()].into()),
+                    "{name}"
+                );
+            }
+        }
+
         /// Planning asks the same question of every zip each time it runs, so
         /// the answer is kept while the file (recorded size and time) and the
         /// lists' extensions stay the same: an unchanged zip is not opened

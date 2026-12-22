@@ -404,3 +404,24 @@ fn a_planted_symlink_at_the_old_temp_name_is_never_written_through() {
         .count();
     assert_eq!(leftovers, 0);
 }
+
+#[test]
+fn undo_finds_a_change_made_in_another_pcsx2_through_the_journal_path() {
+    let f = fixture(Some(OWNER_SOTC));
+    let p = plan(
+        Some(Ps2Look::Sharp),
+        true,
+        ctx(GpuTier::High, GameWeight::Heavy),
+    );
+    apply(&f.stores, &f.ini, Some(Ps2Look::Sharp), &p, false).unwrap();
+    // Today's lookup points at a different PCSX2 (same game file name).
+    let other = f
+        ._dir
+        .path()
+        .join("elsewhere/gamesettings/SCUS-97472_C19A374E.ini");
+    assert!(!can_undo(&f.stores, &other));
+    let target = undo_target(&f.stores, &other).unwrap();
+    assert_eq!(target, f.ini);
+    assert!(undo(&f.stores, &target).unwrap().is_some());
+    assert_eq!(undo_target(&f.stores, &other), None);
+}

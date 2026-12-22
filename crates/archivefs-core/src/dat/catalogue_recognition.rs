@@ -639,12 +639,32 @@ pub(crate) fn reviewed_tosec_system(system: &str) -> Option<&'static str> {
         .map(|(_, platform)| *platform)
 }
 
-/// TOSEC system names whose second part the alias registry does not spell,
-/// reviewed by hand: each names one machine.
+/// TOSEC system names the alias registry does not spell, reviewed by hand:
+/// each names one machine, or one family EmuWiz keeps as one system. Left out
+/// on purpose, because they name a different or an extended machine: MSX2+ and
+/// turboR, Oric Telestrat, Dragon Alpha and Beta, Famicom Disk System, DSi,
+/// Falcon030, C64DTV and C65.
 const REVIEWED_TOSEC_SYSTEMS: &[(&str, &str)] = &[
     ("Nintendo Famicom & Entertainment System", "NES"),
     ("Atari 2600 & VCS", "Atari2600"),
+    ("MSX MSX", "MSX"),
     ("MSX MSX2", "MSX2"),
+    (
+        "Nintendo Super Famicom & Super Entertainment System",
+        "SNES",
+    ),
+    ("Tangerine Oric-1 & Oric Atmos", "Oric"),
+    ("Enterprise 64 & 128", "Enterprise"),
+    ("Thomson MO5", "Thomson MO"),
+    ("Thomson MO6", "Thomson MO"),
+    ("Thomson TO7", "Thomson TO"),
+    ("Thomson TO8, TO8D, TO9, TO9+", "Thomson TO"),
+    (
+        "Tandy Radio Shack TRS-80 Color Computer",
+        "Dragon / Tandy CoCo",
+    ),
+    ("Apple II - Hard Disks", "Apple II"),
+    ("Apple IIGS - Hard Disks", "Apple II"),
 ];
 
 /// Reviewed makers that lead a No-Intro / Redump style name. Any other

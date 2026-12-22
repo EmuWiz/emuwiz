@@ -9,6 +9,8 @@ use crate::dat::model::{DatEcosystem, ParsedDat};
 use crate::dat::parser::ParseError;
 use crate::dat::parsers::parse_dat_file_bound;
 
+use super::release_member;
+
 /// Errors importing a local DAT as a classic TOSEC source.
 #[derive(Debug)]
 pub enum TosecImportError {
@@ -140,12 +142,18 @@ fn header_identifies_tosec_dataset(dat: &ParsedDat) -> bool {
 /// [`parse_dat_file_bound`] with [`DatLimits::default`]; this adapter only rejects
 /// non-TOSEC internal metadata, records the local artifact, and builds the
 /// existing collision-preserving [`DatIndex`].
+///
+/// A few official catalogues don't name the project in their own header; they
+/// are accepted as members of a TOSEC release only (see [`release_member`]).
+/// That settles where a catalogue comes from and nothing about any game.
 pub fn import_tosec_dat(path: &Path) -> Result<ImportedTosecSource, TosecImportError> {
     let (outcome, artifact_sha256) =
         parse_dat_file_bound(path, DatLimits::default()).map_err(TosecImportError::Parse)?;
     let dat = outcome.dat;
 
-    if dat.source.ecosystem != DatEcosystem::Tosec || !header_identifies_tosec_dataset(&dat) {
+    let recognised = dat.source.ecosystem == DatEcosystem::Tosec
+        && (header_identifies_tosec_dataset(&dat) || release_member::is_release_member(path, &dat));
+    if !recognised {
         return Err(TosecImportError::NotTosec {
             path: path.to_path_buf(),
             detected_ecosystem: dat.source.ecosystem,
