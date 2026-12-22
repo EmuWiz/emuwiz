@@ -315,8 +315,14 @@ pub(crate) fn is_chosen_copy_text(detail: &str) -> bool {
     is_refusal(detail)
         || detail == MGBA_APPIMAGE_NOT_STARTABLE
         || (detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE))
-        || (detail.starts_with("EmuWiz could not ")
-            && detail.contains(", so it will not guess which "))
+        || is_choices_unreadable_text(detail)
+}
+
+/// Whether `detail` is the shared "saved choices can't be read" sentence
+/// (`choices_unreadable_sentence`): no copy is known to be chosen at all.
+#[must_use]
+pub(crate) fn is_choices_unreadable_text(detail: &str) -> bool {
+    detail.starts_with("EmuWiz could not ") && detail.contains(", so it will not guess which ")
 }
 
 /// Whether `candidate` is stopped by its emulator's chosen copy: it is the
@@ -2068,6 +2074,90 @@ mod tests {
         "snes9x+unreviewed core",
     ];
 
+    /// Held rows whose way out cannot build a real launch request here, each
+    /// with its reason. Every other held row must offer one through the real
+    /// gate; an unnamed row without one fails.
+    const NO_REQUEST_IN_UNIT_TEST: &[(&str, &str)] = &[
+        (
+            "desmume+melonds",
+            "melonDS's request needs its settings folder and program rediscovered; that discovery is covered with a fake program in melonds_tests, not started here",
+        ),
+        (
+            "duckstation",
+            "the only stand-in, the reviewed Beetle PSX core, carries RetroArchChdSupportUnconfirmed on a CHD, so RetroArch builds no Play request for it, held or not; Fix is the way out",
+        ),
+    ];
+
+    /// The launch input the Launch page and the held card see for `plan`:
+    /// its game a real file of the same name, and the RetroArch fixture
+    /// given a program to bind (this test binary, only looked at, never
+    /// started). Every other emulator context is absent.
+    fn real_gate_input(
+        plan: &LaunchPlan,
+        environment: &RetroArchEnvironmentReport,
+        file: &str,
+        dir: &Path,
+    ) -> crate::launch_readiness_page::LaunchReadinessInput {
+        let game = dir.join(Path::new(file).file_name().expect("a file name"));
+        std::fs::write(&game, [0_u8; 0x200]).unwrap();
+        let mut plan = plan.clone();
+        for candidate in &mut plan.candidates {
+            candidate.content.resolved_path = Some(game.clone());
+            candidate.content.container =
+                Some(archivefs_core::launch::LaunchContainerKind::PlainFile);
+        }
+        let mut environment = environment.clone();
+        for profile in &mut environment.profiles {
+            profile.evidence.executables =
+                vec![EncodedPath::from_path(&std::env::current_exe().unwrap())];
+        }
+        crate::launch_readiness_page::LaunchReadinessInput::Plan {
+            plan,
+            retroarch: Some(crate::launch_readiness_page::retroarch_launch_context(
+                &environment,
+            )),
+            retroarch_scanned: true,
+            standalone_scans_complete: true,
+            dolphin: None,
+            pcsx2: None,
+            duckstation: None,
+            ppsspp: None,
+            rpcs3: None,
+            xemu: None,
+            xenia: None,
+            melonds: None,
+            cemu: None,
+            flycast: None,
+            xroar: None,
+            azahar: None,
+            vita3k: None,
+            vice: None,
+            amiga_whdload: None,
+            #[cfg(target_os = "linux")]
+            shadps4: None,
+        }
+    }
+
+    /// Through the real gate (never `|_| true`): the route "Play once
+    /// using …" names on the held card, with the launch request it really
+    /// builds once chosen. "Choose another emulator" asks the same gate.
+    fn way_out(
+        input: &crate::launch_readiness_page::LaunchReadinessInput,
+    ) -> Option<(
+        LaunchCandidate,
+        crate::launch_readiness_page::TypedLaunchRequest,
+    )> {
+        use crate::gui_v2::launch_readiness_summary::{held_choice_gated, play_once_route};
+        use crate::launch_readiness_page::{LaunchReadinessInput, launchable_once, request_once};
+        let LaunchReadinessInput::Plan { plan, .. } = input else {
+            return None;
+        };
+        let launchable = |candidate: &LaunchCandidate| launchable_once(input, candidate);
+        held_choice_gated(plan, &launchable)?.play_once?;
+        let route = play_once_route(plan, &launchable)?;
+        Some((route.clone(), request_once(input, route)?))
+    }
+
     /// Systems no RetroArch core plays at all (no libretro core exists for
     /// them), so not even an unreviewed core can stand in there.
     const NO_LIBRETRO_CORE: &[&str] = &["PS3", "WiiU", "PlayStation Vita"];
@@ -2330,6 +2420,17 @@ mod tests {
                     );
                 }
                 assert_eq!(held_choice(&repaired), None);
+                // The real gate: a held game always has a way out that
+                // really starts, unless the row is named with its reason.
+                let _worker = crate::storage_gate::as_worker();
+                let dir = tempfile::tempdir().unwrap();
+                let input = real_gate_input(&plan, &environment, file, dir.path());
+                if !NO_REQUEST_IN_UNIT_TEST.iter().any(|(row, _)| *row == name) {
+                    let (route, _request) = way_out(&input).unwrap_or_else(|| {
+                        panic!("{name} {platform}: held with no Play once that builds a request")
+                    });
+                    assert!(is_stand_in(&route), "{name}: {route:?}");
+                }
             } else {
                 // Never the automatic route, or a later check stops it too
                 // (see `explain`): nothing is held and nothing changes.
@@ -2342,6 +2443,112 @@ mod tests {
         // The whole expected list, not a sample: exactly these rows are held.
         held_for.sort_unstable();
         assert_eq!(held_for, HELD_ROWS, "{held_for:?}");
+        for (row, reason) in NO_REQUEST_IN_UNIT_TEST {
+            assert!(HELD_ROWS.contains(row), "{row} is not held: {reason}");
+            assert!(!reason.is_empty(), "{row}");
+        }
+    }
+
+    /// An unreadable choices file holds a game for an emulator the player may
+    /// never have chosen: the held line says the saved choices can't be
+    /// read, never that a chosen copy is gone.
+    #[test]
+    fn an_unreadable_choices_file_holds_with_its_own_words() {
+        use archivefs_core::emulator_install_choice::{
+            choices_unreadable_sentence, chosen_copy_problem, set_unreadable_for_test,
+        };
+        let kept = PathBuf::from("/cfg/choices.json.unreadable-1");
+        set_unreadable_for_test(Some(kept.clone()));
+        let entry = CHOOSABLE
+            .iter()
+            .find(|entry| entry.adapter_id == "flycast")
+            .expect("Flycast is choosable");
+        let problem = chosen_copy_problem(entry.choice_id);
+        set_unreadable_for_test(None);
+        let problem = problem.expect("unreadable choices are a problem");
+        assert!(
+            matches!(problem, ChosenCopyProblem::ChoicesUnreadable { .. }),
+            "{problem:?}"
+        );
+        let (platform, core) =
+            stand_in_for("flycast", "/g/game.gdi", StandIn::ReviewedCore).expect("Dreamcast");
+        let (core, database) = core.expect("a reviewed core");
+        let (plan, _) = plan_with_choice(
+            platform,
+            "/g/game.gdi",
+            &[],
+            &retroarch(&[(core, database.as_str())]),
+            (entry.choice_id, problem, None),
+        );
+        let card = held_choice(&plan).expect("held");
+        let said = choices_unreadable_sentence(entry.display_name, &kept);
+        assert!(card.line.starts_with(&said), "{}", card.line);
+        assert!(!card.line.contains("Your chosen"), "{}", card.line);
+        assert!(!card.line.contains("can't be found"), "{}", card.line);
+    }
+
+    /// melonDS chosen and gone, DeSmuME working and no RetroArch core: the
+    /// held card's "Play once" is offered and really builds a DeSmuME
+    /// request, though the hold marks DeSmuME with a warning its own offer
+    /// refuses (the offer judges the plan as it would be once chosen).
+    #[test]
+    fn a_gone_melonds_with_a_working_desmume_plays_once_in_desmume() {
+        let platform = "Nintendo DS";
+        let file = "/g/a.nds";
+        let environment = retroarch(&[]);
+        let desmume = [StandaloneProfileInput {
+            adapter_id: "desmume",
+            profile_id: "desmume:usable".into(),
+            profile_path: None,
+            eligible: true,
+            firmware: FirmwareReadiness::NotRequired,
+        }];
+        let (plan, _) = plan_with_choice(
+            platform,
+            file,
+            &desmume,
+            &environment,
+            ("melonds", ChosenCopyProblem::Gone, Some("/apps/gone")),
+        );
+        assert!(held(&plan), "{plan:?}");
+        let stand_in = plan
+            .candidates
+            .iter()
+            .find(|candidate| {
+                matches!(
+                    candidate.target,
+                    LaunchTarget::Standalone {
+                        adapter_id: "desmume",
+                        ..
+                    }
+                )
+            })
+            .expect("a DeSmuME route");
+        // The hold's own warning is what DeSmuME's offer refuses.
+        assert!(!stand_in.warnings.is_empty(), "{stand_in:?}");
+        let _worker = crate::storage_gate::as_worker();
+        let dir = tempfile::tempdir().unwrap();
+        let input = real_gate_input(&plan, &environment, file, dir.path());
+        let (route, request) = way_out(&input).expect("Play once is offered");
+        assert!(
+            matches!(
+                route.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "desmume",
+                    ..
+                }
+            ),
+            "{route:?}"
+        );
+        assert!(
+            matches!(
+                request,
+                crate::launch_readiness_page::TypedLaunchRequest::Standalone(
+                    crate::launch_readiness_page::StandaloneLaunchRequest::Desmume(_)
+                )
+            ),
+            "DeSmuME is what starts"
+        );
     }
 
     /// Once the chosen Flycast is ready (a usable settings folder, nothing
