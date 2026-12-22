@@ -134,7 +134,6 @@ pub mod homebrew_library;
 pub mod homebrew_trusted;
 pub mod host_capability_readiness;
 mod http_agent;
-pub mod installation_keep;
 pub mod research_launch;
 pub mod research_launch_mame;
 pub mod retroarch_game_options;
