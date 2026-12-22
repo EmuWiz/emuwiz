@@ -913,7 +913,11 @@ mod tests {
             // Written by another process: a test starting a program at that
             // moment would otherwise hold it open for writing (ETXTBSY).
             let written = Command::new("/bin/sh")
-                .args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+                .args([
+                    "-c",
+                    "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
                 .arg(&p)
                 .arg(format!("#!/bin/sh\necho '{out}'\n"))
                 .status();
