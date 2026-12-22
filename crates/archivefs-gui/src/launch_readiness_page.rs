@@ -7257,23 +7257,113 @@ const PLANNER_GENERIC_NOT_ELIGIBLE: &str = "the discovered profile is not eligib
 /// The sentence for a chosen PCSX2 copy whose BIOS EmuWiz cannot verify.
 pub(crate) const PS2_BIOS_UNCONFIRMED: &str = "EmuWiz can't confirm your PS2 BIOS yet. Add your PS2 BIOS file, or get the PS2 BIOS catalogue, in PCSX2's setup.";
 
-/// The blocked candidate that gives a real reason: one with a blocker other
-/// than the planner's generic "not eligible" (an unchosen copy of the same
-/// emulator only ever carries that), else the first blocked one.
-pub(crate) fn most_specific_blocked(plan: &LaunchPlan) -> Option<&LaunchCandidate> {
-    let blocked = || {
-        plan.candidates
-            .iter()
-            .filter(|candidate| !candidate.blockers.is_empty())
+/// The copy of PCSX2 the player's saved choice names, found among the plan's
+/// PCSX2 candidates. A saved Flatpak is the `pcsx2-flatpak-*` profiles; a
+/// saved program is every other profile.
+pub(crate) enum SavedCopy<'a> {
+    /// No saved choice, or the plan has no PCSX2 route to apply one to.
+    NoChoice,
+    /// The chosen copy and the plan's candidates for it.
+    Found {
+        name: String,
+        candidates: Vec<&'a LaunchCandidate>,
+    },
+    /// A choice is saved but none of the plan's PCSX2 candidates is that copy.
+    Gone { name: String },
+}
+
+pub(crate) fn saved_pcsx2_copy<'a>(
+    plan: &'a LaunchPlan,
+    saved: Option<&archivefs_core::emulator_install_choice::Choice>,
+) -> SavedCopy<'a> {
+    use archivefs_core::emulator_install_choice::Choice;
+    let Some(saved) = saved else {
+        return SavedCopy::NoChoice;
     };
-    blocked()
-        .find(|candidate| {
-            candidate
-                .blockers
-                .iter()
-                .any(|blocker| blocker.detail != PLANNER_GENERIC_NOT_ELIGIBLE)
+    let pcsx2: Vec<&LaunchCandidate> = plan
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            matches!(
+                candidate.target,
+                LaunchTarget::Standalone {
+                    adapter_id: "pcsx2",
+                    ..
+                }
+            )
         })
-        .or_else(|| blocked().next())
+        .collect();
+    if pcsx2.is_empty() {
+        return SavedCopy::NoChoice;
+    }
+    let is_flatpak = |candidate: &&LaunchCandidate| {
+        matches!(&candidate.target, LaunchTarget::Standalone { profile_id, .. }
+            if profile_id.starts_with("pcsx2-flatpak"))
+    };
+    let (name, candidates): (String, Vec<&LaunchCandidate>) = match saved {
+        Choice::Flatpak { .. } => (
+            "PCSX2 (Flatpak)".into(),
+            pcsx2.iter().copied().filter(is_flatpak).collect(),
+        ),
+        Choice::Path { path } => (
+            format!(
+                "PCSX2 ({})",
+                path.file_name().map_or_else(
+                    || "the program you chose".into(),
+                    |name| name.to_string_lossy().into_owned()
+                )
+            ),
+            pcsx2
+                .iter()
+                .copied()
+                .filter(|candidate| !is_flatpak(candidate))
+                .collect(),
+        ),
+    };
+    if candidates.is_empty() {
+        SavedCopy::Gone { name }
+    } else {
+        SavedCopy::Found { name, candidates }
+    }
+}
+
+/// The saved PCSX2 choice, read once with the plan. Tests never read the
+/// real saved choices.
+pub(crate) fn saved_pcsx2_choice() -> Option<archivefs_core::emulator_install_choice::Choice> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        archivefs_core::emulator_install_choice::get("pcsx2")
+    }
+}
+
+/// The blocked candidate to show. With a saved PCSX2 choice it is that
+/// copy's, never another copy's; otherwise the one that gives a real reason:
+/// one with a blocker other than the planner's generic "not eligible" (an
+/// unchosen copy of the same emulator only ever carries that), else the first
+/// blocked one.
+pub(crate) fn most_specific_blocked<'a>(
+    plan: &'a LaunchPlan,
+    saved: Option<&archivefs_core::emulator_install_choice::Choice>,
+) -> Option<&'a LaunchCandidate> {
+    let among = |pool: Vec<&'a LaunchCandidate>| {
+        let blocked = || pool.iter().copied().filter(|c| !c.blockers.is_empty());
+        blocked()
+            .find(|candidate| {
+                candidate
+                    .blockers
+                    .iter()
+                    .any(|blocker| blocker.detail != PLANNER_GENERIC_NOT_ELIGIBLE)
+            })
+            .or_else(|| blocked().next())
+    };
+    if let SavedCopy::Found { candidates, .. } = saved_pcsx2_copy(plan, saved) {
+        return among(candidates);
+    }
+    among(plan.candidates.iter().collect())
 }
 
 /// The candidates Play would choose from: the remembered choice if there is
@@ -7303,6 +7393,20 @@ fn gamer_blocker_for_plan(
     plan: &LaunchPlan,
     retroarch_scanned: bool,
     standalone_scans_complete: bool,
+) -> GamerBlocker {
+    gamer_blocker_for_plan_with(
+        plan,
+        retroarch_scanned,
+        standalone_scans_complete,
+        saved_pcsx2_choice().as_ref(),
+    )
+}
+
+fn gamer_blocker_for_plan_with(
+    plan: &LaunchPlan,
+    retroarch_scanned: bool,
+    standalone_scans_complete: bool,
+    saved_pcsx2: Option<&archivefs_core::emulator_install_choice::Choice>,
 ) -> GamerBlocker {
     let platform_has_standalone = plan
         .platform_id
@@ -7466,7 +7570,22 @@ fn gamer_blocker_for_plan(
     // The reason belongs to the copy Play would use: the player's chosen one
     // (or the only eligible one), never to another copy of the same emulator
     // that was not chosen.
-    let chosen = chosen_candidates(plan);
+    let saved_copy = saved_pcsx2_copy(plan, saved_pcsx2);
+    // A saved PCSX2 choice names the copy: only that copy's reason, by its
+    // name, and never another copy's.
+    let chosen = match &saved_copy {
+        SavedCopy::Found { candidates, .. } => candidates.clone(),
+        _ => chosen_candidates(plan),
+    };
+    if let SavedCopy::Gone { name } = &saved_copy {
+        return GamerBlocker::for_emulator(
+            GamerBlockerKind::EmulatorSetupIncomplete,
+            "PCSX2",
+            format!(
+                "Your chosen {name} can't be found any more. Open Emulator Setup to choose another copy."
+            ),
+        );
+    }
     // A chosen PCSX2 copy with nothing blocking it that still has no launch
     // request: its BIOS is there but EmuWiz cannot confirm it.
     if chosen.iter().any(|candidate| {
@@ -7490,7 +7609,7 @@ fn gamer_blocker_for_plan(
         .iter()
         .find(|candidate| !candidate.blockers.is_empty())
         .copied()
-        .or_else(|| most_specific_blocked(plan))
+        .or_else(|| most_specific_blocked(plan, saved_pcsx2))
     {
         // A specific reason beats the planner's generic "not eligible".
         let blocker = candidate
@@ -7498,6 +7617,20 @@ fn gamer_blocker_for_plan(
             .iter()
             .find(|blocker| blocker.detail != PLANNER_GENERIC_NOT_ELIGIBLE)
             .unwrap_or_else(|| candidate.blockers.first().expect("non-empty blockers"));
+        // The chosen copy, with only the general reason: say that EmuWiz
+        // can't use it yet, by its name; never borrow another copy's reason.
+        if let SavedCopy::Found { name, .. } = &saved_copy {
+            let detail = if blocker.detail == PLANNER_GENERIC_NOT_ELIGIBLE {
+                format!("EmuWiz can't use {name} yet. Open Emulator Setup to see why.")
+            } else {
+                format!("{name}: {}", blocker.detail)
+            };
+            return GamerBlocker::for_emulator(
+                GamerBlockerKind::EmulatorSetupIncomplete,
+                "PCSX2",
+                detail,
+            );
+        }
         let emulator = candidate_emulator_name(candidate);
         if matches!(
             blocker.kind,

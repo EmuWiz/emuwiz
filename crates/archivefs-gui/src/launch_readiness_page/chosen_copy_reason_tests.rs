@@ -66,7 +66,7 @@ fn not_eligible() -> Vec<LaunchBlocker> {
 }
 
 fn blocker_of(plan: &LaunchPlan) -> GamerBlocker {
-    gamer_blocker_for_plan(plan, true, true)
+    gamer_blocker_for_plan_with(plan, true, true, None)
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn the_card_shows_the_copy_with_the_real_reason_and_its_own_firmware() {
             )],
         ),
     ]);
-    let shown = most_specific_blocked(&plan).expect("a blocked copy");
+    let shown = most_specific_blocked(&plan, None).expect("a blocked copy");
     assert_eq!(
         shown.target,
         LaunchTarget::Standalone {
@@ -184,4 +184,147 @@ fn the_card_shows_the_copy_with_the_real_reason_and_its_own_firmware() {
         }
     );
     assert_eq!(shown.firmware, FirmwareReadiness::Missing);
+}
+
+fn with_choice(
+    plan: &LaunchPlan,
+    choice: &archivefs_core::emulator_install_choice::Choice,
+) -> GamerBlocker {
+    gamer_blocker_for_plan_with(plan, true, true, Some(choice))
+}
+
+fn flatpak_choice() -> archivefs_core::emulator_install_choice::Choice {
+    archivefs_core::emulator_install_choice::Choice::Flatpak {
+        app_id: "net.pcsx2.PCSX2".into(),
+    }
+}
+
+fn program_choice() -> archivefs_core::emulator_install_choice::Choice {
+    archivefs_core::emulator_install_choice::Choice::Path {
+        path: "/apps/PCSX2.AppImage".into(),
+    }
+}
+
+fn specific(detail: &str) -> Vec<LaunchBlocker> {
+    vec![LaunchBlocker::new(
+        LaunchBlockerKind::RequiredFirmwareMissing,
+        detail,
+    )]
+}
+
+#[test]
+fn a_saved_flatpak_with_only_the_general_reason_is_not_given_the_appimages_reason() {
+    // Plan: the AppImage has a specific reason, the chosen Flatpak only the
+    // general one. The Flatpak is the answer, by name.
+    let plan = plan(vec![
+        copy(
+            "pcsx2-native-1",
+            CandidatePreference::Undetermined,
+            FirmwareReadiness::Missing,
+            specific("required firmware/BIOS is missing"),
+        ),
+        copy(
+            "pcsx2-flatpak-user-1",
+            CandidatePreference::Undetermined,
+            FirmwareReadiness::Verified,
+            not_eligible(),
+        ),
+    ]);
+    let blocker = with_choice(&plan, &flatpak_choice());
+    assert_eq!(blocker.emulator.as_deref(), Some("PCSX2"));
+    assert!(
+        blocker.detail.contains("PCSX2 (Flatpak)"),
+        "{}",
+        blocker.detail
+    );
+    assert!(blocker.detail.contains("can't use"), "{}", blocker.detail);
+    assert!(
+        !blocker.detail.contains("BIOS is missing"),
+        "{}",
+        blocker.detail
+    );
+    let shown = most_specific_blocked(&plan, Some(&flatpak_choice())).unwrap();
+    assert!(
+        matches!(&shown.target, LaunchTarget::Standalone { profile_id, .. } if profile_id.starts_with("pcsx2-flatpak"))
+    );
+}
+
+#[test]
+fn a_saved_program_with_only_the_general_reason_is_not_given_the_flatpaks_reason() {
+    let plan = plan(vec![
+        copy(
+            "pcsx2-flatpak-user-1",
+            CandidatePreference::Undetermined,
+            FirmwareReadiness::Missing,
+            specific("required firmware/BIOS is missing"),
+        ),
+        copy(
+            "pcsx2-native-1",
+            CandidatePreference::Undetermined,
+            FirmwareReadiness::Verified,
+            not_eligible(),
+        ),
+    ]);
+    let blocker = with_choice(&plan, &program_choice());
+    assert!(
+        blocker.detail.contains("PCSX2 (PCSX2.AppImage)"),
+        "{}",
+        blocker.detail
+    );
+    assert!(blocker.detail.contains("can't use"), "{}", blocker.detail);
+    assert!(
+        !blocker.detail.contains("BIOS is missing"),
+        "{}",
+        blocker.detail
+    );
+}
+
+#[test]
+fn the_chosen_copys_own_specific_reason_is_shown_with_its_name() {
+    let plan = plan(vec![
+        copy(
+            "pcsx2-native-1",
+            CandidatePreference::Undetermined,
+            FirmwareReadiness::Verified,
+            not_eligible(),
+        ),
+        copy(
+            "pcsx2-flatpak-user-1",
+            CandidatePreference::Undetermined,
+            FirmwareReadiness::Missing,
+            specific("required firmware/BIOS is missing"),
+        ),
+    ]);
+    let blocker = with_choice(&plan, &flatpak_choice());
+    assert_eq!(
+        blocker.detail,
+        "PCSX2 (Flatpak): required firmware/BIOS is missing"
+    );
+}
+
+#[test]
+fn a_saved_choice_that_no_longer_exists_says_so_and_borrows_no_reason() {
+    // The choice is a Flatpak, but only a program is in the plan.
+    let plan = plan(vec![copy(
+        "pcsx2-native-1",
+        CandidatePreference::Undetermined,
+        FirmwareReadiness::Missing,
+        specific("required firmware/BIOS is missing"),
+    )]);
+    let blocker = with_choice(&plan, &flatpak_choice());
+    assert!(
+        blocker.detail.contains("PCSX2 (Flatpak)"),
+        "{}",
+        blocker.detail
+    );
+    assert!(
+        blocker.detail.contains("can't be found"),
+        "{}",
+        blocker.detail
+    );
+    assert!(
+        !blocker.detail.contains("BIOS is missing"),
+        "{}",
+        blocker.detail
+    );
 }
