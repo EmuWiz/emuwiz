@@ -6,7 +6,7 @@
 //! are never touched. A changed catalogue reloads the library, so automatic
 //! identification checks again against it (and takes its verified library
 //! backup first, as always).
-use archivefs_core::dat::auto_catalogues::{self, AutoAdded, AutoState};
+use archivefs_core::dat::auto_catalogues::{self, AutoAdded, AutoState, Entered};
 use archivefs_core::dat::updates::{ManagedDatSourceId, ManagedDatUpdateOutcome};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -31,8 +31,108 @@ pub(super) struct State {
     /// Lists downloaded earlier that are not in the catalogue list, for a
     /// reason only the person knows. Asked in Activity until answered.
     unsure: Vec<AutoAdded>,
+    /// What is still to be done with downloaded lists, one at a time.
+    steps: Vec<Step>,
+    step: Option<Receiver<StepDone>>,
     /// A test's own files; otherwise the person's.
     files: Option<Files>,
+}
+
+/// One thing to do with downloaded lists. It waits for locks and disks, so a
+/// worker does it.
+enum Step {
+    Enter(Vec<AutoAdded>, Why),
+    LeaveOut(AutoAdded),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// This run downloaded them.
+    Downloaded,
+    /// An earlier start downloaded them, and they never reached the list.
+    Lost,
+    /// The person pressed Add.
+    Asked,
+}
+
+#[derive(Default)]
+struct StepDone {
+    /// (title, text) for Activity.
+    notes: Vec<(&'static str, String)>,
+    /// The catalogue list has another list now.
+    entered: bool,
+}
+
+impl Step {
+    fn run(self, files: &Files) -> StepDone {
+        let mut done = StepDone::default();
+        match self {
+            Self::Enter(lists, why) => {
+                for added in lists {
+                    let outcome = auto_catalogues::enter_in_list(
+                        &files.journal,
+                        &files.list,
+                        &added,
+                        why == Why::Asked,
+                    );
+                    done.entered |= outcome == Entered::Added;
+                    done.notes.extend(entered_note(&added, why, outcome));
+                }
+                if done.entered {
+                    // An open page takes up the changed list.
+                    crate::dat_catalogue_picker::note_check_finished(&files.list);
+                }
+            }
+            Self::LeaveOut(added) => {
+                let left_out =
+                    auto_catalogues::undo(&files.journal, &files.registry(), &added.list_key);
+                let text = match left_out {
+                    Ok(_) => format!("The {} catalogue stays out of your list.", added.label),
+                    Err(error) => format!(
+                        "Your answer about the {} catalogue could not be saved: {error}",
+                        added.label
+                    ),
+                };
+                done.notes.push(("Catalogue left out", text));
+            }
+        }
+        done
+    }
+}
+
+/// What Activity says about a list that was to join the catalogue list.
+fn entered_note(added: &AutoAdded, why: Why, outcome: Entered) -> Option<(&'static str, String)> {
+    const NOT_ADDED: &str = "Catalogue not added";
+    let label = &added.label;
+    let failed = |reason: String, then: &str| {
+        let text = format!(
+            "EmuWiz downloaded the {label} catalogue, but did not add it to your list: {reason}.{then}"
+        );
+        Some((NOT_ADDED, text))
+    };
+    match outcome {
+        Entered::Added if why == Why::Downloaded => {
+            Some(("Catalogue added automatically", added_text(added)))
+        }
+        Entered::Added => Some((
+            "Catalogue added",
+            format!(
+                "EmuWiz downloaded the {label} catalogue earlier, but it had not reached your list. It is there now. Undo it under Add compatible catalogues automatically on the DATs page."
+            ),
+        )),
+        Entered::Settled(reason) => (why == Why::Asked).then(|| {
+            let text = format!("Nothing was added for the {label} catalogue: {reason}.");
+            (NOT_ADDED, text)
+        }),
+        Entered::Refused(reason) => failed(reason, ""),
+        // An old record is not tried again by itself: Activity asks again.
+        Entered::Failed(reason) if added.listed == Some(false) => {
+            failed(reason, " It tries again the next time EmuWiz starts.")
+        }
+        Entered::Failed(reason) => {
+            failed(reason, " Activity asks again the next time EmuWiz starts.")
+        }
+    }
 }
 
 /// The files an automatic addition is recorded in.
@@ -333,13 +433,13 @@ impl super::App {
         }
         self.poll_pack_check();
         self.poll_pack_notes();
-        self.poll_auto_catalogues(context);
+        let entered = self.poll_auto_catalogues(context);
         let Some(receiver) = &self.dat_auto_update.receiver else {
-            return false;
+            return entered;
         };
         let outcomes = match receiver.try_recv() {
             Ok(outcomes) => outcomes,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return entered,
             Err(TryRecvError::Disconnected) => Err("the update worker stopped unexpectedly".into()),
         };
         self.dat_auto_update.receiver = None;
@@ -356,7 +456,7 @@ impl super::App {
                 self.activity.finish(job, text, None);
             }
         }
-        changed
+        changed || entered
     }
 
     pub(super) fn start_dat_auto_update(
@@ -442,101 +542,86 @@ impl super::App {
         }
     }
 
-    /// Takes the automatic catalogue run's answer: each list it registered
-    /// joins the catalogue list and is reported in Activity.
-    fn poll_auto_catalogues(&mut self, context: &eframe::egui::Context) {
-        let Some(receiver) = &self.dat_auto_update.catalogues else {
+    /// Takes the automatic catalogue run's answer and has a worker put its lists
+    /// in the catalogue list. True when the list has another catalogue now.
+    fn poll_auto_catalogues(&mut self, context: &eframe::egui::Context) -> bool {
+        let state = &mut self.dat_auto_update;
+        if let Some(receiver) = &state.catalogues {
+            let report = match receiver.try_recv() {
+                Ok(report) => Some(report),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("the catalogue worker stopped".into())),
+            };
+            if let Some(report) = report {
+                state.catalogues = None;
+                if let Ok(report) = report {
+                    for (lists, why) in [
+                        (report.added, Why::Downloaded),
+                        (report.unlisted.lost, Why::Lost),
+                    ] {
+                        if !lists.is_empty() {
+                            state.steps.push(Step::Enter(lists, why));
+                        }
+                    }
+                    state.unsure = report.unlisted.unsure;
+                }
+            }
+        }
+        let mut entered = false;
+        if let Some(receiver) = &state.step {
+            let done = match receiver.try_recv() {
+                Ok(done) => done,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => StepDone::default(),
+            };
+            state.step = None;
+            entered = done.entered;
+            for (title, text) in done.notes {
+                self.note_catalogue(title, text);
+            }
+        }
+        self.start_catalogue_step(context);
+        entered
+    }
+
+    /// The list is not changed under a page that is working with it or has
+    /// changes that are not saved: its own save would be refused.
+    fn catalogue_page_is_free(&self) -> bool {
+        self.native_workflows
+            .as_ref()
+            .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_ref())
+            .is_none_or(|page| !page.is_busy() && !page.is_dirty())
+    }
+
+    fn start_catalogue_step(&mut self, context: &eframe::egui::Context) {
+        if self.dat_auto_update.steps.is_empty() {
+            return;
+        }
+        let free = self.catalogue_page_is_free();
+        let steps = &mut self.dat_auto_update.steps;
+        let Some(next) = steps
+            .iter()
+            .position(|step| free || matches!(step, Step::LeaveOut(_)))
+        else {
             return;
         };
-        let report = match receiver.try_recv() {
-            Ok(report) => report,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("the catalogue worker stopped".into()),
+        let step = steps.remove(next);
+        let Ok(files) = self.catalogue_files() else {
+            return;
         };
-        self.dat_auto_update.catalogues = None;
-        let Ok(report) = report else { return };
-        self.adopt_added_catalogues(context, &report.added, false);
-        self.adopt_added_catalogues(context, &report.unlisted.lost, true);
-        self.dat_auto_update.unsure = report.unlisted.unsure;
+        let (sender, receiver) = mpsc::channel();
+        self.dat_auto_update.step = Some(receiver);
+        let context = context.clone();
+        super::backend::spawn_worker(move || {
+            let _ = sender.send(step.run(&files));
+            context.request_repaint();
+        });
     }
 
     fn catalogue_files(&self) -> archivefs_core::Result<Files> {
         match &self.dat_auto_update.files {
             Some(files) => Ok(files.clone()),
             None => Files::of_the_person(),
-        }
-    }
-
-    /// Puts downloaded lists in the catalogue list, records that they are
-    /// there and says so in Activity. `again`: an earlier start downloaded
-    /// them. A list undone meanwhile is left out.
-    ///
-    /// The workflows are made when no page needed them yet: without them the
-    /// lists would be on disk, recorded as added, and never used.
-    fn adopt_added_catalogues(
-        &mut self,
-        context: &eframe::egui::Context,
-        lists: &[AutoAdded],
-        again: bool,
-    ) {
-        if lists.is_empty() {
-            return;
-        }
-        let Ok(files) = self.catalogue_files() else {
-            return;
-        };
-        let undone: Vec<String> = AutoState::load(&files.journal)
-            .map(|state| state.added)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|added| added.undone)
-            .map(|added| added.list_key)
-            .collect();
-        let lists: Vec<&AutoAdded> = lists
-            .iter()
-            .filter(|added| !undone.contains(&added.list_key))
-            .collect();
-        let app = &mut self
-            .native_workflows
-            .get_or_insert_with(|| {
-                Box::new(super::native_workflows::NativeWorkflows::new(
-                    context.clone(),
-                ))
-            })
-            .app;
-        if app.sources_ui.dat_sources_page.is_none() {
-            app.load_dat_sources_page(files.list.clone());
-        }
-        let Some(page) = app.sources_ui.dat_sources_page.as_mut() else {
-            return;
-        };
-        let paths: Vec<PathBuf> = lists.iter().map(|added| added.dat_path.clone()).collect();
-        page.adopt_auto_added(&paths);
-        let (there, missing): (Vec<&AutoAdded>, Vec<&AutoAdded>) = lists
-            .into_iter()
-            .partition(|added| page.has_saved_catalogue(&added.dat_path));
-        let keys: Vec<String> = there.iter().map(|added| added.list_key.clone()).collect();
-        // Not recorded: the next start sees them in the list and does it then.
-        let _ = auto_catalogues::mark_listed(&files.journal, &keys);
-        for added in there {
-            let text = if again {
-                format!(
-                    "EmuWiz downloaded the {} catalogue earlier, but it had not reached your list. It is there now. Undo it under Add compatible catalogues automatically on the DATs page.",
-                    added.label
-                )
-            } else {
-                added_text(added)
-            };
-            self.note_catalogue("Catalogue added automatically", text);
-        }
-        for added in missing {
-            self.note_catalogue(
-                "Catalogue not added yet",
-                format!(
-                    "EmuWiz downloaded the {} catalogue, but could not save it in your list. It tries again the next time EmuWiz starts.",
-                    added.label
-                ),
-            );
         }
     }
 
@@ -573,33 +658,22 @@ impl super::App {
             });
         }
         if let Some((index, add)) = answer {
-            self.answer_unlisted_catalogue(ui.ctx(), index, add);
+            self.answer_unlisted_catalogue(index, add);
+        }
+        if !self.dat_auto_update.steps.is_empty() && !self.catalogue_page_is_free() {
+            ui.label("A catalogue is waiting to join your list. It does once the DATs page has finished its work and its changes are saved or reverted.");
         }
     }
 
     /// Both answers are kept: an added list is recorded as being in the list,
     /// one left out as undone, which is never added again by itself.
-    fn answer_unlisted_catalogue(
-        &mut self,
-        context: &eframe::egui::Context,
-        index: usize,
-        add: bool,
-    ) {
-        let added = self.dat_auto_update.unsure.remove(index);
-        if add {
-            self.adopt_added_catalogues(context, &[added], true);
-            return;
-        }
-        let left_out = self.catalogue_files().and_then(|files| {
-            auto_catalogues::undo(&files.journal, &files.registry(), &added.list_key)
+    fn answer_unlisted_catalogue(&mut self, index: usize, add: bool) {
+        let state = &mut self.dat_auto_update;
+        let added = state.unsure.remove(index);
+        state.steps.push(if add {
+            Step::Enter(vec![added], Why::Asked)
+        } else {
+            Step::LeaveOut(added)
         });
-        let text = match left_out {
-            Ok(_) => format!("The {} catalogue stays out of your list.", added.label),
-            Err(error) => format!(
-                "Your answer about the {} catalogue could not be saved: {error}",
-                added.label
-            ),
-        };
-        self.note_catalogue("Catalogue left out", text);
     }
 }

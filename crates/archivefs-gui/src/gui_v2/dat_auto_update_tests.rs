@@ -180,12 +180,13 @@ fn downloaded_list(directory: &std::path::Path, listed: Option<bool>) -> (Files,
     };
     let objects = directory.join("store/objects");
     std::fs::create_dir_all(&objects).unwrap();
-    let dat_path = objects.join("sharp-x68000");
-    std::fs::write(
-        &dat_path,
-        "clrmamepro (\n\tname \"Sharp - X68000\"\n)\n\ngame (\n\tname \"One\"\n\trom ( name \"One.dim\" size 4 crc CDECC90F )\n)\n",
-    )
-    .unwrap();
+    let text = "clrmamepro (\n\tname \"Sharp - X68000\"\n)\n\ngame (\n\tname \"One\"\n\trom ( name \"One.dim\" size 4 crc CDECC90F )\n)\n";
+    let name: String = <sha2::Sha256 as sha2::Digest>::digest(text)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let dat_path = objects.join(name);
+    std::fs::write(&dat_path, text).unwrap();
     let added = AutoAdded {
         list_key: "metadat/tosec/Sharp - X68000.dat".into(),
         label: "Sharp - X68000".into(),
@@ -227,7 +228,92 @@ fn hand_over(app: &mut super::super::App, context: &eframe::egui::Context, repor
     let (sender, receiver) = mpsc::channel();
     sender.send(report).unwrap();
     app.dat_auto_update.catalogues = Some(receiver);
-    app.poll_dat_auto_update(context);
+    settle(app, context);
+}
+
+/// Polls until the workers have put the lists in, or the lists wait for the
+/// page. Says whether the library was asked to look again.
+fn settle(app: &mut super::super::App, context: &eframe::egui::Context) -> bool {
+    let start = std::time::Instant::now();
+    let mut again = false;
+    loop {
+        again |= app.poll_dat_auto_update(context);
+        let state = &app.dat_auto_update;
+        if state.step.is_none() && (state.steps.is_empty() || !app.catalogue_page_is_free()) {
+            return again;
+        }
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// The catalogue page has a change that is not saved when a download ends.
+/// That change is not saved with the new list, nor refused because of it.
+#[test]
+fn a_list_waits_for_unsaved_changes_on_the_page_and_does_not_save_them() {
+    use crate::dat_sources_page::DatSourcesPageAction;
+    let context = eframe::egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    let directory = tempfile::tempdir().unwrap();
+    let (files, added) = downloaded_list(directory.path(), Some(false));
+    app.dat_auto_update.files = Some(files.clone());
+    let own = directory.path().join("own.dat");
+    std::fs::copy(&added.dat_path, &own).unwrap();
+    let mut workflows = Box::new(super::super::native_workflows::NativeWorkflows::new(
+        context.clone(),
+    ));
+    workflows.app.load_dat_sources_page(files.list.clone());
+    app.native_workflows = Some(workflows);
+    fn on_page(app: &mut super::super::App, action: DatSourcesPageAction) {
+        let workflows = app.native_workflows.as_mut().unwrap();
+        let page = workflows.app.sources_ui.dat_sources_page.as_mut().unwrap();
+        page.apply(action);
+    }
+    on_page(
+        &mut app,
+        DatSourcesPageAction::AddFile { path: own.clone() },
+    );
+    hand_over(
+        &mut app,
+        &context,
+        Ok(auto_catalogues::RunReport {
+            added: vec![added.clone()],
+            ..Default::default()
+        }),
+    );
+    assert!(!files.list.exists(), "neither change was saved");
+    on_page(&mut app, DatSourcesPageAction::Save);
+    assert!(settle(&mut app, &context), "identification looks again");
+    assert!(in_the_saved_list(&files, &added));
+    let mut mine = added.clone();
+    mine.dat_path = own;
+    assert!(in_the_saved_list(&files, &mine));
+    // The page, which read the list before, has it too and can undo it.
+    let workflows = app.native_workflows.as_mut().unwrap();
+    let page = workflows.app.sources_ui.dat_sources_page.as_mut().unwrap();
+    assert!(page.drop_auto_added(&added.dat_path));
+    assert!(!in_the_saved_list(&files, &added));
+}
+
+/// Activity promises another try only where there is one.
+#[test]
+fn what_activity_promises_after_a_failure_is_true() {
+    let directory = tempfile::tempdir().unwrap();
+    for (listed, outcome, promise) in [
+        (
+            Some(false),
+            Entered::Failed("busy".into()),
+            Some("tries again"),
+        ),
+        (None, Entered::Failed("busy".into()), Some("asks again")),
+        (Some(false), Entered::Refused("gone".into()), None),
+    ] {
+        let (_, added) = downloaded_list(directory.path(), listed);
+        let (_, text) = entered_note(&added, Why::Lost, outcome).unwrap();
+        for words in ["tries again", "asks again"] {
+            assert_eq!(text.contains(words), promise == Some(words), "{text}");
+        }
+    }
 }
 
 /// The player stays on Home: no page has made the workflows yet when the
@@ -314,7 +400,8 @@ fn an_old_record_is_asked_about_in_activity_and_the_answer_is_kept() {
         ] {
             assert!(shown.iter().any(|line| line == expected), "{shown:?}");
         }
-        app.answer_unlisted_catalogue(&context, 0, add);
+        app.answer_unlisted_catalogue(0, add);
+        settle(&mut app, &context);
         assert_eq!(in_the_saved_list(&files, &added), add);
         let later = auto_catalogues::unlisted(&files.journal, &files.list).unwrap();
         assert_eq!(later, Default::default(), "not asked again");

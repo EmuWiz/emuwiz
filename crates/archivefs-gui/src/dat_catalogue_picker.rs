@@ -555,7 +555,8 @@ pub(crate) fn check_unchecked_catalogues(
 static CHECK_GENERATIONS: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
     std::sync::Mutex::new(Vec::new());
 
-fn note_check_finished(path: &std::path::Path) {
+/// Says that a worker changed this catalogue list on disk.
+pub(crate) fn note_check_finished(path: &std::path::Path) {
     let mut all = CHECK_GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
     match all.iter_mut().find(|(p, _)| p == path) {
         Some((_, n)) => *n += 1,
