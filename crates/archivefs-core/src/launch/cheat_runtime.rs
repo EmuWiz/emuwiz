@@ -2053,6 +2053,15 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
             .is_some_and(|gate| gate.unknown_said && !gate.closed)
     }
 
+    /// Tests: a copy of a kept folder still going until the returned sender
+    /// sends its note (or is dropped).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_durable_copy_for_test(&mut self) -> std::sync::mpsc::Sender<String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.durable_copy = Some(receiver);
+        sender
+    }
+
     /// Tests: ask whether the emulator has closed again at once, every time.
     #[cfg(any(test, feature = "test-support"))]
     pub fn recheck_closed_at_once_for_test(&mut self) {

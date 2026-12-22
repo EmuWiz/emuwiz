@@ -939,8 +939,9 @@ impl NativeWorkflows {
             // speed for that long takes processor time from the emulator.
             context.request_repaint_after(std::time::Duration::from_millis(100));
         } else if self.app.launch_retroarch.waiting_for_close().is_some() {
-            // An ended launch still waiting for its RetroArch to close is
-            // polled about once a second, whatever page is open.
+            // An ended launch still waiting for its RetroArch to close, or
+            // still saving and putting its files away, is polled about once
+            // a second, whatever page is open.
             context.request_repaint_after(std::time::Duration::from_secs(1));
         }
         self.observe_launch_activity(activity);
@@ -1273,11 +1274,11 @@ impl NativeWorkflows {
                     crate::ui::components::StatusTone::Warning,
                 );
             }
-            if let Some(game) = self.app.launch_retroarch.waiting_for_close() {
+            if self.app.launch_retroarch.waiting_for_close().is_some() {
                 crate::ui::components::banner(
                     ui,
                     "No other RetroArch game can be started yet",
-                    &launch_readiness_page::waiting_for_close_sentence(&game),
+                    &self.app.launch_retroarch.busy_hint(),
                     crate::ui::components::StatusTone::Warning,
                 );
             }

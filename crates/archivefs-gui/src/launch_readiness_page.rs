@@ -3442,6 +3442,11 @@ impl RetroArchLaunchState {
                 // keeps waiting in the background (polled below until it
                 // finishes), so only another RetroArch game waits for it.
                 if session.is_finished() || session.closing_unproven() {
+                    // A restart without a cheat is never started later on
+                    // top of another game: dropped, and the player told.
+                    if !session.is_finished() && self.restart.take().is_some() {
+                        session.note(RESTART_DROPPED);
+                    }
                     // Ready but never switched on is a run without cheats.
                     let used = live.as_ref().is_none_or(|live| live.used());
                     let report = session.process_mut().and_then(|p| p.poll());
@@ -3492,9 +3497,6 @@ impl RetroArchLaunchState {
                         used,
                     },
                 ));
-                if finished_now {
-                    self.finish_restart();
-                }
                 finished_now
             }
             other @ (RetroArchLaunchStage::Exited { .. }
@@ -3526,8 +3528,11 @@ impl RetroArchLaunchState {
     /// RetroArch game is started until then; other emulators are not held up.
     pub(crate) fn waiting_for_close(&self) -> Option<String> {
         match &self.tracked {
+            // Also after the close is proven while the write-back, clean-up
+            // or the copy of a kept folder is still going: a new start then
+            // would drop this launch and the note of where its files are.
             Some((key, RetroArchLaunchStage::ExitedCheats { session, .. }))
-                if !session.is_finished() && session.closing_unproven() =>
+                if !session.is_finished() =>
             {
                 Some(key.content_path.file_stem().map_or_else(
                     || "a game".into(),
@@ -3541,8 +3546,13 @@ impl RetroArchLaunchState {
     /// What the Play buttons say while they are held: the waiting launch
     /// and what helps, else that RetroArch is running for another game.
     pub(crate) fn busy_hint(&self) -> String {
+        let unproven = matches!(
+            &self.tracked,
+            Some((_, RetroArchLaunchStage::ExitedCheats { session, .. })) if session.closing_unproven()
+        );
         match self.waiting_for_close() {
-            Some(game) => waiting_for_close_sentence(&game),
+            Some(game) if unproven => waiting_for_close_sentence(&game),
+            Some(game) => finishing_sentence(&game),
             None => RETROARCH_BUSY_HINT.into(),
         }
     }
@@ -3943,6 +3953,7 @@ impl RetroArchLaunchState {
             .iter()
             .filter(|text| {
                 is_kept_folder_note(text)
+                    || text.as_str() == RESTART_DROPPED
                     || (waiting
                         && text.starts_with(
                             archivefs_core::launch::cheat_runtime_retroarch::RETROARCH_CLOSED_UNKNOWN,
@@ -8574,6 +8585,20 @@ pub(crate) fn zipped_play_block_reason(
 /// starting or running (one tracked launch at a time).
 pub(crate) const RETROARCH_BUSY_HINT: &str = "RetroArch is already running for another game";
 
+/// Why no RetroArch game starts for the moment the closed launch's files are
+/// still being saved and put away.
+pub(crate) fn finishing_sentence(game: &str) -> String {
+    format!(
+        "EmuWiz is still saving and putting away the files of {game}'s RetroArch launch. Another \
+         RetroArch game can be started in a moment."
+    )
+}
+
+/// What a launch that was to start again without a cheat says when its
+/// RetroArch's close could not be proven: it is not started on its own later.
+pub(crate) const RESTART_DROPPED: &str = "This game was not started again without that cheat: \
+     EmuWiz could not tell whether RetroArch had closed. Press Play again when you want to play it.";
+
 /// Why no RetroArch game starts while an earlier launch waits for its
 /// RetroArch to close, and what helps. Other emulators are not held up.
 pub(crate) fn waiting_for_close_sentence(game: &str) -> String {
@@ -8595,7 +8620,7 @@ fn show_launch_action(
     request: RetroArchLaunchRequest,
     playlist: Option<crate::multidisc_launch_view::PlaylistHandoff>,
 ) {
-    let busy = launch_state.is_active();
+    let busy = launch_state.is_active() || launch_state.waiting_for_close().is_some();
     let zipped = is_zipped_cartridge_request(&request);
     if !zipped && let Some(selected) = launch_state.classic_pokes.show(ui, &request, busy) {
         launch_state.start_with_pokes(request.clone(), selected);
