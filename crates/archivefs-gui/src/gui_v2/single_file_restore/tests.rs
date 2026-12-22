@@ -635,7 +635,7 @@ fn applied(w: &World) -> SaveRestoreReceipt {
     ) else {
         unreachable!()
     };
-    result.unwrap().0
+    *result.unwrap().0
 }
 
 fn undone(w: &World, receipt: &SaveRestoreReceipt) -> Result<bool, String> {
