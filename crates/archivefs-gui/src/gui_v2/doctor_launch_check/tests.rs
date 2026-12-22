@@ -21,6 +21,8 @@ fn summary(status: ReadinessPresentationState, findings: Vec<Cause>) -> GameRead
         attempt: None,
         cheat_notes: Vec::new(),
         other_emulator_choosable: false,
+        chosen_copy_aside: None,
+        held_choice: None,
     }
 }
 

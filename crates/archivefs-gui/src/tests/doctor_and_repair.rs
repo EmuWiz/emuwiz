@@ -491,7 +491,10 @@ fn cheat_workflow_step1_shows_blockers_and_requires_explicit_profile_choice() {
             let _ = show_cheat_workflow_step1(ui, &mut workflow, &profiles, false);
         });
     });
-    assert!(rendered_text_contains(&output, "never silently picks"));
+    assert!(rendered_text_contains(
+        &output,
+        "Play has not settled on one"
+    ));
     assert_eq!(workflow.selected_profile_id, None);
 
     // A previously selected profile that vanished is cleared, not kept.

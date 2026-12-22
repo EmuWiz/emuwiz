@@ -170,6 +170,14 @@ pub(super) fn show_controls(
         return None;
     };
     if !core_choice::is_choosable(plan, candidate) {
+        // Said before anyone picks it, so no one chooses an emulator that
+        // can't start this game and only then finds the game held.
+        if let Some(reason) = unavailable_reason(plan, candidate) {
+            let _ = ui
+                .add_enabled(false, egui::Button::new(CANT_CHOOSE))
+                .on_disabled_hover_text(reason.as_str());
+            ui.label(egui::RichText::new(reason).small());
+        }
         return None;
     }
     let option_id = core_choice::launch_option_id(&candidate.target);
@@ -250,6 +258,30 @@ pub(super) fn show_controls(
         }
     });
     action
+}
+
+/// The disabled choice button of an emulator that can't start this game.
+pub(crate) const CANT_CHOOSE: &str = "Can't be chosen for this game";
+
+/// Why the player can't choose `candidate` for this game, from the same
+/// candidate readiness the choice gate reads (`launch_choice::is_choosable`):
+/// its first blocker, in its own words. `None` when it can be chosen, or the
+/// game has no system or identity to keep a choice under.
+#[must_use]
+pub(crate) fn unavailable_reason(plan: &LaunchPlan, candidate: &LaunchCandidate) -> Option<String> {
+    if plan.platform_id.is_none()
+        || plan.game_key.is_none()
+        || core_choice::is_choosable(plan, candidate)
+    {
+        return None;
+    }
+    let detail = candidate
+        .blockers
+        .iter()
+        .map(|blocker| blocker.detail.trim())
+        .find(|detail| !detail.is_empty())
+        .unwrap_or("EmuWiz can't start this game with it.");
+    Some(format!("Can't start this game: {detail}"))
 }
 
 /// Page-level notices: unreadable saved choices or a failed save.

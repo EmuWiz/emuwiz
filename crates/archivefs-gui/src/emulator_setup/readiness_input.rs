@@ -2155,10 +2155,39 @@ impl ReadinessSources<'_> {
             }
             _ => None,
         };
-        let chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
+        // Only the emulators the builder offers for this game's system are
+        // asked about their chosen copy, and only for them is another copy
+        // searched for.
+        let chosen_platform = match &identity_status {
+            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity) => {
+                Some(identity.platform_id.clone())
+            }
+            _ => None,
+        };
+        let offered_here = |choice_id: &str| {
+            chosen_platform.as_deref().is_some_and(|platform| {
+                crate::emulator_setup::chosen_copy::offered_for(choice_id, platform)
+            })
+        };
+        let mut chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
             &standalone_profiles,
-            archivefs_core::emulator_install_choice::chosen_copy_problem,
+            |choice_id| {
+                if offered_here(choice_id) {
+                    archivefs_core::emulator_install_choice::chosen_copy_problem(choice_id)
+                } else {
+                    None
+                }
+            },
+            crate::emulator_setup::chosen_copy::chosen_copy_named,
+            |choice_id| {
+                if offered_here(choice_id) {
+                    crate::emulator_setup::chosen_copy::other_copies(choice_id)
+                } else {
+                    Vec::new()
+                }
+            },
         );
+        crate::emulator_setup::chosen_copy::keep_true_for_content(&mut chosen_unusable, &content);
         crate::emulator_setup::chosen_copy::add_missing_entries(
             &mut standalone_profiles,
             &chosen_unusable,
@@ -2185,6 +2214,36 @@ impl ReadinessSources<'_> {
             });
             hatari_dat::say_how_it_starts(path, &mut plan);
         }
+        // The emulators whose unusable chosen copy holds this game's other
+        // routes: only one that would have been its automatic route with a
+        // working copy, or the one the player's saved or one-time emulator
+        // choice for this game or system names.
+        let chosen_option: Option<String> = plan.platform_id.as_deref().and_then(|platform| {
+            archivefs_core::launch::launch_choice::effective_choice(
+                platform,
+                plan.game_key.as_deref(),
+                self.readiness.launch_choices.inputs(),
+            )
+            .ok()
+            .flatten()
+            .map(|(_, option_id)| option_id.to_owned())
+        });
+        let chosen_leads: Vec<&'static str> = chosen_unusable
+            .iter()
+            .map(|entry| entry.adapter_id)
+            .filter(|&adapter_id| {
+                chosen_option.as_deref().is_some_and(|option_id| {
+                    option_id.starts_with(&format!("standalone/{adapter_id}/"))
+                }) || crate::emulator_setup::chosen_copy::would_lead(
+                    &identity_status,
+                    &content,
+                    &standalone_profiles,
+                    retroarch_environment,
+                    &remembered,
+                    adapter_id,
+                )
+            })
+            .collect();
         // Only RetroArch can launch a zipped cartridge; a standalone emulator
         // would be handed the ZIP itself, which its preflight refuses. Mesen
         // is the one exception, for a zipped NES cartridge: its Play extracts
@@ -2323,7 +2382,9 @@ impl ReadinessSources<'_> {
             );
         }
         // A chosen installation that has gone: say so, never "not eligible".
-        crate::emulator_setup::chosen_copy::explain(&mut plan, &chosen_unusable);
+        crate::emulator_setup::chosen_copy::explain(&mut plan, &chosen_unusable, |adapter_id| {
+            chosen_leads.contains(&adapter_id)
+        });
         // After the unverified lane's own warning step: an Amiberry try on
         // the library-platform local route gets its "game not identified"
         // warning here, and a refused Amiberry shows its own reason.

@@ -48,6 +48,7 @@ fn appimage_plus_orphaned_native(home: &Path) -> (DolphinLocalDiscoveryRoots, Pa
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     };
     (roots, image)
 }

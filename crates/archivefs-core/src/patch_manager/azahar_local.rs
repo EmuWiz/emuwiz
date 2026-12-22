@@ -75,16 +75,35 @@ pub struct AzaharDiscoveryRoots {
     pub config_root: Option<PathBuf>,
 }
 
+/// The Azahar Play starts: the first safe program found, among only the
+/// program the player chose in Emulator Setup when one is chosen. A chosen
+/// copy that has gone, or a chosen Flatpak, is never replaced by another
+/// program on `PATH`; see [`crate::emulator_install_choice::prefer_chosen`].
 pub fn discover_azahar_executable(roots: &AzaharDiscoveryRoots) -> Option<PathBuf> {
-    let mut candidates = roots.explicit_executable.iter().cloned().chain(
-        roots
-            .path
-            .as_ref()
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .map(|p| p.join("azahar")),
-    );
-    candidates.find(|p| safe_executable(p))
+    discover_azahar_executables(roots).into_iter().next()
+}
+
+/// Every safe Azahar program [`discover_azahar_executable`] would choose
+/// from, in order, after the saved choice is applied.
+#[must_use]
+pub fn discover_azahar_executables(roots: &AzaharDiscoveryRoots) -> Vec<PathBuf> {
+    let candidates: Vec<PathBuf> = roots
+        .explicit_executable
+        .iter()
+        .cloned()
+        .chain(
+            roots
+                .path
+                .as_ref()
+                .into_iter()
+                .flat_map(std::env::split_paths)
+                .map(|p| p.join("azahar")),
+        )
+        .collect();
+    crate::emulator_install_choice::prefer_chosen("Azahar", candidates, PathBuf::as_path)
+        .into_iter()
+        .filter(|p| safe_executable(p))
+        .collect()
 }
 
 fn safe_executable(path: &Path) -> bool {

@@ -196,8 +196,8 @@ use sha2::{Digest, Sha256};
 pub use azahar_local::{
     AZAHAR_MAX_3DSX_INSPECTION_BYTES, AZAHAR_MAX_CONFIG_BYTES, AzaharContentForm,
     AzaharDiscoveryRoots, AzaharEvidenceState, AzaharProfile, AzaharTitleIdentity,
-    discover_azahar_executable, discover_azahar_profile, inspect_azahar_3dsx,
-    inspect_azahar_content, parse_azahar_version,
+    discover_azahar_executable, discover_azahar_executables, discover_azahar_profile,
+    inspect_azahar_3dsx, inspect_azahar_content, parse_azahar_version,
 };
 
 use crate::{Database, PersistedArchive};
@@ -560,13 +560,14 @@ pub use dolphin_local::{
     DolphinInspectionWarningKind, DolphinInstallationType, DolphinLaunchBlocker,
     DolphinLaunchBlockerKind, DolphinLocalDiscoveryRoots, DolphinLocalInstallationType,
     DolphinLocalProfile, DolphinLocalProfileDiscovery, DolphinMatchResult, DolphinMatchState,
-    DolphinNativeLaunchBinding, DolphinProfile, DolphinProfileBlocker, DolphinProfileBlockerKind,
-    DolphinProfileDiscovery, DolphinProfileDiscoveryRoots, DolphinProfileScope,
-    DolphinSaveInventory, DolphinSettings, DolphinSettingsDirectoryState, DolphinTargetPlatform,
-    DolphinTextureInventory, DolphinUserDirectoryMode, discover_dolphin_local_profiles,
-    discover_dolphin_profiles, dolphin_user_path, inspect_dolphin_local_game,
-    inspect_dolphin_profile, inspect_dolphin_profile_with_activation, match_dolphin_inventory,
-    parse_dolphin_version, resolve_dolphin_native_launch_binding, select_dolphin_profile,
+    DolphinNativeLaunchBinding, DolphinPlayCopyFolders, DolphinProfile, DolphinProfileBlocker,
+    DolphinProfileBlockerKind, DolphinProfileDiscovery, DolphinProfileDiscoveryRoots,
+    DolphinProfileScope, DolphinSaveInventory, DolphinSettings, DolphinSettingsDirectoryState,
+    DolphinTargetPlatform, DolphinTextureInventory, DolphinUserDirectoryMode,
+    discover_dolphin_local_profiles, discover_dolphin_profiles, dolphin_user_path,
+    inspect_dolphin_local_game, inspect_dolphin_profile, inspect_dolphin_profile_with_activation,
+    match_dolphin_inventory, parse_dolphin_version, resolve_dolphin_each_copy,
+    resolve_dolphin_native_launch_binding, select_dolphin_profile,
 };
 pub use dolphin_onframe_install_plan::{
     DolphinOnFrameInstallPlan, DolphinOnFrameInstallPlanError, DolphinOnFrameInstallPreview,
