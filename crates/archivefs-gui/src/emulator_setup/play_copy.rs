@@ -187,6 +187,50 @@ impl<P: Clone + Send + 'static> PlayCopyLookup<P> {
     }
 }
 
+/// One "which copy does Play use now?" check right before a write, run on
+/// the shared worker so the window thread never probes the filesystem.
+pub(crate) struct RecheckOnWorker<P> {
+    running: Option<std::sync::mpsc::Receiver<PlayCopy<P>>>,
+}
+
+impl<P> Default for RecheckOnWorker<P> {
+    fn default() -> Self {
+        Self { running: None }
+    }
+}
+
+impl<P: Send + 'static> RecheckOnWorker<P> {
+    /// Starts `find` on a worker unless a check is already running.
+    pub(crate) fn start(&mut self, find: impl FnOnce() -> PlayCopy<P> + Send + 'static) {
+        if self.running.is_some() {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let _ = sender.send(find());
+        });
+        self.running = Some(receiver);
+    }
+
+    /// Whether a check is still running (the page shows that it is checking).
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// The answer once the worker has finished. A worker that ended
+    /// without answering is `NotFound`, so the write is refused.
+    pub(crate) fn finished(&mut self) -> Option<PlayCopy<P>> {
+        use std::sync::mpsc::TryRecvError;
+        let answer = match self.running.as_ref()?.try_recv() {
+            Ok(answer) => answer,
+            Err(TryRecvError::Disconnected) => PlayCopy::NotFound,
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.running = None;
+        Some(answer)
+    }
+}
+
 /// What the player saved for one emulator.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SavedChoice {

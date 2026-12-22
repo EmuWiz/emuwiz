@@ -35,6 +35,9 @@ pub struct CemuGraphicPackPageState {
     planned_folder: Option<PathBuf>,
     /// "Open Emulator Setup" was pressed; the host takes it.
     open_setup: bool,
+    /// The Install click's work on a worker: the check of which Cemu Play
+    /// uses, then the install itself when it is still the reviewed copy.
+    installing: Option<std::sync::mpsc::Receiver<Result<SharedApplyResult, String>>>,
 }
 
 impl Drop for CemuGraphicPackPageState {
@@ -61,6 +64,9 @@ impl CemuGraphicPackPageState {
         self.error = None;
         self.planned_folder = None;
         self.confirm_replace = false;
+        // An install already running finishes on its worker with its own
+        // journal; its answer belonged to the previous game's page.
+        self.installing = None;
     }
 
     /// Whether "Open Emulator Setup" was pressed since the last call.
@@ -79,6 +85,11 @@ pub fn show_cemu_graphic_pack_panel(
         return;
     }
     state.reset_for(archive_path);
+    finish_install(state);
+    if state.installing.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
+    }
     widgets::section_header(
         ui,
         "Cemu graphic pack",
@@ -337,7 +348,12 @@ fn show_plan(
             plan.report.summary.already_installed,
             plan.report.summary.blocked
         ));
-        if plan.report.complete && plan.report.summary.blocked == 0 {
+        if state.installing.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking which Cemu Play uses…");
+            });
+        } else if plan.report.complete && plan.report.summary.blocked == 0 {
             if widgets::action_button(
                 ui,
                 "Install reviewed pack",
@@ -347,21 +363,22 @@ fn show_plan(
             .clicked()
             {
                 // Right before writing: Play must still use the Cemu this
-                // plan was reviewed for.
+                // plan was reviewed for. Checked and installed on a worker.
                 let planned = state.planned_folder.clone().unwrap_or_default();
-                match install_target_unchanged(&planned, &play_copy::cemu_play_copy_now())
-                    .and_then(|()| {
-                        build_cemu_graphic_pack_transaction_plan(plan, profile_id)
+                let plan = plan.clone();
+                let profile_id = profile_id.to_string();
+                let (sender, receiver) = std::sync::mpsc::channel();
+                crate::gui_v2::backend::spawn_worker(move || {
+                    let now = play_copy::cemu_play_copy_now();
+                    let result = install_after_check(&planned, &now, || {
+                        build_cemu_graphic_pack_transaction_plan(&plan, &profile_id)
                             .map_err(|error| error.to_string())
-                    })
-                    .and_then(apply_transaction)
-                {
-                    Ok(result) => {
-                        state.applied = Some(result.apply);
-                        state.plan = None;
-                    }
-                    Err(error) => state.error = Some(error),
-                }
+                            .and_then(apply_transaction)
+                            .map(|result| result.apply)
+                    });
+                    let _ = sender.send(result);
+                });
+                state.installing = Some(receiver);
             }
         } else {
             ui.label("Install is blocked until every file and target is safe and unambiguous.");
@@ -369,9 +386,46 @@ fn show_plan(
     });
 }
 
+/// Takes the Install worker's answer once it has one.
+fn finish_install(state: &mut CemuGraphicPackPageState) {
+    use std::sync::mpsc::TryRecvError;
+    let Some(receiver) = &state.installing else {
+        return;
+    };
+    let result = match receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => {
+            Err("The install stopped before it finished. Look again.".to_string())
+        }
+    };
+    state.installing = None;
+    match result {
+        Ok(applied) => {
+            state.applied = Some(applied);
+            state.plan = None;
+        }
+        Err(error) => state.error = Some(error),
+    }
+}
+
+/// `install` runs only when the Cemu Play uses `now` has the settings
+/// folder the plan was reviewed for; otherwise nothing is written.
+pub(crate) fn install_after_check<R>(
+    planned: &Path,
+    now: &PlayCopy<CemuProfile>,
+    install: impl FnOnce() -> Result<R, String>,
+) -> Result<R, String> {
+    install_target_unchanged(planned, now)?;
+    install()
+}
+
 /// `Ok` only when the Cemu Play uses now has the settings folder the plan
 /// was reviewed for.
-fn install_target_unchanged(planned: &Path, now: &PlayCopy<CemuProfile>) -> Result<(), String> {
+pub(crate) fn install_target_unchanged(
+    planned: &Path,
+    now: &PlayCopy<CemuProfile>,
+) -> Result<(), String> {
     play_copy::still_the_copy("Cemu", planned, now, |profile| {
         profile.configuration_path.as_path()
     })
