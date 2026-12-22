@@ -333,3 +333,29 @@ fn partial_scan_warning_names_the_real_reason_not_a_disconnected_drive() {
     );
     assert_eq!(warning(&ScanPersistSummary::default()), None);
 }
+
+/// Freeing the old list of a large library read it back from swap and held
+/// the window for seconds.
+#[test]
+fn the_old_game_list_is_never_freed_on_the_window_thread() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (sender, freed) = std::sync::mpsc::channel();
+    app.library = Arc::new(Library {
+        _freed_on: Some(crate::gui_v2::free_later::DropProbe(sender)),
+        ..Library::default()
+    });
+    // `poll` holds a copy for the whole frame in which the new list arrives.
+    let this_frame = app.library.clone();
+    let old_problems = Arc::new(problems::ProblemSummary::default());
+    app.problem_summary = Some(old_problems.clone());
+    app.library_loaded(1, Arc::new(Library::default()));
+    assert!(app.problem_summary.is_none());
+    // The worker keeps its copy for as long as this one exists.
+    assert_eq!(Arc::strong_count(&old_problems), 2);
+    drop(this_frame);
+    let thread = freed
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the old list is freed");
+    assert_ne!(thread, std::thread::current().id());
+}

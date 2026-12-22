@@ -40,9 +40,54 @@ pub(super) struct Coordinator {
     /// The recommended-catalogues preview is showing, waiting for a Confirm.
     pub(super) confirm_recommended: bool,
     pub(super) coverage_loaded: bool,
+    /// The last count could not read the library.
+    pub(super) coverage_unreadable: bool,
+    /// `None` inside: the library could not be read.
+    pub(super) coverage_job: Option<Receiver<Option<Vec<CoverageRow>>>>,
     pub(super) job: Option<Receiver<RunResult>>,
     /// What the last run said for each source, in plain English.
     pub(super) report: Vec<ReportLine>,
+}
+
+/// Every system in the library with its catalogue situation. Reads the library
+/// index and the installed catalogues only: no network, no game file.
+fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<CoverageRow>> {
+    use archivefs_core::game_identity::IdentityPlatform;
+    let counts = archivefs_core::Database::open_read_only(database)
+        .ok()?
+        .library_platform_counts()
+        .ok()?;
+    let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
+    let failed: BTreeSet<String> = counts
+        .keys()
+        .filter(|platform| {
+            let wanted = IdentityPlatform::from_catalogue(Some(platform));
+            failed_sources
+                .iter()
+                .any(|key| IdentityPlatform::from_catalogue(Some(key)) == wanted)
+        })
+        .cloned()
+        .collect();
+    let mut rows: Vec<CoverageRow> = counts
+        .into_iter()
+        .map(|(platform, games)| CoverageRow {
+            games,
+            support: platform_catalogue_support(&platform, &inventory, &failed),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        (
+            a.support.state,
+            std::cmp::Reverse(a.games),
+            &a.support.platform,
+        )
+            .cmp(&(
+                b.support.state,
+                std::cmp::Reverse(b.games),
+                &b.support.platform,
+            ))
+    });
+    Some(rows)
 }
 
 /// One source's plain-English result from the last Update All / Retry.
@@ -292,61 +337,75 @@ impl DatSourcesPageState {
         self.update_all.job = Some(receiver);
     }
 
-    /// Reads which systems the library holds (a bounded local summary query)
-    /// and classifies each one's catalogue situation. Never touches the
-    /// network or any game file.
+    /// Reads which systems the library holds and classifies each one's
+    /// catalogue situation, on a worker: the count reads the whole library
+    /// index, which held the window for seconds when the disk was busy. The
+    /// rows shown until it answers are the previous ones. An earlier read
+    /// still running is dropped, so its answer never replaces this one.
     pub(super) fn refresh_catalogue_coverage(&mut self) {
         self.update_all.coverage_loaded = true;
+        self.update_all.coverage_job = None;
         let Some(path) = self.database_path.clone() else {
             return;
         };
-        let Ok(database) = archivefs_core::Database::open_read_only(&path) else {
+        let failed_sources: Vec<String> = self
+            .update_all
+            .report
+            .iter()
+            .filter(|line| line.failed)
+            .map(|line| line.source_id.source_key.clone())
+            .collect();
+        self.read_coverage_with(move || read_coverage(&path, &failed_sources));
+    }
+
+    /// Runs `read` on a worker, never on the window thread.
+    fn read_coverage_with(
+        &mut self,
+        read: impl FnOnce() -> Option<Vec<CoverageRow>> + Send + 'static,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("catalogue-coverage".into())
+            .spawn(move || {
+                let _ = sender.send(read());
+            });
+        self.update_all.coverage_unreadable = started.is_err();
+        self.update_all.coverage_job = started.is_ok().then_some(receiver);
+    }
+
+    /// The systems in the library are being counted; nothing waits for it.
+    pub(crate) fn coverage_loading(&self) -> bool {
+        self.update_all.coverage_job.is_some()
+    }
+
+    /// Takes up a finished count. The page is drawn after this in the same
+    /// frame, and no catalogue has changed, so it is not reported as a change.
+    fn poll_coverage(&mut self) {
+        let Some(receiver) = &self.update_all.coverage_job else {
             return;
         };
-        let Ok(counts) = database.library_platform_counts() else {
-            return;
+        let rows = match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(rows) => rows,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
-        let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
-        let failed: BTreeSet<String> = counts
-            .keys()
-            .filter(|platform| {
-                let wanted =
-                    archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(platform));
-                self.update_all.report.iter().any(|line| {
-                    line.failed
-                        && archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(
-                            &line.source_id.source_key,
-                        )) == wanted
-                })
-            })
-            .cloned()
-            .collect();
-        let mut rows: Vec<CoverageRow> = counts
-            .into_iter()
-            .map(|(platform, games)| CoverageRow {
-                games,
-                support: platform_catalogue_support(&platform, &inventory, &failed),
-            })
-            .collect();
-        rows.sort_by(|a, b| {
-            (
-                a.support.state,
-                std::cmp::Reverse(a.games),
-                &a.support.platform,
-            )
-                .cmp(&(
-                    b.support.state,
-                    std::cmp::Reverse(b.games),
-                    &b.support.platform,
-                ))
-        });
-        self.update_all.coverage = rows;
+        self.update_all.coverage_job = None;
+        // A library that could not be read leaves the previous rows.
+        self.update_all.coverage_unreadable = rows.is_none();
+        if let Some(rows) = rows {
+            self.update_all.coverage = rows;
+        }
     }
 
     pub(super) fn poll_update_all(&mut self) -> bool {
         if !self.update_all.coverage_loaded && self.update_all.job.is_none() {
             self.refresh_catalogue_coverage();
         }
+        self.poll_coverage();
+        self.poll_update_run()
+    }
+
+    fn poll_update_run(&mut self) -> bool {
         let Some(receiver) = &self.update_all.job else {
             return false;
         };
@@ -486,7 +545,7 @@ impl DatSourcesPageState {
             return;
         }
         self.tosec_action_error = None;
-        let packs = self.tosec_packs.clone();
+        let packs = self.tosec_packs.to_vec();
         let database_path = self.database_path.clone();
         self.start_tosec_worker(
             "Reading your catalogue packs' folders. The window stays usable.",
@@ -500,16 +559,16 @@ impl DatSourcesPageState {
     }
 
     pub(super) fn finish_tosec_refresh(&mut self, done: RefreshedPacks) {
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         for refresh in &done.refreshes {
             next.iter_mut().any(|pack| refresh.apply_to(pack));
         }
-        if next != self.tosec_packs {
+        if next != *self.tosec_packs {
             match archivefs_core::dat::tosec_release_pack::save_tosec_packs(
                 &self.tosec_packs_path,
                 &next,
             ) {
-                Ok(()) => self.tosec_packs = next,
+                Ok(()) => self.tosec_packs = next.into(),
                 Err(error) => {
                     self.tosec_action_error = Some(error.to_string());
                     return;
@@ -587,7 +646,7 @@ impl DatSourcesPageState {
             decided,
             update_note,
         } = registered;
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         let Some(pack) = next.iter_mut().find(|p| p.pack_id == pack_id) else {
             return;
         };
@@ -611,7 +670,7 @@ impl DatSourcesPageState {
         {
             return;
         }
-        self.tosec_packs = next;
+        self.tosec_packs = next.into();
         let dirty = self.is_dirty();
         self.update_all.pack_notice = Some(if suggested.is_empty() && !decided.is_empty() {
             format!("Imported {total} TOSEC catalogues; {ticked} are ticked, as before.")
@@ -1017,11 +1076,21 @@ fn show_unused(ui: &mut egui::Ui, summary: &ValidationSummary) {
 
 /// Every system in the library, grouped by its honest catalogue state.
 fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
-    if view.catalogue_coverage.is_empty() {
+    let unknown = view.catalogue_coverage.is_empty();
+    if unknown && !view.coverage_loading && !view.coverage_unreadable {
         return;
     }
     ui.add_space(4.0);
     ui.strong("Your systems");
+    if view.coverage_unreadable {
+        ui.label(if unknown {
+            "Your library could not be read, so your systems are not listed. Nothing was changed. Close and reopen EmuWiz to try again."
+        } else {
+            "Your library could not be read just now. These are the figures from before."
+        });
+    } else if unknown {
+        ui.weak("Counting your library…");
+    }
     for state in [
         CatalogueSupport::InstalledWorking,
         CatalogueSupport::AvailableNotInstalled,

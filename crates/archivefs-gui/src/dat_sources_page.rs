@@ -142,6 +142,7 @@ mod pack_check;
 mod platform_corrections_panel;
 mod save_result;
 mod tosec_job;
+mod tosec_packs;
 #[cfg(test)]
 pub(crate) use save_result::{DatSaveOutcome as FixtureDatSaveOutcome, persist_audit};
 pub(crate) mod canonical_preview;
@@ -872,6 +873,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) update_all_report: Vec<update_all::ReportLine>,
     pub(crate) update_all_running: bool,
     pub(crate) catalogue_coverage: Vec<update_all::CoverageRow>,
+    pub(crate) coverage_loading: bool,
+    pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
     /// A replace-in-place update can be undone in one step.
     pub(crate) pack_undo_available: bool,
@@ -1008,7 +1011,7 @@ pub(crate) struct TosecPackView {
     pub(crate) imported_at: String,
     pub(crate) dat_count: usize,
     pub(crate) selected_dat_count: usize,
-    pub(crate) groups: Vec<TosecSelectionGroupView>,
+    pub(crate) groups: Arc<Vec<TosecSelectionGroupView>>,
     /// What the last re-read of the folder changed, in plain words.
     pub(crate) news: Vec<String>,
     /// Ticked catalogues the pack does not have now, by name.
@@ -3578,7 +3581,7 @@ pub(crate) struct DatSourcesPageState {
     /// Persisted, user-selected local TOSEC release packs. This is wholly
     /// separate from both the local DAT registry and managed remote sources.
     tosec_packs_path: PathBuf,
-    tosec_packs: Vec<PersistedTosecPack>,
+    tosec_packs: tosec_packs::TosecPacks,
     tosec_load_error: Option<String>,
     tosec_action_error: Option<String>,
     tosec_last_apply: Option<TosecApplyView>,
@@ -3973,7 +3976,7 @@ impl DatSourcesPageState {
             },
             update_health: update_health::Coordinator::default(),
             tosec_packs_path,
-            tosec_packs,
+            tosec_packs: tosec_packs.into(),
             tosec_load_error,
             tosec_action_error: None,
             tosec_last_apply: None,
@@ -6446,7 +6449,7 @@ impl DatSourcesPageState {
             });
         }
         let pack_id = inventory.pack_id.clone();
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         next.push(PersistedTosecPack {
             pack_id: inventory.pack_id,
             root_path: inventory.pack_root,
@@ -6460,7 +6463,7 @@ impl DatSourcesPageState {
         next.sort_by(|left, right| left.pack_id.cmp(&right.pack_id));
         match save_tosec_packs(&self.tosec_packs_path, &next) {
             Ok(()) => {
-                self.tosec_packs = next;
+                self.tosec_packs = next.into();
                 Some(RegisteredPack {
                     pack_id,
                     decided: ticks.decided,
@@ -6491,14 +6494,14 @@ impl DatSourcesPageState {
             );
             return;
         }
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         let before = next.len();
         next.retain(|pack| pack.pack_id != pack_id);
         if next.len() == before {
             return;
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next,
+            Ok(()) => self.tosec_packs = next.into(),
             Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
     }
@@ -6512,7 +6515,7 @@ impl DatSourcesPageState {
             );
             return;
         }
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         let Some(pack) = next.iter_mut().find(|pack| pack.pack_id == pack_id) else {
             return;
         };
@@ -6541,7 +6544,7 @@ impl DatSourcesPageState {
             pack.set_group(&key, false);
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next,
+            Ok(()) => self.tosec_packs = next.into(),
             Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
     }
@@ -6558,7 +6561,7 @@ impl DatSourcesPageState {
             );
             return;
         }
-        let mut next = self.tosec_packs.clone();
+        let mut next = self.tosec_packs.to_vec();
         let Some(pack) = next.iter_mut().find(|pack| pack.pack_id == pack_id) else {
             return;
         };
@@ -6595,11 +6598,11 @@ impl DatSourcesPageState {
                 pack.ticked_dats.clear();
             }
         }
-        if next == self.tosec_packs {
+        if next == *self.tosec_packs {
             return;
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next,
+            Ok(()) => self.tosec_packs = next.into(),
             Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
     }
@@ -8140,6 +8143,8 @@ impl DatSourcesPageState {
             update_all_report: self.update_all.report.clone(),
             update_all_running: self.update_all.job.is_some(),
             catalogue_coverage: self.update_all.coverage.clone(),
+            coverage_loading: self.coverage_loading(),
+            coverage_unreadable: self.update_all.coverage_unreadable,
             pack_notice: self.update_all.pack_notice.clone(),
             pack_undo_available: self.update_all.pack_undo_available,
             recommended_preview: self.update_all.confirm_recommended,
@@ -8728,7 +8733,7 @@ impl DatSourcesPageState {
     }
 
     fn tosec_packs_view(&self) -> Vec<TosecPackView> {
-        self.tosec_packs.iter().map(tosec_pack_view).collect()
+        self.tosec_packs.view()
     }
 
     /// Builds the apply/recovery view. Pure: it renders the core's built
@@ -12688,19 +12693,21 @@ fn tosec_pack_view(pack: &PersistedTosecPack) -> TosecPackView {
         selected_dat_count: pack.selected_dats().count(),
         news: pack.news.clone(),
         gone: pack.waiting_ticks(),
-        groups: groups
-            .into_iter()
-            .map(
-                |(key, (dat_count, deferred_count, raw_categories))| TosecSelectionGroupView {
-                    selected: on.contains(&key) && !left_off.contains_key(&key),
-                    left_off: left_off.remove(&key).unwrap_or_default(),
-                    key,
-                    dat_count,
-                    deferred_count,
-                    raw_categories: raw_categories.into_iter().collect(),
-                },
-            )
-            .collect(),
+        groups: Arc::new(
+            groups
+                .into_iter()
+                .map(
+                    |(key, (dat_count, deferred_count, raw_categories))| TosecSelectionGroupView {
+                        selected: on.contains(&key) && !left_off.contains_key(&key),
+                        left_off: left_off.remove(&key).unwrap_or_default(),
+                        key,
+                        dat_count,
+                        deferred_count,
+                        raw_categories: raw_categories.into_iter().collect(),
+                    },
+                )
+                .collect(),
+        ),
         deferred_count,
     }
 }
@@ -17064,7 +17071,7 @@ impl ArchiveFsApp {
         }
         if dat_changed || page.is_busy() {
             ui.ctx().request_repaint();
-        } else if page.no_intro_checking() {
+        } else if page.no_intro_checking() || page.coverage_loading() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
