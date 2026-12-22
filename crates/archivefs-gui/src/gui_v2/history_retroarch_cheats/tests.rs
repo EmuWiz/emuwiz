@@ -295,7 +295,9 @@ fn cheats_in_a_folder_retroarch_does_not_read_are_offered_and_added() {
     source.target_root = Ok(cheats.clone());
     source.cores = vec![("genesis_plus_gx".into(), "/cores/g.so".into())];
     source.own_name = |_| Ok("Genesis Plus GX".into());
-    page.press("Refresh cheat files");
+    // With nothing to show there is no button to refresh with.
+    page.state.ensure_fresh(&page.ctx.clone(), true);
+    page.settle();
     assert!(page.shows("a folder RetroArch does not read") && page.shows("Stray (on)"));
     assert!(page.shows("all kept:") && page.shows("Mine (off)"));
     page.press("Bring back…");
