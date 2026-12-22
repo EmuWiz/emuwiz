@@ -7501,7 +7501,7 @@ mod lifecycle_setup_journey_tests {
         assert_eq!(after, None);
         assert_eq!(
             LIFECYCLE_AFTER_FORGET,
-            "EmuWiz goes back to picking automatically."
+            "If you forget this choice, EmuWiz goes back to picking automatically."
         );
     }
 
