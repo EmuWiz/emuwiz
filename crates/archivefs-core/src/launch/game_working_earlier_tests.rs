@@ -781,8 +781,10 @@ fn set_moved(entry: &Path, unix_seconds: u64) {
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
 }
 
+type Happens = Box<dyn FnOnce(&Path)>;
+
 thread_local! {
-    static SECOND_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+    static SECOND_LOOK: std::cell::RefCell<Option<Happens>> =
         const { std::cell::RefCell::new(None) };
 }
 
