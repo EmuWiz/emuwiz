@@ -647,6 +647,7 @@ fn ai_section(
     page: &str,
     page_id: &str,
     shared: &AiBox,
+    held: &[String],
 ) -> bool {
     let ctx = ui.ctx().clone();
     let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -702,15 +703,12 @@ fn ai_section(
                 .clicked()
             {
                 let redactor = AiRedactor::for_current_user();
-                let held: Vec<String> = ctx
-                    .data(|data| data.get_temp::<Vec<String>>(why_facts_id()))
-                    .unwrap_or_default();
                 next = Some(Phase::Review(grounded_prompt(
                     &redactor,
                     page,
                     page_id,
                     &state.input,
-                    &held,
+                    held,
                 )));
             }
         }
@@ -835,22 +833,16 @@ pub(super) fn why_wont_start_for(
     }
 }
 
-/// The held answer for one game, worked out once per environment stamp: the
-/// launch projection may look at several candidates, so it is not asked every
-/// frame.
-#[derive(Clone)]
-struct WhyHeld {
-    game: i64,
-    stamp: Option<u64>,
-    answer: Option<crate::why_wont_start::WhyWontStart>,
-}
-
-fn why_held_id() -> egui::Id {
-    egui::Id::new("ask_wizzy_why_wont_start")
-}
-
-fn why_facts_id() -> egui::Id {
-    egui::Id::new("ask_wizzy_why_wont_start_facts")
+/// The facts that go with a question on this page: only the open game's own,
+/// and none on any other page.
+fn facts_for_page(
+    current: &Route,
+    answer: Option<&crate::why_wont_start::WhyWontStart>,
+) -> Vec<String> {
+    match (open_game(current), answer) {
+        (Some(_), Some(answer)) => crate::why_wont_start::known_facts(answer),
+        _ => Vec::new(),
+    }
 }
 
 /// The buttons of an answer: only existing pages, none for the page already open.
@@ -1143,48 +1135,19 @@ impl App {
                         if let Some(route) = facts_section(ui, page, &current) {
                             go = Some(route);
                         }
+                        let mut why_facts: Vec<String> = Vec::new();
                         if let Some(game) = open_game(&current) {
                             ui.separator();
                             ui.strong("Why won't this game start?");
                             ui.small("This is what EmuWiz already knows about this game.");
-                            let held = match self.library.game(game) {
-                                Some(found) => {
-                                    self.native_workflows.as_ref().and_then(|workflows| {
-                                        let stamp = workflows.why_stamp();
-                                        let cached = ctx
-                                            .data(|data| data.get_temp::<WhyHeld>(why_held_id()))
-                                            .filter(|held| {
-                                                held.game == game && held.stamp == stamp
-                                            });
-                                        cached.or_else(|| {
-                                            let held = WhyHeld {
-                                                game,
-                                                stamp,
-                                                answer: workflows.why_wont_start_answer(
-                                                    game,
-                                                    &found.archive.absolute_path,
-                                                ),
-                                            };
-                                            ctx.data_mut(|data| {
-                                                data.insert_temp(why_held_id(), held.clone());
-                                            });
-                                            Some(held)
-                                        })
-                                    })
-                                }
-                                None => None,
-                            };
-                            let answer = held.and_then(|held| held.answer);
-                            ctx.data_mut(|data| {
-                                if let Some(answer) = &answer {
-                                    data.insert_temp(
-                                        why_facts_id(),
-                                        crate::why_wont_start::known_facts(answer),
-                                    );
-                                } else {
-                                    data.remove::<Vec<String>>(why_facts_id());
-                                }
+                            let answer = self.library.game(game).and_then(|found| {
+                                self.native_workflows.as_ref().and_then(|workflows| {
+                                    workflows
+                                        .why_wont_start_answer(game, &found.archive.absolute_path)
+                                })
                             });
+                            // Only this open game's facts ever reach the question.
+                            why_facts = facts_for_page(&current, answer.as_ref());
                             if let Some(answer) = &answer {
                                 ui.label(&answer.reason);
                                 ui.small(format!("Source: {}", answer.source));
@@ -1267,7 +1230,14 @@ impl App {
                             }
                         }
                         if let Some(provider) = &provider {
-                            if ai_section(ui, provider, page_label, page.unwrap_or(""), &ai_box) {
+                            if ai_section(
+                                ui,
+                                provider,
+                                page_label,
+                                page.unwrap_or(""),
+                                &ai_box,
+                                &why_facts,
+                            ) {
                                 set_up_ai = true;
                             }
                         } else if ai_known_missing {
@@ -1721,5 +1691,37 @@ mod tests {
         assert!(with.contains(&answer.reason), "{with}");
         let without = grounded_prompt(&redactor, "Game", "game-details", "why", &[]);
         assert!(!without.contains(&answer.reason));
+    }
+    #[test]
+    fn a_blocked_games_facts_never_reach_a_question_on_another_page() {
+        let action = blocked(
+            crate::launch_readiness_page::GamerBlockerKind::EmulatorNotInstalled,
+            Some("PCSX2"),
+        );
+        let answer = why_wont_start_for(&action).expect("answer");
+        assert!(!facts_for_page(&Route::Game(7), Some(&answer)).is_empty());
+        assert!(facts_for_page(&Route::Section(Section::CheatsMods), Some(&answer)).is_empty());
+        assert!(facts_for_page(&Route::Home, Some(&answer)).is_empty());
+    }
+
+    #[test]
+    fn a_path_in_the_planners_detail_is_redacted_before_the_ai_sees_it() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let action = crate::launch_readiness_page::GamerPlayAction::BlockedTyped(
+            crate::launch_readiness_page::GamerBlocker {
+                kind: crate::launch_readiness_page::GamerBlockerKind::ContentNeedsPreparation,
+                emulator: None,
+                detail: format!("cannot read {home}/games/secret.iso for me@example.com"),
+            },
+        );
+        let answer = why_wont_start_for(&action).expect("answer");
+        let held = crate::why_wont_start::known_facts(&answer);
+        let redactor = AiRedactor::for_current_user();
+        let prompt = grounded_prompt(&redactor, "Game", "game-details", "why", &held);
+        if home.len() > 3 {
+            assert!(!prompt.contains(&home), "{prompt}");
+        }
+        assert!(!prompt.contains("me@example.com"), "{prompt}");
+        assert!(prompt.contains("cannot read"), "{prompt}");
     }
 }

@@ -207,6 +207,11 @@ pub(super) struct NativeWorkflows {
     /// The launch input the pages are drawing. Never read by Play or any
     /// other action; see [`launch_input_memo`].
     launch_input_memo: launch_input_memo::LaunchInputMemo,
+    /// The last "why won't it start" answer, held against the very launch
+    /// input it was worked out from: the same input (the memo hands out the
+    /// same one while nothing changed) gives the same answer, and any new
+    /// input is a new look.
+    why_held: std::cell::RefCell<Option<WhyHeld>>,
     /// The interface's context: where background readiness workers count
     /// the answers they hand back, and what a drawn input asks for its next
     /// frame.
@@ -604,6 +609,13 @@ pub(super) struct SavedFileFacts {
     pub file_missing: bool,
 }
 
+/// A held "why won't it start" answer and the launch input it came from.
+struct WhyHeld {
+    game: i64,
+    input: std::rc::Rc<launch_readiness_page::LaunchReadinessInput>,
+    answer: Option<crate::why_wont_start::WhyWontStart>,
+}
+
 /// What the shown game's launch card says about which candidate Play starts.
 pub(super) enum PlaySource {
     /// The launch check has not been drawn or has not finished.
@@ -859,6 +871,7 @@ impl NativeWorkflows {
             rechecking_arcade: false,
             source_refused: false,
             launch_input_memo: Default::default(),
+            why_held: Default::default(),
             context: context.clone(),
             environment_heavy: Default::default(),
             source_job: None,
@@ -1717,9 +1730,11 @@ impl NativeWorkflows {
         )
     }
 
-    /// The held launch answer for the selected game, as the card and Play see
-    /// it, for "Why won't this game start?". `None` when another game is
-    /// selected. The caller caches the result per game and `why_stamp`.
+    /// "Why won't this game start?" for the selected game, as the card and
+    /// Play see it. `None` when another game is selected, and also when Play
+    /// can start the game. Worked out once per launch input: the answer is
+    /// held against that input itself, so a change of identity evidence, choice
+    /// or library is a new look, never an old answer.
     pub(super) fn why_wont_start_answer(
         &self,
         game_id: i64,
@@ -1729,14 +1744,21 @@ impl NativeWorkflows {
             return None;
         }
         let input = self.shown_launch_input().input;
-        super::ask_wizzy::why_wont_start_for(&crate::launch_readiness_page::gamer_play_action(
-            &input,
-        ))
-    }
-
-    /// Changes when the held answer can change; the page's cache key.
-    pub(super) fn why_stamp(&self) -> Option<u64> {
-        self.environment_signature(self.launch_input_memo.now())
+        if let Some(held) = self.why_held.borrow().as_ref()
+            && held.game == game_id
+            && std::rc::Rc::ptr_eq(&held.input, &input)
+        {
+            return held.answer.clone();
+        }
+        let answer = super::ask_wizzy::why_wont_start_for(
+            &crate::launch_readiness_page::gamer_play_action(&input),
+        );
+        *self.why_held.borrow_mut() = Some(WhyHeld {
+            game: game_id,
+            input,
+            answer: answer.clone(),
+        });
+        answer
     }
 
     /// The Library's selected-game panel: the same projection as Game
