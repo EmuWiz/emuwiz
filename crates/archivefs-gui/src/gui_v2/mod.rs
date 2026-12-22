@@ -1397,6 +1397,10 @@ impl App {
         root: std::path::PathBuf,
         targets: Vec<save_snapshots::SnapshotTarget>,
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
+        untied: Vec<(
+            archivefs_core::persistent_state_inventory::StateEmulator,
+            std::path::PathBuf,
+        )>,
     ) {
         let generation = self.saves_states.generation;
         let id = self.activity.queue(
@@ -1411,6 +1415,7 @@ impl App {
                 root,
                 targets,
                 game_content,
+                untied,
                 generation,
             },
         ) {
@@ -1487,7 +1492,14 @@ impl App {
         }
     }
     /// "Copy this save to this computer": one copy at a time.
-    fn start_save_local_copy(&mut self, original: std::path::PathBuf, folder: std::path::PathBuf) {
+    /// `remember`: keep the copy as this save's working copy. Off for a save
+    /// listed only by its file name, whose copy claims no owner.
+    fn start_save_local_copy(
+        &mut self,
+        original: std::path::PathBuf,
+        folder: std::path::PathBuf,
+        remember: bool,
+    ) {
         let copy = &mut self.saves_states.snapshots.local_copy;
         if copy.job.is_some() {
             return;
@@ -1500,11 +1512,13 @@ impl App {
         copy.job = Some(id);
         copy.original = Some(original.clone());
         copy.result = None;
+        copy.untied = !remember;
         let records = self
             .saves_states
             .snapshots
             .root
             .as_deref()
+            .filter(|_| remember)
             .map(archivefs_core::save_storage_guard::working_copy_root_beside);
         if !self.send(
             id,

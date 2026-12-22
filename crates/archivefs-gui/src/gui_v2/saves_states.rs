@@ -682,8 +682,15 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             &app.saves_states.state_names,
             &app.saves_states.name_matches,
         );
+        let untied = untied_battery_saves(
+            &records,
+            game,
+            &app.library.games,
+            &app.saves_states.state_names,
+            &app.saves_states.name_matches,
+        );
         let key = super::save_snapshots::pre_cheat_key(game);
-        super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
+        super::save_snapshots::ensure_history(app, game.archive.id, targets, key, untied);
         snapshot_overview(ui, &app.saves_states.snapshots);
         super::save_snapshots::show_pre_cheat_backups(ui, app);
         super::save_compatibility::show(app, ui, game);
@@ -866,6 +873,11 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     });
                     if association == Some(GameAssociation::MatchedBySaveSerial) {
                         serial_match_note(ui);
+                    } else if association == Some(GameAssociation::MatchedByFilename)
+                        && record.state_type == PersistentStateType::NativeSave
+                    {
+                        filename_match_note(ui, app, record);
+                        super::save_snapshots::show_untied(ui, app, record);
                     } else if let (Some(game), Some(GameAssociation::MatchedByFilename)) =
                         (&selected_game, association)
                     {
@@ -1540,6 +1552,27 @@ pub(super) fn history_targets(
         .collect()
 }
 
+/// The battery saves listed under `game` only by their file name: their
+/// drive is checked with the history job, and they get the copy to this
+/// computer on a network drive, never a snapshot (owner question open).
+pub(super) fn untied_battery_saves(
+    records: &[&PersistentStateRecord],
+    game: &Game,
+    library: &[Game],
+    names: &archivefs_core::save_library::state_names::Associations,
+    found: &NameMatches,
+) -> Vec<(StateEmulator, std::path::PathBuf)> {
+    records
+        .iter()
+        .filter(|record| {
+            record.state_type == PersistentStateType::NativeSave
+                && game_association_listed(record, game, library, names, found)
+                    == Some(GameAssociation::MatchedByFilename)
+        })
+        .map(|record| (record.emulator, record.path.clone()))
+        .collect()
+}
+
 /// A state named like this game's and written while EmuWiz ran this game
 /// (its verified key is in the run record). Still a file-name match: listed
 /// here, backed up without identity, always Try restore.
@@ -2011,6 +2044,34 @@ mod tests {
     /// answer: here the worker's answer (Unique(7)) differs from what a fresh
     /// look at the library would give (no game is named like the save), so
     /// the old per-frame recomputation fails this.
+    /// dev.10.6: a battery save listed only by its file name is checked for
+    /// its drive and nothing more: never a snapshot target, never tied.
+    #[test]
+    fn a_battery_save_matched_by_name_is_only_checked_never_made_the_games() {
+        use archivefs_core::save_library::state_names::FilenameMatch;
+        let mut state = record_at("/saves/Some Game.state1");
+        state.emulator = StateEmulator::RetroArch;
+        state.state_type = PersistentStateType::SaveState;
+        let mut battery = record_at("/saves/Some Game.srm");
+        battery.emulator = StateEmulator::RetroArch;
+        battery.state_type = PersistentStateType::NativeSave;
+        let game = gb_game(7, "Some Game", "/roms/Some Game.gb", None);
+        let library = vec![game.clone()];
+        let mut found = NameMatches::new();
+        found.insert(state.path.clone(), FilenameMatch::Unique(7));
+        found.insert(battery.path.clone(), FilenameMatch::Unique(7));
+        let records = vec![&state, &battery];
+        let targets = history_targets(&records, &game, &library, &Default::default(), &found);
+        assert_eq!(targets.len(), 1, "only the state");
+        assert_eq!(targets[0].location.path, state.path);
+        assert!(targets[0].game_identity.is_empty() && targets[0].owner_unproven);
+        assert_eq!(
+            untied_battery_saves(&records, &game, &library, &Default::default(), &found),
+            vec![(StateEmulator::RetroArch, battery.path.clone())]
+        );
+        assert!(!record_belongs_to_game(&battery, &game));
+    }
+
     #[test]
     fn the_page_takes_a_saves_name_match_from_the_worker_not_the_whole_library() {
         use archivefs_core::save_library::state_names::FilenameMatch;

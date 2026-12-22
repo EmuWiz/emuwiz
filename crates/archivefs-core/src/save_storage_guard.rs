@@ -42,6 +42,16 @@ pub const CANNOT_CHANGE_HERE: &str = "EmuWiz can't change saves in this folder. 
 /// Said with the copy: the game does not see it by itself.
 pub const COPY_IS_SEPARATE: &str = "The game keeps using the original save. When you want to play with the copy, you put it in place yourself; EmuWiz never copies changes back to the original.";
 
+/// The way out named wherever a writer refuses on such a drive.
+pub const COPY_FROM_SAVES_PAGE: &str = "To keep a checked copy on this computer, use \u{201c}Copy this save to this computer\u{2026}\u{201d} on the game's Saves page.";
+
+/// Shown with a save listed under a game only by its file name: no
+/// ownership is claimed for it or for a copy of it.
+pub const NOT_SURE_WHOSE: &str = "EmuWiz isn't sure this save belongs to this game, so it keeps no backups of it as this game's save. A copy made here is only a copy of this file.";
+
+/// The same save on an ordinary drive: how backups can start.
+pub const BACKUPS_START_WHEN_TRACKED: &str = "EmuWiz isn't sure this save belongs to this game, so it keeps no backups of it yet. Play the game from EmuWiz: when EmuWiz sees the game read this save, it offers \u{201c}Track this save from now on\u{2026}\u{201d}, and backups start once you confirm.";
+
 /// Said when the save cannot be copied to this computer (yet): a folder
 /// save, or a file over [`MAX_COPY_BYTES`].
 pub const CANNOT_COPY_YET: &str = "EmuWiz can't make a working copy of this save yet: it copies single save files up to 64 MiB, and this save is a folder or a larger file.";
@@ -84,7 +94,7 @@ pub fn closure_unknown_words(save: &Path, otherwise: impl Into<String>) -> Strin
         // copy it first.
         format!("Nothing was changed. {CANNOT_CHANGE_HERE_NO_COPY}")
     } else {
-        refused_here()
+        format!("{} {COPY_FROM_SAVES_PAGE}", refused_here())
     }
 }
 
@@ -243,6 +253,16 @@ pub struct LocalCopy {
 
 impl LocalCopy {
     /// What to tell the person, for the save at `original`.
+    /// The result for a save EmuWiz has not tied to the game: where the copy
+    /// is, and that it is nobody's backup.
+    pub fn untied_summary(&self, original: &Path) -> String {
+        format!(
+            "Copied and checked. The copy is at {}. EmuWiz isn't sure this save belongs to this game, so the copy is not kept as the game's save or backup, and nothing restores it. The game still uses the original save at {}; EmuWiz never copies anything back to it.",
+            self.path.display(),
+            original.display()
+        )
+    }
+
     pub fn summary(&self, original: &Path) -> String {
         format!(
             "Copied and checked. {} EmuWiz never copies changes back to the original.",

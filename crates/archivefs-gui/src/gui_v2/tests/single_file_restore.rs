@@ -1298,3 +1298,167 @@ fn a_save_state_listed_by_its_file_name_has_its_backups_checked_and_can_be_backe
     );
     assert!(has(&strings, "Create snapshot"), "{strings:?}");
 }
+
+/// An untied RetroArch battery save listed under the game by its file name.
+fn untied_battery_save(world: &World, app: &mut App, unwatchable: bool) -> std::path::PathBuf {
+    let save = world.dir.path().join("saves/Synthetic (Europe).srm");
+    std::fs::write(&save, b"UNTIED-SAVE").unwrap();
+    let mut record = state_record(PersistentStateType::NativeSave, StateEmulator::RetroArch);
+    record.path = save.clone();
+    record.game_identity.clear();
+    record.sram_origin = None;
+    let mut records = app.saves_states.inventory.as_ref().unwrap().records.clone();
+    records.push(record);
+    app.saves_states.inventory = Some(saves_inventory(records));
+    app.saves_states.name_matches.insert(
+        save.clone(),
+        archivefs_core::save_library::state_names::FilenameMatch::Unique(1),
+    );
+    let reason = unwatchable.then(|| archivefs_core::save_storage_guard::UnwatchableSave {
+        filesystem: "NFS".into(),
+        cannot_copy: None,
+    });
+    app.saves_states
+        .snapshots
+        .report
+        .as_mut()
+        .unwrap()
+        .untied
+        .insert(save.clone(), reason);
+    save
+}
+
+fn count(strings: &[String], wanted: &str) -> usize {
+    strings
+        .iter()
+        .filter(|value| value.contains(wanted))
+        .count()
+}
+
+#[test]
+fn an_untied_save_on_a_network_drive_gets_the_notice_and_a_copy_that_claims_no_owner() {
+    use archivefs_core::save_storage_guard::{CANNOT_CHANGE_HERE, NOT_SURE_WHOSE};
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    untied_battery_save(&world, &mut app, true);
+    let strings = shown(&context, &mut app);
+    assert_eq!(count(&strings, NOT_SURE_WHOSE), 1, "{strings:?}");
+    assert!(has(&strings, &CANNOT_CHANGE_HERE[..40]), "{strings:?}");
+    assert!(
+        has(&strings, "Copy this save to this computer"),
+        "{strings:?}"
+    );
+    // Never a snapshot or backup of the game for it, and no stuck panel.
+    assert!(
+        !has(&strings, "Snapshots have not been checked yet."),
+        "{strings:?}"
+    );
+    assert_eq!(
+        count(&strings, "Create snapshot"),
+        1,
+        "only the tied save's: {strings:?}"
+    );
+}
+
+#[test]
+fn an_untied_save_on_an_ordinary_drive_says_how_backups_start_and_offers_nothing_else() {
+    use archivefs_core::save_storage_guard::{BACKUPS_START_WHEN_TRACKED, NOT_SURE_WHOSE};
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    untied_battery_save(&world, &mut app, false);
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, &BACKUPS_START_WHEN_TRACKED[..60]),
+        "{strings:?}"
+    );
+    assert!(!has(&strings, NOT_SURE_WHOSE), "{strings:?}");
+    assert_eq!(
+        count(&strings, "Copy this save to this computer"),
+        0,
+        "{strings:?}"
+    );
+    assert!(
+        !has(&strings, "Snapshots have not been checked yet."),
+        "{strings:?}"
+    );
+}
+
+#[test]
+fn a_tied_save_on_a_network_drive_still_gets_exactly_one_notice() {
+    use archivefs_core::save_storage_guard::NOT_SURE_WHOSE;
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    let reason = archivefs_core::save_storage_guard::UnwatchableSave {
+        filesystem: "NFS".into(),
+        cannot_copy: None,
+    };
+    let sentence = reason.sentence();
+    let record = app
+        .saves_states
+        .snapshots
+        .report
+        .as_mut()
+        .unwrap()
+        .records
+        .get_mut(&world.save)
+        .unwrap();
+    record.unwatchable = Some(reason);
+    let strings = shown(&context, &mut app);
+    assert_eq!(count(&strings, &sentence), 1, "{strings:?}");
+    assert!(!has(&strings, NOT_SURE_WHOSE), "{strings:?}");
+    // With an untied save beside it: one notice each, the untied one marked.
+    untied_battery_save(&world, &mut app, true);
+    let strings = shown(&context, &mut app);
+    assert_eq!(count(&strings, &sentence), 2, "{strings:?}");
+    assert_eq!(count(&strings, NOT_SURE_WHOSE), 1, "{strings:?}");
+}
+
+#[test]
+fn a_copy_of_an_untied_save_is_made_on_the_worker_and_never_remembered_as_the_games() {
+    use archivefs_core::save_storage_guard::{working_copies_of, working_copy_root_beside};
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    let save = untied_battery_save(&world, &mut app, true);
+    let folder = world.dir.path().join("this-computer");
+    std::fs::create_dir(&folder).unwrap();
+    app.start_save_local_copy(save.clone(), folder.clone(), false);
+    for _ in 0..500 {
+        app.poll(&context);
+        if app.saves_states.snapshots.local_copy.job.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let copy = &app.saves_states.snapshots.local_copy;
+    assert!(copy.untied);
+    let Some(Ok(done)) = &copy.result else {
+        panic!("copied: {:?}", copy.result);
+    };
+    assert_eq!(std::fs::read(&done.path).unwrap(), b"UNTIED-SAVE");
+    assert_eq!(
+        std::fs::read(&save).unwrap(),
+        b"UNTIED-SAVE",
+        "original only read"
+    );
+    assert!(
+        working_copies_of(&working_copy_root_beside(&world.root()), &save).is_empty(),
+        "no working copy is recorded for a save EmuWiz is not sure about"
+    );
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(
+            &strings,
+            "EmuWiz isn't sure this save belongs to this game, so the copy is not kept"
+        ),
+        "{strings:?}"
+    );
+    assert!(has(&strings, "Open folder"), "{strings:?}");
+    assert!(
+        !has(&strings, "Working copy on this computer"),
+        "{strings:?}"
+    );
+}

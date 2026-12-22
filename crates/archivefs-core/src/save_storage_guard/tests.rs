@@ -402,10 +402,14 @@ fn a_refusal_for_a_save_emuwiz_cannot_copy_does_not_say_to_copy_it() {
     fs::create_dir(&folder).unwrap();
     if on_unwatchable_storage(&file) {
         // GitLab (overlayfs): the drive is the reason.
-        assert_eq!(closure_unknown_words(&file, "other"), refused_here());
+        assert_eq!(
+            closure_unknown_words(&file, "other"),
+            format!("{} {COPY_FROM_SAVES_PAGE}", refused_here())
+        );
         let said = closure_unknown_words(&folder, "other");
         assert!(said.starts_with("Nothing was changed."), "{said}");
         assert!(!said.contains("Copy the save"), "{said}");
+        assert!(!said.contains(COPY_FROM_SAVES_PAGE), "{said}");
     } else {
         // A trusted drive: the writer's own words.
         assert_eq!(closure_unknown_words(&file, "other"), "other");
