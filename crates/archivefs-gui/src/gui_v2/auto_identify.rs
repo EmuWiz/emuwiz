@@ -58,8 +58,13 @@ pub(super) struct KeptPlans {
     plans: Option<AutoPassPlans>,
     /// What the first count planned, for the first pass.
     counted: Option<PlannedGames>,
+    /// Identification is switched off: a count's plan would only be held.
+    counted_unwanted: bool,
     generation: u64,
 }
+
+/// Where the first count puts its plan, with the generation it began in.
+pub(super) type HandOver = (Arc<Mutex<KeptPlans>>, u64);
 
 impl KeptPlans {
     /// Takes the plans out for one pass, with the generation that pass belongs
@@ -74,7 +79,7 @@ impl KeptPlans {
     /// Keeps what a count planned, unless the library was read again or a pass
     /// began since that count did.
     fn offer(&mut self, counted: Option<PlannedGames>, generation: u64) {
-        if self.generation == generation {
+        if self.generation == generation && !self.counted_unwanted {
             self.counted = counted;
         }
     }
@@ -294,19 +299,7 @@ impl State {
         };
         self.others_busy.store(frame.others_busy, Ordering::Relaxed);
         self.watch_the_count(now);
-        if frame.ready && !self.seen_first_load {
-            self.seen_first_load = true;
-            self.ask(now + FIRST_DELAY);
-        }
-        if self.was_loading && !frame.loading && self.seen_first_load {
-            // A scan, a catalogue change or another page reloaded the library.
-            self.counts_stale = true;
-            if !std::mem::take(&mut self.own_reload) {
-                self.forget_plans();
-                self.ask(now + FIRST_DELAY);
-            }
-        }
-        self.was_loading = frame.loading;
+        self.note_library(now, frame);
         if self.busy() {
             if frame.others_busy || !self.enabled || self.stopped_for_session {
                 self.request_stop();
@@ -321,6 +314,39 @@ impl State {
             && !frame.loading
             && !self.waits_for_first_count()
             && self.due.is_some_and(|due| now >= due)
+    }
+
+    /// Notices that the library was loaded. The second call in one frame finds
+    /// nothing new.
+    fn note_library(&mut self, now: Instant, frame: Frame) {
+        if frame.ready && !self.seen_first_load {
+            // The first load is what the first count reads, not a reload.
+            self.seen_first_load = true;
+            self.ask(now + FIRST_DELAY);
+        } else if self.was_loading && !frame.loading && self.seen_first_load {
+            // A scan, a catalogue change or another page reloaded the library.
+            self.counts_stale = true;
+            if !std::mem::take(&mut self.own_reload) {
+                self.forget_plans();
+                self.ask(now + FIRST_DELAY);
+            }
+        }
+        self.was_loading = frame.loading;
+    }
+
+    /// Whether a count should start in this frame, and where it puts its plan:
+    /// only the first count is followed by a pass that has no plan yet. A
+    /// library that was just read again is noticed before the plans' generation
+    /// is read, or the count's plan would count as made before it.
+    pub(super) fn count_due(&mut self, now: Instant, frame: Frame) -> Option<Option<HandOver>> {
+        self.note_library(now, frame);
+        self.counts_wanted(frame).then(|| {
+            (self.enabled && self.counts.is_none()).then(|| {
+                let plans = self.plans();
+                let generation = plans.lock().map_or(0, |plans| plans.generation);
+                (plans, generation)
+            })
+        })
     }
 
     /// The first count of a run looks at every game, and so does planning a
@@ -503,6 +529,9 @@ impl State {
                     .push((source_id.to_string(), platform.to_string()));
             }
             self.counts_stale = true;
+            // The list belongs to another system now; what was planned with it
+            // does not hold, although the lists themselves are the same.
+            self.forget_plans();
         }
         self.extras_answer = Some(answer);
     }
@@ -687,6 +716,12 @@ impl State {
 
     pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
         self.enabled = enabled;
+        if let Ok(mut kept) = self.plans.lock() {
+            kept.counted_unwanted = !enabled;
+            if !enabled {
+                kept.counted = None;
+            }
+        }
         if enabled {
             self.ask(now);
         } else {
@@ -1252,6 +1287,10 @@ fn production_pass(
         && let Some(counted) = counted
     {
         kept = AutoPassPlans::from_count(&database, &configured, counted, cancel);
+        log::info!(
+            "identification uses the plan of the first count: {}",
+            if kept.is_some() { "yes" } else { "no" }
+        );
     }
     let mut report = run_background_pass_reusing(
         &database,
@@ -1422,14 +1461,11 @@ impl super::App {
             self.auto_identify
                 .read_last_count(|| LastCount::load(&last_count_path()?));
         }
-        if self.auto_identify.counts_wanted(frame) && !cfg!(test) {
-            // Only the first count is followed by a pass that has no plan yet.
-            let hand_over = self.auto_identify.counts.is_none().then(|| {
-                let plans = self.auto_identify.plans();
-                let generation = plans.lock().map_or(0, |plans| plans.generation);
-                (plans, generation)
-            });
+        if let Some(hand_over) = self.auto_identify.count_due(now, frame)
+            && !cfg!(test)
+        {
             self.auto_identify.start_counts(move |stop| {
+                log::info!("counting every game");
                 let database =
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()

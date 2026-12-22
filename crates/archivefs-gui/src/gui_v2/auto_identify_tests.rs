@@ -884,6 +884,107 @@ fn a_first_count_that_is_stuck_does_not_hold_the_first_pass_back() {
     }
 }
 
+/// One frame as the window does it: first the count, then the pass.
+fn frame_with_count(state: &mut State, now: Instant, frame: Frame, begun: &Arc<AtomicU64>) -> bool {
+    state.poll_counts();
+    if let Some(hand_over) = state.count_due(now, frame) {
+        begun.fetch_add(1, Ordering::Relaxed);
+        state.start_counts(move |_| {
+            if let Some((plans, generation)) = hand_over {
+                plans
+                    .lock()
+                    .unwrap()
+                    .offer(Some(PlannedGames::default()), generation);
+            }
+            Ok(CollectionCounts::default())
+        });
+    }
+    state.tick(now, frame)
+}
+
+/// Runs frames until the count under way has been taken in.
+fn until_counted(state: &mut State, now: Instant, begun: &Arc<AtomicU64>) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "never counted");
+        std::thread::sleep(Duration::from_millis(5));
+        if frame_with_count(state, now, ready(), begun) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The library loads, is counted once, and the first pass uses that plan: the
+/// end of the first load is not a reload that makes the count out of date.
+#[test]
+fn a_start_counts_once_and_its_plan_reaches_the_first_pass() {
+    let loading = Frame {
+        loading: true,
+        ..Default::default()
+    };
+    let begun = Arc::new(AtomicU64::new(0));
+    let mut state = State::default();
+    let t0 = Instant::now();
+    frame_with_count(&mut state, t0, loading, &begun);
+    assert_eq!(begun.load(Ordering::Relaxed), 0);
+    assert!(!frame_with_count(&mut state, t0, ready(), &begun));
+    assert!(!state.counts_stale, "the count that just began is current");
+    assert!(!until_counted(&mut state, t0, &begun));
+    assert!(state.plans.lock().unwrap().counted.is_some());
+    let later = t0 + FIRST_DELAY;
+    assert!(frame_with_count(&mut state, later, ready(), &begun));
+    assert_eq!(begun.load(Ordering::Relaxed), 1, "one count");
+}
+
+/// The library is read again while the first count still waits to begin: the
+/// count reads the new library, and its plan holds.
+#[test]
+fn a_reload_before_the_first_count_does_not_make_its_plan_too_old() {
+    let begun = Arc::new(AtomicU64::new(0));
+    let mut state = State::default();
+    let t0 = Instant::now();
+    let busy = Frame {
+        others_busy: true,
+        ..ready()
+    };
+    frame_with_count(&mut state, t0, busy, &begun);
+    let reload = Frame {
+        loading: true,
+        ..busy
+    };
+    frame_with_count(&mut state, t0, reload, &begun);
+    assert_eq!(begun.load(Ordering::Relaxed), 0);
+    frame_with_count(&mut state, t0, ready(), &begun);
+    assert!(!until_counted(&mut state, t0, &begun));
+    assert!(state.plans.lock().unwrap().counted.is_some());
+    assert!(!state.counts_stale);
+    assert_eq!(begun.load(Ordering::Relaxed), 1);
+}
+
+/// A plan that was made with other settings, or that no pass will use, is
+/// not kept.
+#[test]
+fn switching_off_or_moving_a_list_to_a_system_drops_the_plan_of_the_count() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let offer = |state: &State| {
+        let mut plans = state.plans.lock().unwrap();
+        let generation = plans.generation;
+        plans.offer(Some(PlannedGames::default()), generation);
+        plans.counted.is_some()
+    };
+    assert!(offer(&state));
+    state.note_extras_answer("list", "NES", Ok("Saved".into()));
+    assert!(state.plans.lock().unwrap().counted.is_none());
+    assert!(offer(&state));
+    state.set_enabled(false, now);
+    assert!(state.plans.lock().unwrap().counted.is_none());
+    assert!(!offer(&state), "nor one that arrives while it is off");
+    state.set_enabled(true, now);
+    assert!(offer(&state));
+}
+
 /// A count that ends after the pass began hands nothing over: the pass may
 /// have read those games already.
 #[test]

@@ -361,6 +361,7 @@ fn count_gathered(
         ..Default::default()
     };
     for archive in archives {
+        super::reaudit::note_progress();
         if historical.contains(&archive.id) {
             counts.historical_records += 1;
             let system = platforms.get(&archive.id).map(String::as_str);
