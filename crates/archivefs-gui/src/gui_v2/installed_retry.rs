@@ -73,6 +73,16 @@ pub(super) struct Retrier {
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
+/// How many tries a result has had: a result that is not the one the last
+/// try was for starts again from none.
+fn tries_counted(tried: usize, last: Option<u64>, current: u64) -> usize {
+    if last.is_some_and(|last| last != current) {
+        0
+    } else {
+        tried
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -220,7 +230,8 @@ impl Retrier {
 
     fn run_once(&self, pauses: &[Duration]) {
         let mut last = None;
-        for pause in pauses {
+        let mut tried = 0;
+        while let Some(pause) = pauses.get(tried) {
             if !self.sleep(*pause) {
                 return;
             }
@@ -228,6 +239,15 @@ impl Retrier {
             let Some(job) = lock(&self.pending).clone() else {
                 return;
             };
+            // A newer result that arrived in the middle of a round gets all
+            // its own tries, not only the ones that were left.
+            let counted = tries_counted(tried, last, job.0);
+            if counted != tried {
+                tried = counted;
+                last = Some(job.0);
+                continue;
+            }
+            tried += 1;
             last = Some(job.0);
             match self.attempt(&job) {
                 // A newer look took over: its own result decides what is left.
@@ -405,6 +425,17 @@ mod tests {
         let job = lock(&retrier.pending).clone().unwrap();
         assert_eq!((job.1).1[0].records[0].identity.stable_id, "NPEB00748");
         retrier.close();
+    }
+
+    #[test]
+    fn a_newer_result_gets_all_its_own_tries() {
+        assert_eq!(tries_counted(0, None, 3), 0);
+        assert_eq!(tries_counted(2, Some(3), 3), 2, "same result: tries so far");
+        assert_eq!(
+            tries_counted(2, Some(3), 4),
+            0,
+            "newer result starts afresh"
+        );
     }
 
     #[test]
