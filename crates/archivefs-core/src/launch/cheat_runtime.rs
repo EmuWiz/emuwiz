@@ -1914,8 +1914,10 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
     /// and still uses the launch's files. `check` runs on its own thread,
     /// never in `poll`. While it is running the player is told once what
     /// EmuWiz is waiting for; if it cannot be told after a few tries, the
-    /// post-exit step is skipped (the receipt says why) and the workspace is
-    /// left in place for a later stale clean-up.
+    /// player is told once, the check goes on less often and is never given
+    /// up: the post-exit step and the clean-up wait for a proven close (see
+    /// [`Self::closing_unproven`]). If EmuWiz closes first, the workspace
+    /// stays for the look at the next start.
     pub fn wait_until_emulator_closed(
         &mut self,
         check: impl Fn() -> EmulatorClosedCheck + Send + Sync + 'static,
@@ -2038,6 +2040,26 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
     /// Adds a plain-language note to the receipt.
     pub fn note(&mut self, text: impl AsRef<str>) {
         self.receipt.note(text);
+    }
+
+    /// True once the emulator's own process has ended, the player was told
+    /// that EmuWiz cannot tell whether the emulator has closed, and that is
+    /// still not proven: the launch keeps waiting in the background (no
+    /// other game is held up by it; another launch of the same emulator is).
+    #[must_use]
+    pub fn closing_unproven(&self) -> bool {
+        self.closed_check
+            .as_ref()
+            .is_some_and(|gate| gate.unknown_said && !gate.closed)
+    }
+
+    /// Tests: ask whether the emulator has closed again at once, every time.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recheck_closed_at_once_for_test(&mut self) {
+        if let Some(gate) = self.closed_check.as_mut() {
+            gate.every = std::time::Duration::ZERO;
+            gate.next = None;
+        }
     }
 
     /// True once there is nothing left to do for this launch, including the

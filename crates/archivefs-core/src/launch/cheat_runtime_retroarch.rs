@@ -1245,8 +1245,8 @@ pub const RETROARCH_CLOSED_UNKNOWN: &str = "EmuWiz can't tell yet whether this l
      RetroArch has closed, so the settings you changed during play aren't saved yet: EmuWiz never \
      changes them while RetroArch may still be running. It keeps checking while EmuWiz stays \
      open and saves them once RetroArch has closed; if EmuWiz is closed first, those settings \
-     are not saved. Until then Play with RetroArch waits too. Closing RetroArch helps, or \
-     restarting EmuWiz (the game's files are kept, those settings are not). A RetroArch you \
+     are not saved. Until then no other RetroArch game can be started. Closing RetroArch helps, \
+     or restarting EmuWiz (the game's files are kept, those settings are not). A RetroArch you \
      opened yourself saves its own settings.";
 
 /// A bank-1 launch's prepared state (see [`gb_bank1`]).

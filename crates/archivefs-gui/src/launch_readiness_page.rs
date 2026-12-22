@@ -3438,7 +3438,10 @@ impl RetroArchLaunchState {
                 live,
             } => {
                 session.poll();
-                if session.is_finished() {
+                // Also once RetroArch's close cannot be proven: the launch
+                // keeps waiting in the background (polled below until it
+                // finishes), so only another RetroArch game waits for it.
+                if session.is_finished() || session.closing_unproven() {
                     // Ready but never switched on is a run without cheats.
                     let used = live.as_ref().is_none_or(|live| live.used());
                     let report = session.process_mut().and_then(|p| p.poll());
@@ -3465,9 +3468,37 @@ impl RetroArchLaunchState {
                     false
                 }
             }
+            RetroArchLaunchStage::ExitedCheats {
+                mut session,
+                stop,
+                saves,
+                failure,
+                used,
+            } => {
+                // A launch still waiting for its RetroArch to close: the
+                // write-back and clean-up run here once the close is proven
+                // (the run was recorded once, when it ended).
+                let finished_now = !session.is_finished() && {
+                    session.poll();
+                    session.is_finished()
+                };
+                self.tracked = Some((
+                    key,
+                    RetroArchLaunchStage::ExitedCheats {
+                        session,
+                        stop,
+                        saves,
+                        failure,
+                        used,
+                    },
+                ));
+                if finished_now {
+                    self.finish_restart();
+                }
+                finished_now
+            }
             other @ (RetroArchLaunchStage::Exited { .. }
             | RetroArchLaunchStage::Failed { .. }
-            | RetroArchLaunchStage::ExitedCheats { .. }
             | RetroArchLaunchStage::FailedCheats { .. }) => {
                 self.tracked = Some((key, other));
                 false
@@ -3490,16 +3521,43 @@ impl RetroArchLaunchState {
         )
     }
 
+    /// The game whose launch is still waiting for its RetroArch to close
+    /// (the player was told EmuWiz cannot tell yet), while it is: no other
+    /// RetroArch game is started until then; other emulators are not held up.
+    pub(crate) fn waiting_for_close(&self) -> Option<String> {
+        match &self.tracked {
+            Some((key, RetroArchLaunchStage::ExitedCheats { session, .. }))
+                if !session.is_finished() && session.closing_unproven() =>
+            {
+                Some(key.content_path.file_stem().map_or_else(
+                    || "a game".into(),
+                    |name| name.to_string_lossy().into_owned(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the Play buttons say while they are held: the waiting launch
+    /// and what helps, else that RetroArch is running for another game.
+    pub(crate) fn busy_hint(&self) -> String {
+        match self.waiting_for_close() {
+            Some(game) => waiting_for_close_sentence(&game),
+            None => RETROARCH_BUSY_HINT.into(),
+        }
+    }
+
     /// Whether another game's launch is still starting or running, so this
     /// request must not start. Phase 1 tracks one launch at a time; a second
     /// `start` would drop the first handle (never killing it) and leave an
     /// untracked RetroArch process.
     pub(crate) fn blocked_by_other_launch(&self, request: &RetroArchLaunchRequest) -> bool {
-        self.is_active()
-            && self
-                .tracked
-                .as_ref()
-                .is_none_or(|(key, _)| *key != RetroArchLaunchKey::from_request(request))
+        self.waiting_for_close().is_some()
+            || self.is_active()
+                && self
+                    .tracked
+                    .as_ref()
+                    .is_none_or(|(key, _)| *key != RetroArchLaunchKey::from_request(request))
     }
 
     /// What went wrong in words, without the particulars.
@@ -3546,7 +3604,9 @@ impl RetroArchLaunchState {
         request: RetroArchLaunchRequest,
         playlist: Option<crate::multidisc_launch_view::PlaylistHandoff>,
     ) {
-        if self.is_active() {
+        // Visibly refused while an earlier launch waits for its RetroArch
+        // to close: the page and the card say so (`waiting_for_close`).
+        if self.is_active() || self.waiting_for_close().is_some() {
             return;
         }
         self.cheats_left_out = None;
@@ -3630,6 +3690,13 @@ impl RetroArchLaunchState {
     /// After the game of a [`Self::restart_without`] has closed.
     fn finish_restart(&mut self) {
         let closed = match &self.tracked {
+            // Not while it still waits for RetroArch to close: started then,
+            // once (from `poll`).
+            Some((_, RetroArchLaunchStage::ExitedCheats { session, .. }))
+                if !session.is_finished() =>
+            {
+                None
+            }
             Some((_, RetroArchLaunchStage::ExitedCheats { session, stop, .. })) => Some(
                 !stop.forced()
                     && session
@@ -3654,7 +3721,9 @@ impl RetroArchLaunchState {
         request: RetroArchLaunchRequest,
         restart: Option<library_cheats::RestartWithout>,
     ) {
-        if self.is_active() {
+        // Visibly refused while an earlier launch waits for its RetroArch
+        // to close: the page and the card say so (`waiting_for_close`).
+        if self.is_active() || self.waiting_for_close().is_some() {
             return;
         }
         let key = RetroArchLaunchKey::from_request(&request);
@@ -3689,7 +3758,9 @@ impl RetroArchLaunchState {
     /// choice for this exact request it is an ordinary launch. Every refusal
     /// happens in the worker before RetroArch starts.
     pub(crate) fn start_with_cheats(&mut self, request: RetroArchLaunchRequest) {
-        if self.is_active() {
+        // Visibly refused while an earlier launch waits for its RetroArch
+        // to close: the page and the card say so (`waiting_for_close`).
+        if self.is_active() || self.waiting_for_close().is_some() {
             return;
         }
         self.cheats_left_out = None;
@@ -3726,7 +3797,9 @@ impl RetroArchLaunchState {
         request: RetroArchLaunchRequest,
         selected: classic_pokes::Selection,
     ) {
-        if self.is_active() {
+        // Visibly refused while an earlier launch waits for its RetroArch
+        // to close: the page and the card say so (`waiting_for_close`).
+        if self.is_active() || self.waiting_for_close().is_some() {
             return;
         }
         self.cheats_left_out = None;
@@ -3863,11 +3936,18 @@ impl RetroArchLaunchState {
         else {
             return Vec::new();
         };
+        let waiting = !session.is_finished() && session.closing_unproven();
         session
             .receipt()
             .notes
             .iter()
-            .filter(|text| is_kept_folder_note(text))
+            .filter(|text| {
+                is_kept_folder_note(text)
+                    || (waiting
+                        && text.starts_with(
+                            archivefs_core::launch::cheat_runtime_retroarch::RETROARCH_CLOSED_UNKNOWN,
+                        ))
+            })
             .map(|text| CheatTrackingNote {
                 text: text.clone(),
                 attention: true,
@@ -8494,6 +8574,16 @@ pub(crate) fn zipped_play_block_reason(
 /// starting or running (one tracked launch at a time).
 pub(crate) const RETROARCH_BUSY_HINT: &str = "RetroArch is already running for another game";
 
+/// Why no RetroArch game starts while an earlier launch waits for its
+/// RetroArch to close, and what helps. Other emulators are not held up.
+pub(crate) fn waiting_for_close_sentence(game: &str) -> String {
+    format!(
+        "EmuWiz is still waiting for {game}'s RetroArch to close, so no other RetroArch game can \
+         be started yet. Close RetroArch, or restart EmuWiz (the RetroArch settings changed \
+         during that game are then not saved). Games for other emulators can be played."
+    )
+}
+
 /// Renders the user-facing "Play" action for one eligible candidate while
 /// retaining the adapter name for technical clarity,
 /// entirely from an owned snapshot of `launch_state` so the click handler
@@ -8556,7 +8646,7 @@ fn show_launch_action(
         RetroArchLaunchDisplay::Idle => {
             if launch_state.blocked_by_other_launch(&request) {
                 ui.add_enabled(false, egui::Button::new(&label));
-                ui.small(RETROARCH_BUSY_HINT);
+                ui.small(launch_state.busy_hint());
             } else if ui.button(&label).clicked() {
                 launch(launch_state, request, playlist);
             }
@@ -8566,6 +8656,10 @@ fn show_launch_action(
         }
         RetroArchLaunchDisplay::Running { .. } => {
             ui.add_enabled(false, egui::Button::new("Play — Launch RetroArch"));
+        }
+        RetroArchLaunchDisplay::Exited { .. } if launch_state.waiting_for_close().is_some() => {
+            ui.add_enabled(false, egui::Button::new(&label));
+            ui.small(launch_state.busy_hint());
         }
         RetroArchLaunchDisplay::Exited { .. } => {
             if ui.button(&label).clicked() {

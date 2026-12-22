@@ -2506,6 +2506,38 @@ fn the_next_start_keeps_the_files_of_an_abandoned_retroarch_launch() {
     );
 }
 
+/// After the computer restarted, the dead EmuWiz's recorded start (counted
+/// from the earlier start of the computer) can be far larger than any start
+/// now: it is still only a threshold, never a failure, so the abandoned
+/// launch's files are kept, and its RetroArch, gone with the restart, is
+/// never waited for.
+#[test]
+fn the_next_start_after_a_restart_still_keeps_an_abandoned_launchs_files() {
+    let env = Env::new("rebooted");
+    let data = env.base.join("data");
+    let dead = dead_pid();
+    let abandoned = orphan(&env, "before-restart", 3600, dead, Some(dead));
+    let mut marker = verify_owned(&env.roots.approved_root, &abandoned).unwrap();
+    marker.adapter_id = "retroarch".into();
+    marker.owner_pid = dead;
+    // About 300 days after the earlier start, at 100 ticks a second.
+    marker.owner_start_ticks = Some(2_600_000_000);
+    update_marker(&abandoned, &marker).unwrap();
+    let system = abandoned.join("retroarch/profile/system");
+    fs::create_dir_all(&system).unwrap();
+    fs::write(system.join("game.srm"), b"progress").unwrap();
+
+    let found = recover_kept_folders(std::slice::from_ref(&env.roots.approved_root), &data);
+
+    let copied: Vec<PathBuf> = fs::read_dir(data.join(DURABLE_KEPT_DIR))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(copied.len(), 1, "{copied:?} {:?}", found.notes);
+    assert_eq!(fs::read(copied[0].join("game.srm")).unwrap(), b"progress");
+}
+
 /// EmuWiz stopped after a copy finished but before the temporary folder was
 /// removed: the identical copy counts as done and the temporary folder
 /// goes; a different one at that name is never replaced (B3).
