@@ -331,6 +331,25 @@ mod tests {
         (dir, roots, plan, candidate)
     }
 
+    /// The card says the builder's own reason (not a guess) for Hatari, RMG,
+    /// Stella, Snes9x and Mesen alike: all five go through one function.
+    #[test]
+    fn the_play_card_gives_the_builders_own_reason_for_a_declined_stella_game() {
+        let _worker = crate::storage_gate::as_worker();
+        let (dir, _roots, plan, mut candidate) = fixture(0);
+        let odd = dir.path().join("homebrew.zzz");
+        std::fs::write(&odd, vec![0x5a_u8; 4096]).unwrap();
+        candidate.content.resolved_path = Some(odd);
+        let reason = offer_for(&plan, &candidate)
+            .expect("a Stella candidate")
+            .err()
+            .expect("an unsupported file is declined");
+        assert_eq!(
+            super::super::declined_by_builder(&plan, &candidate),
+            Some(reason)
+        );
+    }
+
     #[test]
     fn selected_atari2600_starts_and_reports_exit_without_touching_the_game() {
         // Reads the row's link answer as a background worker does.
