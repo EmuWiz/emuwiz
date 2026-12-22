@@ -109,6 +109,10 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
     // it must neither replace nor discard a waiting good result.
     let answered = reports.is_some();
     let reports = reports.unwrap_or_default();
+    // An answered look is the newest even when it finds nothing to write: it
+    // makes a waiting older result stale, and keeps the others out of the way
+    // while it writes.
+    let newest = answered.then(|| super::installed_retry::RETRIER.begin_look());
     // Nothing installed and nothing known: the database is not opened for
     // writing at all.
     let nothing_found = reports.iter().all(|report| report.records.is_empty());
@@ -118,9 +122,6 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
     if nothing_found && nothing_known {
         return;
     }
-    // An answered look is the newest: it makes a waiting older result stale,
-    // and keeps the others out of the way while it writes.
-    let newest = answered.then(|| super::installed_retry::RETRIER.begin_look());
     let result = Database::open_existing(path).and_then(|mut database| {
         database.sync_installed_game_folders(InstallerKind::Rpcs3, &reports)
     });
