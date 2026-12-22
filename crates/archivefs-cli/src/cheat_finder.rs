@@ -24,6 +24,7 @@ use archivefs_core::cheat_finder::pine::session::Pcsx2;
 use archivefs_core::cheat_finder::profiles::{self, Basis, Measured, Profile};
 use archivefs_core::cheat_finder::retroarch_stdin::FinderEnvironment;
 use archivefs_core::cheat_finder::retroarch_stdin::session::FinderProgress;
+use archivefs_core::cheat_finder::rpcs3_session;
 use archivefs_core::cheat_finder::scratch_cleanup::Discard;
 use archivefs_core::cheat_finder::script::{Command, parse_line, parse_script};
 use archivefs_core::cheat_finder::standalone::SaveChoice;
@@ -99,6 +100,12 @@ only read, and what the session saves can be kept afterwards only if you say so:
   --xemu-config <file>   your xemu settings (default: the ones EmuWiz finds)
   --test-display         controller 1 is the keyboard; no devices; software rendering
 
+PlayStation 3 (--profile playstation-3-rpcs3) runs your own RPCS3 (the Flatpak) in
+a session folder of its own: a copy of your firmware and licences, no saves, the
+game only read. The picture and sound are yours unless you test:
+  --test-display         draw on the graphics card, no input devices, no sound
+  --test-silent          draw nothing and make no sound
+
 The game file is only read: the finder runs a copy. It never freezes values,
 or loads or saves states. On a Spectrum 48K (Fuse), an original Game Boy
 (gambatte) or a plain Mega Drive, SNES, PC Engine, Master System or Game Gear
@@ -166,6 +173,8 @@ pub(crate) struct Standalone {
     /// Hide every device from the emulator and render in software, for a
     /// session on a test display.
     test_display: bool,
+    /// PlayStation 3 test with nothing drawn and no sound.
+    test_silent: bool,
     /// The player's xemu settings file (default: the one EmuWiz finds).
     xemu_config: Option<PathBuf>,
     /// Run the compatibility check for the installed emulator build, in a
@@ -231,6 +240,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Parsed, String> {
                 keep_saves.replace_entire_card = Some(value("--replace-entire-card")?);
             }
             "--pcsx2-config" => standalone.pcsx2_config = Some(absolute(&value("--pcsx2-config")?)),
+            "--test-silent" => standalone.test_silent = true,
             "--xemu-config" => standalone.xemu_config = Some(absolute(&value("--xemu-config")?)),
             "--profile" => {
                 let id = value("--profile")?;
@@ -589,6 +599,45 @@ pub fn run(args: Vec<String>) -> Outcome {
     if standalone.xemu_config.is_some() {
         return Err("--xemu-config is for xemu sessions".into());
     }
+    if profile.id == profiles::RPCS3_PROFILE_ID {
+        if progress.is_some() || seed_config.is_some() || retroarch.is_some() || core.is_some() {
+            return Err("these options are for RetroArch sessions, not RPCS3".into());
+        }
+        if !firmware.is_empty() || standalone.pcsx2_config.is_some() {
+            return Err("RPCS3 takes its firmware from your own RPCS3".into());
+        }
+        if standalone.keep_progress {
+            return Err(
+                "--keep-progress is not available for RPCS3: a session starts with no saves".into(),
+            );
+        }
+        let parent = scratch_parent(parent, default_scratch_parent)?;
+        catch_stop_signals();
+        let run = rpcs3_session::player::start_for_player(
+            content,
+            parent,
+            &rpcs3_session::player::Rpcs3Start {
+                blind,
+                test_graphics: standalone.test_display,
+                test_silent: standalone.test_silent,
+                title_id: None,
+            },
+        );
+        return match run {
+            Ok(mut run) => {
+                for note in run.session().emulator().notes().to_vec() {
+                    say(&note);
+                }
+                drive(run, mode, commands, json)
+            }
+            Err(f) => {
+                if let Some(closing) = &f.closing {
+                    print(closing, json);
+                }
+                Err(f.reason.into())
+            }
+        };
+    }
     if profile.id == profiles::PCSX2_PROFILE_ID {
         if progress.is_some() || seed_config.is_some() || retroarch.is_some() || core.is_some() {
             return Err("these options are for RetroArch sessions, not PCSX2".into());
@@ -608,8 +657,8 @@ pub fn run(args: Vec<String>) -> Outcome {
     }
     if standalone != Standalone::default() {
         return Err(
-            "--fresh, --pcsx2-config, --test-display and --check-version are for PCSX2 and \
-             xemu sessions"
+            "--fresh, --pcsx2-config, --test-display, --test-silent and --check-version are \
+             for PCSX2, xemu and RPCS3 sessions"
                 .into(),
         );
     }
