@@ -355,7 +355,7 @@ impl EmuBox {
         archivefs_core::wizzy_saves::PlayCopy,
         Vec<archivefs_core::save_library::by_game::InstallationLabel>,
     ) {
-        use archivefs_core::launch::play_installation::{PlayInstallation, SaveFoldersState};
+        use archivefs_core::launch::play_installation::PlayInstallation;
         use archivefs_core::wizzy_saves::PlayCopy;
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !current || state.key.as_ref().map(|key| key.game) != Some(game) {
