@@ -634,6 +634,44 @@ fn play_undecided_text(why: &str) -> String {
     )
 }
 
+/// Said in a restore confirmation for a drive Play's xemu does not use.
+/// The restore stays offered: it is the player's drive.
+const NOT_PLAYS_COPY: &str = "Play doesn't use this copy. The restore changes this drive only; Play won't show these saves until you choose this copy in Emulator Setup.";
+
+/// One xemu copy as the player would recognise it, from its profile id
+/// (`xemu:<settings folder>`).
+fn copy_name(profile_id: &str) -> String {
+    let folder = profile_id.strip_prefix("xemu:").unwrap_or(profile_id);
+    if folder.contains("/.var/app/app.xemu.xemu/") {
+        "the Flatpak xemu".into()
+    } else {
+        format!("the xemu with its settings in {folder}")
+    }
+}
+
+/// Which copy of xemu uses a drive, and whether Play does: shown with each
+/// drive, so a restore never lands on a copy the player did not mean.
+fn drive_copy_line(drive: &DriveSaves, undecided: bool) -> String {
+    let names = if drive.used_by.is_empty() {
+        "an xemu".to_owned()
+    } else {
+        drive
+            .used_by
+            .iter()
+            .map(String::as_str)
+            .map(copy_name)
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    if undecided {
+        format!("Used by {names}.")
+    } else if drive.in_use_by_play {
+        format!("Used by {names}: the copy Play uses.")
+    } else {
+        format!("Used by {names}. Play doesn't use this copy.")
+    }
+}
+
 pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (String, bool) {
     let state = &mut app.saves_states.xbox;
     if state.job == Some(id) {
@@ -1062,6 +1100,19 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
             // A look after the confirmation opened may find Play's xemu
             // undecided: then this restore is not offered either.
             let decided = app.saves_states.xbox.play_undecided.is_none();
+            if let Some(drive) = app
+                .saves_states
+                .xbox
+                .drives
+                .iter()
+                .flatten()
+                .find(|d| d.drive == preview.drive)
+            {
+                ui.weak(drive_copy_line(drive, !decided));
+                if decided && !drive.in_use_by_play {
+                    ui.colored_label(theme::warning(ui), NOT_PLAYS_COPY);
+                }
+            }
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
@@ -1167,6 +1218,14 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
     let undecided = app.saves_states.xbox.play_undecided.clone();
     if let Some(why) = &undecided {
         ui.colored_label(theme::warning(ui), play_undecided_text(why));
+        if ui
+            .button(crate::emulator_setup::play_copy::OPEN_SETUP)
+            .clicked()
+        {
+            app.go(super::routes::Route::Section(
+                super::routes::Section::Emulators,
+            ));
+        }
     }
     ui.collapsing("Whole drive backups", |ui| {
         for drive in drives {
@@ -1178,6 +1237,7 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                 .cloned()
                 .unwrap_or_default();
             ui.strong(drive.drive.display().to_string());
+            ui.weak(drive_copy_line(drive, undecided.is_some()));
             ui.horizontal_wrapped(|ui| {
                 // A drive whose saves cannot all be read is still backed up
                 // (the backup copies the file; it refuses only what is not
@@ -1613,6 +1673,41 @@ mod tests {
         assert!(text.contains("restores no drive"));
         assert!(text.contains("can still be backed up"));
         assert!(text.contains("Undo still works"));
+    }
+
+    /// Each drive names the xemu copy that uses it and whether Play does;
+    /// a restore into a drive Play doesn't use stays offered and says so
+    /// first. While Play's copy is undecided no copy is called Play's.
+    #[test]
+    fn each_drive_names_its_copy_and_a_restore_off_play_s_copy_says_so() {
+        let drive = |used_by: &[&str], play| xbox_drive::DriveSaves {
+            drive: "/d/xbox_hdd.qcow2".into(),
+            used_by: used_by.iter().map(|id| (*id).to_owned()).collect(),
+            in_use_by_play: play,
+            listing: Err("not read".into()),
+            busy: false,
+        };
+        let flatpak = "xemu:/home/p/.var/app/app.xemu.xemu/data/xemu/xemu";
+        let native = "xemu:/home/p/.local/share/xemu/xemu";
+        assert_eq!(
+            drive_copy_line(&drive(&[native], true), false),
+            "Used by the xemu with its settings in /home/p/.local/share/xemu/xemu: the copy Play uses."
+        );
+        let other = drive_copy_line(&drive(&[flatpak], false), false);
+        assert_eq!(
+            other,
+            "Used by the Flatpak xemu. Play doesn't use this copy."
+        );
+        assert_eq!(
+            drive_copy_line(&drive(&[flatpak], false), true),
+            "Used by the Flatpak xemu."
+        );
+        assert_eq!(
+            drive_copy_line(&drive(&[], false), true),
+            "Used by an xemu."
+        );
+        assert!(NOT_PLAYS_COPY.starts_with("Play doesn't use this copy"));
+        assert!(NOT_PLAYS_COPY.contains("Emulator Setup"));
     }
 
     /// A drive that was open when read is looked at again ten seconds later
