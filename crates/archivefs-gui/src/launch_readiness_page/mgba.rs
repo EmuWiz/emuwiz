@@ -1028,8 +1028,12 @@ mod tests {
     }
 
     fn blue_request(plan: &LaunchPlan) -> Request {
-        let GamerPlayAction::Launch(request) = blue_play(plan) else {
-            panic!("Blue Play must offer the mGBA launch")
+        let request = match blue_play(plan) {
+            GamerPlayAction::Launch(request) => request,
+            // The refusal is printed: an intermittent failure must say why.
+            GamerPlayAction::BlockedTyped(blocker) => {
+                panic!("Blue Play must offer the mGBA launch, but: {blocker:?}")
+            }
         };
         let TypedLaunchRequest::Standalone(StandaloneLaunchRequest::Mgba(request)) = *request
         else {

@@ -440,3 +440,55 @@ fn a_linked_disc_sheet_is_identified_exactly_as_its_real_sheet_is() {
         "the linked PlayStation disc is not identified"
     );
 }
+
+/// A child that was forked while the lock was held keeps its copy of the
+/// descriptor until it ends (here made deliberate: close-on-exec is cleared).
+fn child_holding_the_lock(lock: &fs::File, seconds: &str) -> std::process::Child {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let fd = lock.as_raw_fd();
+    let mut command = std::process::Command::new("sleep");
+    command.arg(seconds);
+    // SAFETY: only async-signal-safe fcntl calls between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            Ok(())
+        });
+    }
+    command.spawn().unwrap()
+}
+
+#[test]
+fn a_lock_a_child_still_holds_a_copy_of_is_waited_for_not_mistaken_for_a_running_game() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Held");
+    let link = f.link("library/psx/Held.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    let mut child = child_holding_the_lock(&staged._lock, "0.3");
+    // The launch let go, but the child still holds a copy for a moment.
+    drop(staged);
+    let report = retire_idle_linked_layouts(&f.managed());
+    let _ = child.wait();
+    assert!(!dir.exists(), "{report:?}");
+    assert!(report.busy.is_empty(), "{report:?}");
+}
+
+#[test]
+fn a_lock_another_launch_really_holds_is_never_taken_and_is_reported_busy() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Running");
+    let link = f.link("library/psx/Running.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    // Still held: the clean-up leaves it, and says so.
+    let report = retire_idle_linked_layouts(&f.managed());
+    assert!(staged.dir.exists());
+    assert_eq!(report.busy, vec![staged.dir.clone()], "{report:?}");
+    // A second launch of the same game is refused, after the short wait.
+    let error = stage_linked_media(&f.managed(), &media).err().unwrap();
+    assert!(error.contains("already starting or running"), "{error}");
+}

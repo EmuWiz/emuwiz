@@ -27,6 +27,7 @@ pub(crate) mod archive_member;
 pub(crate) mod azahar_homebrew;
 pub(crate) mod beebjit;
 pub(crate) mod cemu;
+pub(crate) mod chosen_copy;
 mod controller;
 pub(crate) mod dosbox_folder;
 pub(crate) mod firmware_answers;
