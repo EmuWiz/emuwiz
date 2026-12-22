@@ -265,6 +265,7 @@ fn a_refused_discovery_is_gone_with_its_own_sentence() {
         reference(ProfileKind::Native),
         "swanstation",
         Err("the chosen copy is gone"),
+        &|_| None,
     ) {
         PlayInstallation::Gone { what, .. } => assert_eq!(what, "the chosen copy is gone"),
         other => panic!("expected Gone, got {other:?}"),
