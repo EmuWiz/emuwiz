@@ -1420,6 +1420,7 @@ impl App {
         &mut self,
         root: std::path::PathBuf,
         target: save_snapshots::SnapshotTarget,
+        off_queue: bool,
     ) {
         let panel = &mut self.saves_states.snapshots;
         if panel.create_job.is_some() || panel.history_job.is_some() {
@@ -1432,7 +1433,14 @@ impl App {
         );
         self.saves_states.snapshots.create_job = Some(id);
         self.saves_states.snapshots.feedback = None;
-        if !self.send(id, Command::CreateSaveSnapshot { root, target }) {
+        if !self.send(
+            id,
+            Command::CreateSaveSnapshot {
+                root,
+                target,
+                off_queue,
+            },
+        ) {
             self.saves_states.snapshots.create_job = None;
         }
     }
