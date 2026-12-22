@@ -509,7 +509,7 @@ pub fn to_restore(
         emulator_use: EmulatorUseStatus::NotDetected,
     };
     let made =
-        super::create_snapshot_from(whole.path(), &request, &closed).map_err(|e| e.to_string())?;
+        super::create_snapshot_from(whole.path(), &request, &closed, None).map_err(|e| e.to_string())?;
     verify_snapshot(&made).map_err(|e| e.to_string())?;
     note_filled_from(&made, backup).map_err(|e| e.to_string())?;
     Ok(made)

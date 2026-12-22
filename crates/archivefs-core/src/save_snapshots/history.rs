@@ -380,6 +380,14 @@ pub fn create_snapshot_observed(
         }
         CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
             request.emulator_use = emulator_use(observer.observe(&binding));
+            // Owner 2026-12-22: keep a backup wherever the save can still be
+            // read safely. Only for "not known" on a drive EmuWiz cannot
+            // watch; read twice, marked, and never a way to restore there.
+            if request.emulator_use == EmulatorUseStatus::Unknown
+                && crate::save_storage_guard::on_unwatchable_storage(&path)
+            {
+                return super::create_snapshot_while_unsure(&request);
+            }
             create_snapshot(&request)
         }
     }
