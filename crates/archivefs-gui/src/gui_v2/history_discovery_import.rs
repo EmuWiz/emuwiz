@@ -46,7 +46,7 @@ fn read_history(
         return Ok(Vec::new());
     }
     let db = Database::open_read_only(path).map_err(|e| e.to_string())?;
-    Ok(db.discovery_import_history(offset, PAGE)?)
+    db.discovery_import_history(offset, PAGE)
 }
 
 impl State {
