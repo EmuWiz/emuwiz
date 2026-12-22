@@ -1494,6 +1494,7 @@ mod tests {
             Some(Box::new(super::super::library::VerifiedContent {
                 names: Vec::new(),
                 sha1: Some(sha1.into()),
+                sha256: None,
             }))
         };
         // Not identified, another region, another revision, another checksum,
@@ -1571,6 +1572,7 @@ mod tests {
         game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
             names: vec!["Zed (USA)".into()],
             sha1: Some(SHA.into()),
+            sha256: None,
         }));
         view.match_game(&list, &game);
         assert_eq!(view.for_game[0].1, KnownFit::Exact);

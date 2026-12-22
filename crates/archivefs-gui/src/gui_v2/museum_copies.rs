@@ -397,6 +397,7 @@ mod tests {
         game.verified_content = Some(Box::new(VerifiedContent {
             names: Vec::new(),
             sha1: Some(sha1.into()),
+            sha256: None,
         }));
     }
 

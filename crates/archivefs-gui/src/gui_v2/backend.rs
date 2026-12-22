@@ -1885,6 +1885,7 @@ pub(super) fn load_library_with_catalogues(
                         .map(|entry| entry.game_name.clone())
                         .collect(),
                     sha1: dat_evidence.content_sha1.get(&archive_id).cloned(),
+                    sha256: dat_evidence.content_sha256.get(&archive_id).cloned(),
                 }));
         }
     }

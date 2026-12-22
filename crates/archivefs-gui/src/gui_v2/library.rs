@@ -362,6 +362,9 @@ pub(super) struct Game {
 pub(super) struct VerifiedContent {
     pub names: Vec<String>,
     pub sha1: Option<String>,
+    /// The SHA-256 of the game's own bytes (for a game inside an archive,
+    /// the matched ROM's, never the archive's), when the catalogue gives it.
+    pub sha256: Option<String>,
 }
 
 pub(super) const VERIFIED_THIS_SESSION: &str = "Verified this session";

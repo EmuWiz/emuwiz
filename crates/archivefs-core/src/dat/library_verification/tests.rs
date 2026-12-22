@@ -1107,6 +1107,41 @@ fn a_verified_game_in_an_archive_has_its_own_checksum_not_the_archives() {
     assert!(!e.content_sha1.contains_key(&3));
 }
 
+/// A state recorded during Play carries the SHA-256 of the ROM inside a zip;
+/// the projection gives that, never the zip's (#1240 review, 2026-12-22).
+#[test]
+fn a_verified_game_in_an_archive_has_its_own_sha256_when_the_catalogue_lists_it() {
+    let mut f = Fixture::new();
+    f.write_dat("Sinclair ZX Spectrum - Games - [TAP]");
+    let game = "d755ca91351a15339526436ef242c1c74cbf6ebce9aa63113474c6efd3e9072e";
+    let text = std::fs::read_to_string(&f.dat).unwrap().replace(
+        "size=\"23\" sha1=",
+        &format!("size=\"23\" sha256=\"{game}\" sha1="),
+    );
+    std::fs::write(&f.dat, text).unwrap();
+    f.add(
+        1,
+        "a.tap",
+        Some(b"matching synthetic tape"),
+        Some("ZX Spectrum"),
+    );
+    f.add(2, "b.zip", Some(b"placeholder"), Some("ZX Spectrum"));
+    f.zip("b.zip", "b.tap", b"matching synthetic tape");
+    f.run();
+    let e = f.evidence();
+    assert_eq!(
+        e.content_sha256.get(&1).map(String::as_str),
+        Some(game),
+        "{e:?}"
+    );
+    assert_eq!(
+        e.content_sha256.get(&2).map(String::as_str),
+        Some(game),
+        "{e:?}"
+    );
+    assert_ne!(e.exact_hashes[&2].sha256.as_deref(), Some(game));
+}
+
 #[test]
 fn current_hashes_cover_no_match_rows_but_never_mark_them_exact() {
     let f = Fixture::new();

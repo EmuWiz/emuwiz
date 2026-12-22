@@ -402,6 +402,7 @@ mod tests {
         mine.verified_content = Some(Box::new(super::super::super::library::VerifiedContent {
             names: Vec::new(),
             sha1: Some(SHA.into()),
+            sha256: None,
         }));
         drawn(&vault(restoration), &mine)
     }
