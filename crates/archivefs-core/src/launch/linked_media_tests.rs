@@ -492,3 +492,319 @@ fn a_lock_another_launch_really_holds_is_never_taken_and_is_reported_busy() {
     let error = stage_linked_media(&f.managed(), &media).err().unwrap();
     assert!(error.contains("already starting or running"), "{error}");
 }
+
+/// EmuWiz died while the emulator went on: nothing holds the lock any more,
+/// but the game is still running from its layout.
+#[test]
+fn a_layout_a_program_is_still_using_is_not_taken_after_emuwiz_died() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "StillRunning");
+    let link = f.link("library/psx/StillRunning.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    // The emulator was given the layout's launch file on its command line.
+    // This one looks at the machine's real processes.
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(PathBuf::from("/proc")));
+    let mut emulator = std::process::Command::new("sh")
+        .args(["-c", "sleep 2; :"])
+        .arg(&staged.launch_path)
+        .spawn()
+        .unwrap();
+    // EmuWiz is gone: its lock with it, the layout not retired.
+    drop(staged);
+    let report = retire_idle_linked_layouts(&f.managed());
+    assert!(dir.exists(), "{report:?}");
+    assert_eq!(report.busy, vec![dir.clone()], "{report:?}");
+    assert!(report.removed.is_empty(), "{report:?}");
+    let _ = emulator.kill();
+    let _ = emulator.wait();
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+}
+
+/// A made-up process folder: `processes` as (pid, command line, working
+/// folder or None, start time in seconds since the epoch).
+fn fake_proc(root: &Path, euid: u32, boot: u64, processes: &[(u32, &[u8], Option<&Path>, u64)]) {
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("stat"), format!("cpu 1 2 3\nbtime {boot}\n")).unwrap();
+    // SAFETY: a plain system call with a constant argument.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap();
+    for (pid, command, cwd, started) in processes {
+        let base = root.join(pid.to_string());
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("fd")).unwrap();
+        fs::write(
+            base.join("status"),
+            format!("Name:\tx\nUid:\t{euid}\t{euid}\t{euid}\t{euid}\n"),
+        )
+        .unwrap();
+        // "pid (a b) S" then the fields up to 21, then field 22: the start
+        // time in ticks since boot.
+        let mut fields: Vec<String> = vec!["S".into()];
+        fields.extend((4..=21).map(|n| n.to_string()));
+        fields.push((started * ticks).to_string());
+        fs::write(
+            base.join("stat"),
+            format!("{pid} (a b) {}\n", fields.join(" ")),
+        )
+        .unwrap();
+        fs::write(base.join("cmdline"), command).unwrap();
+        if let Some(cwd) = cwd {
+            symlink(cwd, base.join("cwd")).unwrap();
+        }
+    }
+}
+
+/// What the process scan cannot determine counts as "in use", never as free;
+/// a program that started before the layout was changed does not count for
+/// the doubtful cases; one using the layout always does.
+#[test]
+fn what_the_process_scan_cannot_determine_counts_as_in_use() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let f = Fixture::new();
+    let dir = f.p("managed/0123456789abcdef");
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let boot = 1_000_000_u64;
+    // The layout was last changed 500 s after boot; "started" below is
+    // seconds after boot.
+    let changed = Some(UNIX_EPOCH + Duration::from_secs(boot + 500));
+    let probe = LayoutProbe {
+        names: vec![dir.clone()],
+        created: changed,
+    };
+    let scan =
+        |proc_root: &Path| layouts_in_use_in(proc_root, std::slice::from_ref(&probe), 1, euid)[0];
+    let root = Path::new("/");
+
+    // No process folder at all: unknown.
+    assert!(scan(&f.p("no-such-proc")));
+
+    // An ordinary readable program that does not touch the layout: free.
+    let proc_root = f.p("proc");
+    fake_proc(
+        &proc_root,
+        euid,
+        boot,
+        &[(200, b"sleep\x00100\x00", Some(root), 10)],
+    );
+    assert!(!scan(&proc_root));
+
+    // A program whose command line cannot be read, started AFTER the layout
+    // was changed: unknown, so in use.
+    fake_proc(&proc_root, euid, boot, &[(201, b"x", Some(root), 900)]);
+    let unreadable = proc_root.join("201");
+    fs::remove_file(unreadable.join("cmdline")).unwrap();
+    fs::create_dir(unreadable.join("cmdline")).unwrap();
+    assert!(scan(&proc_root));
+    // The same program started BEFORE the change cannot have been launched
+    // with the layout: not counted.
+    fake_proc(&proc_root, euid, boot, &[(201, b"x", Some(root), 100)]);
+    fs::remove_file(unreadable.join("cmdline")).unwrap();
+    fs::create_dir(unreadable.join("cmdline")).unwrap();
+    assert!(!scan(&proc_root));
+    // Its start time cannot be told: doubtful, in use.
+    fs::remove_file(unreadable.join("stat")).unwrap();
+    assert!(scan(&proc_root));
+    fs::remove_dir_all(&unreadable).unwrap();
+
+    // A working folder that cannot be read (not a link), started after: in use.
+    fake_proc(&proc_root, euid, boot, &[(202, b"agent", None, 900)]);
+    fs::write(proc_root.join("202/cwd"), b"x").unwrap();
+    assert!(scan(&proc_root));
+    fs::remove_dir_all(proc_root.join("202")).unwrap();
+    assert!(!scan(&proc_root));
+
+    // A Flatpak sandbox started after the change is kept while it runs; one
+    // that started before it is not.
+    let sandbox = |started: u64| {
+        fake_proc(
+            &proc_root,
+            euid,
+            boot,
+            &[(203, b"bwrap\x00--args\x003\x00", Some(root), started)],
+        );
+        // A real Flatpak's command line does not say so; its root does.
+        fs::create_dir_all(proc_root.join("203/root")).unwrap();
+        fs::write(proc_root.join("203/root/.flatpak-info"), b"[Application]").unwrap();
+    };
+    sandbox(900);
+    assert!(scan(&proc_root));
+    sandbox(100);
+    assert!(!scan(&proc_root));
+    fs::remove_dir_all(proc_root.join("203")).unwrap();
+
+    // Using the layout always counts, even for a program that started long
+    // before the change; once it is gone the layout is free.
+    fake_proc(&proc_root, euid, boot, &[(204, b"emulator", Some(&dir), 5)]);
+    assert!(scan(&proc_root));
+    fs::remove_dir_all(proc_root.join("204")).unwrap();
+    let mut command = b"emulator\x00".to_vec();
+    command.extend_from_slice(dir.join("game.cue").as_os_str().as_bytes());
+    fake_proc(&proc_root, euid, boot, &[(205, &command, Some(root), 5)]);
+    assert!(scan(&proc_root));
+    fs::remove_dir_all(proc_root.join("205")).unwrap();
+    assert!(!scan(&proc_root));
+
+    // A program of another user is skipped: its status names another user.
+    fake_proc(
+        &proc_root,
+        euid.wrapping_add(1),
+        boot,
+        &[(206, b"x", None, 900)],
+    );
+    assert!(!scan(&proc_root));
+}
+
+/// The layout's creation time is the one in its own record: it is written at
+/// the first staging, kept by a later one, and never moves with the folder.
+#[test]
+fn a_layouts_creation_time_never_moves_so_a_running_emulator_is_never_ruled_out() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Created");
+    let link = f.link("library/psx/Created.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    let first = layout_created(&dir).expect("the record holds a creation time");
+    // A later change to the folder and to the record keeps the first time.
+    write_manifest(&dir, &media.link, &staged.entries).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(layout_created(&dir), Some(first));
+
+    // Made up: the layout was created at second 1_000_500; an emulator that
+    // cannot be looked into started at 1_000_900 (after it). The folder then
+    // changes (its change time is "now", far after the start): still in use.
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join(MANIFEST)).unwrap()).unwrap();
+    record["created"] = serde_json::json!(1_000_500_u64);
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let proc_root = f.p("proc-created");
+    fake_proc(&proc_root, euid, 1_000_000, &[(300, b"agent", None, 900)]);
+    fs::write(proc_root.join("300/cwd"), b"x").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(proc_root.clone()));
+    assert!(
+        layout_in_use(&dir),
+        "a program started after creation counts"
+    );
+    // The same program started before the creation does not count.
+    fake_proc(&proc_root, euid, 1_000_000, &[(300, b"agent", None, 100)]);
+    fs::write(proc_root.join("300/cwd"), b"x").unwrap();
+    assert!(!layout_in_use(&dir));
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+}
+
+/// EmuWiz died during a game and was restarted: the same game is started
+/// again, finds the folder, and that second start ends first. It must not
+/// take the layout from under the first, which is still running.
+#[test]
+fn a_second_launch_ending_does_not_take_the_layout_from_a_game_still_running() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Twice");
+    let link = f.link("library/psx/Twice.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let first = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = first.dir.clone();
+    let mut emulator = std::process::Command::new("sh")
+        .args(["-c", "sleep 5; :"])
+        .arg(&first.launch_path)
+        .spawn()
+        .unwrap();
+    // EmuWiz died with the first game: its lock is gone, the layout is not.
+    drop(first);
+    let second = stage_linked_media(&f.managed(), &media).unwrap();
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(PathBuf::from("/proc")));
+    let report = retire_linked_media(second);
+    let still_there = fs::read_dir(&dir).map(|folder| folder.count()).unwrap_or(0);
+    let _ = emulator.kill();
+    let _ = emulator.wait();
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+    assert_eq!(report.busy, vec![dir.clone()], "{report:?}");
+    assert!(
+        still_there > 0,
+        "the running game's layout was taken: {report:?}"
+    );
+}
+
+/// A creation time in the future is unknown, and a record that never had one
+/// stays without when it is written again.
+#[test]
+fn a_future_creation_time_is_unknown_and_an_old_record_stays_without_one() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Future");
+    let link = f.link("library/psx/Future.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join(MANIFEST)).unwrap()).unwrap();
+    record["created"] = serde_json::json!(u32::MAX as u64 * 4);
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(
+        layout_creation(&dir).is_none(),
+        "a time in the future counts as unknown"
+    );
+    // A record from before the creation time existed: written again, it stays empty.
+    record.as_object_mut().unwrap().remove("created");
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+    write_manifest(&dir, &media.link, &staged.entries).unwrap();
+    assert_eq!(layout_created(&dir), None);
+}
+
+/// Two games really running: the clean-up waits once for both, not once each.
+#[test]
+fn the_cleanup_waits_once_however_many_games_are_running() {
+    let f = Fixture::new();
+    let mut held = Vec::new();
+    for title in ["RunningA", "RunningB", "RunningC", "RunningD"] {
+        let cue = f.psx_disc("store", title);
+        let link = f.link(&format!("library/psx/{title}.cue"), &cue);
+        let media = resolve_linked_media(&link).unwrap().unwrap();
+        held.push(stage_linked_media(&f.managed(), &media).unwrap());
+    }
+    let started = std::time::Instant::now();
+    let report = retire_idle_linked_layouts(&f.managed());
+    let took = started.elapsed();
+    assert_eq!(report.busy.len(), 4, "{report:?}");
+    assert!(
+        took < LOCK_PATIENCE * 2,
+        "four running games cost {took:?}; one shared wait is {LOCK_PATIENCE:?}"
+    );
+}
+
+#[test]
+fn a_launch_that_stopped_partway_does_not_block_the_game_for_good() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Partway");
+    let link = f.link("library/psx/Partway.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    assert!(media.members.len() >= 2, "the fixture has several tracks");
+    let dir = f.managed().join(layout_key(&link));
+    fs::create_dir_all(&dir).unwrap();
+    // Something else sits where the last member must go: staging makes the
+    // earlier links, then refuses, before it could write its final record.
+    let last = &media.members.last().unwrap().name;
+    fs::write(dir.join(last), b"not ours").unwrap();
+    let refusal = stage_linked_media(&f.managed(), &media).unwrap_err();
+    assert!(refusal.contains("did not put there"), "{refusal}");
+    let first = &media.members[0].name;
+    assert!(
+        fs::symlink_metadata(dir.join(first))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the earlier link was made before the refusal"
+    );
+    // The person (or another program) removes what was in the way: the game
+    // starts again, and the links from the stopped launch are its own.
+    fs::remove_file(dir.join(last)).unwrap();
+    let staged = stage_linked_media(&f.managed(), &media)
+        .unwrap_or_else(|error| panic!("blocked for good: {error}"));
+    retire_linked_media(staged);
+    assert!(!dir.join(first).exists());
+    // The real file is untouched.
+    assert!(f.p("store/Partway (Track 1).bin").is_file());
+}

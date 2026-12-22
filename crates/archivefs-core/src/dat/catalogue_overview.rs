@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use super::catalogue_recognition::CatalogueRecognition;
 use super::model::DatEcosystem;
 use super::sources::recognition::{CatalogueUse, RecognitionState, recognition_rows};
-use super::sources::{DatHealthState, DatSourceEntry, DatSourceRegistry};
+use super::sources::{DatHealthState, DatSourceEntry, DatSourceKind, DatSourceRegistry};
 use super::tosec_release_pack::PersistedTosecPack;
 
 /// The catalogues of one provider in the list, whichever way they came in.
@@ -105,6 +105,9 @@ pub struct CatalogueOverview {
     /// Of those switched on: read and checked, or still to be.
     pub checked: usize,
     pub to_check: usize,
+    /// Of those switched on: new, and never looked at yet. Until then they
+    /// check no game.
+    pub new: usize,
     /// Of those switched on: a system is set, or none is.
     pub with_system: usize,
     pub without_system: usize,
@@ -229,6 +232,12 @@ pub fn catalogue_overview(
             overview.in_use += 1;
             overview.systems.extend(system.clone());
         }
+        if state == DatHealthState::NotChecked
+            && entry.kind == DatSourceKind::File
+            && !is_gone(&entry.path)
+        {
+            overview.new += 1;
+        }
         let problem = if gone {
             Some(ProblemKind::Missing)
         } else if matches!(state, DatHealthState::Invalid | DatHealthState::Unreadable) {
@@ -351,7 +360,6 @@ fn date_in_name(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dat::sources::DatSourceKind;
     use crate::dat::tosec_release_pack::inventory_release_pack;
 
     fn entry(id: &str, path: &Path, enabled: bool, platform: Option<&str>) -> DatSourceEntry {
