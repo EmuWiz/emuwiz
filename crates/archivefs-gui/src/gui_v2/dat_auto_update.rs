@@ -38,6 +38,9 @@ pub(super) struct State {
     steps: Vec<Step>,
     /// News of the step under way; it is over when its worker lets go.
     step: Option<Receiver<StepNews>>,
+    /// The steps so far changed the list; the library is read again once, when
+    /// they are done.
+    list_changed: bool,
     /// A test's own files; otherwise the person's.
     files: Option<Files>,
 }
@@ -613,7 +616,8 @@ impl super::App {
     }
 
     /// Takes the automatic catalogue run's answer and has a worker put its lists
-    /// in the catalogue list. True when the list has another catalogue now.
+    /// in the catalogue list. True, once at the end, when the library is to be
+    /// read again for it.
     fn poll_auto_catalogues(&mut self, context: &eframe::egui::Context) -> bool {
         let state = &mut self.dat_auto_update;
         if let Some(receiver) = &state.catalogues {
@@ -637,11 +641,10 @@ impl super::App {
                 }
             }
         }
-        let mut changed = false;
         while let Some(news) = self.dat_auto_update.step.as_ref().map(|r| r.try_recv()) {
             match news {
                 Ok(news) => {
-                    changed |= news.change.is_some();
+                    self.dat_auto_update.list_changed |= news.change.is_some();
                     if let (Some(change), Some(page)) = (news.change, self.catalogue_page()) {
                         page.hand_over_change(change);
                     }
@@ -652,7 +655,7 @@ impl super::App {
                         self.note_catalogue(title, text);
                     }
                 }
-                Err(TryRecvError::Empty) => return changed,
+                Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => self.dat_auto_update.step = None,
             }
         }
@@ -668,7 +671,19 @@ impl super::App {
             let why = "your catalogue list could not be changed";
             self.catalogue_entered(id, Err(why.into()));
         }
-        changed
+        if self.dat_auto_update.step.is_some()
+            || !std::mem::take(&mut self.dat_auto_update.list_changed)
+        {
+            return false;
+        }
+        match self.catalogue_page() {
+            // An open page asks for it itself.
+            Some(page) => {
+                page.list_changes_over();
+                false
+            }
+            None => true,
+        }
     }
 
     fn catalogue_page(&mut self) -> Option<&mut crate::dat_sources_page::DatSourcesPageState> {

@@ -8,11 +8,27 @@ impl DatSourcesPageState {
     /// A worker saved this change to the catalogue list. Taken up now, or once
     /// the page's own work is done; when it does not follow from the list this
     /// page knows, the file is read again as after any background check.
+    /// Identification looks again once, after [`Self::list_changes_over`].
     pub(crate) fn hand_over_change(&mut self, change: ListChange) {
+        self.more_list_changes = true;
         self.list_changes.push(change);
         self.take_up_list_changes();
         if !self.list_changes.is_empty() {
             crate::dat_catalogue_picker::note_check_finished(&self.config_path);
+        }
+    }
+
+    /// The worker is done: whatever number of lists it changed, the library is
+    /// read again once.
+    pub(crate) fn list_changes_over(&mut self) {
+        self.more_list_changes = false;
+        self.signal_list_changes();
+    }
+
+    fn signal_list_changes(&mut self) {
+        if self.list_changed && !self.more_list_changes && self.list_changes.is_empty() {
+            self.list_changed = false;
+            self.identity_enrichment_generation += 1;
         }
     }
 
@@ -39,7 +55,8 @@ impl DatSourcesPageState {
             let mut saved = before.clone();
             saved.take_up(&change);
             self.draft.take_up(&change);
-            self.take_saved(saved);
+            self.saved = saved;
+            self.list_changed = true;
             self.saved_revision = Some(change.after);
             self.remember_way_back(&before);
             for id in change.taken_out.iter().flat_map(|out| &out.ids) {
@@ -54,6 +71,7 @@ impl DatSourcesPageState {
         let known = self.saved_revision.clone();
         self.list_changes
             .retain(|change| known.as_ref() != Some(&change.after));
+        self.signal_list_changes();
         changed
     }
 }

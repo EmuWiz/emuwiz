@@ -3758,6 +3758,10 @@ pub(crate) struct DatSourcesPageState {
     seen_check_generation: u64,
     /// Changes workers made to the saved list, not taken up yet.
     list_changes: Vec<archivefs_core::dat::sources::ListChange>,
+    /// The worker that makes them is not done.
+    more_list_changes: bool,
+    /// Some were taken up, and identification has not been told.
+    list_changed: bool,
     /// The exact file `saved` was read from or written as. Every save is
     /// refused unless the file still holds it, so an edit made elsewhere is
     /// never silently overwritten. `None` when the file could not be read.
@@ -4166,6 +4170,8 @@ impl DatSourcesPageState {
             put_back: Vec::new(),
             seen_check_generation: 0,
             list_changes: Vec::new(),
+            more_list_changes: false,
+            list_changed: false,
             audit: None,
             audit_error: None,
             remote_offer: None,
@@ -4828,6 +4834,7 @@ impl DatSourcesPageState {
         changed |= self.recovery_cleanup.take_finished();
         if let Some(change) = self.auto_card.poll() {
             self.hand_over_change(change);
+            self.list_changes_over();
             changed = true;
         }
         changed |= self.take_up_background_check();

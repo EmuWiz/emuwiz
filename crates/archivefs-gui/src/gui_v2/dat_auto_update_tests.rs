@@ -283,7 +283,10 @@ fn a_list_waits_for_unsaved_changes_on_the_page_and_does_not_save_them() {
     );
     assert!(!files.list.exists(), "neither change was saved");
     on_page(&mut app, DatSourcesPageAction::Save);
-    assert!(settle(&mut app, &context), "identification looks again");
+    let told = page(&mut app).identity_enrichment_generation();
+    settle(&mut app, &context);
+    let now = page(&mut app).identity_enrichment_generation();
+    assert_eq!(now, told + 1, "identification looks again");
     assert!(in_the_saved_list(&files, &added));
     let mut mine = added.clone();
     mine.dat_path = own;
@@ -360,6 +363,63 @@ fn undo_works_for_a_list_the_open_page_has_not_heard_of() {
     page(&mut app).apply(DatSourcesPageAction::Save);
     assert!(in_the_saved_list(&files, &mine));
     assert!(!in_the_saved_list(&files, &added));
+}
+
+/// However many lists a run adds, the library is read again once: a large one
+/// takes long. With the page open the page asks for it, otherwise the run.
+#[test]
+fn many_added_lists_ask_for_one_library_reload() {
+    for open in [true, false] {
+        let context = eframe::egui::Context::default();
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, files, added, _) = with_open_page(&context, directory.path());
+        if !open {
+            app.native_workflows = None;
+        }
+        let mut lists = vec![added.clone()];
+        for number in 2..5 {
+            let mut other = added.clone();
+            other.list_key = format!("{} {number}", added.list_key);
+            let folder = directory.path().join(format!("store{number}/objects"));
+            std::fs::create_dir_all(&folder).unwrap();
+            other.dat_path = folder.join(added.dat_path.file_name().unwrap());
+            std::fs::copy(&added.dat_path, &other.dat_path).unwrap();
+            lists.push(other);
+        }
+        AutoState::update(&files.journal, |state| state.added = lists.clone()).unwrap();
+        let told = open.then(|| page(&mut app).identity_enrichment_generation());
+        let (sender, receiver) = mpsc::channel();
+        let report = auto_catalogues::RunReport {
+            unlisted: auto_catalogues::Unlisted {
+                lost: lists.split_off(2),
+                ..Default::default()
+            },
+            added: lists.clone(),
+            ..Default::default()
+        };
+        let lost = report.unlisted.lost.clone();
+        sender.send(Ok(report)).unwrap();
+        app.dat_auto_update.catalogues = Some(receiver);
+        let start = std::time::Instant::now();
+        let mut reloads = 0;
+        loop {
+            reloads += u64::from(app.poll_dat_auto_update(&context));
+            let state = &app.dat_auto_update;
+            if state.step.is_none() && state.steps.is_empty() {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for list in lists.iter().chain(&lost) {
+            assert!(in_the_saved_list(&files, list), "{}", list.list_key);
+        }
+        if let Some(told) = told {
+            assert_eq!(reloads, 0, "the page asks");
+            reloads = page(&mut app).identity_enrichment_generation() - told;
+        }
+        assert_eq!(reloads, 1, "page open: {open}");
+    }
 }
 
 /// An edit made on the page while the worker adds a list: both are kept.
