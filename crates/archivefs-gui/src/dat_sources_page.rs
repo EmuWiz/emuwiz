@@ -4626,6 +4626,15 @@ impl DatSourcesPageState {
     }
 
     pub(crate) fn poll(&mut self) -> bool {
+        let working = self.is_busy();
+        let changed = self.poll_work();
+        if working && !self.is_busy() {
+            self.read_downloads_again();
+        }
+        changed
+    }
+
+    fn poll_work(&mut self) -> bool {
         let mut changed = self.poll_apply();
         changed |= self.recovery_cleanup.take_finished();
         changed |= self.take_up_background_check();
@@ -4969,6 +4978,7 @@ impl DatSourcesPageState {
     pub(crate) fn apply(&mut self, action: DatSourcesPageAction) {
         let revision = self.saved_revision.clone();
         self.apply_action(action);
+        self.read_downloads_again();
         // The list on this page is about to be the one with the new pack: an
         // edit made meanwhile would be lost without a word.
         if self.takes_pack_into_use() && self.saved_revision == revision && self.is_dirty() {

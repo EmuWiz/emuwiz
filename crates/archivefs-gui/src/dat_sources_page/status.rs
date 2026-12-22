@@ -12,6 +12,8 @@ use archivefs_core::dat::workflow_status::{
     Downloads, ReadyPack, StatusFacts, Step, Work, WorkKind, WorkflowStatus,
 };
 use archivefs_core::source_availability::{Bounded, StorageWatch};
+use std::cell::RefCell;
+use std::time::Duration;
 
 use crate::workflow_status_view::Identification;
 
@@ -33,7 +35,19 @@ pub(super) struct Counter {
     pub(super) pack_just_used: bool,
     /// Looks whether the files of entries that come back are the same.
     pub(super) putting_back: Option<put_back::Looking>,
+    /// Read from small files, so kept between frames.
+    downloads: RefCell<Option<KeptDownloads>>,
 }
+
+/// Which sources it was read for, and when.
+struct KeptDownloads {
+    of: ManagedDatSources,
+    at: Instant,
+    downloads: Downloads,
+}
+
+/// Something else may write these files too, so they are read again calmly.
+const DOWNLOADS_KEPT: Duration = Duration::from_secs(60);
 
 impl Counter {
     pub(super) fn putting_back(&self) -> bool {
@@ -124,7 +138,29 @@ impl DatSourcesPageState {
         false
     }
 
+    /// Work that ends, or an action, may have changed what is installed.
+    pub(super) fn read_downloads_again(&mut self) {
+        self.status_counts.downloads.take();
+    }
+
     fn downloads(&self) -> Downloads {
+        let mut kept = self.status_counts.downloads.borrow_mut();
+        if let Some(kept) = &*kept
+            && kept.of == self.managed_sources
+            && kept.at.elapsed() < DOWNLOADS_KEPT
+        {
+            return kept.downloads.clone();
+        }
+        let downloads = self.read_downloads();
+        *kept = Some(KeptDownloads {
+            of: self.managed_sources.clone(),
+            at: Instant::now(),
+            downloads: downloads.clone(),
+        });
+        downloads
+    }
+
+    fn read_downloads(&self) -> Downloads {
         let rows = [
             self.managed_rows_view(),
             self.redump_bios_rows_view(),

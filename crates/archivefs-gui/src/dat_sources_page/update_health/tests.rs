@@ -405,3 +405,23 @@ fn tosec_release_metadata_only_describes_owned_materialized_members() {
     entry.ownership = archivefs_core::dat::sources::DatSourceOwnership::UserLocal;
     assert_eq!(page.cached_pack_metadata(&entry).0, None);
 }
+
+#[test]
+fn the_status_keeps_what_it_read_until_work_ends() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.add_managed_mame_software_list("gamecom".into());
+    let installed = |page: &DatSourcesPageState| {
+        let status = page.workflow_status(Default::default());
+        status.downloads.installed
+    };
+    assert_eq!(installed(&page), 0);
+    install(&page.managed_root, &descriptor("gamecom"));
+    assert_eq!(installed(&page), 0, "read again although nothing ended");
+
+    // A check that ends without an answer.
+    page.update_health.job = Some(std::sync::mpsc::channel().1);
+    page.poll();
+    assert!(!page.is_busy());
+    assert_eq!(installed(&page), 1);
+}
