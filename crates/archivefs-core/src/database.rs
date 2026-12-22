@@ -92,6 +92,7 @@ mod skip_counts;
 #[cfg(test)]
 #[path = "database/skip_counts_tests.rs"]
 mod skip_counts_tests;
+pub mod system_choices;
 pub use collections::{
     CollectionItemKey, CollectionReanchor, GameCollection, GameCollectionItem, GameCollectionKind,
     JournalledMoves, MAX_COLLECTION_NAME_CHARS, validate_collection_name,

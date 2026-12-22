@@ -1,6 +1,14 @@
 use super::*;
 use crate::database::Database;
 
+fn d64() -> &'static str {
+    systems_using("d64")[0]
+}
+
+fn adf() -> &'static str {
+    systems_using("adf")[0]
+}
+
 struct Lib {
     _temp: tempfile::TempDir,
     root: PathBuf,
@@ -104,18 +112,115 @@ fn a_folder_the_person_already_confirmed_is_not_asked_about_again() {
     let mut lib = Lib::new();
     lib.game("Disks/a.d64", None);
     let folder = lib.root.join("Disks");
-    folders::confirm(&mut lib.db, &lib.store, &[(folder, "c64".into())]).unwrap();
+    folders::confirm(&mut lib.db, &lib.store, &[(folder, d64().into())]).unwrap();
     assert!(lib.read().folders.is_empty());
 }
 
 #[test]
-fn a_long_list_is_capped_and_the_rest_counted() {
+fn every_folder_is_listed_however_many_there_are() {
     let mut lib = Lib::new();
-    for n in 0..(MAX_FOLDERS + 5) {
+    for n in 0..65 {
         lib.game(&format!("F{n:03}/g.d64"), None);
     }
     let found = lib.read();
-    assert_eq!(found.folders.len(), MAX_FOLDERS);
-    assert_eq!(found.more_folders, 5);
-    assert_eq!(found.total_games, MAX_FOLDERS + 5);
+    assert_eq!(found.folders.len(), 65);
+    assert_eq!(found.total_games, 65);
+}
+
+fn id_of(lib: &Lib, relative: &str) -> i64 {
+    lib.db
+        .find_archive_id_by_absolute_path(&lib.root.join(relative))
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn what_the_row_says_is_what_confirming_changes_including_subfolders() {
+    let mut lib = Lib::new();
+    lib.game("Disks/a.d64", None);
+    lib.game("Disks/b.d64", None);
+    lib.game("Disks/More/c.d64", None);
+    lib.game("Disks/More/d.d64", Some((d64(), GUESS_SOURCE)));
+    lib.game("Disks/More/e.d64", Some((d64(), "catalogue")));
+    let folder = lib.root.join("Disks");
+    let effect = confirm_effect(&lib.db, &lib.store, &folder, d64()).unwrap();
+    assert_eq!(effect.here, 2);
+    assert_eq!(effect.in_subfolders, 2);
+    assert_eq!(effect.guessed, 1);
+    assert_eq!(effect.kept, 1);
+    folders::confirm(&mut lib.db, &lib.store, &[(folder, d64().into())]).unwrap();
+    let changed = lib
+        .db
+        .all_folder_games()
+        .unwrap()
+        .iter()
+        .filter(|game| {
+            game.current
+                .as_ref()
+                .is_some_and(|(_, source)| source == crate::database::CONFIRMED_FOLDER_SOURCE)
+        })
+        .count();
+    assert_eq!(changed, effect.changed(), "shown = changed");
+}
+
+#[test]
+fn a_game_identified_since_the_list_was_drawn_is_left_alone_and_counted() {
+    let mut lib = Lib::new();
+    lib.game("Disks/a.d64", None);
+    lib.game("Disks/b.d64", None);
+    let a = id_of(&lib, "Disks/a.d64");
+    lib.db.assign_platform(a, Some("nes"), "catalogue").unwrap();
+    let paths = vec![lib.root.join("Disks/a.d64"), lib.root.join("Disks/b.d64")];
+    let done = choose_system(&mut lib.db, &paths, d64()).unwrap();
+    assert_eq!((done.set, done.skipped), (1, 1));
+    let rows = lib.db.manual_choice_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].path.ends_with("b.d64"));
+}
+
+#[test]
+fn two_choices_are_listed_apart_and_each_is_undone_alone_after_a_reload() {
+    let mut lib = Lib::new();
+    for name in ["a.d64", "b.d64", "c.adf", "d.adf", "own.d64"] {
+        lib.game(&format!("Disks/{name}"), None);
+    }
+    // One game set by hand first, in its own moment.
+    let own = id_of(&lib, "Disks/own.d64");
+    lib.db
+        .set_manual_platform_for_archives(&[own], d64())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let path = |name: &str| lib.root.join("Disks").join(name);
+    choose_system(&mut lib.db, &[path("a.d64"), path("b.d64")], d64()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    choose_system(&mut lib.db, &[path("c.adf"), path("d.adf")], adf()).unwrap();
+
+    // A reload: a fresh connection to the same file.
+    let db_path = lib.store.with_file_name("lib.sqlite3");
+    let mut db = Database::open_or_create(&db_path).unwrap();
+    let batches = choice_batches(&db).unwrap();
+    assert_eq!(batches.len(), 3, "the hand choice and two batches");
+    let amiga = batches
+        .iter()
+        .find(|batch| batch.platform == adf())
+        .unwrap();
+    assert_eq!(amiga.archive_ids.len(), 2);
+    assert_eq!(
+        undo_choice(&mut db, &amiga.archive_ids, &amiga.assigned_at).unwrap(),
+        2
+    );
+
+    let db = Database::open_or_create(&db_path).unwrap();
+    let left = choice_batches(&db).unwrap();
+    assert_eq!(left.len(), 2, "the other batch and the hand choice stay");
+    assert!(left.iter().all(|batch| batch.platform == d64()));
+    let mut db = db;
+    let c64 = left
+        .iter()
+        .find(|batch| batch.archive_ids.len() == 2)
+        .unwrap();
+    undo_choice(&mut db, &c64.archive_ids, &c64.assigned_at).unwrap();
+    let rows = db.manual_choice_rows().unwrap();
+    assert_eq!(rows.len(), 1, "the game set by hand is never taken back");
+    assert!(rows[0].path.ends_with("own.d64"));
 }

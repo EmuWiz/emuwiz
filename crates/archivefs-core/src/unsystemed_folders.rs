@@ -6,9 +6,19 @@
 //! the path never got a row, while Home sent the person there. This reads the
 //! library once, read-only, and lists each such folder with what is in it and
 //! which systems could take it, so the page can ask "Which system is this?".
-//! Nothing is changed here: the person's choice is applied by
-//! [`crate::confirmed_folders::confirm`] (a whole folder) or by a per-game
-//! choice (one kind of file in a mixed folder).
+//! Nothing is changed by listing. The person's choice is applied either by
+//! [`crate::confirmed_folders::confirm`] (a whole folder, with its own Undo),
+//! or by [`choose_system`] (one kind of file in a mixed folder).
+//!
+//! [`choose_system`] writes the library only. It does not read or hash any
+//! game file, and does not also record the choice beside the library, because
+//! hashing every file of a batch (up to 512 MB each) can take hours on a cloud
+//! drive. What that costs: a choice made this way is not remembered by file
+//! content, so if the library is rebuilt from scratch the choice must be made
+//! again (a choice made for one game in its own panel is still remembered).
+//! Games chosen together share one `assigned_at`, which is how
+//! [`choice_batches`] lists them and [`undo_choice`] takes them back together,
+//! also after a restart.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,8 +28,6 @@ use crate::database::Database;
 
 /// The source of a system that was only guessed from a file or folder name.
 pub const GUESS_SOURCE: &str = "heuristic-path-detector";
-/// Folders listed at most; the rest are counted.
-pub const MAX_FOLDERS: usize = 60;
 
 /// One kind of file in a folder (`.d64`), or games inside archives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,8 +70,6 @@ impl UnsystemedFolder {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unsystemed {
     pub folders: Vec<UnsystemedFolder>,
-    /// Folders not listed (the list is capped).
-    pub more_folders: usize,
     /// Games with no system anywhere, including the unlisted folders.
     pub total_games: usize,
 }
@@ -115,8 +121,6 @@ pub fn unsystemed_folders(
     }
     let mut listed: Vec<(PathBuf, Vec<Entry>)> = by_folder.into_iter().collect();
     listed.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-    let more_folders = listed.len().saturating_sub(MAX_FOLDERS);
-    listed.truncate(MAX_FOLDERS);
     let mut out = Vec::new();
     for (folder, games) in listed {
         let mut kinds: BTreeMap<Option<String>, Kind> = BTreeMap::new();
@@ -172,9 +176,160 @@ pub fn unsystemed_folders(
     }
     Ok(Unsystemed {
         folders: out,
-        more_folders,
         total_games: total,
     })
+}
+
+/// What confirming one folder for one system would do, counted with the same
+/// decision confirming makes for each game (never a second rule).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfirmEffect {
+    /// Games directly in the folder that would get the system.
+    pub here: usize,
+    /// Games in folders below it that would get the system.
+    pub in_subfolders: usize,
+    /// Of those, games whose system was only a guess (or another folder's
+    /// confirmation) and would change.
+    pub guessed: usize,
+    /// Games that stay as they are: identified by content, a catalogue, or
+    /// your own choice.
+    pub kept: usize,
+    /// Files this system does not use, left out.
+    pub left_out: usize,
+}
+
+impl ConfirmEffect {
+    pub fn changed(&self) -> usize {
+        self.here + self.in_subfolders
+    }
+}
+
+/// Counts what confirming `folder` as `platform` would change. Read-only.
+pub fn confirm_effect(
+    database: &Database,
+    store: &Path,
+    folder: &Path,
+    platform: &str,
+) -> crate::Result<ConfirmEffect> {
+    let mut after = folders::load(store)?.rules;
+    if !after
+        .iter()
+        .any(|rule| rule.folder == folder && rule.platform == platform)
+    {
+        after.push(folders::Rule {
+            folder: folder.to_path_buf(),
+            platform: platform.to_string(),
+            binding: None,
+            confirmed_at_unix: 0,
+        });
+    }
+    let mut effect = ConfirmEffect::default();
+    for game in database
+        .all_folder_games()?
+        .iter()
+        .filter(|game| game.path != folder && game.path.starts_with(folder))
+    {
+        match folders::fate(game, &after, folder, platform) {
+            folders::Fate::Change { guess } => {
+                if game.path.parent() == Some(folder) {
+                    effect.here += 1;
+                } else {
+                    effect.in_subfolders += 1;
+                }
+                if guess {
+                    effect.guessed += 1;
+                }
+            }
+            folders::Fate::Kept => effect.kept += 1,
+            folders::Fate::LeftOut => effect.left_out += 1,
+            _ => {}
+        }
+    }
+    Ok(effect)
+}
+
+/// What a choice for some games did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Chosen {
+    pub set: usize,
+    /// Games left alone because, since the list was drawn, something
+    /// identified them or the person chose for them.
+    pub skipped: usize,
+}
+
+/// Sets `platform` as the person's own choice for `paths`, in one write that
+/// reads no game file. Each game is checked again here: one that has since
+/// been identified, or chosen for, is left as it is and counted.
+pub fn choose_system(
+    database: &mut Database,
+    paths: &[PathBuf],
+    platform: &str,
+) -> crate::Result<Chosen> {
+    let wanted: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+    let mut ids = Vec::new();
+    for game in database.all_folder_games()?.iter() {
+        if !wanted.contains(&game.path) {
+            continue;
+        }
+        let open = match &game.current {
+            None => true,
+            Some((_, source)) => source == GUESS_SOURCE,
+        };
+        if open
+            && crate::database::confirmed_folders::format_fits(game.direct, &game.path, platform)
+        {
+            ids.push(game.archive_id);
+        }
+    }
+    let skipped = paths.len().saturating_sub(ids.len());
+    let result = database.set_manual_platform_for_archives(&ids, platform)?;
+    Ok(Chosen {
+        set: result.changed + result.unchanged,
+        skipped,
+    })
+}
+
+/// Games chosen together: the same time, the same system, the same folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceBatch {
+    pub folder: PathBuf,
+    pub platform: String,
+    pub assigned_at: String,
+    pub archive_ids: Vec<i64>,
+}
+
+/// The person's own system choices, newest first, grouped by the moment they
+/// were made.
+pub fn choice_batches(database: &Database) -> crate::Result<Vec<ChoiceBatch>> {
+    let mut batches: Vec<ChoiceBatch> = Vec::new();
+    for row in database.manual_choice_rows()? {
+        let folder = row.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        match batches.iter_mut().rev().find(|batch| {
+            batch.assigned_at == row.assigned_at
+                && batch.platform == row.platform
+                && batch.folder == folder
+        }) {
+            Some(batch) => batch.archive_ids.push(row.archive_id),
+            None => batches.push(ChoiceBatch {
+                folder,
+                platform: row.platform,
+                assigned_at: row.assigned_at,
+                archive_ids: vec![row.archive_id],
+            }),
+        }
+    }
+    Ok(batches)
+}
+
+/// Takes back one batch. A game whose choice was changed since (by hand, or
+/// by a later batch) is not touched. Returns how many were taken back.
+pub fn undo_choice(
+    database: &mut Database,
+    archive_ids: &[i64],
+    assigned_at: &str,
+) -> crate::Result<usize> {
+    let still = database.archive_ids_still_chosen_at(archive_ids, assigned_at)?;
+    Ok(database.clear_manual_platform_for_archives(&still)?.changed)
 }
 
 #[cfg(test)]
