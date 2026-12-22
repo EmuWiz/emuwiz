@@ -40,7 +40,22 @@ use std::path::{Path, PathBuf};
 pub const CANNOT_CHANGE_HERE: &str = "EmuWiz can't change saves in this folder. It's on a network or special drive where EmuWiz can't make sure that nothing else is using the save. Copy the save to a drive in this computer first, or make the change in the emulator itself.";
 
 /// Said with the copy: the game does not see it by itself.
-pub const COPY_IS_SEPARATE: &str = "The emulator keeps using the original save until you point it to this copy. Changes made to the copy are not seen by the game until then.";
+pub const COPY_IS_SEPARATE: &str = "The game keeps using the original save. When you want to play with the copy, you put it in place yourself; EmuWiz never copies changes back to the original.";
+
+/// Said when the save cannot be copied to this computer (yet).
+pub const CANNOT_COPY_YET: &str = "EmuWiz can't make a working copy of this save yet: it copies single save files up to 64 MiB, and this save is a folder or a larger file. You can still make the change in the emulator itself.";
+
+/// The one sentence for a working copy: where it is, that the game still
+/// uses the original, and how the person puts it in place themselves.
+pub fn put_in_place(copy: &Path, original: &Path) -> String {
+    let folder = copy.parent().unwrap_or(copy);
+    format!(
+        "Your working copy is at {}, but the game still uses the original save at {}: to play with the copy, copy it over the original yourself while the game is not running (keep a copy of the original first), or set the emulator's save folder to {}.",
+        copy.display(),
+        original.display(),
+        folder.display()
+    )
+}
 
 /// The same sentence when a writer has refused.
 pub fn refused_here() -> String {
@@ -64,6 +79,9 @@ pub fn closure_unknown_words(save: &Path, otherwise: impl Into<String>) -> Strin
 pub struct UnwatchableSave {
     /// The filesystem the save is on, for Advanced details only.
     pub filesystem: String,
+    /// The save is one regular file EmuWiz can copy to this computer
+    /// ([`copy_save_to_this_computer`]); else [`CANNOT_COPY_YET`] is said.
+    pub copyable: bool,
 }
 
 impl UnwatchableSave {
@@ -171,6 +189,8 @@ pub fn unwatchable_given(
     (closure_unknown && snapshot_closure_supported(emulator) && card_storage_unprotectable(&target))
         .then(|| UnwatchableSave {
             filesystem: filesystem_name(&target).unwrap_or_else(|| "not known".to_string()),
+            copyable: fs::symlink_metadata(save_path)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_COPY_BYTES),
         })
 }
 
@@ -192,11 +212,11 @@ pub struct LocalCopy {
 }
 
 impl LocalCopy {
-    /// What to tell the person.
-    pub fn summary(&self) -> String {
+    /// What to tell the person, for the save at `original`.
+    pub fn summary(&self, original: &Path) -> String {
         format!(
-            "A checked copy of the save is at {}. {COPY_IS_SEPARATE}",
-            self.path.display()
+            "Copied and checked. {} EmuWiz never copies changes back to the original.",
+            put_in_place(&self.path, original)
         )
     }
 }
@@ -224,14 +244,9 @@ pub enum CopyStopped {
 impl std::fmt::Display for CopyStopped {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotASingleFile => write!(
-                formatter,
-                "No copy was made: this save is not a single file EmuWiz can copy here."
-            ),
-            Self::TooLarge { bytes } => write!(
-                formatter,
-                "No copy was made: the file is {bytes} bytes, larger than any save EmuWiz copies ({MAX_COPY_BYTES} bytes)."
-            ),
+            Self::NotASingleFile | Self::TooLarge { .. } => {
+                write!(formatter, "No copy was made. {CANNOT_COPY_YET}")
+            }
             Self::OriginalChanged => write!(
                 formatter,
                 "No copy was made: the original save changed while it was being copied. Something is using it now; try again once it has finished."
@@ -444,9 +459,8 @@ impl WorkingCopy {
     /// How the page and the Save Editor name it, original and copy apart.
     pub fn explanation(&self) -> String {
         format!(
-            "This is your working copy at {}. The game still uses the original save at {}. Changes made here stay in this copy: EmuWiz never copies them back to the original.",
-            self.copy.display(),
-            self.original.display()
+            "{} EmuWiz never copies changes back to the original.",
+            put_in_place(&self.copy, &self.original)
         )
     }
 }

@@ -888,6 +888,11 @@ pub(super) fn unwatchable_notice(
     use archivefs_core::save_storage_guard::COPY_IS_SEPARATE;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.label(egui::RichText::new(reason.sentence()).color(theme::warning(ui)));
+        if !reason.copyable {
+            ui.label(archivefs_core::save_storage_guard::CANNOT_COPY_YET);
+            ui.collapsing("Advanced details", |ui| ui.label(reason.advanced()));
+            return;
+        }
         let slot = egui::Id::new(("save_local_copy_pick", original));
         let copy = &app.saves_states.snapshots.local_copy;
         let running = copy.job.is_some();
@@ -919,7 +924,9 @@ pub(super) fn unwatchable_notice(
             }
             match &copy.result {
                 Some(Ok(done)) => {
-                    ui.label(egui::RichText::new(done.summary()).color(theme::success(ui)));
+                    ui.label(
+                        egui::RichText::new(done.summary(original)).color(theme::success(ui)),
+                    );
                 }
                 Some(Err(stopped)) => {
                     ui.label(egui::RichText::new(stopped.to_string()).color(theme::warning(ui)));
@@ -953,7 +960,7 @@ pub(super) fn local_copy_received(
         copy.job = None;
     }
     let message = match &result {
-        Ok(done) => done.summary(),
+        Ok(done) => done.summary(&original),
         Err(stopped) => stopped.to_string(),
     };
     let ok = result.is_ok();

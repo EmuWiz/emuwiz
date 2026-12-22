@@ -66,6 +66,7 @@ fn the_sentence_explains_and_never_says_close_the_emulator() {
     assert!(refused_here().starts_with("Nothing was changed. EmuWiz can't change saves"));
     let reason = UnwatchableSave {
         filesystem: "NFS".into(),
+        copyable: true,
     };
     assert_eq!(reason.sentence(), CANNOT_CHANGE_HERE);
     assert!(reason.advanced().starts_with("Filesystem: NFS."));
@@ -161,8 +162,11 @@ fn a_copy_is_checked_named_like_the_original_and_says_the_game_still_uses_the_or
     assert_eq!(fs::read(&copy.path).unwrap(), b"progress 42");
     assert_eq!(copy.bytes, 11);
     assert_eq!(copy.sha256, hex(&Sha256::digest(b"progress 42")));
-    assert!(copy.summary().contains(&copy.path.display().to_string()));
-    assert!(copy.summary().contains(COPY_IS_SEPARATE));
+    let said = copy.summary(&original);
+    assert!(said.contains(&copy.path.display().to_string()));
+    assert!(said.contains(&original.display().to_string()));
+    assert!(said.contains("copy it over the original yourself"));
+    assert!(said.contains("never copies changes back"));
     // The original was only read.
     let after = fs::metadata(&original).unwrap();
     assert_eq!(fs::read(&original).unwrap(), b"progress 42");
@@ -313,7 +317,9 @@ fn working_copies_are_remembered_per_original_and_only_while_the_copy_exists() {
     let said = first.explanation();
     assert!(said.contains(&copy_a.display().to_string()));
     assert!(said.contains("/net/saves/Game.srm"));
-    assert!(said.contains("never copies them back"));
+    assert!(said.contains("the game still uses the original save"));
+    assert!(said.contains("copy it over the original yourself while the game is not running"));
+    assert!(said.contains("never copies changes back"));
     // A copy the person deleted is no longer offered.
     fs::remove_file(&copy_a).unwrap();
     assert!(working_copies_of(&root, original).is_empty());
@@ -321,4 +327,23 @@ fn working_copies_are_remembered_per_original_and_only_while_the_copy_exists() {
     // A record file that is not EmuWiz's JSON is skipped, never fatal.
     fs::write(root.join("junk.json"), b"not json").unwrap();
     assert_eq!(working_copies(&root).len(), 1);
+}
+
+#[test]
+fn only_a_copyable_save_is_offered_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = original_in(dir.path(), "Game.srm", b"x");
+    let folder = dir.path().join("SAVEDATA");
+    fs::create_dir(&folder).unwrap();
+    // Reported only on an untrusted drive; there, a folder is not copyable.
+    for (path, copyable) in [(&file, true), (&folder, false)] {
+        if let Some(reason) = unwatchable_given(StateEmulator::RetroArch, path, true) {
+            assert_eq!(reason.copyable, copyable, "{path:?}");
+        }
+    }
+    assert!(
+        CopyStopped::NotASingleFile
+            .to_string()
+            .contains(CANNOT_COPY_YET)
+    );
 }

@@ -921,6 +921,7 @@ fn a_save_on_a_drive_emuwiz_cannot_watch_explains_before_any_preview_and_offers_
         .unwrap()
         .unwatchable = Some(archivefs_core::save_storage_guard::UnwatchableSave {
         filesystem: "NFS".into(),
+        copyable: true,
     });
     let strings = shown(&context, &mut app);
     for expected in [
@@ -960,7 +961,8 @@ fn a_finished_local_copy_is_shown_with_where_it_is_and_that_the_game_uses_the_or
         save_snapshots::local_copy_received(&mut app, 7, world.save.clone(), Ok(copy.clone()));
     assert!(ok);
     assert!(message.contains(&copy.path.display().to_string()));
-    assert!(message.contains(archivefs_core::save_storage_guard::COPY_IS_SEPARATE));
+    assert!(message.contains("but the game still uses the original save at"));
+    assert!(message.contains("copy it over the original yourself"));
     assert!(app.saves_states.snapshots.local_copy.job.is_none());
     let (message, ok) = save_snapshots::local_copy_received(
         &mut app,
@@ -1004,8 +1006,8 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
     let strings = shown(&context, &mut app);
     for expected in [
         "Working copy on this computer",
-        "The game still uses the original save at",
-        "never copies them back",
+        "but the game still uses the original save at",
+        "copy it over the original yourself",
         "Restore into the working copy",
         "Open the copy in Save Editor",
     ] {
@@ -1087,4 +1089,35 @@ fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touche
         &CLOSED,
     );
     assert!(matches!(outcome, Outcome::Prepared(Err(_))));
+}
+
+#[test]
+fn a_save_emuwiz_cannot_copy_yet_says_so_instead_of_offering_nothing() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    app.saves_states
+        .snapshots
+        .report
+        .as_mut()
+        .unwrap()
+        .records
+        .get_mut(&world.save)
+        .unwrap()
+        .unwatchable = Some(archivefs_core::save_storage_guard::UnwatchableSave {
+        filesystem: "NFS".into(),
+        copyable: false,
+    });
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(
+            &strings,
+            "EmuWiz can't make a working copy of this save yet"
+        ),
+        "{strings:?}"
+    );
+    assert!(
+        !has(&strings, "Copy this save to this computer"),
+        "{strings:?}"
+    );
 }
