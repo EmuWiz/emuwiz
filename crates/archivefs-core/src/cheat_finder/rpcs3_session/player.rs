@@ -116,11 +116,28 @@ fn update_installed(config: &Path, title_id: &str, content: &Path) -> bool {
         && std::fs::symlink_metadata(installed.join("PARAM.SFO")).is_ok_and(|m| m.is_file())
 }
 
+/// EmuWiz's own folder of kept shader copies.
+fn shader_store() -> Option<PathBuf> {
+    crate::app_dirs::data_path("rpcs3-shaders").ok()
+}
+
+/// Whether EmuWiz has kept shaders for this game: without them the first
+/// start with a window takes several minutes.
+pub fn has_kept_shaders(title_id: &str) -> bool {
+    shader_store().is_some_and(|s| s.join(title_id).is_dir())
+}
+
+/// Said before a first start with a window.
+pub const FIRST_START_NOTE: &str = "The first start with a window can take several minutes while RPCS3 prepares the game's graphics. EmuWiz keeps its own copy of that work, so later starts are much quicker.";
+
 /// What a look at the player's RPCS3 found for one game (read only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
     /// An update of this game is installed; a session runs without it.
     pub update_installed: bool,
+    /// EmuWiz keeps no shaders for this game yet: a first start with a
+    /// window takes several minutes.
+    pub first_window_start: bool,
     pub title_id: String,
     /// The player has saves of this game that a session can start from.
     pub has_saves: bool,
@@ -240,6 +257,7 @@ pub fn look(content: &Path) -> Result<Look, String> {
             .any(|e| e.file_name().to_string_lossy().starts_with(&title_id))
     });
     Ok(Look {
+        first_window_start: !has_kept_shaders(&title_id),
         update_installed: update_installed(&config, &title_id, &program),
         title_id,
         has_saves,
@@ -327,6 +345,8 @@ pub fn start_for_player(
         &title_id,
         output,
     );
+    let mut emulator = emulator;
+    emulator.shader_store = shader_store();
     let has_saves = emulator.save_choices().contains(&SaveChoice::PlayersCopies);
     let waits = Waits {
         connect: START_WAIT,

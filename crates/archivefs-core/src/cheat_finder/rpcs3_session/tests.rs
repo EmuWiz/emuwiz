@@ -182,3 +182,12 @@ fn the_home_folder_and_what_holds_it_are_never_shared() {
 fn a_missing_program_is_refused() {
     assert!(game_share(Path::new("/nonexistent/PS3_GAME/USRDIR/EBOOT.BIN")).is_err());
 }
+
+#[test]
+fn the_welcome_window_is_switched_off_in_the_sessions_own_profile_only() {
+    let d = tree("gui");
+    write_gui_settings(&d).unwrap();
+    let ini = std::fs::read_to_string(d.join("GuiConfigs/CurrentSettings.ini")).unwrap();
+    assert_eq!(ini, "[main_window]\ninfoBoxEnabledWelcome=false\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}

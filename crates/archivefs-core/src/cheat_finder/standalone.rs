@@ -255,6 +255,12 @@ pub trait StandaloneEmulator {
         Vec::new()
     }
 
+    /// Called once the emulator has stopped, before the session folder goes;
+    /// `quit_cleanly`: it left by itself when asked. Whatever the emulator
+    /// wants to take out of the session (a cache) it takes here; nothing here
+    /// can fail the close.
+    fn after_exit(&mut self, _scratch: &Path, _quit_cleanly: bool) {}
+
     /// A polite quit through the emulator's own interface.
     fn ask_to_quit(&mut self, _backend: &mut Self::Backend) -> Result<(), String> {
         Ok(())
@@ -703,6 +709,7 @@ impl<E: StandaloneEmulator> StandaloneSession<E> {
         // The child is stopped (if it has not left) before its saves are
         // read or their folder goes.
         drop(child);
+        emulator.after_exit(&root, quit_cleanly);
         let mut not_kept = Vec::new();
         if let Some(keeper) = keeper {
             for mut progress in emulator.progress(&root) {

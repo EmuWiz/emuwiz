@@ -752,6 +752,9 @@ fn ps3_before(
     if ps3.update_installed {
         ui.label(archivefs_core::cheat_finder::rpcs3_session::UPDATE_NOTE);
     }
+    if ps3.first_window_start {
+        ui.label(archivefs_core::cheat_finder::rpcs3_session::player::FIRST_START_NOTE);
+    }
     ui.strong(super::ps3::SESSION_ONLY);
     ui.weak(
         "Values you find can be changed while the game runs, and are checked and read back. \

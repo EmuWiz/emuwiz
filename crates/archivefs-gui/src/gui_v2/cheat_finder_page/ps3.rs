@@ -57,6 +57,8 @@ pub(in crate::gui_v2) struct Ps3Standalone {
     /// The player's RPCS3 has an update of this game, which a session does
     /// not run. Said before the start.
     pub update_installed: bool,
+    /// The first start with a window is long (no kept shaders yet).
+    pub first_window_start: bool,
     /// Why a session cannot start, when it cannot.
     pub problem: Option<String>,
     /// The look is still being made: it reads the game's drive, so it never
@@ -132,6 +134,7 @@ impl Ps3Standalone {
                 fresh: !look.has_saves,
                 has_saves: look.has_saves,
                 update_installed: look.update_installed,
+                first_window_start: look.first_window_start,
                 problem: None,
                 looking: None,
             },
@@ -140,6 +143,7 @@ impl Ps3Standalone {
                 fresh: true,
                 has_saves: false,
                 update_installed: false,
+                first_window_start: false,
                 problem: Some(why),
                 looking: None,
             },
@@ -185,6 +189,7 @@ mod tests {
         Ok(Look {
             title_id: "NPEB00526".into(),
             update_installed: false,
+            first_window_start: false,
             has_saves,
         })
     }
@@ -207,6 +212,7 @@ mod tests {
         let look = Ok(Look {
             title_id: "NPEB00526".into(),
             update_installed: true,
+            first_window_start: false,
             has_saves: false,
         });
         assert!(Ps3Standalone::from_look("/g".into(), look).update_installed);

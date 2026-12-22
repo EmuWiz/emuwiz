@@ -612,8 +612,13 @@ pub fn run(args: Vec<String>) -> Outcome {
         let parent = scratch_parent(parent, default_scratch_parent)?;
         catch_stop_signals();
         say(&format!("This uses {}.", rpcs3_session::player::COPY_NAME));
-        if rpcs3_session::player::look(&content).is_ok_and(|look| look.update_installed) {
-            say(rpcs3_session::UPDATE_NOTE);
+        if let Ok(look) = rpcs3_session::player::look(&content) {
+            if look.update_installed {
+                say(rpcs3_session::UPDATE_NOTE);
+            }
+            if look.first_window_start && !standalone.test_silent {
+                say(rpcs3_session::player::FIRST_START_NOTE);
+            }
         }
         say("Starting RPCS3 with the game. This takes up to a minute.");
         say("Values found in PS3 games only last for this session.");

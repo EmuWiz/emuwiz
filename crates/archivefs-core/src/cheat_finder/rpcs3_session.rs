@@ -166,6 +166,9 @@ pub struct Rpcs3Emulator {
     pub output: Output,
     /// The connection, made once and kept while the game starts.
     pending: Option<Rpcs3Backend<UnixStream>>,
+    /// EmuWiz's own folder of kept shader copies, one folder per game. `None`:
+    /// shaders are not kept. Never the player's own RPCS3 cache.
+    pub shader_store: Option<PathBuf>,
     /// When the first "still starting" answer was given.
     waiting_since: Option<Instant>,
     notes: Vec<String>,
@@ -179,6 +182,7 @@ impl Rpcs3Emulator {
             title_id: title_id.to_string(),
             output,
             pending: None,
+            shader_store: None,
             waiting_since: None,
             notes: vec![FRAME_NOTE.to_string(), NO_KEEPING.to_string()],
         }
@@ -264,7 +268,40 @@ fn tree_bytes(dir: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
+/// RPCS3's welcome window would wait for an answer in a fresh profile. Only
+/// this one setting is written, in EmuWiz's own copy of the profile; the
+/// player's own settings are not read for it.
+fn write_gui_settings(config: &Path) -> Result<(), String> {
+    let gui = config.join("GuiConfigs");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&gui)
+        .map_err(|e| format!("{}: {e}", gui.display()))?;
+    std::fs::write(
+        gui.join("CurrentSettings.ini"),
+        "[main_window]\ninfoBoxEnabledWelcome=false\n",
+    )
+    .map_err(|e| format!("{}: {e}", gui.display()))
+}
+
+/// Where RPCS3 keeps its compiled shaders inside the session.
+fn shader_cache(scratch: &Path) -> PathBuf {
+    scratch
+        .join("home/.var/app")
+        .join(APP_ID)
+        .join("cache/rpcs3/cache")
+}
+
 impl Rpcs3Emulator {
+    /// EmuWiz's kept shaders for this game, for a session with a window.
+    fn shader_dir(&self) -> Option<PathBuf> {
+        if self.output == Output::Silent || !plain_title(&self.title_id) {
+            return None;
+        }
+        self.shader_store.as_ref().map(|s| s.join(&self.title_id))
+    }
+
     /// The folder RPCS3 reads its settings from, inside scratch.
     fn config_dir(&self, app: &FlatpakApp, scratch: &Path) -> PathBuf {
         app.app_data(scratch).join("config").join("rpcs3")
@@ -431,6 +468,14 @@ impl StandaloneEmulator for Rpcs3Emulator {
         if self.files.update_installed {
             self.notes.push(UPDATE_NOTE.to_string());
         }
+        write_gui_settings(&config)?;
+        if let Some(store) = self.shader_dir() {
+            // A failed copy only means the shaders are compiled again.
+            if shaders::bring_in(&store, &shader_cache(scratch)).unwrap_or(false) {
+                self.notes
+                    .push("RPCS3's graphics shaders from an earlier session are reused.".into());
+            }
+        }
         let settings = self.settings(&socket)?;
         std::fs::write(config.join("config.yml"), settings)
             .map_err(|e| format!("{}: {e}", config.join("config.yml").display()))?;
@@ -491,10 +536,17 @@ impl StandaloneEmulator for Rpcs3Emulator {
         Ok(())
     }
 
+    fn after_exit(&mut self, scratch: &Path, quit_cleanly: bool) {
+        if let (true, Some(store)) = (quit_cleanly, self.shader_dir()) {
+            let _ = shaders::keep_from(&shader_cache(scratch), &store);
+        }
+    }
+
     fn quits_when_asked_to_terminate(&self) -> Option<&'static str> {
         Some("rpcs3")
     }
 }
 
+pub mod shaders;
 #[cfg(test)]
 mod tests;
