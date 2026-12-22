@@ -71,7 +71,9 @@ fn a_library_that_arrives_during_a_folder_read_goes_through_the_event_path() {
             )))),
         })
         .unwrap();
-    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    // The one place the backend's answers are taken (the page frame calls it
+    // on routes that draw the shell).
+    app.poll(&context);
     assert!(
         app.folder_systems.library_changed_during_read,
         "the arriving library must be remembered, not set by hand"
@@ -102,7 +104,9 @@ fn something_that_stopped_part_way_is_a_failed_activity_and_still_refreshes_the_
             outcome: Ok(Payload::FolderSystems(found)),
         })
         .unwrap();
-    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    // The one place the backend's answers are taken (the page frame calls it
+    // on routes that draw the shell).
+    app.poll(&context);
     assert_eq!(app.activity.failed(), 1, "not a finished activity");
     assert!(app.folder_systems.job.is_none(), "the page took the answer");
     assert!(
