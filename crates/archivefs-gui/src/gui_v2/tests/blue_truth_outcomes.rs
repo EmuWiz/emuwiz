@@ -342,7 +342,7 @@ fn the_old_game_list_is_never_freed_on_the_window_thread() {
     let mut app = fixture(&context);
     let (sender, freed) = std::sync::mpsc::channel();
     app.library = Arc::new(Library {
-        freed_on: Some(crate::gui_v2::free_later::DropProbe(sender)),
+        _freed_on: Some(crate::gui_v2::free_later::DropProbe(sender)),
         ..Library::default()
     });
     // `poll` holds a copy for the whole frame in which the new list arrives.
