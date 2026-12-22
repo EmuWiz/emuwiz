@@ -61,7 +61,12 @@ fn scene() -> Scene {
         game,
         empty,
         folders,
-        ctx: egui::Context::default(),
+        // The page's text styles (card titles) come with the theme.
+        ctx: {
+            let ctx = egui::Context::default();
+            crate::ui::theme::apply(&ctx);
+            ctx
+        },
     }
 }
 
