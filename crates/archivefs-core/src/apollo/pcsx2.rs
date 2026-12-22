@@ -502,12 +502,22 @@ impl IniText {
 // ----------------------------------------------------------------- files
 
 /// A PCSX2 installation's data folder: where `inis/` and `gamesettings/`
-/// live. Portable installs (a `portable.ini` beside the program) keep them
-/// next to the program; others use PCSX2's per-user folders.
+/// live. Portable installs (a `portable.ini` or `portable.txt` beside the
+/// program itself) keep them next to the program; others use PCSX2's
+/// per-user folders. An AppImage is never portable by a marker beside the
+/// `.AppImage` file: PCSX2 reads it only beside its own binary inside the
+/// image (see `launch::installation_known::PCSX2`).
 pub fn data_dir_for(executable: &Path, home: &Path, xdg_config_home: &Path) -> Option<PathBuf> {
     let resolved = fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
     let folder = resolved.parent()?;
-    if folder.join("portable.ini").is_file() {
+    let appimage = resolved
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"));
+    if !appimage
+        && ["portable.ini", "portable.txt"]
+            .iter()
+            .any(|marker| folder.join(marker).is_file())
+    {
         return Some(folder.to_path_buf());
     }
     let flatpak = home.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
