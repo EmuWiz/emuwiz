@@ -1,7 +1,7 @@
 //! RetroArch's shared answer with two copies: each answer the shared answer
 //! can give. Nothing is started; the environment reports are built by hand.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::emulator_environment::retroarch::{
@@ -11,15 +11,20 @@ use crate::emulator_environment::retroarch::{
     SaveDirectoryStatus,
 };
 use crate::emulator_environment::{EncodedPath, FsProbe};
+use crate::launch::play_installation::installation_for_play;
 
 fn path(text: &str) -> EncodedPath {
     EncodedPath::from_path(&PathBuf::from(text))
 }
 
 fn core(stem: &str) -> CoreFinding {
+    core_in(stem, "/cores")
+}
+
+fn core_in(stem: &str, folder: &str) -> CoreFinding {
     CoreFinding {
         file_name: path(&format!("{stem}_libretro.so")),
-        full_path: path(&format!("/cores/{stem}_libretro.so")),
+        full_path: path(&format!("{folder}/{stem}_libretro.so")),
         core_stem: stem.into(),
         info: CoreInfoFinding::Found {
             display_name: None,
@@ -87,6 +92,10 @@ fn flatpak(installed: bool) -> RetroArchProfile {
     );
     found.evidence.flatpak_metadata_found = installed;
     found.evidence.flatpak_program = installed.then(|| path("/usr/bin/flatpak"));
+    found.cores = vec![core_in(
+        "swanstation",
+        "/home/p/.var/app/org.libretro.RetroArch/config/retroarch/cores",
+    )];
     found
 }
 
@@ -124,7 +133,7 @@ fn reference(kind: ProfileKind) -> ProfileRef {
 }
 
 fn asked(kind: ProfileKind, report: &RetroArchEnvironmentReport) -> PlayInstallation {
-    answer(reference(kind), "swanstation", Ok(report))
+    answer(reference(kind), "swanstation", Ok(report), &|_| None)
 }
 
 fn exact(answer: PlayInstallation) -> PlayInstallationFacts {
@@ -153,6 +162,8 @@ fn a_native_copy_is_named_with_its_program_settings_folder_and_core() {
         facts.core_library,
         Some(PathBuf::from("/cores/swanstation_libretro.so"))
     );
+    assert_eq!(facts.save_folders_state, SaveFoldersState::Known);
+    assert!(facts.save_folders.is_empty(), "not set is Known and empty");
     assert_eq!(facts.config_file, None);
 }
 
@@ -241,7 +252,8 @@ fn a_copy_core_or_program_that_is_gone_is_gone() {
         gone_with(answer(
             reference(ProfileKind::Native),
             "mednafen_psx",
-            Ok(&report(vec![native(&["/usr/bin/retroarch"])]))
+            Ok(&report(vec![native(&["/usr/bin/retroarch"])])),
+            &|_| None
         ))
         .contains("mednafen_psx")
     );
@@ -314,4 +326,186 @@ fn the_saved_choice_is_named_as_gone_unreadable_or_not_the_problem() {
     // A choice that cannot be read at all is said as unreadable, never as automatic.
     std::fs::write(&program, "relative/retroarch\n").unwrap();
     assert!(at().unwrap().contains("can't be read"));
+}
+
+fn candidate(
+    blockers: Vec<crate::launch::readiness::LaunchBlocker>,
+    warnings: Vec<crate::launch::readiness::LaunchWarning>,
+) -> crate::launch::planning::LaunchCandidate {
+    use crate::launch::planning::{
+        CandidatePreference, LaunchCandidate, LaunchContentRef, LaunchTarget,
+    };
+    use crate::launch::readiness::{FirmwareReadiness, LaunchReadiness};
+    LaunchCandidate {
+        target: LaunchTarget::RetroArchCore {
+            profile: reference(ProfileKind::Native),
+            core_stem: "swanstation".into(),
+            platform_id: "PSX",
+        },
+        content: LaunchContentRef {
+            kind: None,
+            container: None,
+            resolved_path: Some(PathBuf::from("/games/a.chd")),
+            requires_mount: false,
+            provenance: String::new(),
+        },
+        firmware: FirmwareReadiness::NotRequired,
+        readiness: if blockers.is_empty() {
+            LaunchReadiness::Ready
+        } else {
+            LaunchReadiness::Blocked
+        },
+        blockers,
+        warnings,
+        preference: CandidatePreference::Undetermined,
+    }
+}
+
+#[test]
+fn a_tied_candidate_is_ambiguous_and_a_refused_one_is_gone() {
+    use crate::launch::readiness::{
+        LaunchBlocker, LaunchBlockerKind, LaunchWarning, LaunchWarningKind,
+    };
+    let tie_by_core = candidate(
+        vec![LaunchBlocker::new(
+            LaunchBlockerKind::AmbiguousCore,
+            "two cores",
+        )],
+        Vec::new(),
+    );
+    let tie_by_copy = candidate(
+        Vec::new(),
+        vec![LaunchWarning::new(
+            LaunchWarningKind::MultipleEligibleProfiles,
+            "two copies",
+        )],
+    );
+    for tied in [tie_by_core, tie_by_copy] {
+        match installation_for_play(&tied) {
+            PlayInstallation::Ambiguous { emulator, reason } => {
+                assert_eq!(emulator, "retroarch");
+                assert!(reason.contains("Emulator Setup"));
+            }
+            other => panic!("a tied candidate must be Ambiguous, got {other:?}"),
+        }
+    }
+    let refused = candidate(
+        vec![LaunchBlocker::new(
+            LaunchBlockerKind::CoreMissing,
+            "the core is not installed",
+        )],
+        Vec::new(),
+    );
+    match installation_for_play(&refused) {
+        PlayInstallation::Gone { what, .. } => assert_eq!(what, "the core is not installed"),
+        other => panic!("a candidate Play refuses must be Gone, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_appimage_without_a_settings_file_a_lossy_settings_path_and_a_core_outside_a_flatpak_are_gone()
+{
+    let gone_with = |answer: PlayInstallation| match answer {
+        PlayInstallation::Gone { what, .. } => what,
+        other => panic!("expected Gone, got {other:?}"),
+    };
+    let mut image = appimage("/home/p/Apps/RetroArch.AppImage");
+    image.config_file.probe = FsProbe::Missing;
+    assert!(
+        gone_with(asked(ProfileKind::AppImage, &report(vec![image])))
+            .contains("settings file is unavailable")
+    );
+    let mut lossy = native(&["/usr/bin/retroarch"]);
+    lossy.config_file.path.lossy = true;
+    assert!(gone_with(asked(ProfileKind::Native, &report(vec![lossy]))).contains("settings file"));
+    let mut outside = flatpak(true);
+    outside.cores = vec![core_in("swanstation", "/opt/cores")];
+    assert!(
+        gone_with(asked(ProfileKind::Flatpak, &report(vec![outside])))
+            .contains("outside the Flatpak")
+    );
+}
+
+#[test]
+fn save_folders_that_cannot_be_told_are_left_out_and_say_so() {
+    let mut copy = native(&["/usr/bin/retroarch"]);
+    copy.save_directories = vec![SaveDirectoryFinding {
+        purpose: PathPurpose::Saves,
+        config_key: "savefile_directory",
+        core_name: None,
+        settings_file: path("/home/p/.config/retroarch/retroarch.cfg"),
+        directory: Some(path("/home/p/ra/saves")),
+        status: SaveDirectoryStatus::Usable,
+    }];
+    let rep = report(vec![copy]);
+    let told = |uncertainty: Option<String>| {
+        exact(answer(
+            reference(ProfileKind::Native),
+            "swanstation",
+            Ok(&rep),
+            &move |_| uncertainty.clone(),
+        ))
+    };
+    let known = told(None);
+    assert_eq!(known.save_folders_state, SaveFoldersState::Known);
+    assert_eq!(known.save_folders.len(), 1);
+    let unsure = told(Some("sorting is on".into()));
+    assert_eq!(
+        unsure.save_folders_state,
+        SaveFoldersState::CannotTell("sorting is on".into())
+    );
+    assert!(unsure.save_folders.is_empty());
+}
+
+#[test]
+fn settings_that_move_saves_are_noticed_in_the_real_settings_files() {
+    let write = |cfg: &str, extra: &dyn Fn(&Path)| {
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(temp.path().join("retroarch.cfg"), cfg).unwrap();
+        extra(temp.path());
+        let mut copy = native(&["/usr/bin/retroarch"]);
+        copy.config_directory.path = path(temp.path().to_str().unwrap());
+        copy.config_file.path = path(temp.path().join("retroarch.cfg").to_str().unwrap());
+        save_folders_uncertainty(&copy)
+    };
+    let nothing = |_: &Path| {};
+    assert_eq!(
+        write(
+            "savefile_directory = \"/s\"\nsavestate_directory = \"/t\"\n",
+            &nothing
+        ),
+        None
+    );
+    assert_eq!(
+        write(
+            "savefiles_in_content_dir = \"false\"\nsort_savefiles_enable = \"false\"\n",
+            &nothing
+        ),
+        None
+    );
+    for on in [
+        "savefiles_in_content_dir = \"true\"",
+        "savestates_in_content_dir = \"true\"",
+        "sort_savefiles_enable = \"true\"",
+        "sort_savestates_by_content_enable = \"true\"",
+        "#include \"/other.cfg\"",
+        "savefile_directory = \"/a\"\nsavefile_directory = \"/b\"",
+    ] {
+        assert!(write(on, &nothing).is_some(), "{on} must be noticed");
+    }
+    // A core's own override is read elsewhere; a per-game one is not.
+    let core_only = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("config/SwanStation")).unwrap();
+        std::fs::write(dir.join("config/SwanStation/SwanStation.cfg"), "").unwrap();
+    };
+    assert_eq!(write("", &core_only), None);
+    let per_game = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("config/SwanStation")).unwrap();
+        std::fs::write(dir.join("config/SwanStation/Final Fantasy VII.cfg"), "").unwrap();
+    };
+    assert!(write("", &per_game).is_some());
+    // Settings that cannot be read at all are never "nothing set".
+    let mut missing = native(&["/usr/bin/retroarch"]);
+    missing.config_file.path = path("/nonexistent/retroarch.cfg");
+    assert!(save_folders_uncertainty(&missing).is_some());
 }
