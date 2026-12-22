@@ -3,10 +3,11 @@
 use crate::ui::components as widgets;
 use archivefs_core::game_identity::GameIdentityReport;
 use archivefs_core::patch_manager::{
-    PpssppProfile, PpssppTexturePackApplyResult, PpssppTexturePackBuildRequest,
-    PpssppTexturePackPlan, SharedApplyConfirmation, SharedApplyOptions, SharedApplyResult,
-    SharedApplyStatus, SharedRollbackConfirmation, SharedRollbackOptions, SharedRollbackPreview,
-    SharedRollbackResult, build_ppsspp_texture_pack_manifest, build_ppsspp_texture_pack_preview,
+    PpssppProfile, PpssppTextureIdentity, PpssppTexturePackApplyResult,
+    PpssppTexturePackBuildRequest, PpssppTexturePackPlan, SharedApplyConfirmation,
+    SharedApplyOptions, SharedApplyResult, SharedApplyStatus, SharedRollbackConfirmation,
+    SharedRollbackOptions, SharedRollbackPreview, SharedRollbackResult,
+    build_ppsspp_texture_pack_manifest, build_ppsspp_texture_pack_preview,
     build_ppsspp_texture_pack_transaction_plan, default_shared_backup_root,
     default_shared_history_root, execute_ppsspp_texture_pack_apply, execute_shared_rollback,
     generate_shared_operation_id, ppsspp_texture_destination_root, preview_shared_rollback,
@@ -14,12 +15,19 @@ use archivefs_core::patch_manager::{
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
+
+use crate::emulator_setup::play_copy::{self, PlayCopy, PlayCopyLookup};
+use crate::emulator_setup_overrides::EmulatorPathOverrides;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How long a PPSSPP profile discovery is reused, so the filesystem probe
-/// does not run on every rendered frame.
-const PROFILE_DISCOVERY_TTL: Duration = Duration::from_secs(5);
+/// How long an answer to "which PPSSPP does Play use" is reused before a
+/// worker asks again, so the filesystem probe does not run every frame.
+#[cfg(test)]
+const PROFILE_DISCOVERY_TTL: Duration = play_copy::LOOKUP_TTL;
+
+/// Shown while a worker finds the PPSSPP Play uses.
+pub(crate) const CHECKING_PLAY_COPY: &str = "Checking which PPSSPP Play uses…";
 
 #[derive(Default)]
 pub(crate) struct PpssppTextureModPageState {
@@ -31,7 +39,11 @@ pub(crate) struct PpssppTextureModPageState {
     applied: Option<SharedApplyResult>,
     rollback_preview: Option<SharedRollbackPreview>,
     error: Option<String>,
-    profile_cache: Option<(Instant, Option<PpssppProfile>)>,
+    /// Which PPSSPP Play uses, found on a worker.
+    play_copy: PlayCopyLookup<PpssppProfile>,
+    /// Setup's paths the answer was found with; the install re-checks with
+    /// the same ones right before it writes.
+    overrides: EmulatorPathOverrides,
     /// The one background job (folder picker, install or Undo) in flight.
     worker: Option<Receiver<Work>>,
 }
@@ -39,6 +51,8 @@ pub(crate) struct PpssppTextureModPageState {
 /// Result of the single in-flight background job.
 enum Work {
     Picked(Option<PathBuf>),
+    /// The pack was read and its plan built off the window thread.
+    Inspected(Result<Box<PpssppTexturePackPlan>, String>),
     Installed(Result<Box<PpssppTexturePackApplyResult>, String>),
     RolledBack(Result<SharedRollbackResult, String>),
 }
@@ -51,21 +65,15 @@ fn now() -> u64 {
 }
 
 impl PpssppTextureModPageState {
-    /// The first eligible PPSSPP profile, re-discovered at most once per
-    /// [`PROFILE_DISCOVERY_TTL`].
-    pub(crate) fn eligible_profile(
+    /// The PPSSPP Play uses, found by a worker (never on the window
+    /// thread) and asked again at most once per `PROFILE_DISCOVERY_TTL`.
+    /// `None` until the first answer arrives. `find` runs on the worker.
+    pub(crate) fn play_copy(
         &mut self,
         now: Instant,
-        discover: impl FnOnce() -> Option<PpssppProfile>,
-    ) -> Option<PpssppProfile> {
-        if let Some((at, profile)) = &self.profile_cache
-            && now.saturating_duration_since(*at) < PROFILE_DISCOVERY_TTL
-        {
-            return profile.clone();
-        }
-        let profile = discover();
-        self.profile_cache = Some((now, profile.clone()));
-        profile
+        find: impl FnOnce() -> PlayCopy<PpssppProfile> + Send + 'static,
+    ) -> Option<PlayCopy<PpssppProfile>> {
+        self.play_copy.answer(now, find)
     }
 
     fn finish_rollback(&mut self, result: SharedRollbackResult) {
@@ -120,9 +128,11 @@ impl PpssppTextureModPageState {
             disc_id.to_owned(),
         );
         if self.key.as_ref() != Some(&key) && self.worker.is_none() {
-            let cache = self.profile_cache.take();
+            let lookup = std::mem::take(&mut self.play_copy);
+            let overrides = std::mem::take(&mut self.overrides);
             *self = Self::default();
-            self.profile_cache = cache;
+            self.play_copy = lookup;
+            self.overrides = overrides;
             self.key = Some(key);
         }
     }
@@ -148,6 +158,14 @@ impl PpssppTextureModPageState {
                     self.transaction = None;
                     self.error = None;
                 }
+                true
+            }
+            Ok(Work::Inspected(Ok(plan))) => {
+                self.plan = Some(*plan);
+                true
+            }
+            Ok(Work::Inspected(Err(detail))) => {
+                self.error = Some(detail);
                 true
             }
             Ok(Work::Installed(Err(detail))) => {
@@ -182,6 +200,7 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
     state: &mut PpssppTextureModPageState,
     archive_path: &Path,
     profile: &PpssppProfile,
+    same_copy: &play_copy::SameCopy,
     identity_report: Option<&GameIdentityReport>,
 ) {
     widgets::section_header(
@@ -257,40 +276,18 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
                 .clicked()
         {
             let source = state.source_root.clone().expect("checked");
-            match build_ppsspp_texture_pack_manifest(&PpssppTexturePackBuildRequest {
-                source_root: source.clone(),
-                identity: identity.clone(),
-                name: source
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("PPSSPP texture pack")
-                    .to_string(),
-            }) {
-                Ok(build) if build.complete => match build_ppsspp_texture_pack_preview(
-                    &archivefs_core::patch_manager::PpssppTexturePackPreviewRequest {
-                        selected_archive: archive_path.to_path_buf(),
-                        identity: identity.clone(),
-                        destination_root: destination.clone(),
-                        source_root: source,
-                        manifest: build.manifest,
-                    },
-                ) {
-                    Ok(plan) => state.plan = Some(plan),
-                    Err(e) => state.error = Some(e.to_string()),
-                },
-                Ok(build) => {
-                    state.error = Some(format!(
-                        "Pack inspection rejected entries: {}",
-                        build
-                            .rejected
-                            .iter()
-                            .map(|v| v.reason.as_str())
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    ))
-                }
-                Err(e) => state.error = Some(e.to_string()),
-            }
+            let identity = identity.clone();
+            let archive = archive_path.to_path_buf();
+            let destination = destination.clone();
+            let (sender, receiver) = mpsc::channel();
+            // Reading the pack walks the filesystem: never on the window
+            // thread.
+            std::thread::spawn(move || {
+                let _ = sender.send(Work::Inspected(
+                    inspect_pack(source, identity, archive, destination).map(Box::new),
+                ));
+            });
+            state.worker = Some(receiver);
         }
         if let Some(plan) = &state.plan {
             ui.label(format!(
@@ -340,27 +337,21 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
         }
         if let Some(plan) = state.transaction.take() {
             let (sender, receiver) = mpsc::channel();
+            let overrides = state.overrides.clone();
+            let planned = same_copy.clone();
             std::thread::spawn(move || {
-                let result = (|| {
-                    let history_root = default_shared_history_root().map_err(|e| e.detail)?;
-                    let backup_root = default_shared_backup_root().map_err(|e| e.detail)?;
-                    Ok(Box::new(execute_ppsspp_texture_pack_apply(
-                        &plan,
-                        &SharedApplyOptions {
-                            dry_run: false,
-                            confirmation: Some(SharedApplyConfirmation {
-                                plan_id: plan.plan_id.clone(),
-                                general_approved: true,
-                                replacement_approved: true,
-                            }),
-                            operation_id: generate_shared_operation_id(),
-                            timestamp_unix_seconds: now(),
-                            current_context: plan.context.clone(),
-                            history_root,
-                            backup_root,
-                        },
-                    )))
-                })();
+                // Right before writing: Play must still use the PPSSPP this
+                // plan was made for.
+                let result = install_if_still_the_copy(
+                    &plan,
+                    &planned,
+                    &play_copy::ppsspp_play_copy_now(&overrides),
+                    || {
+                        let history_root = default_shared_history_root().map_err(|e| e.detail)?;
+                        let backup_root = default_shared_backup_root().map_err(|e| e.detail)?;
+                        Ok((history_root, backup_root))
+                    },
+                );
                 let _ = sender.send(Work::Installed(result));
             });
             state.worker = Some(receiver);
@@ -433,6 +424,128 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
             );
         }
     });
+}
+
+/// The install worker's body: writes nothing unless `now` is still the
+/// copy `planned` the plan was made for. `roots` gives the history and
+/// backup folders.
+pub(crate) fn install_if_still_the_copy(
+    plan: &archivefs_core::patch_manager::SharedTransactionPlan,
+    planned: &play_copy::SameCopy,
+    now: &PlayCopy<PpssppProfile>,
+    roots: impl FnOnce() -> Result<(PathBuf, PathBuf), String>,
+) -> Result<Box<PpssppTexturePackApplyResult>, String> {
+    install_target_unchanged(planned, now)?;
+    let (history_root, backup_root) = roots()?;
+    Ok(Box::new(execute_ppsspp_texture_pack_apply(
+        plan,
+        &SharedApplyOptions {
+            dry_run: false,
+            confirmation: Some(SharedApplyConfirmation {
+                plan_id: plan.plan_id.clone(),
+                general_approved: true,
+                replacement_approved: true,
+            }),
+            operation_id: generate_shared_operation_id(),
+            timestamp_unix_seconds: self::now(),
+            current_context: plan.context.clone(),
+            history_root,
+            backup_root,
+        },
+    )))
+}
+
+/// Reads the pack and builds its plan (the Inspect button's work, run on a
+/// worker).
+pub(crate) fn inspect_pack(
+    source: PathBuf,
+    identity: PpssppTextureIdentity,
+    archive: PathBuf,
+    destination: PathBuf,
+) -> Result<PpssppTexturePackPlan, String> {
+    let build = build_ppsspp_texture_pack_manifest(&PpssppTexturePackBuildRequest {
+        source_root: source.clone(),
+        identity: identity.clone(),
+        name: source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("PPSSPP texture pack")
+            .to_string(),
+    })
+    .map_err(|e| e.to_string())?;
+    if !build.complete {
+        return Err(format!(
+            "Pack inspection rejected entries: {}",
+            build
+                .rejected
+                .iter()
+                .map(|v| v.reason.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    build_ppsspp_texture_pack_preview(
+        &archivefs_core::patch_manager::PpssppTexturePackPreviewRequest {
+            selected_archive: archive,
+            identity,
+            destination_root: destination,
+            source_root: source,
+            manifest: build.manifest,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// `Ok` only when the PPSSPP Play uses now has the settings folder the
+/// install was planned for, started by the same program.
+pub(crate) fn install_target_unchanged(
+    planned: &play_copy::SameCopy,
+    now: &PlayCopy<PpssppProfile>,
+) -> Result<(), String> {
+    play_copy::still_the_copy("PPSSPP", planned, now)
+}
+
+/// The PPSSPP texture-pack panel for the copy Play uses: the answer comes
+/// from a worker with Play's own inputs (Setup's `overrides`, managed
+/// AppImages, the saved choice). Until it arrives the panel says it is
+/// checking; any answer but one copy is explained, and nothing is offered.
+/// Returns whether "Open Emulator Setup" was pressed.
+pub(crate) fn show_for_play_copy(
+    ui: &mut egui::Ui,
+    state: &mut PpssppTextureModPageState,
+    archive_path: &Path,
+    overrides: &EmulatorPathOverrides,
+    identity_report: Option<&GameIdentityReport>,
+) -> bool {
+    state.overrides = overrides.clone();
+    let find_with = overrides.clone();
+    let answer = state.play_copy(Instant::now(), move || {
+        play_copy::ppsspp_play_copy_now(&find_with)
+    });
+    if state.play_copy.is_running() {
+        ui.ctx().request_repaint_after(Duration::from_millis(150));
+    }
+    match answer {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(CHECKING_PLAY_COPY);
+            });
+            false
+        }
+        Some(PlayCopy::Exact(profile, same_copy)) => {
+            show_ppsspp_texture_mod_panel(
+                ui,
+                state,
+                archive_path,
+                &profile,
+                &same_copy,
+                identity_report,
+            );
+            false
+        }
+        Some(other) => play_copy::show_unanswered(ui, "PPSSPP", &other),
+    }
 }
 
 fn incomplete_install_message(

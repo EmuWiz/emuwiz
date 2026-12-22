@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use crate::emulator_install_choice::{self, Choice};
+use crate::emulator_install_choice;
 use crate::launch::installation::LaunchInstallation;
 use crate::launch::planning::{LaunchCandidate, LaunchTarget};
 use crate::patch_manager::{
@@ -28,7 +28,7 @@ use crate::patch_manager::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayInstallation {
     /// The installation Play starts. Panels read and write here.
-    Exact(PlayInstallationFacts),
+    Exact(Box<PlayInstallationFacts>),
     /// Play itself cannot tell which copy it would start. Offer no changes.
     Ambiguous { emulator: String, reason: String },
     /// Play itself cannot start anything for this candidate. Offer no changes.
@@ -78,14 +78,6 @@ pub enum SaveFolderKind {
     Eeprom,
 }
 
-/// Something a panel should tell the player alongside the answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlayNote {
-    /// The installation chosen in Emulator Setup is no longer there; Play
-    /// starts the copy described here instead.
-    SavedChoiceMissing { saved: String },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayInstallationFacts {
     /// The launch adapter id, or `"retroarch"`.
@@ -110,10 +102,6 @@ pub struct PlayInstallationFacts {
     pub save_folders: Vec<SaveFolder>,
     /// RetroArch core stem.
     pub core: Option<String>,
-    pub notes: Vec<PlayNote>,
-    /// Play must ask the player before starting this copy: the copy they
-    /// chose has gone, and this one may keep different saves.
-    pub confirm_before_start: bool,
     /// Profile ids of other copies that use the same settings folder or
     /// drive (the same real path). Filled by [`installations_of`].
     pub shared_with: Vec<String>,
@@ -151,7 +139,33 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
 
 /// The discovery roots exactly as Play builds them for `emulator`.
 fn pcsx2_roots() -> Result<Pcsx2ProfileDiscoveryRoots, String> {
-    Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())
+    pcsx2_play_roots(&managed_appimages("PCSX2"))
+}
+
+/// The EmuWiz-managed AppImage of `emulator` (catalogue display name, such
+/// as "PCSX2"), as Play feeds it to discovery: at most one, and none when
+/// two are found or its path cannot be read exactly. Bounded and read-only.
+#[must_use]
+pub fn managed_appimages(emulator: &str) -> Vec<PathBuf> {
+    crate::diagnostics::profiles::managed_appimage_executable_for(
+        &crate::diagnostics::profiles::discover_managed_appimage_installations(),
+        emulator,
+    )
+    .into_iter()
+    .collect()
+}
+
+/// PCSX2's discovery roots as Play's launch scan builds them: the
+/// environment's roots plus `managed` (EmuWiz-managed AppImages, from
+/// [`managed_appimages`]) as caller-confirmed explicit programs. The one
+/// builder for Play, the GUI pages and this module, so they cannot see
+/// different copies. Play's PCSX2 launch scan does not add Emulator Setup's
+/// PCSX2 program override, so neither does this.
+pub fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscoveryRoots, String> {
+    let mut roots =
+        Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())?;
+    roots.explicit_executables.extend(managed.iter().cloned());
+    Ok(roots)
 }
 
 fn xemu_roots() -> Result<XemuProfileDiscoveryRoots, String> {
@@ -166,29 +180,12 @@ fn xemu_roots() -> Result<XemuProfileDiscoveryRoots, String> {
 /// copy that is not the one Play starts.
 #[must_use]
 pub fn installation_by_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
-    as_listing(|| answer_for_profile(emulator, profile_id))
+    listed(|| answer_for_profile(emulator, profile_id))
 }
 
-thread_local! {
-    static LISTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `work` as an answer about one listed copy, not about the copy Play
-/// starts: the saved-choice rules (a missing-choice note, asking first, a
-/// kept choice) do not apply to it.
-fn as_listing<R>(work: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            LISTING.with(|flag| flag.set(self.0));
-        }
-    }
-    let _restore = Restore(LISTING.with(|flag| flag.replace(true)));
-    work()
-}
-
-fn listing_now() -> bool {
-    LISTING.with(std::cell::Cell::get)
+/// Each copy as it is: the saved choice does not hide it from the finders.
+fn listed<R>(work: impl FnOnce() -> R) -> R {
+    emulator_install_choice::without_choice(work)
 }
 
 fn answer_for_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
@@ -280,43 +277,68 @@ fn mark_shared(answers: &mut [(String, PlayInstallation)]) {
     }
 }
 
+/// The installation Play starts for `emulator`, for a panel that has no
+/// game (and so no launch candidate): the one copy a program binds to,
+/// with Play's saved-choice rules. Several copies and no choice is
+/// `Ambiguous` (Play would ask); a chosen copy that cannot be used is
+/// `Gone`, with the reason. Blocking filesystem work: call from a worker.
+#[must_use]
+pub fn installation_play_uses(emulator: &str) -> PlayInstallation {
+    match emulator.to_ascii_lowercase().as_str() {
+        "pcsx2" => match pcsx2_roots() {
+            Ok(roots) => pcsx2_play_uses(&roots),
+            Err(error) => gone("pcsx2", error),
+        },
+        other => PlayInstallation::NotYetShared {
+            emulator: other.to_string(),
+        },
+    }
+}
+
+pub(crate) fn pcsx2_play_uses(roots: &Pcsx2ProfileDiscoveryRoots) -> PlayInstallation {
+    let Ok(discovery) = discover_pcsx2_profiles(roots) else {
+        return gone("pcsx2", "PCSX2's settings could not be read");
+    };
+    let bound: Vec<String> = discovery
+        .profiles
+        .iter()
+        .filter(|profile| resolve_pcsx2_native_launch_binding(profile, roots).is_ok())
+        .map(|profile| profile.profile_id.clone())
+        .collect();
+    match bound.as_slice() {
+        [one] => pcsx2(one, roots),
+        [] => gone("pcsx2", why_nothing_starts("PCSX2")),
+        _ => PlayInstallation::Ambiguous {
+            emulator: "pcsx2".into(),
+            reason: "more than one PCSX2 is set up and none is chosen in Emulator Setup".into(),
+        },
+    }
+}
+
+/// Why no copy of `display_name` can be started, in the words the cards use.
+fn why_nothing_starts(display_name: &str) -> String {
+    use crate::emulator_install_choice::ChosenCopyProblem;
+    match emulator_install_choice::chosen_copy_problem(display_name) {
+        Some(ChosenCopyProblem::Gone) => format!("the {display_name} you chose can't be found"),
+        Some(ChosenCopyProblem::PlaceUnavailable { folder }) => format!(
+            "the {display_name} you chose is in {}, which isn't available",
+            folder.display()
+        ),
+        Some(ChosenCopyProblem::NotReady) => {
+            format!("the {display_name} you chose isn't ready to play yet")
+        }
+        Some(ChosenCopyProblem::ChoicesUnreadable { kept_copy }) => {
+            emulator_install_choice::choices_unreadable_sentence(display_name, &kept_copy)
+        }
+        None => format!("no copy of {display_name} can be started"),
+    }
+}
+
 fn gone(emulator: &str, what: impl Into<String>) -> PlayInstallation {
     PlayInstallation::Gone {
         emulator: emulator.into(),
         what: what.into(),
     }
-}
-
-/// [`PlayNote::SavedChoiceMissing`] when the player saved a choice for
-/// `choice_key` that is not the installation Play starts.
-fn saved_choice_note(
-    choice_key: &str,
-    program: &std::path::Path,
-    launch: &LaunchInstallation,
-) -> Vec<PlayNote> {
-    if listing_now() {
-        return Vec::new();
-    }
-    let Some(saved) = emulator_install_choice::get(choice_key) else {
-        return Vec::new();
-    };
-    let honoured = match (&saved, launch) {
-        (Choice::Flatpak { app_id }, LaunchInstallation::Flatpak { app_id: started }) => {
-            app_id == started
-        }
-        (Choice::Path { path }, launch) => {
-            !matches!(launch, LaunchInstallation::Flatpak { .. }) && path == program
-        }
-        _ => false,
-    };
-    if honoured {
-        return Vec::new();
-    }
-    let saved = match saved {
-        Choice::Path { path } => path.display().to_string(),
-        Choice::Flatpak { app_id } => format!("Flatpak {app_id}"),
-    };
-    vec![PlayNote::SavedChoiceMissing { saved }]
 }
 
 /// The display name of one copy of `emulator` (its usual name, such as
@@ -347,32 +369,6 @@ fn display_name(
         InstallKind::Native if !file.is_empty() && file != standard_program => file,
         InstallKind::Native => emulator.to_string(),
     }
-}
-
-/// Applies the "chosen copy has gone" rules to an answer: Play asks before
-/// starting another copy, and never offers one at all for a kept choice (or
-/// when the keep list cannot be read) - the player chooses again instead.
-fn finish(mut facts: PlayInstallationFacts) -> PlayInstallation {
-    if listing_now() {
-        return PlayInstallation::Exact(facts);
-    }
-    let Some(saved) = facts.notes.iter().find_map(|note| match note {
-        PlayNote::SavedChoiceMissing { saved } => Some(saved.clone()),
-    }) else {
-        return PlayInstallation::Exact(facts);
-    };
-    let kept = crate::installation_keep::is_kept(&facts.emulator).unwrap_or(true);
-    if kept {
-        return PlayInstallation::Gone {
-            emulator: facts.emulator.clone(),
-            what: format!(
-                "the {} you chose to keep ({saved}) is missing. {} is available: choose it in Emulator Setup to use it",
-                facts.emulator, facts.display_name
-            ),
-        };
-    }
-    facts.confirm_before_start = true;
-    PlayInstallation::Exact(facts)
 }
 
 fn kind_of(
@@ -427,7 +423,7 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
     };
     let portable = profile.installation_type == Pcsx2InstallationType::Portable;
     let kind = kind_of(&binding.installation, portable, scope);
-    finish(PlayInstallationFacts {
+    PlayInstallation::Exact(Box::new(PlayInstallationFacts {
         emulator: EMULATOR.into(),
         profile_id: profile.profile_id.clone(),
         display_name: display_name(
@@ -438,7 +434,6 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
             &profile.configuration_path,
         ),
         kind,
-        notes: saved_choice_note("PCSX2", &binding.executable, &binding.installation),
         program: binding.executable,
         launch: binding.installation,
         settings_folder: profile.configuration_path.clone(),
@@ -446,9 +441,8 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
         overrides: Vec::new(),
         save_folders: Vec::new(),
         core: None,
-        confirm_before_start: false,
         shared_with: Vec::new(),
-    })
+    }))
 }
 
 const XEMU_FLATPAK: &str = "app.xemu.xemu";
@@ -518,7 +512,7 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
             })
         })
         .collect();
-    finish(PlayInstallationFacts {
+    PlayInstallation::Exact(Box::new(PlayInstallationFacts {
         emulator: EMULATOR.into(),
         profile_id: profile.profile_id.clone(),
         display_name: display_name(
@@ -529,7 +523,6 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
             &profile.configuration_path,
         ),
         kind,
-        notes: saved_choice_note("xemu", &binding.executable, &launch),
         program: binding.executable,
         launch,
         settings_folder: profile.configuration_path.clone(),
@@ -537,9 +530,8 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
         overrides: Vec::new(),
         save_folders,
         core: None,
-        confirm_before_start: false,
         shared_with: Vec::new(),
-    })
+    }))
 }
 
 #[cfg(test)]

@@ -92,7 +92,7 @@ fn profile_id(machine: &Machine, kind: Pcsx2InstallationType) -> String {
 
 fn exact(answer: PlayInstallation) -> PlayInstallationFacts {
     match answer {
-        PlayInstallation::Exact(facts) => facts,
+        PlayInstallation::Exact(facts) => *facts,
         other => panic!("expected Exact, got {other:?}"),
     }
 }
@@ -117,8 +117,6 @@ fn a_saved_program_is_the_installation_and_settings_play_uses() {
     assert_eq!(facts.launch, LaunchInstallation::Native);
     assert_eq!(facts.settings_folder, machine.native_settings);
     assert_eq!(facts.profile_id, id);
-    assert!(facts.notes.is_empty(), "{:?}", facts.notes);
-    assert!(!facts.confirm_before_start);
 }
 
 #[test]
@@ -156,7 +154,6 @@ fn a_saved_flatpak_beside_a_native_copy_is_the_flatpak_and_its_own_settings() {
     );
     assert_eq!(facts.settings_folder, machine.flatpak_settings);
     assert_eq!(facts.display_name, "PCSX2, Flatpak");
-    assert!(facts.notes.is_empty(), "{:?}", facts.notes);
     // With the Flatpak chosen, the native settings folder no longer has a
     // program Play would start, so no panel may write there for Play.
     assert!(
@@ -166,43 +163,20 @@ fn a_saved_flatpak_beside_a_native_copy_is_the_flatpak_and_its_own_settings() {
 }
 
 #[test]
-fn a_saved_copy_that_has_gone_answers_with_the_copy_play_starts_and_says_so() {
+fn a_saved_copy_that_has_gone_is_refused_and_no_other_copy_starts() {
     let _guard = test_guard();
     let machine = machine(false);
     let gone_program = PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt");
     let native = profile_id(&machine, Pcsx2InstallationType::Native);
-    set_in_memory_for_test(
-        "PCSX2",
-        Some(Choice::Path {
-            path: gone_program.clone(),
-        }),
-    );
-    crate::installation_keep::set_for_test(Some(Ok(Default::default())));
+    set_in_memory_for_test("PCSX2", Some(Choice::Path { path: gone_program }));
     let fallback = pcsx2(&native, &machine.roots);
-    crate::installation_keep::set_for_test(Some(Ok(["pcsx2".to_string()].into())));
-    let kept = pcsx2(&native, &machine.roots);
-    crate::installation_keep::set_for_test(Some(Err(crate::installation_keep::UnreadableKeep {
-        file: "/x/installation_keep.json".into(),
-    })));
-    let unreadable = pcsx2(&native, &machine.roots);
-    crate::installation_keep::set_for_test(None);
     set_in_memory_for_test("PCSX2", None);
 
-    // Not kept: Play may use the other copy, but asks first.
-    let facts = exact(fallback);
-    assert_eq!(facts.program, machine.native);
-    assert!(facts.confirm_before_start);
-    assert_eq!(
-        facts.notes,
-        vec![PlayNote::SavedChoiceMissing {
-            saved: gone_program.display().to_string()
-        }]
-    );
-    // Kept, or the keep list unreadable: never another copy by itself.
-    assert!(matches!(kept, PlayInstallation::Gone { .. }), "{kept:?}");
+    // The finders keep only the chosen copy (#1189), so a gone choice
+    // leaves nothing to start: Play refuses and the player chooses again.
     assert!(
-        matches!(unreadable, PlayInstallation::Gone { .. }),
-        "{unreadable:?}"
+        matches!(fallback, PlayInstallation::Gone { .. }),
+        "{fallback:?}"
     );
 }
 
@@ -403,7 +377,6 @@ fn a_chosen_xemu_kvm_is_play_s_program_with_its_own_drive_and_eeprom() {
     assert_eq!(facts.program, xbox.kvm);
     assert_eq!(facts.display_name, "xemu-kvm");
     assert_eq!(facts.kind, InstallKind::Native);
-    assert!(facts.notes.is_empty(), "{:?}", facts.notes);
     assert!(facts.save_folders.contains(&SaveFolder {
         kind: SaveFolderKind::DriveImage,
         path: xbox.kvm_drive.clone(),
@@ -455,7 +428,7 @@ fn the_flatpak_settings_folder_never_answers_with_xemu_kvm_or_its_drive() {
 }
 
 #[test]
-fn a_listed_copy_is_answered_plainly_while_the_kept_choice_is_missing() {
+fn a_listed_copy_is_answered_plainly_while_the_chosen_copy_is_missing() {
     let _guard = test_guard();
     let machine = machine(false);
     let native = profile_id(&machine, Pcsx2InstallationType::Native);
@@ -465,12 +438,10 @@ fn a_listed_copy_is_answered_plainly_while_the_kept_choice_is_missing() {
             path: PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt"),
         }),
     );
-    crate::installation_keep::set_for_test(Some(Ok(["pcsx2".to_string()].into())));
     let for_play = pcsx2(&native, &machine.roots);
-    let listed = super::as_listing(|| pcsx2(&native, &machine.roots));
-    crate::installation_keep::set_for_test(None);
+    let listed = super::listed(|| pcsx2(&native, &machine.roots));
     set_in_memory_for_test("PCSX2", None);
-    // Play: the kept choice is missing, so nothing else starts by itself.
+    // Play: the chosen copy is missing, so nothing else starts by itself.
     assert!(
         matches!(for_play, PlayInstallation::Gone { .. }),
         "{for_play:?}"
@@ -478,6 +449,50 @@ fn a_listed_copy_is_answered_plainly_while_the_kept_choice_is_missing() {
     // The same copy, listed (to move saves, say): just the facts.
     let facts = exact(listed);
     assert_eq!(facts.program, machine.native);
-    assert!(facts.notes.is_empty());
-    assert!(!facts.confirm_before_start);
+}
+
+#[test]
+fn a_panel_without_a_game_gets_the_one_copy_play_starts_or_is_asked() {
+    let _guard = test_guard();
+    let machine = machine(true);
+    set_in_memory_for_test("PCSX2", None);
+    let unchosen = pcsx2_play_uses(&machine.roots);
+    set_in_memory_for_test(
+        "PCSX2",
+        Some(Choice::Path {
+            path: machine.native.clone(),
+        }),
+    );
+    let chosen = pcsx2_play_uses(&machine.roots);
+    set_in_memory_for_test(
+        "PCSX2",
+        Some(Choice::Path {
+            path: PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt"),
+        }),
+    );
+    let missing = pcsx2_play_uses(&machine.roots);
+    set_in_memory_for_test("PCSX2", None);
+    // Two copies, nothing chosen: Play would ask, so the panel does too.
+    assert!(
+        matches!(unchosen, PlayInstallation::Ambiguous { .. }),
+        "{unchosen:?}"
+    );
+    assert_eq!(exact(chosen).program, machine.native);
+    // The chosen copy has gone: no other copy is offered in its place.
+    assert!(
+        matches!(missing, PlayInstallation::Gone { .. }),
+        "{missing:?}"
+    );
+}
+
+/// Core's answer and the GUI pages build PCSX2's roots with one builder,
+/// which adds the EmuWiz-managed AppImage as an explicit program exactly as
+/// Play's launch scan does. Nothing is discovered or started here.
+#[test]
+fn play_s_pcsx2_roots_carry_the_managed_appimage_core_and_pages_share() {
+    let managed = PathBuf::from("/nonexistent/emuwiz-test/PCSX2.AppImage");
+    let with_managed = pcsx2_play_roots(std::slice::from_ref(&managed)).expect("roots");
+    let without = pcsx2_play_roots(&[]).expect("roots");
+    assert_eq!(with_managed.explicit_executables, vec![managed]);
+    assert!(without.explicit_executables.is_empty());
 }
