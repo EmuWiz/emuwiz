@@ -916,6 +916,7 @@ impl DatSourcesPageState {
                             differs_from_active: preview.differs_from_active,
                             revision_comparison: preview.revision_comparison,
                             unusable: candidate.unusable_text(),
+                            by_release: candidate.by_release.clone(),
                         });
                         // The person has now seen and used what the last re-read said.
                         let pack_id = &candidate.snapshot.pack_id;

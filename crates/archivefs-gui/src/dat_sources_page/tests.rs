@@ -7062,6 +7062,79 @@ const TOSEC_AMIGA_FLOPPY: &str = r#"<?xml version="1.0"?>
   <game name="Example"><rom name="example.adf" size="4" crc="00000001" md5="00000000000000000000000000000001" sha1="0000000000000000000000000000000000000001"/></game>
 </datafile>"#;
 
+/// The one catalogue of a release that does not name TOSEC itself is shown as
+/// such before the release is used, and can be left out alone.
+#[test]
+fn a_catalogue_recognised_by_its_release_is_named_and_can_be_left_out() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("pack");
+    let day = "2021-01-09";
+    let write = |name: &str, homepage: &str| {
+        let text = TOSEC_AMIGA_FLOPPY
+            .replace("Amiga - Games - Floppy", name)
+            .replace(
+                "<author>TOSEC</author>",
+                &format!("<category>TOSEC</category><author>someone</author>{homepage}"),
+            );
+        fixture.write(&format!("pack/{name} (TOSEC-v{day}_CM).dat"), &text);
+    };
+    for part in 0..50 {
+        write(
+            &format!("Commodore Amiga - Games - Part {part:02}"),
+            "<homepage>TOSEC</homepage>",
+        );
+    }
+    let quiet = "Commodore Amiga - Games - Quiet One";
+    write(quiet, "");
+
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = page.view().tosec_packs[0].clone();
+    for group in pack.groups.iter() {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack.pack_id.clone(),
+            key: group.key.clone(),
+            enabled: true,
+        });
+    }
+    let prepare = |page: &mut DatSourcesPageState| {
+        page.apply(DatSourcesPageAction::ApplyTosecSelection {
+            pack_id: pack.pack_id.clone(),
+        });
+        page.wait_tosec_job();
+        page.view().tosec_managed.staged_preview.expect("prepared")
+    };
+    let preview = prepare(&mut page);
+    assert_eq!(preview.dat_count, 51);
+    let [path] = preview.by_release.as_slice() else {
+        panic!("{:?}", preview.by_release);
+    };
+    assert!(path.to_string_lossy().contains(quiet));
+    let output = egui::Context::default().run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            let _ = show_recognised_by_release(ui, &preview, false);
+        });
+    });
+    for text in [
+        "recognised by the release they came with",
+        quiet,
+        "Leave out",
+    ] {
+        assert!(rendered_text_contains(&output, text), "missing {text}");
+    }
+
+    page.apply(DatSourcesPageAction::LeaveOutTosecCatalogue {
+        pack_id: pack.pack_id.clone(),
+        relative_path: path.clone(),
+    });
+    let shown = page.view().tosec_managed.staged_preview.unwrap();
+    assert!(shown.by_release.is_empty(), "not offered twice");
+    let preview = prepare(&mut page);
+    assert_eq!(preview.dat_count, 50, "the rest of its group stays");
+    assert!(preview.by_release.is_empty());
+}
+
 const TOSEC_ISO_DEFERRED: &str = r#"<?xml version="1.0"?>
 <datafile>
   <header>
