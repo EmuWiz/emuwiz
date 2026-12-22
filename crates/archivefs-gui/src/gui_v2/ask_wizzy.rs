@@ -362,23 +362,12 @@ impl EmuBox {
             return (PlayCopy::Unknown, Vec::new());
         }
         match &state.result {
-            Some(PlayInstallation::Exact(facts)) => {
-                let labels = if state.play_folders.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![archivefs_core::save_library::by_game::InstallationLabel {
-                        emulator: facts.emulator.clone(),
-                        display_name: archivefs_core::wizzy_emulator::short_name(facts),
-                        folders: state.play_folders.clone(),
-                        play_uses: true,
-                    }]
-                };
-                let copy = match &facts.save_folders_state {
-                    SaveFoldersState::Known => PlayCopy::Known,
-                    SaveFoldersState::CannotTell(reason) => PlayCopy::FoldersUnsure(reason.clone()),
-                };
-                (copy, labels)
-            }
+            Some(PlayInstallation::Exact(facts)) => copy_from(
+                &facts.emulator,
+                archivefs_core::wizzy_emulator::short_name(facts),
+                &facts.save_folders_state,
+                &state.play_folders,
+            ),
             _ => (PlayCopy::Unknown, Vec::new()),
         }
     }
@@ -401,6 +390,44 @@ impl Drop for LookGuard {
     fn drop(&mut self) {
         let mut state = (self.0).0.lock().unwrap_or_else(|e| e.into_inner());
         state.busy = false;
+    }
+}
+
+/// What the saves answer may say about the copy Play starts, from its exact
+/// answer: a label (so places can be called "the copy Play starts") only when
+/// the copy names its save folders AND is sure they are the whole truth.
+/// No folders named, or folders it cannot be sure of, means the copy is not
+/// known well enough to say "none found" with certainty.
+fn copy_from(
+    emulator: &str,
+    display_name: String,
+    state: &archivefs_core::launch::play_installation::SaveFoldersState,
+    folders: &[std::path::PathBuf],
+) -> (
+    archivefs_core::wizzy_saves::PlayCopy,
+    Vec<archivefs_core::save_library::by_game::InstallationLabel>,
+) {
+    use archivefs_core::launch::play_installation::SaveFoldersState;
+    use archivefs_core::wizzy_saves::PlayCopy;
+    match state {
+        SaveFoldersState::CannotTell(reason) => {
+            (PlayCopy::FoldersUnsure(reason.clone()), Vec::new())
+        }
+        SaveFoldersState::Known if folders.is_empty() => (
+            PlayCopy::FoldersUnsure(
+                "this emulator's save folder is not one EmuWiz can name yet".into(),
+            ),
+            Vec::new(),
+        ),
+        SaveFoldersState::Known => (
+            PlayCopy::Known,
+            vec![archivefs_core::save_library::by_game::InstallationLabel {
+                emulator: emulator.to_string(),
+                display_name,
+                folders: folders.to_vec(),
+                play_uses: true,
+            }],
+        ),
     }
 }
 
@@ -1279,6 +1306,43 @@ mod tests {
             play_source_from(&summary, &input, None),
             PlaySource::Card { .. }
         ));
+    }
+
+    #[test]
+    fn a_copy_that_names_no_save_folder_is_never_certain_there_are_none() {
+        use archivefs_core::launch::play_installation::SaveFoldersState;
+        use archivefs_core::wizzy_saves::PlayCopy;
+        // PCSX2 today: Known, but an empty list.
+        let (copy, labels) = copy_from("pcsx2", "PCSX2".into(), &SaveFoldersState::Known, &[]);
+        assert!(matches!(copy, PlayCopy::FoldersUnsure(_)));
+        assert!(labels.is_empty());
+    }
+
+    #[test]
+    fn a_copy_unsure_of_its_folders_gets_no_label_even_when_it_lists_some() {
+        use archivefs_core::launch::play_installation::SaveFoldersState;
+        use archivefs_core::wizzy_saves::PlayCopy;
+        let folders = [std::path::PathBuf::from("/saves")];
+        let (copy, labels) = copy_from(
+            "retroarch",
+            "RetroArch".into(),
+            &SaveFoldersState::CannotTell("sorting is on".into()),
+            &folders,
+        );
+        assert_eq!(copy, PlayCopy::FoldersUnsure("sorting is on".into()));
+        assert!(
+            labels.is_empty(),
+            "no 'the copy Play starts' next to 'can't tell'"
+        );
+        // A sure copy with folders is labelled.
+        let (copy, labels) = copy_from(
+            "retroarch",
+            "RetroArch".into(),
+            &SaveFoldersState::Known,
+            &folders,
+        );
+        assert_eq!(copy, PlayCopy::Known);
+        assert_eq!(labels.len(), 1);
     }
 
     #[test]
