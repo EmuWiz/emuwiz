@@ -752,6 +752,9 @@ pub(super) struct Library {
     /// The library file and its format when it waits for an upgrade the
     /// person has not yet agreed to.
     pub upgrade: Option<(std::path::PathBuf, i64)>,
+    /// Says which thread freed this library.
+    #[cfg(test)]
+    pub freed_on: Option<super::free_later::DropProbe>,
 }
 
 /// Reference-data facts used to explain unconfirmed identities. Filled when the

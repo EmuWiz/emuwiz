@@ -52,6 +52,7 @@ mod equivalent_duplicates;
 mod error_summary;
 mod folder_check;
 mod frame_watch;
+mod free_later;
 mod game_cheats;
 mod game_dat_check;
 mod game_detail_blue;
@@ -1086,7 +1087,9 @@ impl App {
             }
             None => self.activity.finish(id, loaded, None),
         }
-        self.library = library;
+        // The old list is freed elsewhere: this frame still holds a copy, and
+        // freeing it here could hold the window for seconds.
+        free_later::free_shared(std::mem::replace(&mut self.library, library));
         // Play asks this library which discs make one game: the launch side
         // holds no library snapshot of its own until a scan loads one.
         self.library.publish_launch_media();
@@ -1125,7 +1128,9 @@ impl App {
         // opened, but it is not needed to make Home or Games usable.
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
-        self.artwork.index = None;
+        if let Some(index) = self.artwork.index.take() {
+            free_later::free_shared(index);
+        }
         self.artwork.index_loading = false;
         self.index_job = None;
     }

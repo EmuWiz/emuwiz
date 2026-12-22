@@ -162,7 +162,9 @@ impl super::App {
 
     /// Drops every duplicate result, preview and the problems built from them.
     pub(super) fn forget_duplicate_results(&mut self) {
-        self.duplicate_report = None;
+        if let Some(report) = self.duplicate_report.take() {
+            super::free_later::free(report);
+        }
         self.repair_preview = None;
         self.repair_confirm = false;
         self.problem_summary = None;
