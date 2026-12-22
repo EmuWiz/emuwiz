@@ -47,6 +47,12 @@ impl ConfiguredCatalogue {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread built a list of the installed catalogues.
+    pub(super) static LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Ambiguous IDs (including collisions between stores) are withheld, never
 /// resolved by map insertion order. Disabled and missing sources are absent.
 pub fn configured_catalogues(
@@ -63,6 +69,8 @@ pub fn configured_catalogues_among(
     inputs: CatalogueInventoryInputs<'_>,
     wanted: Option<&HashSet<String>>,
 ) -> HashMap<String, ConfiguredCatalogue> {
+    #[cfg(test)]
+    LISTS_BUILT.with(|built| built.set(built.get() + 1));
     let is_wanted = |id: &str| wanted.is_none_or(|wanted| wanted.contains(id));
     let mut rows = HashMap::new();
     let mut seen = HashSet::new();
@@ -222,9 +230,11 @@ pub fn resolve_configured_catalogue(
 }
 
 /// [`resolve_configured_catalogue`] against an already computed set of
-/// configured catalogues. Building that set hashes every installed catalogue
-/// file, so a run that looks up many catalogues builds it once and passes it
-/// here; the answer is the same as long as `rows` came from the same `inputs`.
+/// configured catalogues. Building that set opens and checks every installed
+/// catalogue file, so a run that looks up many catalogues builds it once and
+/// passes it here. A catalogue whose file is no longer the one `rows` was
+/// built from is refused: its contents must never be used under the digest of
+/// the earlier file.
 pub fn resolve_configured_catalogue_in(
     rows: &HashMap<String, ConfiguredCatalogue>,
     source_id: &str,
@@ -233,5 +243,14 @@ pub fn resolve_configured_catalogue_in(
     let row = rows.get(source_id).ok_or_else(|| {
         "the catalogue is disabled, removed, unavailable or ambiguous".to_string()
     })?;
-    resolve_catalogue(&row.reference, inputs).map_err(|error| error.to_string())
+    let resolved = resolve_catalogue(&row.reference, inputs).map_err(|error| error.to_string())?;
+    // Looked at after reading, so a file replaced before or during it is seen.
+    if let Some(listed) = &row.sha256 {
+        let now = bounded_sha256(&row.path, inputs.limits.max_file_size)
+            .map_err(|error| error.to_string())?;
+        if now != *listed {
+            return Err("the catalogue changed while it was in use; check again".to_string());
+        }
+    }
+    Ok(resolved)
 }

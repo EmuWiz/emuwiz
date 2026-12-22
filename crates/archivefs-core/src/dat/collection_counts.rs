@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use super::catalogue_selection::CatalogueInventoryInputs;
-use super::configured_catalogues::{configured_catalogues, resolve_configured_catalogue};
+use super::configured_catalogues::{configured_catalogues, resolve_configured_catalogue_in};
 use super::reaudit::{
     FirstMatchScope, FirstMatchWait, old_location_rows, plan_first_matching_in, unless_stopped,
 };
@@ -221,7 +221,7 @@ fn counts_by_game(
     let for_platform = |platform: &str| {
         super::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
     };
-    let resolve = |source: &str| resolve_configured_catalogue(source, inputs);
+    let resolve = |source: &str| resolve_configured_catalogue_in(&configured, source, inputs);
 
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let archives = db.load_archives().map_err(|e| e.to_string())?;
@@ -303,8 +303,8 @@ fn counts_by_game(
         }
         place(counts.by_system.entry(system).or_default(), &facts);
     }
-    counts.extras =
-        super::extras_lists::extras_proposals(database_path, inputs).unwrap_or_default();
+    counts.extras = super::extras_lists::extras_proposals_in(&configured, database_path, inputs)
+        .unwrap_or_default();
     Ok(counts)
 }
 

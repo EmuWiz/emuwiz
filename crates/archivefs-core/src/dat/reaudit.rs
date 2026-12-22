@@ -1247,6 +1247,20 @@ impl ReauditCatalogues {
         super::configured_catalogues::resolve_configured_catalogue(source_id, self.inputs())
     }
 
+    /// [`Self::resolve`] with the list from [`Self::configured`], for a run that
+    /// looks up many catalogues. One whose file changed since is refused.
+    pub fn resolve_in(
+        &self,
+        configured: &HashMap<String, ConfiguredCatalogue>,
+        source_id: &str,
+    ) -> Result<ResolvedCatalogue, String> {
+        super::configured_catalogues::resolve_configured_catalogue_in(
+            configured,
+            source_id,
+            self.inputs(),
+        )
+    }
+
     /// The one usable game catalogue for a system, by the rule Check Games
     /// uses: none, exactly one, or several for the person to choose from.
     pub fn for_platform(&self, platform: &str) -> Result<ResolvedCatalogue, CatalogueResolveError> {

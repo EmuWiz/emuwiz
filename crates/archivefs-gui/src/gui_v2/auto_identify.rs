@@ -1181,7 +1181,7 @@ fn production_pass(
         &AutoPassInputs {
             configured: &configured,
             for_platform: &|platform| catalogues.for_platform(platform),
-            resolve: &|id| catalogues.resolve(id),
+            resolve: &|id| catalogues.resolve_in(&configured, id),
             trusted: &trusted,
             gate: &archivefs_core::dat::rename_apply::writer_gate::check,
             make_backup: &|path| {

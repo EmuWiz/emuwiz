@@ -1782,6 +1782,47 @@ mod first_matching {
         )
     }
 
+    /// Building the list opens every installed catalogue. Once per catalogue
+    /// looked up made the first count of a large set take minutes.
+    #[test]
+    fn a_count_builds_the_list_of_catalogues_once_however_many_there_are() {
+        use crate::dat::configured_catalogues::LISTS_BUILT;
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &raw_disk(3))]);
+        f.add(1, "game.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
+        f.sized();
+        let mut registry = x68000_lists(&f, 5);
+        // An extras list and its main list are both looked up as well.
+        let path = f.dir.path().join("x68k-0.dat");
+        let mut extras = DatSourceEntry::new("extras", "x68k-0 (Video)", path, DatSourceKind::File);
+        validated(&mut extras);
+        registry.add(extras).unwrap();
+        let before = LISTS_BUILT.with(|built| built.get());
+        let counts =
+            crate::dat::collection_counts::collection_counts(&f.db, inputs_for(&registry, &f))
+                .unwrap();
+        assert_eq!(counts.ready_to_check, 1, "{counts:?}");
+        assert_eq!(LISTS_BUILT.with(|built| built.get()) - before, 1);
+    }
+
+    #[test]
+    fn a_catalogue_replaced_after_the_list_was_built_is_refused() {
+        use crate::dat::configured_catalogues::{
+            configured_catalogues, resolve_configured_catalogue_in,
+        };
+        let f = Fixture::x68000(&[as_dim(ONE_DISK, &raw_disk(3))]);
+        let registry = x68000_lists(&f, 2);
+        let inputs = inputs_for(&registry, &f);
+        let configured = configured_catalogues(inputs);
+        let resolve = |id: &str| resolve_configured_catalogue_in(&configured, id, inputs);
+        assert!(resolve("x68k-0").is_ok());
+        let path = f.dir.path().join("x68k-0.dat");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("synthetic-0", "synthetic-9")).unwrap();
+        let refused = resolve("x68k-0").err().expect("a changed file is noticed");
+        assert!(refused.contains("changed"), "{refused}");
+        assert!(resolve("x68k-1").is_ok(), "the other list is unaffected");
+    }
+
     #[test]
     fn an_older_undecided_x68000_answer_is_read_once_more() {
         let disk = raw_disk(3);

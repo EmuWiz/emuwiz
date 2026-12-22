@@ -755,11 +755,12 @@ fn run_first_time(
         include_remote,
         confirmed_remote,
     } = options;
+    let configured = catalogues.configured();
     let mut first = plan_first_matching_in(
         database,
-        &catalogues.configured(),
+        &configured,
         &|platform| catalogues.for_platform(platform),
-        &|source_id| catalogues.resolve(source_id),
+        &|source_id| catalogues.resolve_in(&configured, source_id),
         FirstMatchScope {
             platform,
             game,
