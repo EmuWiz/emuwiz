@@ -226,7 +226,8 @@ fn switched_off_launches_are_recorded_for_save_safety_and_not_kept_as_history() 
     assert_eq!(
         status(dir.path(), "ProbeEmu", "native", &v1),
         PrecedingSession::CleanExit {
-            session_id: last.session_id.clone()
+            session_id: last.session_id.clone(),
+            save_write_failed: None,
         }
     );
 
@@ -274,7 +275,8 @@ fn switched_off_a_crash_and_a_clean_exit_are_detected_as_when_on() {
         assert_eq!(
             after_clean,
             PrecedingSession::CleanExit {
-                session_id: clean.session_id.clone()
+                session_id: clean.session_id.clone(),
+                save_write_failed: None,
             },
             "history on: {on}"
         );
@@ -446,7 +448,8 @@ fn clearing_keeps_the_save_safety_status_and_a_running_session() {
     assert_eq!(
         status(dir.path(), "Dolphin", "native", &v1),
         PrecedingSession::CleanExit {
-            session_id: open.session_id.clone()
+            session_id: open.session_id.clone(),
+            save_write_failed: None,
         }
     );
     // A later launch is history again.

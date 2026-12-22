@@ -486,6 +486,17 @@ fn tosec_non_game_collections_are_extras_or_not_games() {
 }
 
 #[test]
+fn a_tosec_homebrew_list_names_its_system_but_is_not_the_ordinary_list() {
+    for (name, platform) in [
+        ("Nintendo Game Boy - Homebrew - Games", "Game Boy"),
+        ("Atari 2600 & VCS - Homebrew - Games - [BIN]", "Atari2600"),
+        ("Atari Jaguar - Homebrew - Games - [J64]", "Atari Jaguar"),
+    ] {
+        assert_eq!(extras(&tosec(name), platform), "homebrew games", "{name}");
+    }
+}
+
+#[test]
 fn a_missing_or_blank_header_name_is_never_guessed() {
     assert_eq!(
         recognise_catalogue(None, Some(DatEcosystem::NoIntro)),

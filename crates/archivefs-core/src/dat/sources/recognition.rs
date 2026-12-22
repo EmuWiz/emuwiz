@@ -1,10 +1,11 @@
-//! Recognised systems for the registered catalogues, and the one explicit
-//! step that applies the safe ones.
+//! Recognised systems for the registered catalogues, and the one step that
+//! applies the safe ones: for the person, or by itself
+//! ([`apply_automatic_matches`]).
 //!
 //! Validation records each file catalogue's header (see
-//! [`super::RecordedDatHeader`]). Nothing here changes a setting on its own:
-//! [`recognition_rows`] and [`safe_matches`] only describe, and
-//! [`apply_safe_matches`] is the single write. It writes nothing unless the
+//! [`super::RecordedDatHeader`]). [`recognition_rows`] and [`safe_matches`]
+//! only describe, and [`apply_safe_matches`] is the single write that sets a
+//! system. It writes nothing unless the
 //! settings file is byte-for-byte what the preview was made from and every
 //! catalogue in the preview is still exactly the file whose header was read.
 //! It assigns systems only; it never enables a catalogue, reads a game file,
@@ -22,6 +23,7 @@ use super::{
     RecognitionReceipt,
 };
 use crate::dat::catalogue_recognition::{CatalogueRecognition, recognise_catalogue, same_platform};
+use crate::dat::model::DatEcosystem;
 
 /// How far recognition got for one catalogue.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +77,8 @@ pub struct RecognitionRow {
     pub display_name: String,
     /// The catalogue file or folder, as saved.
     pub path: std::path::PathBuf,
+    /// Switched on by the person.
+    pub enabled: bool,
     /// The catalogue's own header name from its current check, so a person
     /// can see exactly what they are choosing.
     pub header_name: Option<String>,
@@ -87,6 +91,10 @@ pub struct RecognitionRow {
     /// Who set the system, as saved.
     pub origin: PlatformProvenance,
     pub group: RecognitionGroup,
+    /// It has no checksum game files can be compared with, so it verifies
+    /// nothing. Never set for arcade lists, which have their own check, nor
+    /// for a list last checked before this was recorded.
+    pub no_checksums: bool,
 }
 
 /// Recognition for one catalogue from its last validation, without reading
@@ -145,17 +153,15 @@ fn group(entry: &DatSourceEntry, state: &RecognitionState) -> RecognitionGroup {
 /// A catalogue that already has a system. Nothing here changes the setting;
 /// it only says whether the catalogue's current header backs it.
 ///
-/// A header that names nothing usable (not a game list, several systems, an
-/// unsupported system, no name) never counts as agreeing. Extras, or one
-/// system of several the header names, back only a system the person chose;
-/// a system set automatically must still match an ordinary game list.
+/// A system set automatically must match an ordinary game list. One the
+/// person chose also stands where the header leaves the system open
+/// ([`CatalogueRecognition::allows_choice`]); a header that names another
+/// system, several systems or no games never counts as agreeing.
 fn assigned_group(
     entry: &DatSourceEntry,
     assigned: &str,
     state: &RecognitionState,
 ) -> RecognitionGroup {
-    // Only a person's own choice may stand for extras or for one system of
-    // several; a recognised or unrecorded system must match a game list.
     let chosen = entry.platform_provenance() == PlatformProvenance::ChosenByPerson;
     let set = crate::canonical_platform_for_alias(assigned);
     let names = |platform: &str| set.is_some_and(|set| same_platform(set, platform));
@@ -163,15 +169,7 @@ fn assigned_group(
         RecognitionState::Recognised(recognition) => {
             let backed = match recognition {
                 CatalogueRecognition::Games { platform } => names(platform),
-                CatalogueRecognition::Extras { platform, .. }
-                | CatalogueRecognition::NeedsReview { platform, .. } => chosen && names(platform),
-                CatalogueRecognition::Ambiguous { platforms } => {
-                    chosen && platforms.iter().any(|platform| names(platform))
-                }
-                CatalogueRecognition::SeveralSystems
-                | CatalogueRecognition::NotGames { .. }
-                | CatalogueRecognition::NotRecognised { .. }
-                | CatalogueRecognition::NoName => false,
+                _ => chosen && set.is_some_and(|set| recognition.allows_choice(set)),
             };
             if backed {
                 RecognitionGroup::AlreadySet
@@ -203,6 +201,7 @@ pub fn recognition_rows(registry: &DatSourceRegistry) -> Vec<RecognitionRow> {
                 source_id: entry.id.clone(),
                 display_name: entry.display_name.clone(),
                 path: entry.path.clone(),
+                enabled: entry.enabled,
                 header_name: matches!(state, RecognitionState::Recognised(_))
                     .then(|| entry.health.current_header()?.name.clone())
                     .flatten(),
@@ -210,6 +209,11 @@ pub fn recognition_rows(registry: &DatSourceRegistry) -> Vec<RecognitionRow> {
                 assigned_by_recognition: assigned_by_recognition(entry),
                 origin: entry.platform_provenance(),
                 group: group(entry, &state),
+                no_checksums: entry.health.comparable_checksums == Some(false)
+                    && !matches!(
+                        entry.health.current_header().and_then(|h| h.ecosystem),
+                        Some(DatEcosystem::MAMEArcade | DatEcosystem::FBNeo)
+                    ),
                 state,
             }
         })
@@ -221,6 +225,48 @@ pub fn recognition_rows(registry: &DatSourceRegistry) -> Vec<RecognitionRow> {
             .then_with(|| a.source_id.cmp(&b.source_id))
     });
     rows
+}
+
+/// What a registered catalogue does for the library now, for a page to say.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CatalogueUse {
+    /// It has a system its header allows, so that system's games are checked
+    /// against it.
+    InUse,
+    /// Switched off by the person, or waiting for its system.
+    SwitchedOff,
+    /// No system is set, so no game is checked against it.
+    #[default]
+    NoSystem,
+    /// A system is set, but the header rules it out: no game is checked
+    /// against it. Holds what the header says.
+    Refused { says: String },
+    /// A system is set, but no entry has a checksum to compare games with.
+    NoChecksums,
+    /// Its file must be checked first.
+    NotChecked,
+}
+
+impl RecognitionRow {
+    pub fn catalogue_use(&self) -> CatalogueUse {
+        if !self.enabled {
+            return CatalogueUse::SwitchedOff;
+        }
+        match self.group {
+            // A folder is read as a whole; it is never one system's list.
+            _ if self.state == RecognitionState::Folder => CatalogueUse::NoSystem,
+            RecognitionGroup::AlreadySet if self.no_checksums => CatalogueUse::NoChecksums,
+            RecognitionGroup::AlreadySet => CatalogueUse::InUse,
+            RecognitionGroup::NeedsCheck => CatalogueUse::NotChecked,
+            RecognitionGroup::Conflict => CatalogueUse::Refused {
+                says: match &self.state {
+                    RecognitionState::Recognised(recognition) => recognition.describe(),
+                    _ => String::new(),
+                },
+            },
+            _ => CatalogueUse::NoSystem,
+        }
+    }
 }
 
 /// One system "Apply all safe matches" would set, with the exact evidence it
@@ -245,6 +291,32 @@ pub fn safe_matches(registry: &DatSourceRegistry) -> Vec<SafeMatch> {
             .then_with(|| a.source_id.cmp(&b.source_id))
     });
     matches
+}
+
+/// Sets the system of every safe match in the saved settings without anybody
+/// asking, through [`apply_safe_matches`], so Undo reverses it like any other
+/// apply. Leaves out catalogues whose system the person undid or cleared
+/// ([`DatSourceEntry::automatic_system_declined`]). Returns `None`, writing
+/// nothing, when there is nothing to set.
+///
+/// Reads the settings and looks at each unassigned catalogue's size and
+/// modification time only, so it can run at every start.
+pub fn apply_automatic_matches(config_path: &Path) -> Result<Option<AppliedMatches>, ApplyRefusal> {
+    let (config, revision) = load_dat_sources_config_with_revision(config_path)
+        .map_err(|error| ApplyRefusal::Settings(DatSourcesSaveError::Failed(error)))?;
+    let (registry, _) = DatSourceRegistry::from_config(&config);
+    let mut matches: Vec<SafeMatch> = registry
+        .entries()
+        .iter()
+        // Cheapest first: an assigned catalogue's file is not looked at.
+        .filter(|entry| entry.platform.is_none() && !entry.automatic_system_declined)
+        .filter_map(safe_match)
+        .collect();
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    matches.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+    apply_safe_matches(config_path, &revision, &registry, &matches).map(Some)
 }
 
 fn safe_match(entry: &DatSourceEntry) -> Option<SafeMatch> {
@@ -372,6 +444,7 @@ pub fn apply_safe_matches(
             entry.platform = Some(item.platform.to_string());
             entry.platform_recognised_from = Some(item.header_name.clone());
             entry.platform_chosen_by_person = false;
+            entry.automatic_system_declined = false;
             entry.recognition_receipt = Some(RecognitionReceipt {
                 batch: batch.clone(),
                 platform: item.platform.to_string(),
@@ -502,6 +575,7 @@ pub fn undo_apply(
         if still_as_applied(entry, &receipt) {
             entry.platform = None;
             entry.platform_recognised_from = None;
+            entry.automatic_system_declined = true;
             cleared.push(id.clone());
         } else {
             // Changed afterwards by something that does not record who set

@@ -483,8 +483,9 @@ fn find_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
                     .to_string()
             }
             "profile_selection_required" => {
-                "You have more than one RetroArch, and EmuWiz cannot tell which one to add cheats \
-                 to, so nothing was changed."
+                "You have more than one RetroArch, and EmuWiz cannot tell which one you play \
+                 this in, so nothing was changed. Open Emulators, choose RetroArch, pick the one \
+                 you use, then try again."
                     .to_string()
             }
             _ => format!("This RetroArch cannot be used: {}", e.detail),

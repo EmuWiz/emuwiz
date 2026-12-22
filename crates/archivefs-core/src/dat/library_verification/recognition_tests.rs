@@ -123,11 +123,51 @@ fn source_code_named_after_a_system_is_refused() {
 #[test]
 fn a_trimmed_name_is_not_a_match() {
     // "PlayStation Mobile" is not the PlayStation.
-    assert!(refused_for_platform(preview_for(
-        "Sony - PlayStation Mobile (PSN)",
+    let header = "Sony - PlayStation Mobile (PSN)";
+    assert!(refused_for_platform(preview_for(header, None, "PSX")));
+    assert!(preview_with(header, Some("PSX"), true, "PSX").is_err());
+    // EmuWiz doesn't know that system, so the person's own choice counts.
+    assert!(!refused_for_platform(preview_for(
+        header,
         Some("PSX"),
         "PSX"
     )));
+}
+
+/// dev.10.4 refused this list even after the person chose Game Boy for it.
+#[test]
+fn a_homebrew_list_is_used_for_the_system_the_person_chose() {
+    let header = "Nintendo Game Boy - Homebrew - Games";
+    assert!(preview_for(header, Some("Game Boy"), "Game Boy").is_ok());
+    // Never by itself, and never for a system it does not name.
+    assert!(refused_for_platform(preview_for(header, None, "Game Boy")));
+    assert!(preview_with(header, Some("Game Boy"), true, "Game Boy").is_err());
+    assert!(refused_for_platform(preview_for(
+        header,
+        Some("NES"),
+        "NES"
+    )));
+}
+
+#[test]
+fn a_header_that_names_no_known_system_counts_for_the_persons_choice_only() {
+    for header_xml in ["<name>My own collection</name>", ""] {
+        let preview = |assigned, recognised, unrecorded| {
+            preview_header(
+                header_xml,
+                "catalogue.dat",
+                assigned,
+                recognised,
+                unrecorded,
+                "Game Boy",
+            )
+        };
+        assert!(preview(Some("Game Boy"), false, false).is_ok());
+        assert!(refused_for_platform(preview(None, false, false)));
+        assert!(preview(Some("Game Boy"), true, false).is_err());
+        assert!(preview(Some("Game Boy"), false, true).is_err());
+        assert!(preview(Some("NES"), false, false).is_err());
+    }
 }
 
 #[test]

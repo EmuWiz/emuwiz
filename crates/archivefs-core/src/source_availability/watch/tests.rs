@@ -113,6 +113,13 @@ fn facts_and_content_come_off_the_calling_thread_and_an_unchanged_file_is_read_o
         Some(&5)
     );
     assert_eq!(watch.jobs_run(), 3);
+    // The reader's count falls just after its answer is handed over; on a
+    // busy machine that is a moment later, not at the same instant.
+    let until = Instant::now() + Duration::from_secs(20);
+    while watch.readers() > 0 {
+        assert!(Instant::now() < until, "a reader was never released");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(watch.readers(), 0);
 }
 

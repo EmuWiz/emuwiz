@@ -630,7 +630,26 @@ pub fn preview_with(
 ) -> crate::Result<Vec<Candidate>> {
     let rules = load(store)?.rules;
     let mut found: BTreeMap<(PathBuf, String), Candidate> = BTreeMap::new();
-    for game in database.games_with_folder_systems()? {
+    // One read of the library. Each candidate folder used to scan every row
+    // again (a path prefix cannot use an index), once per folder.
+    let started = std::time::Instant::now();
+    let all_games = database.all_folder_games()?;
+    log::info!(
+        "confirmed folders: read {} games in {:?}",
+        all_games.len(),
+        started.elapsed()
+    );
+    for game in all_games.iter().filter(|game| {
+        game.current.as_ref().is_some_and(|(_, source)| {
+            matches!(
+                source.as_str(),
+                "folder_alias"
+                    | crate::database::CUSTOM_FOLDER_ALIAS_SOURCE
+                    | crate::database::SOURCE_PLATFORM_ASSIGNMENT_SOURCE
+                    | CONFIRMED_FOLDER_SOURCE
+            )
+        })
+    }) {
         let Some((platform, source)) = &game.current else {
             continue;
         };
@@ -640,7 +659,7 @@ pub fn preview_with(
                 Some(rule) => rule.folder.clone(),
                 None => continue,
             },
-            _ => platform_folder(&game, platform),
+            _ => platform_folder(game, platform),
         };
         let entry = found
             .entry((folder.clone(), platform.clone()))
@@ -668,17 +687,17 @@ pub fn preview_with(
     for (folder, platform) in candidates {
         let mut conflicts = 0;
         let mut mixed = 0;
-        for game in database.games_in_folder(&folder)? {
+        for game in all_games
+            .iter()
+            .filter(|game| game.path != folder && game.path.starts_with(&folder))
+        {
             let Some((other, source)) = &game.current else {
                 continue;
             };
             if other == &platform {
                 continue;
             }
-            match (
-                from_folder(source),
-                in_own_folder(&game, &folder, &platform),
-            ) {
+            match (from_folder(source), in_own_folder(game, &folder, &platform)) {
                 (true, true) => {}
                 (true, false) => mixed += 1,
                 (false, _) => conflicts += 1,
@@ -690,6 +709,11 @@ pub fn preview_with(
             candidate.reach = reach(prober, &candidate.folder);
         }
     }
+    log::info!(
+        "confirmed folders: preview of {} folders ready in {:?}",
+        found.len(),
+        started.elapsed()
+    );
     Ok(found.into_values().collect())
 }
 

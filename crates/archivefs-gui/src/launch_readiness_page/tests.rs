@@ -12,7 +12,6 @@
 //! clicks, which the rest of this app's test suites also never do.
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -174,8 +173,10 @@ fn planned_openmsx_mx1_candidate_hands_core_machine_to_shared_launcher() {
     let content = directory.path().join("verified.mx1");
     std::fs::write(&content, vec![0x41; 0x8000]).unwrap();
     let executable = directory.path().join("openmsx");
-    std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(
+        &executable,
+        b"#!/bin/sh\nexit 0\n",
+    );
     let candidate = LaunchCandidate {
         target: LaunchTarget::Standalone {
             adapter_id: "openmsx",
@@ -237,8 +238,10 @@ fn openmsx_request_refuses_an_unsupported_cartridge_extension() {
     let content = directory.path().join("unknown.rom");
     std::fs::write(&content, vec![0x41; 0x8000]).unwrap();
     let executable = directory.path().join("openmsx");
-    std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(
+        &executable,
+        b"#!/bin/sh\nexit 0\n",
+    );
     let candidate = LaunchCandidate {
         target: LaunchTarget::Standalone {
             adapter_id: "openmsx",
@@ -279,8 +282,10 @@ fn verified_pbp_candidate_reaches_the_existing_ppsspp_launch_request() {
     std::fs::write(&settings, "").unwrap();
 
     let executable = temp.path().join("PPSSPP");
-    std::fs::write(&executable, b"test executable fixture").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(
+        &executable,
+        b"test executable fixture",
+    );
     let roots = archivefs_core::patch_manager::PpssppProfileDiscoveryRoots {
         home,
         xdg_config_home,
@@ -388,8 +393,10 @@ fn planned_openmsx_msx2_cartridge_handoff_keeps_the_msx2_cbios_binding() {
     let content = directory.path().join("verified.mx2");
     std::fs::write(&content, vec![0x42; 0x10000]).unwrap();
     let executable = directory.path().join("openmsx");
-    std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(
+        &executable,
+        b"#!/bin/sh\nexit 0\n",
+    );
     let candidate = LaunchCandidate {
         target: LaunchTarget::Standalone {
             adapter_id: "openmsx",
@@ -426,8 +433,10 @@ fn planned_openmsx_msx2_cartridge_handoff_keeps_the_msx2_cbios_binding() {
 fn openmsx_process_uses_the_shared_running_and_exit_lifecycle() {
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("openmsx-fixture");
-    std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(
+        &executable,
+        b"#!/bin/sh\nexit 0\n",
+    );
     let process = archivefs_core::launch::process_spawn::spawn_watched_process(
         &archivefs_core::launch::process_spawn::PreparedProcessCommand {
             executable,
@@ -2532,8 +2541,10 @@ fn build_ready_dolphin_fixture(label: &str) -> ReadyDolphinFixture {
     std::fs::write(profile_root.join("Config/Dolphin.ini"), b"[Core]\n").unwrap();
     let executable = fixture.path("bin/dolphin-emu");
     std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
-    std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(
+        &executable,
+        b"#!/bin/sh\nexit 0\n",
+    );
     let content_path = fixture.path("games/game.iso");
     std::fs::create_dir_all(content_path.parent().unwrap()).unwrap();
     std::fs::write(&content_path, gamecube_iso_bytes(b"GALE01")).unwrap();
@@ -3229,8 +3240,10 @@ fn build_ready_pcsx2_fixture(label: &str) -> ReadyPcsx2Fixture {
     .unwrap();
     let executable = fixture.path("bin/pcsx2-qt");
     std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
-    std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(
+        &executable,
+        b"#!/bin/sh\nexit 0\n",
+    );
     roots.explicit_executables.push(executable.clone());
     let content_path = fixture.path("games/game.iso");
     std::fs::create_dir_all(content_path.parent().unwrap()).unwrap();

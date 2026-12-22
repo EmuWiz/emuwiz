@@ -80,6 +80,8 @@ const UNDONE_WITH_TROUBLE: &str = "The file was changed, but Undo did not finish
 pub(crate) struct AddToRetroArch {
     step: Step,
     target: Option<Target>,
+    /// Something new is to be read or answered: bring it into view once.
+    reveal: bool,
     /// Set only by tests, which never touch the person's own.
     pub(crate) test_place: Option<Place>,
 }
@@ -327,10 +329,12 @@ impl AddToRetroArch {
             })
         }));
         self.target = Some(target);
+        self.reveal = true;
     }
 
     /// Takes in what the worker has said so far.
     pub(crate) fn poll(&mut self) {
+        let waited = self.busy();
         self.step = match std::mem::take(&mut self.step) {
             Step::Checking(from) => match answer(&from) {
                 None => Step::Checking(from),
@@ -352,6 +356,7 @@ impl AddToRetroArch {
             },
             other => other,
         };
+        self.reveal |= waited && !self.busy();
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -429,6 +434,16 @@ impl AddToRetroArch {
     /// the page is still making sure that the confirmation holds.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, checking: bool, notice: Option<&str>) -> bool {
         self.poll();
+        let shown = ui.vertical(|ui| self.show_step(ui, checking, notice));
+        // The button is further up a long page: without this, the question it
+        // leads to can appear out of sight, as if nothing had happened.
+        if std::mem::take(&mut self.reveal) {
+            shown.response.scroll_to_me(None);
+        }
+        shown.inner
+    }
+
+    fn show_step(&mut self, ui: &mut egui::Ui, checking: bool, notice: Option<&str>) -> bool {
         let mut confirmed = false;
         let ctx = ui.ctx().clone();
         let mut next = None;
@@ -687,6 +702,54 @@ mod tests {
         };
         assert!(matches!(&listed.said, Some(Err(why)) if why.contains("core changed")));
         assert_eq!(cht_add::named(&listed.cheats[0].1), "Mine (off)");
+    }
+
+    /// On a long page the question appears below the button that asked for it.
+    #[test]
+    fn the_question_comes_into_view_once_and_then_leaves_scrolling_alone() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let frame = std::cell::Cell::new(0);
+        // How far down the page is, and where the answer ends in the window.
+        let look = |add: &mut AddToRetroArch, back_to_top: bool| {
+            let mut seen = (0.0, 0.0);
+            for i in 0..40 {
+                frame.set(frame.get() + 1);
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(frame.get()) * 0.05),
+                    predicted_dt: 0.05,
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut area = egui::ScrollArea::vertical();
+                        if back_to_top && i == 0 {
+                            area = area.vertical_scroll_offset(0.0);
+                        }
+                        let out = area.show(ui, |ui| {
+                            ui.add_space(2000.0);
+                            add.show(ui, false, None);
+                            let end = ui.cursor().top();
+                            ui.add_space(2000.0);
+                            end
+                        });
+                        seen = (out.state.offset.y, out.inner);
+                    });
+                });
+            }
+            seen
+        };
+        let (sender, receiver) = channel();
+        let mut add = AddToRetroArch {
+            step: Step::Checking(receiver),
+            ..Default::default()
+        };
+        assert_eq!(look(&mut add, false).0, 0.0, "nothing new to show yet");
+        sender.send(Err("Close RetroArch first".into())).unwrap();
+        let (offset, end) = look(&mut add, false);
+        assert!(offset > 0.0 && end <= screen.bottom(), "{offset} {end}");
+        assert_eq!(look(&mut add, true).0, 0.0, "the player scrolls freely");
     }
 
     /// The title never says that nothing was added when the file was changed.

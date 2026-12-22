@@ -1373,7 +1373,14 @@ impl ReadinessSources<'_> {
                                 adapter_id: "pcsx2",
                                 profile_id: profile.profile_id.clone(),
                                 profile_path: Some(profile.configuration_path.clone()),
-                                eligible: profile.eligible,
+                                // Offered only when Play can bind a program to
+                                // it: a settings folder whose program is not
+                                // the chosen installation is never offered.
+                                eligible: archivefs_core::patch_manager::resolve_pcsx2_native_launch_binding(
+                                    profile,
+                                    &context.roots,
+                                )
+                                .is_ok(),
                                 firmware: archivefs_core::launch::pcsx2_firmware_readiness(
                                     verification,
                                 ),
@@ -1679,7 +1686,12 @@ impl ReadinessSources<'_> {
                     adapter_id: "duckstation",
                     profile_id: profile.profile_id.clone(),
                     profile_path: Some(profile.configuration_path.clone()),
-                    eligible: profile.eligible,
+                    eligible:
+                        archivefs_core::patch_manager::resolve_duckstation_native_launch_binding(
+                            profile,
+                            &selection.roots,
+                        )
+                        .is_ok(),
                     firmware: archivefs_core::launch::duckstation_firmware_readiness(
                         inspection.inspection.health.bios,
                     ),
@@ -1707,7 +1719,10 @@ impl ReadinessSources<'_> {
                     adapter_id: "ppsspp",
                     profile_id: profile.profile_id.clone(),
                     profile_path: Some(profile.configuration_path.clone()),
-                    eligible: profile.eligible,
+                    eligible: archivefs_core::patch_manager::resolve_ppsspp_native_launch_binding(
+                        profile,
+                    )
+                    .is_ok(),
                     firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
                 }
             }));
@@ -1733,7 +1748,10 @@ impl ReadinessSources<'_> {
                     adapter_id: "rpcs3",
                     profile_id: profile.profile_id.clone(),
                     profile_path: Some(profile.configuration_path.clone()),
-                    eligible: profile.eligible,
+                    eligible: archivefs_core::patch_manager::resolve_rpcs3_native_launch_binding(
+                        profile,
+                    )
+                    .is_ok(),
                     firmware: archivefs_core::launch::rpcs3_firmware_readiness(
                         &inspection.health.firmware,
                     ),
@@ -1776,7 +1794,10 @@ impl ReadinessSources<'_> {
                     adapter_id: "melonds",
                     profile_id: profile.profile_id.clone(),
                     profile_path: Some(profile.configuration_path.clone()),
-                    eligible: profile.eligible,
+                    eligible: archivefs_core::patch_manager::resolve_melonds_native_launch_binding(
+                        profile,
+                    )
+                    .is_ok(),
                     firmware: archivefs_core::launch::melonds_firmware_readiness(&profile.firmware),
                 }
             }));
@@ -2160,6 +2181,14 @@ impl ReadinessSources<'_> {
             }
             _ => None,
         };
+        let chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
+            &standalone_profiles,
+            archivefs_core::emulator_install_choice::chosen_copy_problem,
+        );
+        crate::emulator_setup::chosen_copy::add_missing_entries(
+            &mut standalone_profiles,
+            &chosen_unusable,
+        );
         let mut plan = archivefs_core::launch::build_launch_plan(
             &identity_status,
             &content,
@@ -2319,6 +2348,8 @@ impl ReadinessSources<'_> {
                 },
             );
         }
+        // A chosen installation that has gone: say so, never "not eligible".
+        crate::emulator_setup::chosen_copy::explain(&mut plan, &chosen_unusable);
         // After the unverified lane's own warning step: an Amiberry try on
         // the library-platform local route gets its "game not identified"
         // warning here, and a refused Amiberry shows its own reason.

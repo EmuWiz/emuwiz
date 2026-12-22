@@ -70,6 +70,9 @@ pub(super) struct NativeWorkflows {
     lookup_online_requested: bool,
     /// Set by an explicit "Check again": the library is read again too.
     library_reload_requested: bool,
+    /// The last scan run seen here (None: not looked yet), so a scan started
+    /// from Sources reaches the Library and the other pages.
+    scan_run_seen: Option<Option<i64>>,
     /// Set by the Launch page's "Confirm for this folder…" shortcut: the
     /// folder and system for the Folder systems page to tick.
     folder_confirm_requested: Option<(PathBuf, String)>,
@@ -699,6 +702,7 @@ impl NativeWorkflows {
             app,
             lookup_online_requested: false,
             library_reload_requested: false,
+            scan_run_seen: None,
             folder_confirm_requested: None,
             romm_title_setting: None,
             romm_title_setting_error: None,
@@ -785,6 +789,11 @@ impl NativeWorkflows {
     /// and every other caller are gated by the same answer.
     pub(super) fn source_action_available(&self) -> bool {
         self.app.source_action_available()
+    }
+
+    /// A game or library work is running: scheduled maintenance waits.
+    pub(super) fn maintenance_hold_off(&self) -> bool {
+        self.launch_active() || !self.app.database_writers_idle()
     }
 
     pub(super) fn poll(&mut self, context: &egui::Context, activity: &mut Activity) {
@@ -878,7 +887,11 @@ impl NativeWorkflows {
             let failure = error
                 .clone()
                 .map(|error| self.launch_failure_in_words(error));
-            self.session_tracking.launch_finished(error.clone());
+            let marks = match self.launch_kind {
+                Some(LaunchKind::RetroArch) => self.app.launch_retroarch.session_marks(),
+                _ => None,
+            };
+            self.session_tracking.launch_finished(error.clone(), marks);
             super::kept_copies::session_ended(self.launch_played.take());
             self.launches_finished = self.launches_finished.wrapping_add(1);
             self.launch_refusal_new = failure.is_some();
@@ -2074,6 +2087,23 @@ impl NativeWorkflows {
     /// read again.
     pub(super) fn take_library_reload(&mut self) -> bool {
         std::mem::take(&mut self.library_reload_requested)
+    }
+
+    /// True once after a scan finished here (its run id changed): the pages
+    /// that keep their own read of the library must read it again. The first
+    /// look only records the current run.
+    pub(super) fn take_scan_finished(&mut self) -> bool {
+        let now = match &self.app.database_state {
+            crate::DatabaseState::Ready {
+                last_scan_summary: Some(summary),
+                ..
+            } => Some(summary.scan_run_id),
+            _ => None,
+        };
+        match self.scan_run_seen.replace(now) {
+            None => false,
+            Some(before) => before != now && now.is_some(),
+        }
     }
 
     /// True once after the card's "Check Hasheous…" shortcut was pressed.
@@ -3429,7 +3459,11 @@ impl NativeWorkflows {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&row.display_name);
                         ui.label(row.kind_label);
-                        ui.label(dat_health_label(row.health_state));
+                        ui.label(if row.readable_but_unused() {
+                            crate::dat_sources_page::not_used_yet_label(row.health_state)
+                        } else {
+                            dat_health_label(row.health_state)
+                        });
                     });
                     ui.label(format!(
                         "Ecosystem / platform: {}",
