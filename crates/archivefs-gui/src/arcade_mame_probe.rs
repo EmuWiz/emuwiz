@@ -106,6 +106,9 @@ struct Entry {
 }
 
 struct Failure {
+    /// The MAME program that failed: a new or replaced one is tried at once
+    /// rather than after the back-off.
+    emulator: Vec<Stamp>,
     at: Instant,
     attempts: u32,
     probe: Arc<ArcadeSetProbe>,
@@ -470,6 +473,13 @@ fn lookup_inner(
             }
             state.done.remove(&id);
         }
+        if state
+            .failed
+            .get(&id)
+            .is_some_and(|failure| failure.emulator != emulator_stamps(executable))
+        {
+            state.failed.remove(&id);
+        }
         if let Some(failure) = state.failed.get(&id) {
             let wait = (BACKOFF_BASE * 2u32.saturating_pow(failure.attempts.saturating_sub(1)))
                 .min(BACKOFF_MAX);
@@ -806,6 +816,7 @@ fn run_job(job: &Job, cancel: &AtomicBool) -> Option<Arc<ArcadeSetProbe>> {
             state.failed.insert(
                 job.id.clone(),
                 Failure {
+                    emulator: fp.emulator.clone(),
                     at: Instant::now(),
                     attempts,
                     probe: result.clone(),
