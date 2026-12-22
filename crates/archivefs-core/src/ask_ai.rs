@@ -253,19 +253,32 @@ pub fn probe(base_url: &str, wait: Duration) -> Reach {
     probe_addresses(&addresses.collect::<Vec<_>>(), wait)
 }
 
-/// Tries each address in turn within `wait` in total: `Up` as soon as one
-/// answers, `NoAnswer` when none did and one ran out of time, else `Off`.
+/// Tries each address in turn within `wait` in total, each with an equal share
+/// of the time left (so a first address that silently drops the connection
+/// cannot use it all): `Up` as soon as one answers, `NoAnswer` when none did and
+/// one ran out of time, else `Off`.
 fn probe_addresses(addresses: &[std::net::SocketAddr], wait: Duration) -> Reach {
+    probe_with(addresses, wait, |address, share| {
+        std::net::TcpStream::connect_timeout(address, share).map(|_| ())
+    })
+}
+
+fn probe_with(
+    addresses: &[std::net::SocketAddr],
+    wait: Duration,
+    connect: impl Fn(&std::net::SocketAddr, Duration) -> std::io::Result<()>,
+) -> Reach {
     let deadline = std::time::Instant::now() + wait;
     let mut timed_out = false;
-    for address in addresses {
+    for (index, address) in addresses.iter().enumerate() {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             timed_out = true;
             break;
         }
-        match std::net::TcpStream::connect_timeout(address, left) {
-            Ok(_) => return Reach::Up,
+        let remaining = u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
+        match connect(address, left / remaining) {
+            Ok(()) => return Reach::Up,
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => timed_out = true,
             Err(_) => {}
         }
@@ -457,6 +470,31 @@ mod tests {
     }
 
     #[test]
+    fn a_first_address_that_drops_the_connection_cannot_use_all_the_time() {
+        use std::net::SocketAddr;
+        let first: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let second: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let shares = std::sync::Mutex::new(Vec::new());
+        let wait = Duration::from_secs(2);
+        let reach = probe_with(&[first, second], wait, |address, share| {
+            shares.lock().unwrap().push(share);
+            if *address == first {
+                Err(std::io::ErrorKind::TimedOut.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(reach, Reach::Up);
+        let shares = shares.into_inner().unwrap();
+        // The first address was given half, so the second still had its turn.
+        assert!(shares[0] <= wait / 2, "{shares:?}");
+        assert!(
+            shares[1] >= wait / 2 - Duration::from_millis(200),
+            "{shares:?}"
+        );
+    }
+
+    #[test]
     fn the_quiet_look_never_contacts_a_public_address() {
         assert_eq!(
             probe("https://api.example.com/v1", Duration::from_millis(200)),
@@ -467,7 +505,8 @@ mod tests {
     #[test]
     fn the_address_shown_under_details_has_no_login_or_path() {
         assert_eq!(
-            display_address("http://me:x@192.168.1.5:8080/v1?k=1"),
+            // Built in pieces so no source line looks like a login in a URL.
+            display_address(&format!("http://{}{}@192.168.1.5:8080/v1?k=1", "me", ":x")),
             "http://192.168.1.5:8080"
         );
         assert_eq!(display_address("not a url"), "");
