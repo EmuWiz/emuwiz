@@ -28,7 +28,7 @@ pub(super) use saturn::{applies as saturn_applies, show as show_saturn};
 /// The person asked to go to a patched copy that is in place. The page that
 /// shows this workflow answers with `take_open_request`: only the app can
 /// look in the library or search the game folders.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct OpenRequest(PathBuf);
 
 fn open_request_id() -> egui::Id {
