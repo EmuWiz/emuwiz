@@ -1593,7 +1593,14 @@ mod tests {
             emulator: "xemu".into(),
             what: "the xemu you chose to use cannot be started".into(),
         };
-        assert_eq!(play_profile(gone).0, None);
+        assert_eq!(
+            play_profile(gone),
+            (
+                None,
+                Some("the xemu you chose to use cannot be started".into())
+            ),
+            "the reason is what turns backup and restore off"
+        );
         assert_eq!(
             play_profile(PlayInstallation::NotYetShared {
                 emulator: "xemu".into()
