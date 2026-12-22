@@ -2783,6 +2783,159 @@ mod first_matching {
             assert_eq!(verified_5(&c), vec!["c64-sports".to_string()]);
         }
 
+        fn rows_of(c: &C64Library, id: i64) -> Vec<(String, String)> {
+            c.identity_rows()
+                .into_iter()
+                .filter(|row| row.0 == id)
+                .map(|row| (row.1, row.2))
+                .collect()
+        }
+
+        fn is_planned(plan: &FirstMatchPlan, id: i64) -> bool {
+            plan.plan
+                .groups
+                .iter()
+                .any(|g| g.items.iter().any(|i| i.archive_id == id))
+        }
+
+        /// The C64 library with only its first catalogue, already checked:
+        /// game 1 is verified and game 5 has that catalogue's ordinary "not
+        /// in this catalogue".
+        fn c64_checked_against_one_list() -> C64Library {
+            let mut c = c64();
+            c.dats.truncate(1);
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(
+                rows_of(&c, 5),
+                vec![("c64-adventure".to_string(), "no_match".to_string())]
+            );
+            assert!(!is_planned(&c.plan(), 5), "one catalogue: nothing left");
+            c
+        }
+
+        fn add_list(c: &mut C64Library, id: &str, genre: &str, game: (&str, Vec<u8>)) {
+            c.dats.push((
+                id.into(),
+                format!("Commodore C64 - Games - {genre} - [TAP]"),
+                vec![(game.0.into(), game.1)],
+            ));
+            c.write();
+        }
+
+        /// The common set-up: one catalogue first, a second added later. The
+        /// first list's "not found" must not stop the game being tried
+        /// against the second, and the answer must then settle.
+        #[test]
+        fn a_game_missing_from_the_only_catalogue_is_tried_when_a_second_is_added() {
+            let mut c = c64_checked_against_one_list();
+            add_list(
+                &mut c,
+                "c64-new-pack",
+                "Puzzle",
+                ("Nobody Lists Me", tape("Nobody lists me")),
+            );
+            let plan = c.plan();
+            assert!(is_planned(&plan, 5));
+            assert!(!is_planned(&plan, 1), "a verified game is not read again");
+
+            // Stopped before it is read: nothing is saved and it stays planned.
+            c.run(&plan.plan, &AtomicBool::new(true), &|_| {});
+            assert_eq!(rows_of(&c, 5).len(), 1);
+            assert!(is_planned(&c.plan(), 5));
+
+            let verified_1 = rows_of(&c, 1);
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(
+                rows_of(&c, 5),
+                vec![
+                    ("c64-adventure".to_string(), "no_match".to_string()),
+                    (
+                        "c64-new-pack".to_string(),
+                        "verified_single_match".to_string()
+                    )
+                ],
+                "verified by the new list; the old answer is kept"
+            );
+            assert_eq!(rows_of(&c, 1), verified_1);
+            assert!(!is_planned(&c.plan(), 5), "settled");
+        }
+
+        #[test]
+        fn a_game_in_neither_catalogue_settles_until_the_set_changes() {
+            let mut c = c64_checked_against_one_list();
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            assert!(is_planned(&c.plan(), 5));
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert!(c.not_listed_rows().iter().any(|row| row.0 == 5));
+            for _ in 0..2 {
+                let plan = c.plan();
+                assert!(!is_planned(&plan, 5), "not planned again");
+                c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            }
+            add_list(
+                &mut c,
+                "c64-new-pack",
+                "Puzzle",
+                ("Nobody Lists Me", tape("Nobody lists me")),
+            );
+            assert!(is_planned(&c.plan(), 5), "another set: tried again");
+        }
+
+        /// Screening takes the hashes saved with the earlier answer instead
+        /// of reading the unchanged file; a save never does. A saved hash
+        /// altered to name another game shows both: the screen follows it,
+        /// and the save, reading the file, refuses it.
+        #[test]
+        fn saved_hashes_are_reused_for_screening_but_never_for_a_save() {
+            let mut c = c64_checked_against_one_list();
+            let other = c.f.root.join("other.tap");
+            std::fs::write(&other, tape("Arcade Only")).unwrap();
+            let hashes =
+                crate::identity_source::hashing::hash_file(&other, &TrustedRoots::none(), None)
+                    .unwrap();
+            let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+            let facts: Vec<u8> = conn
+                .query_row(
+                    "SELECT facts_json FROM library_dat_identities WHERE archive_id = 5",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+            facts["audited_hashes"]["crc32"] = hashes.crc32.into();
+            facts["audited_hashes"]["md5"] = hashes.md5.into();
+            facts["audited_hashes"]["sha1"] = hashes.sha1.into();
+            conn.execute(
+                "UPDATE library_dat_identities SET facts_json = ?1 WHERE archive_id = 5",
+                [serde_json::to_vec(&facts).unwrap()],
+            )
+            .unwrap();
+            drop(conn);
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(rows_of(&c, 5).len(), 1, "the save read the real file");
+            assert!(
+                !c.not_listed_rows().iter().any(|row| row.0 == 5),
+                "the screen used the saved hash, so it did not see \"in neither\""
+            );
+
+            // Once the file changes, its saved hashes are no longer used.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(c.f.root.join("unlisted.tap"), tape("Nobody lists me")).unwrap();
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert!(c.not_listed_rows().iter().any(|row| row.0 == 5));
+        }
+
         #[test]
         fn a_stopped_or_failed_run_never_records_not_listed() {
             // Stopped while reading the second list.

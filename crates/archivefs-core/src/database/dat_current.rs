@@ -405,6 +405,26 @@ impl Database {
         Ok(sources)
     }
 
+    /// The games and catalogues whose saved result only says that this one
+    /// catalogue did not settle the game: "not in this catalogue" or no
+    /// usable evidence. It says nothing about the system's other catalogues.
+    pub fn saved_dat_unlisted_sources(&self) -> Result<std::collections::HashSet<(i64, String)>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT DISTINCT archive_id, dat_source_id FROM library_dat_identities \
+                 WHERE verification_state IN ('no_match', 'no_usable_evidence')",
+            )
+            .map_err(|error| db_error("failed to prepare unlisted DAT result list", error))?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| db_error("failed to list unlisted DAT results", error))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|error| db_error("failed to read unlisted DAT result list", error))
+    }
+
     /// Every saved DAT row with why it is or is not current. Reads saved rows
     /// and file metadata only: no audit, matching or content hashing.
     pub fn saved_dat_evidence_status(
