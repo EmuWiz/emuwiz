@@ -80,6 +80,19 @@ pub(super) struct SavesStatesState {
     pub(super) tracking: super::save_tracking::State,
 }
 
+/// The card line for a save the player confirmed: their statement, not
+/// something EmuWiz observed. It names the game file they confirmed, since
+/// Save Centre shows the card without a game.
+pub(super) fn adopted_card_line(cartridge: &std::path::Path) -> String {
+    let game = cartridge.file_stem().map_or_else(
+        || cartridge.display().to_string(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    format!(
+        "You confirmed this save belongs to {game}. That is your confirmation, not something EmuWiz observed."
+    )
+}
+
 /// What an empty tab says: the kind of record it lists, in plain words.
 fn none_found_title(filter: Filter) -> &'static str {
     match filter {
@@ -90,6 +103,34 @@ fn none_found_title(filter: Filter) -> &'static str {
         Filter::SystemStorage => "No system storage found",
         Filter::NeedsAttention => "Nothing needs attention",
     }
+}
+
+/// An empty tab's title and text on a game's page. `total` counts every
+/// record of this tab's kind EmuWiz found, whatever game it belongs to: it
+/// must not say it found none (real run 2026-12-22), nor claim they are this
+/// game's. Counted once, never matched per game per frame.
+fn tab_empty_text(filter: Filter, total: usize) -> (&'static str, String) {
+    if total == 0 {
+        return (
+            none_found_title(filter),
+            "EmuWiz did not find any in the emulator folders it looked in. The other tabs show what it did find; inspection never changes anything.".into(),
+        );
+    }
+    let (one, many) = match filter {
+        Filter::All => ("save", "saves"),
+        Filter::GameSaves => ("game save", "game saves"),
+        Filter::MemoryCards => ("memory card", "memory cards"),
+        Filter::SaveStates => ("save state", "save states"),
+        Filter::SystemStorage => ("system storage item", "system storage items"),
+        Filter::NeedsAttention => ("item that needs attention", "items that need attention"),
+    };
+    let noun = if total == 1 { one } else { many };
+    (
+        "None tied to this game",
+        format!(
+            "EmuWiz found {total} {noun} in total, but none is tied to this game. Some may belong to other games."
+        ),
+    )
 }
 
 impl SavesStatesState {
@@ -767,12 +808,20 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         .collect();
     if records.is_empty() {
         let filtered = app.saves_states.filters_active();
+        // Found in this tab, though none tied to the game on screen: never
+        // say EmuWiz found none (real run 2026-12-22).
+        let total = selected_game.as_ref().map_or(0, |_| {
+            inventory
+                .records
+                .iter()
+                .filter(|record| filter_matches(record, app.saves_states.filter))
+                .count()
+        });
+        let untied_text;
         let (title, detail) = if filtered && app.saves_states.search.trim().is_empty() {
             // Only a tab is chosen: say what is not there, not that a filter hides it.
-            (
-                none_found_title(app.saves_states.filter),
-                "EmuWiz did not find any in the emulator folders it looked in. The other tabs show what it did find; inspection never changes anything.",
-            )
+            untied_text = tab_empty_text(app.saves_states.filter, total);
+            (untied_text.0, untied_text.1.as_str())
         } else if filtered {
             (
                 "No saves match these filters",
@@ -874,15 +923,23 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     });
                     if association == Some(GameAssociation::MatchedBySaveSerial) {
                         serial_match_note(ui);
-                    } else if association == Some(GameAssociation::MatchedByFilename)
+                    } else if let Some(
+                        kind @ (GameAssociation::MatchedByFilename
+                        | GameAssociation::SameGameContents),
+                    ) = association
                         && record.state_type == PersistentStateType::NativeSave
                     {
-                        filename_match_note(ui, app, record);
+                        filename_match_note(ui, app, record, kind);
                         super::save_snapshots::show_untied(ui, app, record);
-                    } else if let (Some(game), Some(GameAssociation::MatchedByFilename)) =
-                        (&selected_game, association)
+                    } else if let (
+                        Some(game),
+                        Some(
+                            kind @ (GameAssociation::MatchedByFilename
+                            | GameAssociation::SameGameContents),
+                        ),
+                    ) = (&selected_game, association)
                     {
-                        filename_match_note(ui, app, record);
+                        filename_match_note(ui, app, record, kind);
                         let target = super::save_snapshots::filename_target(record, game);
                         super::save_snapshots::show(ui, app, record, Ok(&target));
                     } else if let Some(game) = &selected_game {
@@ -925,14 +982,33 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
 }
 
 /// A state listed by its file name: says so, and lets the person correct it.
-fn filename_match_note(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
-    ui.colored_label(theme::warning(ui), MATCHED_BY_FILENAME).on_hover_text(
-        if record.state_type == PersistentStateType::SaveState {
-            "From the state's file name only (or the game you chose for it). Not verified: its restore is Try restore, with your current state backed up first and Undo."
-        } else {
-            "From the save's file name only (or the game you chose for it). Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save."
-        },
-    );
+fn filename_match_note(
+    ui: &mut egui::Ui,
+    app: &mut super::App,
+    record: &PersistentStateRecord,
+    kind: GameAssociation,
+) {
+    let state = record.state_type == PersistentStateType::SaveState;
+    let (label, hover) = match (kind == GameAssociation::SameGameContents, state) {
+        (true, true) => (
+            SAME_GAME_CONTENTS,
+            "Made while EmuWiz ran a copy of this game with the same contents under another file name. Not verified: its restore is Try restore, with your current state backed up first and Undo.",
+        ),
+        (true, false) => (
+            SAME_GAME_CONTENTS,
+            "Made while EmuWiz ran a copy of this game with the same contents under another file name. Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save.",
+        ),
+        (false, true) => (
+            MATCHED_BY_FILENAME,
+            "From the state's file name only (or the game you chose for it). Not verified: its restore is Try restore, with your current state backed up first and Undo.",
+        ),
+        (false, false) => (
+            MATCHED_BY_FILENAME,
+            "From the save's file name only (or the game you chose for it). Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save.",
+        ),
+    };
+    ui.colored_label(theme::warning(ui), label)
+        .on_hover_text(hover);
     choose_game_for_state(ui, app, record);
 }
 
@@ -1188,17 +1264,15 @@ pub(super) fn failure_belongs_to_game(failure: &CheatTrackingFailure, game: &Gam
     content_belongs_to_game(&failure.game_sha256, &failure.cartridge_path, game)
 }
 
-/// A session's cartridge (its SHA-256 and the file it ran) is this game.
-pub(super) fn content_belongs_to_game(
-    digest: &str,
-    cartridge_path: &std::path::Path,
-    game: &Game,
-) -> bool {
+/// Every verified SHA-256 of the game's own bytes: what Play records and
+/// a save's origin seals. For a game inside an archive that is the ROM's,
+/// never the archive's, so the catalogue's archive hashes never count here,
+/// for or against (#1240 review, 2026-12-22).
+fn own_content_sha256(game: &Game) -> impl Iterator<Item = &str> {
     use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
-    let cached: Vec<&str> = game
-        .dat_exact_hashes
+    game.verified_content
         .as_ref()
-        .and_then(|h| h.sha256.as_deref())
+        .and_then(|content| content.sha256.as_deref())
         .into_iter()
         .chain(
             game.archive
@@ -1211,7 +1285,15 @@ pub(super) fn content_belongs_to_game(
                 })
                 .filter_map(|e| e.value.as_deref()),
         )
-        .collect();
+}
+
+/// A session's cartridge (its SHA-256 and the file it ran) is this game.
+pub(super) fn content_belongs_to_game(
+    digest: &str,
+    cartridge_path: &std::path::Path,
+    game: &Game,
+) -> bool {
+    let cached: Vec<&str> = own_content_sha256(game).collect();
     if cached.iter().any(|v| !v.eq_ignore_ascii_case(digest)) {
         return false;
     }
@@ -1426,8 +1508,13 @@ pub(super) enum GameAssociation {
     /// no other game's (or the person chose this game for it). A hint, never
     /// identity: backups and restores of it are always Try restore.
     MatchedByFilename,
+    /// A save state written while EmuWiz ran a game with this game's
+    /// verified contents, under another file name. Treated exactly as
+    /// `MatchedByFilename` (Try restore only); only its label differs.
+    SameGameContents,
 }
 
+pub(super) const SAME_GAME_CONTENTS: &str = "Same game contents";
 pub(super) const MATCHED_BY_SAVE_SERIAL: &str = "Matched by save serial";
 pub(super) const MATCHED_BY_FILENAME: &str = "Matched by filename";
 
@@ -1519,11 +1606,20 @@ pub(super) fn game_association_listed(
         Some(GameAssociation::MatchedBySaveSerial)
     } else if listed_name_match(record, library, names, found)
         == Some(FilenameMatch::Unique(game.archive.id))
-        || written_while_emuwiz_ran(record, game)
     {
         Some(GameAssociation::MatchedByFilename)
+    } else if written_while_emuwiz_ran(record, game) {
+        Some(GameAssociation::SameGameContents)
     } else {
         None
+    }
+}
+
+impl GameAssociation {
+    /// Named or written like this game's, never proven: listed, backed up
+    /// without identity, Try restore only; a battery save gets no backups.
+    pub(super) fn uncertain(self) -> bool {
+        matches!(self, Self::MatchedByFilename | Self::SameGameContents)
     }
 }
 
@@ -1546,9 +1642,7 @@ pub(super) fn history_targets(
                 GameAssociation::Confirmed => {
                     super::save_snapshots::snapshot_target(record, game).ok()
                 }
-                GameAssociation::MatchedByFilename
-                    if record.state_type == PersistentStateType::SaveState =>
-                {
+                kind if kind.uncertain() && record.state_type == PersistentStateType::SaveState => {
                     Some(super::save_snapshots::filename_target(record, game))
                 }
                 _ => None,
@@ -1572,7 +1666,7 @@ pub(super) fn untied_battery_saves(
         .filter(|record| {
             record.state_type == PersistentStateType::NativeSave
                 && game_association_listed(record, game, library, names, found)
-                    == Some(GameAssociation::MatchedByFilename)
+                    .is_some_and(GameAssociation::uncertain)
         })
         .map(|record| (record.emulator, record.path.clone()))
         .collect()
@@ -1581,18 +1675,21 @@ pub(super) fn untied_battery_saves(
 /// A state named like this game's and written while EmuWiz ran this game
 /// (its verified key is in the run record). Still a file-name match: listed
 /// here, backed up without identity, always Try restore.
+///
+/// The game's key is what Play recorded: the SHA-256 of the game's own
+/// bytes (the ROM's inside a zip), from its catalogue match or a verified
+/// identity report. A game verified only by its catalogue has no report
+/// (real run 2026-12-22: the state stayed off its game's page), so both
+/// count, and any disagreeing key refuses the match. Not listed yet (known
+/// limit): a game with no identity report whose catalogue check holds no
+/// SHA-256 of its own bytes: a loose file matched on SHA-1 (the audit
+/// computed no SHA-256), or a zip whose catalogue lists none for its ROM.
 fn written_while_emuwiz_ran(record: &PersistentStateRecord, game: &Game) -> bool {
-    use archivefs_core::game_identity::{IdentityKind, IdentityStatus};
     let Some(key) = archivefs_core::save_library::state_origin::run_candidate_key(record) else {
         return false;
     };
-    game.archive.identity_report.as_ref().is_some_and(|report| {
-        report.evidence.iter().any(|e| {
-            e.kind == IdentityKind::LooseRomSha256
-                && e.status == IdentityStatus::Verified
-                && e.value.as_deref() == Some(key)
-        })
-    })
+    let known: Vec<&str> = own_content_sha256(game).collect();
+    !known.is_empty() && known.iter().all(|v| v.eq_ignore_ascii_case(key))
 }
 
 fn verified_ps1_serials(game: &Game) -> impl Iterator<Item = &str> {
@@ -1683,23 +1780,7 @@ pub(super) fn record_belongs_to_game(record: &PersistentStateRecord, game: &Game
         // A DAT-only library row need not cache SHA256. The authority is
         // current, sealed Gold byte evidence from the inventory worker.
         // Any redundant strong cache evidence still refuses disagreement.
-        let mut cached = game
-            .dat_exact_hashes
-            .as_ref()
-            .and_then(|h| h.sha256.as_deref())
-            .into_iter()
-            .chain(
-                game.archive
-                    .identity_report
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|r| r.evidence.iter())
-                    .filter(|e| {
-                        e.kind == IdentityKind::LooseRomSha256
-                            && e.status == IdentityStatus::Verified
-                    })
-                    .filter_map(|e| e.value.as_deref()),
-            );
+        let mut cached = own_content_sha256(game);
         return origin.state == archivefs_core::sram_provenance::OriginState::Associated
             && gold.kind == IdentityKind::LooseRomSha256
             && gold.status == IdentityStatus::Verified
@@ -1852,7 +1933,16 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                         .color(crate::ui::theme::blue::SECONDARY_TEXT),
                 );
                 ui.label(egui::RichText::new(kind.description()).size(page_kit::BODY));
-                if row.game.is_none() && matches!(kind, SaveKind::GameSave | SaveKind::SaveState) {
+                // A save the player confirmed is theirs to vouch for: its card
+                // says so (below) instead of "Not matched" (real run 2026-12-22).
+                let confirmed_by_player = record
+                    .sram_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.adopted.is_some());
+                if row.game.is_none()
+                    && !confirmed_by_player
+                    && matches!(kind, SaveKind::GameSave | SaveKind::SaveState)
+                {
                     ui.colored_label(
                         theme::warning(ui),
                         "Not matched to a game yet. EmuWiz never guesses from a file name.",
@@ -1864,14 +1954,15 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 if let Some(origin) = record.sram_origin.as_ref() {
                     let (label, good) = match origin.state {
                         _ if origin.adopted.is_some() => {
-                            ("You confirmed this save belongs to its game", true)
+                            (adopted_card_line(&origin.context.cartridge.path), true)
                         }
                         archivefs_core::sram_provenance::OriginState::Associated => {
-                            ("EmuWiz watched this game write it", true)
+                            ("EmuWiz watched this game write it".to_string(), true)
                         }
-                        archivefs_core::sram_provenance::OriginState::NeedsReview => {
-                            ("Needs a look: what tied it to its game has changed", false)
-                        }
+                        archivefs_core::sram_provenance::OriginState::NeedsReview => (
+                            "Needs a look: what tied it to its game has changed".to_string(),
+                            false,
+                        ),
                     };
                     let colour = if good {
                         theme::muted(ui)
@@ -2097,6 +2188,199 @@ mod tests {
         );
     }
 
+    /// Real run 2026-12-22: the game's Savestates tab said EmuWiz found none
+    /// while a state sat in the folder, untied to the game.
+    #[test]
+    fn an_empty_tab_says_what_was_found_but_not_tied_to_the_game() {
+        let (title, text) = tab_empty_text(Filter::SaveStates, 1);
+        assert_eq!(title, "None tied to this game");
+        assert!(text.contains("found 1 save state in total"), "{text}");
+        assert!(text.contains("Some may belong to other games"), "{text}");
+        assert!(!text.contains("did not find any") && !text.contains("until you confirm"));
+        let (_, text) = tab_empty_text(Filter::SaveStates, 37);
+        assert!(text.contains("found 37 save states in total"), "{text}");
+        let (title, text) = tab_empty_text(Filter::SaveStates, 0);
+        assert_eq!(title, "No save states found");
+        assert!(text.contains("did not find any"));
+    }
+
+    /// #1237 on #1240: a save tied only by "same game contents" is exactly
+    /// as uncertain as a file-name match. A save state is backed up without
+    /// identity (Try restore); a battery save gets no backups, only the
+    /// copy-to-this-computer offer of untied saves.
+    #[test]
+    fn same_game_contents_is_treated_as_a_file_name_match() {
+        use archivefs_core::game_identity::*;
+        let key = "ed42628d5cd8c73a6f8c6a8965f19674876a4fa04e616834e26b81b35963ad87";
+        let mut record = record_at("/states/Gambatte/Zelda.state");
+        record.emulator = StateEmulator::RetroArch;
+        record.state_type = PersistentStateType::SaveState;
+        record.game_identity.push(IdentityEvidence {
+            kind: IdentityKind::LooseRomSha256,
+            status: IdentityStatus::Candidate,
+            value: Some(key.into()),
+            confidence: IdentityConfidence::StructuredMetadata,
+            provenance: IdentityProvenance {
+                archive_path: record.path.clone(),
+                member_path: None,
+                member_index: None,
+                method: format!(
+                    "{}fixture",
+                    archivefs_core::save_library::state_origin::RECORDED_BY_RUN
+                ),
+            },
+            diagnostic: String::new(),
+        });
+        let mut game = gb_game(3, "Zelda", "/roms/Zelda.gb", None);
+        game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+            sha256: Some(key.into()),
+            ..Default::default()
+        }));
+        let library = vec![game.clone()];
+        let found = NameMatches::default();
+        assert_eq!(
+            game_association_listed(&record, &game, &library, &Default::default(), &found),
+            Some(GameAssociation::SameGameContents)
+        );
+        let targets = history_targets(&[&record], &game, &library, &Default::default(), &found);
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].owner_unproven && targets[0].game_identity.is_empty());
+        assert!(
+            untied_battery_saves(&[&record], &game, &library, &Default::default(), &found)
+                .is_empty()
+        );
+
+        record.state_type = PersistentStateType::NativeSave;
+        assert!(
+            history_targets(&[&record], &game, &library, &Default::default(), &found).is_empty(),
+            "a battery save tied only this way gets no backups"
+        );
+        assert_eq!(
+            untied_battery_saves(&[&record], &game, &library, &Default::default(), &found),
+            vec![(record.emulator, record.path.clone())]
+        );
+    }
+
+    /// Real run 2026-12-22: a game verified only by its DAT has no identity
+    /// report, so a state Play recorded for it never reached its Saves page.
+    /// The DAT's exact SHA-256 is the key Play records; a different key, or
+    /// no key at all, still lists nothing.
+    #[test]
+    fn a_state_recorded_during_play_is_listed_under_a_dat_verified_game() {
+        use archivefs_core::game_identity::*;
+        let key = "ed42628d5cd8c73a6f8c6a8965f19674876a4fa04e616834e26b81b35963ad87";
+        let mut record = record_at("/states/Gambatte/Zelda.state");
+        record.emulator = StateEmulator::RetroArch;
+        record.state_type = PersistentStateType::SaveState;
+        record.game_identity.push(IdentityEvidence {
+            kind: IdentityKind::LooseRomSha256,
+            status: IdentityStatus::Candidate,
+            value: Some(key.into()),
+            confidence: IdentityConfidence::StructuredMetadata,
+            provenance: IdentityProvenance {
+                archive_path: record.path.clone(),
+                member_path: None,
+                member_index: None,
+                method: format!(
+                    "{}fixture",
+                    archivefs_core::save_library::state_origin::RECORDED_BY_RUN
+                ),
+            },
+            diagnostic: String::new(),
+        });
+        let with_dat = |sha: Option<&str>| {
+            let mut game = gb_game(3, "Zelda", "/roms/Zelda.gb", None);
+            game.verified_content = sha.map(|sha| {
+                Box::new(super::super::library::VerifiedContent {
+                    sha256: Some(sha.into()),
+                    ..Default::default()
+                })
+            });
+            game
+        };
+        let game = with_dat(Some(&key.to_uppercase()));
+        let library = vec![game.clone()];
+        assert_eq!(
+            game_association(&record, &game, &library, &Default::default()),
+            Some(GameAssociation::SameGameContents)
+        );
+        let other = with_dat(Some(&"0".repeat(64)));
+        assert_eq!(
+            game_association(
+                &record,
+                &other,
+                std::slice::from_ref(&other),
+                &Default::default()
+            ),
+            None
+        );
+        let unverified = with_dat(None);
+        assert_eq!(
+            game_association(
+                &record,
+                &unverified,
+                std::slice::from_ref(&unverified),
+                &Default::default()
+            ),
+            None
+        );
+        let mut disagreeing = gb_game(3, "Zelda", "/roms/Zelda.gb", Some(&"1".repeat(64)));
+        disagreeing.verified_content = with_dat(Some(key)).verified_content;
+        assert_eq!(
+            game_association(
+                &record,
+                &disagreeing,
+                std::slice::from_ref(&disagreeing),
+                &Default::default()
+            ),
+            None,
+            "a second, different verified key refuses the match"
+        );
+        // A zip: Play records the ROM's key; the catalogue's exact hashes are
+        // the archive's and must neither count nor refuse (#1240 review).
+        let mut zipped = gb_game(3, "Zelda", "/roms/Zelda.zip", Some(key));
+        zipped.dat_exact_hashes = Some(
+            archivefs_core::dat::library_identity_summary::LibraryItemHashes {
+                sha256: Some("2".repeat(64)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            game_association(
+                &record,
+                &zipped,
+                std::slice::from_ref(&zipped),
+                &Default::default()
+            ),
+            Some(GameAssociation::SameGameContents),
+            "the ROM's key from the report matches; the archive's hash is ignored"
+        );
+        let mut catalogue_only_zip = gb_game(3, "Zelda", "/roms/Zelda.zip", None);
+        catalogue_only_zip.dat_exact_hashes = zipped.dat_exact_hashes.clone();
+        catalogue_only_zip.verified_content = with_dat(Some(key)).verified_content;
+        assert_eq!(
+            game_association(
+                &record,
+                &catalogue_only_zip,
+                std::slice::from_ref(&catalogue_only_zip),
+                &Default::default()
+            ),
+            Some(GameAssociation::SameGameContents),
+            "a catalogue-only zip matches by the ROM's SHA-256 the catalogue lists"
+        );
+        catalogue_only_zip.verified_content = None;
+        assert_eq!(
+            game_association(
+                &record,
+                &catalogue_only_zip,
+                std::slice::from_ref(&catalogue_only_zip),
+                &Default::default()
+            ),
+            None,
+            "only the archive's hash known: not listed"
+        );
+    }
+
     /// The worker's suggestions are exactly what the page used to work out
     /// per frame: `likely_games` over every game's file stem and title, and
     /// the same-file-name games for a state.
@@ -2294,11 +2578,20 @@ mod tests {
         );
         game.dat_exact_hashes = Some(
             archivefs_core::dat::library_identity_summary::LibraryItemHashes {
-                sha256: Some("conflicting cached digest".into()),
+                sha256: Some("an archive's own digest".into()),
                 ..Default::default()
             },
         );
+        assert!(
+            record_belongs_to_game(&record, &game),
+            "the catalogue's exact hashes may be an archive's: never compared"
+        );
+        game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+            sha256: Some("conflicting cached digest".into()),
+            ..Default::default()
+        }));
         assert!(!record_belongs_to_game(&record, &game));
+        game.verified_content = None;
         game.dat_exact_hashes = None;
         game.inspection_incomplete = true;
         assert!(!record_belongs_to_game(&record, &game));

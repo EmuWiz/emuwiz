@@ -540,22 +540,44 @@ pub(crate) fn check_unchecked_catalogues(
     progress: &mut dyn FnMut(&str),
 ) -> Option<archivefs_core::dat::sources::auto_validate::AutoValidation> {
     let path = default_dat_sources_config_path().ok()?;
-    let result = archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
-        &path,
-        archivefs_core::dat::limits::DatLimits::default(),
-        cancel,
-        progress,
-    )
-    .ok();
+    check_unchecked_catalogues_in(&path, cancel, progress)
+}
+
+/// [`check_unchecked_catalogues`] for the list at `path`.
+pub(crate) fn check_unchecked_catalogues_in(
+    path: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(&str),
+) -> Option<archivefs_core::dat::sources::auto_validate::AutoValidation> {
+    let mut check = || {
+        archivefs_core::dat::sources::auto_validate::validate_unchecked_catalogues(
+            path,
+            archivefs_core::dat::limits::DatLimits::default(),
+            cancel,
+            progress,
+        )
+        .ok()
+    };
+    let mut result = check();
+    // The list was changed meanwhile, so nothing was saved: with the new one.
+    for _ in 0..2 {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || !result.as_ref().is_some_and(|checked| checked.not_saved)
+        {
+            break;
+        }
+        result = check();
+    }
     // Pages that loaded this list earlier learn it changed on disk.
-    note_check_finished(&path);
+    note_check_finished(path);
     result
 }
 
 static CHECK_GENERATIONS: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
     std::sync::Mutex::new(Vec::new());
 
-fn note_check_finished(path: &std::path::Path) {
+/// Says that a worker changed this catalogue list on disk.
+pub(crate) fn note_check_finished(path: &std::path::Path) {
     let mut all = CHECK_GENERATIONS.lock().unwrap_or_else(|e| e.into_inner());
     match all.iter_mut().find(|(p, _)| p == path) {
         Some((_, n)) => *n += 1,

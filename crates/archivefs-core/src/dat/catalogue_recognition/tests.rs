@@ -718,3 +718,68 @@ fn tosec_msx_msx2_is_the_msx2() {
         );
     }
 }
+
+/// TOSEC's own spelling of systems EmuWiz already knows (2026-12-22). The save
+/// guard must name the same system, or a checked game is never saved.
+#[test]
+fn tosec_spellings_of_known_systems_are_recognised_and_saved_for_the_same_system() {
+    use crate::dat::identity::{DatPlatformIdentity, dat_platform_from_catalogue_names};
+    for (name, platform) in [
+        ("MSX MSX - Games - [ROM]", "MSX"),
+        (
+            "Nintendo Super Famicom & Super Entertainment System - Games",
+            "SNES",
+        ),
+        ("Tangerine Oric-1 & Oric Atmos - Games - [TAP]", "Oric"),
+        ("Enterprise 64 & 128 - Games - [COM]", "Enterprise"),
+        ("Thomson MO5 - Games - [K7]", "Thomson MO"),
+        ("Thomson MO6 - Games", "Thomson MO"),
+        ("Thomson TO7 - Games - [K7]", "Thomson TO"),
+        ("Thomson TO8, TO8D, TO9, TO9+ - Games - [FD]", "Thomson TO"),
+        (
+            "Tandy Radio Shack TRS-80 Color Computer - Games - [CAS]",
+            "Dragon / Tandy CoCo",
+        ),
+        ("Apple II - Hard Disks - Games", "Apple II"),
+        ("Apple IIGS - Hard Disks - Games - [PO]", "Apple II"),
+    ] {
+        assert_eq!(tosec(name), games(platform), "{name}");
+        match dat_platform_from_catalogue_names(&[name.to_string()], Some(DatEcosystem::Tosec)) {
+            DatPlatformIdentity::Resolved {
+                platform: saved, ..
+            } => {
+                assert_eq!(saved, platform, "{name}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    // Extras of the same systems stay a person's choice.
+    assert!(matches!(
+        tosec("MSX MSX - Demos - [DSK]"),
+        CatalogueRecognition::Extras {
+            platform: "MSX",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn different_or_extended_machines_get_no_system_by_themselves() {
+    for name in [
+        "MSX MSX2+ - Games",
+        "MSX TurboR - Games",
+        "Tangerine Oric Telestrat - Games",
+        "Dragon Data Dragon Alpha - Applications",
+        "Dragon Data Dragon Beta - Applications",
+        "Nintendo DSi - Games",
+        "Atari Falcon030 - Games",
+        "Commodore C64DTV - Games",
+        "Commodore C65 - Games",
+        "Tandy Radio Shack TRS-80 Model III - Games",
+    ] {
+        assert!(
+            !matches!(tosec(name), CatalogueRecognition::Games { .. }),
+            "{name}"
+        );
+    }
+}

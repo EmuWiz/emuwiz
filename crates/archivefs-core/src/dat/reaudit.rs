@@ -1865,9 +1865,10 @@ fn kind_verdict(path: &Path, kinds: &BTreeSet<String>) -> Option<bool> {
         return Some(false);
     }
     if ext == "zip" {
-        // Only the directory at the end of the zip is read, not its members.
-        let file = File::open(path).ok()?;
-        let zip = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+        // Planning asks this of every zip of a system, so a normal zip's
+        // directory is read from its end. `ZipArchive::new` would read the
+        // whole file to look for it.
+        let zip = crate::zip_open::open_zip(File::open(path).ok()?).ok()?;
         let mut seen = false;
         for name in zip.file_names() {
             // A member name that cannot be read is not judged: read the file.

@@ -207,6 +207,11 @@ pub(super) struct NativeWorkflows {
     /// The launch input the pages are drawing. Never read by Play or any
     /// other action; see [`launch_input_memo`].
     launch_input_memo: launch_input_memo::LaunchInputMemo,
+    /// The last "why won't it start" answer, held against the very launch
+    /// input it was worked out from: the same input (the memo hands out the
+    /// same one while nothing changed) gives the same answer, and any new
+    /// input is a new look.
+    why_held: std::cell::RefCell<Option<WhyHeld>>,
     /// The interface's context: where background readiness workers count
     /// the answers they hand back, and what a drawn input asks for its next
     /// frame.
@@ -604,6 +609,13 @@ pub(super) struct SavedFileFacts {
     pub file_missing: bool,
 }
 
+/// A held "why won't it start" answer and the launch input it came from.
+struct WhyHeld {
+    game: i64,
+    input: std::rc::Rc<launch_readiness_page::LaunchReadinessInput>,
+    answer: Option<crate::why_wont_start::WhyWontStart>,
+}
+
 /// What the shown game's launch card says about which candidate Play starts.
 pub(super) enum PlaySource {
     /// The launch check has not been drawn or has not finished.
@@ -859,6 +871,7 @@ impl NativeWorkflows {
             rechecking_arcade: false,
             source_refused: false,
             launch_input_memo: Default::default(),
+            why_held: Default::default(),
             context: context.clone(),
             environment_heavy: Default::default(),
             source_job: None,
@@ -1015,6 +1028,13 @@ impl NativeWorkflows {
                     && self.app.launch_standalone.was_cancelled()
                 {
                     "Cancelled before the game started. Your ZIP was not changed.".into()
+                } else if matches!(self.launch_kind, Some(LaunchKind::RetroArch))
+                    && self.app.launch_retroarch.crash_words().is_some()
+                {
+                    // Not "finished": the emulator crashed (RetroArch's own
+                    // output and how it ended are on the game's page).
+                    "The emulator stopped unexpectedly. See the game's page for what happened."
+                        .into()
                 } else if error.is_some() {
                     "The game could not be launched safely.".into()
                 } else {
@@ -1715,6 +1735,37 @@ impl NativeWorkflows {
             &input,
             self.environment_signature(self.launch_input_memo.now()),
         )
+    }
+
+    /// "Why won't this game start?" for the selected game, as the card and
+    /// Play see it. `None` when another game is selected, and also when Play
+    /// can start the game. Worked out once per launch input: the answer is
+    /// held against that input itself, so a change of identity evidence, choice
+    /// or library is a new look, never an old answer.
+    pub(super) fn why_wont_start_answer(
+        &self,
+        game_id: i64,
+        path: &Path,
+    ) -> Option<crate::why_wont_start::WhyWontStart> {
+        if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
+            return None;
+        }
+        let input = self.shown_launch_input().input;
+        if let Some(held) = self.why_held.borrow().as_ref()
+            && held.game == game_id
+            && std::rc::Rc::ptr_eq(&held.input, &input)
+        {
+            return held.answer.clone();
+        }
+        let answer = super::ask_wizzy::why_wont_start_for(
+            &crate::launch_readiness_page::gamer_play_action(&input),
+        );
+        *self.why_held.borrow_mut() = Some(WhyHeld {
+            game: game_id,
+            input,
+            answer: answer.clone(),
+        });
+        answer
     }
 
     /// The Library's selected-game panel: the same projection as Game
@@ -2455,10 +2506,30 @@ impl NativeWorkflows {
         let view = launch_readiness_summary::compact(summary, self.selected_checksum_pending());
         if self.pending_on_card && self.play_waits_for_arcade_check() {
             launch_readiness_summary::compact_while_play_checks(view)
+        } else if let Some(reason) = self.card_play_wait_reason() {
+            launch_readiness_summary::compact_while_play_waits(view, reason)
         } else if self.selected_checksum_running() {
             launch_readiness_summary::compact_while_reading_whole_file(view)
         } else {
             view
+        }
+    }
+
+    /// What a Play pressed on the card is waiting for, in words, so the card
+    /// shows it was pressed (storage, firmware or a save question), `None`
+    /// when it waits for nothing of these.
+    fn card_play_wait_reason(&self) -> Option<&'static str> {
+        if !self.pending_on_card {
+            return None;
+        }
+        if self.play_waits_for_source() {
+            Some("Checking that the game's storage is available. The game starts when it is.")
+        } else if self.play_waits_for_bios() {
+            Some("Checking the emulator's firmware. The game starts when that is done.")
+        } else if self.play_waits_for_save() || self.play_waits_for_disc_saves() {
+            Some("Checking the saves for this game. You may be asked a question first.")
+        } else {
+            None
         }
     }
 
@@ -3632,12 +3703,14 @@ impl NativeWorkflows {
         } else {
             let ask = crate::workflow_status_view::show(ui, &status, ui_state);
             let (said, removed) = (page.status_said(), page.just_removed());
-            ask.or(crate::workflow_status_view::show_way_back(
+            let way_back = crate::workflow_status_view::show_way_back(
                 ui,
                 said,
                 removed,
                 page.pack_just_used(),
-            ))
+            );
+            crate::workflow_status_view::show_not_added(ui, page.not_added());
+            ask.or(way_back)
         }?;
         match &ask {
             Ask::Cancel => {
@@ -5928,7 +6001,16 @@ impl NativeWorkflows {
         // Emulator scans, firmware evidence, emulator choices and settings.
         environment.hash(&mut hasher);
         // A MAME answer that was dropped (the set changed): ask MAME again.
-        crate::arcade_mame_probe::answers_dropped().hash(&mut hasher);
+        // Only what the probe takes for a set can have had one (a ZIP, or a
+        // folder named like a set: no extension), so no other game is rebuilt
+        // (and no test sees another test's drop) when some set's answer is
+        // dropped. Decided from the name alone: nothing is read while drawing.
+        if self.selected.as_deref().is_some_and(|path| {
+            path.extension()
+                .is_none_or(|extension| extension.eq_ignore_ascii_case("zip"))
+        }) {
+            crate::arcade_mame_probe::answers_dropped().hash(&mut hasher);
+        }
         // The library: generation, and which loaded snapshots are in use.
         self.app.database_generation.0.hash(&mut hasher);
         self.app
@@ -6086,7 +6168,14 @@ impl NativeWorkflows {
 
     fn launch_failure(&self) -> Option<String> {
         match self.launch_kind {
-            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_detail(),
+            Some(LaunchKind::RetroArch) => {
+                self.app.launch_retroarch.failure_detail().or_else(|| {
+                    self.app
+                        .launch_retroarch
+                        .crash_words()
+                        .map(|what| format!("RetroArch stopped unexpectedly: {what}."))
+                })
+            }
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_detail(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_detail(),
             Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_detail(),
@@ -6100,7 +6189,14 @@ impl NativeWorkflows {
         technical: String,
     ) -> launch_readiness_summary::LaunchFailure {
         let message = match self.launch_kind {
-            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_message(),
+            Some(LaunchKind::RetroArch) => {
+                self.app.launch_retroarch.failure_message().or_else(|| {
+                    self.app
+                        .launch_retroarch
+                        .crash_words()
+                        .map(|_| "The emulator stopped unexpectedly.")
+                })
+            }
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_message(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_message(),
             Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_message(),
