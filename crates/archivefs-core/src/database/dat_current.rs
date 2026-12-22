@@ -22,6 +22,11 @@ pub struct CurrentLibraryDatEvidence {
     /// game inside an archive the matched member's, where `exact_hashes` has
     /// the archive's. Absent when it is not known or two rows disagree.
     pub content_sha1: HashMap<i64, String>,
+    /// The SHA-256 of the game itself, by the same rules as `content_sha1`:
+    /// for a game inside an archive the matched catalogue entry's (when the
+    /// catalogue lists one), never the archive's. Absent when not known or
+    /// two rows disagree.
+    pub content_sha256: HashMap<i64, String>,
     /// The catalogue entries behind each exact match in `exact`.
     pub exact_entries: HashMap<i64, Vec<crate::editions::VerifiedEntry>>,
     /// The one system a current SHA-1 or SHA-256 match establishes, where it
@@ -282,21 +287,42 @@ fn weak_storage_match(
 pub(super) fn verified_content_sha1(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
 ) -> Option<String> {
+    verified_content_hash(saved, "SHA-1", saved.audited_hashes.sha1.as_ref())
+}
+
+/// The SHA-256 of the game's own bytes, by the rules of `verified_content_sha1`.
+pub(crate) fn verified_content_sha256(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+) -> Option<String> {
+    verified_content_hash(saved, "SHA-256", saved.audited_hashes.sha256.as_ref())
+}
+
+/// A checksum of the game itself, never an archive's. For a game inside an
+/// archive: the one matched catalogue entry's (member audits keep the
+/// entry's checksums). For a loose file: only its own audited value. Loose
+/// audits keep no entry checksums, and the audit need not have computed
+/// every algorithm, so a loose file matched on SHA-1 has no SHA-256 here.
+fn verified_content_hash(
+    saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    name: &str,
+    own: Option<&String>,
+) -> Option<String> {
     let algorithm = saved.hash_evidence.matched_algorithm.as_deref()?;
     if algorithm == crate::dat::chd_track_audit::TRACK_SHA1 || algorithm.contains("header") {
         return None;
     }
-    let sha1 = if saved.archive_member.is_none() {
-        saved.audited_hashes.sha1.clone()
+    let value = if saved.archive_member.is_none() {
+        own.cloned()
     } else if let [entry] = saved.matched_entries.as_slice() {
         (entry.checksums.iter())
-            .find(|(name, _)| name.eq_ignore_ascii_case("SHA-1"))
+            .find(|(label, _)| label.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
     } else {
         None
     };
-    sha1.map(|sha1| sha1.trim().to_ascii_lowercase())
-        .filter(|sha1| !sha1.is_empty())
+    value
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
 }
 
 /// The state of the file `saved` is about, and whether its storage could show
@@ -572,6 +598,7 @@ impl Database {
         let mut conflicting_hashes = std::collections::HashSet::new();
         let mut conflicting_current = std::collections::HashSet::new();
         let mut conflicting_content = std::collections::HashSet::new();
+        let mut conflicting_content_sha256 = std::collections::HashSet::new();
         let mut system_unsettled = std::collections::HashSet::new();
         let mut unconfirmed: HashMap<i64, (PathBuf, Vec<(String, _)>)> = HashMap::new();
         let mut statement = self.connection.prepare(
@@ -717,6 +744,15 @@ impl Database {
                         .or_default()
                         .push(entry);
                 }
+                if let Some(sha256) = verified_content_sha256(&saved) {
+                    let kept = result
+                        .content_sha256
+                        .entry(archive_id)
+                        .or_insert_with(|| sha256.clone());
+                    if *kept != sha256 {
+                        conflicting_content_sha256.insert(archive_id);
+                    }
+                }
                 if let Some(sha1) = verified_content_sha1(&saved) {
                     let kept = result
                         .content_sha1
@@ -742,6 +778,9 @@ impl Database {
         result
             .content_sha1
             .retain(|id, _| !conflicting_content.contains(id));
+        result
+            .content_sha256
+            .retain(|id, _| !conflicting_content_sha256.contains(id));
         result
             .verified_systems
             .retain(|id, _| !system_unsettled.contains(id) && !conflicting_hashes.contains(id));
