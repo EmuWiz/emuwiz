@@ -53,7 +53,7 @@ pub(crate) struct Finding {
 fn classify(kind: LaunchBlockerKind) -> Cause {
     use LaunchBlockerKind::*;
     match kind {
-        InspectionIncomplete => Cause::InspectionIncomplete,
+        InspectionIncomplete | MameCheckDidNotFinish => Cause::InspectionIncomplete,
         ContentNotResolved => Cause::GameFileUnavailable,
         MediaTopologyBlocked => Cause::DiscSetProblem,
         MediaTopologyReviewRequired => Cause::DiscSetNeedsReview,
@@ -210,6 +210,14 @@ const ARCADE_NOT_VERIFIED: Wording = Wording {
     fix: Some(ReadinessAction::SetUpArcadeVerification),
 };
 
+/// MAME gave no answer: too slow, stopped, or could not be run. Not a verdict.
+const ARCADE_CHECK_DID_NOT_FINISH: Wording = Wording {
+    cause: Cause::InspectionIncomplete,
+    title: "MAME took too long to check this game",
+    why: "The computer may be busy. MAME did not give an answer, so nothing is known against this game, and your files are unchanged. Try again.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
 const ARCADE_NEEDS_REVIEW: Wording = Wording {
     cause: Cause::IdentityNotConfirmed,
     title: "This arcade set needs a closer look",
@@ -344,6 +352,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
     use LaunchBlockerKind::*;
     Some(match kind {
         ContentNotResolved if adapter == Some("mame") => ARCADE_CATALOGUE_NEEDED,
+        MameCheckDidNotFinish => ARCADE_CHECK_DID_NOT_FINISH,
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,

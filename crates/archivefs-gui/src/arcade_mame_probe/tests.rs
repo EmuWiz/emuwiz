@@ -710,3 +710,134 @@ fn a_file_name_never_answers_for_a_differently_catalogued_set() {
     // Nothing catalogued: MAME's own content check is the only answer.
     assert_eq!(renamed_set(&renamed, None), None);
 }
+
+/// The answer the card and the Launch page get from a finished probe, built
+/// the way `run_job` builds it.
+fn answer_from(
+    exe: &Path,
+    dir: &Path,
+    probe: archivefs_core::arcade_mame_routing::ArcadeProbe,
+) -> ArcadeSetProbe {
+    let job = Job {
+        id: (exe.to_path_buf(), dir.to_path_buf(), Vec::new()),
+        set: "gam".into(),
+        executable: exe.to_path_buf(),
+        diagnostics: Vec::new(),
+        saved: None,
+        places: correction::places(),
+    };
+    answer(&job, probe.verdict)
+}
+
+#[test]
+fn a_check_that_did_not_finish_is_never_worded_as_mame_refusing_the_game() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let never_cancelled = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(true);
+
+    // Too slow: a MAME that outlasts the limit.
+    let slow = root.path().join("slow");
+    write_script(&slow, "#!/bin/sh\nsleep 5\n");
+    let timed_out = probe_arcade_set(
+        &slow,
+        "gam",
+        &dir,
+        &[],
+        Duration::from_millis(300),
+        &never_cancelled,
+    );
+    // Stopped by the player.
+    let good = fake(root.path(), "good", "", "", GOOD);
+    let stopped = probe_arcade_set(&good, "gam", &dir, &[], PROBE_TIMEOUT, &cancelled);
+    // Could not be run at all.
+    let missing = root.path().join("no-such-mame");
+    let not_run = probe_arcade_set(&missing, "gam", &dir, &[], PROBE_TIMEOUT, &never_cancelled);
+
+    for (exe, probe, what) in [
+        (&slow, timed_out, "timeout"),
+        (&good, stopped, "cancel"),
+        (&missing, not_run, "failed to run"),
+    ] {
+        let probe = answer_from(exe, &dir, probe);
+        assert_eq!(
+            probe.verdict.block_reason,
+            Some(ArcadeBlockReason::CheckFailed),
+            "{what}"
+        );
+        // Even where the catalogue calls the set complete.
+        let mut plan = plan_with_mame();
+        apply_verdict(&mut plan, &probe, Some(SetState::Complete));
+        let candidate = &plan.candidates[0];
+        assert_eq!(candidate.readiness, LaunchReadiness::Blocked, "{what}");
+        let blocker = &candidate.blockers[0];
+        assert_eq!(
+            blocker.kind,
+            LaunchBlockerKind::MameCheckDidNotFinish,
+            "{what}"
+        );
+        assert!(
+            !blocker.detail.contains("cannot start it"),
+            "{what}: {}",
+            blocker.detail
+        );
+        assert_eq!(
+            blocker_for(&probe).kind,
+            LaunchBlockerKind::MameCheckDidNotFinish
+        );
+    }
+}
+
+#[test]
+fn a_real_refusal_from_mame_still_says_mame_cannot_start_the_game() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let exe = fake(
+        root.path(),
+        "refuses",
+        "",
+        "",
+        "gam         : x.bin (10 bytes) - NOT FOUND\nromset gam is bad",
+    );
+    let probe = settle(&exe, &dir, &[]);
+    let mut plan = plan_with_mame();
+    apply_verdict(&mut plan, &probe, Some(SetState::Complete));
+    let blocker = &plan.candidates[0].blockers[0];
+    assert_ne!(blocker.kind, LaunchBlockerKind::MameCheckDidNotFinish);
+    assert!(
+        blocker.detail.contains("cannot start it as it is"),
+        "{}",
+        blocker.detail
+    );
+}
+
+#[test]
+fn a_check_that_did_not_finish_is_not_saved_and_try_again_recovers() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let saved_file = root.path().join("saved.json");
+    saved::TEST_FILE.with(|f| *f.borrow_mut() = Some(saved_file.clone()));
+    // First the program is missing: the check cannot run.
+    let exe = root.path().join("mame-later");
+    let first = settle(&exe, &dir, &[]);
+    assert_eq!(
+        first.verdict.block_reason,
+        Some(ArcadeBlockReason::CheckFailed)
+    );
+    // Nothing was written down as an answer, so a restart asks again.
+    assert!(
+        saved::find(&saved_file, &exe, &dir, &[]).is_none(),
+        "a check that did not finish was saved"
+    );
+    // The program now works. Within the back-off the failure is still shown...
+    fake(root.path(), "mame-later", "", "", GOOD);
+    assert!(matches!(
+        lookup_with(&exe, &dir, &[], &[]),
+        Some(Lookup::Done(ref p)) if p.verdict.block_reason == Some(ArcadeBlockReason::CheckFailed)
+    ));
+    // ... and "Check again" (the explicit recheck) clears it at once.
+    invalidate_path(&dir);
+    let second = settle(&exe, &dir, &[]);
+    assert_eq!(second.verdict.readiness, ArcadeReadiness::Ready);
+    saved::TEST_FILE.with(|f| *f.borrow_mut() = None);
+}

@@ -665,6 +665,16 @@ fn arcade_unready_summary(plan: &LaunchPlan, details: &[String]) -> Option<GameR
             IdentitySummary::NeedsReview,
             ReadinessAction::ReviewProblem,
         )
+    } else if has(K::MameCheckDidNotFinish) {
+        // MAME gave no answer (too slow, stopped, or could not run): that is
+        // not a verdict on the game, so the one action is to ask again.
+        (
+            ReadinessPresentationState::Blocked,
+            "MAME took too long to check this game",
+            "The computer may be busy. MAME did not give an answer, so nothing is known against this game, and your files are unchanged. Try again.",
+            IdentitySummary::StrongLocal,
+            ReadinessAction::RecheckReadiness,
+        )
     } else if has(K::MameSetVerdictUnavailable) || has(K::MameSetIdentityAmbiguous) {
         (
             ReadinessPresentationState::NeedsIdentityReview,
@@ -2508,6 +2518,17 @@ pub(crate) mod tests {
         assert_eq!(
             unverified.primary_action,
             Some(ReadinessAction::SetUpArcadeVerification)
+        );
+        // MAME gave no answer: the player is told to try again, never sent to
+        // catalogue setup, and the game is not described as refused.
+        let no_answer = project(
+            &arcade_plan(LaunchBlockerKind::MameCheckDidNotFinish),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(no_answer.headline, "MAME took too long to check this game");
+        assert_eq!(
+            no_answer.primary_action,
+            Some(ReadinessAction::RecheckReadiness)
         );
         let incomplete = project(
             &arcade_plan(LaunchBlockerKind::MameSetIncomplete),

@@ -810,6 +810,9 @@ pub(crate) fn blocker_for(probe: &ArcadeSetProbe) -> LaunchBlocker {
         }
         Some(ArcadeBlockReason::UnknownSet) => LaunchBlockerKind::MameSetUnknown,
         Some(ArcadeBlockReason::BiosOrDeviceMissing) => LaunchBlockerKind::MameDependencyBlocked,
+        // No answer from MAME (timed out, cancelled, could not run): not a
+        // refusal, so it must not read as one.
+        Some(ArcadeBlockReason::CheckFailed) => LaunchBlockerKind::MameCheckDidNotFinish,
         _ => LaunchBlockerKind::MameSetVerdictUnavailable,
     };
     let mut detail = verdict.blockers.join("; ");
@@ -903,7 +906,10 @@ pub(crate) fn apply_verdict(
         candidate.content.provenance = "this set, as judged by the installed MAME".into();
         if blocked {
             let mut blocker = blocker_for(probe);
-            if catalogue == Some(SetState::Complete) {
+            // Only a real answer from MAME may say it cannot start the set.
+            if catalogue == Some(SetState::Complete)
+                && probe.verdict.block_reason != Some(ArcadeBlockReason::CheckFailed)
+            {
                 blocker.detail.push_str(
                     ". Your DAT catalogue identifies this set as complete, but the installed MAME cannot start it as it is",
                 );
@@ -915,6 +921,7 @@ pub(crate) fn apply_verdict(
                         | LaunchBlockerKind::MameSetUnknown
                         | LaunchBlockerKind::MameDependencyBlocked
                         | LaunchBlockerKind::MameSetVerdictUnavailable
+                        | LaunchBlockerKind::MameCheckDidNotFinish
                 )
             });
             candidate.blockers.insert(0, blocker);
