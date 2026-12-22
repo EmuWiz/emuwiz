@@ -505,9 +505,9 @@ fn inputs(ui: &mut egui::Ui, state: &mut State) {
                 .add_enabled(!state.busy(), egui::Button::new("Choose…"))
                 .clicked();
             if let Some(files) = crate::ui::picker::Dialog::new()
+                .unless(state.busy())
                 .set_title("Choose a game, or every disc of one game")
                 .pick_files_if(ui.ctx(), clicked)
-                .filter(|_| !state.busy())
             {
                 state.source = files
                     .iter()
@@ -525,6 +525,7 @@ fn inputs(ui: &mut egui::Ui, state: &mut State) {
                 .add_enabled(!state.busy(), egui::Button::new("Choose…"))
                 .clicked();
             if let Some(dir) = crate::ui::picker::Dialog::new()
+                .unless(state.busy())
                 .set_title("Choose a folder in one of your game libraries")
                 .pick_folder_if(ui.ctx(), pick_clicked)
             {
@@ -694,7 +695,7 @@ fn retained_section(ui: &mut egui::Ui, state: &mut State, retained: &[Retained])
                 && ui
                     .add_enabled(!state.busy(), egui::Button::new("Find this game…"))
                     .clicked();
-if let Some(files) = crate::ui::picker::Dialog::new().of(&r.txn_id)
+            if let Some(files) = crate::ui::picker::Dialog::new().of(&r.txn_id).unless(state.busy())
                     .set_title("Choose the game where it is now")
                     .pick_files_if(ui.ctx(), pick_clicked)
             {

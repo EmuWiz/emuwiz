@@ -135,6 +135,7 @@ mod custom;
 mod family_status_panel;
 mod libretro_card;
 mod native_verification;
+mod no_intro_check;
 mod pack_autodetect;
 mod pack_check;
 mod platform_corrections_panel;
@@ -885,6 +886,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) no_intro_status:
         Option<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>,
     pub(crate) no_intro_status_error: Option<String>,
+    /// The pack is still being read: whether one is installed is not known.
+    pub(crate) no_intro_checking: bool,
     pub(crate) no_intro_action_error: Option<String>,
     pub(crate) no_intro_import_status: Option<NoIntroPackImportStatus>,
     pub(crate) unresolved: Vec<UnresolvedDatRowView>,
@@ -3550,6 +3553,7 @@ pub(crate) struct DatSourcesPageState {
     no_intro_staged_comparison: Option<NoIntroPackComparison>,
     no_intro_delta: Option<NoIntroPackDelta>,
     no_intro_installed: Option<NoIntroPackInspection>,
+    no_intro_check: Option<std::sync::mpsc::Receiver<no_intro_check::Saved>>,
     no_intro_status: Option<archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport>,
     no_intro_status_error: Option<String>,
     no_intro_action_error: Option<String>,
@@ -3763,16 +3767,7 @@ impl DatSourcesPageState {
             managed_config_path,
             managed_root,
         );
-        state.no_intro_installed = load_current_no_intro_pack_summary().ok().flatten();
-        state.no_intro_staged = archivefs_core::app_dirs::data_path("no_intro_pack")
-            .ok()
-            .and_then(|root| load_staged_no_intro_pack_summary_at(&root).ok().flatten());
-        state.no_intro_staged_comparison = archivefs_core::app_dirs::data_path("no_intro_pack")
-            .ok()
-            .and_then(|root| compare_staged_no_intro_pack_at(&root).ok().flatten());
-        let (status, status_error) = load_no_intro_lifecycle_status();
-        state.no_intro_status = status;
-        state.no_intro_status_error = status_error;
+        state.start_no_intro_check();
         state
     }
 
@@ -3942,6 +3937,7 @@ impl DatSourcesPageState {
             no_intro_staged_comparison: None,
             no_intro_delta: None,
             no_intro_installed: None,
+            no_intro_check: None,
             no_intro_status: None,
             no_intro_status_error: None,
             no_intro_action_error: None,
@@ -4523,6 +4519,7 @@ impl DatSourcesPageState {
         }
         changed |= self.poll_managed_dat_job();
         changed |= self.poll_catalogue_check();
+        changed |= self.poll_no_intro_check();
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
@@ -5862,10 +5859,7 @@ impl DatSourcesPageState {
                 self.no_intro_staged = None;
                 self.no_intro_staged_comparison = None;
                 self.no_intro_delta = None;
-                self.no_intro_installed = load_current_no_intro_pack_summary().ok().flatten();
-                let (status, status_error) = load_no_intro_lifecycle_status();
-                self.no_intro_status = status;
-                self.no_intro_status_error = status_error;
+                self.start_no_intro_check();
                 self.no_intro_inspection = None;
                 let old_pack_ids: Vec<String> = self
                     .draft
@@ -5954,10 +5948,7 @@ impl DatSourcesPageState {
         match rollback_no_intro_pack_at(&root) {
             Ok(report) => {
                 self.no_intro_import_status = Some(report.import.status);
-                self.no_intro_installed = load_current_no_intro_pack_summary().ok().flatten();
-                let (status, status_error) = load_no_intro_lifecycle_status();
-                self.no_intro_status = status;
-                self.no_intro_status_error = status_error;
+                self.start_no_intro_check();
                 let old_pack_ids: Vec<String> = self
                     .draft
                     .entries()
@@ -8077,6 +8068,7 @@ impl DatSourcesPageState {
             no_intro_installed: self.no_intro_installed.clone(),
             no_intro_status: self.no_intro_status.clone(),
             no_intro_status_error: self.no_intro_status_error.clone(),
+            no_intro_checking: self.no_intro_checking(),
             no_intro_action_error: self.no_intro_action_error.clone(),
             no_intro_import_status: self.no_intro_import_status,
             unresolved: self
@@ -10204,7 +10196,7 @@ pub(crate) fn show_dat_sources_page(
     {
         action = Some(coverage_action);
     }
-    show_authority_projection_section(ui, &view.authority_rows);
+    show_authority_projection_section(ui, &view.authority_rows, view.no_intro_checking);
     ui.add_space(12.0);
 
     egui::CollapsingHeader::new("Catalogue setup and verification")
@@ -10521,7 +10513,11 @@ fn show_dat_coverage_section(
     })
 }
 
-fn show_authority_projection_section(ui: &mut egui::Ui, rows: &[AuthorityProjectionRow]) {
+fn show_authority_projection_section(
+    ui: &mut egui::Ui,
+    rows: &[AuthorityProjectionRow],
+    no_intro_checking: bool,
+) {
     egui::CollapsingHeader::new("Expected authority and freshness")
         // Keep the existing DAT management cards visible in the initial
         // viewport; the projection is available on demand without changing
@@ -10535,6 +10531,10 @@ fn show_authority_projection_section(ui: &mut egui::Ui, rows: &[AuthorityProject
                 .color(theme::muted(ui))
                 .small(),
             );
+            if no_intro_checking {
+                ui.label(no_intro_check::CHECKING);
+                return;
+            }
             for row in rows {
                 widgets::card(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -10782,6 +10782,8 @@ fn show_evidence_acquisition_section(
                 }
             } else if view.no_intro_inspection.is_some() {
                 "Validated · ready to stage"
+            } else if view.no_intro_checking {
+                no_intro_check::CHECKING
             } else if view.no_intro_installed.is_some() {
                 "Installed · update status unknown"
             } else {
@@ -11073,6 +11075,10 @@ fn show_no_intro_lifecycle_status(
     view: &DatSourcesPageView,
 ) -> Option<DatSourcesPageAction> {
     let mut action = None;
+    if view.no_intro_checking {
+        ui.label(no_intro_check::CHECKING);
+        return None;
+    }
     let Some(report) = &view.no_intro_status else {
         if let Some(error) = &view.no_intro_status_error {
             ui.label(
@@ -16887,6 +16893,9 @@ impl ArchiveFsApp {
         }
         if dat_changed || page.is_busy() {
             ui.ctx().request_repaint();
+        } else if page.no_intro_checking() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
         }
         if simple_check {
             self.sources_ui

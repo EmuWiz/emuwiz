@@ -230,6 +230,7 @@ pub(crate) fn show(
         let pick_clicked = ui.button("Choose supported PPSSPP AppImage").clicked();
         {
             if let Some(path) = crate::ui::picker::Dialog::new()
+                .of(game)
                 .add_filter("AppImage", &["AppImage"])
                 .pick_file_if(ui.ctx(), pick_clicked)
             {
@@ -286,6 +287,7 @@ pub(crate) fn show(
     }
     let pick_clicked = ui.button("Choose local CWCheat INI").clicked();
     if let Some(path) = crate::ui::picker::Dialog::new()
+        .of(game)
         .add_filter("CWCheat INI", &["ini"])
         .pick_file_if(ui.ctx(), pick_clicked)
     {

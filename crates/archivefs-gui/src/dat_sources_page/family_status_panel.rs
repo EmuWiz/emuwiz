@@ -78,7 +78,11 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
                 ui.strong(status.name);
                 ui.weak(way_label(status.way));
             });
-            ui.label(&status.plain);
+            if status.family == Family::NoIntro && view.no_intro_checking {
+                ui.label(super::no_intro_check::CHECKING);
+            } else {
+                ui.label(&status.plain);
+            }
             if let Some(note) = status.provider_note {
                 ui.weak(note);
             }
