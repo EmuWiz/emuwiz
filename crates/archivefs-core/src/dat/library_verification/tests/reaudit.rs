@@ -1792,7 +1792,8 @@ mod first_matching {
         f.sized();
         let mut registry = x68000_lists(&f, 5);
         // An extras list and its main list are both looked up as well.
-        let path = f.dir.path().join("x68k-0.dat");
+        let path = f.dir.path().join("extras.dat");
+        std::fs::copy(f.dir.path().join("x68k-0.dat"), &path).unwrap();
         let mut extras = DatSourceEntry::new(
             "extras".into(),
             "x68k-0 (Video)".into(),
