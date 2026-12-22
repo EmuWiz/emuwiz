@@ -2452,6 +2452,13 @@ impl App {
                                     &game.title,
                                 );
                             }
+                            if super::controller_panel::applies_to_platform(&game.platform) {
+                                super::controller_panel::show(
+                                    ui,
+                                    &mut self.pcsx2_controller,
+                                    id,
+                                );
+                            }
                             if super::ps2_style::applies_to_platform(&game.platform) {
                                 ui.add_space(theme::SPACE_SM);
                                 egui::CollapsingHeader::new("Picture, performance and audio")

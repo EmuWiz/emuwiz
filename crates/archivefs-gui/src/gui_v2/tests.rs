@@ -228,6 +228,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         picture_style: super::picture_style::PictureStyleState::default(),
         ps2_style: super::ps2_style::Ps2StyleState::default(),
         enhancements: super::enhancements_panel::EnhancementsState::default(),
+        pcsx2_controller: super::controller_panel::ControllerState::default(),
         hackhash: super::hackhash::HackHashPageState::default(),
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,

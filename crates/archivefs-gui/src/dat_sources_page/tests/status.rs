@@ -351,6 +351,436 @@ fn start_import_amiga(fixture: &Fixture, page: &mut DatSourcesPageState) {
     page.finish_pack_import(registered, owned, &Default::default(), true);
 }
 
+/// The shape of the owner's list: 59 entries of two earlier packs whose import
+/// records are gone, 54 of them exactly the same as in the new pack. The page
+/// promised 54 replacements and none was made.
+#[test]
+fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back() {
+    use archivefs_core::dat::sources::DatSourceOwnership;
+    use archivefs_core::dat::tosec_release_pack::TosecDatProvenance;
+    use sha2::Digest;
+    let fixture = Fixture::new();
+    let root = fixture.dir("new-pack");
+    let mut registry = DatSourceRegistry::default();
+    let mut add = |n: usize, date: &str, text: &str, noted: bool| {
+        let name = format!("Commodore Amiga - Part {n:02} (TOSEC-v{date}_CM)");
+        let file = format!("{name}.dat");
+        let pack_id = if n < 36 { "gone-one" } else { "gone-two" }.to_string();
+        let digest: String = sha2::Sha256::digest(text)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let provenance = TosecDatProvenance {
+            pack_id: pack_id.clone(),
+            relative_path: file.clone().into(),
+            content_sha256: noted.then_some(digest),
+            tosec_header_name: "Amiga".into(),
+            tosec_version: None,
+        };
+        let path = fixture.write(&format!("earlier/{pack_id}/{file}"), text);
+        let mut entry =
+            DatSourceEntry::new(format!("earlier-{n:02}"), name, path, DatSourceKind::File);
+        entry.ownership = DatSourceOwnership::ImportedTosecReleasePack {
+            pack_id,
+            relative_path: file.into(),
+        };
+        entry.origin = Some(provenance.summary());
+        entry.enabled = n != 7;
+        entry.priority = 50 + u32::try_from(n).unwrap();
+        registry.add(entry).unwrap();
+    };
+    let day = "2023-06-10";
+    for n in 0..59 {
+        add(n, day, super::TOSEC_AMIGA_FLOPPY, true);
+        if ![5, 11, 23, 35, 47].contains(&n) {
+            let file = format!("new-pack/Commodore Amiga - Part {n:02} (TOSEC-v{day}_CM).dat");
+            fixture.write(&file, super::TOSEC_AMIGA_FLOPPY);
+        }
+    }
+    // In doubt they stay: the same day with another or an unknown content.
+    let other = super::TOSEC_AMIGA_FLOPPY.replace("Example", "Another");
+    add(60, day, &other, true);
+    add(61, day, super::TOSEC_AMIGA_FLOPPY, false);
+    // A really older one goes, whatever is known of its content.
+    add(62, "2020-01-01", &other, false);
+    for n in [60, 61, 62, 63] {
+        let file = format!("new-pack/Commodore Amiga - Part {n:02} (TOSEC-v{day}_CM).dat");
+        fixture.write(&file, super::TOSEC_AMIGA_FLOPPY);
+    }
+    // The person's own file of the same name, with another content.
+    let name = format!("Commodore Amiga - Part 63 (TOSEC-v{day}_CM)");
+    let own = fixture.write(&format!("own/{name}.dat"), &other);
+    let own = DatSourceEntry::new("own".into(), name, own, DatSourceKind::File);
+    registry.add(own).unwrap();
+    // A real TOSEC file whose header does not say so is left out, and named.
+    let unsigned = super::TOSEC_AMIGA_FLOPPY
+        .replace("<author>TOSEC</author>", "")
+        .replace(" (TOSEC-v2021-01-09)", "");
+    fixture.write(
+        "new-pack/Altos - Systems (TOSEC-v2017-07-05_CM).dat",
+        &unsigned,
+    );
+    assert!(fixture.page().save_registry(registry, &[]));
+    let mut page = fixture.page();
+    let limits = page.limits;
+    archivefs_core::dat::sources::auto_validate::check_catalogues(
+        &fixture.config_path,
+        limits,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_, _, _| {},
+    )
+    .unwrap();
+    page.reload_setup();
+    let before = std::fs::read(&fixture.config_path).unwrap();
+
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = page.view().tosec_packs[0].clone();
+    for group in pack.groups.iter() {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack.pack_id.clone(),
+            key: group.key.clone(),
+            enabled: true,
+        });
+    }
+    let change = page.pack_change(&pack.pack_id).unwrap();
+    assert_eq!((change.added, change.newer, change.same), (4, 1, 54));
+    // Prepared, the one that cannot be used is known and not promised.
+    page.apply(DatSourcesPageAction::ApplyTosecSelection {
+        pack_id: pack.pack_id.clone(),
+    });
+    page.wait_tosec_job();
+    let change = page.pack_change(&pack.pack_id).unwrap();
+    assert_eq!((change.added, change.newer, change.same), (3, 1, 54));
+    let step = use_step(&page).expect("offered");
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+
+    let said = page.status_said().unwrap();
+    for part in [
+        "58 catalogues of the pack were added and are being read now.",
+        "55 took the place of the same or older ones",
+        "1 was not added: EmuWiz does not recognise it",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(page.not_added()[0].contains("Altos - Systems"));
+    let stay: Vec<&str> = page
+        .saved
+        .entries()
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .filter(|id| id.starts_with("earlier") || *id == "own")
+        .collect();
+    let expected = [
+        "earlier-05",
+        "earlier-11",
+        "earlier-23",
+        "earlier-35",
+        "earlier-47",
+        // In the order of priority: 100, 110 and 111.
+        "own",
+        "earlier-60",
+        "earlier-61",
+    ];
+    assert_eq!(stay, expected);
+    let new = |n: usize| {
+        let part = format!("Part {n:02} ");
+        page.saved
+            .entries()
+            .iter()
+            .find(|entry| {
+                let owner = entry.ownership.imported_tosec_release_pack();
+                owner.is_some_and(|(owner, _)| owner == pack.pack_id)
+                    && entry.display_name.contains(&part)
+            })
+            .unwrap()
+    };
+    assert_eq!((new(7).enabled, new(7).priority), (false, 57));
+    assert_eq!((new(8).enabled, new(8).priority), (true, 58));
+    assert!(
+        fixture
+            .root
+            .join("earlier/gone-one")
+            .read_dir()
+            .unwrap()
+            .count()
+            == 36,
+        "no file goes"
+    );
+
+    wait_catalogue_check(&mut page);
+    page.undo_tosec_pack_update();
+    let after = std::fs::read(&fixture.config_path).unwrap();
+    assert!(before == after, "Undo gives exactly the list from before");
+}
+
+/// Lets the page go on until the new catalogues were read.
+fn wait_catalogue_check(page: &mut DatSourcesPageState) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.catalogue_check.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the check never ended"
+        );
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The whole way, without a restart: a pack is taken into use, its catalogue
+/// gets its system, identification is told, and the game is verified. On the
+/// owner's list 2,789 new catalogues stayed without a system, so nothing was
+/// checked with them.
+#[test]
+fn a_pack_taken_into_use_verifies_a_game_without_a_restart() {
+    use archivefs_core::dat::auto_identify::{
+        AutoPassInputs, AutoPassLimits, FIRST_RUN_BACKUP_PURPOSE, run_background_pass,
+    };
+    use archivefs_core::dat::catalogue_selection::{
+        CatalogueInventoryInputs, resolve_catalogue_for_platform,
+    };
+    use archivefs_core::dat::configured_catalogues::{
+        configured_catalogues, resolve_configured_catalogue,
+    };
+    let fixture = Fixture::new();
+    let games = fixture.dir("collection");
+    let game = fixture.write("collection/Amiga/Synthetic (1990).adf", &"game".repeat(500));
+    let mounts = fixture.dir("mounts");
+    let config = fixture.write(
+        "config/config.toml",
+        &format!(
+            "source_folders = []\nmount_root = \"{}\"\n",
+            mounts.display()
+        ),
+    );
+    let database = fixture.root.join("config/library.sqlite3");
+    archivefs_core::add_source_folder_at(&config, &database, &games).unwrap();
+    archivefs_core::scan_source_folder_at(&config, &database, &games, "test").unwrap();
+    let hashes = archivefs_core::identity_source::hashing::hash_file_reporting(
+        &game,
+        &TrustedRoots::none(),
+        None,
+        &|_| {},
+    )
+    .unwrap();
+    fixture.write(
+        "pack/TOSEC/Commodore Amiga - Games - [ADF] (TOSEC-v2021-01-09_CM).dat",
+        &format!(
+            "<?xml version=\"1.0\"?><datafile><header>\
+             <name>Commodore Amiga - Games - [ADF]</name>\
+             <description>Commodore Amiga - Games - [ADF] (TOSEC-v2021-01-09)</description>\
+             <category>TOSEC</category><version>2021-01-09</version><author>TOSEC</author>\
+             <homepage>TOSEC</homepage></header><game name=\"Synthetic (1990)\">\
+             <description>Synthetic (1990)</description>\
+             <rom name=\"Synthetic (1990).adf\" size=\"2000\" crc=\"{}\" sha1=\"{}\"/>\
+             </game></datafile>",
+            hashes.crc32, hashes.sha1
+        ),
+    );
+    fixture.write("config/auto_catalogues.json", "{\"enabled\": true}");
+
+    let mut page = fixture.page().with_database_path(Some(database.clone()));
+    let root = fixture.root.join("pack");
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = page.view().tosec_packs[0].clone();
+    page.apply(DatSourcesPageAction::SetTosecSelection {
+        pack_id: pack.pack_id.clone(),
+        key: pack.groups[0].key.clone(),
+        enabled: true,
+    });
+    let step = use_step(&page).expect("offered");
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+    let told = page.identity_enrichment_generation();
+    wait_catalogue_check(&mut page);
+
+    let entry = &page.saved.entries()[0];
+    assert_eq!(entry.platform.as_deref(), Some("Amiga"));
+    assert!(page.identity_enrichment_generation() > told);
+    // What identification does when it is told so.
+    let managed = Default::default();
+    let managed_root = fixture.dir("managed-dats");
+    let inputs = CatalogueInventoryInputs {
+        local_registry: &page.saved,
+        managed_sources: &managed,
+        managed_root: &managed_root,
+        limits: page.limits,
+    };
+    let configured = configured_catalogues(inputs);
+    let report = run_background_pass(
+        &database,
+        &AutoPassInputs {
+            configured: &configured,
+            for_platform: &|platform| resolve_catalogue_for_platform(platform, inputs),
+            resolve: &|id| resolve_configured_catalogue(id, inputs),
+            trusted: &TrustedRoots::none(),
+            gate: &|| Ok(()),
+            make_backup: &|path| {
+                archivefs_core::create_verified_library_backup(path, FIRST_RUN_BACKUP_PURPOSE)
+            },
+            busy: &|| false,
+            include_remote: false,
+        },
+        AutoPassLimits::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let first = report.first_match.expect("a game was checked");
+    assert_eq!(first.verified, 1, "verified without a restart: {first:?}");
+}
+
+/// The file of the pack in use holds every catalogue of it. Read on the
+/// window's thread it froze the window for up to 18 seconds.
+#[test]
+fn the_pack_in_use_is_read_beside_the_window_and_none_is_offered_meanwhile() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, true);
+    let known = page.view().tosec_managed;
+    assert_eq!(known.active_dat_count, 1);
+    assert!(known.active_release.is_some());
+
+    // Not read before, as after a start: nothing is waited for.
+    page.tosec_managed_view = TosecManagedLifecycleView::empty();
+    page.start_reading_managed_view();
+    assert_eq!(page.view().tosec_managed.active_dat_count, 0);
+    assert_eq!(
+        use_step(&page),
+        None,
+        "not offered as if it were not in use"
+    );
+    assert!(!page.is_busy(), "the page stays usable");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.tosec_managed_reading.is_some() {
+        assert!(std::time::Instant::now() < deadline, "never read");
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(page.view().tosec_managed, known);
+    // The same pack is not read whole again, and says the same.
+    page.refresh_tosec_managed_view();
+    assert_eq!(page.view().tosec_managed, known);
+}
+
+/// EmuWiz was closed while it read a new pack: the next start reads the rest,
+/// and that also gives them their systems.
+#[test]
+fn what_the_next_start_reads_gets_its_system_too() {
+    let fixture = Fixture::new();
+    let mut registry = DatSourceRegistry::default();
+    // Only a header with TOSEC's homepage makes the system certain.
+    let signed = super::TOSEC_AMIGA_FLOPPY.replace(
+        "<author>TOSEC</author>",
+        "<author>TOSEC</author><homepage>TOSEC</homepage>",
+    );
+    let signed = signed.replace("Amiga - Games - Floppy", "Commodore Amiga - Games - [ADF]");
+    let file = fixture.write("a.dat", &signed);
+    let entry = DatSourceEntry::new("a".into(), "a".into(), file, DatSourceKind::File);
+    registry.add(entry).unwrap();
+    assert!(fixture.page().save_registry(registry, &[]));
+    fixture.write("config/auto_catalogues.json", "{\"enabled\": true}");
+
+    // The page is there before the check at the start is done.
+    let mut page = fixture.page();
+    let told = page.identity_enrichment_generation();
+    let checked = crate::dat_catalogue_picker::check_unchecked_catalogues_in(
+        &fixture.config_path,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    );
+    assert_eq!(checked.unwrap().now_ready, 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.saved.entries()[0].platform.is_none() {
+        assert!(std::time::Instant::now() < deadline, "no system was set");
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(page.saved.entries()[0].platform.as_deref(), Some("Amiga"));
+    assert!(page.identity_enrichment_generation() > told);
+}
+
+/// A download's check is still open when a pack is taken into use: the pack's
+/// catalogues are read after it, not forgotten.
+#[test]
+fn a_check_asked_for_during_another_one_follows_it() {
+    let fixture = Fixture::new();
+    let mut registry = DatSourceRegistry::default();
+    let add = |registry: &mut DatSourceRegistry, id: &str| {
+        let file = fixture.write(&format!("{id}.dat"), super::TOSEC_AMIGA_FLOPPY);
+        let entry = DatSourceEntry::new(id.into(), id.into(), file, DatSourceKind::File);
+        registry.add(entry).unwrap();
+    };
+    add(&mut registry, "download");
+    let mut page = fixture.page();
+    assert!(page.save_registry(registry, &[]));
+    page.reload_setup();
+    page.start_catalogue_check();
+    // It saves what it read before the pack comes to the list.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let listed = || fixture.page().saved.clone();
+    while listed().entries()[0].health.current_header().is_none() {
+        assert!(std::time::Instant::now() < deadline, "nothing was saved");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    page.reload_setup();
+    let mut registry = page.saved.clone();
+    add(&mut registry, "pack");
+    assert!(page.save_registry(registry, &[]));
+    page.reload_setup();
+    page.start_catalogue_check();
+    wait_catalogue_check(&mut page);
+    let pack = page.saved.get("pack").unwrap();
+    assert!(
+        pack.health.current_header().is_some(),
+        "read after the other"
+    );
+}
+
+/// Stopping the check loses nothing: it says what is still to be read, and
+/// the next check reads the rest. One that cannot be read holds up no other.
+#[test]
+fn a_stopped_check_of_new_catalogues_is_finished_by_the_next_one() {
+    use archivefs_core::dat::sources::auto_validate::check_catalogues;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = Fixture::new();
+    let mut registry = DatSourceRegistry::default();
+    for (id, text) in [
+        ("a", super::TOSEC_AMIGA_FLOPPY),
+        ("b", "not a catalogue"),
+        ("c", super::TOSEC_AMIGA_FLOPPY),
+    ] {
+        let file = fixture.write(&format!("{id}.dat"), text);
+        let entry = DatSourceEntry::new(id.into(), id.into(), file, DatSourceKind::File);
+        registry.add(entry).unwrap();
+    }
+    let mut page = fixture.page();
+    assert!(page.save_registry(registry, &[]));
+    let stop = AtomicBool::new(false);
+    let first = check_catalogues(&fixture.config_path, page.limits, &stop, &mut |_, _, _| {
+        stop.store(true, Ordering::Relaxed);
+    })
+    .unwrap();
+    assert_eq!((first.now_ready, first.failed.len()), (1, 0));
+
+    page.reload_setup();
+    page.start_catalogue_check();
+    assert!(page.background_activity().unwrap().cancel.is_some());
+    assert!(!page.is_busy(), "the page stays usable");
+    wait_catalogue_check(&mut page);
+    let ready = |id: &str| {
+        page.saved
+            .get(id)
+            .unwrap()
+            .health
+            .current_header()
+            .is_some()
+    };
+    assert!(ready("a") && ready("c") && !ready("b"));
+}
+
 #[test]
 fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
     let fixture = Fixture::new();
@@ -367,7 +797,7 @@ fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
     assert!(
         page.status_said()
             .unwrap()
-            .starts_with("1 new catalogue is")
+            .starts_with("1 catalogue of the pack was added")
     );
     assert!(page.pack_just_used());
     page.apply(DatSourcesPageAction::UndoTosecPackUpdate);

@@ -594,3 +594,137 @@ fn tosec_import_refuses_fifo_without_waiting_for_a_writer() {
     });
     assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
 }
+
+const HEADERLESS: &str = "Altos Computer Systems ACS-8600 - Applications";
+
+fn release_dat(name: &str, homepage: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
+<datafile><header><name>{name}</name><description>{name} (TOSEC-v2015-05-07)</description><category>TOSEC</category><version>2015-05-07</version><author>mictlantecuhtle</author>{homepage}</header><game name="{name}"><rom name="g" size="1" crc="12345678"/></game></datafile>"#
+    )
+}
+
+/// A release folder with `neighbours` catalogues and one whose header does
+/// not name the project; returns the latter's path.
+fn release_folder(dir: &Path, neighbours: usize, homepage: &str) -> std::path::PathBuf {
+    for index in 0..neighbours {
+        let name = format!("Maker System {index} - Games");
+        write_dat(
+            dir,
+            &format!("{name} (TOSEC-v2015-05-07_CM).dat"),
+            &release_dat(&name, homepage),
+        );
+    }
+    write_dat(
+        dir,
+        &format!("{HEADERLESS} (TOSEC-v2015-05-07_CM).dat"),
+        &release_dat(HEADERLESS, ""),
+    )
+}
+
+fn refused(path: &Path) -> bool {
+    matches!(
+        import_tosec_dat(path),
+        Err(TosecImportError::NotTosec { .. })
+    )
+}
+
+#[test]
+fn a_catalogue_without_the_project_name_is_accepted_inside_its_release() {
+    let dir = tempdir().unwrap();
+    let path = release_folder(dir.path(), 50, "<homepage>TOSEC</homepage>");
+    let source = import_tosec_dat(&path).unwrap();
+    assert_eq!(source.system_name, HEADERLESS);
+    assert_eq!(source.upstream_version.as_deref(), Some("2015-05-07"));
+}
+
+#[test]
+fn a_catalogue_without_the_project_name_is_refused_without_a_recognised_release() {
+    let alone = tempdir().unwrap();
+    assert!(refused(&release_folder(alone.path(), 0, "")));
+    let few = tempdir().unwrap();
+    assert!(refused(&release_folder(
+        few.path(),
+        49,
+        "<homepage>TOSEC</homepage>"
+    )));
+    // Neighbours that only look the part prove nothing about each other.
+    let lookalikes = tempdir().unwrap();
+    assert!(refused(&release_folder(lookalikes.path(), 60, "")));
+    let elsewhere = tempdir().unwrap();
+    assert!(refused(&release_folder(
+        elsewhere.path(),
+        60,
+        "<homepage>https://example.org/</homepage>"
+    )));
+}
+
+#[test]
+fn a_release_folder_does_not_vouch_for_a_file_that_breaks_the_convention() {
+    let dir = tempdir().unwrap();
+    release_folder(dir.path(), 50, "<homepage>TOSEC</homepage>");
+    let good = release_dat(HEADERLESS, "");
+    for (file, contents) in [
+        ("My games.dat", good.clone()),
+        (
+            "Another System - Applications (TOSEC-v2015-05-07_CM).dat",
+            good.clone(),
+        ),
+        (
+            "Altos Computer Systems ACS-8600 - Applications (TOSEC-v2016-01-01_CM).dat",
+            good.clone(),
+        ),
+        (
+            "Altos Computer Systems ACS-8600 - Applications (TOSEC-v2015-05-07_CM) copy.dat",
+            good.clone(),
+        ),
+        (
+            "Altos Computer Systems ACS-8600 - Applications (TOSEC-v2015-05-07).dat",
+            good.replace("<version>2015-05-07", "<version>2014-05-07"),
+        ),
+        (
+            "Altos Computer Systems ACS-8600 - Applications (TOSEC-v2015-05-07).dat",
+            good.replace("<author>mictlantecuhtle</author>", ""),
+        ),
+    ] {
+        assert!(refused(&write_dat(dir.path(), file, &contents)), "{file}");
+    }
+}
+
+/// A person may tick only such a catalogue. EmuWiz's own copy then has no
+/// neighbours, and must still be taken into use; the same bytes in a folder
+/// that merely looks like that copy are refused.
+#[test]
+fn a_single_ticked_catalogue_without_the_project_name_is_taken_into_use() {
+    use crate::dat::tosec_release_pack::{TosecManagedSnapshotStore, inventory_release_pack};
+    let dir = tempdir().unwrap();
+    let release = dir.path().join("TOSEC");
+    std::fs::create_dir(&release).unwrap();
+    release_folder(&release, 50, "<homepage>TOSEC</homepage>");
+    let inventory = inventory_release_pack(&release).unwrap();
+    let ticked = inventory
+        .dats
+        .iter()
+        .find(|dat| dat.raw_catalogue_name.starts_with(HEADERLESS))
+        .unwrap()
+        .selection_key();
+    let store = TosecManagedSnapshotStore::new(dir.path().join("store")).unwrap();
+    let candidate = store
+        .stage_release_pack(&inventory, &[ticked].into(), 1)
+        .unwrap();
+    assert!(candidate.unusable.is_empty());
+    store.activate(&candidate, None).unwrap();
+    let outcome = store
+        .register_active_snapshot_to_registry(&dir.path().join("dat_sources.toml"), 2)
+        .unwrap();
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    assert_eq!(outcome.registered.len(), 1);
+
+    let fake = dir
+        .path()
+        .join("other/materialized")
+        .join("a".repeat(64))
+        .join("TOSEC");
+    std::fs::create_dir_all(&fake).unwrap();
+    assert!(refused(&release_folder(&fake, 0, "")));
+}

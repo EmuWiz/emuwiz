@@ -80,6 +80,35 @@ fn ambiguous_ini_and_escaping_memory_cards_are_refused() {
     }
 }
 
+/// Two bindings on one button are ordinary; they are carried over in full.
+/// Repeats of anything EmuWiz reads are still refused.
+#[test]
+fn repeated_bindings_are_kept_and_other_repeats_refused() {
+    let two = |section: &str, key: &str| format!("[{section}]\n{key} = one\n{key} = two\n");
+    for section in ["Pad1", "Pad8", "USB1", "USB2", "Hotkeys"] {
+        let text = two(section, "Cross");
+        let ini = config::Ini::parse(&text).unwrap();
+        assert_eq!(
+            ini.section(section).unwrap(),
+            ["Cross = one", "Cross = two"]
+        );
+        assert!(ini.text().contains("Cross = one\nCross = two\n"));
+    }
+    for (section, key) in [
+        ("Folders", "MemoryCards"),
+        ("MemoryCards", "Slot1_Filename"),
+        ("Filenames", "BIOS"),
+        ("EmuCore", "EnableCheats"),
+        ("Cheats", "Enable"),
+        ("Achievements", "Enabled"),
+        ("Pad9", "Cross"),
+        ("Pad", "Cross"),
+        ("InputSources", "SDL"),
+    ] {
+        assert!(config::Ini::parse(&two(section, key)).is_err(), "{section}");
+    }
+}
+
 #[test]
 fn path_normalization_never_hides_parent_traversal_or_links() {
     let dir = tempfile::tempdir().unwrap();

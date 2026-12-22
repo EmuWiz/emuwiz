@@ -939,6 +939,8 @@ pub struct UnusableDat {
     pub relative_path: PathBuf,
     pub reason: String,
     pub in_use: InUse,
+    /// The file is fine, but EmuWiz does not recognise it as TOSEC.
+    pub not_recognised: bool,
 }
 
 /// Whether EmuWiz uses an earlier version of a catalogue now.
@@ -976,6 +978,9 @@ impl UnusableDat {
         let name = self.relative_path.display();
         let reason = &self.reason;
         match self.in_use {
+            InUse::No if self.not_recognised => format!(
+                "{name}: left out, because EmuWiz does not recognise it as a TOSEC catalogue yet"
+            ),
             InUse::No => format!("{name}: left out, because the file can't be read ({reason})"),
             InUse::Working => format!(
                 "{name}: kept the previous version, because the new file can't be read ({reason})"
@@ -1004,7 +1009,7 @@ impl TosecManagedCandidate {
             lines.push(suggest::named(&others, 10));
         }
         format!(
-            "{} ticked catalogue(s) have files that can't be used. {}.",
+            "{} ticked catalogue(s) can't be used. {}.",
             self.unusable.len(),
             lines.join("; ")
         )
@@ -1408,6 +1413,10 @@ impl TosecManagedSnapshotStore {
                         relative_path: dat.relative_path.clone(),
                         reason: error.to_string(),
                         in_use: InUse::No,
+                        not_recognised: matches!(
+                            error,
+                            crate::identity_source::tosec::TosecImportError::NotTosec { .. }
+                        ),
                     });
                     continue;
                 }
@@ -2446,69 +2455,66 @@ pub struct SupersedeOutcome {
     /// Older registrations removed because the newer pack holds the same
     /// catalogue (their on/off choice, priority and platform were carried over).
     pub replaced: usize,
-    /// Older registrations the newer pack does not hold: left exactly as they
-    /// were, never dropped on a guess.
+    /// Registrations of other packs that the new pack does not certainly hold:
+    /// left exactly as they were, never dropped on a guess.
     pub kept: usize,
+    /// Packs of which every registration was replaced.
+    pub emptied: BTreeSet<String>,
     /// A copy of the registry as it was before the change, for Undo.
     pub backup: Option<PathBuf>,
 }
 
-/// Replaces registrations owned by `old_pack_ids` with the matching ones owned
-/// by `new_pack_id`. Only entries owned by one of those packs are considered;
-/// a user-added source or one owned by another workflow is never touched.
+/// Replaces the registrations of other packs with the matching ones owned by
+/// `new_pack_id`, as `change::replaced` decides. A user-added source or one
+/// owned by another workflow is never touched.
 pub fn supersede_pack_registrations(
     sources: &mut DatSourcesConfig,
     new_pack_id: &str,
-    old_pack_ids: &BTreeSet<String>,
 ) -> SupersedeOutcome {
     let mut outcome = SupersedeOutcome::default();
     let Some(list) = sources.sources.as_mut() else {
         return outcome;
     };
-    let newer = change::ByName::new(list.iter().enumerate().filter_map(|(index, entry)| {
-        let (pack, path) = entry.ownership.imported_tosec_release_pack()?;
-        (pack == new_pack_id).then_some((entry.display_name.as_str(), path, index))
-    }));
-    let mut carry = Vec::new();
-    let mut remove = Vec::new();
+    let replaced: BTreeMap<usize, usize> = {
+        let newer = change::ByName::new(list.iter().enumerate().filter_map(|(index, entry)| {
+            let (pack, path) = entry.ownership.imported_tosec_release_pack()?;
+            (pack == new_pack_id).then_some((entry.display_name.as_str(), path, index))
+        }));
+        let listed = list.iter().map(|entry| change::Listed {
+            ownership: &entry.ownership,
+            name: &entry.display_name,
+            origin: entry.origin.as_deref(),
+        });
+        let digest_of = |index: usize| change::noted_digest(list[index].origin.as_deref()?);
+        change::replaced(new_pack_id, &newer, digest_of, listed)
+            .into_iter()
+            .map(|one| (one.at, one.by))
+            .collect()
+    };
+    let mut kept = BTreeSet::new();
     for (index, entry) in list.iter().enumerate() {
-        let Some((pack, path)) = entry.ownership.imported_tosec_release_pack() else {
+        let Some((pack, _)) = entry.ownership.imported_tosec_release_pack() else {
             continue;
         };
-        if !old_pack_ids.contains(pack) {
-            continue;
-        }
-        match newer.newer_version_of(&entry.display_name, path) {
-            Some(target) => {
-                carry.push((
-                    target,
-                    entry.enabled,
-                    entry.priority,
-                    entry.platform.clone(),
-                    entry.platform_set_by.clone(),
-                ));
-                remove.push(index);
-            }
-            None => outcome.kept += 1,
+        if replaced.contains_key(&index) {
+            outcome.emptied.insert(pack.to_string());
+        } else if pack != new_pack_id {
+            outcome.kept += 1;
+            kept.insert(pack.to_string());
         }
     }
-    for (target, enabled, priority, platform, set_by) in carry {
-        let entry = &mut list[target];
-        if enabled.is_some() {
-            entry.enabled = enabled;
-        }
-        if priority.is_some() {
-            entry.priority = priority;
-        }
-        if platform.is_some() {
-            entry.platform = platform;
-            entry.platform_set_by = set_by;
-        }
+    outcome.emptied.retain(|pack| !kept.contains(pack));
+    outcome.replaced = replaced.len();
+    for (old, new) in &replaced {
+        let old = list[*old].clone();
+        carry_choices(&mut list[*new], &old);
     }
-    outcome.replaced = remove.len();
-    for index in remove.into_iter().rev() {
-        list.remove(index);
-    }
+    let mut place = 0..;
+    list.retain(|_| {
+        place
+            .next()
+            .is_none_or(|place| !replaced.contains_key(&place))
+    });
     outcome
 }
 
@@ -2517,12 +2523,11 @@ pub fn supersede_pack_registrations(
 pub fn supersede_in_registry(
     registry_path: &Path,
     new_pack_id: &str,
-    old_pack_ids: &BTreeSet<String>,
     now_unix_seconds: u64,
 ) -> Result<SupersedeOutcome, ArchiveFsError> {
     let (mut sources, revision) =
         crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
-    let mut outcome = supersede_pack_registrations(&mut sources, new_pack_id, old_pack_ids);
+    let mut outcome = supersede_pack_registrations(&mut sources, new_pack_id);
     if outcome.replaced == 0 {
         return Ok(outcome);
     }
@@ -2807,6 +2812,13 @@ pub fn undo_pack_update(
         });
         outcome.restored_entries += 1;
     }
+    // What was there before stands where it stood; what came since, after it.
+    let places: BTreeMap<&str, usize> = before
+        .iter()
+        .enumerate()
+        .map(|(place, entry)| (entry.id.as_str(), place))
+        .collect();
+    list.sort_by_key(|entry| places.get(entry.id.as_str()).copied().unwrap_or(usize::MAX));
     now_config.sources = Some(list);
     crate::dat::sources::save_dat_sources_config_if_unchanged(
         registry_path,

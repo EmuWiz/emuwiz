@@ -908,11 +908,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn discovery_skips_kde_dolphin_keeps_real_emulator_and_handles_empty_path() {
-        use std::os::unix::fs::PermissionsExt;
         let make = |dir: &Path, name: &str, out: &str| {
             let p = dir.join(name);
-            fs::write(&p, format!("#!/bin/sh\necho '{out}'\n")).unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            // Written by another process: a test starting a program at that
+            // moment would otherwise hold it open for writing (ETXTBSY).
+            let written = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .arg(&p)
+                .arg(format!("#!/bin/sh\necho '{out}'\n"))
+                .status();
+            assert!(written.unwrap().success());
         };
         let kde = tempfile::tempdir().unwrap();
         let real = tempfile::tempdir().unwrap();

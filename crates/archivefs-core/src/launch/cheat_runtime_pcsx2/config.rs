@@ -8,6 +8,20 @@ pub(super) struct Ini {
     sections: Vec<(String, Vec<String>)>,
 }
 
+/// PCSX2 writes one line per binding here, so a button or hotkey with two
+/// bindings is an ordinary repeated key. EmuWiz reads none of them, only
+/// carries them over; everywhere else a repeat stays ambiguous.
+fn holds_bindings(section: &str) -> bool {
+    let section = section.to_ascii_lowercase();
+    let numbered = |name: &str, last: u8| {
+        section
+            .strip_prefix(name)
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=last).contains(&n))
+    };
+    section == "hotkeys" || numbered("pad", 8) || numbered("usb", 2)
+}
+
 impl Ini {
     pub(super) fn sections_present(&self, name: &str) -> bool {
         self.sections
@@ -53,10 +67,11 @@ impl Ini {
             } else {
                 if !line.is_empty() && !line.starts_with([';', '#']) {
                     let (key, _) = line.split_once('=').ok_or("Malformed PCSX2 setting")?;
-                    if !seen_keys.insert((
+                    let first = seen_keys.insert((
                         section.to_ascii_lowercase(),
                         key.trim().to_ascii_lowercase(),
-                    )) {
+                    ));
+                    if !first && !holds_bindings(&section) {
                         return Err(format!("Repeated PCSX2 setting: {section}/{}", key.trim()));
                     }
                 }
