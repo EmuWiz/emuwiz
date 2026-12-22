@@ -553,7 +553,7 @@ mod launch {
     }
 
     #[test]
-    fn an_unreadable_remembered_choice_is_carried_into_the_launch_decision() {
+    fn an_unreadable_remembered_choice_starts_no_copy() {
         let machine = Machine::new();
         let (exe, _) = machine.default_install("DuckStation", true, true);
         write(
@@ -561,13 +561,16 @@ mod launch {
             "[[emulator_selection]]\nemulator = \"DuckStation\"\nmode = \"forced\"\n",
         );
         let selection = selection(&machine, &[&exe]);
+        // The player chose something EmuWiz cannot read: the automatic pick
+        // could be another copy, so Launch starts none and says why.
         match &selection.authority {
-            DuckStationLaunchAuthority::Authorised { mode, notes, .. } => {
-                assert_eq!(*mode, "AUTO");
-                assert!(notes.iter().any(|n| n.contains("could not be read")));
-            }
+            DuckStationLaunchAuthority::Refused { reason } => assert_eq!(
+                reason,
+                archivefs_core::launch::play_installation::duckstation::CHOICE_UNREADABLE
+            ),
             other => panic!("{other:?}"),
         }
+        assert!(selection.discovery.profiles.is_empty());
     }
 
     #[test]

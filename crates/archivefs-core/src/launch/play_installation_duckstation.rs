@@ -76,30 +76,54 @@ fn setup_note(file_name: &str) -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+/// The resolver's answer for Play and for every page.
+#[derive(Debug, Clone)]
+pub struct DuckStationResolution {
+    /// The remembered AUTO / PREFERRED / FORCED choice (`Auto` when nothing
+    /// is remembered, and when it could not be read).
+    pub mode: EmulatorSelectionMode,
+    /// Said beside the answer when the remembered choice could not be read.
+    pub note: Option<String>,
+    /// The remembered choice exists but cannot be read (or the folder it is
+    /// kept in cannot be found). Play and the pages then start and name no
+    /// copy: an automatic pick could replace the copy the player chose.
+    pub choice_unreadable: bool,
+    pub outcome: ResolutionOutcome,
+}
+
+/// The sentence for an unreadable remembered choice, on pages and in Play.
+pub const CHOICE_UNREADABLE: &str = "Your DuckStation choice can't be read, so EmuWiz won't guess which DuckStation to use. Choose it again in Emulator Setup.";
+
 /// The resolver's answer: the remembered mode, a note when it could not be
-/// read, and the outcome.
+/// read, and the outcome. No remembered choice at all is AUTO; one that
+/// cannot be read is never replaced by AUTO's pick ([`Self::choice_unreadable`]).
 #[must_use]
-pub fn resolve_for_play(
-    inputs: &DuckStationPlayInputs,
-) -> (EmulatorSelectionMode, Option<String>, ResolutionOutcome) {
-    let (mode, note) = match &inputs.selection_path {
+pub fn resolve_for_play(inputs: &DuckStationPlayInputs) -> DuckStationResolution {
+    let (mode, note, choice_unreadable) = match &inputs.selection_path {
         None => (
             EmulatorSelectionMode::Auto,
             Some("The settings folder is unavailable, so no remembered choice was read.".into()),
+            true,
         ),
         Some(path) => match load_selection_from(path, InventoryEmulator::DuckStation) {
-            Ok(mode) => (mode, None),
+            Ok(mode) => (mode, None, false),
             Err(error) => (
                 EmulatorSelectionMode::Auto,
                 Some(format!(
                     "The remembered choice could not be read ({error}); showing the automatic answer. Nothing was changed."
                 )),
+                true,
             ),
         },
     };
     let adapter = DuckStationAdapter::new(inputs.roots.clone(), inputs.desktop_directories.clone());
     let outcome = resolve_emulator_profile(&adapter, &mode);
-    (mode, note, outcome)
+    DuckStationResolution {
+        mode,
+        note,
+        choice_unreadable,
+        outcome,
+    }
 }
 
 /// Play's discovery narrowed to the pair the resolver authorised
@@ -162,8 +186,11 @@ pub fn narrow_for_play(
 /// filesystem work: call from a worker.
 #[must_use]
 pub fn duckstation_play_uses(inputs: &DuckStationPlayInputs) -> PlayInstallation {
-    let (_, _, outcome) = resolve_for_play(inputs);
-    let resolution = match &outcome {
+    let resolution = resolve_for_play(inputs);
+    if resolution.choice_unreadable {
+        return gone(EMULATOR, CHOICE_UNREADABLE);
+    }
+    let resolution = match &resolution.outcome {
         ResolutionOutcome::Resolved(resolution) => resolution,
         ResolutionOutcome::Ambiguous { .. } => {
             return PlayInstallation::Ambiguous {
@@ -172,8 +199,10 @@ pub fn duckstation_play_uses(inputs: &DuckStationPlayInputs) -> PlayInstallation
                     .into(),
             };
         }
+        // Includes a copy chosen in Emulator Setup that is gone: the other
+        // copies are not offered in its place.
         ResolutionOutcome::NoInstallation { .. } => {
-            return gone(EMULATOR, "no copy of DuckStation can be found");
+            return gone(EMULATOR, super::why_nothing_starts("DuckStation"));
         }
         ResolutionOutcome::NoUsableProfile { .. } => {
             return gone(
@@ -189,6 +218,16 @@ pub fn duckstation_play_uses(inputs: &DuckStationPlayInputs) -> PlayInstallation
         }
     };
     let chosen = &resolution.profile;
+    // A preferred copy that is gone: Play says so and offers another copy
+    // for this once only when the player asks; the pages name none.
+    if let crate::emulator_profile_resolver::PreferenceState::PreferredBypassed(_) =
+        chosen.preference
+    {
+        return gone(
+            EMULATOR,
+            "the DuckStation you chose can't be found; choose it again or choose another in Emulator Setup",
+        );
+    }
     let (roots, discovery) = narrow_for_play(
         &inputs.roots,
         Some((&chosen.executable, &chosen.profile_root, chosen.layout)),
@@ -395,6 +434,84 @@ mod tests {
             Some((&first, &second_folder, ProfileLayout::Portable)),
         );
         assert!(mismatched.1.profiles.is_empty());
+    }
+
+    fn remember(at: &Path, mode: &str, program: &Path, folder: &Path) {
+        use crate::emulator_profile_resolver::{CandidateIdentity, persist::remember_selection_to};
+        let identity = CandidateIdentity {
+            emulator: InventoryEmulator::DuckStation,
+            executable: Some(program.to_path_buf()),
+            profile_root: folder.to_path_buf(),
+        };
+        let mode = match mode {
+            "preferred" => EmulatorSelectionMode::Preferred(identity),
+            _ => EmulatorSelectionMode::Forced(identity),
+        };
+        remember_selection_to(at, InventoryEmulator::DuckStation, &mode).unwrap();
+    }
+
+    fn two_copies_remembering(
+        mode: &str,
+    ) -> (tempfile::TempDir, DuckStationPlayInputs, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut roots = roots(temp.path());
+        let (_first, _) = portable_copy(temp.path(), "First", &mut roots);
+        let (second, second_folder) = portable_copy(temp.path(), "Second", &mut roots);
+        let selection = temp.path().join("selection.toml");
+        remember(&selection, mode, &second, &second_folder);
+        let inputs = DuckStationPlayInputs {
+            roots,
+            desktop_directories: Vec::new(),
+            selection_path: Some(selection),
+        };
+        (temp, inputs, second, second_folder)
+    }
+
+    /// Two copies and a remembered choice (PREFERRED or FORCED): that copy,
+    /// never the other; and once it is gone, no copy at all.
+    #[test]
+    fn a_remembered_choice_is_that_copy_and_never_the_other() {
+        for mode in ["preferred", "forced"] {
+            let (_temp, inputs, second, second_folder) = two_copies_remembering(mode);
+            match duckstation_play_uses(&inputs) {
+                PlayInstallation::Exact(facts) => {
+                    assert_eq!(facts.program, second, "{mode}");
+                    assert_eq!(facts.settings_folder, second_folder, "{mode}");
+                }
+                other => panic!("{mode}: expected the remembered copy, got {other:?}"),
+            }
+            std::fs::remove_dir_all(&second_folder).unwrap();
+            assert!(
+                matches!(
+                    duckstation_play_uses(&inputs),
+                    PlayInstallation::Gone { .. }
+                ),
+                "{mode}: the chosen copy is gone, the other is not offered instead"
+            );
+        }
+    }
+
+    /// A remembered choice that cannot be read is never replaced by the
+    /// automatic pick, even with one copy; no remembered choice at all is
+    /// the automatic pick (see `one_copy_and_nothing_remembered_is_that_copy`).
+    #[test]
+    fn an_unreadable_remembered_choice_names_no_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut roots = roots(temp.path());
+        let _ = portable_copy(temp.path(), "Only", &mut roots);
+        // A folder where the file should be cannot be read as one.
+        let selection = temp.path().join("selection.toml");
+        std::fs::create_dir(&selection).unwrap();
+        let inputs = DuckStationPlayInputs {
+            roots,
+            desktop_directories: Vec::new(),
+            selection_path: Some(selection),
+        };
+        assert!(resolve_for_play(&inputs).choice_unreadable);
+        match duckstation_play_uses(&inputs) {
+            PlayInstallation::Gone { what, .. } => assert_eq!(what, CHOICE_UNREADABLE),
+            other => panic!("expected no copy, got {other:?}"),
+        }
     }
 
     /// The whole answer, as a page asks it: one copy set up and nothing
