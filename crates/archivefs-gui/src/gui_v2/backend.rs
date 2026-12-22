@@ -641,6 +641,14 @@ where
 /// Queued commands that never started are discarded, the wake channel is
 /// closed so the worker's loop ends, and the drop waits for the one command
 /// already running (if any) to finish, so no work outlives its test.
+/// The app is closing: no installed-games retry starts or continues.
+#[cfg(not(test))]
+impl Drop for Backend {
+    fn drop(&mut self) {
+        super::installed_retry::RETRIER.close();
+    }
+}
+
 #[cfg(test)]
 impl Drop for Backend {
     fn drop(&mut self) {
@@ -675,6 +683,9 @@ impl Backend {
         let (answers, rx) = mpsc::channel();
         let queues = Arc::new(std::sync::Mutex::new(Queues::default()));
         let worker_queues = Arc::clone(&queues);
+        // A retried installed-games refresh that ends wakes the window.
+        let wake_window = context.clone();
+        super::installed_retry::RETRIER.on_end(Box::new(move || wake_window.request_repaint()));
         let worker = spawn_worker(move || {
             while tokens.recv().is_ok() {
                 // One token was sent per queued command, so there is always

@@ -86,6 +86,7 @@ mod identity_review;
 mod identity_review_page;
 mod imagery;
 mod installed_look;
+mod installed_retry;
 mod job_card;
 mod known_discoveries_view;
 mod research_coverage;
@@ -2698,6 +2699,19 @@ impl App {
             archivefs_core::launch::snes9x_saves::take_retention_notices(),
         );
         self.pbp_export.poll();
+        // A retry of the installed-games refresh (the library database was
+        // busy) ended: show what it added, or say once that it could not.
+        match installed_retry::RETRIER.take_end() {
+            Some(installed_retry::End::Refreshed) => self.load(false),
+            Some(installed_retry::End::GaveUp) => {
+                self.notice = Some(Notice {
+                    message: installed_retry::GAVE_UP.into(),
+                    done: false,
+                    technical: "The installed-games refresh could not write the library database after several tries.".into(),
+                });
+            }
+            None => {}
+        }
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
         }

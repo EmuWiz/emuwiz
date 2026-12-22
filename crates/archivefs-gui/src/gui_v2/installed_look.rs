@@ -13,8 +13,8 @@
 //! the shared storage watch (`crate::storage_gate`): a folder on storage it
 //! knows is not answering is not read at all.
 
-use archivefs_core::Database;
 use archivefs_core::launch::installed_game::{InstalledFolderReport, InstallerKind};
+use archivefs_core::Database;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -119,8 +119,17 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
         database.sync_installed_game_folders(InstallerKind::Rpcs3, &reports)
     });
     match result {
-        Ok(outcome) => log::debug!("gui_v2 installed games: {outcome:?}"),
-        Err(error) => log::warn!("gui_v2 installed games were not refreshed: {error}"),
+        Ok(outcome) => {
+            log::debug!("gui_v2 installed games: {outcome:?}");
+            // This look is newer than any result still waiting for a retry.
+            super::installed_retry::RETRIER.forget();
+        }
+        Err(error) => {
+            log::warn!("gui_v2 installed games were not refreshed: {error}; will try again");
+            // The database was busy or unavailable: try again by itself, in
+            // the background, instead of waiting for the next load.
+            super::installed_retry::RETRIER.start(path, reports, &super::installed_retry::PAUSES);
+        }
     }
 }
 
