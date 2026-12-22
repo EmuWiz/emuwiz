@@ -2011,3 +2011,106 @@ fn scanned_disc_games_move_undo_and_free_space_between_drives() {
         scanned_journeys(true);
     }
 }
+
+/// O8: a game with no save yet that RetroArch has open is not moved (its
+/// first save would land in the old folder); when RetroArch is open but
+/// EmuWiz cannot tell which game, the move goes ahead with a notice; where
+/// RetroArch keeps saves in its own folder, nothing changes.
+#[test]
+fn a_game_retroarch_has_open_without_a_save_yet_is_not_moved() {
+    use crate::retroarch_playlist_relink::RetroArchHas;
+    let running = RetroArchSaveLocations {
+        retroarch_running: true,
+        ..Default::default()
+    };
+    let preview = |set: &Set, saves: &RetroArchSaveLocations| {
+        plan::plan_relocation_scratch_of(
+            &set.fx.db,
+            std::slice::from_ref(&set.cue),
+            &set.fx.dest_dir,
+            Some(&set.fx.auth),
+            saves,
+        )
+    };
+    let first = |has| plan::TEST_FIRST_SAVE.with(|t| *t.borrow_mut() = (true, has));
+    let set = Set::new(false);
+    std::fs::remove_file(&set.files[3]).unwrap();
+
+    first(RetroArchHas::Loaded);
+    let p = preview(&set, &running);
+    assert!(
+        p.blockers.iter().any(|b| b == plan::FIRST_SAVE_LOADED),
+        "{:?}",
+        p.blockers
+    );
+
+    first(RetroArchHas::CannotTell);
+    let p = preview(&set, &running);
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    assert!(
+        p.effects.iter().any(|e| e == plan::FIRST_SAVE_MAYBE),
+        "{:?}",
+        p.effects
+    );
+
+    // Saves kept in RetroArch's own folder: a first save never lands here.
+    plan::TEST_FIRST_SAVE.with(|t| *t.borrow_mut() = (false, RetroArchHas::Loaded));
+    let own = RetroArchSaveLocations {
+        directories: vec![set.fx.root_a.parent().unwrap().join("saves")],
+        retroarch_running: true,
+        ..Default::default()
+    };
+    let p = preview(&set, &own);
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+
+    // Opened between the preview and Apply: refused then, nothing moved.
+    first(RetroArchHas::NotRunning);
+    let p = preview(&set, &running);
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    first(RetroArchHas::Loaded);
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = running.clone());
+    let state = apply(&set.fx.ctx(), &plan, &digest);
+    plan::TEST_SAVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+    first(RetroArchHas::NotRunning);
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    for i in 0..3 {
+        assert_eq!(read(&set.files[i]).as_ref(), Some(&set.content[i]), "{i}");
+        assert!(!exists(&set.moved(i)), "{i} moved");
+    }
+}
+
+/// O8: Undo never leaves behind a save made at the new place since the move:
+/// it is refused, naming the save, and works once the save is dealt with.
+#[test]
+fn undo_never_leaves_a_save_made_since_the_move_behind() {
+    let set = Set::new(false);
+    std::fs::remove_file(&set.files[3]).unwrap();
+    let p = set.preview(std::slice::from_ref(&set.cue));
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    let (plan, digest) = (p.plan.unwrap(), p.digest.unwrap());
+    assert_eq!(
+        apply(&set.fx.ctx(), &plan, &digest).unwrap(),
+        TxnState::Complete
+    );
+    let first_save = set.moved(3);
+    std::fs::write(&first_save, pattern(8192, 7)).unwrap();
+    let why = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap_err();
+    assert!(
+        why.contains(&first_save.display().to_string()) && why.contains("made since the move"),
+        "{why}"
+    );
+    assert!(!exists(&set.files[3]), "nothing written at the old place");
+    assert_eq!(
+        read(&first_save),
+        Some(pattern(8192, 7)),
+        "the save is untouched"
+    );
+    // An Undo planned before the save appeared is refused when it starts.
+    std::fs::remove_file(&first_save).unwrap();
+    let undo = plan_undo(&set.fx.ctx(), &plan.txn_id).unwrap();
+    std::fs::write(&first_save, pattern(8192, 7)).unwrap();
+    let state = apply_undo(&set.fx.ctx(), &undo, &plan_digest(&undo));
+    assert!(!matches!(state, Ok(TxnState::Complete)), "{state:?}");
+    assert_eq!(read(&first_save), Some(pattern(8192, 7)));
+    assert!(!exists(&set.files[3]));
+}

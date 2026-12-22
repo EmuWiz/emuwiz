@@ -239,6 +239,7 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
         }
         published.push(identity);
     }
+    super::plan::no_progress_made_since_move(fwd)?;
     let retired: Vec<_> = fwd.members().map(|m| m.retired_path.cloned()).collect();
     let (steps, pnr) = super::shape::undo(
         fwd.strategy,

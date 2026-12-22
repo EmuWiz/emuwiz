@@ -24,6 +24,7 @@ use crate::dat::rom_organisation::game_rename::{
     RetroArchSaveLocations, claimed_by_another_game, find_retroarch_saves, other_library_stems,
 };
 use crate::database::organisation_paths;
+use crate::retroarch_playlist_relink::RetroArchHas;
 
 pub(crate) fn now_unix() -> u64 {
     std::time::SystemTime::now()
@@ -291,6 +292,16 @@ fn saved_progress(
             "RetroArch is running and may be writing this game's progress; close it first".into(),
         );
     }
+    // No save yet (O8): a first save RetroArch writes on exit would land in
+    // the old folder. Only the game RetroArch has loaded is refused.
+    if beside.is_empty() && locations.retroarch_running {
+        let games: Vec<&Path> = picked.iter().map(|p| p.path.as_path()).collect();
+        match first_save_risk(&games, locations) {
+            RetroArchHas::Loaded => preview.blockers.push(FIRST_SAVE_LOADED.into()),
+            RetroArchHas::CannotTell => preview.effects.push(FIRST_SAVE_MAYBE.into()),
+            RetroArchHas::NotRunning => {}
+        }
+    }
     if !elsewhere.is_empty() {
         preview.effects.push(format!(
             "{} RetroArch save file(s) stay where they are: RetroArch finds them by the game's file name, which does not change",
@@ -386,6 +397,86 @@ fn kept_by_folder_name(save: &Path, folder: &Path, destination_dir: &Path) -> bo
             .any(|a| a.file_name() == old || a.file_name() == new)
 }
 
+/// Refusal: RetroArch has this game loaded and it has no save yet.
+pub(crate) const FIRST_SAVE_LOADED: &str = "RetroArch has this game open and it has no save yet: a first save it writes when you quit would stay in the old folder. Quit the game in RetroArch first";
+
+/// Notice: RetroArch is open, and EmuWiz cannot tell which game it has.
+pub(crate) const FIRST_SAVE_MAYBE: &str = "RetroArch was open. If you were playing this game, quit it in RetroArch, then check that its save is beside the game in the new folder";
+
+/// Whether a first save of `games` could land beside them in the old folder
+/// while RetroArch has them: only where RetroArch keeps saves beside games.
+fn first_save_risk(games: &[&Path], locations: &RetroArchSaveLocations) -> RetroArchHas {
+    #[cfg(test)]
+    let _ = games;
+    #[cfg(test)]
+    return TEST_FIRST_SAVE.with(|t| {
+        let (beside, has) = *t.borrow();
+        if beside || locations.directories.is_empty() {
+            has
+        } else {
+            RetroArchHas::NotRunning
+        }
+    });
+    #[cfg(not(test))]
+    {
+        let beside = locations.directories.is_empty()
+            || crate::dat::rom_organisation::game_rename::retroarch_keeps_saves_beside_games();
+        if !beside {
+            return RetroArchHas::NotRunning;
+        }
+        crate::retroarch_playlist_relink::retroarch_has_open(games)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: (RetroArch keeps saves beside games, what RetroArch has open).
+    pub(crate) static TEST_FIRST_SAVE: std::cell::RefCell<(bool, RetroArchHas)> =
+        const { std::cell::RefCell::new((false, RetroArchHas::NotRunning)) };
+}
+
+/// Undo (O8): saved progress made at the new place since the move. Undo
+/// takes only what the move took, so such a save would stay behind; Undo is
+/// refused, naming it, and nothing at the old place is overwritten.
+pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<(), String> {
+    let locations = save_locations();
+    let known: Vec<&Path> = plan
+        .members()
+        .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
+        .collect();
+    if locations.retroarch_running {
+        let games: Vec<&Path> = plan
+            .members()
+            .map(|m| m.destination_path.as_path())
+            .collect();
+        if first_save_risk(&games, &locations) == RetroArchHas::Loaded {
+            return Err(
+                "RetroArch has this game open: a save it writes when you quit would stay in the new folder after Undo. Quit the game in RetroArch first".into(),
+            );
+        }
+    }
+    for m in plan.members() {
+        let (Some(new_folder), Some(old_folder)) =
+            (m.destination_path.parent(), m.source_path.parent())
+        else {
+            return Err("a file of the move has no folder".into());
+        };
+        if let Some(save) = find_retroarch_saves(m.destination_path, &locations)?
+            .into_iter()
+            .filter(|save| !known.contains(&save.as_path()))
+            .find(|save| {
+                save.starts_with(new_folder) || kept_by_folder_name(save, new_folder, old_folder)
+            })
+        {
+            return Err(format!(
+                "{} is saved progress made since the move. Undo would leave it behind, so Undo is not offered. To put the game back with its save, move the game back to its old folder (the move brings its save along)",
+                save.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn save_locations() -> RetroArchSaveLocations {
     // Unit tests never read this machine's RetroArch.
     #[cfg(test)]
@@ -444,6 +535,12 @@ pub(crate) fn saved_progress_is_current(db: &Database, plan: &Plan) -> Result<()
     let locations = save_locations();
     let moving: Vec<&Path> = plan.members().map(|m| m.source_path.as_path()).collect();
     let brought = new_saved_progress(plan, &locations)?;
+    if locations.retroarch_running && brought.iter().all(Vec::is_empty) {
+        let games: Vec<&Path> = plan.members().map(|m| m.source_path.as_path()).collect();
+        if first_save_risk(&games, &locations) == RetroArchHas::Loaded {
+            return Err(FIRST_SAVE_LOADED.into());
+        }
+    }
     for (m, brings) in plan.members().zip(&brought) {
         if !brings.is_empty() && locations.retroarch_running {
             return Err(

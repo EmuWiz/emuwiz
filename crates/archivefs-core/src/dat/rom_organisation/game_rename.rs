@@ -403,6 +403,38 @@ impl RetroArchSaveLocations {
     }
 }
 
+/// Whether a RetroArch profile here keeps battery saves beside each game
+/// ("savefiles_in_content_dir"), read by name from each profile's settings
+/// (read-only). A settings file that cannot be read counts as yes: a first
+/// save could then land beside the game.
+pub fn retroarch_keeps_saves_beside_games() -> bool {
+    use crate::emulator_environment::HostReadOnlyFilesystem;
+    use crate::emulator_environment::retroarch::{
+        DiscoveryEnvironment, discover_retroarch_environment,
+    };
+    let Ok(report) = discover_retroarch_environment(
+        &HostReadOnlyFilesystem,
+        &DiscoveryEnvironment::from_process_environment(),
+    ) else {
+        return true;
+    };
+    report.profiles.iter().any(|profile| {
+        let path = &profile.config_file.path;
+        if path.lossy {
+            return true;
+        }
+        match std::fs::read(&path.display) {
+            Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .rfind(|(name, _)| name.trim() == "savefiles_in_content_dir")
+                .is_some_and(|(_, value)| value.trim().trim_matches('"') == "true"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            _ => true,
+        }
+    })
+}
+
 /// Turns what the person typed into the full new file name. The file keeps its
 /// own extension: typing it is optional, typing a different one is refused,
 /// because the extension decides which emulator can open the game.

@@ -1080,6 +1080,9 @@ impl Run<'_, '_, '_> {
             } => {
                 super::undo::forward_still_undoable(self.ctx, of_txn, of_complete_sum, &p.txn_id)
                     .map_err(StepError::Refused)?;
+                // A save made at the new place since the move, or a first
+                // save RetroArch could still write there (O8).
+                super::plan::no_progress_made_since_move(p).map_err(StepError::Refused)?;
                 for (i, m) in p.members().enumerate() {
                     let published = self.expected(Expect::Published, i)?;
                     let current = capture_identity(m.destination_path)?;
