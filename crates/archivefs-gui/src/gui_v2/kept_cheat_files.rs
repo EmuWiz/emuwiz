@@ -11,7 +11,9 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use archivefs_core::launch::cheat_runtime::{KeptRecovery, recover_kept_folders};
+use archivefs_core::launch::cheat_runtime::{
+    CheatRuntimeRoots, KeptRecovery, recover_kept_folders,
+};
 use eframe::egui;
 
 use super::Notice;
@@ -22,14 +24,17 @@ pub(super) struct StartupCheck {
 }
 
 impl StartupCheck {
-    /// One listing of the temporary launch root, on a worker.
+    /// One listing of each launch root a cheat launch uses (the same roots
+    /// the launch-time look uses), on a worker.
     pub(super) fn start(&mut self, context: &egui::Context) {
         let Ok(data_root) = archivefs_core::app_dirs::data_dir() else {
             return;
         };
-        let temp_root =
-            archivefs_core::launch::retroarch_resource_projection::approved_retroarch_launch_root();
-        self.start_with(context, vec![temp_root], data_root);
+        let roots = CheatRuntimeRoots::all_known()
+            .into_iter()
+            .map(|roots| roots.approved_root)
+            .collect();
+        self.start_with(context, roots, data_root);
     }
 
     pub(super) fn start_with(
