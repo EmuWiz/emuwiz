@@ -1283,6 +1283,32 @@ impl App {
     }
     /// Every frame, whatever page is showing: runs the saved maintenance
     /// schedule on a worker, waiting while a game or library work is running.
+    /// Closing EmuWiz in the middle of an apt step would break apt's output
+    /// pipe while dpkg is working. The close is refused until apt is done,
+    /// and a notice says why.
+    fn hold_exit_during_apt(&mut self, context: &egui::Context) {
+        let notice = egui::Id::new("apt_exit_held_notice");
+        if !archivefs_core::emulator_maintenance::apt_step_running() {
+            context.data_mut(|d| d.remove::<bool>(notice));
+            return;
+        }
+        if context.input(|i| i.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            context.data_mut(|d| d.insert_temp(notice, true));
+        }
+        if context.data(|d| d.get_temp::<bool>(notice)).unwrap_or(false) {
+            egui::Window::new("EmuWiz is finishing a package change")
+                .collapsible(false)
+                .resizable(false)
+                .show(context, |ui| {
+                    ui.label(
+                        "Closing now could leave the package half changed. EmuWiz will be ready to close in a moment; try again when this message goes.",
+                    );
+                });
+            context.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+
     fn tick_emulator_maintenance(&mut self, context: &egui::Context) {
         let hold_off = self
             .native_workflows
@@ -3453,6 +3479,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         archivefs_core::identity_source::hashing::mark_interface_thread();
+        self.hold_exit_during_apt(ui.ctx());
         // A frame that stalls says where it was (never in tests).
         if !cfg!(test) {
             let action = ui.input(|input| {

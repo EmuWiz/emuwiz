@@ -35,7 +35,14 @@ pub(super) enum MaintIntent {
     },
     CancelDistribution,
     RollbackFlatpak(Box<FlatpakUpdateRecord>),
-    RollbackDistribution(Box<maint::DistributionUpdateRecord>, PathBuf),
+    /// Ask apt (read-only) what putting the earlier version back would do.
+    PreviewRollbackDistribution(Box<maint::DistributionUpdateRecord>, PathBuf),
+    RollbackDistribution(
+        Box<maint::DistributionUpdateRecord>,
+        PathBuf,
+        Box<maint::AptRollbackPreview>,
+    ),
+    CancelRollbackDistribution,
     RestorePending(Box<maint::PendingFlatpakUpdate>),
 }
 
@@ -45,6 +52,13 @@ pub(super) struct AptPending {
     emulator: String,
     executable: PathBuf,
     preview: maint::AptPreview,
+}
+
+/// A package roll-back the player has been shown and may confirm.
+pub(super) struct AptRollbackPending {
+    record: maint::DistributionUpdateRecord,
+    executable: PathBuf,
+    preview: maint::AptRollbackPreview,
 }
 
 fn prefs_file() -> Option<PathBuf> {
@@ -223,7 +237,7 @@ impl EmulatorInventoryPageState {
                 "Roll back {} to {} (system package)",
                 rec.emulator, rec.from_version
             );
-            let tip = "Asks for your password and puts the earlier package version back. Only possible while the repositories still carry it.";
+            let tip = "Shows exactly what would change first, then asks for your password and puts the earlier package version back. Only possible while the repositories still carry it, and never if anything would have to be removed.";
             match exe {
                 Some(exe) => {
                     if ui
@@ -231,7 +245,7 @@ impl EmulatorInventoryPageState {
                         .on_hover_text(tip)
                         .clicked()
                     {
-                        *intent = Some(Intent::Maint(MaintIntent::RollbackDistribution(
+                        *intent = Some(Intent::Maint(MaintIntent::PreviewRollbackDistribution(
                             Box::new(rec.clone()),
                             exe,
                         )));
@@ -261,6 +275,7 @@ impl EmulatorInventoryPageState {
             });
         }
         self.apt_confirmation(ui, busy, intent);
+        self.apt_rollback_confirmation(ui, busy, intent);
         ui.separator();
     }
 
@@ -503,7 +518,27 @@ impl EmulatorInventoryPageState {
                     },
                 );
             }
-            MaintIntent::RollbackDistribution(record, executable) => {
+            MaintIntent::CancelRollbackDistribution => {
+                self.blue.apt_rollback_pending = None;
+            }
+            MaintIntent::PreviewRollbackDistribution(record, executable) => {
+                self.spawn(
+                    ctx,
+                    PathBuf::new(),
+                    "Asking the package manager what putting the earlier version back would change…",
+                    move |_| {
+                        JobDone::AptRollbackPreview(maint::apt_rollback_preview(&record).map(
+                            |preview| AptRollbackPending {
+                                record: *record,
+                                executable,
+                                preview,
+                            },
+                        ))
+                    },
+                );
+            }
+            MaintIntent::RollbackDistribution(record, executable, approved) => {
+                self.blue.apt_rollback_pending = None;
                 let Some(dir) = maint::default_record_dir() else {
                     return;
                 };
@@ -517,6 +552,7 @@ impl EmulatorInventoryPageState {
                             maint::distribution_rollback(
                                 &record,
                                 &executable,
+                                &approved,
                                 file.as_deref(),
                                 &dir,
                             )
@@ -582,6 +618,67 @@ impl EmulatorInventoryPageState {
                 self.error = Some(format!("Could not check what the update would change: {e}"));
             }
         }
+    }
+
+    pub(super) fn finish_apt_rollback_preview(
+        &mut self,
+        result: Result<AptRollbackPending, String>,
+    ) {
+        match result {
+            Ok(pending) => {
+                self.error = None;
+                self.blue.apt_rollback_pending = Some(pending);
+            }
+            Err(e) => {
+                self.blue.apt_rollback_pending = None;
+                self.error = Some(format!("The earlier version was not put back: {e}"));
+            }
+        }
+    }
+
+    /// Every change putting an earlier package version back would make, shown
+    /// before the password prompt.
+    fn apt_rollback_confirmation(
+        &mut self,
+        ui: &mut egui::Ui,
+        busy: bool,
+        intent: &mut Option<Intent>,
+    ) {
+        let Some(p) = &self.blue.apt_rollback_pending else {
+            return;
+        };
+        ui.group(|ui| {
+            ui.strong(format!(
+                "{}: roll back {} to {}",
+                p.record.emulator, p.preview.to_version, p.preview.from_version
+            ));
+            ui.label(format!("Would change: {}", p.preview.changed.join(", ")));
+            if !p.preview.newly_installed.is_empty() {
+                ui.label(format!(
+                    "Would also install: {}",
+                    p.preview.newly_installed.join(", ")
+                ));
+            }
+            ui.label("Nothing would be removed.");
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new("Roll back (asks for your password)"),
+                    )
+                    .clicked()
+                {
+                    *intent = Some(Intent::Maint(MaintIntent::RollbackDistribution(
+                        Box::new(p.record.clone()),
+                        p.executable.clone(),
+                        Box::new(p.preview.clone()),
+                    )));
+                }
+                if ui.button("Cancel").clicked() {
+                    *intent = Some(Intent::Maint(MaintIntent::CancelRollbackDistribution));
+                }
+            });
+        });
     }
 
     fn apt_confirmation(&mut self, ui: &mut egui::Ui, busy: bool, intent: &mut Option<Intent>) {

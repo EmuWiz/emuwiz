@@ -155,6 +155,7 @@ enum JobDone {
     /// A maintenance action finished: what to tell the player.
     Maintenance(Result<String, String>),
     AptPreview(Result<maintenance::AptPending, String>),
+    AptRollbackPreview(Result<maintenance::AptRollbackPending, String>),
     Prepared(Result<Box<UpdateReview>, String>),
     Applied(Box<Result<UpdateJournal, UpdateExecutionError>>),
     RolledBack(
@@ -189,6 +190,9 @@ pub(super) struct BlueUpdateState {
     flatpak_records: Vec<FlatpakUpdateRecord>,
     /// A package update waiting for the player's confirmation.
     apt_pending: Option<maintenance::AptPending>,
+    /// A package roll-back waiting for the player's confirmation, with every
+    /// change apt would make.
+    apt_rollback_pending: Option<maintenance::AptRollbackPending>,
     /// Package updates that can be rolled back.
     apt_records: Vec<archivefs_core::emulator_maintenance::DistributionUpdateRecord>,
     /// Updates that started and never finished.
@@ -305,6 +309,7 @@ impl EmulatorInventoryPageState {
             }
             JobDone::Maintenance(result) => self.finish_maintenance(result),
             JobDone::AptPreview(result) => self.finish_apt_preview(result),
+            JobDone::AptRollbackPreview(result) => self.finish_apt_rollback_preview(result),
             JobDone::Prepared(Err(message)) => {
                 self.review = None;
                 self.error = Some(message);

@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -372,6 +373,53 @@ pub fn privilege_route() -> Option<&'static str> {
 const QUICK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 const UPDATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// The text a privileged command that outlived its time limit reports. Such a
+/// command was NOT stopped, so what it did is not known.
+const STILL_RUNNING: &str = "is still running after the time limit";
+
+fn still_running(error: &str) -> bool {
+    error.contains(STILL_RUNNING)
+}
+
+/// How many apt steps (an install or a put-back run as root) are in progress
+/// in this process. EmuWiz must not exit during one: closing would break
+/// apt's output pipe in the middle of dpkg.
+static APT_STEPS: AtomicUsize = AtomicUsize::new(0);
+
+/// True while an apt step started by EmuWiz is running.
+#[must_use]
+pub fn apt_step_running() -> bool {
+    APT_STEPS.load(Ordering::SeqCst) > 0
+}
+
+struct AptStep;
+
+impl AptStep {
+    fn enter() -> Self {
+        APT_STEPS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for AptStep {
+    fn drop(&mut self) {
+        APT_STEPS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Set by the window every frame: a game is being started or is running, so
+/// a background pass waits (looked at again before each item).
+static GAME_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_game_running(running: bool) {
+    GAME_RUNNING.store(running, Ordering::SeqCst);
+}
+
+#[must_use]
+pub fn game_running() -> bool {
+    GAME_RUNNING.load(Ordering::SeqCst)
+}
+
 /// Runs external programs. The real one is [`SystemRunner`]; tests inject a
 /// fake so successful, failed and interrupted runs (and the order of what is
 /// written around them) can be checked without touching the system.
@@ -462,7 +510,7 @@ fn run_command_opts(
                 let _ = child.wait();
             });
             return Err(format!(
-                "{program} is still running after the time limit; it was not stopped. Check the package manager before trying again"
+                "{program} {STILL_RUNNING}; it was not stopped. Check the package manager before trying again"
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -662,14 +710,41 @@ pub fn apt_preview_with(r: &dyn CommandRunner, package: &str) -> Result<AptPrevi
         UPDATE_LIMIT,
     )?;
     let (upgraded, newly_installed, removed) = parse_apt_simulation(&sim)?;
-    let (rollback_available, rollback_note) = if policy_serves_version(&policy, &installed_version)
+    // Putting back means every package this update changes, not only the
+    // main one (version-locked companions move with it).
+    let mut cannot_be_put_back: Vec<String> = Vec::new();
+    if !policy_serves_version(&policy, &installed_version) {
+        cannot_be_put_back.push(package.to_string());
+    }
+    for name in upgraded
+        .iter()
+        .filter(|n| n.split(':').next() != Some(package))
     {
+        if !companion_can_be_put_back(r, name) {
+            cannot_be_put_back.push(name.clone());
+        }
+    }
+    let (rollback_available, rollback_note) = if cannot_be_put_back.is_empty() {
         (
             true,
-            "The repositories still carry the current version, so it can be put back.".to_string(),
+            if upgraded.len() > 1 {
+                format!(
+                    "The repositories still carry the current version of all {} packages this changes, so it can be put back.",
+                    upgraded.len()
+                )
+            } else {
+                "The repositories still carry the current version, so it can be put back."
+                    .to_string()
+            },
         )
     } else {
-        (false, "Rollback not available for this update: the repositories no longer serve the current version.".to_string())
+        (
+            false,
+            format!(
+                "Rollback not available for this update: the repositories no longer serve the current version of {}.",
+                cannot_be_put_back.join(", ")
+            ),
+        )
     };
     Ok(AptPreview {
         package: package.to_string(),
@@ -680,6 +755,96 @@ pub fn apt_preview_with(r: &dyn CommandRunner, package: &str) -> Result<AptPrevi
         removed,
         rollback_available,
         rollback_note,
+    })
+}
+
+/// Whether a repository still serves the version of `name` that is installed
+/// now. An unreadable answer counts as "no": a promise is never made on a guess.
+fn companion_can_be_put_back(r: &dyn CommandRunner, name: &str) -> bool {
+    if !valid_apt_name(name) {
+        return false;
+    }
+    let Ok(version) = installed_package_version(r, name) else {
+        return false;
+    };
+    r.run("apt-cache", &["policy", name], QUICK_LIMIT)
+        .is_ok_and(|policy| policy_serves_version(&policy, &version))
+}
+
+/// What putting an earlier version back would do, worked out read-only
+/// (`apt-get -s`): every package it would install, downgrade or upgrade, and
+/// anything it would remove. Shown to the player before the system password
+/// prompt, and compared again after the lock is taken.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AptRollbackPreview {
+    pub package: String,
+    pub from_version: String,
+    pub to_version: String,
+    /// Packages apt would change (the target included).
+    pub changed: Vec<String>,
+    pub newly_installed: Vec<String>,
+}
+
+/// Read-only: what would putting the earlier version of `record` back do?
+/// Refuses (nothing is run as root) when apt would remove anything, cannot
+/// work the change out, or when the repositories no longer carry the version.
+pub fn apt_rollback_preview(
+    record: &DistributionUpdateRecord,
+) -> Result<AptRollbackPreview, String> {
+    apt_rollback_preview_with(&SystemRunner, record)
+}
+
+pub fn apt_rollback_preview_with(
+    r: &dyn CommandRunner,
+    record: &DistributionUpdateRecord,
+) -> Result<AptRollbackPreview, String> {
+    if !valid_package_name(&record.package)
+        || !valid_package_version(&record.from_version)
+        || !valid_package_version(&record.to_version)
+    {
+        return Err("the saved update record is not valid; nothing was rolled back".into());
+    }
+    if installed_package_version(r, &record.package)? != record.to_version {
+        return Err("the package changed since this update; nothing was rolled back".into());
+    }
+    let policy = r.run("apt-cache", &["policy", &record.package], QUICK_LIMIT)?;
+    if !policy_serves_version(&policy, &record.from_version) {
+        return Err(format!(
+            "rollback not available: the repositories no longer carry {} {}",
+            record.package, record.from_version
+        ));
+    }
+    let target = format!("{}={}", record.package, record.from_version);
+    let simulation = r
+        .run(
+            "apt-get",
+            &["-s", "install", "--no-remove", "--allow-downgrades", &target],
+            UPDATE_LIMIT,
+        )
+        .map_err(|e| {
+            format!(
+                "apt cannot put {target} back without removing or breaking something ({e}); nothing was changed"
+            )
+        })?;
+    let (changed, newly_installed, removed) = parse_apt_simulation(&simulation)?;
+    if !removed.is_empty() {
+        return Err(format!(
+            "putting {target} back would remove {}; EmuWiz will not do that. Nothing was changed",
+            removed.join(", ")
+        ));
+    }
+    if !changed
+        .iter()
+        .any(|n| n.split(':').next() == Some(record.package.as_str()))
+    {
+        return Err("apt would not change the package; there is nothing to put back".into());
+    }
+    Ok(AptRollbackPreview {
+        package: record.package.clone(),
+        from_version: record.from_version.clone(),
+        to_version: record.to_version.clone(),
+        changed,
+        newly_installed,
     })
 }
 
@@ -753,6 +918,10 @@ pub fn reconcile_distribution_pending(
 /// Settles every unfinished apt marker in `record_dir` (see
 /// [`reconcile_distribution_pending`]); run on a worker at start-up/schedule.
 pub fn reconcile_all_distribution_pending(r: &dyn CommandRunner, record_dir: &Path) {
+    // Under the folder's lock, like every other writer of these records.
+    let Ok(_lock) = DirLock::take(record_dir) else {
+        return;
+    };
     for entry in std::fs::read_dir(record_dir)
         .into_iter()
         .flatten()
@@ -764,6 +933,15 @@ pub fn reconcile_all_distribution_pending(r: &dyn CommandRunner, record_dir: &Pa
         {
             let _ = reconcile_distribution_pending(r, record_dir, package);
         }
+    }
+}
+
+/// Settles unfinished apt markers in the default folder so Undo is there
+/// whether or not automatic checks are on. Run once on a worker after
+/// start-up, never on the window's thread.
+pub fn settle_unfinished_updates() {
+    if let Some(dir) = default_record_dir() {
+        reconcile_all_distribution_pending(&SystemRunner, &dir);
     }
 }
 
@@ -844,6 +1022,19 @@ impl Closed {
         }
     }
 
+    /// Two independent observations of the same program: any `Running` wins,
+    /// then any `Cannot`; `Yes` only when both say so. (The shared running
+    /// check joins the exact-program probe this way.)
+    #[must_use]
+    pub fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Running, _) | (_, Self::Running) => Self::Running,
+            (Self::Cannot(a), Self::Cannot(b)) => Self::Cannot(a.or(b)),
+            (Self::Cannot(who), Self::Yes) | (Self::Yes, Self::Cannot(who)) => Self::Cannot(who),
+            (Self::Yes, Self::Yes) => Self::Yes,
+        }
+    }
+
     /// The refusal to show, or `None` when it is closed.
     fn refusal(&self, name: &str) -> Option<String> {
         match self {
@@ -860,7 +1051,9 @@ impl Closed {
 }
 
 /// The file names of a package's programs (`dpkg-query -L`), so a process
-/// running one of them under another path is still recognised. Empty when
+/// running one of them under another path is still recognised. That includes
+/// the real program behind a launcher script (a differently named file under
+/// the package's own folder) and what a `/usr/bin` link points at. Empty when
 /// unreadable; the check then relies on the program's own names.
 fn package_binaries(r: &dyn CommandRunner, package: &str) -> Vec<String> {
     if !valid_package_name(package) {
@@ -869,22 +1062,52 @@ fn package_binaries(r: &dyn CommandRunner, package: &str) -> Vec<String> {
     let Ok(listing) = r.run("dpkg-query", &["-L", package], QUICK_LIMIT) else {
         return Vec::new();
     };
-    listing
-        .lines()
-        .filter(|l| {
-            [
-                "/usr/bin/",
-                "/usr/games/",
-                "/usr/sbin/",
-                "/bin/",
-                "/usr/local/bin/",
-            ]
-            .iter()
-            .any(|d| l.starts_with(d))
-        })
-        .filter_map(|l| Path::new(l).file_name()?.to_str().map(str::to_string))
-        .take(200)
-        .collect()
+    program_names(&listing, Path::new("/"))
+}
+
+/// Executable regular files in a `dpkg-query -L` listing, read under `root`
+/// (`/` in practice).
+fn program_names(listing: &str, root: &Path) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    const PROGRAM_PLACES: [&str; 9] = [
+        "/usr/bin/",
+        "/usr/games/",
+        "/usr/sbin/",
+        "/bin/",
+        "/usr/local/bin/",
+        "/usr/lib/",
+        "/usr/libexec/",
+        "/usr/share/",
+        "/opt/",
+    ];
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for line in listing.lines() {
+        if names.len() >= 400 {
+            break;
+        }
+        if !line.starts_with('/') || !PROGRAM_PLACES.iter().any(|d| line.starts_with(d)) {
+            continue;
+        }
+        let path = root.join(line.trim_start_matches('/'));
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        for candidate in [Some(path.clone()), std::fs::canonicalize(&path).ok()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
+                && !name.ends_with(".so")
+                && !name.contains(".so.")
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
 /// Updates one distribution package through apt behind the system's polkit
@@ -926,11 +1149,38 @@ pub fn distribution_update_with(
     approved: &AptPreview,
     accept_no_rollback: bool,
 ) -> Result<DistributionUpdateRecord, String> {
+    let _lock = DirLock::take(record_dir)?;
+    trigger.with_fresh(|trigger| {
+        distribution_update_locked(
+            r,
+            route,
+            closed,
+            package,
+            emulator,
+            record_dir,
+            trigger,
+            approved,
+            accept_no_rollback,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn distribution_update_locked(
+    r: &dyn CommandRunner,
+    route: Option<&str>,
+    closed: Closed,
+    package: &str,
+    emulator: &str,
+    record_dir: &Path,
+    trigger: UpdateTrigger<'_>,
+    approved: &AptPreview,
+    accept_no_rollback: bool,
+) -> Result<DistributionUpdateRecord, String> {
     trigger.permit()?;
     if !valid_package_name(package) || approved.package != package {
         return Err("not the package that was approved".into());
     }
-    let _lock = DirLock::take(record_dir)?;
     reconcile_distribution_pending(r, record_dir, package)?;
     let preview = apt_preview_with(r, package)?;
     if !preview.same_change_as(approved) {
@@ -968,20 +1218,24 @@ pub fn distribution_update_with(
     )
     .map_err(|e| format!("could not save the Undo information first: {e}"))?;
     let target = format!("{package}={}", preview.candidate_version);
-    let outcome = r.run_privileged(
-        route,
-        &[
-            "/usr/bin/env",
-            "DEBIAN_FRONTEND=noninteractive",
-            "apt-get",
-            "install",
-            "--only-upgrade",
-            "--no-remove",
-            "-y",
-            &target,
-        ],
-        UPDATE_LIMIT,
-    );
+    let outcome = {
+        // EmuWiz holds its own exit while apt runs.
+        let _step = AptStep::enter();
+        r.run_privileged(
+            route,
+            &[
+                "/usr/bin/env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "apt-get",
+                "install",
+                "--only-upgrade",
+                "--no-remove",
+                "-y",
+                &target,
+            ],
+            UPDATE_LIMIT,
+        )
+    };
     // Whatever apt said, look at what is installed now and record it.
     let now = installed_package_version(r, package);
     let changed = now.as_ref().is_ok_and(|v| *v != from_version);
@@ -1019,6 +1273,11 @@ pub fn distribution_update_with(
                 finished_unix: now_unix(),
             })
         }
+        // apt outlived the time limit and was left running: what it will do
+        // is not known, so the marker stays and nothing is claimed.
+        (Err(e), Ok(_)) if still_running(&e) => Err(format!(
+            "apt is still running after the time limit and was not stopped; whether {package} was changed is not known yet. The unfinished-update marker was kept: wait for apt to finish, then look at Updates again"
+        )),
         (Err(e), Ok(_)) => {
             let _ = std::fs::remove_file(apt_pending_path(record_dir, package));
             Err(format!("{e} (the package was not changed)"))
@@ -1035,6 +1294,7 @@ pub fn distribution_update_with(
 pub fn distribution_rollback(
     record: &DistributionUpdateRecord,
     executable: &Path,
+    approved: &AptRollbackPreview,
     prefs_file: Option<&Path>,
     record_dir: &Path,
 ) -> Result<(), String> {
@@ -1047,16 +1307,19 @@ pub fn distribution_rollback(
         privilege_route(),
         closed,
         record,
+        approved,
         prefs_file,
         record_dir,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn distribution_rollback_with(
     r: &dyn CommandRunner,
     route: Option<&str>,
     closed: Closed,
     record: &DistributionUpdateRecord,
+    approved: &AptRollbackPreview,
     prefs_file: Option<&Path>,
     record_dir: &Path,
 ) -> Result<(), String> {
@@ -1071,38 +1334,41 @@ pub fn distribution_rollback_with(
     }
     let route = route.ok_or_else(|| {
         format!(
-            "no system password prompt (polkit) is available; run: sudo apt-get install --allow-downgrades {}={}",
+            "no system password prompt (polkit) is available; run: sudo apt-get install --no-remove --allow-downgrades {}={}",
             record.package, record.from_version
         )
     })?;
     let _lock = DirLock::take(record_dir)?;
-    if installed_package_version(r, &record.package)? != record.to_version {
-        return Err("the package changed since this update; nothing was rolled back".into());
-    }
-    let policy = r.run("apt-cache", &["policy", &record.package], QUICK_LIMIT)?;
-    if !policy_serves_version(&policy, &record.from_version) {
-        return Err(format!(
-            "rollback not available: the repositories no longer carry {} {}",
-            record.package, record.from_version
-        ));
+    // Worked out again under the lock: what is shown is what is done, and a
+    // removal is never run.
+    let current = apt_rollback_preview_with(r, record)?;
+    if &current != approved {
+        return Err(
+            "what apt would change is different from what you were shown; look again".into(),
+        );
     }
     let target = format!("{}={}", record.package, record.from_version);
-    let outcome = r.run_privileged(
-        route,
-        &[
-            "/usr/bin/env",
-            "DEBIAN_FRONTEND=noninteractive",
-            "apt-get",
-            "install",
-            "-y",
-            "--allow-downgrades",
-            &target,
-        ],
-        UPDATE_LIMIT,
-    );
+    let outcome = {
+        let _step = AptStep::enter();
+        r.run_privileged(
+            route,
+            &[
+                "/usr/bin/env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "apt-get",
+                "install",
+                "-y",
+                "--no-remove",
+                "--allow-downgrades",
+                &target,
+            ],
+            UPDATE_LIMIT,
+        )
+    };
     let now = installed_package_version(r, &record.package);
     if now.as_deref().ok() != Some(record.from_version.as_str()) {
         return Err(match (outcome, now) {
+            (Err(e), _) if still_running(&e) => "apt is still running after the time limit and was not stopped; whether the earlier version was put back is not known yet. Wait for apt to finish, then look at Updates again".to_string(),
             (Err(e), _) => format!("the rollback did not happen: {e}"),
             (_, Ok(v)) => format!("the rollback did not reach the earlier version (now {v})"),
             (_, Err(e)) => format!("could not confirm the rollback: {e}"),
@@ -1132,6 +1398,8 @@ pub struct ScheduledReport {
     pub plan: Vec<PlannedUpdate>,
     pub installed: Vec<String>,
     pub failed: Vec<String>,
+    /// Waiting because a game was started during the pass; tried again soon.
+    pub deferred: Vec<String>,
     /// No release source could be reached (offline): checked again sooner.
     pub offline: bool,
 }
@@ -1158,24 +1426,52 @@ pub fn apply_scheduled_plan(
     prefs_file: &Path,
     record_dir: &Path,
 ) -> (Vec<String>, Vec<String>) {
-    let (mut installed, mut failed) = (Vec::new(), Vec::new());
+    let done = apply_scheduled_plan_while(r, plan, prefs_file, record_dir, &|| false);
+    (done.installed, done.failed)
+}
+
+/// What one pass did.
+#[derive(Clone, Debug, Default)]
+pub struct PassOutcome {
+    pub installed: Vec<String>,
+    pub failed: Vec<String>,
+    /// Left for the next check because a game was started meanwhile.
+    pub deferred: Vec<String>,
+}
+
+/// [`apply_scheduled_plan`] that asks `hold_off` before EACH item (not only
+/// at the start): once a game is being started or played, it stops after the
+/// current item and leaves the rest for the next check.
+pub fn apply_scheduled_plan_while(
+    r: &dyn CommandRunner,
+    plan: &[PlannedUpdate],
+    prefs_file: &Path,
+    record_dir: &Path,
+    hold_off: &dyn Fn() -> bool,
+) -> PassOutcome {
+    let mut out = PassOutcome::default();
     for item in plan.iter().filter(|p| p.automatic) {
         let UpdateLane::FlatpakUser { app_id } = &item.lane else {
             continue;
         };
-        let fresh = MaintenancePrefs::load(prefs_file);
-        let trigger = UpdateTrigger::Automatic {
-            prefs: &fresh,
+        if hold_off() {
+            out.deferred.push(item.emulator.clone());
+            continue;
+        }
+        let trigger = UpdateTrigger::Scheduled {
+            prefs_file,
             emulator: &item.emulator,
             to_version: &item.to,
         };
         match flatpak_update_user_with(r, app_id, &item.emulator, record_dir, trigger) {
-            Ok(rec) if rec.from_commit != rec.to_commit => installed.push(item.emulator.clone()),
+            Ok(rec) if rec.from_commit != rec.to_commit => {
+                out.installed.push(item.emulator.clone());
+            }
             Ok(_) => {}
-            Err(e) => failed.push(format!("{}: {e}", item.emulator)),
+            Err(e) => out.failed.push(format!("{}: {e}", item.emulator)),
         }
     }
-    (installed, failed)
+    out
 }
 
 /// One scheduled pass: check when due, install only what the saved
@@ -1206,16 +1502,31 @@ pub fn run_scheduled_maintenance(now: u64) -> Option<std::sync::Arc<ScheduledRep
         let _ = MaintenancePrefs::update(&prefs_file, |p| p.last_check_unix = retry_from);
     }
     let plan = bulk_update_plan(&rows, &prefs);
-    let (installed, failed) = match default_record_dir() {
-        Some(dir) => apply_scheduled_plan(&SystemRunner, &plan, &prefs_file, &dir),
-        None => (Vec::new(), Vec::new()),
+    let done = match default_record_dir() {
+        Some(dir) => {
+            apply_scheduled_plan_while(&SystemRunner, &plan, &prefs_file, &dir, &game_running)
+        }
+        None => PassOutcome::default(),
     };
+    if !done.deferred.is_empty() {
+        // Not a full interval: look again in an hour.
+        let retry_from = now.saturating_sub(
+            (u64::from(prefs.check_hours.max(1)) * 3600).saturating_sub(OFFLINE_RETRY_SECS),
+        );
+        let _ = MaintenancePrefs::update(&prefs_file, |p| p.last_check_unix = retry_from);
+    }
+    let PassOutcome {
+        installed,
+        failed,
+        deferred,
+    } = done;
     let report = std::sync::Arc::new(ScheduledReport {
         checked_unix: now,
         rows,
         plan,
         installed,
         failed,
+        deferred,
         offline,
     });
     if let Ok(mut g) = LATEST.lock() {
@@ -1238,12 +1549,41 @@ pub enum UpdateTrigger<'a> {
         emulator: &'a str,
         to_version: &'a str,
     },
+    /// An automatic update whose preferences are read from the file again
+    /// once the folder's lock is held, so an opt-out, a pin or a rollback
+    /// made while this one waited for the lock is respected.
+    Scheduled {
+        prefs_file: &'a Path,
+        emulator: &'a str,
+        to_version: &'a str,
+    },
 }
 
 impl UpdateTrigger<'_> {
+    /// Runs `f` with the preferences current at this moment (call it after
+    /// taking the lock).
+    fn with_fresh<T>(self, f: impl FnOnce(UpdateTrigger<'_>) -> T) -> T {
+        match self {
+            Self::Scheduled {
+                prefs_file,
+                emulator,
+                to_version,
+            } => {
+                let fresh = MaintenancePrefs::load(prefs_file);
+                f(UpdateTrigger::Automatic {
+                    prefs: &fresh,
+                    emulator,
+                    to_version,
+                })
+            }
+            other => f(other),
+        }
+    }
+
     fn permit(self) -> Result<(), String> {
         match self {
             Self::User => Ok(()),
+            Self::Scheduled { .. } => self.with_fresh(|trigger| trigger.permit()),
             Self::Automatic {
                 prefs,
                 emulator,
@@ -1402,6 +1742,21 @@ pub fn flatpak_restore_pending_with(
         return Err("the saved marker is not valid; nothing was changed".into());
     }
     let _lock = DirLock::take(record_dir)?;
+    // A background update may have finished while this waited for the lock:
+    // the marker as it is NOW decides, not the one shown earlier.
+    let marker = std::fs::read(pending_path(record_dir, &pending.app_id))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PendingFlatpakUpdate>(&b).ok());
+    let Some(marker) = marker else {
+        return Err(format!(
+            "the update of {} finished or was settled while you waited; nothing was put back. Use Undo if you want the earlier version",
+            pending.app_id
+        ));
+    };
+    if marker.app_id != pending.app_id || !valid_commit(&marker.from_commit) {
+        return Err("the saved marker is not valid; nothing was changed".into());
+    }
+    let pending = &marker;
     if flatpak_running(r, &pending.app_id)? {
         return Err(format!("{} is running; close it first", pending.app_id));
     }
@@ -1518,11 +1873,23 @@ pub fn flatpak_update_user_with(
     record_dir: &Path,
     trigger: UpdateTrigger<'_>,
 ) -> Result<FlatpakUpdateRecord, String> {
+    // The lock first, then the preferences: a rollback or an opt-out made
+    // while this waited for the lock must be respected.
+    let _lock = DirLock::take(record_dir)?;
+    trigger.with_fresh(|trigger| flatpak_update_locked(r, app_id, emulator, record_dir, trigger))
+}
+
+fn flatpak_update_locked(
+    r: &dyn CommandRunner,
+    app_id: &str,
+    emulator: &str,
+    record_dir: &Path,
+    trigger: UpdateTrigger<'_>,
+) -> Result<FlatpakUpdateRecord, String> {
     trigger.permit()?;
     if !valid_app_id(app_id) {
         return Err("not a Flatpak application id".into());
     }
-    let _lock = DirLock::take(record_dir)?;
     if pending_path(record_dir, app_id).exists() {
         return Err(format!(
             "an earlier update of {emulator} did not finish; put it back first (it is listed on the Updates page)"
@@ -2103,6 +2470,8 @@ mod tests {
         calls: StdMutex<Vec<String>>,
         /// (program, first-args prefix) -> answers, popped in order; the last repeats.
         script: StdMutex<Vec<Scripted>>,
+        /// Whether EmuWiz held its exit while a privileged command ran.
+        step_seen: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -2110,6 +2479,7 @@ mod tests {
             Self {
                 calls: StdMutex::default(),
                 script: StdMutex::default(),
+                step_seen: std::sync::atomic::AtomicBool::new(false),
             }
         }
         fn on(
@@ -2159,6 +2529,10 @@ mod tests {
             args: &[&str],
             _l: std::time::Duration,
         ) -> Result<String, String> {
+            if apt_step_running() {
+                self.step_seen
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             self.answer(program, args)
         }
     }
@@ -2902,30 +3276,365 @@ mod tests {
         assert!(err.contains("rollback not available"));
     }
 
-    #[test]
-    fn an_apt_rollback_uses_the_same_rule_and_clears_the_undo() {
-        let dir = tempfile::tempdir().unwrap();
-        let prefs = dir.path().join("p.json");
-        let rec = DistributionUpdateRecord {
+    fn vice_record() -> DistributionUpdateRecord {
+        DistributionUpdateRecord {
             package: "vice".into(),
             emulator: "VICE".into(),
             from_version: "1.0".into(),
             to_version: "2.0".into(),
             finished_unix: 9,
-        };
+        }
+    }
+
+    const BACK_SIM: &str = "Inst vice [2.0] (1.0 x [amd64])\n";
+
+    fn rollback_fake(sim: Result<String, String>, versions: Vec<Result<String, String>>) -> Fake {
+        Fake::new()
+            .on("dpkg-query", "-W", versions)
+            .on("apt-cache", "policy", vec![Ok(POLICY.to_string())])
+            .on("apt-get", "-s", vec![sim])
+            .on("/usr/bin/pkexec", "/usr/bin/env", vec![Ok(String::new())])
+    }
+
+    #[test]
+    fn an_apt_rollback_uses_the_same_rule_and_clears_the_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        let rec = vice_record();
         write_json_atomic(&apt_record_path(dir.path(), "vice", 9), &rec).unwrap();
-        let fake = apt_fake(vec![Ok("2.0".into()), Ok("1.0".into())], "", POLICY);
+        // Shown, looked at again under the lock, then read after the run.
+        let fake = rollback_fake(
+            Ok(BACK_SIM.into()),
+            vec![Ok("2.0".into()), Ok("2.0".into()), Ok("1.0".into())],
+        );
+        let approved = apt_rollback_preview_with(&fake, &rec).unwrap();
         distribution_rollback_with(
             &fake,
             Some("/usr/bin/pkexec"),
             Closed::Yes,
             &rec,
+            &approved,
             Some(&prefs),
             dir.path(),
         )
         .unwrap();
         assert!(latest_distribution_records(dir.path()).is_empty());
         assert!(MaintenancePrefs::load(&prefs).is_held("VICE", "v2.0"));
+    }
+
+    #[test]
+    fn the_apt_rollback_is_simulated_first_and_run_with_no_remove_and_these_exact_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = vice_record();
+        let fake = rollback_fake(
+            Ok(BACK_SIM.into()),
+            vec![Ok("2.0".into()), Ok("2.0".into()), Ok("1.0".into())],
+        );
+        let approved = apt_rollback_preview_with(&fake, &rec).unwrap();
+        assert_eq!(approved.changed, vec!["vice".to_string()]);
+        distribution_rollback_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            Closed::Yes,
+            &rec,
+            &approved,
+            None,
+            dir.path(),
+        )
+        .unwrap();
+        let calls = fake.calls();
+        let simulated = calls
+            .iter()
+            .position(|l| l == "apt-get -s install --no-remove --allow-downgrades vice=1.0")
+            .expect("the change was simulated with --no-remove");
+        let ran = calls
+            .iter()
+            .position(|l| {
+                l == "/usr/bin/pkexec /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --allow-downgrades vice=1.0"
+            })
+            .expect("the privileged step has exactly these arguments");
+        assert!(simulated < ran, "simulation first: {calls:?}");
+        assert!(
+            fake.step_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "exit is held while apt runs"
+        );
+    }
+
+    #[test]
+    fn an_apt_rollback_that_would_remove_something_is_refused_before_any_root_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = vice_record();
+        let fake = rollback_fake(
+            Ok("Inst vice [2.0] (1.0 x [amd64])\nRemv libvice-extra [2.0]\n".into()),
+            vec![Ok("2.0".into())],
+        );
+        let err = apt_rollback_preview_with(&fake, &rec).unwrap_err();
+        assert!(err.contains("would remove libvice-extra"), "{err}");
+        // Even holding an old approval, nothing is run as root.
+        let stale = AptRollbackPreview {
+            package: "vice".into(),
+            from_version: "1.0".into(),
+            to_version: "2.0".into(),
+            changed: vec!["vice".into()],
+            newly_installed: vec![],
+        };
+        let err = distribution_rollback_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            Closed::Yes,
+            &rec,
+            &stale,
+            None,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(err.contains("would remove"), "{err}");
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|l| l.starts_with("/usr/bin/pkexec"))
+        );
+    }
+
+    #[test]
+    fn an_apt_rollback_apt_cannot_work_out_is_refused_and_a_changed_plan_needs_a_new_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = vice_record();
+        let failing = rollback_fake(
+            Err("E: Unable to correct problems".into()),
+            vec![Ok("2.0".into())],
+        );
+        let err = apt_rollback_preview_with(&failing, &rec).unwrap_err();
+        assert!(err.contains("without removing or breaking"), "{err}");
+        // What apt now says differs from what was shown.
+        let fake = rollback_fake(
+            Ok("Inst vice [2.0] (1.0 x [amd64])\nInst vice-data [2.0] (1.0 x [amd64])\n".into()),
+            vec![Ok("2.0".into())],
+        );
+        let shown = AptRollbackPreview {
+            package: "vice".into(),
+            from_version: "1.0".into(),
+            to_version: "2.0".into(),
+            changed: vec!["vice".into()],
+            newly_installed: vec![],
+        };
+        let err = distribution_rollback_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            Closed::Yes,
+            &rec,
+            &shown,
+            None,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(err.contains("different from what you were shown"), "{err}");
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|l| l.starts_with("/usr/bin/pkexec"))
+        );
+    }
+
+    #[test]
+    fn rollback_availability_rests_on_every_package_the_update_changes() {
+        let sim = "Inst vice [1.0] (2.0 x [amd64])\nInst vice-data [1.0] (2.0 x [amd64])\n";
+        let gone = "vice-data:\n  Installed: 1.0\n  Candidate: 2.0\n  Version table:\n     2.0 500\n        500 http://a.b/ubuntu noble/universe amd64 Packages\n *** 1.0 100\n        100 /var/lib/dpkg/status\n";
+        let build = |companion_policy: &str| {
+            Fake::new()
+                .on("dpkg-query", "-W", vec![Ok("1.0".into())])
+                .on(
+                    "apt-cache",
+                    "policy vice-data",
+                    vec![Ok(companion_policy.to_string())],
+                )
+                .on("apt-cache", "policy vice", vec![Ok(POLICY.to_string())])
+                .on("apt-get", "-s", vec![Ok(sim.to_string())])
+        };
+        let both = apt_preview_with(
+            &build(&gone.replace(
+                " *** 1.0 100\n        100 /var/lib/dpkg/status\n",
+                " *** 1.0 500\n        500 http://a.b/ubuntu noble/universe amd64 Packages\n",
+            )),
+            "vice",
+        )
+        .unwrap();
+        assert!(both.rollback_available, "{}", both.rollback_note);
+        let one = apt_preview_with(&build(gone), "vice").unwrap();
+        assert!(!one.rollback_available);
+        assert!(
+            one.rollback_note.contains("vice-data"),
+            "{}",
+            one.rollback_note
+        );
+    }
+
+    #[test]
+    fn apt_outliving_its_time_limit_keeps_the_marker_and_claims_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sim = "Inst vice [1.0] (2.0 x [amd64])\n";
+        let fake = Fake::new()
+            .on("dpkg-query", "-W", vec![Ok("1.0".into())])
+            .on("apt-cache", "policy", vec![Ok(POLICY.to_string())])
+            .on("apt-get", "-s", vec![Ok(sim.to_string())])
+            .on(
+                "/usr/bin/pkexec",
+                "/usr/bin/env",
+                vec![Err(format!(
+                    "pkexec {STILL_RUNNING}; it was not stopped. Check"
+                ))],
+            );
+        let approved = apt_preview_with(&fake, "vice").unwrap();
+        let err = distribution_update_with(
+            &fake,
+            Some("/usr/bin/pkexec"),
+            Closed::Yes,
+            "vice",
+            "VICE",
+            dir.path(),
+            UpdateTrigger::User,
+            &approved,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("is not known"), "{err}");
+        assert!(!err.contains("was not changed"), "{err}");
+        assert!(
+            apt_pending_path(dir.path(), "vice").exists(),
+            "the marker is kept"
+        );
+    }
+
+    #[test]
+    fn an_automatic_update_rereads_the_settings_after_waiting_for_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        MaintenancePrefs::update(&prefs, |p| p.auto_install = true).unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        let lock = DirLock::take(dir.path()).unwrap();
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                flatpak_update_user_with(
+                    &fake,
+                    "app.x.Y",
+                    "Y",
+                    dir.path(),
+                    UpdateTrigger::Scheduled {
+                        prefs_file: &prefs,
+                        emulator: "Y",
+                        to_version: "2.0",
+                    },
+                )
+            });
+            // The player rolls back (which pins) while the update waits.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            MaintenancePrefs::update(&prefs, |p| p.hold_after_rollback("Y", "2.0")).unwrap();
+            drop(lock);
+            worker.join().unwrap()
+        });
+        let err = result.unwrap_err();
+        assert!(err.contains("rolled back and is held"), "{err}");
+        assert!(
+            !fake.calls().iter().any(|l| l.contains("update --user")),
+            "nothing was installed"
+        );
+    }
+
+    #[test]
+    fn put_back_looks_at_the_marker_again_after_taking_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = PendingFlatpakUpdate {
+            app_id: "app.x.Y".into(),
+            from_commit: c('a'),
+            started_unix: 1,
+        };
+        // The background update finished while the player waited: no marker.
+        let fake = flatpak_fake(vec![Ok(c('b'))], &c('b'));
+        let err = flatpak_restore_pending_with(&fake, &pending, dir.path()).unwrap_err();
+        assert!(err.contains("finished or was settled"), "{err}");
+        assert!(
+            !fake.calls().iter().any(|l| l.contains("update --user")),
+            "a finished update is not undone by a stale button"
+        );
+    }
+
+    #[test]
+    fn a_scheduled_pass_looks_again_before_each_item_and_stops_for_a_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("p.json");
+        MaintenancePrefs::update(&prefs, |p| p.auto_install = true).unwrap();
+        let fake = flatpak_fake(vec![Ok(c('a')), Ok(c('b'))], &c('b'));
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let hold = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1;
+        let plan = [planned("Y", "app.x.Y"), planned("Z", "app.x.Z")];
+        let done = apply_scheduled_plan_while(&fake, &plan, &prefs, dir.path(), &hold);
+        assert_eq!(done.installed, vec!["Y".to_string()]);
+        assert_eq!(done.deferred, vec!["Z".to_string()]);
+        assert!(
+            !fake.calls().iter().any(|l| l.contains("app.x.Z")),
+            "nothing of the second item ran: {:?}",
+            fake.calls()
+        );
+    }
+
+    #[test]
+    fn the_marker_clean_up_waits_for_the_lock_the_updater_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        write_json_atomic(
+            &apt_pending_path(dir.path(), "vice"),
+            &AptPendingRecord {
+                package: "vice".into(),
+                emulator: "VICE".into(),
+                from_version: "1.0".into(),
+                started_unix: 1,
+            },
+        )
+        .unwrap();
+        let fake = apt_fake(vec![Ok("2.0".into())], "", POLICY);
+        let lock = DirLock::take(dir.path()).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| reconcile_all_distribution_pending(&fake, dir.path()));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(
+                apt_pending_path(dir.path(), "vice").exists(),
+                "not touched while an updater holds the lock"
+            );
+            drop(lock);
+            worker.join().unwrap();
+        });
+        assert_eq!(latest_distribution_records(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_launcher_script_and_its_real_program_are_both_named_by_the_package() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let make = |rel: &str, mode: u32| {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        make("usr/lib/vice/x64sc-real", 0o755);
+        make("usr/lib/vice/libvice.so.3", 0o755);
+        make("usr/share/doc/vice/copyright", 0o644);
+        std::fs::create_dir_all(root.path().join("usr/bin")).unwrap();
+        symlink("../lib/vice/x64sc-real", root.path().join("usr/bin/x64sc")).unwrap();
+        let listing = "/usr/bin/x64sc\n/usr/lib/vice/x64sc-real\n/usr/lib/vice/libvice.so.3\n/usr/share/doc/vice/copyright\n/etc/vice.conf\n";
+        let names = program_names(listing, root.path());
+        assert_eq!(names, vec!["x64sc".to_string(), "x64sc-real".to_string()]);
+    }
+
+    #[test]
+    fn two_observations_of_one_program_combine_to_the_worst() {
+        let who = || Closed::Cannot(Some("process 4 (x)".into()));
+        assert_eq!(Closed::Yes.combine(Closed::Yes), Closed::Yes);
+        assert_eq!(Closed::Yes.combine(Closed::Running), Closed::Running);
+        assert_eq!(who().combine(Closed::Running), Closed::Running);
+        assert_eq!(Closed::Yes.combine(who()), who());
+        assert_eq!(who().combine(Closed::Yes), who());
     }
 
     #[test]

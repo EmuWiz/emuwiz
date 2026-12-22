@@ -27,6 +27,10 @@ pub(crate) struct EmulatorScheduler {
     job: Job,
     /// Whether the saved schedule says a pass is due (replaceable in tests).
     due: fn(u64) -> bool,
+    /// Settles unfinished package updates once per session, whether or not
+    /// automatic checks are on, so Undo never depends on them.
+    settle: fn(),
+    settled: bool,
     started: Instant,
     last_look: Option<Instant>,
     worker: Option<mpsc::Receiver<Option<std::sync::Arc<maint::ScheduledReport>>>>,
@@ -37,6 +41,8 @@ impl Default for EmulatorScheduler {
         Self {
             job: maint::run_scheduled_maintenance,
             due: saved_schedule_is_due,
+            settle: maint::settle_unfinished_updates,
+            settled: false,
             started: Instant::now(),
             last_look: None,
             worker: None,
@@ -52,6 +58,8 @@ impl EmulatorScheduler {
         Self {
             job,
             due: |_| true,
+            settle: || {},
+            settled: false,
             started: Instant::now() - STARTUP_GRACE - Duration::from_secs(1),
             last_look: None,
             worker: None,
@@ -78,6 +86,8 @@ impl EmulatorScheduler {
     pub(crate) fn tick(&mut self, ctx: &egui::Context, hold_off: bool) -> Option<String> {
         // An idle window still wakes up to look at the schedule again.
         ctx.request_repaint_after(LOOK_EVERY);
+        // A running pass looks at this again before each of its items.
+        maint::set_game_running(hold_off);
         if let Some(rx) = &self.worker {
             match rx.try_recv() {
                 Ok(done) => {
@@ -100,6 +110,13 @@ impl EmulatorScheduler {
             return None;
         }
         self.last_look = Some(Instant::now());
+        if !self.settled {
+            self.settled = true;
+            let settle = self.settle;
+            let _ = std::thread::Builder::new()
+                .name("emulator-settle".into())
+                .spawn(settle);
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -134,5 +151,29 @@ mod tests {
         assert!(s.may_look(false));
         s.last_look = Some(Instant::now());
         assert!(!s.may_look(false), "not again straight away");
+    }
+
+    static SETTLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Undo must not depend on automatic checks: with the schedule saying
+    /// "nothing due", unfinished package updates are still settled, once.
+    #[test]
+    fn unfinished_updates_are_settled_once_even_when_no_check_is_due() {
+        use std::sync::atomic::Ordering;
+        let context = egui::Context::default();
+        let mut s = EmulatorScheduler::for_test(|_| None);
+        s.due = |_| false;
+        s.settle = || {
+            SETTLED.fetch_add(1, Ordering::SeqCst);
+        };
+        s.tick(&context, false);
+        s.last_look = None;
+        s.tick(&context, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while SETTLED.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(SETTLED.load(Ordering::SeqCst), 1, "settled exactly once");
+        assert!(!s.is_running(), "no maintenance pass was started");
     }
 }
