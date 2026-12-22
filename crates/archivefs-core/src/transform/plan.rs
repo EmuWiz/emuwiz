@@ -416,9 +416,114 @@ fn first_save_risk(games: &[&Path], locations: &RetroArchSaveLocations) -> Retro
 /// Undo notice (O8): RetroArch is open, and EmuWiz cannot tell which game.
 pub(crate) const FIRST_SAVE_MAYBE_UNDO: &str = "RetroArch was open. If you were playing this game, quit it in RetroArch, then check that its save is beside the game in its old folder";
 
-/// Undo (O8): saved progress made at the new place since the move. Undo
-/// takes only what the move took, so such a save would stay behind; Undo is
-/// refused, naming it, and nothing at the old place is overwritten.
+/// Owner rule (2026-12-22) for a move's Undo: saved progress made beside the
+/// game at its new place since the move goes back with it, every part or
+/// none, when RetroArch is closed and the save is certainly this game's (no
+/// other library game in either folder could own it, nothing at its old
+/// place). The saves become members of the Undo plan, so the same journal,
+/// checks and Recover cover the game and its saves together. `Err` (the
+/// game stays where it is, both files kept, the move stays in History) when
+/// that cannot be done safely, with the reason.
+pub(crate) fn newer_saves_to_carry(plan: &Plan) -> Result<Vec<Companion>, String> {
+    let locations = save_locations();
+    let known: Vec<&Path> = plan
+        .members()
+        .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
+        .collect();
+    let mut carry = Vec::new();
+    let mut since_names = Vec::new();
+    let moving: Vec<&Path> = plan
+        .members()
+        .map(|m| m.destination_path.as_path())
+        .collect();
+    for m in plan.members() {
+        let (Some(new_folder), Some(old_folder)) =
+            (m.destination_path.parent(), m.source_path.parent())
+        else {
+            return Err("a file of the move has no folder".into());
+        };
+        let since: Vec<PathBuf> = find_retroarch_saves(m.destination_path, &locations)?
+            .into_iter()
+            .filter(|save| !known.contains(&save.as_path()))
+            .filter(|save| {
+                save.starts_with(new_folder) || kept_by_folder_name(save, new_folder, old_folder)
+            })
+            .collect();
+        if since.is_empty() {
+            continue;
+        }
+        since_names.extend(since.iter().map(|save| save.display().to_string()));
+        let kept = |why: String| {
+            format!(
+                "{why} Saved progress made since the move ({}) is kept where it is, nothing is overwritten, and the move stays in History so you can Undo it later.",
+                since_names.join(", ")
+            )
+        };
+        if locations.retroarch_running {
+            return Err(kept(
+                "RetroArch is running and may be writing this game's progress; close it first."
+                    .into(),
+            ));
+        }
+        if plan.strategy != Strategy::AtomicRename {
+            return Err(kept(
+                "This game was moved to another drive, and Undo cannot yet take saves made since back across drives. Move the game back instead (the move brings its save along).".into(),
+            ));
+        }
+        let database = Database::open_read_only(&plan.catalogue)
+            .map_err(|e| kept(format!("The library cannot be read ({e}).")))?;
+        for (game, folder) in [
+            (m.destination_path, new_folder),
+            (m.source_path, old_folder),
+        ] {
+            if let Some((other, save)) =
+                other_owner(&database, game, folder, &moving, &since).map_err(&kept)?
+            {
+                return Err(kept(format!(
+                    "{} could also own {}, so it is not certainly this game's.",
+                    other.display(),
+                    save.display()
+                )));
+            }
+        }
+        for save in since {
+            if save.parent() != Some(new_folder) {
+                return Err(kept(format!(
+                    "{} is kept in a folder named after the game's folder, which Undo cannot rename.",
+                    save.display()
+                )));
+            }
+            let name = save.file_name().ok_or("a save has no file name")?;
+            let back = old_folder.join(name);
+            if std::fs::symlink_metadata(&back).is_ok() {
+                return Err(kept(format!(
+                    "{} already exists, and an existing save is never overwritten.",
+                    back.display()
+                )));
+            }
+            if !std::fs::symlink_metadata(&save).is_ok_and(|meta| meta.is_file()) {
+                return Err(kept(format!("{} is not a plain file.", save.display())));
+            }
+            let identity = capture_identity(&save)
+                .map_err(|e| kept(format!("{} cannot be read ({e}).", save.display())))?;
+            carry.push(Companion {
+                source_path: back,
+                destination_path: save,
+                source_identity: identity.clone(),
+                role: CompanionRole::Save,
+                catalogue_binding: None,
+                retired_path: None,
+                published_identity: Some(identity),
+            });
+        }
+    }
+    Ok(carry)
+}
+
+/// Undo (O8), checked on the Undo plan itself (which already carries the
+/// newer saves it takes back): never while RetroArch may write a save the
+/// Undo takes, never while RetroArch has the game loaded, and never with a
+/// save made since that the plan does not take (it would be left behind).
 /// `Ok(Some(notice))` when RetroArch is open and cannot be read.
 pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<Option<&'static str>, String> {
     let locations = save_locations();
@@ -470,7 +575,7 @@ pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<Option<&'static
             })
         {
             return Err(format!(
-                "{} is saved progress made since the move. Undo would leave it behind, so Undo is not offered. To put the game back with its save, move the game back to its old folder (the move brings its save along)",
+                "{} is saved progress made since Undo was prepared. Nothing was changed: press Undo again so it takes this save back too",
                 save.display()
             ));
         }

@@ -239,21 +239,35 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
         }
         published.push(identity);
     }
-    let first_save_notice = super::plan::no_progress_made_since_move(fwd)?;
-    let retired: Vec<_> = fwd.members().map(|m| m.retired_path.cloned()).collect();
+    let carried = super::plan::newer_saves_to_carry(fwd)?;
+    let mut retired: Vec<_> = fwd.members().map(|m| m.retired_path.cloned()).collect();
+    retired.extend(carried.iter().map(|_| None));
+    let mut companions = fwd.companions.clone();
+    for (c, identity) in companions.iter_mut().zip(&published[1..]) {
+        c.published_identity = Some(identity.clone());
+    }
+    let carried_any = !carried.is_empty();
+    companions.extend(carried);
+    let mut moving = super::shape::moving(fwd);
+    moving.extend(
+        companions[fwd.companions.len()..]
+            .iter()
+            .map(|c| super::shape::Moving {
+                source: c.source_path.clone(),
+                destination: c.destination_path.clone(),
+                bound: false,
+                released: false,
+            }),
+    );
     let (steps, pnr) = super::shape::undo(
         fwd.strategy,
-        &super::shape::moving(fwd),
+        &moving,
         &retired,
         &fwd.source_root.path,
         &fwd.destination_root.path,
         &undo_id,
     )?;
-    let mut companions = fwd.companions.clone();
-    for (c, identity) in companions.iter_mut().zip(&published[1..]) {
-        c.published_identity = Some(identity.clone());
-    }
-    Ok(Plan {
+    let mut plan = Plan {
         format: PLAN_FORMAT.into(),
         version: PLAN_VERSION,
         engine: ENGINE.into(),
@@ -279,7 +293,7 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
         effects: std::iter::once(
             "restores the original to its library location and the catalogue to name it",
         )
-        .chain(first_save_notice)
+        .chain(carried_any.then_some("takes the progress saved since the move back with the game"))
         .map(String::from)
         .collect(),
         filesystems: filesystems(fwd)?,
@@ -287,7 +301,12 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
         published_identity: published.into_iter().next(),
         retired_path: fwd.retired_path.clone(),
         companions,
-    })
+    };
+    // Checked on the plan itself, which now takes the newer saves back.
+    if let Some(notice) = super::plan::no_progress_made_since_move(&plan)? {
+        plan.effects.push(notice.into());
+    }
+    Ok(plan)
 }
 
 /// Why Undo is not offered for `txn_id` now, or `None` when it is (I8).
