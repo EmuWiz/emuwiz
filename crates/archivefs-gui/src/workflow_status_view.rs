@@ -2,6 +2,7 @@
 //! and Activity both show exactly this, from the same facts.
 use std::path::PathBuf;
 
+use archivefs_core::dat::catalogue_change::ChangeTally;
 use archivefs_core::dat::catalogue_overview::ProblemKind;
 use archivefs_core::dat::workflow_status::{
     GameCounts, HoldReason, Need, Step, SystemWithoutCatalogue, Work, WorkKind, WorkflowStatus,
@@ -21,6 +22,7 @@ pub(crate) struct Identification {
     pub(crate) updating: bool,
     pub(crate) systems_without_catalogue: Vec<SystemWithoutCatalogue>,
     pub(crate) unreadable: bool,
+    pub(crate) change: Option<ChangeTally>,
 }
 
 /// What the person asked for.
@@ -43,6 +45,8 @@ pub(crate) enum Ask {
     },
     /// Put back what this removal took off the list.
     UndoRemoval(String),
+    /// Stop using the pack that was just taken into use.
+    UndoPack,
 }
 
 /// Which list under the status is open.
@@ -58,6 +62,9 @@ fn opens_here(step: &Step) -> bool {
     matches!(step, Step::ShowCatalogueProblems | Step::GetCatalogues)
 }
 
+/// The height of a button.
+const HEADLINE_HEIGHT: f32 = 44.0;
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     status: &WorkflowStatus,
@@ -65,36 +72,47 @@ pub(crate) fn show(
 ) -> Option<Ask> {
     let mut ask = None;
     widgets::full_width_card(ui, |ui| {
-        ui.label(egui::RichText::new(&status.headline).size(20.0).strong());
-        if let Some(work) = &status.work {
-            if let Some(total) = work.total.filter(|total| *total > 0) {
-                ui.add(egui::ProgressBar::new(work.done as f32 / total as f32));
+        ui.horizontal_wrapped(|ui| {
+            // As high with a button as without: nothing below moves away from
+            // under the pointer when work starts or ends.
+            ui.set_min_height(HEADLINE_HEIGHT);
+            ui.label(egui::RichText::new(&status.headline).size(20.0).strong());
+            let Some(work) = status
+                .work
+                .as_ref()
+                .filter(|work| work.can_cancel && !work.stopping)
+            else {
+                return;
+            };
+            let identifying = matches!(
+                work.kind,
+                WorkKind::IdentifyingGames | WorkKind::CheckingSavedResults
+            );
+            let (label, asked) = if identifying {
+                ("Pause", Ask::Pause)
+            } else {
+                ("Cancel", Ask::Cancel)
+            };
+            if widgets::action_button(ui, label, widgets::ActionStyle::Secondary, true).clicked() {
+                ask = Some(asked);
             }
-            if work.can_cancel && !work.stopping {
-                let identifying = matches!(
-                    work.kind,
-                    WorkKind::IdentifyingGames | WorkKind::CheckingSavedResults
-                );
-                let (label, asked) = if identifying {
-                    ("Pause", Ask::Pause)
-                } else {
-                    ("Cancel", Ask::Cancel)
-                };
-                if widgets::action_button(ui, label, widgets::ActionStyle::Secondary, true)
-                    .clicked()
-                {
-                    ask = Some(asked);
-                }
-            }
+        });
+        if let Some(work) = &status.work
+            && let Some(total) = work.total.filter(|total| *total > 0)
+        {
+            ui.add(egui::ProgressBar::new(work.done as f32 / total as f32).desired_height(12.0));
         }
         ui.add_space(4.0);
         for line in status.count_lines() {
             ui.label(line);
         }
+        if let Some(line) = status.change_line() {
+            ui.label(line);
+        }
         if let Some(games) = status.games.as_ref().filter(|games| games.checked_now > 0) {
             ui.label(format!(
-                "Since EmuWiz was opened: {} checked, {} newly verified.",
-                games.checked_now, games.newly_verified
+                "Since EmuWiz was opened: {} checked, {} of them verified.",
+                games.checked_now, games.verified_now
             ));
         }
         let next = status.next_step();
@@ -236,6 +254,7 @@ pub(crate) fn show_way_back(
     ui: &mut egui::Ui,
     said: Option<&str>,
     removed: Option<(String, usize)>,
+    used_pack: bool,
 ) -> Option<Ask> {
     let mut ask = None;
     if said.is_none() && removed.is_none() {
@@ -244,6 +263,11 @@ pub(crate) fn show_way_back(
     ui.horizontal_wrapped(|ui| {
         if let Some(said) = said {
             ui.label(said);
+        }
+        if used_pack
+            && widgets::action_button(ui, "Undo", widgets::ActionStyle::Secondary, true).clicked()
+        {
+            ask = Some(Ask::UndoPack);
         }
         if let Some((batch, removed)) = removed {
             ui.label(if removed == 1 {

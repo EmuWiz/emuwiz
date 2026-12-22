@@ -245,6 +245,11 @@ pub(crate) fn validation_summary(rows: &[DatSourceRowView]) -> ValidationSummary
                 summary.not_checked += 1;
                 continue;
             }
+            // An old entry of a folder that is gone: no fault.
+            DatHealthState::Unreadable if !row.enabled => {
+                summary.switched_off += 1;
+                continue;
+            }
             DatHealthState::Invalid => "Part of this catalogue could not be read",
             DatHealthState::Unreadable => "The file or folder is missing or cannot be opened",
         };
@@ -723,7 +728,7 @@ impl DatSourcesPageState {
             let staged = !dirty && self.tosec_action_error.is_none();
             if let Some(notice) = self.update_all.pack_notice.as_mut() {
                 notice.push_str(if staged {
-                    " They are staged and ready to activate."
+                    " Press \u{201c}Use them now\u{201d} in the status above to check your games against them."
                 } else {
                     " Not staged yet: save or discard your local DAT edits (or see the message above), then press Stage."
                 });

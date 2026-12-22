@@ -27,8 +27,30 @@ pub struct ProviderInUse {
     pub in_use: usize,
     /// The oldest and the newest date in the names of those in use.
     pub dates: Option<(String, String)>,
-    /// Of those in use: the name gives no date.
-    pub without_date: usize,
+    /// The entries of those in use whose name gives no date.
+    pub undated: Vec<String>,
+}
+
+impl ProviderInUse {
+    /// Takes up the date of one in use.
+    pub fn add_date(&mut self, date: String) {
+        let (oldest, newest) = self
+            .dates
+            .take()
+            .unwrap_or_else(|| (date.clone(), date.clone()));
+        self.dates = Some((oldest.min(date.clone()), newest.max(date)));
+    }
+
+    /// Dates what the names left undated: `version` is what the provider
+    /// wrote in the catalogue of that entry.
+    pub fn date_from_versions(&mut self, version: impl Fn(&str) -> Option<String>) {
+        for id in std::mem::take(&mut self.undated) {
+            match version(&id).and_then(|version| catalogue_date(&version)) {
+                Some(date) => self.add_date(date),
+                None => self.undated.push(id),
+            }
+        }
+    }
 }
 
 /// A switched-off entry whose file is gone: left from a folder that was moved
@@ -236,14 +258,8 @@ pub fn catalogue_overview(
             if used == CatalogueUse::InUse {
                 provider.in_use += 1;
                 match date_in_name(&entry.path) {
-                    None => provider.without_date += 1,
-                    Some(date) => {
-                        let (oldest, newest) = provider
-                            .dates
-                            .take()
-                            .unwrap_or_else(|| (date.clone(), date.clone()));
-                        provider.dates = Some((oldest.min(date.clone()), newest.max(date)));
-                    }
+                    Some(date) => provider.add_date(date),
+                    None => provider.undated.push(entry.id.clone()),
                 }
             }
         }
@@ -458,6 +474,18 @@ mod tests {
         );
         assert_eq!(date("/x/Nintendo - Game Boy (Private).dat"), None);
         assert_eq!(date("/20231012/Nintendo - Game Boy.dat"), None);
+
+        let mut have = ProviderInUse {
+            undated: vec!["a".into(), "b".into(), "c".into()],
+            ..ProviderInUse::default()
+        };
+        have.date_from_versions(|id| match id {
+            "a" => Some("20250301-1".into()),
+            "b" => Some("20231012-2".into()),
+            _ => None,
+        });
+        assert_eq!(have.dates, Some(("2023-10-12".into(), "2025-03-01".into())));
+        assert_eq!(have.undated, ["c"]);
     }
 
     #[test]

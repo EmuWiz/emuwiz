@@ -6,9 +6,10 @@ use archivefs_core::dat::catalogue_overview::{
 };
 use archivefs_core::dat::sources::removed::{REMOVALS_KEPT, Removal};
 use archivefs_core::dat::sources::validation::validate_dat_path;
+use archivefs_core::dat::tosec_release_pack::change::PackChange;
 use archivefs_core::dat::updates::AUTOMATIC_UPDATE_INTERVAL_SECONDS;
 use archivefs_core::dat::workflow_status::{
-    Downloads, StatusFacts, Step, Work, WorkKind, WorkflowStatus,
+    Downloads, ReadyPack, StatusFacts, Step, Work, WorkKind, WorkflowStatus,
 };
 use archivefs_core::source_availability::{Bounded, StorageWatch};
 
@@ -29,6 +30,7 @@ pub(super) struct Counter {
     /// What the last change made from the status did, in plain words.
     pub(super) said: Option<String>,
     just_removed: Option<String>,
+    pub(super) pack_just_used: bool,
 }
 
 /// Entries of the list and where their files are now, or why not.
@@ -74,6 +76,7 @@ impl DatSourcesPageState {
                 Ok(overview) => {
                     self.status_counts.job = None;
                     self.status_counts.overview = Some(overview);
+                    self.date_no_intro();
                     return true;
                 }
             }
@@ -216,6 +219,84 @@ impl DatSourcesPageState {
         })
     }
 
+    /// Dates the No-Intro catalogues whose file name has no date by what
+    /// No-Intro wrote in them, as the check of its pack read it.
+    pub(super) fn date_no_intro(&mut self) {
+        let (Some(overview), Some(status), Ok(root)) = (
+            &mut self.status_counts.overview,
+            &self.no_intro_status,
+            archivefs_core::app_dirs::data_path("no_intro_pack"),
+        ) else {
+            return;
+        };
+        let versions = update_health::no_intro_versions(status, &root);
+        overview.no_intro.date_from_versions(|id| {
+            let entry = self.saved.get(id)?;
+            versions.get(&entry.path).cloned()
+        });
+    }
+
+    /// Whether the prepared pack is another release than the one in use.
+    pub(super) fn prepared_is_new(&self) -> bool {
+        self.tosec_managed_preview.as_ref().is_some_and(|preview| {
+            preview.differs_from_active
+                && !matches!(
+                    preview.revision_comparison,
+                    TosecRevisionComparison::Older | TosecRevisionComparison::Same
+                )
+        })
+    }
+
+    pub(super) fn pack_change(&self, pack_id: &str) -> Option<PackChange> {
+        self.tosec_packs
+            .change(pack_id, self.saved.entries(), &self.saved_revision)
+    }
+
+    /// Whether "Undo" takes back the pack that was just taken into use.
+    pub(crate) fn pack_just_used(&self) -> bool {
+        self.status_counts.pack_just_used && self.update_all.pack_undo_available && !self.is_busy()
+    }
+
+    /// The newest imported pack, when its ticked catalogues are not in use.
+    fn ready_pack(&self) -> Option<ReadyPack> {
+        if self.tosec_job.is_some() {
+            return None;
+        }
+        if let (Some(staged), Some(preview)) =
+            (&self.tosec_managed_staged, &self.tosec_managed_preview)
+            && !self.ticks_changed
+        {
+            if !self.prepared_is_new() {
+                return None;
+            }
+            return Some(ReadyPack {
+                pack_id: staged.snapshot.pack_id.clone(),
+                catalogues: preview.dat_count,
+                prepared: true,
+                change: self.pack_change(&staged.snapshot.pack_id)?,
+            });
+        }
+        let active = &self.tosec_managed_view;
+        let (pack, catalogues) = self.tosec_packs.newest_ticked()?;
+        if active.error.is_some()
+            || active.active_source_path.as_ref() == Some(&pack.root_path)
+            || active
+                .active_since
+                .is_some_and(|since| since >= pack.imported_unix_seconds)
+        {
+            return None;
+        }
+        if catalogues == 0 {
+            return None;
+        }
+        Some(ReadyPack {
+            pack_id: pack.pack_id.clone(),
+            catalogues,
+            prepared: false,
+            change: self.pack_change(&pack.pack_id)?,
+        })
+    }
+
     pub(super) fn no_intro_in_use(&self) -> Option<ProviderInUse> {
         let overview = self.status_counts.overview.as_ref()?;
         Some(overview.no_intro.clone())
@@ -233,6 +314,8 @@ impl DatSourcesPageState {
             games_unreadable: identification.unreadable,
             systems_without_catalogue: identification.systems_without_catalogue,
             unfinished_imports: self.unfinished_imports(),
+            ready_pack: self.ready_pack(),
+            change: identification.change,
             downloads: self.downloads(),
         })
     }
@@ -470,9 +553,14 @@ impl DatSourcesPageState {
     /// `false`: the step belongs to another part of EmuWiz.
     pub(crate) fn take_status_step(&mut self, step: &Step) -> bool {
         self.status_counts.said = None;
+        self.status_counts.pack_just_used = false;
         let action = match step {
             Step::RemoveOldEntries { folder, .. } => {
                 self.remove_old_entries(folder);
+                return true;
+            }
+            Step::UseImported { pack_id } => {
+                self.use_imported(pack_id);
                 return true;
             }
             Step::ImportPack { source, .. } => DatSourcesPageAction::TryImportAgain {

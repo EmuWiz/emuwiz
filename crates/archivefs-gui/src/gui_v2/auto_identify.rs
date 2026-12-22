@@ -586,11 +586,12 @@ impl State {
             hold,
             games: last.as_ref().map(|last| GameCounts {
                 checked_now: self.totals.read,
-                newly_verified: self.totals.verified,
+                verified_now: self.totals.verified,
                 ..last.games.clone()
             }),
             // Nothing is counted while paused, so nothing is on its way.
             updating: updating && !self.stopped_for_session,
+            change: last.as_ref().and_then(|last| last.change),
             systems_without_catalogue: last
                 .map(|last| last.systems_without_catalogue)
                 .unwrap_or_default(),
@@ -1278,11 +1279,15 @@ impl super::App {
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
                     .map_err(|e| e.to_string())?;
+                let (note, outdated) =
+                    archivefs_core::dat::catalogue_change::paths().map_err(|e| e.to_string())?;
                 let counts =
-                    archivefs_core::dat::collection_counts::collection_counts_unless_stopped(
+                    archivefs_core::dat::collection_counts::collection_counts_since_change(
                         &database,
                         snapshot.inputs(),
                         stop,
+                        &note,
+                        &outdated,
                     )?;
                 // Only for the next start; without it that one counts first.
                 if let Some(path) = last_count_path() {

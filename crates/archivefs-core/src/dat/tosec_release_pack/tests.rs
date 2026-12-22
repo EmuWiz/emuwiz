@@ -2422,6 +2422,7 @@ fn undoing_a_pack_update_restores_the_old_entries_and_their_choices() {
         older_packs: Vec::new(),
         registry_copy: copy,
         created_unix_seconds: 42,
+        copied_first: false,
     };
     write_pack_update_journal(&journal).unwrap();
     // The user adds an unrelated source after the update; undo must keep it.
@@ -2753,4 +2754,47 @@ fn acceptance_ticks_after_the_startup_check() {
             }
         }
     }
+}
+
+#[test]
+fn undoing_a_pack_that_only_added_leaves_the_list_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("dat_sources.toml");
+    let entry = |id: &str, pack: &str| {
+        format!(
+            "[[sources]]\nid = \"{id}\"\ndisplay_name = \"{id}\"\npath = \"/x/{id}.dat\"\nkind = \"file\"\nenabled = true\n\n[sources.ownership.imported_tosec_release_pack]\npack_id = \"{pack}\"\nrelative_path = \"{id}.dat\"\n\n"
+        )
+    };
+    // One catalogue of the same pack was used before; two more are added.
+    std::fs::write(&registry, entry("first", "new")).unwrap();
+    let journal = prepare_undo(&registry, "new", Vec::new(), 42).unwrap();
+    std::fs::write(
+        &registry,
+        entry("first", "new") + &entry("second", "new") + &entry("third", "new"),
+    )
+    .unwrap();
+    assert_eq!(
+        latest_pack_update_journal(&registry).map(|(path, _)| path),
+        Some(journal.clone())
+    );
+    undo_pack_update(&registry, &journal, 99).unwrap();
+    let (after, _) = crate::dat::sources::load_dat_sources_config_with_revision(&registry).unwrap();
+    let ids: Vec<&str> = after
+        .sources
+        .iter()
+        .flatten()
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(ids, ["first"]);
+
+    // No list yet: the very first pack can be undone too.
+    let fresh = dir.path().join("fresh.toml");
+    let journal = prepare_undo(&fresh, "new", Vec::new(), 43).unwrap();
+    std::fs::write(&fresh, entry("first", "new")).unwrap();
+    assert_eq!(
+        undo_pack_update(&fresh, &journal, 99)
+            .unwrap()
+            .removed_entries,
+        1
+    );
 }

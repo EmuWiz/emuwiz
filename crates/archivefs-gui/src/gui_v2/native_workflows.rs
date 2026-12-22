@@ -3280,7 +3280,10 @@ impl NativeWorkflows {
             let ask = crate::workflow_status_view::show(ui, &status, ui_state);
             let (said, removed) = (page.status_said(), page.just_removed());
             ask.or(crate::workflow_status_view::show_way_back(
-                ui, said, removed,
+                ui,
+                said,
+                removed,
+                page.pack_just_used(),
             ))
         }?;
         match &ask {
@@ -3316,6 +3319,10 @@ impl NativeWorkflows {
             }
             Ask::FolderChosen { gone, chosen } => {
                 page.use_folder(gone.clone(), chosen.clone());
+                None
+            }
+            Ask::UndoPack => {
+                page.apply(crate::dat_sources_page::DatSourcesPageAction::UndoTosecPackUpdate);
                 None
             }
             Ask::UndoRemoval(batch) => {

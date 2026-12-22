@@ -1074,6 +1074,7 @@ pub(crate) struct TosecApplyView {
 pub(crate) struct TosecManagedLifecycleView {
     pub(crate) active_sha256: Option<String>,
     pub(crate) active_release: Option<String>,
+    pub(crate) active_since: Option<u64>,
     pub(crate) active_dat_count: usize,
     pub(crate) active_source_path: Option<PathBuf>,
     pub(crate) staged_preview: Option<TosecManagedPreviewView>,
@@ -1099,6 +1100,7 @@ impl TosecManagedLifecycleView {
         Self {
             active_sha256: None,
             active_release: None,
+            active_since: None,
             active_dat_count: 0,
             active_source_path: None,
             staged_preview: None,
@@ -3618,6 +3620,12 @@ pub(crate) struct DatSourcesPageState {
     tosec_action_error: Option<String>,
     tosec_last_apply: Option<TosecApplyView>,
     tosec_managed_staged: Option<TosecManagedCandidate>,
+    /// The person asked to use this pack; it is being prepared for that.
+    use_when_prepared: Option<String>,
+    /// Ticks changed since the prepared catalogues were chosen.
+    ticks_changed: bool,
+    #[cfg(test)]
+    adds_by_itself: bool,
     tosec_managed_preview: Option<TosecManagedPreviewView>,
     tosec_managed_error: Option<String>,
     tosec_managed_view: TosecManagedLifecycleView,
@@ -4015,6 +4023,10 @@ impl DatSourcesPageState {
             tosec_action_error: None,
             tosec_last_apply: None,
             tosec_managed_staged: None,
+            use_when_prepared: None,
+            ticks_changed: false,
+            #[cfg(test)]
+            adds_by_itself: false,
             tosec_managed_preview: None,
             tosec_managed_error: None,
             tosec_managed_view: TosecManagedLifecycleView::empty(),
@@ -6636,7 +6648,10 @@ impl DatSourcesPageState {
             pack.set_group(&key, false);
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next.into(),
+            Ok(()) => {
+                self.tosec_packs = next.into();
+                self.ticks_changed = true;
+            }
             Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
     }
@@ -6694,7 +6709,10 @@ impl DatSourcesPageState {
             return;
         }
         match save_tosec_packs(&self.tosec_packs_path, &next) {
-            Ok(()) => self.tosec_packs = next.into(),
+            Ok(()) => {
+                self.tosec_packs = next.into();
+                self.ticks_changed = true;
+            }
             Err(error) => self.tosec_action_error = Some(error.to_string()),
         }
     }
@@ -6719,6 +6737,9 @@ impl DatSourcesPageState {
                 ) {
                     (Ok(record), Ok(snapshot), Ok(history)) => {
                         view.active_sha256 = record.as_ref().map(|record| record.sha256.clone());
+                        view.active_since = record
+                            .as_ref()
+                            .map(|record| record.retrieved_at_unix_seconds);
                         view.active_release = snapshot
                             .as_ref()
                             .and_then(|snapshot| snapshot.release_version.clone());
@@ -6817,6 +6838,7 @@ impl DatSourcesPageState {
                     unusable: candidate.unusable_text(),
                 });
                 self.tosec_managed_staged = Some(candidate);
+                self.ticks_changed = false;
             }
             Err(error) => {
                 self.tosec_managed_error = Some(error);

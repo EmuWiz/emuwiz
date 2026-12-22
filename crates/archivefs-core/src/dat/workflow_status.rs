@@ -6,9 +6,11 @@
 //! are here too, so that every place says the same.
 use std::path::{Path, PathBuf};
 
+use super::catalogue_change::ChangeTally;
 use super::catalogue_overview::{CatalogueOverview, OldEntry, ProblemKind, SystemChoice};
 use super::collection_counts::{CollectionCounts, WaitingFor};
 use super::tosec_release_pack::attempts::{AttemptState, ImportAttempt};
+use super::tosec_release_pack::change::PackChange;
 use crate::game_identity::IdentityPlatform;
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +30,25 @@ pub struct StatusFacts {
     pub games_unreadable: bool,
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
     pub unfinished_imports: Vec<ImportAttempt>,
+    /// An imported pack whose catalogues no game is checked against yet.
+    pub ready_pack: Option<ReadyPack>,
+    /// What the last change of the catalogues did to the results.
+    pub change: Option<ChangeTally>,
     /// The catalogues EmuWiz downloads itself.
     pub downloads: Downloads,
+}
+
+/// A pack that is imported and waits for the person to start using it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyPack {
+    pub pack_id: String,
+    /// The catalogues in it that are ticked.
+    pub catalogues: usize,
+    /// They are prepared: just imported. Otherwise the person may have left
+    /// it like this on purpose.
+    pub prepared: bool,
+    /// What using it changes in the list.
+    pub change: PackChange,
 }
 
 /// Work under way, with real numbers where the total is known.
@@ -158,9 +177,10 @@ pub struct GameCounts {
     pub waiting: usize,
     /// Old places a file has left.
     pub moved: usize,
-    /// Checked, and verified for the first time, since EmuWiz was opened.
+    /// Checked since EmuWiz was opened, and how many of those are verified,
+    /// also when they were before.
     pub checked_now: usize,
-    pub newly_verified: usize,
+    pub verified_now: usize,
 }
 
 impl GameCounts {
@@ -177,7 +197,7 @@ impl GameCounts {
             waiting: all.waiting_total() + all.unplaced,
             moved: all.file_moved,
             checked_now: 0,
-            newly_verified: 0,
+            verified_now: 0,
         }
     }
 }
@@ -188,6 +208,7 @@ impl GameCounts {
 pub struct LastCount {
     pub games: GameCounts,
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
+    pub change: Option<ChangeTally>,
 }
 
 impl LastCount {
@@ -195,6 +216,7 @@ impl LastCount {
         Self {
             games: GameCounts::from_collection(counts),
             systems_without_catalogue: systems_without_catalogue(counts),
+            change: counts.change,
         }
     }
 
@@ -283,6 +305,10 @@ pub enum Step {
         source: PathBuf,
         label: &'static str,
     },
+    /// Start using the ticked catalogues of an imported pack.
+    UseImported {
+        pack_id: String,
+    },
     CheckForUpdates,
     DownloadUpdates {
         count: usize,
@@ -318,6 +344,7 @@ impl Step {
         match self {
             Self::ReadAgain => "Read them again".into(),
             Self::ImportPack { label, .. } => (*label).into(),
+            Self::UseImported { .. } => "Use them now".into(),
             Self::CheckForUpdates => "Check for updates".into(),
             Self::DownloadUpdates { count } => {
                 format!("Download {}", counted(*count, "update", "updates"))
@@ -362,6 +389,7 @@ pub struct WorkflowStatus {
     pub catalogues_unreadable: bool,
     pub games_unreadable: bool,
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
+    pub change: Option<ChangeTally>,
     pub downloads: Downloads,
     /// What is needed first, then the offers.
     pub needs: Vec<Need>,
@@ -412,6 +440,7 @@ impl WorkflowStatus {
             catalogues_unreadable: facts.catalogues_unreadable,
             games_unreadable: facts.games_unreadable,
             systems_without_catalogue: facts.systems_without_catalogue,
+            change: facts.change,
             downloads: facts.downloads,
             needs,
         }
@@ -472,6 +501,40 @@ impl WorkflowStatus {
             }
         };
         [catalogues, games]
+    }
+
+    /// What the last change of the catalogues did to the results. How many
+    /// games lost theirs is always said, also when none did.
+    pub fn change_line(&self) -> Option<String> {
+        let change = self.change?;
+        let new = counted(change.newly_verified, "game", "games");
+        let done = self.work.is_none()
+            && self.hold.is_none()
+            && !self.games_updating
+            && change.to_recheck == 0;
+        if !done {
+            let still = match change.to_recheck {
+                0 => String::new(),
+                n => format!(", {} still to be checked again", number(n)),
+            };
+            return Some(format!(
+                "So far since the catalogues changed: {new} newly verified{still}."
+            ));
+        }
+        let lost = match change.lost {
+            0 => "none lost a verified result".to_string(),
+            n => format!("{} lost a verified result", number(n)),
+        };
+        let away = match change.not_reachable {
+            0 => String::new(),
+            n => format!(
+                " {} could not be checked again: the files can\u{2019}t be reached now.",
+                number(n)
+            ),
+        };
+        Some(format!(
+            "Since the catalogues changed: {new} newly verified, {lost}.{away}"
+        ))
     }
 
     /// The whole list in numbers, for Details.
@@ -548,6 +611,32 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             Step::ImportPack {
                 source: one.source.clone(),
                 label: one.button(),
+            },
+        );
+    }
+    if let Some(pack) = &facts.ready_pack {
+        let what = match (pack.change.added, pack.change.newer) {
+            (_, 0) => format!(
+                "{} not used yet.",
+                counted(
+                    pack.catalogues,
+                    "imported TOSEC catalogue is",
+                    "imported TOSEC catalogues are"
+                )
+            ),
+            (added, newer) => format!(
+                "An imported TOSEC pack is not used yet. If you use it, {} added and {} older ones.",
+                counted(added, "catalogue is", "catalogues are"),
+                counted(newer, "newer version replaces", "newer versions replace"),
+            ),
+        };
+        add(
+            pack.prepared,
+            format!(
+                "{what} Your games are then checked again, and some results can change. You can undo this."
+            ),
+            Step::UseImported {
+                pack_id: pack.pack_id.clone(),
             },
         );
     }
@@ -949,5 +1038,51 @@ mod tests {
             WorkflowStatus::new(facts).headline,
             "Working: Importing a catalogue pack: unpacking, 1,200 of 4,743."
         );
+    }
+
+    #[test]
+    fn what_a_change_did_always_says_how_many_lost_their_result() {
+        let mut facts = counted_facts();
+        facts.change = Some(ChangeTally {
+            newly_verified: 120,
+            ..Default::default()
+        });
+        let line = |facts: &StatusFacts| WorkflowStatus::new(facts.clone()).change_line().unwrap();
+        assert_eq!(
+            line(&facts),
+            "Since the catalogues changed: 120 games newly verified, none lost a verified result."
+        );
+        facts.change.as_mut().unwrap().lost = 3;
+        assert!(line(&facts).contains("3 lost a verified result"));
+        facts.change.as_mut().unwrap().to_recheck = 9;
+        let so_far = line(&facts);
+        assert!(so_far.starts_with("So far"), "{so_far}");
+        assert!(so_far.contains("9 still to be checked again"), "{so_far}");
+    }
+
+    #[test]
+    fn an_imported_pack_says_what_using_it_changes() {
+        let mut facts = counted_facts();
+        facts.ready_pack = Some(ReadyPack {
+            pack_id: "pack".into(),
+            catalogues: 2884,
+            prepared: true,
+            change: PackChange {
+                added: 2830,
+                newer: 54,
+                ..Default::default()
+            },
+        });
+        let status = WorkflowStatus::new(facts);
+        let said = &status.needs[0].sentence;
+        for part in [
+            "2,830 catalogues are added",
+            "54 newer versions replace older ones",
+            "some results can change",
+            "You can undo this",
+        ] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert_eq!(status.next_step().unwrap().label(), "Use them now");
     }
 }

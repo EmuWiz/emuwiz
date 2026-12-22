@@ -10413,6 +10413,7 @@ fn a_journalled_pack_update_can_still_be_undone_after_a_restart() {
             older_packs: Vec::new(),
             registry_copy: copy,
             created_unix_seconds: 42,
+            copied_first: false,
         },
     )
     .unwrap();
@@ -10639,6 +10640,7 @@ fn undo_stays_available_when_the_pack_list_cannot_be_saved() {
             older_packs: Vec::new(),
             registry_copy: copy,
             created_unix_seconds: 42,
+            copied_first: false,
         },
     )
     .unwrap();

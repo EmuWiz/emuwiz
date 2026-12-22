@@ -38,6 +38,13 @@ pub(crate) enum NoIntroHealthView {
     Unavailable,
 }
 
+/// One that is switched off and gone is an old entry, not a fault.
+fn wants_attention(row: &super::DatSourceRowView) -> bool {
+    row.health_stale
+        || row.health_state == DatHealthState::Invalid
+        || (row.enabled && row.health_state == DatHealthState::Unreadable)
+}
+
 pub(crate) fn build(view: &DatSourcesPageView) -> VerifyHealthView {
     let checked_count = view
         .rows
@@ -49,17 +56,7 @@ pub(crate) fn build(view: &DatSourcesPageView) -> VerifyHealthView {
         .iter()
         .filter(|row| matches!(row.health_state, DatHealthState::Valid))
         .count();
-    let attention_count = view
-        .rows
-        .iter()
-        .filter(|row| {
-            row.health_stale
-                || matches!(
-                    row.health_state,
-                    DatHealthState::Invalid | DatHealthState::Unreadable
-                )
-        })
-        .count()
+    let attention_count = view.rows.iter().filter(|row| wants_attention(row)).count()
         + view.load_problems.len()
         + view.unresolved.len();
     let coverage_loaded = view
@@ -169,7 +166,7 @@ pub(crate) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) {
             Some("Only current catalogue evidence is listed here."),
         );
         widgets::card(ui, |ui| {
-            for row in &view.rows {
+            for row in view.rows.iter().filter(|row| wants_attention(row)) {
                 if row.health_stale {
                     ui.label(format!(
                         "{} — catalogue changed; validate it again",
@@ -381,8 +378,8 @@ fn no_intro_lines(in_use: Option<&ProviderInUse>) -> (&'static str, Vec<String>)
         }
         None => lines.push("Catalogue date unknown.".into()),
     }
-    if have.dates.is_some() && have.without_date > 0 {
-        lines.push(format!("Date unknown for {} of them.", have.without_date));
+    if have.dates.is_some() && !have.undated.is_empty() {
+        lines.push(format!("Date unknown for {} of them.", have.undated.len()));
     }
     lines.push(how.into());
     ("IN USE", lines)
@@ -456,14 +453,14 @@ mod tests {
         };
         assert_eq!(words(Some(have.clone())).0, "NOT IN USE");
         have.in_use = 61;
-        have.without_date = 61;
+        have.undated = vec!["x".into(); 61];
         let (label, text) = words(Some(have.clone()));
         assert_eq!(label, "IN USE");
         assert!(text.starts_with("61 No-Intro catalogues check your games."));
         assert!(text.contains("Catalogue date unknown."), "{text}");
         assert!(text.contains("import it here"), "{text}");
         have.dates = Some(("2023-10-12".into(), "2025-03-01".into()));
-        have.without_date = 2;
+        have.undated.truncate(2);
         let (_, text) = words(Some(have));
         assert!(text.contains("from 2023-10-12 to 2025-03-01."), "{text}");
         assert!(text.contains("Date unknown for 2 of them."), "{text}");

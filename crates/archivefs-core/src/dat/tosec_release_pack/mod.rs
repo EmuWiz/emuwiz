@@ -2408,12 +2408,6 @@ pub struct SupersedeOutcome {
     pub backup: Option<PathBuf>,
 }
 
-/// A catalogue's identity across releases: its raw name without the
-/// `(TOSEC-vYYYY-MM-DD ...)` marker, which is exactly what changes in an update.
-fn catalogue_identity(display_name: &str) -> String {
-    strip_tosec_version_marker(display_name)
-}
-
 /// Replaces registrations owned by `old_pack_ids` with the matching ones owned
 /// by `new_pack_id`. Only entries owned by one of those packs are considered;
 /// a user-added source or one owned by another workflow is never touched.
@@ -2422,32 +2416,25 @@ pub fn supersede_pack_registrations(
     new_pack_id: &str,
     old_pack_ids: &BTreeSet<String>,
 ) -> SupersedeOutcome {
-    use std::collections::BTreeMap;
     let mut outcome = SupersedeOutcome::default();
     let Some(list) = sources.sources.as_mut() else {
         return outcome;
     };
-    let mut newer: BTreeMap<String, usize> = BTreeMap::new();
-    for (index, entry) in list.iter().enumerate() {
-        if entry
-            .ownership
-            .imported_tosec_release_pack()
-            .is_some_and(|(pack, _)| pack == new_pack_id)
-        {
-            newer.insert(catalogue_identity(&entry.display_name), index);
-        }
-    }
+    let newer = change::ByName::new(list.iter().enumerate().filter_map(|(index, entry)| {
+        let (pack, path) = entry.ownership.imported_tosec_release_pack()?;
+        (pack == new_pack_id).then_some((entry.display_name.as_str(), path.as_path(), index))
+    }));
     let mut carry = Vec::new();
     let mut remove = Vec::new();
     for (index, entry) in list.iter().enumerate() {
-        let Some((pack, _)) = entry.ownership.imported_tosec_release_pack() else {
+        let Some((pack, path)) = entry.ownership.imported_tosec_release_pack() else {
             continue;
         };
         if !old_pack_ids.contains(pack) {
             continue;
         }
-        match newer.get(&catalogue_identity(&entry.display_name)) {
-            Some(&target) => {
+        match newer.newer_version_of(&entry.display_name, path) {
+            Some(target) => {
                 carry.push((
                     target,
                     entry.enabled,
@@ -2519,6 +2506,37 @@ pub struct PackUpdateJournal {
     /// The catalogue list as it was before the update.
     pub registry_copy: PathBuf,
     pub created_unix_seconds: u64,
+    /// The copy is from before anything was changed, so what it holds of the
+    /// new pack comes back as well.
+    #[serde(default)]
+    pub copied_first: bool,
+}
+
+/// Keeps a copy of the catalogue list and the record to undo with, before a
+/// pack is used. Without them nothing may be changed.
+pub fn prepare_undo(
+    registry_path: &Path,
+    new_pack_id: &str,
+    older_packs: Vec<PersistedTosecPack>,
+    now_unix_seconds: u64,
+) -> Result<PathBuf, ArchiveFsError> {
+    let copy = PathBuf::from(format!(
+        "{}.before-pack-update-{now_unix_seconds}-first",
+        registry_path.display()
+    ));
+    if registry_path.exists() {
+        std::fs::copy(registry_path, &copy)
+            .map_err(|error| ArchiveFsError::io(copy.clone(), error))?;
+    } else {
+        crate::atomic_write_text(&copy, "")?;
+    }
+    write_pack_update_journal(&PackUpdateJournal {
+        new_pack_id: new_pack_id.to_string(),
+        older_packs,
+        registry_copy: copy,
+        created_unix_seconds: now_unix_seconds,
+        copied_first: true,
+    })
 }
 
 fn journal_path_for(registry_copy: &Path) -> PathBuf {
@@ -2603,7 +2621,7 @@ pub fn undo_pack_update(
         let from_older = entry
             .ownership
             .imported_tosec_release_pack()
-            .is_some_and(|(pack, _)| pack != journal.new_pack_id);
+            .is_some_and(|(pack, _)| journal.copied_first || pack != journal.new_pack_id);
         if from_older && !list.iter().any(|existing| existing.id == entry.id) {
             list.push(entry.clone());
             outcome.restored_entries += 1;
@@ -2627,6 +2645,7 @@ pub fn undo_pack_update(
 
 pub mod attempts;
 pub mod background;
+pub mod change;
 pub mod progress;
 pub mod suggest;
 pub mod unfinished;

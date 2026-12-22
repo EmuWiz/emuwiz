@@ -256,3 +256,114 @@ fn a_catalogue_removed_by_hand_can_be_put_back_after_a_restart_too() {
     let back = page.saved.get("gb").unwrap();
     assert_eq!((&back.path, back.enabled), (&entry.path, true));
 }
+
+/// Imports a pack of one catalogue, not ticked yet.
+fn page_with_pack(fixture: &Fixture) -> (DatSourcesPageState, String, TosecSelectionKey) {
+    let root = fixture.dir("ready-pack");
+    fixture.write(
+        "ready-pack/Amiga - Games - Floppy (TOSEC-v2021-01-09).dat",
+        super::TOSEC_AMIGA_FLOPPY,
+    );
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = &page.view().tosec_packs[0];
+    let (id, key) = (pack.pack_id.clone(), pack.groups[0].key.clone());
+    (page, id, key)
+}
+
+fn use_step(page: &DatSourcesPageState) -> Option<Step> {
+    let status = page.workflow_status(counted());
+    let need = status
+        .needs
+        .iter()
+        .find(|need| matches!(need.step, Step::UseImported { .. }))?;
+    assert!(!need.in_details());
+    Some(need.step.clone())
+}
+
+#[test]
+fn an_imported_pack_says_it_is_not_in_use_and_one_press_uses_it() {
+    let fixture = Fixture::new();
+    let (mut page, pack_id, key) = page_with_pack(&fixture);
+    assert_eq!(use_step(&page), None, "nothing is ticked");
+    page.apply(DatSourcesPageAction::SetTosecSelection {
+        pack_id: pack_id.clone(),
+        key,
+        enabled: true,
+    });
+    let step = use_step(&page).expect("offered");
+    assert!(page.view().rows.is_empty());
+
+    assert!(page.take_status_step(&step));
+    // Prepares them, then starts using them.
+    page.wait_tosec_job();
+    assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
+    assert_eq!(use_step(&page), None, "they are in use");
+    assert_eq!(use_step(&fixture.page()), None, "also after a restart");
+}
+
+#[test]
+fn ticks_changed_after_preparing_are_never_ignored() {
+    let fixture = Fixture::new();
+    let (mut page, pack_id, key) = page_with_pack(&fixture);
+    let tick = |page: &mut DatSourcesPageState, enabled| {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack_id.clone(),
+            key: key.clone(),
+            enabled,
+        });
+    };
+    tick(&mut page, true);
+    page.apply(DatSourcesPageAction::ApplyTosecSelection {
+        pack_id: pack_id.clone(),
+    });
+    page.wait_tosec_job();
+    let step = use_step(&page).expect("prepared");
+    tick(&mut page, false);
+    assert_eq!(use_step(&page), None, "nothing is ticked any more");
+    assert!(page.take_status_step(&step));
+    assert!(page.tosec_job.is_none());
+    assert!(page.view().rows.is_empty(), "the old choice was not used");
+}
+
+fn import_amiga(fixture: &Fixture, page: &mut DatSourcesPageState, by_itself: bool) {
+    page.adds_by_itself = by_itself;
+    let root = fixture.dir("only-adds");
+    fixture.write(
+        "only-adds/Commodore Amiga - Games - [ADF] (TOSEC-v2021-01-09_CM).dat",
+        super::TOSEC_AMIGA_FLOPPY,
+    );
+    let inventory = archivefs_core::dat::tosec_release_pack::inventory_release_pack(&root).unwrap();
+    let registered = page
+        .register_inventory(inventory, &Default::default())
+        .expect("a new pack");
+    let owned = ["Commodore Amiga".to_string()].into();
+    page.finish_pack_import(registered, owned, &Default::default(), true);
+    page.wait_tosec_job();
+}
+
+#[test]
+fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
+    let fixture = Fixture::new();
+    // Switched off: it waits for the button.
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, false);
+    assert!(page.view().rows.is_empty());
+    assert!(use_step(&page).is_some(), "{:?}", page.tosec_action_error);
+
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, true);
+    assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
+    assert!(
+        page.status_said()
+            .unwrap()
+            .starts_with("1 new catalogue is")
+    );
+    assert!(page.pack_just_used());
+    page.apply(DatSourcesPageAction::UndoTosecPackUpdate);
+    assert!(page.view().rows.is_empty(), "as before");
+    assert!(!page.pack_just_used());
+    assert_eq!(use_step(&page), None, "not brought up again");
+}

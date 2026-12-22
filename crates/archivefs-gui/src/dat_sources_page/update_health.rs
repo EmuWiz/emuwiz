@@ -54,6 +54,27 @@ fn supports_check(row: &ManagedDatSourceRowView) -> bool {
         }
 }
 
+/// What No-Intro wrote as version in each catalogue of the imported packs, by
+/// the path of EmuWiz's own copy.
+pub(super) fn no_intro_versions(
+    status: &archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport,
+    root: &Path,
+) -> std::collections::HashMap<PathBuf, String> {
+    let mut versions = std::collections::HashMap::new();
+    for snapshot in &status.snapshots {
+        let dats = root
+            .join("snapshots")
+            .join(&snapshot.snapshot_sha256)
+            .join("dats");
+        for (index, member) in snapshot.members.iter().enumerate() {
+            if let Some(version) = &member.upstream_version {
+                versions.insert(dats.join(format!("{index}.dat")), version.clone());
+            }
+        }
+    }
+    versions
+}
+
 fn cached_no_intro_metadata(
     status: &archivefs_core::identity_source::no_intro::ManagedNoIntroStatusReport,
     root: &Path,
