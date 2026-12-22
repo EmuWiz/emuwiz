@@ -106,6 +106,126 @@ fn a_check_that_saved_no_answer_says_why() {
     }
 }
 
+/// A catalogue in the person's list: its file name, the system its header
+/// names, the system saved for it, and whether it is switched on.
+type Listed = (&'static str, &'static str, Option<&'static str>, bool);
+
+/// Presses "Check this game now" with these catalogues installed, and returns
+/// the page's text once that check has ended.
+fn checked_with(platform: &str, lists: &[Listed]) -> String {
+    use crate::dat_catalogue_picker::CatalogueInventorySnapshot;
+    use crate::gui_v2::game_dat_check::Inputs;
+    use archivefs_core::dat::sources::{
+        DatSourceEntry, DatSourceKind, DatSourceRegistry, validation::validate_dat_source,
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let mut registry = DatSourceRegistry::new();
+    for (file, header, system, enabled) in lists {
+        let path = folder.path().join(file);
+        let tosec = if header.contains(" - Games - [") {
+            "<category>TOSEC</category><homepage>TOSEC</homepage>"
+        } else {
+            ""
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "<?xml version=\"1.0\"?><datafile><header><name>{header}</name>\
+                 <description>{header}</description>{tosec}\
+                 <version>1</version></header>\
+                 <game name=\"Other\"><description>Other</description>\
+                 <rom name=\"Other.bin\" size=\"1\" crc=\"00000000\" sha1=\"{}\"/>\
+                 </game></datafile>",
+                "0".repeat(40)
+            ),
+        )
+        .unwrap();
+        let mut entry = DatSourceEntry::new(
+            registry.suggest_id(&path),
+            file.to_string(),
+            path,
+            DatSourceKind::File,
+        );
+        entry.platform = system.map(str::to_string);
+        entry.health = validate_dat_source(&entry, Default::default())
+            .0
+            .to_health(&entry.path, entry.kind);
+        entry.enabled = *enabled;
+        registry.add(entry).unwrap();
+    }
+    let inputs = Inputs {
+        database: folder.path().join("library.sqlite3"),
+        inventory: CatalogueInventorySnapshot {
+            local_registry: registry,
+            managed_sources: Default::default(),
+            managed_root: folder.path().join("managed"),
+        },
+        trusted: archivefs_core::safe_read::TrustedRoots::none(),
+    };
+    let (context, mut app) = page(platform, false);
+    let before = shown(&context, &mut app);
+    assert!(before.contains(CHECK_NOW), "{before}");
+    let target = Target::of(&app.library.games[0]);
+    assert!(
+        app.game_dat_check
+            .check_by_itself(target, move || Ok(inputs))
+    );
+    let start = std::time::Instant::now();
+    while app.game_dat_check.busy() {
+        assert!(start.elapsed().as_secs() < 30);
+        app.game_dat_check.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.poll_get_catalogue(&context);
+    shown(&context, &mut app)
+}
+
+const GAME_BOY: Listed = ("my-list.dat", "My list", Some("Game Boy"), true);
+const C64: Listed = (
+    "c64.dat",
+    "Commodore C64 - Games - [TAP]",
+    Some("Commodore 64"),
+    true,
+);
+const NO_SYSTEM: Listed = ("unknown.dat", "Some list", None, true);
+
+/// Lists of other systems, or of none, never leave the page without a way to
+/// get this system's own.
+#[test]
+fn a_check_that_finds_no_catalogue_for_the_system_offers_to_get_one() {
+    for (platform, offer) in [
+        (DOWNLOADED, get_label(DOWNLOADED)),
+        ("SNES", import_label("SNES")),
+    ] {
+        for lists in [
+            &[GAME_BOY][..],
+            &[C64],
+            &[NO_SYSTEM],
+            &[GAME_BOY, C64, NO_SYSTEM],
+        ] {
+            let strings = checked_with(platform, lists);
+            assert!(strings.contains(NOT_COVERED), "{lists:?}: {strings}");
+            assert!(strings.contains(&offer), "{lists:?}: {strings}");
+            assert!(strings.contains(CHECK_NOW), "{lists:?}: {strings}");
+        }
+    }
+}
+
+/// The person switched this system's list off: getting it again would change
+/// nothing, so the page says so and opens the list instead.
+#[test]
+fn a_check_whose_only_catalogue_is_switched_off_says_so() {
+    let header = "Sharp X68000 - Games - [DIM]";
+    for system in [Some(DOWNLOADED), None] {
+        let own = ("own.dat", header, system, false);
+        let strings = checked_with(DOWNLOADED, &[C64, own]);
+        assert!(strings.contains(&switched_off_note("own.dat")), "{strings}");
+        assert!(strings.contains(OPEN_CATALOGUES), "{strings}");
+        assert!(strings.contains(CHECK_NOW), "{strings}");
+        assert!(!strings.contains(&get_label(DOWNLOADED)), "{strings}");
+    }
+}
+
 /// The catalogue arrives while another game is being checked.
 #[test]
 fn a_check_that_has_to_wait_for_another_says_so() {

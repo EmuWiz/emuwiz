@@ -23,6 +23,15 @@ pub(in crate::gui_v2) struct State {
     entering: Option<i64>,
     /// What the last step for this game said when it could not finish.
     note: Option<(i64, String)>,
+    /// The game whose check found no ready catalogue for its system. Before
+    /// that a list of any other system can make this one look prepared.
+    uncovered: Option<Uncovered>,
+}
+
+struct Uncovered {
+    game: i64,
+    /// The system's own catalogue is there, but switched off.
+    switched_off: bool,
 }
 
 pub(in crate::gui_v2) fn get_label(platform: &str) -> String {
@@ -34,6 +43,16 @@ pub(in crate::gui_v2) fn import_label(platform: &str) -> String {
 }
 
 pub(in crate::gui_v2) const CHECK_NOW: &str = "Check this game now";
+
+const OPEN_CATALOGUES: &str = "Open DAT Catalogues";
+
+const NOT_COVERED: &str = "No catalogue that is ready covers this system, so nothing was checked.";
+
+fn switched_off_note(name: &str) -> String {
+    format!(
+        "“{name}” covers this system but is switched off, so nothing was checked. Switch it on in DAT Catalogues to use it."
+    )
+}
 
 const OTHER_CHECK_RUNS: &str =
     "Another game is being checked, so this one was not. Try again when that check has finished.";
@@ -116,6 +135,10 @@ impl App {
         let Some(platform) = archivefs_core::canonical_platform_for_alias(&game.platform) else {
             return;
         };
+        let uncovered = match &self.review.get_catalogue.uncovered {
+            Some(found) if found.game == id => Some(found.switched_off),
+            _ => None,
+        };
         ui.add_space(8.0);
         if self.review.get_catalogue.works_for(id) {
             ui.horizontal(|ui| {
@@ -158,7 +181,11 @@ impl App {
             )
             .clicked()
         };
-        if !missing {
+        if uncovered == Some(true) {
+            if bright(ui, OPEN_CATALOGUES.into()) {
+                self.open_identification_data(id, &game.platform);
+            }
+        } else if !missing && uncovered.is_none() {
             if bright(ui, CHECK_NOW.into()) {
                 self.start_check_here(game);
             }
@@ -187,6 +214,10 @@ impl App {
                 ui.hyperlink_to("Open the provider's download page", link);
             }
         }
+        // A catalogue may have been added or switched on since.
+        if uncovered.is_some() && ui.add_enabled(free, egui::Button::new(CHECK_NOW)).clicked() {
+            self.start_check_here(game);
+        }
     }
 
     pub(in crate::gui_v2) fn start_get_catalogue(
@@ -199,6 +230,7 @@ impl App {
             fetching: Some((id, receiver)),
             entering: None,
             note: None,
+            uncovered: self.review.get_catalogue.uncovered.take(),
         };
         super::super::backend::spawn_worker(move || {
             let _ = sender.send(run());
@@ -207,6 +239,7 @@ impl App {
 
     fn start_check_here(&mut self, game: &Game) {
         self.review.get_catalogue.note = None;
+        self.review.get_catalogue.uncovered = None;
         let started = self
             .game_dat_check
             .check_by_itself(Target::of(game), game_dat_check::load_inputs);
@@ -259,11 +292,18 @@ impl App {
             }
             return;
         };
+        let switched_off = self.game_dat_check.switched_off.as_deref();
+        if matches!(self.game_dat_check.stage, Stage::Choose) {
+            self.review.get_catalogue.uncovered = Some(Uncovered {
+                game: id,
+                switched_off: switched_off.is_some(),
+            });
+        }
         let said = match &self.game_dat_check.stage {
             Stage::Failed(error) => Some((id, error.clone())),
             Stage::Choose => Some((
                 id,
-                "No catalogue that is ready covers this system, so nothing was checked.".into(),
+                switched_off.map_or_else(|| NOT_COVERED.into(), switched_off_note),
             )),
             Stage::Finished(finished) => unsaved_answer(finished).map(|answer| (id, answer)),
             _ => None,

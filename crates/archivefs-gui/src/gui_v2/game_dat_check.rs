@@ -105,6 +105,8 @@ pub(super) struct State {
     /// Ready local catalogues whose header names this system among others.
     /// They are offered only for explicit confirmation, never preselected.
     pub suggested: Vec<InstalledCatalogueSummary>,
+    /// A catalogue of this system that is switched off, by name.
+    pub switched_off: Option<String>,
     /// The last "use for this system" save, as the existing setup reported it.
     pub assignment: Option<Result<String, String>>,
     /// `(local source id, system, catalogue name)` for the check now running:
@@ -201,6 +203,31 @@ pub(super) fn suggested_catalogues(
         })
         .cloned()
         .collect()
+}
+
+/// The first catalogue saved for this system, or whose header names it, that
+/// is switched off. Getting that list again would change nothing.
+fn switched_off_catalogue(
+    rows: &[InstalledCatalogueSummary],
+    matches: &[HeaderMatch],
+    platform: &str,
+) -> Option<String> {
+    let platform = archivefs_core::canonical_platform_for_alias(platform)?;
+    let is_this =
+        |system: &str| archivefs_core::canonical_platform_for_alias(system) == Some(platform);
+    rows.iter()
+        .find(|row| {
+            !row.enabled
+                && match row.platform.confirmed() {
+                    Some(system) => is_this(system),
+                    None => local_source_id(row).is_some_and(|id| {
+                        matches
+                            .iter()
+                            .any(|(source, system)| source == id && is_this(system))
+                    }),
+                }
+        })
+        .map(|row| row.display_name.clone())
 }
 
 /// The existing post-verification rule (Check My Games): only a local
@@ -537,6 +564,7 @@ impl State {
                                 .as_ref()
                                 .map(|t| t.platform.clone())
                                 .unwrap_or_default();
+                            self.switched_off = switched_off_catalogue(&rows, &matches, &platform);
                             self.suggested = suggested_catalogues(&rows, &matches, &platform);
                             self.catalogues = ready_catalogues(rows, &platform);
                             // Preselect only one unambiguous eligible choice.
