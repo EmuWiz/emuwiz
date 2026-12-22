@@ -92,8 +92,29 @@ pub fn manifest_path(configuration: &Path) -> PathBuf {
     configuration.with_extension("whdload.json")
 }
 
+/// How every refusal of this module begins.
+pub(super) const REFUSED: &str = "This WHDLoad game cannot be started: ";
+
+/// The other way to play the game.
+const OR_AMIBERRY: &str = "Or choose Amiberry for this game.";
+
+/// A file was exchanged between the check and the start.
+const CHANGED: &str = "something the game starts with changed while EmuWiz was getting it ready. \
+     Press Play again.";
+
 fn fail(message: impl Into<String>) -> String {
-    format!("This WHDLoad game cannot be started: {}", message.into())
+    let message = message.into();
+    // A refusal passed on from a deeper check already begins this way.
+    let message = message.strip_prefix(REFUSED).unwrap_or(&message);
+    format!("{REFUSED}{message}")
+}
+
+/// Something about the start-up set the player made is not right.
+fn set_wrong(what: impl std::fmt::Display) -> String {
+    fail(format!(
+        "the WHDLoad start-up set you made for FS-UAE is not right: {what}. Correct the set and \
+         its list, then press Play again."
+    ))
 }
 
 const HELPERS_MISSING: &str = "This WHDLoad game cannot be started: FS-UAE does not have ";
@@ -187,7 +208,10 @@ fn read_open(path: &Path, limit: u64) -> Result<(File, Vec<u8>, Evidence), Strin
     let mut file = workspace_fs::absolute(path, false).map_err(io)?;
     let before = file.metadata().map_err(io)?;
     if !before.is_file() || before.len() > limit {
-        return Err(fail("unsafe or oversized input"));
+        return Err(fail(format!(
+            "{} is not an ordinary file, or it is too large.",
+            path.display()
+        )));
     }
     let mut bytes = Vec::new();
     (&mut file)
@@ -199,7 +223,7 @@ fn read_open(path: &Path, limit: u64) -> Result<(File, Vec<u8>, Evidence), Strin
         || CapturedFileIdentity::capture(&before) != CapturedFileIdentity::capture(&after)
         || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
     {
-        return Err(fail("input changed while reading"));
+        return Err(fail(CHANGED));
     }
     let evidence = Evidence {
         path: path.into(),
@@ -222,7 +246,10 @@ fn declared_evidence(path: &Path, sha256: &str, limit: u64) -> Result<Evidence, 
     let file = workspace_fs::absolute(path, false).map_err(io)?;
     let metadata = file.metadata().map_err(io)?;
     if !metadata.is_file() || metadata.len() > limit {
-        return Err(fail("unsafe or oversized input"));
+        return Err(fail(format!(
+            "{} is not an ordinary file, or it is too large.",
+            path.display()
+        )));
     }
     Ok(Evidence {
         path: path.into(),
@@ -236,7 +263,11 @@ fn declared_evidence(path: &Path, sha256: &str, limit: u64) -> Result<Evidence, 
 fn revalidate(expected: &Evidence, limit: u64) -> Result<Vec<u8>, String> {
     let (bytes, current) = read(&expected.path, limit)?;
     if &current != expected {
-        return Err(fail(format!("stale input: {}", expected.path.display())));
+        return Err(fail(format!(
+            "{} is not the file the start-up set was made for, or it has just changed. Check the \
+             file, then press Play again.",
+            expected.path.display()
+        )));
     }
     Ok(bytes)
 }
@@ -263,7 +294,9 @@ fn path_spellings<'a>(paths: impl Iterator<Item = &'a str>) -> Result<(), String
 
 fn template_files(manifest: &BootManifest) -> Result<BTreeSet<String>, String> {
     if manifest.files.is_empty() || manifest.files.len() > MAX_TEMPLATE_FILES {
-        return Err(fail("template file limit"));
+        return Err(set_wrong(format!(
+            "it may hold 1 to {MAX_TEMPLATE_FILES} files"
+        )));
     }
     let mut names = BTreeSet::new();
     for file in &manifest.files {
@@ -281,7 +314,10 @@ fn template_files(manifest: &BootManifest) -> Result<BTreeSet<String>, String> {
                 .any(|p| file.path.starts_with(p)))
             || !names.insert(file.path.to_ascii_lowercase())
         {
-            return Err(fail("unsafe, duplicate or unsupported template file"));
+            return Err(set_wrong(format!(
+                "{} is not a file it may list, or is listed twice",
+                file.path
+            )));
         }
     }
     for required in [
@@ -291,7 +327,7 @@ fn template_files(manifest: &BootManifest) -> Result<BTreeSet<String>, String> {
         "Boot/C/uae-configuration",
     ] {
         if !manifest.files.iter().any(|f| f.path == required) {
-            return Err(fail(format!("missing dependency {required}")));
+            return Err(set_wrong(format!("{required} is missing")));
         }
     }
     path_spellings(manifest.files.iter().map(|f| f.path.as_str()))?;
@@ -332,7 +368,9 @@ fn enumerate(
             return Err(fail("unsupported template entry"));
         }
         if output.len() > MAX_TEMPLATE_FILES {
-            return Err(fail("template file limit"));
+            return Err(set_wrong(format!(
+                "it may hold 1 to {MAX_TEMPLATE_FILES} files"
+            )));
         }
     }
     Ok(())
@@ -345,7 +383,7 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
     use super::planning::CanonicalIdentityStatus;
     use crate::patch_manager::AmigaEmulatorKind;
     let CanonicalIdentityStatus::Resolved(identity) = &request.identity else {
-        return Err(fail("verified identity required"));
+        return Err(fail(super::amiga_whdload_command::NOT_IDENTIFIED));
     };
     if identity.platform_id != "Amiga"
         || !hash_valid(&identity.game_key)
@@ -359,12 +397,15 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
         || request.profile.candidate_count != 1
         || !request.profile.eligible
     {
-        return Err(fail("ambiguous or mismatched profile/identity"));
+        return Err(fail(
+            "EmuWiz could not match this game to one FS-UAE setup. Open the game again, then press \
+             Play.",
+        ));
     }
     let target = request
         .target
         .as_ref()
-        .ok_or_else(|| fail("missing package"))?;
+        .ok_or_else(|| fail(super::amiga_whdload_command::NO_PACKAGE))?;
     if target.format != WhdloadPackageFormat::Lha
         || !target
             .package_path
@@ -372,18 +413,21 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.eq_ignore_ascii_case("lha") || s.eq_ignore_ascii_case("lzh"))
     {
-        return Err(fail("only verified LHA/LZH packages are supported"));
+        return Err(fail(
+            "EmuWiz starts FS-UAE with packed WHDLoad games (.lha or .lzh) only. Use the packed \
+             version of this game.",
+        ));
     }
     let configuration = request
         .profile
         .configuration
         .as_ref()
-        .ok_or_else(|| fail("missing profile"))?;
-    let executable = request
-        .profile
-        .executable
-        .as_ref()
-        .ok_or_else(|| fail("missing FS-UAE executable"))?;
+        .ok_or_else(|| fail(super::amiga_whdload_command::NO_FSUAE_SETTINGS))?;
+    let executable = request.profile.executable.as_ref().ok_or_else(|| {
+        fail(super::amiga_whdload_command::no_program(
+            AmigaEmulatorKind::FsUae,
+        ))
+    })?;
     let set_file = manifest_path(configuration);
     if std::fs::symlink_metadata(&set_file)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -395,34 +439,63 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
             set_file.display()
         ));
     }
-    let (bytes, manifest_file) = read(&set_file, MAX_MANIFEST).map_err(|e| {
+    let shown = set_file.display();
+    let (bytes, manifest_file) = read(&set_file, MAX_MANIFEST).map_err(|error| {
+        let why = error.strip_prefix(REFUSED).unwrap_or(&error);
         fail(format!(
-            "supply explicit authorized template manifest {}: {e}",
-            manifest_path(configuration).display()
+            "the WHDLoad start-up file {shown} cannot be read ({why}). Check the file, then press \
+             Play again."
         ))
     })?;
-    let manifest: BootManifest = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
+    let manifest: BootManifest = serde_json::from_slice(&bytes).map_err(|error| {
+        fail(format!(
+            "the WHDLoad start-up file {shown} has a mistake in it ({error}). Correct it, then \
+             press Play again."
+        ))
+    })?;
+    if manifest.game_key != identity.game_key {
+        return Err(fail(format!(
+            "the WHDLoad start-up file {shown} was made for another game, and it covers one game \
+             at a time. Change it for this game. {OR_AMIBERRY}"
+        )));
+    }
+    if !manifest.authorized_game
+        || !manifest.authorized_template
+        || !manifest.authorized_firmware
+        || manifest.provenance.trim().is_empty()
+        || manifest.provenance.len() > 2048
+    {
+        return Err(set_wrong(
+            "it does not say that you may use the game and the Amiga system files, and where they \
+             come from",
+        ));
+    }
+    if !manifest.disposable_saves {
+        return Err(set_wrong(
+            "it does not say that you know saves made in the game are not kept \
+             (\"disposable_saves\")",
+        ));
+    }
     if manifest.schema != 1
         || manifest.machine != "A1200"
         || manifest.chip_memory_kib != 2048
         || manifest.fast_memory_kib != 8192
-        || !manifest.authorized_game
-        || !manifest.authorized_template
-        || !manifest.authorized_firmware
-        || !manifest.disposable_saves
-        || manifest.provenance.trim().is_empty()
-        || manifest.provenance.len() > 2048
-        || manifest.game_key != identity.game_key
-        || !hash_valid(&manifest.package_sha256)
+        || manifest.whdload_version != 18
+    {
+        return Err(set_wrong(
+            "EmuWiz can only use an Amiga 1200 with 2048 KiB chip memory and 8192 KiB fast \
+             memory, and WHDLoad 18",
+        ));
+    }
+    if !hash_valid(&manifest.package_sha256)
         || !safe_relative(&manifest.slave_member)
         || !manifest
             .slave_member
             .to_ascii_lowercase()
             .ends_with(".slave")
-        || manifest.whdload_version != 18
     {
-        return Err(fail(
-            "authorization, game binding, WHDLoad version 18 or disposable-save acknowledgement missing/unsupported",
+        return Err(set_wrong(
+            "the game's checksum or the name of its start-up file (.slave) is not valid",
         ));
     }
     if let Some(missing) = missing_helpers(&manifest) {
@@ -443,7 +516,9 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
         .map(|f| f.path.clone())
         .collect::<BTreeSet<_>>();
     if actual != declared {
-        return Err(fail("template has missing or unlisted files"));
+        return Err(set_wrong(
+            "its folder has files missing, or files the list does not name",
+        ));
     }
     let mut total = 0u64;
     let mut dependencies = Vec::new();
@@ -455,10 +530,15 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
         )?;
         total += evidence.length;
         if total > MAX_TOTAL || evidence.length == 0 {
-            return Err(fail("template dependency hash/size mismatch"));
+            return Err(set_wrong(format!(
+                "{} is empty, or the set is too large",
+                spec.path
+            )));
         }
         if spec.path == "Firmware/boot.rom" && evidence.length != 512 * 1024 {
-            return Err(fail("A1200 boot ROM must be 512 KiB"));
+            return Err(set_wrong(
+                "Firmware/boot.rom must be the Amiga 1200 Kickstart, 512 KiB in size",
+            ));
         }
         dependencies.push(evidence);
     }
@@ -515,7 +595,8 @@ impl PreparedBoot {
             || bytes.get(..4) != Some(b"\x7fELF")
         {
             return Err(fail(
-                "FS-UAE executable changed or is not a native ELF binary",
+                "the FS-UAE program was exchanged, or is not an ordinary Linux program. Check your \
+                 FS-UAE installation, then press Play again.",
             ));
         }
         let command = self.command;
@@ -555,7 +636,7 @@ pub(crate) fn prepare_boot_with_trainer(
                     Ok(expected.option_file.clone())
                 })?;
             if actual.as_ref() != Some(expected) {
-                return Err(fail("saved trainer options changed; review launch again"));
+                return Err(fail(CHANGED));
             }
         } else if super::amiga_whdload_trainer_launch::resolve_boot_trainers(
             request,
@@ -566,14 +647,17 @@ pub(crate) fn prepare_boot_with_trainer(
         )?
         .is_some()
         {
-            return Err(fail("saved trainer choices enabled; review launch again"));
+            return Err(fail(
+                "trainer choices were saved for this game a moment ago. Press Play again to use \
+                 them.",
+            ));
         }
         Ok(())
     };
     verify_options()?;
     let fresh = inspect_boot(request)?;
     if &fresh != approval {
-        return Err(fail("boot approval is stale; review readiness again"));
+        return Err(fail(CHANGED));
     }
     let workspace = tempfile::Builder::new()
         .prefix("emuwiz-whdload-")
@@ -581,9 +665,13 @@ pub(crate) fn prepare_boot_with_trainer(
         .map_err(io)?;
     let root = workspace_fs::absolute(workspace.path(), true).map_err(io)?;
     let capacity = crate::diagnostics::environment::filesystem_stat(workspace.path())
-        .ok_or_else(|| fail("cannot determine disposable staging capacity"))?;
+        .ok_or_else(|| fail("EmuWiz cannot tell how much room the temporary folder has."))?;
     if capacity.available_bytes < MAX_TOTAL * 4 {
-        return Err(fail("insufficient disposable staging capacity"));
+        return Err(fail(format!(
+            "the temporary folder {} needs {} MiB of free room. Free some, then press Play again.",
+            std::env::temp_dir().display(),
+            MAX_TOTAL * 4 / (1024 * 1024)
+        )));
     }
     let package_bytes = revalidate(&approval.package, MAX_TOTAL)?;
     write_new(&root, "package.lha", &package_bytes)?;
@@ -597,16 +685,14 @@ pub(crate) fn prepare_boot_with_trainer(
         .contains(&spec.path.as_str())
             && bytes.get(..4) != Some(&[0, 0, 3, 0xf3])
         {
-            return Err(fail("required guest tool is not an Amiga HUNK executable"));
+            return Err(set_wrong(format!("{} is not an Amiga program", spec.path)));
         }
         if spec.path == "Boot/C/WHDLoad"
             && !bytes
                 .windows(b"$VER: WHDLoad 18.".len())
                 .any(|w| w == b"$VER: WHDLoad 18.")
         {
-            return Err(fail(
-                "supplied WHDLoad does not declare supported version 18",
-            ));
+            return Err(set_wrong("Boot/C/WHDLoad is not WHDLoad version 18"));
         }
         write_new(&root, &spec.path, &bytes)?;
     }
@@ -684,7 +770,10 @@ pub(crate) fn prepare_boot_with_trainer(
         write_new(&root, &format!("Game/{path}"), &bytes)
     })?;
     let [(path, slave, slave_hash)] = slaves.as_slice() else {
-        return Err(fail("exactly one valid slave is required"));
+        return Err(fail(
+            "the package must hold exactly one start-up file (.slave), and this one does not. Try \
+             another copy of the game.",
+        ));
     };
     if path != &approval.manifest.slave_member
         || request.slave.as_ref().is_none_or(|s| {
@@ -693,7 +782,10 @@ pub(crate) fn prepare_boot_with_trainer(
                 || Path::new(path).file_name().and_then(|n| n.to_str()) != Some(s.name.as_str())
         })
     {
-        return Err(fail("selected slave evidence changed"));
+        return Err(fail(
+            "the game's start-up file (.slave) is not the one EmuWiz identified. Identify the game \
+             again, then press Play.",
+        ));
     }
     if slave.runtime_version > approval.manifest.whdload_version
         || slave.base_mem_size > 2 * 1024 * 1024
@@ -701,11 +793,15 @@ pub(crate) fn prepare_boot_with_trainer(
             .exp_mem
             .is_some_and(|n| n & 0x8000_0000 != 0 || n > 8 * 1024 * 1024)
     {
-        return Err(fail("unsupported slave memory/runtime requirements"));
+        return Err(fail(format!(
+            "the game needs more memory or a newer WHDLoad than this start provides. {OR_AMIBERRY}"
+        )));
     }
     if let Some(kick) = &slave.kick_name {
         if !safe_relative(kick) || kick.contains('/') {
-            return Err(fail("unsupported Kickstart name"));
+            return Err(fail(format!(
+                "the game asks for a Kickstart file whose name EmuWiz cannot use. {OR_AMIBERRY}"
+            )));
         }
         let spec = format!("Boot/Devs/Kickstarts/{kick}");
         let rom = approval
@@ -713,7 +809,7 @@ pub(crate) fn prepare_boot_with_trainer(
             .files
             .iter()
             .position(|f| f.path == spec)
-            .ok_or_else(|| fail("missing slave Kickstart"))?;
+            .ok_or_else(|| set_wrong(format!("the game needs {spec}, and it is missing")))?;
         if slave
             .kick_size
             .is_none_or(|n| n as u64 != approval.dependencies[rom].length)
@@ -723,13 +819,17 @@ pub(crate) fn prepare_boot_with_trainer(
                 .iter()
                 .any(|f| f.path == format!("{spec}.RTB"))
         {
-            return Err(fail("missing/wrong slave Kickstart or RTB"));
+            return Err(set_wrong(format!(
+                "{spec} has the wrong size, or {spec}.RTB is missing"
+            )));
         }
         let rom_bytes = revalidate(&approval.dependencies[rom], MAX_FILE)?;
         let mut crc = crate::dat::archive::lha_header::Crc16::default();
         crc.update(&rom_bytes);
         if slave.kick_crc != Some(crc.finish()) {
-            return Err(fail("slave Kickstart CRC mismatch"));
+            return Err(set_wrong(format!(
+                "{spec} is not the Kickstart version the game needs"
+            )));
         }
     }
     let parent = Path::new(path)
@@ -785,7 +885,7 @@ pub(crate) fn prepare_boot_with_trainer(
     }
     // Final source revalidation occurs after potentially slow decoding.
     if inspect_boot(request)? != *approval {
-        return Err(fail("inputs changed during preparation"));
+        return Err(fail(CHANGED));
     }
     verify_options()?;
     let mut arguments = vec![workspace.path().join("session.fs-uae").into_os_string()];
