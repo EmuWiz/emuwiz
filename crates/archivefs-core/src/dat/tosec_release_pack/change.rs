@@ -14,7 +14,8 @@ pub struct PackChange {
     /// Newer versions of catalogues in the list; those go.
     pub newer: usize,
     /// Of the added ones: for a system that has a catalogue already, or whose
-    /// system is not certain. A second catalogue can change a result.
+    /// system is not certain. A second catalogue can change a result. One that
+    /// is switched off counts too: the person decided about that system.
     pub beside_others: usize,
     /// The list holds catalogues of an imported pack.
     pub pack_in_list: bool,
@@ -108,9 +109,7 @@ pub fn pack_change<'a>(
                 have[index] = true;
             }
         }
-        if entry.enabled
-            && let Some(system) = &entry.platform
-        {
+        if let Some(system) = &entry.platform {
             let system = crate::canonical_platform_for_alias(system).unwrap_or(system);
             systems.push(system);
             systems.extend(crate::platform::equivalent_platform_ids(system));
@@ -170,6 +169,37 @@ mod tests {
             None,
             "another part of TOSEC"
         );
+    }
+
+    #[test]
+    fn a_catalogue_switched_off_still_covers_its_system() {
+        use super::super::{TosecFriendlyCategory, TosecMediaType};
+        use crate::dat::sources::DatSourceKind;
+        let dat = TosecPackDat {
+            relative_path: "Commodore Amiga.dat".into(),
+            raw_catalogue_name: "Commodore Amiga - Games - [ADF] (TOSEC-v2025-03-13_CM)".into(),
+            system: "Commodore Amiga".into(),
+            category: TosecFriendlyCategory::EverythingElse,
+            media: TosecMediaType::Other,
+            raw_category_label: String::new(),
+            classification_confident: true,
+            content_sha256: None,
+        };
+        let PlatformForTosecSystem::Platform(system) = platform_for_tosec_system(&dat.system)
+        else {
+            panic!("a certain system");
+        };
+        let change = |list: &[DatSourceEntry]| pack_change("pack", [&dat].into_iter(), list);
+        assert!(change(&[]).only_adds());
+        let mut off = DatSourceEntry::new(
+            "own".into(),
+            "Own".into(),
+            "/own.dat".into(),
+            DatSourceKind::File,
+        );
+        off.platform = Some(system.into());
+        off.enabled = false;
+        assert!(!change(&[off]).only_adds());
     }
 
     #[test]

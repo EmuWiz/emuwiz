@@ -20,6 +20,10 @@ pub(crate) struct Identification {
     pub(crate) games: Option<GameCounts>,
     /// `games` is the last known count; a newer one is on its way.
     pub(crate) updating: bool,
+    /// The newer count waits until the running game has ended.
+    pub(crate) waits_for_game: bool,
+    /// `games` was counted before EmuWiz was started this time.
+    pub(crate) last_known: bool,
     pub(crate) systems_without_catalogue: Vec<SystemWithoutCatalogue>,
     pub(crate) unreadable: bool,
     pub(crate) change: Option<ChangeTally>,

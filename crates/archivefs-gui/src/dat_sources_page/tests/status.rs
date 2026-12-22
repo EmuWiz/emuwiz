@@ -241,6 +241,8 @@ fn a_catalogue_removed_by_hand_can_be_put_back_after_a_restart_too() {
     assert!(page.save_registry(next, &[]));
     assert_eq!(page.removals().len(), 1);
     page.apply(DatSourcesPageAction::PutBackCatalogues);
+    assert!(page.is_busy(), "the file is looked at on a worker");
+    settle(&mut page);
     assert!(page.saved.get("gb").is_some());
     assert!(page.removals().is_empty());
     assert!(!page.is_dirty());
@@ -253,6 +255,7 @@ fn a_catalogue_removed_by_hand_can_be_put_back_after_a_restart_too() {
     let removals = page.removals();
     assert_eq!((removals[0].names.len(), removals[0].switched_on), (1, 1));
     page.undo_removal(&removals[0].batch);
+    settle(&mut page);
     let back = page.saved.get("gb").unwrap();
     assert_eq!((&back.path, back.enabled), (&entry.path, true));
 }
@@ -329,6 +332,11 @@ fn ticks_changed_after_preparing_are_never_ignored() {
 
 fn import_amiga(fixture: &Fixture, page: &mut DatSourcesPageState, by_itself: bool) {
     page.adds_by_itself = by_itself;
+    start_import_amiga(fixture, page);
+    page.wait_tosec_job();
+}
+
+fn start_import_amiga(fixture: &Fixture, page: &mut DatSourcesPageState) {
     let root = fixture.dir("only-adds");
     fixture.write(
         "only-adds/Commodore Amiga - Games - [ADF] (TOSEC-v2021-01-09_CM).dat",
@@ -340,7 +348,6 @@ fn import_amiga(fixture: &Fixture, page: &mut DatSourcesPageState, by_itself: bo
         .expect("a new pack");
     let owned = ["Commodore Amiga".to_string()].into();
     page.finish_pack_import(registered, owned, &Default::default(), true);
-    page.wait_tosec_job();
 }
 
 #[test]
@@ -365,5 +372,82 @@ fn a_pack_that_only_adds_is_used_by_itself_and_can_be_undone() {
     page.apply(DatSourcesPageAction::UndoTosecPackUpdate);
     assert!(page.view().rows.is_empty(), "as before");
     assert!(!page.pack_just_used());
-    assert_eq!(use_step(&page), None, "not brought up again");
+    // Not brought up again, but it can still be used, also after a restart.
+    for page in [page, fixture.page()] {
+        assert!(use_step(&page).is_some());
+        assert_eq!(page.workflow_status(counted()).next_step(), None);
+    }
+    let mut page = fixture.page();
+    let step = use_step(&page).unwrap();
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+    assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
+    assert_eq!(use_step(&page), None);
+}
+
+/// Closing EmuWiz between the two steps of "use" left the pack unused for good.
+#[test]
+fn a_pack_that_is_active_but_not_in_the_list_is_offered_again() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, false);
+    let candidate = page.tosec_managed_staged.clone().expect("prepared");
+    let store = page.tosec_managed_store().unwrap();
+    store.activate(&candidate, None).unwrap();
+
+    let mut page = fixture.page();
+    let step = use_step(&page).expect("offered");
+    assert_eq!(
+        page.workflow_status(counted()).next_step(),
+        Some(&step),
+        "somebody has to finish it"
+    );
+    assert!(page.take_status_step(&step));
+    page.wait_tosec_job();
+    assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);
+    assert_eq!(use_step(&page), None);
+    assert_eq!(use_step(&fixture.page()), None);
+}
+
+#[test]
+fn an_edit_made_while_a_pack_is_prepared_or_taken_into_use_is_never_lost() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    page.adds_by_itself = true;
+    let own = fixture.write("own.dat", "<datafile/>");
+    let mut registry = DatSourceRegistry::default();
+    let entry = DatSourceEntry::new("own".into(), "Own".into(), own, DatSourceKind::File);
+    registry.add(entry).unwrap();
+    assert!(page.save_registry(registry.clone(), &[]));
+    page.draft = registry;
+    let switch = |enabled| DatSourcesPageAction::SetEnabled {
+        id: "own".into(),
+        enabled,
+    };
+    let is_on = |page: &DatSourcesPageState| page.draft.get("own").unwrap().enabled;
+
+    start_import_amiga(&fixture, &mut page);
+    page.apply(switch(false));
+    page.wait_tosec_job();
+    assert!(!is_on(&page) && page.is_dirty(), "not switched on again");
+    assert_eq!(page.saved.entries().len(), 1, "not used by itself");
+    let step = use_step(&page).expect("offered instead");
+    assert!(page.take_status_step(&step));
+    assert!(page.tosec_job.is_none());
+    assert!(page.status_said().unwrap().starts_with("Save or revert"));
+
+    page.apply(DatSourcesPageAction::Save);
+    assert!(page.take_status_step(&step));
+    assert!(page.takes_pack_into_use());
+    page.apply(switch(true));
+    assert!(!is_on(&page), "refused, with the reason");
+    assert!(page.action_error.is_some());
+    page.wait_tosec_job();
+    assert_eq!(
+        page.saved.entries().len(),
+        2,
+        "{:?}",
+        page.tosec_action_error
+    );
+    assert!(!is_on(&page) && !page.is_dirty());
 }

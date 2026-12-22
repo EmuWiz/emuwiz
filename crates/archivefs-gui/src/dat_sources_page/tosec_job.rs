@@ -74,6 +74,8 @@ pub(super) struct RunningTosecJob {
     /// How far a pack that is being read has come.
     progress: Option<Arc<PackProgress>>,
     messages: Receiver<TosecJobResult>,
+    /// It changes the catalogue list: no edit may be made meanwhile.
+    uses_pack: bool,
 }
 
 impl RunningTosecJob {
@@ -323,6 +325,7 @@ impl DatSourcesPageState {
             cancel_noted: false,
             progress: Some(progress),
             messages,
+            uses_pack: false,
         });
     }
 
@@ -346,11 +349,7 @@ impl DatSourcesPageState {
             );
             return;
         }
-        if self.is_dirty() {
-            self.tosec_action_error = Some(
-                "Save or revert local DAT source edits before applying TOSEC selections, so no local changes are lost."
-                    .to_string(),
-            );
+        if self.has_unsaved_edits() {
             return;
         }
         let Some(pack) = self
@@ -412,7 +411,25 @@ impl DatSourcesPageState {
             cancel_noted: false,
             progress: None,
             messages,
+            uses_pack: false,
         });
+    }
+
+    pub(super) fn takes_pack_into_use(&self) -> bool {
+        self.tosec_job.as_ref().is_some_and(|job| job.uses_pack)
+    }
+
+    /// Refuses, with the reason: the list is read again afterwards, and edits
+    /// that are not saved would be lost.
+    pub(super) fn has_unsaved_edits(&mut self) -> bool {
+        let unsaved = self.is_dirty();
+        if unsaved {
+            self.tosec_action_error = Some(
+                "Save or revert local DAT source edits before applying TOSEC selections, so no local changes are lost."
+                    .to_string(),
+            );
+        }
+        unsaved
     }
 
     /// Runs `work` on a named worker; the window applies its result later.
@@ -443,6 +460,7 @@ impl DatSourcesPageState {
             cancel_noted: false,
             progress: None,
             messages,
+            uses_pack: false,
         });
     }
 
@@ -453,6 +471,14 @@ impl DatSourcesPageState {
     pub(super) fn start_tosec_activation(&mut self, pack_id: &str) {
         self.tosec_action_error = None;
         self.tosec_managed_error = None;
+        if self.has_unsaved_edits() {
+            return;
+        }
+        if self.is_busy() {
+            self.tosec_action_error =
+                Some("Wait for the running catalogue operation to finish first.".to_string());
+            return;
+        }
         let Some(candidate) = self.tosec_managed_staged.clone() else {
             self.tosec_action_error = Some(
                 "Add the selected catalogues and review the preview before you start using them."
@@ -510,21 +536,24 @@ impl DatSourcesPageState {
                         .map_err(|error| {
                             format!("Nothing was changed: the copy for Undo could not be kept ({error}).")
                         })?;
-                    let noted = note_verified_games(now);
-                    let outcome = store
+                    let before = verified_games(now);
+                    store
                         .activate(&candidate, expected_active.as_deref())
-                        .and_then(|_| {
-                            store.register_active_snapshot_keeping(
-                                &config_path,
-                                now,
-                                &candidate.unusable,
-                            )
-                        })
                         .map_err(|error| {
-                            // The list is as it was: there is nothing to undo.
-                            let _ = std::fs::remove_file(&undo);
+                            tosec::drop_unused_undo_record(&config_path, &undo);
                             error.to_string()
                         })?;
+                    // From here on the record without an end says that this
+                    // did not finish, until the last line has.
+                    let outcome = store
+                        .register_active_snapshot_keeping(&config_path, now, &candidate.unusable)
+                        .map_err(|error| error.to_string())?;
+                    // The list has changed: only now is this the last change.
+                    let noted = match before {
+                        Ok(Some((games, note))) => games.save(&note).is_ok(),
+                        Ok(None) => true,
+                        Err(()) => false,
+                    };
                     let replaced = if older_packs.is_empty() {
                         None
                     } else {
@@ -538,6 +567,9 @@ impl DatSourcesPageState {
                                 })?,
                         )
                     };
+                    tosec::finish_undo_record(&config_path, &undo).map_err(|error| {
+                        format!("The new catalogues are in use, but the record for Undo could not be completed ({error}).")
+                    })?;
                     Ok(Activated {
                         pack_id: pack_id.clone(),
                         outcome,
@@ -549,6 +581,9 @@ impl DatSourcesPageState {
                 TosecJobResult::Activated(Box::new(result))
             },
         );
+        if let Some(job) = self.tosec_job.as_mut() {
+            job.uses_pack = true;
+        }
     }
 
     fn finish_tosec_activation(&mut self, result: Result<Activated, String>) {
@@ -611,6 +646,16 @@ impl DatSourcesPageState {
                 }
             }
             Err(error) => {
+                // It may have ended after the list was changed.
+                let signalled = self.identity_enrichment_generation;
+                let before = self.saved_revision.clone();
+                self.reload_setup();
+                if self.saved_revision != before {
+                    self.signal_identification_since(signalled);
+                }
+                self.update_all.pack_undo_available =
+                    tosec::latest_pack_update_journal(&self.config_path).is_some();
+                self.status_counts.said = Some(error.clone());
                 self.tosec_managed_error = Some(error.clone());
                 self.tosec_action_error = Some(error);
             }
@@ -622,6 +667,15 @@ impl DatSourcesPageState {
     /// come back with their choices, the new release's entries go, the older
     /// pack records are restored, and identification looks again.
     pub(super) fn undo_tosec_pack_update(&mut self) {
+        if self.is_busy() {
+            self.status_counts.said =
+                Some("Wait for the running catalogue work to finish first.".into());
+            return;
+        }
+        if self.has_unsaved_edits() {
+            self.status_counts.said = self.tosec_action_error.clone();
+            return;
+        }
         let Some((journal_path, journal)) = tosec::latest_pack_update_journal(&self.config_path)
         else {
             self.update_all.pack_undo_available = false;
@@ -857,8 +911,16 @@ impl DatSourcesPageState {
                         let use_it = self.use_when_prepared.take().as_ref()
                             == Some(&candidate.snapshot.pack_id);
                         self.tosec_managed_staged = Some(candidate);
+                        let undone = matches!(
+                            self.tosec_managed_view.last_use,
+                            Some((_, tosec::PackUse::Undone))
+                        );
                         let by_itself = from_import
                             && !self.ticks_changed
+                            // Unsaved edits would be lost; after an Undo the
+                            // person decides.
+                            && !self.is_dirty()
+                            && !undone
                             && self.adds_by_itself()
                             && self.prepared_is_new()
                             && self
@@ -1056,23 +1118,24 @@ impl DatSourcesPageState {
     }
 }
 
-/// Notes which games are verified before the catalogues change, so that the
-/// status can say how many gained and lost that. `false`: it will not know.
-/// Without a library there are none; tests never read the person's.
-fn note_verified_games(now: u64) -> bool {
-    use archivefs_core::dat::catalogue_change;
+/// The games verified before the catalogues change and where to note them, so
+/// that the status can say how many gained and lost that. An error: it will not
+/// know. Without a library there are none; tests never read the person's.
+type VerifiedGames =
+    Result<Option<(archivefs_core::dat::catalogue_change::VerifiedNow, PathBuf)>, ()>;
+
+fn verified_games(now: u64) -> VerifiedGames {
+    use archivefs_core::dat::catalogue_change::{VerifiedNow, paths};
     if cfg!(test) {
-        return true;
+        return Ok(None);
     }
-    let Ok(database) = archivefs_core::default_database_path() else {
-        return false;
-    };
-    !database.exists()
-        || catalogue_change::paths()
-            .and_then(|(note, outdated)| {
-                catalogue_change::note_before(&database, &outdated, &note, now)
-            })
-            .is_ok()
+    let database = archivefs_core::default_database_path().map_err(|_| ())?;
+    if !database.exists() {
+        return Ok(None);
+    }
+    let (note, counted) = paths().map_err(|_| ())?;
+    let games = VerifiedNow::take(&database, &counted, &note, now).map_err(|_| ())?;
+    Ok(Some((games, note)))
 }
 
 fn unix_now() -> u64 {

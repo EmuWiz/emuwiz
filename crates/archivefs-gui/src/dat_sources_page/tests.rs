@@ -1276,6 +1276,7 @@ fn a_cleared_or_removed_list_can_be_put_back_on_the_page() {
         });
         let signalled = page.identity_enrichment_generation();
         page.apply(DatSourcesPageAction::PutBackCatalogues);
+        run_to_completion(&mut page);
         assert_eq!(page.identity_enrichment_generation(), signalled + 1);
         assert_eq!(page.saved.get(&id), Some(&as_it_was));
         assert_eq!(page.draft.get(&id), Some(&as_it_was));
@@ -1310,6 +1311,7 @@ fn putting_back_never_overwrites_settings_changed_elsewhere() {
     std::fs::write(&fixture.config_path, &elsewhere).unwrap();
 
     page.apply(DatSourcesPageAction::PutBackCatalogues);
+    run_to_completion(&mut page);
     assert!(matches!(page.save_state, DatSaveState::Failed(_)));
     assert_eq!(
         std::fs::read_to_string(&fixture.config_path).unwrap(),
@@ -1320,6 +1322,7 @@ fn putting_back_never_overwrites_settings_changed_elsewhere() {
 
     page.apply(DatSourcesPageAction::ReloadSetup);
     page.apply(DatSourcesPageAction::PutBackCatalogues);
+    run_to_completion(&mut page);
     assert!(page.saved.get(&id).is_some());
 }
 
@@ -1360,6 +1363,7 @@ fn a_removed_list_put_back_keeps_its_results_only_with_the_same_file() {
             None => {}
         }
         page.apply(DatSourcesPageAction::PutBackCatalogues);
+        run_to_completion(&mut page);
         assert!(page.saved.get("no-intro").is_some(), "{what}");
         let marked: i64 = connection
             .query_row("SELECT stale FROM dat_set_audit_results", [], |row| {
@@ -10414,6 +10418,7 @@ fn a_journalled_pack_update_can_still_be_undone_after_a_restart() {
             registry_copy: copy,
             created_unix_seconds: 42,
             copied_first: false,
+            taken: None,
         },
     )
     .unwrap();
@@ -10641,6 +10646,7 @@ fn undo_stays_available_when_the_pack_list_cannot_be_saved() {
             registry_copy: copy,
             created_unix_seconds: 42,
             copied_first: false,
+            taken: None,
         },
     )
     .unwrap();

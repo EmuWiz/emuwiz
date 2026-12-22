@@ -2485,8 +2485,7 @@ pub fn supersede_in_registry(
         "{}.before-pack-update-{now_unix_seconds}",
         registry_path.display()
     ));
-    std::fs::copy(registry_path, &backup)
-        .map_err(|error| ArchiveFsError::Config(format!("{}: {error}", backup.display())))?;
+    keep_copy(registry_path, &backup)?;
     crate::dat::sources::save_dat_sources_config_if_unchanged(registry_path, &revision, &sources)
         .map_err(|error| match error {
         crate::dat::sources::DatSourcesSaveError::Failed(error) => error,
@@ -2510,33 +2509,140 @@ pub struct PackUpdateJournal {
     /// new pack comes back as well.
     #[serde(default)]
     pub copied_first: bool,
+    /// What the update took off the list, each with the entry of the new
+    /// release that took its place, if one did. `None`: written before the
+    /// update ended, or by a version that did not note it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken: Option<BTreeMap<String, Option<String>>>,
+}
+
+/// A copy of the catalogue list, written as safely as the list itself.
+fn keep_copy(registry_path: &Path, copy: &Path) -> Result<(), ArchiveFsError> {
+    let text = if registry_path.exists() {
+        std::fs::read_to_string(registry_path)
+            .map_err(|error| ArchiveFsError::io(registry_path.to_path_buf(), error))?
+    } else {
+        String::new()
+    };
+    crate::atomic_write_text(copy, &text)
+}
+
+fn read_journal(path: &Path) -> Result<PackUpdateJournal, ArchiveFsError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| ArchiveFsError::io(path.to_path_buf(), error))?;
+    serde_json::from_str(&text).map_err(|error| ArchiveFsError::Config(error.to_string()))
 }
 
 /// Keeps a copy of the catalogue list and the record to undo with, before a
-/// pack is used. Without them nothing may be changed.
+/// pack is used. Without them nothing may be changed. When using this pack was
+/// begun before and did not end, the copy from before that is the one to keep.
 pub fn prepare_undo(
     registry_path: &Path,
     new_pack_id: &str,
     older_packs: Vec<PersistedTosecPack>,
     now_unix_seconds: u64,
 ) -> Result<PathBuf, ArchiveFsError> {
+    if let Some((path, journal)) = latest_pack_update_journal(registry_path)
+        && journal.new_pack_id == new_pack_id
+        && journal.how_it_ended() == PackUse::Unfinished
+        && journal.registry_copy.is_file()
+    {
+        return Ok(path);
+    }
     let copy = PathBuf::from(format!(
         "{}.before-pack-update-{now_unix_seconds}-first",
         registry_path.display()
     ));
-    if registry_path.exists() {
-        std::fs::copy(registry_path, &copy)
-            .map_err(|error| ArchiveFsError::io(copy.clone(), error))?;
-    } else {
-        crate::atomic_write_text(&copy, "")?;
-    }
+    keep_copy(registry_path, &copy)?;
     write_pack_update_journal(&PackUpdateJournal {
         new_pack_id: new_pack_id.to_string(),
         older_packs,
         registry_copy: copy,
         created_unix_seconds: now_unix_seconds,
         copied_first: true,
+        taken: None,
     })
+}
+
+/// The pack is in use: notes what that took off the list, so that Undo can
+/// tell it from what the person removes later.
+pub fn finish_undo_record(registry_path: &Path, journal_path: &Path) -> Result<(), ArchiveFsError> {
+    let mut journal = read_journal(journal_path)?;
+    let load = |path: &Path| {
+        crate::dat::sources::load_dat_sources_config_with_revision(path)
+            .map(|(config, _)| config.sources.unwrap_or_default())
+    };
+    let (before, now) = (load(&journal.registry_copy)?, load(registry_path)?);
+    let newer = newer_entries(&now, &journal.new_pack_id);
+    let taken = before
+        .iter()
+        .filter(|entry| !now.iter().any(|kept| kept.id == entry.id))
+        .filter_map(|entry| {
+            let (_, path) = entry.ownership.imported_tosec_release_pack()?;
+            let place = newer.newer_version_of(&entry.display_name, path);
+            Some((entry.id.clone(), place.map(|new| new.id.clone())))
+        })
+        .collect();
+    journal.taken = Some(taken);
+    write_pack_update_journal(&journal).map(|_| ())
+}
+
+/// The pack could not be used: a record of nothing is not kept. One that was
+/// begun earlier and did change the list stays.
+pub fn drop_unused_undo_record(registry_path: &Path, journal_path: &Path) {
+    let same = read_journal(journal_path).is_ok_and(|journal| {
+        std::fs::read_to_string(&journal.registry_copy).ok()
+            == Some(std::fs::read_to_string(registry_path).unwrap_or_default())
+    });
+    if same {
+        let _ = std::fs::remove_file(journal_path);
+    }
+}
+
+fn newer_entries<'a>(
+    list: &'a [DatSourceConfigEntry],
+    pack_id: &str,
+) -> change::ByName<'a, &'a DatSourceConfigEntry> {
+    change::ByName::new(list.iter().filter_map(|entry| {
+        let (pack, path) = entry.ownership.imported_tosec_release_pack()?;
+        (pack == pack_id).then_some((entry.display_name.as_str(), path, entry))
+    }))
+}
+
+/// How taking a pack into use ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackUse {
+    /// EmuWiz was closed or failed on the way.
+    Unfinished,
+    Finished,
+    Undone,
+}
+
+impl PackUpdateJournal {
+    fn how_it_ended(&self) -> PackUse {
+        if self.copied_first && self.taken.is_none() {
+            PackUse::Unfinished
+        } else {
+            PackUse::Finished
+        }
+    }
+}
+
+/// The pack that was taken into use last, and how that ended.
+pub fn last_pack_use(registry_path: &Path) -> Option<(String, PackUse)> {
+    let undone = journals(registry_path, ".journal.json.undone")
+        .into_iter()
+        .map(|(_, journal)| (journal, PackUse::Undone));
+    let standing = journals(registry_path, ".journal.json")
+        .into_iter()
+        .map(|(_, journal)| {
+            let ended = journal.how_it_ended();
+            (journal, ended)
+        });
+    undone
+        .chain(standing)
+        .max_by_key(|(journal, _)| journal.created_unix_seconds)
+        .map(|(journal, ended)| (journal.new_pack_id, ended))
 }
 
 fn journal_path_for(registry_copy: &Path) -> PathBuf {
@@ -2554,26 +2660,26 @@ pub fn write_pack_update_journal(journal: &PackUpdateJournal) -> Result<PathBuf,
 
 /// The newest journal next to `registry_path` whose update has not been undone.
 pub fn latest_pack_update_journal(registry_path: &Path) -> Option<(PathBuf, PackUpdateJournal)> {
-    let dir = registry_path.parent()?;
-    let stem = format!(
-        "{}.before-pack-update-",
-        registry_path.file_name()?.to_string_lossy()
-    );
-    let mut found: Vec<(PathBuf, PackUpdateJournal)> = std::fs::read_dir(dir)
-        .ok()?
+    journals(registry_path, ".journal.json")
+        .into_iter()
+        .max_by_key(|(_, journal)| journal.created_unix_seconds)
+}
+
+fn journals(registry_path: &Path, ending: &str) -> Vec<(PathBuf, PackUpdateJournal)> {
+    let (Some(dir), Some(name)) = (registry_path.parent(), registry_path.file_name()) else {
+        return Vec::new();
+    };
+    let stem = format!("{}.before-pack-update-", name.to_string_lossy());
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .flatten()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with(&stem) && name.ends_with(".journal.json")
+            name.starts_with(&stem) && name.ends_with(ending)
         })
-        .filter_map(|entry| {
-            let text = std::fs::read_to_string(entry.path()).ok()?;
-            let journal: PackUpdateJournal = serde_json::from_str(&text).ok()?;
-            Some((entry.path(), journal))
-        })
-        .collect();
-    found.sort_by_key(|(_, journal)| journal.created_unix_seconds);
-    found.pop()
+        .filter_map(|entry| Some((entry.path(), read_journal(&entry.path()).ok()?)))
+        .collect()
 }
 
 /// What undoing a pack update did.
@@ -2584,49 +2690,79 @@ pub struct PackUpdateUndo {
     pub restored_packs: Vec<PersistedTosecPack>,
 }
 
-/// Restores the catalogue entries the update replaced, with the choices they
-/// had, and removes the entries the update created for the new pack. Every
-/// other entry is left as it is now. A copy of the list as it is before this
-/// undo is kept. The journal is marked used by renaming it.
+/// Puts back the catalogue entries the update replaced and removes the entries
+/// it created for the new pack. What the person chose since stays: the on/off,
+/// priority and system of an entry as they are today go to the one that comes
+/// back for it, and an entry removed since does not come back. Every other
+/// entry is left as it is now. A copy of the list as it is before this undo is
+/// kept. The journal is marked used by renaming it.
 pub fn undo_pack_update(
     registry_path: &Path,
     journal_path: &Path,
     now_unix_seconds: u64,
 ) -> Result<PackUpdateUndo, ArchiveFsError> {
-    let text = std::fs::read_to_string(journal_path)
-        .map_err(|error| ArchiveFsError::io(journal_path.to_path_buf(), error))?;
-    let journal: PackUpdateJournal =
-        serde_json::from_str(&text).map_err(|error| ArchiveFsError::Config(error.to_string()))?;
+    let journal = read_journal(journal_path)?;
     let (before, _) =
         crate::dat::sources::load_dat_sources_config_with_revision(&journal.registry_copy)?;
+    let before = before.sources.unwrap_or_default();
     let (mut now_config, revision) =
         crate::dat::sources::load_dat_sources_config_with_revision(registry_path)?;
     let mut outcome = PackUpdateUndo::default();
-    let list = now_config.sources.get_or_insert_with(Vec::new);
     let before_undo = PathBuf::from(format!(
         "{}.before-pack-update-undo-{now_unix_seconds}",
         registry_path.display()
     ));
-    std::fs::copy(registry_path, &before_undo)
-        .map_err(|error| ArchiveFsError::io(before_undo.clone(), error))?;
-    let removed_before = list.len();
-    list.retain(|entry| {
-        entry
+    keep_copy(registry_path, &before_undo)?;
+    let now = now_config.sources.take().unwrap_or_default();
+    let newer = newer_entries(&now, &journal.new_pack_id);
+    let mut list = Vec::with_capacity(now.len());
+    for entry in &now {
+        let of_new_pack = entry
             .ownership
             .imported_tosec_release_pack()
-            .is_none_or(|(pack, _)| pack != journal.new_pack_id)
-    });
-    outcome.removed_entries = removed_before - list.len();
-    for entry in before.sources.iter().flatten() {
-        let from_older = entry
-            .ownership
-            .imported_tosec_release_pack()
-            .is_some_and(|(pack, _)| journal.copied_first || pack != journal.new_pack_id);
-        if from_older && !list.iter().any(|existing| existing.id == entry.id) {
+            .is_some_and(|(pack, _)| pack == journal.new_pack_id);
+        if !of_new_pack {
             list.push(entry.clone());
-            outcome.restored_entries += 1;
+            continue;
+        }
+        // The new pack had it in the list already: only its file goes back.
+        match before.iter().find(|old| old.id == entry.id) {
+            Some(old) if journal.copied_first => list.push(if old.path == entry.path {
+                entry.clone()
+            } else {
+                with_choices_of_today(old, entry)
+            }),
+            _ => outcome.removed_entries += 1,
         }
     }
+    for old in &before {
+        let Some((pack, path)) = old.ownership.imported_tosec_release_pack() else {
+            continue;
+        };
+        if !(journal.copied_first || pack != journal.new_pack_id)
+            || list.iter().any(|existing| existing.id == old.id)
+        {
+            continue;
+        }
+        let in_its_place = match &journal.taken {
+            None => newer.newer_version_of(&old.display_name, path),
+            Some(taken) => match taken.get(&old.id) {
+                // The update left it: the person removed it since.
+                None => continue,
+                Some(None) => None,
+                Some(Some(new)) => match now.iter().find(|entry| entry.id == *new) {
+                    None => continue,
+                    found => found,
+                },
+            },
+        };
+        list.push(match in_its_place {
+            Some(today) => with_choices_of_today(old, today),
+            None => old.clone(),
+        });
+        outcome.restored_entries += 1;
+    }
+    now_config.sources = Some(list);
     crate::dat::sources::save_dat_sources_config_if_unchanged(
         registry_path,
         &revision,
@@ -2641,6 +2777,25 @@ pub fn undo_pack_update(
     std::fs::rename(journal_path, used)
         .map_err(|error| ArchiveFsError::io(journal_path.to_path_buf(), error))?;
     Ok(outcome)
+}
+
+/// `old` as it comes back, with what the person has chosen for `today`.
+fn with_choices_of_today(
+    old: &DatSourceConfigEntry,
+    today: &DatSourceConfigEntry,
+) -> DatSourceConfigEntry {
+    let mut back = old.clone();
+    back.enabled = today.enabled.or(back.enabled);
+    back.priority = today.priority.or(back.priority);
+    if today.platform_set_by.is_some() || today.platform_automatic_declined == Some(true) {
+        back.platform = today.platform.clone();
+        back.platform_set_by = today.platform_set_by.clone();
+        back.platform_automatic_declined = today.platform_automatic_declined;
+        back.platform_recognised_from_header = today.platform_recognised_from_header.clone();
+        back.platform_recognised_batch = today.platform_recognised_batch.clone();
+        back.platform_recognised_platform = today.platform_recognised_platform.clone();
+    }
+    back
 }
 
 pub mod attempts;

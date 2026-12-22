@@ -580,7 +580,13 @@ impl State {
             None
         };
         let last = self.status_counts.clone();
-        let updating = self.counts.is_none() || self.counts_stale || self.counts_receiver.is_some();
+        // Nothing is counted while paused, so nothing is on its way.
+        let updating = !self.stopped_for_session
+            && (self.counts.is_none() || self.counts_stale || self.counts_receiver.is_some());
+        let waits_for_game = updating
+            && self.counts_receiver.is_none()
+            && self.gaming.is_some()
+            && !self.allowed_beside();
         crate::workflow_status_view::Identification {
             work,
             hold,
@@ -589,8 +595,9 @@ impl State {
                 verified_now: self.totals.verified,
                 ..last.games.clone()
             }),
-            // Nothing is counted while paused, so nothing is on its way.
-            updating: updating && !self.stopped_for_session,
+            updating: updating && !waits_for_game,
+            waits_for_game,
+            last_known: self.counts.is_none() && last.is_some(),
             change: last.as_ref().and_then(|last| last.change),
             systems_without_catalogue: last
                 .map(|last| last.systems_without_catalogue)
@@ -1279,7 +1286,7 @@ impl super::App {
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
                     .map_err(|e| e.to_string())?;
-                let (note, outdated) =
+                let (note, counted) =
                     archivefs_core::dat::catalogue_change::paths().map_err(|e| e.to_string())?;
                 let counts =
                     archivefs_core::dat::collection_counts::collection_counts_since_change(
@@ -1287,7 +1294,7 @@ impl super::App {
                         snapshot.inputs(),
                         stop,
                         &note,
-                        &outdated,
+                        &counted,
                     )?;
                 // Only for the next start; without it that one counts first.
                 if let Some(path) = last_count_path() {

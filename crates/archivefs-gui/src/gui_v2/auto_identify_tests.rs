@@ -837,7 +837,11 @@ fn the_first_count_does_not_wait_for_identification_and_the_last_one_is_shown() 
     }
     let part = state.status_part();
     assert_eq!(part.games.unwrap().verified, 15);
-    assert!(part.updating);
+    assert!(part.updating && part.last_known);
+    state.note_gaming(Some("Sonic".into()));
+    let part = state.status_part();
+    assert!(part.waits_for_game && part.last_known && !part.updating);
+    state.note_gaming(None);
 
     let (release, held) = mpsc::channel::<()>();
     state.start_with(move |_, _, _| {
@@ -852,7 +856,7 @@ fn the_first_count_does_not_wait_for_identification_and_the_last_one_is_shown() 
         std::thread::sleep(Duration::from_millis(5));
         state.poll_counts();
     }
-    assert!(!state.status_part().updating);
+    assert!(!state.status_part().updating && !state.status_part().last_known);
     // Later counts wait for it again.
     state.count_again();
     assert!(!state.counts_wanted(ready()));

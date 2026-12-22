@@ -31,6 +31,14 @@ pub(super) struct Counter {
     pub(super) said: Option<String>,
     just_removed: Option<String>,
     pub(super) pack_just_used: bool,
+    /// Looks whether the files of entries that come back are the same.
+    pub(super) putting_back: Option<put_back::Looking>,
+}
+
+impl Counter {
+    pub(super) fn putting_back(&self) -> bool {
+        self.putting_back.is_some()
+    }
 }
 
 /// Entries of the list and where their files are now, or why not.
@@ -68,6 +76,7 @@ impl Counter {
 
 impl DatSourcesPageState {
     pub(super) fn poll_status_counts(&mut self) -> bool {
+        self.poll_put_back();
         self.poll_found_files();
         if let Some(receiver) = &self.status_counts.job {
             match receiver.try_recv() {
@@ -236,9 +245,53 @@ impl DatSourcesPageState {
         });
     }
 
+    /// Whether the catalogues of the active release check games. It is made
+    /// active before the list is changed, so only the list can say: it holds
+    /// them, or for each of them a file the person added.
+    fn active_in_use(&self) -> bool {
+        use archivefs_core::dat::tosec_release_pack::PackUse;
+        let active = &self.tosec_managed_view;
+        let Some(pack_id) = active.active_pack_id.as_ref() else {
+            return false;
+        };
+        if matches!(&active.last_use, Some((pack, PackUse::Unfinished)) if pack == pack_id) {
+            return false;
+        }
+        let entries = self.saved.entries();
+        if entries.iter().any(|entry| {
+            entry
+                .ownership
+                .imported_tosec_release_pack()
+                .is_some_and(|(pack, _)| pack == pack_id)
+        }) {
+            return true;
+        }
+        let own: BTreeSet<_> = entries
+            .iter()
+            .filter(|entry| entry.enabled && entry.ownership.is_user_local())
+            .filter_map(|entry| entry.path.file_name())
+            .collect();
+        !active.active_files.is_empty()
+            && active
+                .active_files
+                .iter()
+                .all(|name| own.contains(name.as_os_str()))
+    }
+
+    /// The prepared release, compared with the one in use. One that is active
+    /// but not in use is nothing to compare with.
+    pub(super) fn shown_preview(&self) -> Option<TosecManagedPreviewView> {
+        let mut preview = self.tosec_managed_preview.clone()?;
+        if !self.active_in_use() {
+            preview.differs_from_active = true;
+            preview.revision_comparison = TosecRevisionComparison::NoActiveRelease;
+        }
+        Some(preview)
+    }
+
     /// Whether the prepared pack is another release than the one in use.
     pub(super) fn prepared_is_new(&self) -> bool {
-        self.tosec_managed_preview.as_ref().is_some_and(|preview| {
+        self.shown_preview().is_some_and(|preview| {
             preview.differs_from_active
                 && !matches!(
                     preview.revision_comparison,
@@ -276,23 +329,39 @@ impl DatSourcesPageState {
                 change: self.pack_change(&staged.snapshot.pack_id)?,
             });
         }
+        use archivefs_core::dat::tosec_release_pack::PackUse;
         let active = &self.tosec_managed_view;
-        let (pack, catalogues) = self.tosec_packs.newest_ticked()?;
-        if active.error.is_some()
-            || active.active_source_path.as_ref() == Some(&pack.root_path)
-            || active
-                .active_since
-                .is_some_and(|since| since >= pack.imported_unix_seconds)
-        {
+        let ended = |id: &str| {
+            let (pack, ended) = active.last_use.as_ref()?;
+            (pack == id).then_some(*ended)
+        };
+        let (pack, catalogues) = self
+            .tosec_packs
+            .iter()
+            .find(|pack| ended(&pack.pack_id) == Some(PackUse::Unfinished))
+            .map(|pack| (pack, pack.selected_dats().count()))
+            .or_else(|| self.tosec_packs.newest_ticked())?;
+        if active.error.is_some() || catalogues == 0 {
             return None;
         }
-        if catalogues == 0 {
-            return None;
-        }
+        let is_active = active.active_pack_id.as_ref() == Some(&pack.pack_id)
+            || active.active_source_path.as_ref() == Some(&pack.root_path);
+        let begun = match ended(&pack.pack_id) {
+            Some(PackUse::Unfinished) => true,
+            _ if !self.active_in_use() => is_active && ended(&pack.pack_id).is_none(),
+            _ if is_active
+                || active
+                    .active_since
+                    .is_some_and(|since| since >= pack.imported_unix_seconds) =>
+            {
+                return None;
+            }
+            _ => false,
+        };
         Some(ReadyPack {
             pack_id: pack.pack_id.clone(),
             catalogues,
-            prepared: false,
+            prepared: begun,
             change: self.pack_change(&pack.pack_id)?,
         })
     }
@@ -310,6 +379,8 @@ impl DatSourcesPageState {
             catalogues: self.status_counts.overview.clone(),
             games: identification.games,
             games_updating: identification.updating,
+            games_wait_for_game: identification.waits_for_game,
+            games_last_known: identification.last_known,
             catalogues_unreadable: self.load_error.is_some(),
             games_unreadable: identification.unreadable,
             systems_without_catalogue: identification.systems_without_catalogue,
@@ -412,19 +483,19 @@ impl DatSourcesPageState {
                 Some("Wait for the running catalogue work to finish first.".into());
             return;
         }
+        let entries = self.saved.removed_entries(batch).cloned().collect();
+        self.look_before_putting_back(put_back::What::Removal(batch.to_string()), entries);
+    }
+
+    /// `unchanged`: the lists whose file is the same keep their results.
+    pub(super) fn finish_undo_removal(&mut self, batch: &str, unchanged: &[String]) {
         let mut saved = self.saved.clone();
         let mut draft = self.draft.clone();
-        // A list whose file is unchanged keeps its results as they are.
-        let unchanged: Vec<String> = saved
-            .removed_entries(batch)
-            .filter(|entry| put_back::same_file(entry))
-            .map(|entry| entry.id.clone())
-            .collect();
         let back = saved.undo_removal(batch);
         draft.undo_removal(batch);
         self.status_counts.said = Some(if back == 0 {
             "Nothing was put back: they are in your list again.".into()
-        } else if self.save_registry(saved, &unchanged) {
+        } else if self.save_registry(saved, unchanged) {
             self.draft = draft;
             format!("{back} put back in your list as before.")
         } else {
@@ -561,6 +632,9 @@ impl DatSourcesPageState {
             }
             Step::UseImported { pack_id } => {
                 self.use_imported(pack_id);
+                if self.tosec_job.is_none() {
+                    self.status_counts.said = self.tosec_action_error.clone();
+                }
                 return true;
             }
             Step::ImportPack { source, .. } => DatSourcesPageAction::TryImportAgain {

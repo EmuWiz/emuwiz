@@ -1077,6 +1077,11 @@ pub(crate) struct TosecManagedLifecycleView {
     pub(crate) active_since: Option<u64>,
     pub(crate) active_dat_count: usize,
     pub(crate) active_source_path: Option<PathBuf>,
+    active_pack_id: Option<String>,
+    /// The file names of the catalogues in it.
+    active_files: Arc<BTreeSet<std::ffi::OsString>>,
+    /// The pack taken into use last, and how that ended.
+    last_use: Option<(String, archivefs_core::dat::tosec_release_pack::PackUse)>,
     pub(crate) staged_preview: Option<TosecManagedPreviewView>,
     pub(crate) history_sha256: Vec<String>,
     pub(crate) error: Option<String>,
@@ -1102,6 +1107,9 @@ impl TosecManagedLifecycleView {
             active_release: None,
             active_since: None,
             active_dat_count: 0,
+            active_pack_id: None,
+            active_files: Arc::default(),
+            last_use: None,
             active_source_path: None,
             staged_preview: None,
             history_sha256: Vec::new(),
@@ -4220,6 +4228,7 @@ impl DatSourcesPageState {
             || self.managed_job.is_some()
             || self.update_health.job.is_some()
             || self.update_all.job.is_some()
+            || self.status_counts.putting_back()
     }
 
     pub(crate) fn background_activity(&self) -> Option<DatBackgroundActivity> {
@@ -4958,6 +4967,20 @@ impl DatSourcesPageState {
 
     /// Applies one action.
     pub(crate) fn apply(&mut self, action: DatSourcesPageAction) {
+        let revision = self.saved_revision.clone();
+        self.apply_action(action);
+        // The list on this page is about to be the one with the new pack: an
+        // edit made meanwhile would be lost without a word.
+        if self.takes_pack_into_use() && self.saved_revision == revision && self.is_dirty() {
+            self.draft = self.saved.clone();
+            self.action_error = Some(
+                "Your change was not made: the catalogues of a pack are being taken into use. Make it again in a moment."
+                    .to_string(),
+            );
+        }
+    }
+
+    fn apply_action(&mut self, action: DatSourcesPageAction) {
         // Any action clears the "saved" flash: leaving it up while the user
         // makes a new edit would say the current state is what is on disk.
         if !matches!(action, DatSourcesPageAction::Save) {
@@ -6726,6 +6749,7 @@ impl DatSourcesPageState {
         let staged_preview = self.tosec_managed_preview.clone();
         let mut view = TosecManagedLifecycleView {
             staged_preview,
+            last_use: archivefs_core::dat::tosec_release_pack::last_pack_use(&self.config_path),
             ..TosecManagedLifecycleView::empty()
         };
         match self.tosec_managed_store() {
@@ -6743,6 +6767,16 @@ impl DatSourcesPageState {
                         view.active_release = snapshot
                             .as_ref()
                             .and_then(|snapshot| snapshot.release_version.clone());
+                        view.active_pack_id =
+                            snapshot.as_ref().map(|snapshot| snapshot.pack_id.clone());
+                        view.active_files = Arc::new(
+                            snapshot
+                                .iter()
+                                .flat_map(|snapshot| &snapshot.dats)
+                                .filter_map(|(dat, _)| dat.relative_path.file_name())
+                                .map(|name| name.to_os_string())
+                                .collect(),
+                        );
                         view.active_dat_count =
                             snapshot.as_ref().map_or(0, |snapshot| snapshot.dats.len());
                         view.active_source_path = snapshot
@@ -6784,11 +6818,7 @@ impl DatSourcesPageState {
             );
             return;
         }
-        if self.is_dirty() {
-            self.tosec_action_error = Some(
-                "Save or revert local DAT source edits before applying TOSEC selections, so no local changes are lost."
-                    .to_string(),
-            );
+        if self.has_unsaved_edits() {
             return;
         }
         let Some(pack) = self.tosec_packs.iter().find(|pack| pack.pack_id == pack_id) else {
@@ -6855,6 +6885,9 @@ impl DatSourcesPageState {
     fn rollback_tosec_snapshot(&mut self, hash: &str) {
         self.tosec_action_error = None;
         self.tosec_managed_error = None;
+        if self.has_unsaved_edits() {
+            return;
+        }
         let result = self.tosec_managed_store().and_then(|store| {
             store.rollback(hash).map_err(|error| error.to_string())?;
             store
@@ -8301,7 +8334,10 @@ impl DatSourcesPageState {
             tosec_load_error: self.tosec_load_error.clone(),
             tosec_action_error: self.tosec_action_error.clone(),
             tosec_last_apply: self.tosec_last_apply.clone(),
-            tosec_managed: self.tosec_managed_view.clone(),
+            tosec_managed: TosecManagedLifecycleView {
+                staged_preview: self.shown_preview(),
+                ..self.tosec_managed_view.clone()
+            },
             no_intro_selected_pack: self.no_intro_selected_pack.as_ref().and_then(|path| {
                 self.storage
                     .stat(path, true)

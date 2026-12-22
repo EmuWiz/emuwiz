@@ -25,6 +25,10 @@ pub struct StatusFacts {
     pub games: Option<GameCounts>,
     /// `games` is the last known count and a newer one is on its way.
     pub games_updating: bool,
+    /// A newer count waits until the running game has ended.
+    pub games_wait_for_game: bool,
+    /// `games` was counted before EmuWiz was started this time.
+    pub games_last_known: bool,
     /// Counting them failed, so "counting" would be wrong as well.
     pub catalogues_unreadable: bool,
     pub games_unreadable: bool,
@@ -44,8 +48,8 @@ pub struct ReadyPack {
     pub pack_id: String,
     /// The catalogues in it that are ticked.
     pub catalogues: usize,
-    /// They are prepared: just imported. Otherwise the person may have left
-    /// it like this on purpose.
+    /// They are prepared, or starting to use them did not end. Otherwise the
+    /// person may have left it like this on purpose, or undone it.
     pub prepared: bool,
     /// What using it changes in the list.
     pub change: PackChange,
@@ -386,6 +390,10 @@ pub struct WorkflowStatus {
     pub catalogues: Option<CatalogueOverview>,
     pub games: Option<GameCounts>,
     pub games_updating: bool,
+    /// A newer count waits until the running game has ended.
+    pub games_wait_for_game: bool,
+    /// `games` was counted before EmuWiz was started this time.
+    pub games_last_known: bool,
     pub catalogues_unreadable: bool,
     pub games_unreadable: bool,
     pub systems_without_catalogue: Vec<SystemWithoutCatalogue>,
@@ -437,6 +445,8 @@ impl WorkflowStatus {
             catalogues: facts.catalogues,
             games: facts.games,
             games_updating: facts.games_updating,
+            games_wait_for_game: facts.games_wait_for_game,
+            games_last_known: facts.games_last_known,
             catalogues_unreadable: facts.catalogues_unreadable,
             games_unreadable: facts.games_unreadable,
             systems_without_catalogue: facts.systems_without_catalogue,
@@ -494,8 +504,15 @@ impl WorkflowStatus {
                 line.push('.');
                 if self.games_unreadable {
                     line.push_str(" Last known: the library could not be read just now.");
-                } else if self.games_updating {
-                    line.push_str(" Updating\u{2026}");
+                } else {
+                    if self.games_last_known {
+                        line.push_str(" Last known, from before EmuWiz was started.");
+                    }
+                    if self.games_wait_for_game {
+                        line.push_str(" Paused while a game is running.");
+                    } else if self.games_updating {
+                        line.push_str(" Updating\u{2026}");
+                    }
                 }
                 line
             }
@@ -511,6 +528,8 @@ impl WorkflowStatus {
         let done = self.work.is_none()
             && self.hold.is_none()
             && !self.games_updating
+            && !self.games_wait_for_game
+            && !self.games_last_known
             && change.to_recheck == 0;
         if !done {
             let still = match change.to_recheck {
@@ -1006,6 +1025,14 @@ mod tests {
         let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
         assert!(line.contains("15 verified"), "{line}");
         assert!(line.ends_with("Updating\u{2026}"), "{line}");
+        facts.games_last_known = true;
+        let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
+        assert!(line.contains("Last known"), "{line}");
+        facts.games_updating = false;
+        facts.games_wait_for_game = true;
+        let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
+        assert!(line.contains("Last known"), "{line}");
+        assert!(line.ends_with("Paused while a game is running."), "{line}");
         facts.games_unreadable = true;
         let line = WorkflowStatus::new(facts).count_lines()[1].clone();
         assert!(line.contains("could not be read just now"), "{line}");

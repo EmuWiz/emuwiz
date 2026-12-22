@@ -19,6 +19,18 @@ struct Before {
     verified: Vec<i64>,
 }
 
+/// What the last count found, for the note of the next change.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Counted {
+    /// The change it compared with.
+    since_unix_seconds: Option<u64>,
+    /// Saved as verified, but the result does not hold now.
+    outdated: Vec<i64>,
+    /// Verified before that change and not checked again yet.
+    waiting: Vec<i64>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChangeTally {
@@ -37,8 +49,8 @@ pub struct ChangeTally {
 pub struct Compare {
     before: Option<(u64, HashSet<i64>)>,
     saved_as_verified: HashSet<i64>,
-    /// Saved as verified, but the result does not hold now.
     outdated: Vec<i64>,
+    waiting: Vec<i64>,
     tally: ChangeTally,
 }
 
@@ -50,34 +62,53 @@ fn write<T: Serialize>(path: &Path, what: &T) -> Result<()> {
     crate::atomic_write_text(path, &serde_json::to_string(what).unwrap_or_default())
 }
 
-/// Where the games verified before the change are noted, and the saved results
-/// that no longer hold.
+/// Where the games verified before the change are noted, and what the last
+/// count found.
 pub fn paths() -> Result<(PathBuf, PathBuf)> {
     Ok((
         crate::app_dirs::data_path("verified_before_change.json")?,
-        crate::app_dirs::data_path("outdated_results.json")?,
+        crate::app_dirs::data_path("last_count_games.json")?,
     ))
 }
 
-/// Notes the games verified now, before the catalogues change. `outdated` is
-/// what the last count wrote ([`Compare::finish`]).
-pub fn note_before(database: &Path, outdated: &Path, note: &Path, now: u64) -> Result<usize> {
-    let outdated: HashSet<i64> = read(outdated).unwrap_or_default();
-    let mut verified: Vec<i64> = crate::Database::open_read_only(database)?
-        .games_saved_as_verified()?
-        .into_iter()
-        .filter(|id| !outdated.contains(id))
-        .collect();
-    verified.sort_unstable();
-    let count = verified.len();
-    write(
-        note,
-        &Before {
+/// The games verified now, taken before the catalogues change and saved once
+/// they have: a change that fails leaves the earlier note as it is.
+#[derive(Debug)]
+pub struct VerifiedNow(Before);
+
+impl VerifiedNow {
+    /// `counted` is what the last count wrote ([`Compare::finish`]). Games that
+    /// still wait to be checked again after the change noted in `note` stay
+    /// in: what becomes of them is not told yet.
+    pub fn take(database: &Path, counted: &Path, note: &Path, now: u64) -> Result<Self> {
+        let counted: Counted = read(counted).unwrap_or_default();
+        let outdated: HashSet<i64> = counted.outdated.into_iter().collect();
+        let mut verified: Vec<i64> = crate::Database::open_read_only(database)?
+            .games_saved_as_verified()?
+            .into_iter()
+            .filter(|id| !outdated.contains(id))
+            .collect();
+        if let Some(before) = read::<Before>(note) {
+            verified.extend(
+                if counted.since_unix_seconds == Some(before.since_unix_seconds) {
+                    counted.waiting
+                } else {
+                    // Not counted since: what became of them is not known.
+                    before.verified
+                },
+            );
+        }
+        verified.sort_unstable();
+        verified.dedup();
+        Ok(Self(Before {
             since_unix_seconds: now,
             verified,
-        },
-    )?;
-    Ok(count)
+        }))
+    }
+
+    pub fn save(&self, note: &Path) -> Result<()> {
+        write(note, &self.0)
+    }
 }
 
 impl Compare {
@@ -107,6 +138,7 @@ impl Compare {
             (false, true) => tally.newly_verified += 1,
             (true, false) if now.needs_checking_again + now.ready_to_check > 0 => {
                 tally.to_recheck += 1;
+                self.waiting.push(id);
             }
             (true, false)
                 if now.file_moved > 0
@@ -114,15 +146,24 @@ impl Compare {
                     || now.waiting.contains_key(&WaitingFor::NetworkStorage) =>
             {
                 tally.not_reachable += 1;
+                self.waiting.push(id);
             }
             (true, false) => tally.lost += 1,
         }
     }
 
     /// The result, `None` when no change was noted.
-    pub fn finish(self, outdated: &Path) -> Result<Option<ChangeTally>> {
-        write(outdated, &self.outdated)?;
-        Ok(self.before.map(|(since_unix_seconds, _)| ChangeTally {
+    pub fn finish(self, counted: &Path) -> Result<Option<ChangeTally>> {
+        let since_unix_seconds = self.before.map(|(since, _)| since);
+        write(
+            counted,
+            &Counted {
+                since_unix_seconds,
+                outdated: self.outdated,
+                waiting: self.waiting,
+            },
+        )?;
+        Ok(since_unix_seconds.map(|since_unix_seconds| ChangeTally {
             since_unix_seconds,
             ..self.tally
         }))
@@ -174,8 +215,47 @@ mod tests {
                 not_reachable: 1,
             })
         );
-        assert_eq!(read::<Vec<i64>>(&outdated), Some(vec![2]));
+        assert_eq!(
+            read::<Counted>(&outdated),
+            Some(Counted {
+                since_unix_seconds: Some(7),
+                outdated: vec![2],
+                waiting: vec![3, 4],
+            })
+        );
         let nothing_noted = Compare::default().finish(&outdated).unwrap();
         assert_eq!(nothing_noted, None);
+    }
+
+    #[test]
+    fn a_second_change_keeps_the_games_that_still_wait_after_the_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let at = |name: &str| folder.path().join(name);
+        let (database, counted, note) = (at("library.sqlite3"), at("counted"), at("note"));
+        crate::Database::open_or_create(&database).unwrap();
+        let first = Before {
+            since_unix_seconds: 7,
+            verified: vec![1, 2, 3],
+        };
+        write(&note, &first).unwrap();
+        let noted = |since| {
+            write(
+                &counted,
+                &Counted {
+                    since_unix_seconds: Some(since),
+                    waiting: vec![3],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            VerifiedNow::take(&database, &counted, &note, 9).unwrap()
+        };
+        assert_eq!(noted(7).0.verified, [3], "1 and 2 were told");
+        let second = noted(5);
+        assert_eq!(second.0.verified, [1, 2, 3], "nothing was counted since");
+        // Until the change is made, the first note stands.
+        assert_eq!(read::<Before>(&note).unwrap().since_unix_seconds, 7);
+        second.save(&note).unwrap();
+        assert_eq!(read::<Before>(&note).unwrap().since_unix_seconds, 9);
     }
 }

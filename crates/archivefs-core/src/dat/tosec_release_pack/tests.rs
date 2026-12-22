@@ -2423,6 +2423,7 @@ fn undoing_a_pack_update_restores_the_old_entries_and_their_choices() {
         registry_copy: copy,
         created_unix_seconds: 42,
         copied_first: false,
+        taken: None,
     };
     write_pack_update_journal(&journal).unwrap();
     // The user adds an unrelated source after the update; undo must keep it.
@@ -2797,4 +2798,75 @@ fn undoing_a_pack_that_only_added_leaves_the_list_as_it_was() {
             .removed_entries,
         1
     );
+}
+
+#[test]
+fn undoing_a_pack_keeps_what_the_person_chose_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("dat_sources.toml");
+    let entry = |id: &str, pack: &str, name: &str, version: &str, more: &str| {
+        format!(
+            "[[sources]]\nid = \"{id}\"\ndisplay_name = \"{name} (TOSEC-v{version}_CM)\"\npath = \"/x/{id}.dat\"\nkind = \"file\"\n{more}\n[sources.ownership.imported_tosec_release_pack]\npack_id = \"{pack}\"\nrelative_path = \"{id}.dat\"\n\n"
+        )
+    };
+    let on = "enabled = true\npriority = 100\n";
+    let old = |id: &str, name: &str| entry(id, "old", name, "2020-01-01", on);
+    let new = |id: &str, name: &str, more: &str| entry(id, "new", name, "2025-01-01", more);
+    let first = old("a-old", "A") + &old("b-old", "B") + &old("c-old", "C") + &old("d-old", "D");
+    // Of the new pack, one catalogue was in use already.
+    std::fs::write(&registry, first + &new("kept", "K", on)).unwrap();
+    let journal = prepare_undo(&registry, "new", Vec::new(), 42).unwrap();
+    assert_eq!(
+        last_pack_use(&registry),
+        Some(("new".to_string(), PackUse::Unfinished))
+    );
+    // Closed halfway: going on keeps the copy from before the first start.
+    assert_eq!(
+        prepare_undo(&registry, "new", Vec::new(), 43).unwrap(),
+        journal
+    );
+
+    // A, B and C have a newer version; D has none and stays.
+    let used = |a: &str, more: &str| {
+        old("d-old", "D") + &new("kept", "K", more) + &new("a-new", "A", a) + &new("b-new", "B", on)
+    };
+    std::fs::write(&registry, used(on, on) + &new("c-new", "C", on)).unwrap();
+    finish_undo_record(&registry, &journal).unwrap();
+    assert_eq!(
+        last_pack_use(&registry),
+        Some(("new".to_string(), PackUse::Finished))
+    );
+
+    // Later the person switches two off, sets a system, and removes C and D.
+    let chosen =
+        "enabled = false\npriority = 7\nplatform = \"amiga\"\nplatform_set_by = \"person\"\n";
+    let after = used(chosen, "enabled = false\npriority = 100\n");
+    std::fs::write(&registry, after.replace(&old("d-old", "D"), "")).unwrap();
+    let undone = undo_pack_update(&registry, &journal, 99).unwrap();
+    assert_eq!((undone.restored_entries, undone.removed_entries), (2, 2));
+    assert_eq!(
+        last_pack_use(&registry),
+        Some(("new".to_string(), PackUse::Undone))
+    );
+    let (now, _) = crate::dat::sources::load_dat_sources_config_with_revision(&registry).unwrap();
+    let now = now.sources.unwrap();
+    let ids: Vec<&str> = now.iter().map(|entry| entry.id.as_str()).collect();
+    assert_eq!(ids, ["kept", "a-old", "b-old"], "C and D stay removed");
+    assert_eq!(now[0].enabled, Some(false));
+    assert_eq!((now[1].enabled, now[1].priority), (Some(false), Some(7)));
+    assert_eq!(now[1].platform.as_deref(), Some("amiga"));
+    assert_eq!((now[2].enabled, now[2].priority), (Some(true), Some(100)));
+}
+
+#[test]
+fn a_pack_that_could_not_be_used_leaves_no_undo_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = dir.path().join("dat_sources.toml");
+    let journal = prepare_undo(&registry, "new", Vec::new(), 42).unwrap();
+    std::fs::write(&registry, "# changed\n").unwrap();
+    drop_unused_undo_record(&registry, &journal);
+    assert!(journal.is_file(), "the list was changed");
+    std::fs::remove_file(&registry).unwrap();
+    drop_unused_undo_record(&registry, &journal);
+    assert!(!journal.is_file());
 }
