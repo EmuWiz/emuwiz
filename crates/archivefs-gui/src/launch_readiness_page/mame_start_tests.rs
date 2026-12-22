@@ -191,8 +191,10 @@ fn the_panel_starts_a_set_that_was_repaired_after_a_refused_start() {
     let fixture = Fixture::new("");
     let original = std::fs::read(&fixture.set).unwrap();
     std::fs::write(&fixture.set, b"an exchanged set, longer").unwrap();
-    let mut state = StandaloneLaunchState::default();
-    refused_as_changed(play(&mut state, fixture.request()));
+    // The held answer is found out of date and dropped (what a refused start
+    // does), by asking the check itself so this holds for any route.
+    let refusal = crate::arcade_mame_probe::still_holds(&fixture.exe, &fixture.set);
+    assert!(refusal.is_err_and(|text| text.contains(CHANGED)));
     // Repaired, and the panel has just checked it for itself: not refused for
     // the answer that was dropped. (Same size and a fresh time: a new stamp.)
     std::fs::write(&fixture.set, original).unwrap();
