@@ -6,6 +6,7 @@ use archivefs_core::dat::catalogue_selection::{
     CatalogueAvailability, InstalledCatalogueSummary, list_installed_catalogues,
 };
 use archivefs_core::dat::library_identity_summary::DatProvenanceFreshness;
+use archivefs_core::dat::other_version::{OtherVersion, other_version_of_game};
 use archivefs_core::{Database, LibraryDatState};
 use std::sync::mpsc::{self, Receiver};
 
@@ -154,6 +155,10 @@ pub(super) struct State {
     game: Option<i64>,
     receiver: Option<Receiver<Guidance>>,
     result: Option<Guidance>,
+    /// Whether the catalogue lists another version, going by the file name.
+    /// Arrives after the result, because catalogues are read for it.
+    version_receiver: Option<Receiver<OtherVersion>>,
+    other_version: Option<OtherVersion>,
 }
 
 impl State {
@@ -221,15 +226,31 @@ impl State {
             let context = context.clone();
             let (sender, receiver) = mpsc::channel();
             self.receiver = Some(receiver);
+            let (version_sender, version_receiver) = mpsc::channel();
+            self.version_receiver = Some(version_receiver);
             crate::gui_v2::backend::spawn_worker(move || {
                 // Counted against the storage's reader budget; a game whose
                 // storage is not answering is not looked at.
                 let permit =
                     crate::storage_gate::permit_waiting(&game.archive.absolute_path, 0).ok();
                 let result = read_game(&game, permit.is_some());
+                drop(permit);
+                let verified = dat_verified_now(&game, Some(&result));
                 let _ = sender.send(result);
                 context.request_repaint();
+                if !verified && let Some(found) = read_other_version(&game) {
+                    let _ = version_sender.send(found);
+                    context.request_repaint();
+                }
             });
+        }
+        if let Some(found) = self
+            .version_receiver
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            self.other_version = Some(found);
+            self.version_receiver = None;
         }
         if let Some(receiver) = &self.receiver {
             match receiver.try_recv() {
@@ -276,6 +297,17 @@ fn file_state_if(game: &Game, look: bool) -> (Option<std::fs::Metadata>, bool) {
                 == game.archive.modified_time_unix_seconds
     });
     (metadata, unchanged)
+}
+
+/// Reads the catalogues of the game's system, never the game: for the worker.
+fn read_other_version(game: &Game) -> Option<OtherVersion> {
+    let file_name = game.archive.absolute_path.file_name()?.to_str()?;
+    let database = Database::open_read_only(&archivefs_core::default_database_path().ok()?).ok()?;
+    let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot().ok()?;
+    let id = game.archive.id;
+    other_version_of_game(&database, id, file_name, &game.platform, snapshot.inputs())
+        .ok()
+        .flatten()
 }
 
 fn read_game(game: &Game, look: bool) -> Guidance {
@@ -608,6 +640,13 @@ impl super::App {
         }
         if let Some(route) = self.show_why_unchecked(ui, game) {
             self.go_verification(route);
+        }
+        if !dat_verified_now(game, Some(&guidance))
+            && let Some(found) = &self.review.verification_guidance.other_version
+        {
+            for line in [found.sentence().as_str(), found.next_step()] {
+                ui.add(eframe::egui::Label::new(line).wrap());
+            }
         }
     }
 

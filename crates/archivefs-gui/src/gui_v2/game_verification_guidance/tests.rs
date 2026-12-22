@@ -928,7 +928,7 @@ fn the_unloaded_card_never_says_verified() {
     app.review.verification_guidance = State {
         game: Some(game.archive.id),
         receiver: Some(receiver),
-        result: None,
+        ..State::default()
     };
     let output = context.run(eframe::egui::RawInput::default(), |context| {
         eframe::egui::CentralPanel::default().show(context, |ui| {
@@ -991,4 +991,47 @@ fn each_reason_a_game_is_unchecked_opens_the_page_that_fixes_it_and_never_acts()
     );
     // The one-game check already has its one button, which the card points at.
     assert_eq!(button(CheckFix::CheckNow), None);
+}
+
+#[test]
+fn another_version_in_the_catalogue_is_shown_as_likely_and_never_for_a_verified_game() {
+    let game = fixture("Amiga", "lha").game;
+    let found = archivefs_core::dat::other_version::other_version(
+        "Pirates_v1.4_0552.lha",
+        ["Pirates_v1.5_0552.lha"],
+    );
+    assert!(found.is_some());
+    for (reason, shown) in [
+        ("Audit has no usable exact result", true),
+        ("Verified", false),
+    ] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.review.verification_guidance = State {
+            game: Some(game.archive.id),
+            result: Some(guidance(reason, "", Action::Recheck)),
+            other_version: found.clone(),
+            ..State::default()
+        };
+        let output = context.run(eframe::egui::RawInput::default(), |context| {
+            eframe::egui::CentralPanel::default().show(context, |ui| {
+                app.detail_verification_guidance(ui, &game);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        let text = texts.join(" ");
+        assert_eq!(
+            text.contains("you likely have version 1.4"),
+            shown,
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("You can keep the game as it is."),
+            shown,
+            "{text}"
+        );
+    }
 }
