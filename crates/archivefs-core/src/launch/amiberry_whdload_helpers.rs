@@ -1,24 +1,41 @@
 //! Whether Amiberry has the Amiga helper files a WHDLoad game needs.
 //!
-//! Amiberry does not bundle WHDLoad. Its own "Update WHDBooter files" button
-//! fetches it into the folder `whdboot_path` in `amiberry.conf` names, as the
-//! file `WHDLoad`; the Kickstart relocation tables (`kick….RTB`) go into
-//! `save-data/Kickstarts` below it (read from Amiberry 8.5.0). Without WHDLoad
-//! Amiberry opens and the game does not start, so EmuWiz looks first. It only
-//! reads; nothing is fetched and nothing in Amiberry is changed.
+//! Read from Amiberry's source, 4.1.2 to 8.6.0. `whdboot_path` in
+//! `amiberry.conf` names the folder. Up to 8.4.2 Amiberry brought WHDLoad and
+//! the Kickstart relocation tables (`kick….RTB`) with it; from 8.5.0 on its
+//! own "Update WHDBooter files" button fetches them. The places are the same:
+//! the file `WHDLoad` in that folder and `save-data/Kickstarts` below it.
+//!
+//! WHDLoad may also be in the start drive (`boot-data.zip`, else the folder
+//! `boot-data`): every version adds that drive's `C` to the Amiga's search
+//! path. Its `Devs` is not added to `DEVS:`, so a table there is not found and
+//! does not count.
+//!
+//! Without WHDLoad Amiberry opens and the game does not start, so EmuWiz looks
+//! first. It only reads; nothing is fetched and nothing in Amiberry is changed.
 
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 pub use super::amiberry_kickstarts::KickstartPlaces;
 use super::amiberry_kickstarts::{self, HandedOver};
+use crate::dat::archive::limits::ArchiveLimits;
+use crate::dat::archive::zip_preflight::preflight_zip;
 use crate::identity_source::whdload::ParsedWHDLoadSlave;
 
 const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
 const MAX_KICKSTART_ENTRIES: usize = 4096;
 /// The first slave version whose header says which Kickstart the game needs.
 const KICKSTART_IN_HEADER: u16 = 16;
+/// The newest version whose source was read. A newer one, or a program that
+/// does not say its version, may find its files elsewhere: Play stays.
+const READ_UP_TO: (u32, u32) = (8, 6);
+/// Moves `save-data` elsewhere when Amiberry finds it in its environment.
+const SAVE_DATA_ELSEWHERE: &str = "WHDBOOT_SAVE_DATA";
+/// The start drive is small; more than this is not one.
+const MAX_BOOT_DRIVE_ENTRIES: usize = 20_000;
 /// The tables Amiberry's own button fetches.
 const FETCHED_TABLES: &[&str] = &[
     "kick33180.a500.rtb",
@@ -96,7 +113,7 @@ pub fn check_amiberry_helpers(
     };
     let mut missing = Vec::new();
     let mut unknown = None;
-    match look_for_file(&folder.join("WHDLoad")) {
+    match look_for_whdload(&folder) {
         Look::There => {}
         Look::Absent => missing.push("the Amiga helper program WHDLoad".to_string()),
         Look::Unknown(why) => unknown = Some(why),
@@ -118,7 +135,8 @@ pub fn check_amiberry_helpers(
             Look::There => {}
             Look::Absent => probably.push(format!(
                 "Amiberry does not have the file {name}.RTB, which this game probably needs. In \
-                 Amiberry, open Paths and press \"Update WHDBooter files\"."
+                 Amiberry, open Paths and press \"Update WHDBooter files\" (this needs the \
+                 internet)."
             )),
             Look::Unknown(why) => unknown = unknown.or(Some(why)),
         }
@@ -127,7 +145,7 @@ pub fn check_amiberry_helpers(
     if !missing.is_empty() {
         said.push(format!(
             "Amiberry does not have {}. In Amiberry, open Paths and press \"Update WHDBooter \
-             files\". EmuWiz looked in {}.",
+             files\" (this needs the internet). EmuWiz looked in {}.",
             missing.join(" and "),
             folder.display()
         ));
@@ -150,8 +168,28 @@ pub fn check_amiberry_helpers(
     said.extend(kickstarts.missing);
     probably.extend(kickstarts.probably);
     unknown = unknown.or(kickstarts.unknown);
+    let elsewhere = match executable.and_then(amiberry_kickstarts::version_of) {
+        None => Some("EmuWiz cannot tell which version of Amiberry this is"),
+        Some((major, minor, _)) if (major, minor) > READ_UP_TO => {
+            Some("EmuWiz does not know this version of Amiberry yet")
+        }
+        Some(_) if std::env::var_os(SAVE_DATA_ELSEWHERE).is_some() => {
+            Some("this computer is set to keep Amiberry's save-data folder elsewhere")
+        }
+        Some(_) => None,
+    };
     AmiberryStart {
-        check: judged(said, probably, unknown, slave),
+        check: match elsewhere {
+            Some(why) if !said.is_empty() => {
+                said.extend(probably);
+                HelperCheck::NotChecked(format!(
+                    "Not checked: {why}, so it may have what it needs in another place. You can \
+                     try to play it as it is. If the game does not start: {}",
+                    said.join(" ")
+                ))
+            }
+            _ => judged(said, probably, unknown, slave),
+        },
         hand_over: kickstarts.hand_over,
     }
 }
@@ -207,7 +245,7 @@ fn not_checked(why: &str) -> HelperCheck {
     HelperCheck::NotChecked(format!(
         "Not checked: {why}, so EmuWiz cannot tell whether the Amiga helper program WHDLoad is \
          there. If the game does not start, press \"Update WHDBooter files\" on Amiberry's Paths \
-         page."
+         page (this needs the internet)."
     ))
 }
 
@@ -265,6 +303,69 @@ fn relocation_table(slave: &ParsedWHDLoadSlave) -> Option<String> {
     // The header holds the whole file name ("kick34005.A500"); WHDLoad only
     // puts "DEVS:Kickstarts/" before it (autodoc, ws_kickname).
     Some(format!("{name}.RTB"))
+}
+
+/// WHDLoad beside the start drive, or in the drive's own `C`.
+fn look_for_whdload(folder: &Path) -> Look {
+    match look_for_file(&folder.join("WHDLoad")) {
+        Look::Absent => {}
+        other => return other,
+    }
+    let packed = folder.join("boot-data.zip");
+    match std::fs::metadata(&packed) {
+        Ok(_) => return look_in_boot_drive(&packed),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Look::Unknown(format!("{} could not be read ({error})", packed.display()));
+        }
+    }
+    let drive = folder.join("boot-data");
+    let entries = match std::fs::read_dir(&drive) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Look::Absent,
+        Err(error) => {
+            return Look::Unknown(format!("{} could not be read ({error})", drive.display()));
+        }
+    };
+    entries
+        .take(MAX_KICKSTART_ENTRIES)
+        .flatten()
+        .filter(|entry| entry.file_name().eq_ignore_ascii_case("c"))
+        .map(|entry| look_for_table(&entry.path(), "WHDLoad"))
+        .find(|look| !matches!(look, Look::Absent))
+        .unwrap_or(Look::Absent)
+}
+
+/// Reads the names in the ZIP's own list only; nothing is unpacked.
+fn look_in_boot_drive(packed: &Path) -> Look {
+    let limits = ArchiveLimits {
+        max_members: MAX_BOOT_DRIVE_ENTRIES,
+        ..ArchiveLimits::default()
+    };
+    let listed = File::open(packed)
+        .and_then(|mut file| {
+            let length = file.metadata()?.len();
+            Ok(preflight_zip(
+                &mut file,
+                length,
+                &limits,
+                &AtomicBool::new(false),
+            ))
+        })
+        .ok()
+        .and_then(Result::ok);
+    let Some(listed) = listed else {
+        return Look::Unknown(format!("{} could not be read", packed.display()));
+    };
+    if listed.entries.iter().any(|entry| {
+        !entry.is_directory
+            && entry.logical_size > 0
+            && entry.name_raw.eq_ignore_ascii_case(b"C/WHDLoad")
+    }) {
+        Look::There
+    } else {
+        Look::Absent
+    }
 }
 
 fn look_for_file(path: &Path) -> Look {
@@ -413,6 +514,65 @@ mod tests {
         assert_eq!(lab.check(), HelperCheck::Present);
     }
 
+    /// Every version adds the start drive's C to the search path.
+    #[test]
+    fn whdload_in_the_start_drive_counts_and_a_table_there_does_not() {
+        use std::io::Write;
+        let mut lab = Lab::new();
+        let packed = lab.boot().join("boot-data.zip");
+        let pack = |names: &[&str]| {
+            let mut zip = zip::ZipWriter::new(File::create(&packed).unwrap());
+            for name in names {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(b"made up").unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        pack(&["C/Assign", "S/WHDLoad", "C/WHDLoad.prefs"]);
+        assert!(lab.missing().contains("helper program WHDLoad"));
+        // One the player made; capitals make no difference to the Amiga.
+        pack(&["c/whdload", "Devs/Kickstarts/kick34005.A500.RTB"]);
+        assert_eq!(lab.check(), HelperCheck::Present);
+        lab.slave.kick_name = Some("kick34005.A500".into());
+        assert!(lab.missing().contains("kick34005.A500.RTB"));
+        lab.slave.kick_name = None;
+        // The folder is used only when there is no ZIP.
+        std::fs::create_dir_all(lab.boot().join("boot-data/C")).unwrap();
+        lab.add("boot-data/C/WHDLoad");
+        pack(&["C/Assign"]);
+        lab.missing();
+        std::fs::write(&packed, b"not a ZIP").unwrap();
+        assert!(
+            lab.not_checked()
+                .contains("boot-data.zip could not be read")
+        );
+        std::fs::remove_file(&packed).unwrap();
+        assert_eq!(lab.check(), HelperCheck::Present);
+    }
+
+    #[test]
+    fn a_version_nobody_looked_at_keeps_play() {
+        let mut lab = Lab::new();
+        for (program, why) in [
+            ("/usr/bin/amiberry", "cannot tell which version"),
+            ("/apps/Amiberry-8.7.0-x86_64.AppImage", "does not know this"),
+        ] {
+            lab.program = program;
+            let said = lab.not_checked();
+            assert!(said.contains(why), "{said}");
+            assert!(said.contains("try to play"), "{said}");
+            assert!(said.contains("helper program WHDLoad"), "{said}");
+        }
+        // Versions that brought WHDLoad with them keep it in the same place.
+        lab.program = "/apps/Amiberry-8.4.2-x86_64.AppImage";
+        lab.missing();
+        lab.add("WHDLoad");
+        assert_eq!(lab.check(), HelperCheck::Present);
+        lab.program = "/usr/bin/amiberry";
+        assert_eq!(lab.check(), HelperCheck::Present);
+    }
+
     #[test]
     fn a_kickstart_the_game_names_needs_its_table() {
         let mut lab = Lab::new();
@@ -513,7 +673,7 @@ mod tests {
         lab.program = "/apps/amiberry";
         let start = lab.start();
         assert!(start.arguments().is_empty());
-        assert!(lab.missing().contains("cannot tell which version"));
+        assert!(lab.not_checked().contains("cannot tell which version"));
         lab.program = "/apps/Amiberry-8.5.0-x86_64.AppImage";
 
         // A drive that is away is named; the files are not "missing" from it.

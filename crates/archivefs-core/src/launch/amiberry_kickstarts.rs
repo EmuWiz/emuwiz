@@ -387,7 +387,7 @@ fn what_to_do(start: &Start<'_>, name: &str, version: Option<(u32, u32, u32)>) -
 
 /// `Amiberry-8.5.0-x86_64.AppImage` says its version; a program that does not
 /// is of an unknown version. A link is followed to the file it names.
-fn version_of(executable: &Path) -> Option<(u32, u32, u32)> {
+pub(super) fn version_of(executable: &Path) -> Option<(u32, u32, u32)> {
     let named = |path: &Path| {
         let name = path.file_name()?.to_str()?;
         let version = crate::emulator_inventory::version_from_file_name(name)?;
@@ -853,6 +853,42 @@ fn read_rom(path: &Path) -> std::io::Result<Option<(Stamp, Rom)>> {
     )))
 }
 
+/// Made-up bytes of this size whose CRC32 is `wanted`: no real ROM in tests.
+#[cfg(test)]
+pub(super) fn made_up_rom(size: usize, wanted: u32) -> Vec<u8> {
+    let table: Vec<u32> = (0..256u32)
+        .map(|byte| {
+            (0..8).fold(byte, |crc, _| {
+                if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                }
+            })
+        })
+        .collect();
+    let mut bytes = vec![0x4e_u8; size - 4];
+    let mut state = bytes.iter().fold(u32::MAX, |state, byte| {
+        table[((state ^ u32::from(*byte)) & 0xff) as usize] ^ (state >> 8)
+    });
+    let mut back = !wanted;
+    let mut steps = Vec::new();
+    for _ in 0..4 {
+        let step = table
+            .iter()
+            .position(|entry| entry >> 24 == back >> 24)
+            .unwrap();
+        steps.push(step as u32);
+        back = (back ^ table[step]) << 8;
+    }
+    for step in steps.into_iter().rev() {
+        bytes.push(((state ^ step) & 0xff) as u8);
+        state = table[step as usize] ^ (state >> 8);
+    }
+    assert_eq!(!state, wanted);
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,40 +926,4 @@ mod tests {
         let printed = format!("x {path}").into_bytes();
         assert_eq!(without_paths(printed.clone(), &[], true), printed);
     }
-}
-
-/// Made-up bytes of this size whose CRC32 is `wanted`: no real ROM in tests.
-#[cfg(test)]
-pub(super) fn made_up_rom(size: usize, wanted: u32) -> Vec<u8> {
-    let table: Vec<u32> = (0..256u32)
-        .map(|byte| {
-            (0..8).fold(byte, |crc, _| {
-                if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xedb8_8320
-                } else {
-                    crc >> 1
-                }
-            })
-        })
-        .collect();
-    let mut bytes = vec![0x4e_u8; size - 4];
-    let mut state = bytes.iter().fold(u32::MAX, |state, byte| {
-        table[((state ^ u32::from(*byte)) & 0xff) as usize] ^ (state >> 8)
-    });
-    let mut back = !wanted;
-    let mut steps = Vec::new();
-    for _ in 0..4 {
-        let step = table
-            .iter()
-            .position(|entry| entry >> 24 == back >> 24)
-            .unwrap();
-        steps.push(step as u32);
-        back = (back ^ table[step]) << 8;
-    }
-    for step in steps.into_iter().rev() {
-        bytes.push(((state ^ step) & 0xff) as u8);
-        state = table[step as usize] ^ (state >> 8);
-    }
-    assert_eq!(!state, wanted);
-    bytes
 }

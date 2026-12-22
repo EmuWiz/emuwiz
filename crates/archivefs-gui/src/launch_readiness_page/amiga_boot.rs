@@ -409,7 +409,7 @@ mod tests {
             },
         });
         request.profile.emulator = archivefs_core::patch_manager::AmigaEmulatorKind::Amiberry;
-        request.profile.executable = Some("/disposable/amiberry".into());
+        request.profile.executable = Some("/disposable/Amiberry-8.5.0-x86_64.AppImage".into());
         request.profile.configuration = Some(settings.clone());
         request.profile.eligible = true;
         request.profile.kickstart =
