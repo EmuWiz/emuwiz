@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 /// Lists up to this long are looked at in the frame itself, as a change on a
 /// local disk is then seen at once.
 const AT_ONCE: usize = 200;
+/// Whether the files of this list are looked at beside the window.
+pub(super) fn is_long(list: &DatSourceRegistry) -> bool {
+    list.entries().len() > AT_ONCE
+}
+
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 type Look = Option<Bounded<FileFacts>>;
@@ -24,6 +29,10 @@ type Looks = HashMap<PathBuf, Look>;
 #[derive(Default)]
 pub(super) struct FileLooks {
     held: Looks,
+    /// How often something else was seen than before.
+    changes: u64,
+    /// The list all files of which were asked for.
+    asked_for: Option<u64>,
     at: Option<Instant>,
     looking: Option<Receiver<Looks>>,
     /// The list changed while it was being looked at.
@@ -32,22 +41,32 @@ pub(super) struct FileLooks {
 }
 
 impl FileLooks {
-    /// Takes up what was seen and looks again when it is time. Returns whether
-    /// a look is under way, so the page has to be drawn again for it.
+    pub(super) fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Takes up what was seen, of the list and of the files in `also`, and
+    /// looks again when it is time. Returns whether a look is under way, so the
+    /// page has to be drawn again for it.
     pub(super) fn poll(
         &mut self,
         storage: &StorageWatch,
         list: &DatSourceRegistry,
+        also: Vec<PathBuf>,
         changed: bool,
     ) -> bool {
-        if list.entries().len() <= AT_ONCE {
+        if !is_long(list) {
             return false;
         }
         self.again |= changed;
         if let Some(looking) = &self.looking {
             match looking.try_recv() {
                 Err(TryRecvError::Empty) => return true,
-                Ok(held) => self.held = held,
+                Ok(held) if held != self.held => {
+                    self.held = held;
+                    self.changes += 1;
+                }
+                Ok(_) => {}
                 Err(TryRecvError::Disconnected) => {}
             }
             self.looking = None;
@@ -55,12 +74,14 @@ impl FileLooks {
         }
         let due = self.again
             || self.at.is_none_or(|at| at.elapsed() >= LOOK_EVERY)
-            || self.held.len() < list.entries().len() && !self.knows_all(list);
+            || self.asked_for != Some(list.revision()) && !self.knows_all(list);
         if !due {
             return false;
         }
         self.again = false;
-        let paths: Vec<PathBuf> = list.entries().iter().map(|e| e.path.clone()).collect();
+        self.asked_for = Some(list.revision());
+        let listed = list.entries().iter().map(|entry| entry.path.clone());
+        let paths: Vec<PathBuf> = listed.chain(also).collect();
         let storage = storage.clone();
         let (answer, looking) = channel();
         let started = std::thread::Builder::new()
@@ -100,7 +121,7 @@ impl FileLooks {
         list: &DatSourceRegistry,
         entry: &DatSourceEntry,
     ) -> Look {
-        if list.entries().len() <= AT_ONCE {
+        if !is_long(list) {
             storage.stat_shown(&entry.path, true).known()
         } else {
             self.held.get(&entry.path).cloned().flatten()
@@ -151,12 +172,18 @@ mod tests {
             "nothing is looked at by the window itself"
         );
         let settle = |looks: &mut FileLooks, changed: bool| {
-            assert!(looks.poll(&storage, &list, changed), "a look was started");
-            while looks.poll(&storage, &list, false) {
+            assert!(
+                looks.poll(&storage, &list, Vec::new(), changed),
+                "a look was started"
+            );
+            while looks.poll(&storage, &list, Vec::new(), false) {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
         settle(&mut looks, false);
+        assert_eq!(looks.changes(), 1);
+        settle(&mut looks, true);
+        assert_eq!(looks.changes(), 1, "the same was seen");
         assert!(matches!(
             looks.look(&storage, &list, &first),
             Some(Bounded::Answered(facts)) if facts.size == 1

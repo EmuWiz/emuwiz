@@ -33,6 +33,7 @@ impl DatSourceRegistry {
     /// Makes the same change here. An entry that is there already stays as it
     /// is: it may have been edited.
     pub fn take_up(&mut self, change: &ListChange) {
+        self.changed();
         if let Some(out) = &change.taken_out {
             self.remove_recorded(&out.ids, &out.batch, out.unix_seconds, &out.folder);
         }

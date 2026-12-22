@@ -9,7 +9,7 @@ use archivefs_core::dat::updates::{load_managed_dat_state, resolve_current_manag
 
 #[derive(Default)]
 pub(super) struct Coordinator {
-    histories: BTreeMap<String, CheckHistory>,
+    histories: kept::Counted<BTreeMap<String, CheckHistory>>,
     cooldowns: BTreeMap<String, u64>,
     pub(super) job: Option<Receiver<BatchResult>>,
 }
@@ -29,6 +29,12 @@ pub(crate) struct HealthRow {
     pub(crate) assessment: Assessment,
     pub(crate) plan: PlanDisposition,
     pub(crate) explanation: String,
+}
+
+impl Coordinator {
+    pub(super) fn history_changes(&self) -> u64 {
+        self.histories.changes()
+    }
 }
 
 fn service(provider: ManagedDatProvider) -> &'static str {
@@ -536,8 +542,9 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
         }
         egui::CollapsingHeader::new("Details for each catalogue").default_open(false).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("dat-health-overview").max_height(340.0).show(ui, |ui| {
+                let listed = view.update_health.len();
                 for (index, row) in view.update_health.iter().enumerate() {
-                    ui.push_id(index, |ui| {
+                    long_list::row(ui, listed, index, |ui| {
                         ui.separator();
                         ui.strong(format!("{} · {}", row.name, row.assessment.health.label()));
                         ui.label(format!("Installed: {} · Available: {} · Last checked: {}",
