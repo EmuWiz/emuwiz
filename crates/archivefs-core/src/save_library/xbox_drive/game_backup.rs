@@ -150,6 +150,28 @@ struct Item {
     entry: Entry,
 }
 
+/// The one entry named `name` in `folder`. Two entries with that name
+/// (letter case aside) are damage: EmuWiz never picks one of them.
+fn find_one(
+    drive: &mut Drive,
+    fatx: &Fatx,
+    folder: u32,
+    name: &str,
+    shown: &str,
+) -> Result<Option<Entry>, XboxDriveError> {
+    let mut found = fatx
+        .list(drive, folder)?
+        .into_iter()
+        .filter(|e| e.name.eq_ignore_ascii_case(name));
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(XboxDriveError::Damaged(format!(
+            "the drive lists {shown} twice"
+        )));
+    }
+    Ok(first)
+}
+
 /// `UDATA` or `TDATA`'s folder for `title_id`, or `None` when there is none.
 fn title_folder(
     drive: &mut Drive,
@@ -157,15 +179,14 @@ fn title_folder(
     area: &str,
     title_id: &str,
 ) -> Result<Option<Entry>, XboxDriveError> {
-    let Some(top) = fatx.find(drive, fatx.root_cluster, area)? else {
+    let Some(top) = find_one(drive, fatx, fatx.root_cluster, area, area)? else {
         return Ok(None);
     };
     if !top.directory {
         return Err(XboxDriveError::Damaged(format!("{area} is not a folder")));
     }
-    Ok(fatx
-        .find(drive, top.first_cluster, title_id)?
-        .filter(|e| e.directory))
+    let shown = format!("{area}/{}", title_id.to_ascii_uppercase());
+    Ok(find_one(drive, fatx, top.first_cluster, title_id, &shown)?.filter(|e| e.directory))
 }
 
 /// Every folder and file under `folder` (itself first), as paths starting
@@ -446,6 +467,85 @@ fn room_for(folder: &Path, bytes: u64) -> Result<(), String> {
     }
 }
 
+/// Everything a game backup copies, as listed from the drive: the items,
+/// their file bytes, which areas they are in, and the game's name.
+struct Listing {
+    items: Vec<Item>,
+    total: u64,
+    areas: Vec<&'static str>,
+    title_data: TitleDataChoice,
+    name: Option<String>,
+}
+
+impl Listing {
+    /// Whether two listings name the same files and folders with the same
+    /// folder entries (sizes, clusters, attributes and times).
+    fn same_as(&self, other: &Listing) -> bool {
+        self.title_data == other.title_data
+            && self.name == other.name
+            && self.items.len() == other.items.len()
+            && self
+                .items
+                .iter()
+                .zip(&other.items)
+                .all(|(a, b)| a.path == b.path && a.entry.raw == b.entry.raw)
+    }
+}
+
+fn list_game(
+    drive: &mut Drive,
+    fatx: &Fatx,
+    title_id: &str,
+    include_title_data: bool,
+) -> Result<Listing, String> {
+    let text = |e: XboxDriveError| e.to_string();
+    let udata = title_folder(drive, fatx, "UDATA", title_id)
+        .map_err(text)?
+        .ok_or("This game has no saves on this drive.")?;
+    let mut total = 0;
+    let mut items = Vec::new();
+    tree(drive, fatx, &udata, "UDATA", &mut items, &mut total).map_err(text)?;
+    under(&mut items, "UDATA", &udata);
+    // A title folder with settings only holds no save to keep.
+    if !items.iter().any(|i| {
+        i.entry.directory && is_hex_id(&i.entry.name, 12) && i.path.matches('/').count() == 2
+    }) {
+        return Err("This game has no saves on this drive.".into());
+    }
+    let mut areas = vec!["UDATA"];
+    let title_data = if include_title_data {
+        match title_folder(drive, fatx, "TDATA", title_id).map_err(text)? {
+            None => TitleDataChoice::NoneOnDrive,
+            Some(tdata) => {
+                let mut more = Vec::new();
+                tree(drive, fatx, &tdata, "TDATA", &mut more, &mut total).map_err(text)?;
+                under(&mut more, "TDATA", &tdata);
+                items.extend(more);
+                areas.push("TDATA");
+                TitleDataChoice::Included
+            }
+        }
+    } else {
+        TitleDataChoice::NotIncluded
+    };
+    let name = title_name(drive, fatx, &udata).map_err(text)?;
+    Ok(Listing {
+        items,
+        total,
+        areas,
+        title_data,
+        name,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: runs on the drive between the first listing and the
+    /// first hash, as a program changing the drive then would.
+    pub(super) static AFTER_FIRST_LISTING: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn backup_held(
     image: &Path,
     title_id: &str,
@@ -456,47 +556,46 @@ fn backup_held(
     cancel: &AtomicBool,
 ) -> Result<GameBackup, String> {
     let text = |e: XboxDriveError| e.to_string();
-    let mut drive = Drive::open(image).map_err(text)?;
-    let fatx = Fatx::open(&mut drive).map_err(text)?;
-    let udata = title_folder(&mut drive, &fatx, "UDATA", title_id)
-        .map_err(text)?
-        .ok_or("This game has no saves on this drive.")?;
-    let mut total = 0;
-    let mut items = Vec::new();
-    tree(&mut drive, &fatx, &udata, "UDATA", &mut items, &mut total).map_err(text)?;
-    under(&mut items, "UDATA", &udata);
-    // A title folder with settings only holds no save to keep.
-    if !items.iter().any(|i| {
-        i.entry.directory && is_hex_id(&i.entry.name, 12) && i.path.matches('/').count() == 2
-    }) {
-        return Err("This game has no saves on this drive.".into());
-    }
-    let mut areas = vec!["UDATA"];
-    let title_data = if include_title_data {
-        match title_folder(&mut drive, &fatx, "TDATA", title_id).map_err(text)? {
-            None => TitleDataChoice::NoneOnDrive,
-            Some(tdata) => {
-                let mut more = Vec::new();
-                tree(&mut drive, &fatx, &tdata, "TDATA", &mut more, &mut total).map_err(text)?;
-                under(&mut more, "TDATA", &tdata);
-                items.extend(more);
-                areas.push("TDATA");
-                TitleDataChoice::Included
-            }
-        }
-    } else {
-        TitleDataChoice::NotIncluded
+    // A first look, only to refuse early (no room, nothing to back up)
+    // before the drive is read in full.
+    let first = {
+        let mut drive = Drive::open(image).map_err(text)?;
+        let fatx = Fatx::open(&mut drive).map_err(text)?;
+        list_game(&mut drive, &fatx, title_id, include_title_data)?
     };
-    let name = title_name(&mut drive, &fatx, &udata).map_err(text)?;
     let title_upper = title_id.to_ascii_uppercase();
     let game_root = root.join(&title_upper);
     std::fs::create_dir_all(&game_root).map_err(|e| e.to_string())?;
     // Before anything is copied: the files, plus their manifest.
-    room_for(&game_root, total.saturating_add(1024 * 1024))?;
+    room_for(&game_root, first.total.saturating_add(1024 * 1024))?;
     if cancelled(cancel) {
         return Err(GAME_BACKUP_CANCELLED.into());
     }
+    #[cfg(test)]
+    if let Some(change) = AFTER_FIRST_LISTING.with(std::cell::Cell::get) {
+        change(image);
+    }
     let (before_sha, before_size) = hash_cancellable(image, cancel)?;
+    // What is copied is listed again after that hash, so the hash after the
+    // copy covers the listing too (without a kernel lease, as on a network
+    // drive, the hashes are the only protection). A listing that changed
+    // meanwhile means the drive changed: refused.
+    let mut drive = Drive::open(image).map_err(text)?;
+    let fatx = Fatx::open(&mut drive).map_err(text)?;
+    let Listing {
+        items,
+        total,
+        areas,
+        title_data,
+        name,
+    } = {
+        let again = list_game(&mut drive, &fatx, title_id, include_title_data)?;
+        if !again.same_as(&first) {
+            return Err("The drive changed while the game's saves were being read (another program may be using it), so nothing was kept. EmuWiz only read the drive. Close xemu and back up again.".into());
+        }
+        again
+    };
+    room_for(&game_root, total.saturating_add(1024 * 1024))?;
     let id = format!("{now}-{:09}", nanos());
     let partial = game_root.join(format!(".partial-{id}"));
     let published = game_root.join(&id);
