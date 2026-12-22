@@ -638,7 +638,15 @@ fn restore_held(
             .and_then(|()| to.sync_all());
         if let Err(error) = copied {
             remove_staged();
-            return Err(not(error.to_string()));
+            let full = error.raw_os_error() == Some(28);
+            return Err(not(format!(
+                "EmuWiz could not copy the backup next to the drive ({error}){}. The partial copy was removed. Nothing was changed.",
+                if full {
+                    ": the disk is full. Free some space and try again"
+                } else {
+                    ""
+                }
+            )));
         }
     }
     // The new drive must end up with the same owner as the old one; EmuWiz

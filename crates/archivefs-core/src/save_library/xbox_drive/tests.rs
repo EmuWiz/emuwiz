@@ -1314,7 +1314,10 @@ fn a_disk_filling_during_the_restore_copy_changes_nothing() {
     let refused = j.restore(&preview, &closed);
     DRIVE_COPY_FAILS_MIDWAY.with(|fail| fail.set(false));
     let why = refused.unwrap_err();
-    assert!(why.contains("Nothing was changed"), "{why}");
+    assert!(
+        why.contains("the disk is full") && why.ends_with("Nothing was changed."),
+        "{why}"
+    );
     assert_eq!(first_save_bytes(&j.drive), j.played);
     assert!(drive_restores(&j.drive, &j.backups, &j.receipts).is_empty());
     assert!(
