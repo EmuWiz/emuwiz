@@ -38,9 +38,9 @@ pub const FREE_SPACE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 /// The record a recovery writes beside the recovered files. No snapshot may
 /// hold a file of this name, so the record can never replace one.
 pub const RECOVERY_RECEIPT_NAME: &str = "EMUWIZ-RECOVERY.json";
-/// Default ceiling for everything the store holds.
 /// The pause before the extra read on storage without a kernel watch.
 const UNWATCHED_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Default ceiling for everything the store holds.
 pub const DEFAULT_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// How it was established that the save was not being written while it was
@@ -217,6 +217,16 @@ impl SnapshotBody {
     pub fn closed_copy(&self) -> bool {
         self.boundary == CaptureBoundary::EmulatorClosedObserved
             && !matches!(self.structure, Some(StructureCheck::Problems { .. }))
+    }
+
+    /// [`Self::clean_recovery_point`] with or without the kernel watch: kept
+    /// by retention exactly as before the watch was required.
+    pub fn closed_clean_point(&self) -> bool {
+        self.closed_copy()
+            && self
+                .preceding_session
+                .as_ref()
+                .is_some_and(PrecedingSession::clean)
     }
 
     /// **Session status.** An abnormal termination was actually observed in
@@ -1168,6 +1178,9 @@ impl SnapshotStore {
                     checks.push("no kernel watch on this storage: each file was read again after a short pause and matched, which makes a mid-write copy unlikely but does not rule it out".to_string());
                 }
             }
+            _ if closed && !settled => checks.push(
+                "UNVERIFIED: the save changed during a short pause after the copy, so this copy may have been taken mid-write".to_string(),
+            ),
             _ => checks.push(format!(
                 "UNVERIFIED: it could not be established that {emulator} was closed; this copy may have been taken mid-write"
             )),
@@ -1511,20 +1524,24 @@ impl SnapshotStore {
             //     cannot push the last unsuspected one out);
             //  3. the newest safe copy after a session known to have ended
             //     normally.
-            //  4. the newest copy taken with the emulator closed, with or
-            //     without the kernel watch (storage without leases), so no
-            //     copy loses the protection it had before the watch was
+            //  4-6. the same three for copies taken with the emulator closed,
+            //     with or without the kernel watch (storage without leases),
+            //     so no copy loses the protection it had before the watch was
             //     required. An unwatched copy never takes protection away
             //     from a verified one: 1 to 3 still pick verified copies.
             let protected: BTreeSet<usize> = [
                 snapshots.iter().rposition(|m| m.body.safe_copy()),
-                snapshots.iter().rposition(|m| m.body.closed_copy()),
                 snapshots
                     .iter()
                     .rposition(|m| m.body.safe_copy() && !m.body.after_observed_abnormal_end()),
                 snapshots
                     .iter()
                     .rposition(|m| m.body.clean_recovery_point()),
+                snapshots.iter().rposition(|m| m.body.closed_copy()),
+                snapshots
+                    .iter()
+                    .rposition(|m| m.body.closed_copy() && !m.body.after_observed_abnormal_end()),
+                snapshots.iter().rposition(|m| m.body.closed_clean_point()),
             ]
             .into_iter()
             .flatten()

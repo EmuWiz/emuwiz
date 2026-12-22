@@ -147,9 +147,9 @@ pub struct TimelineEntry {
     pub profile: String,
     pub source: PathBuf,
     pub boundary: CaptureBoundary,
-    /// True only for a snapshot taken at a verified safe point.
     /// What the copy can be relied on for (the label the player reads).
     pub safety: CopySafety,
+    /// True only for a snapshot taken at a verified safe point.
     pub verified_safe_point: bool,
     pub reason: CaptureReason,
     pub session_id: Option<String>,

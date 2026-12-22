@@ -381,6 +381,16 @@ fn a_file_being_rewritten_is_never_kept_torn_at_a_verified_safe_point() {
     let path = bench.file("card.ps2", &all_a);
     let empty_proc = tempfile::tempdir().unwrap();
     let observer = ProcessObserver::with_proc_root(empty_proc.path().to_path_buf());
+    // Before the writer starts: the lease is granted and the copy is kept
+    // as verified, so this test cannot pass by refusing everything.
+    let quiet = bench
+        .store
+        .capture(&request("dev", &[&path], 1000), &observer)
+        .unwrap();
+    assert_eq!(
+        quiet.manifest().body.copy_safety(),
+        super::super::store::CopySafety::Verified
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let writer = {
         let (path, stop, a, b) = (path.clone(), stop.clone(), all_a.clone(), all_b.clone());
@@ -933,4 +943,14 @@ fn an_unwatched_file_that_changes_during_the_pause_is_kept_as_unconfirmed() {
         .capture(&request("dev", &[&path], 1), &Observer)
         .unwrap();
     assert_eq!(kept.manifest().body.copy_safety(), CopySafety::Unconfirmed);
+}
+
+/// Older records are read as verified by this exact sentence: rewording it
+/// would quietly downgrade every snapshot already stored.
+#[test]
+fn the_kernel_watch_sentence_never_changes() {
+    assert_eq!(
+        super::super::store::KERNEL_WATCH_CHECK,
+        "the kernel confirmed no program had a save file open at the start, and none opened one for writing during the copy"
+    );
 }
