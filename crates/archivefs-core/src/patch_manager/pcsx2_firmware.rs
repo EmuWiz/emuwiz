@@ -760,6 +760,31 @@ pub fn pcsx2_bios_read_grants(
     Ok(grants)
 }
 
+/// One line for the details when the BIOS folder is outside PCSX2's own
+/// folder and the sandbox has no write access to it: PCSX2 can read the BIOS
+/// but cannot save its console settings (the `.nvm` and `.mec` files) there.
+/// Reads files: call it where the selection is made (a worker), never while a
+/// page is drawn.
+pub fn pcsx2_bios_read_only_note(
+    profile: &Pcsx2Profile,
+    selection: &Pcsx2BiosSelection,
+) -> Option<String> {
+    let app_id = flatpak_app_id_of(&profile.configuration_path)?;
+    let own = flatpak_own_folder(&profile.configuration_path)?;
+    let folder = fs::canonicalize(&selection.folder).unwrap_or_else(|_| selection.folder.clone());
+    let own = fs::canonicalize(&own).unwrap_or(own);
+    if folder.starts_with(&own)
+        || flatpak_existing_access(&app_id, &folder) == FlatpakAccess::ReadWrite
+    {
+        return None;
+    }
+    Some(
+        "PCSX2 reads this BIOS folder but cannot write to it, so it cannot save console settings \
+         (language, clock) there; EmuWiz never changes your BIOS folder."
+            .to_string(),
+    )
+}
+
 /// `a/b/../c` as `a/c` without touching the disk (a link in the path is not followed).
 fn lexical_normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
