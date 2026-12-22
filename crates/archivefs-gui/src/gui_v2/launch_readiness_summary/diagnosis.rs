@@ -404,6 +404,13 @@ const CHOSEN_COPY_GONE: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const CHOSEN_COPY_AWAY: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "The drive or folder with the emulator copy you chose isn't available",
+    why: "Your choice is kept for when it is back. EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 const AMIBERRY_REFUSES_FILE: Wording = Wording {
     cause: Cause::FormatUnsupported,
     title: "Amiberry will not start this game file as it is",
@@ -430,7 +437,11 @@ fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wordin
         LaunchBlockerKind::ProfileIneligible
             if crate::emulator_setup::chosen_copy::is_refusal(&blocker.detail) =>
         {
-            CHOSEN_COPY_GONE
+            if crate::emulator_setup::chosen_copy::is_place_unavailable(&blocker.detail) {
+                CHOSEN_COPY_AWAY
+            } else {
+                CHOSEN_COPY_GONE
+            }
         }
         _ => return None,
     };

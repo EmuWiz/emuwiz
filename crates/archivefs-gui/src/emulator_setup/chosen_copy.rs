@@ -46,6 +46,13 @@ pub(crate) fn is_refusal(detail: &str) -> bool {
     detail.starts_with("The copy of ") && detail.contains(" you chose ")
 }
 
+/// Whether such a refusal is about a drive or folder that isn't available
+/// (the choice is kept), rather than a copy that has gone.
+#[must_use]
+pub(crate) fn is_place_unavailable(detail: &str) -> bool {
+    is_refusal(detail) && detail.contains(", which isn't available.")
+}
+
 /// The emulators, among those offered in `profiles`, for which Play has no
 /// usable settings folder because of the chosen copy. Worked out from this
 /// search's own answer, never from an earlier one. `problem` is
@@ -171,5 +178,81 @@ mod tests {
         assert!(away.contains("/media/usb/emulators, which isn't available"));
         assert!(!away.contains("can't be found"));
         assert!(is_refusal(&gone) && is_refusal(&away));
+        assert!(is_place_unavailable(&away) && !is_place_unavailable(&gone));
+    }
+
+    #[test]
+    fn a_retroarch_core_is_held_when_the_chosen_copy_cannot_be_used() {
+        use archivefs_core::emulator_environment::retroarch::{
+            ProfileKind, ProfileRef, ProfileScope,
+        };
+        use archivefs_core::launch::{
+            CandidatePreference, LaunchBlocker, LaunchContentRef, LaunchPlanSummary,
+            LaunchReadiness, LaunchWarningKind,
+        };
+        let content = LaunchContentRef {
+            kind: None,
+            container: None,
+            resolved_path: Some("/games/game.iso".into()),
+            requires_mount: false,
+            provenance: "synthetic".into(),
+        };
+        let blocked = LaunchCandidate {
+            target: LaunchTarget::Standalone {
+                adapter_id: "pcsx2",
+                profile_id: "pcsx2:chosen-copy-unusable".into(),
+                profile_path: None,
+            },
+            content: content.clone(),
+            firmware: FirmwareReadiness::NotRequired,
+            blockers: vec![LaunchBlocker::new(
+                LaunchBlockerKind::ProfileIneligible,
+                "the discovered profile is not eligible",
+            )],
+            warnings: vec![],
+            readiness: LaunchReadiness::Blocked,
+            preference: CandidatePreference::Undetermined,
+        };
+        let core = LaunchCandidate {
+            target: LaunchTarget::RetroArchCore {
+                profile: ProfileRef {
+                    profile_kind: ProfileKind::Native,
+                    scope: ProfileScope::User,
+                },
+                core_stem: "pcsx2_libretro".into(),
+                platform_id: "PS2",
+            },
+            content,
+            firmware: FirmwareReadiness::NotRequired,
+            blockers: vec![],
+            warnings: vec![],
+            readiness: LaunchReadiness::Ready,
+            preference: CandidatePreference::SoleEligible,
+        };
+        let mut plan = LaunchPlan {
+            platform_id: Some("PS2".into()),
+            game_key: Some("fixture".into()),
+            candidates: vec![blocked, core],
+            summary: LaunchPlanSummary {
+                candidates: 2,
+                ready: 1,
+                ready_with_warnings: 0,
+                blocked: 1,
+            },
+            media_topology: None,
+        };
+        let found = [Unusable {
+            adapter_id: "pcsx2",
+            sentence: sentence("PCSX2", &ChosenCopyProblem::Gone),
+        }];
+        explain(&mut plan, &found);
+        let core = &plan.candidates[1];
+        assert_eq!(core.preference, CandidatePreference::Undetermined);
+        assert!(
+            core.warnings
+                .iter()
+                .any(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable)
+        );
+        assert_eq!(plan.candidates[0].blockers[0].detail, found[0].sentence);
     }
 }
