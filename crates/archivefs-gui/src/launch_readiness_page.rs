@@ -8861,9 +8861,9 @@ fn detail_label(ui: &mut egui::Ui, label: &str, value: &str) {
 }
 
 #[cfg(test)]
-mod melonds_tests;
-#[cfg(test)]
 mod mame_start_tests;
+#[cfg(test)]
+mod melonds_tests;
 #[cfg(test)]
 mod retroarch_cheat_sets_tests;
 #[cfg(test)]
