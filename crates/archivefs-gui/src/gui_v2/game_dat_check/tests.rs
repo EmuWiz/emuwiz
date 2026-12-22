@@ -1437,7 +1437,14 @@ fn a_check_that_settles_nothing_leaves_an_earlier_confirmed_result_standing() {
         "confirmed first"
     );
     let saved = dat_rows(&f);
-    let game = game_of(&f);
+    let listed = || {
+        f.library()
+            .games
+            .first()
+            .cloned()
+            .expect("the ZIP is listed")
+    };
+    let game = listed();
     assert!(game.dat_exact.is_some());
 
     let own = super::super::verified_game_fixture::DAT_SOURCE_ID;
@@ -1458,7 +1465,7 @@ fn a_check_that_settles_nothing_leaves_an_earlier_confirmed_result_standing() {
         let _ = show(ui, &mut state, game.archive.id);
     });
     assert!(painted.contains(STILL_CONFIRMED), "{painted}");
-    let game = game_of(&f);
+    let game = listed();
     assert!(game.dat_exact.is_some());
     assert_eq!(panel(&f, &game).reason, "Verified");
 }

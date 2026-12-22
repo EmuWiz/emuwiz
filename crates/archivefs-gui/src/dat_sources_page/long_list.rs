@@ -53,8 +53,14 @@ pub(crate) fn row(
 ) {
     let of_list = ui.id().with("long-list-row");
     let of_row = of_list.with(name);
+    // By its name alone, not also by what came before it: a search that takes
+    // other rows away leaves the focus where it was.
+    let own_ids = |ui: &mut egui::Ui| {
+        let by_name = egui::UiBuilder::new().id_salt(of_row).global_scope(true);
+        ui.scope_builder(by_name, draw).response.rect
+    };
     if rows <= LONG {
-        ui.push_id(of_row, draw);
+        own_ids(ui);
         return;
     }
     let pass = ui.ctx().cumulative_pass_nr();
@@ -93,7 +99,7 @@ pub(crate) fn row(
             return;
         }
     }
-    let drawn = ui.push_id(of_row, draw).response.rect;
+    let drawn = own_ids(ui);
     let height = Height {
         points: drawn.height(),
         width,

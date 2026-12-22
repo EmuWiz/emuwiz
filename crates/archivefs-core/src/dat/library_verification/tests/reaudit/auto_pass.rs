@@ -1177,7 +1177,8 @@ fn a_cancelled_or_unreadable_one_game_check_is_no_answer_and_holds_nothing_back(
     bytes[at] ^= 1;
     std::fs::write(&path, bytes).unwrap();
     let totals = f.check_one(20, "broken.zip");
-    assert_eq!((totals.saved, totals.errors), (0, 1), "{totals:?}");
+    let answers = (totals.verified, totals.no_match, totals.ambiguous);
+    assert_eq!((answers, totals.errors), ((0, 0, 0), 1), "{totals:?}");
     assert!(f.notes().is_empty(), "{:?}", f.notes());
     assert_eq!(f.checked_without_result(20, "broken.zip"), None);
 
