@@ -50,6 +50,8 @@ pub enum Held<'a> {
     PlayWillAsk,
     /// This kind of game starts some other way than the shared answer covers.
     NotCovered,
+    /// The emulator the player chose for this game cannot be used now.
+    ChoiceUnavailable,
     /// The worker has not answered for a few seconds.
     Slow,
     /// The shared answer does not name the exact copy for this emulator yet,
@@ -82,6 +84,14 @@ pub fn emulator_text(held: &Held<'_>) -> EmulatorText {
             headline: "I have not checked yet which emulator Play will use.".into(),
             lines: vec!["It is worked out when this game's launch check finishes.".into()],
             offer_setup: false,
+        },
+        Held::ChoiceUnavailable => EmulatorText {
+            headline: "The emulator you chose for this game cannot be used right now.".into(),
+            lines: vec![
+                "Play will not start a different one instead. Choose again in Emulator Setup."
+                    .into(),
+            ],
+            offer_setup: true,
         },
         Held::Slow => EmulatorText {
             headline: "This is taking longer than usual, probably because a drive isn't answering."
@@ -197,6 +207,13 @@ mod tests {
             emulator_text(&Held::Route(&route)).headline,
             "Play uses Dolphin for this game."
         );
+    }
+
+    #[test]
+    fn an_unusable_saved_choice_says_no_other_emulator_is_used() {
+        let text = emulator_text(&Held::ChoiceUnavailable);
+        assert!(text.lines[0].contains("will not start a different one"));
+        assert!(text.offer_setup);
     }
 
     #[test]

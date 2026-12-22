@@ -341,6 +341,7 @@ fn emulator_for(
         PlaySource::Waiting => emulator_text(&Held::NotChecked),
         PlaySource::WillAsk => emulator_text(&Held::PlayWillAsk),
         PlaySource::NotCovered => emulator_text(&Held::NotCovered),
+        PlaySource::ChoiceUnavailable => emulator_text(&Held::ChoiceUnavailable),
         PlaySource::Candidate(candidate) => {
             let mut state = held.0.lock().unwrap_or_else(|e| e.into_inner());
             let want = (game, (**candidate).clone());

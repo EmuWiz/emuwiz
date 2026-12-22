@@ -587,6 +587,9 @@ pub(super) enum PlaySource {
     WillAsk,
     /// A kind of game the shared installation answer does not cover.
     NotCovered,
+    /// The saved emulator choice for this game cannot be used; Play starts
+    /// nothing else in its place.
+    ChoiceUnavailable,
     Candidate(Box<archivefs_core::launch::LaunchCandidate>),
 }
 
@@ -1571,7 +1574,28 @@ impl NativeWorkflows {
                 PlaySource::Waiting
             }
             launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
+                use archivefs_core::launch::LaunchWarningKind::{
+                    MultipleEligibleProfiles, PreferredLaunchChoiceUnavailable,
+                };
                 match launch_readiness_summary::selected_candidate(plan) {
+                    // A pick that is only one of several equal ones, or whose
+                    // saved choice cannot be used, is not a pick Play makes.
+                    Some(candidate)
+                        if candidate
+                            .warnings
+                            .iter()
+                            .any(|w| w.kind == PreferredLaunchChoiceUnavailable) =>
+                    {
+                        PlaySource::ChoiceUnavailable
+                    }
+                    Some(candidate)
+                        if candidate
+                            .warnings
+                            .iter()
+                            .any(|w| w.kind == MultipleEligibleProfiles) =>
+                    {
+                        PlaySource::WillAsk
+                    }
                     Some(candidate) => PlaySource::Candidate(Box::new(candidate.clone())),
                     None => PlaySource::WillAsk,
                 }
