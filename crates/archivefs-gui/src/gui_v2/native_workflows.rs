@@ -3832,11 +3832,22 @@ impl NativeWorkflows {
                 None,
             );
         }
+        // The game on this page is the game the readiness checks belong to
+        // (also when it was reached from the Cheats centre, not Game
+        // details), and Play's pick is read from the one launch input the
+        // window already remembers: no plan is built here every frame.
+        let shown = self.readiness_for_cheats(ui.ctx(), game);
+        self.app
+            .take_play_pick(&game.archive.absolute_path, Some(&*shown));
+        if let Some(why) = self.readiness_error() {
+            self.app
+                .note_play_check_failed(&game.archive.absolute_path, &why);
+        }
         self.app
             .open_catalogued_cheats_workspace(ui.ctx(), &game.archive);
         // Same stale-target refresh as Classic's reconcile step.
         self.app
-            .refresh_cheat_workflow_after_target_change(ui.ctx());
+            .refresh_cheat_workflow_after_target_change(ui.ctx(), Some(&*shown));
         if let Some(retained) = self
             .app
             .cheat_workflow
@@ -5420,6 +5431,30 @@ impl NativeWorkflows {
         observe_cheat_activity_state(activity, &mut self.cheat_job, state, error);
     }
 
+    /// Makes `game` the game the readiness checks belong to and starts them,
+    /// as Game details does, and returns the launch input to read Play's pick
+    /// from (remembered across frames, never built for each one). Without the
+    /// source answering, or before the evidence is in, that input says
+    /// nothing yet, and nothing is written for it.
+    fn readiness_for_cheats(
+        &mut self,
+        context: &egui::Context,
+        game: &crate::gui_v2::library::Game,
+    ) -> std::rc::Rc<launch_readiness_page::LaunchReadinessInput> {
+        let path = game.archive.absolute_path.as_path();
+        // The planner gets this game's own library row and identity, as every
+        // other page that reads the readiness does: never the previous game's.
+        self.note_catalogue_row(&game.archive);
+        self.note_verified_system(game, game.dat_exact.is_some());
+        self.catalogue_identity_report = game.archive.identity_report.clone();
+        self.selected_game = Some(game.archive.id);
+        self.select(path);
+        if self.source_check.borrow_mut().open(path, Some(context)) {
+            self.start_launch_readiness_with(context, false);
+        }
+        self.shown_launch_input().input
+    }
+
     fn select(&mut self, path: &Path) {
         self.app
             .launch_standalone
@@ -6132,6 +6167,16 @@ mod tests {
         })
     }
 
+    /// The cheat game's app with RetroArch's look already answered (nothing
+    /// found): the Cheats page starts the game's readiness, which would
+    /// otherwise start a scan of this machine's own RetroArch in a test.
+    fn cheat_app_without_scan(path: &str, platform: &str) -> crate::ArchiveFsApp {
+        let mut app = crate::tests::app_with_cheat_game(path, platform);
+        app.emulator_readiness.retroarch_profiles =
+            RetroArchProfilesState::Error("not looked at in this test".into());
+        app
+    }
+
     /// Renders one Blue Mods & Patches frame for `game` through the real page.
     fn blue_frame(
         ctx: &egui::Context,
@@ -6178,7 +6223,7 @@ mod tests {
         for (changed, expected) in changes {
             let ctx = egui::Context::default();
             let mut workflows = NativeWorkflows::new(ctx.clone());
-            workflows.app = crate::tests::app_with_cheat_game(path, "PSX");
+            workflows.app = cheat_app_without_scan(path, "PSX");
             workflows
                 .app
                 .cheat_emulator_selections
@@ -6291,7 +6336,7 @@ mod tests {
         let path = "/roms/ff7.chd";
         let ctx = egui::Context::default();
         let mut workflows = NativeWorkflows::new(ctx.clone());
-        workflows.app = crate::tests::app_with_cheat_game(path, "PSX");
+        workflows.app = cheat_app_without_scan(path, "PSX");
         workflows.app.cheat_emulator_selections.insert(
             PathBuf::from(path),
             archivefs_core::patch_manager::CheatRouteTarget::retroarch(Some("pcsx_rearmed")),
@@ -6340,7 +6385,7 @@ mod tests {
         let path = "/roms/psp.iso";
         let ctx = egui::Context::default();
         let mut workflows = NativeWorkflows::new(ctx.clone());
-        workflows.app = crate::tests::app_with_cheat_game(path, "PSP");
+        workflows.app = cheat_app_without_scan(path, "PSP");
         let fake = FakeDiscovery::default();
         fake.install(&mut workflows.app, std::time::Duration::from_secs(3600));
         let game = blue_cheat_game(path, "PSP");
@@ -6448,7 +6493,7 @@ mod tests {
         let path = "/roms/sf2.zip";
         let ctx = egui::Context::default();
         let mut workflows = NativeWorkflows::new(ctx.clone());
-        workflows.app = crate::tests::app_with_cheat_game(path, "Arcade");
+        workflows.app = cheat_app_without_scan(path, "Arcade");
         workflows
             .app
             .cheat_emulator_selections

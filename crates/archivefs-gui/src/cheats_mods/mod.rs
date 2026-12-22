@@ -24,6 +24,7 @@ pub(crate) mod duckstation_environment;
 pub(crate) mod flycast;
 pub(crate) mod melonds;
 pub(crate) mod mgba;
+pub(crate) mod play_pick;
 pub(crate) mod ppsspp;
 mod render;
 mod routing;

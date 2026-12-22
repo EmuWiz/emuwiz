@@ -3734,12 +3734,15 @@ mod tests {
             request,
             core_file: Some(root.join("snes9x_libretro.so")),
             configuration: None,
+            settings_folder: None,
+            plays: Default::default(),
         };
         let mut page = UserCheatImportPageState::default();
         page.local_install.test_place = Some(Place {
             data_dir: root.join("data"),
             own_name: |_| Ok("Snes9x".into()),
             idle: |_| Ok(()),
+            plays: |_| Ok(()),
         });
         let context = egui::Context::default();
         page.start_local_install(&context, local_file, game, destination.clone());
@@ -4331,6 +4334,25 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].0.contains("0 files") && lines[0].0.contains("0 cheats"));
         assert!(lines.iter().all(|(_, attention)| !attention));
+    }
+
+    /// The import route: Play uses another copy by the time of the yes.
+    #[test]
+    fn a_local_file_is_not_added_to_a_retroarch_play_does_not_use() {
+        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_writes_isolated();
+        let (ctx, mut page, destination, root) = confirm_page();
+        let place = page.local_install.test_place.as_mut().unwrap();
+        place.plays = |_| Err("Play starts another copy".into());
+        assert!(page.request_local_install_confirm());
+        page_frame(&ctx, &mut page, Some(destination), Some(true));
+        page.local_install.settle();
+        assert_eq!(
+            page.local_install.said(),
+            Some(&Err("Play starts another copy".into()))
+        );
+        assert_eq!(written(&root), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Two PCSX2 copies (a native and a Flatpak settings folder) and a

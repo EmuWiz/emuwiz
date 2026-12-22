@@ -266,6 +266,16 @@ impl RetroArchCheatSetupResult {
 }
 
 impl RetroArchCheatSetupDiscovery {
+    /// The folder that holds the settings of the profile `profile_id`.
+    pub fn settings_folder(&self, profile_id: &str) -> Option<PathBuf> {
+        let index = self
+            .profiles
+            .iter()
+            .position(|profile| profile.profile_id == profile_id)?;
+        let folder = &self.environment.profiles.get(index)?.config_directory.path;
+        (!folder.lossy).then(|| PathBuf::from(&folder.display))
+    }
+
     /// The file of the core `core_stem` in the profile `profile_id`.
     pub fn core_file(&self, profile_id: &str, core_stem: &str) -> Option<PathBuf> {
         let index = self

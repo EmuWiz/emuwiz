@@ -552,9 +552,12 @@ impl ArchiveFsApp {
         // configured default, then a platform fallback that can actually
         // consume the cheat - never by platform alone.
         let selected_emulator = self.cheat_emulator_selections.get(&archive_path).cloned();
-        let route_decision = archivefs_core::patch_manager::route_cheat_install(
-            &self.cheat_route_request(platform.as_deref(), selected_emulator.clone()),
-        );
+        let route_decision =
+            archivefs_core::patch_manager::route_cheat_install(&self.cheat_route_request(
+                &archive_path,
+                platform.as_deref(),
+                selected_emulator.clone(),
+            ));
         let adapter = cheat_adapter_for_decision(&route_decision);
         let persisted_identity = self
             .database_state
@@ -6032,6 +6035,7 @@ impl ArchiveFsApp {
                 .map(|workflow| {
                     cheat_adapter_for_decision(&archivefs_core::patch_manager::route_cheat_install(
                         &self.cheat_route_request(
+                            &workflow.archive_path,
                             live_platform.as_deref(),
                             self.cheat_emulator_selections
                                 .get(&workflow.archive_path)
@@ -6063,7 +6067,7 @@ impl ArchiveFsApp {
         // A changed emulator or RetroArch core (for example after a rescan)
         // rebuilds the workflow so no preview built for the old target
         // survives and a fresh one can be generated.
-        self.refresh_cheat_workflow_after_target_change(context);
+        self.refresh_cheat_workflow_after_target_change(context, None);
     }
 
     /// Applies the profile chooser's highlighted candidate: selects it,
