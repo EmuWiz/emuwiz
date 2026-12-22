@@ -988,9 +988,7 @@ mod tests {
                 would_lead(&identity, &content, &profiles, environment, &[], adapter)
             })
             .collect();
-        explain(&mut plan, &found, |adapter| {
-            leads.contains(&adapter)
-        });
+        explain(&mut plan, &found, |adapter| leads.contains(&adapter));
         (plan, found)
     }
 

@@ -472,9 +472,7 @@ pub fn renamed_appimage_among(chosen: &Path, siblings: &[PathBuf]) -> Option<Pat
     }
     let stem = |path: &Path| -> Option<String> {
         let name = path.file_name()?.to_str()?;
-        let end = name
-            .find(['-', '_', '.', ' '])
-            .unwrap_or(name.len());
+        let end = name.find(['-', '_', '.', ' ']).unwrap_or(name.len());
         let stem = name[..end].to_ascii_lowercase();
         (!stem.is_empty()).then_some(stem)
     };
