@@ -22,10 +22,10 @@ use crate::patch_manager::{
     Pcsx2ProfileDiscoveryRoots, PpssppProfileDiscoveryRoots, Rpcs3ProfileDiscoveryRoots,
     discover_dolphin_local_profiles, discover_duckstation_profiles, discover_melonds_profiles,
     discover_pcsx2_profiles, discover_ppsspp_profiles, discover_rpcs3_profiles,
-    resolve_dolphin_native_launch_binding, resolve_duckstation_native_launch_binding,
-    resolve_melonds_native_launch_binding, resolve_pcsx2_native_launch_binding,
-    resolve_ppsspp_native_launch_binding, resolve_rpcs3_each_copy,
-    resolve_rpcs3_native_launch_binding,
+    resolve_dolphin_each_copy, resolve_dolphin_native_launch_binding,
+    resolve_duckstation_native_launch_binding, resolve_melonds_native_launch_binding,
+    resolve_pcsx2_native_launch_binding, resolve_ppsspp_native_launch_binding,
+    resolve_rpcs3_each_copy, resolve_rpcs3_native_launch_binding,
 };
 
 /// Whether an installation can be launched by EmuWiz.
@@ -353,9 +353,17 @@ fn assess_every_copy(roots: &AssessmentRoots) -> LaunchAssessment {
             );
             continue;
         }
-        match resolve_dolphin_native_launch_binding(&profile, &roots.dolphin) {
-            Ok(binding) => out.add_resolved(DOLPHIN.id, binding.executable, binding.installation),
-            Err(error) => out.add_blocker(DOLPHIN.id, error.detail),
+        // Each copy on its own, as for RPCS3: with several AppImages (or two
+        // programs for one folder) every one can be chosen, not only the
+        // first by name.
+        let copies = resolve_dolphin_each_copy(&profile, &roots.dolphin);
+        if copies.is_empty()
+            && let Err(error) = resolve_dolphin_native_launch_binding(&profile, &roots.dolphin)
+        {
+            out.add_blocker(DOLPHIN.id, error.detail);
+        }
+        for binding in copies {
+            out.add_resolved(DOLPHIN.id, binding.executable, binding.installation);
         }
     }
     out.assessed.push(RPCS3.id);

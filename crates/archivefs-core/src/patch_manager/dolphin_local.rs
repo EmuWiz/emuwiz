@@ -1910,11 +1910,7 @@ pub fn discover_dolphin_local_profiles(
             }),
     );
     for image in dolphin_known_appimages(roots) {
-        let directory = image.path.parent().unwrap_or_else(|| Path::new("/"));
-        let portable_root = [directory.join("User"), directory.join("user")]
-            .into_iter()
-            .find(|root| root.join("Config/Dolphin.ini").is_file());
-        let (configuration_root, data_root) = portable_root.map_or_else(
+        let (configuration_root, data_root) = appimage_user_root(&image.path).map_or_else(
             || {
                 (
                     roots.xdg_config_home.join("dolphin-emu"),
@@ -2170,6 +2166,17 @@ fn discover_dolphin_local_executables(
         .collect()
 }
 
+/// The `User/` (or `user/`) folder beside a Dolphin AppImage, when it holds
+/// Dolphin's own `Config/Dolphin.ini`. Play starts that AppImage with
+/// `-u <folder>`, and that folder belongs to the AppImages beside it only:
+/// never to an AppImage elsewhere.
+fn appimage_user_root(image: &Path) -> Option<PathBuf> {
+    let directory = image.parent()?;
+    [directory.join("User"), directory.join("user")]
+        .into_iter()
+        .find(|root| root.join("Config/Dolphin.ini").is_file())
+}
+
 fn dolphin_known_appimages(
     roots: &DolphinLocalDiscoveryRoots,
 ) -> Vec<crate::launch::installation_known::FoundAppImage> {
@@ -2321,6 +2328,35 @@ pub fn resolve_dolphin_native_launch_binding(
     }
 }
 
+/// Every copy of Dolphin that could start `profile`, each judged on its own:
+/// two AppImages beside one `User/` folder, or two programs for one settings
+/// folder, are a question for Play, never a reason for Emulator Setup to
+/// offer only the first by name (or neither). Each copy still passes the
+/// whole binding, including which `User/` folder it may use. Empty when no
+/// copy can start it; call [`resolve_dolphin_native_launch_binding`] for why.
+pub fn resolve_dolphin_each_copy(
+    profile: &DolphinLocalProfile,
+    roots: &DolphinLocalDiscoveryRoots,
+) -> Vec<DolphinNativeLaunchBinding> {
+    let mut copies: Vec<DolphinNativeLaunchBinding> = profile
+        .executable_candidates
+        .iter()
+        .filter(|candidate| candidate.installation_type == profile.installation_type)
+        .filter_map(|candidate| {
+            let mut one = profile.clone();
+            one.executable_candidates = vec![candidate.clone()];
+            resolve_dolphin_native_launch_binding(&one, roots).ok()
+        })
+        .collect();
+    // The Flatpak binds no listed program: it is judged as a whole.
+    if copies.is_empty()
+        && let Ok(binding) = resolve_dolphin_native_launch_binding(profile, roots)
+    {
+        copies.push(binding);
+    }
+    copies
+}
+
 fn resolve_default_native_binding(
     profile: &DolphinLocalProfile,
     roots: &DolphinLocalDiscoveryRoots,
@@ -2367,7 +2403,7 @@ fn resolve_default_native_binding(
             "configuration root, data root, or Dolphin.ini no longer match the discovered profile",
         ));
     }
-    let executable = pick_native_executable(profile, roots.follow_choice)?;
+    let executable = pick_native_executable(profile, roots.follow_choice, None)?;
     if let Some(blocker) = portable_txt_conflict(&executable) {
         return Err(blocker);
     }
@@ -2571,7 +2607,7 @@ fn resolve_explicit_root_binding(
             ),
         ));
     }
-    let executable = pick_native_executable(profile, follow_choice)?;
+    let executable = pick_native_executable(profile, follow_choice, Some(&root))?;
     Ok(DolphinNativeLaunchBinding {
         installation: dolphin_launch_installation(profile.installation_type, &executable),
         executable,
@@ -2603,21 +2639,44 @@ fn portable_txt_conflict(executable: &Path) -> Option<DolphinLaunchBlocker> {
 fn resolve_native_executable(
     profile: &DolphinLocalProfile,
 ) -> Result<PathBuf, DolphinLaunchBlocker> {
-    pick_native_executable(profile, false)
+    pick_native_executable(profile, false, None)
 }
 
 /// Binds exactly one executable to `profile` (see `resolve_native_executable`);
 /// with `follow_choice`, only the copy chosen
 /// in Emulator Setup.
+///
+/// For an AppImage profile, `user_root` is the `-u` folder the binding
+/// passes (`None` for Dolphin's default folders). A `User/` folder binds
+/// only the AppImages beside it, and an AppImage with its own `User/`
+/// folder binds only that folder: copy B is never started on copy A's
+/// settings and saves.
 fn pick_native_executable(
     profile: &DolphinLocalProfile,
     follow_choice: bool,
+    user_root: Option<&Path>,
 ) -> Result<PathBuf, DolphinLaunchBlocker> {
     let matching: Vec<&DolphinExecutable> = profile
         .executable_candidates
         .iter()
         .filter(|candidate| candidate.installation_type == profile.installation_type)
+        .filter(|candidate| {
+            profile.installation_type != DolphinLocalInstallationType::AppImage
+                || appimage_user_root(&candidate.path).as_deref() == user_root
+        })
         .collect();
+    if matching.is_empty() && profile.installation_type == DolphinLocalInstallationType::AppImage {
+        return Err(launch_blocker(
+            DolphinLaunchBlockerKind::ExecutableMissing,
+            match user_root {
+                Some(root) => format!(
+                    "no Dolphin AppImage sits beside {}; that folder belongs only to the AppImage next to it",
+                    root.display()
+                ),
+                None => "every Dolphin AppImage found keeps its own User folder".to_string(),
+            },
+        ));
+    }
     if matching.is_empty() {
         return Err(launch_blocker(
             DolphinLaunchBlockerKind::ExecutableMissing,
@@ -4277,6 +4336,121 @@ mod tests {
             chosen_copy_problem("Dolphin"),
             Some(ChosenCopyProblem::Gone)
         );
+        set_in_memory_for_test("Dolphin", None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A `User/` folder binds only the AppImages beside it, and each copy is
+    /// judged on its own. Folder A holds two AppImages and one `User/`;
+    /// folder B one AppImage and its own `User/`; folder C an AppImage
+    /// with no `User/`, which uses Dolphin's default folders. Before, every
+    /// AppImage profile took the first AppImage by name, so copy B could be
+    /// started on copy A's settings and saves, and only that one copy could
+    /// be chosen in Emulator Setup.
+    #[test]
+    fn a_user_folder_binds_only_its_own_appimage_and_each_copy_is_choosable() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        let root = fixture("appimage-user-folder-owner");
+        let mut roots = local_roots(&root);
+        make_local_profile(
+            &roots.xdg_config_home.join("dolphin-emu"),
+            &roots.xdg_data_home.join("dolphin-emu"),
+        );
+        let apps = roots.home.join("Applications");
+        let a_stable = apps.join("Dolphin/Dolphin.AppImage");
+        let a_dev = apps.join("Dolphin/Dolphin-dev.AppImage");
+        let b_image = apps.join("Dolphin-B/Dolphin.AppImage");
+        let c_image = apps.join("Dolphin-C/Dolphin.AppImage");
+        for image in [&a_stable, &a_dev, &b_image, &c_image] {
+            make_executable(image);
+        }
+        let a_user = apps.join("Dolphin/User");
+        let b_user = apps.join("Dolphin-B/User");
+        for user in [&a_user, &b_user] {
+            fs::create_dir_all(user.join("Config")).unwrap();
+            fs::write(user.join("Config/Dolphin.ini"), b"[Core]\n").unwrap();
+        }
+        let profile = |configuration_root: &Path| {
+            discover_dolphin_local_profiles(&roots)
+                .profiles
+                .into_iter()
+                .find(|profile| {
+                    profile.installation_type == DolphinLocalInstallationType::AppImage
+                        && profile.configuration_root == configuration_root
+                })
+                .expect("the AppImage profile is discovered")
+        };
+        let programs = |bindings: Vec<DolphinNativeLaunchBinding>| {
+            let mut programs: Vec<(PathBuf, DolphinUserDirectoryMode)> = bindings
+                .into_iter()
+                .map(|binding| (binding.executable, binding.user_directory_mode))
+                .collect();
+            programs.sort_by(|left, right| left.0.cmp(&right.0));
+            programs
+        };
+        let default_config = roots.xdg_config_home.join("dolphin-emu");
+        let (a, b, c) = (profile(&a_user), profile(&b_user), profile(&default_config));
+
+        // Each User folder binds only the AppImages beside it.
+        let in_a = DolphinUserDirectoryMode::ExplicitRoot(a_user.clone());
+        let in_b = DolphinUserDirectoryMode::ExplicitRoot(b_user.clone());
+        assert_eq!(
+            programs(resolve_dolphin_each_copy(&a, &roots)),
+            vec![
+                (a_dev.clone(), in_a.clone()),
+                (a_stable.clone(), in_a.clone())
+            ]
+        );
+        assert_eq!(
+            programs(resolve_dolphin_each_copy(&b, &roots)),
+            vec![(b_image.clone(), in_b.clone())]
+        );
+        let b_binding = resolve_dolphin_native_launch_binding(&b, &roots).unwrap();
+        assert_eq!(b_binding.executable, b_image);
+        let a_binding = resolve_dolphin_native_launch_binding(&a, &roots).unwrap();
+        assert!(a_binding.executable.starts_with(apps.join("Dolphin")));
+        // The AppImage without a User folder uses the default folders, and
+        // no AppImage that has its own User folder is started there.
+        assert_eq!(
+            programs(resolve_dolphin_each_copy(&c, &roots)),
+            vec![(c_image.clone(), DolphinUserDirectoryMode::DefaultNative)]
+        );
+
+        // Choosing B starts B on B's folder; A's folder starts nothing.
+        roots.follow_choice = true;
+        set_in_memory_for_test(
+            "Dolphin",
+            Some(Choice::Path {
+                path: b_image.clone(),
+            }),
+        );
+        assert_eq!(
+            resolve_dolphin_native_launch_binding(&a, &roots)
+                .unwrap_err()
+                .kind,
+            DolphinLaunchBlockerKind::NotChosenCopy
+        );
+        assert_eq!(
+            resolve_dolphin_native_launch_binding(&b, &roots)
+                .unwrap()
+                .user_directory_mode,
+            in_b
+        );
+        // Choosing the second AppImage in folder A (not the first by name)
+        // starts exactly it, on A's folder.
+        set_in_memory_for_test(
+            "Dolphin",
+            Some(Choice::Path {
+                path: a_stable.clone(),
+            }),
+        );
+        let chosen = resolve_dolphin_native_launch_binding(&a, &roots).unwrap();
+        assert_eq!(
+            (chosen.executable, chosen.user_directory_mode),
+            (a_stable, in_a)
+        );
+        assert!(resolve_dolphin_native_launch_binding(&b, &roots).is_err());
         set_in_memory_for_test("Dolphin", None);
         fs::remove_dir_all(root).unwrap();
     }

@@ -566,7 +566,8 @@ pub use dolphin_local::{
     DolphinTextureInventory, DolphinUserDirectoryMode, discover_dolphin_local_profiles,
     discover_dolphin_profiles, dolphin_user_path, inspect_dolphin_local_game,
     inspect_dolphin_profile, inspect_dolphin_profile_with_activation, match_dolphin_inventory,
-    parse_dolphin_version, resolve_dolphin_native_launch_binding, select_dolphin_profile,
+    parse_dolphin_version, resolve_dolphin_each_copy, resolve_dolphin_native_launch_binding,
+    select_dolphin_profile,
 };
 pub use dolphin_onframe_install_plan::{
     DolphinOnFrameInstallPlan, DolphinOnFrameInstallPlanError, DolphinOnFrameInstallPreview,
