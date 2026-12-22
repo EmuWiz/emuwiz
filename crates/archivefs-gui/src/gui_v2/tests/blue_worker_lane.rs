@@ -303,3 +303,55 @@ fn a_list_request_that_cannot_start_does_not_leave_the_list_waiting() {
     assert!(!app.filter_inflight, "nothing will answer it");
     assert!(app.notice.is_some());
 }
+
+/// The Setup check only reads (settings, emulators, catalogues) and took 7 s
+/// on a large first start; it runs beside the queue, so loading the library
+/// (and with it the first games) never waits for it. Loading, the list and
+/// every change still go through the queue in their order.
+#[test]
+fn the_setup_check_runs_beside_the_queue_and_the_library_load_does_not() {
+    use super::backend::Command;
+    assert!(Command::EnvironmentCheck.runs_beside_queue());
+    let load = Command::Load {
+        scan: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        resume: None,
+    };
+    assert!(!load.runs_beside_queue());
+    assert!(!Command::Restore.runs_beside_queue());
+    assert!(!rollback_command().runs_beside_queue());
+}
+
+/// Two Setup checks can now overlap (a refresh while the start-up one still
+/// runs): an older answer arriving after a newer check started never
+/// replaces what the newer one will show, and the newer one is still awaited.
+#[test]
+fn an_older_setup_check_never_replaces_a_newer_one() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.environment = None;
+    app.environment_job = Some(5);
+    let old = super::blue_home_library::snapshot_with_sources();
+    answers
+        .send(Event::Finished {
+            id: 4,
+            outcome: Ok(Payload::Environment(old.clone())),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.environment.is_none(), "the older picture is not shown");
+    assert_eq!(app.environment_job, Some(5), "the newer check is awaited");
+    answers
+        .send(Event::Finished {
+            id: 5,
+            outcome: Ok(Payload::Environment(old)),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.environment.is_some());
+    assert_eq!(app.environment_job, None);
+}

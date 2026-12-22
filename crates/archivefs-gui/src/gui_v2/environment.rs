@@ -165,6 +165,13 @@ impl Default for EnvironmentSnapshot {
 /// Gather all filesystem/process probes used by the v2 onboarding and Doctor.
 /// This is called only from the existing GUI-v2 background worker.
 pub(super) fn gather() -> EnvironmentSnapshot {
+    let began = std::time::Instant::now();
+    let step = |name: &str| {
+        log::debug!(
+            "Setup check: {name} done at {} ms",
+            began.elapsed().as_millis()
+        );
+    };
     let config_path = archivefs_core::default_config_path().ok();
     let data_path = archivefs_core::default_database_path().ok();
     let config_present = config_path.as_deref().is_some_and(path_present);
@@ -180,6 +187,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
             .and_then(|path| path.parent())
             .map(PathBuf::from)
     });
+    step("diagnostics");
     let active_data_root = data_path
         .as_ref()
         .and_then(|path| path.parent().map(PathBuf::from));
@@ -202,6 +210,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
             Err(error) => (0, 0, Vec::new(), Some(error.to_string())),
         };
 
+    step("sources");
     crate::dat_catalogue_picker::check_unchecked_catalogues_at_startup();
     let dat_setup = crate::dat_catalogue_picker::load_inventory_snapshot()
         .ok()
@@ -215,8 +224,11 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     let identification_data_count = dat_setup.as_ref().map_or(0, |status| status.configured);
     let identification_data_ready = dat_setup.as_ref().is_some_and(|status| status.ready > 0);
 
+    step("catalogues");
     let (lifecycle, lifecycle_chosen_notes, lifecycle_checked_choices) = lifecycle_projections();
+    step("emulator installations");
     let retroarch_cores = installed_retroarch_cores();
+    step("RetroArch cores");
     let (database_schema, database_error) = if database_present {
         let report = data_path.as_deref().map(archivefs_core::diagnose_database);
         let schema = report.as_ref().and_then(|report| report.schema_version);
@@ -229,6 +241,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         (None, None)
     };
     let required_schema = archivefs_core::latest_schema_version();
+    step("database");
 
     let (legacy_config_present, legacy_data_present, both_roots_conflict) = legacy_roots();
 

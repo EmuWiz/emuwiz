@@ -2945,6 +2945,13 @@ impl App {
                                     self.setup_actions.summary_job = None;
                                     self.setup_actions.summary = Some(text);
                                 }
+                                Payload::Environment(_)
+                                    if self.environment_job.is_some_and(|job| job != id) =>
+                                {
+                                    // An older check finishing after a newer one
+                                    // started (it runs beside the queue now): its
+                                    // picture is out of date.
+                                }
                                 Payload::Environment(snapshot) => {
                                     self.environment_job = None;
                                     let fresh = snapshot.is_fresh();

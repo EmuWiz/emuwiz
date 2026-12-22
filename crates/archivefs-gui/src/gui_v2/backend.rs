@@ -451,6 +451,40 @@ impl Command {
         }
     }
 
+    /// Commands that run on their own thread beside the queue: each only
+    /// reads for a long time and needs nothing the queued commands change.
+    pub(super) fn runs_beside_queue(&self) -> bool {
+        matches!(
+            self,
+            Command::ZipLooseScan { .. }
+                | Command::LooseChecksums { .. }
+                | Command::SaveLocalCopy { .. }
+                | Command::CreateSaveSnapshot {
+                    off_queue: true,
+                    ..
+                }
+        ) || matches!(
+            self,
+            // It only reads (settings, emulators, catalogues) and needs
+            // nothing the queue changes; in front of the library load
+            // it held every first opening of the game list for seconds.
+            Command::EnvironmentCheck
+        ) || matches!(
+            self,
+            Command::CardRestore(job)
+                if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
+        ) || matches!(
+            self,
+            // One Xbox game's backup reads the whole drive twice.
+            Command::XboxSaves(job)
+                if matches!(
+                    **job,
+                    super::xbox_saves::Job::MeasureGame { .. }
+                        | super::xbox_saves::Job::BackupGame { .. }
+                )
+        )
+    }
+
     /// Undo and recovery commands jump the queue: they run before any other
     /// command still waiting, though never alongside one (Night Watch S11-04).
     /// They are all small, and a person asking to put something back should
@@ -890,29 +924,7 @@ impl Backend {
                     .waiting();
                 // It can read for a long time and needs nothing the other commands
                 // change, so browsing and searching do not wait behind it.
-                if matches!(
-                    command,
-                    Command::ZipLooseScan { .. }
-                        | Command::LooseChecksums { .. }
-                        | Command::SaveLocalCopy { .. }
-                        | Command::CreateSaveSnapshot {
-                            off_queue: true,
-                            ..
-                        }
-                ) || matches!(
-                    &command,
-                    Command::CardRestore(job)
-                        if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
-                ) || matches!(
-                    &command,
-                    // One Xbox game's backup reads the whole drive twice.
-                    Command::XboxSaves(job)
-                        if matches!(
-                            **job,
-                            super::xbox_saves::Job::MeasureGame { .. }
-                                | super::xbox_saves::Job::BackupGame { .. }
-                        )
-                ) {
+                if command.runs_beside_queue() {
                     let (sent, repaint) = (answers.clone(), context.clone());
                     let started = std::thread::Builder::new().spawn_worker_thread(move || {
                         let outcome =
