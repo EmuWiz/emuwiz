@@ -554,3 +554,84 @@ fn only_the_lists_own_failure_ends_its_wait() {
     app.poll(&context);
     assert!(!app.filter_inflight);
 }
+
+/// The start-up check finished within the load's short wait: the library
+/// already has its verdicts, so it is not read a second time.
+#[test]
+fn verdicts_the_load_already_had_do_not_read_the_library_again() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.catalogue_verdicts_seen = 0;
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(1));
+    let mut library = (*app.library).clone();
+    library.catalogue_verdicts = 1;
+    app.load_job = Some(5);
+    app.library_loaded(5, Arc::new(library));
+    app.load_job = None;
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
+    assert!(app.load_job.is_none(), "one load, not two");
+}
+
+/// A later verdict waits while a review a fresh library would throw away is
+/// open, and reads the library once it is closed.
+#[test]
+fn a_later_verdict_waits_until_the_open_review_is_closed() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.load_job = None;
+    app.catalogue_verdicts_seen = 0;
+    app.duplicate_report = Some(Default::default());
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(1));
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    assert!(app.load_job.is_none(), "the review stays as it is");
+    assert!(app.duplicate_report.is_some());
+    app.duplicate_report = None;
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
+    assert!(app.load_job.is_some(), "read once the review is closed");
+}
+
+/// After a reload nobody asked for, the shelf keeps its place when the same
+/// games are listed, and starts at the top when the list is different.
+#[test]
+fn a_quiet_reload_keeps_the_shelf_where_it_was_when_the_games_are_the_same() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    let games = |count: i64| {
+        Library::new(
+            (1..=count)
+                .map(|id| archive(id, &format!("Game {id}"), Some("nes")))
+                .collect(),
+        )
+    };
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(0));
+    app.library = Arc::new(games(3));
+    app.router.current = Route::BrowsePlay;
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(None);
+    assert!(
+        !app.browse_play.reset_scroll_pending(),
+        "the shelf was drawn"
+    );
+    // The same games, read again.
+    let same = games(3);
+    app.quiet_reload = true;
+    app.load_job = Some(5);
+    app.library_loaded(5, Arc::new(same));
+    let _ = app.browse_play_indices();
+    assert!(!app.browse_play.reset_scroll_pending(), "the place is kept");
+    // A list that changed.
+    let fewer = games(2);
+    app.quiet_reload = true;
+    app.load_job = Some(6);
+    app.library_loaded(6, Arc::new(fewer));
+    let _ = app.browse_play_indices();
+    assert!(
+        app.browse_play.reset_scroll_pending(),
+        "a different list starts at the top"
+    );
+}

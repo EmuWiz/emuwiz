@@ -601,8 +601,9 @@ pub(crate) fn check_unchecked_catalogues_at_startup() {
             .name("catalogue-startup-check".into())
             .spawn(|| {
                 let cancel = std::sync::atomic::AtomicBool::new(false);
-                let result = check_unchecked_catalogues(&cancel, &mut |_| {});
-                if result.is_some_and(|checked| checked.checked_any()) {
+                if let Ok(path) = default_dat_sources_config_path()
+                    && check_changed_verdicts(&path, &cancel)
+                {
                     VERDICTS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 finish(&STARTUP_CHECK_DONE);
@@ -611,6 +612,46 @@ pub(crate) fn check_unchecked_catalogues_at_startup() {
             finish(&STARTUP_CHECK_DONE);
         }
     });
+}
+
+/// Checks the unchecked catalogues of the list at `path`; whether that saved
+/// a verdict different from before. A catalogue that cannot be read is
+/// checked again at every start and fails the same way: that is no change,
+/// so the library is not read a second time for it.
+fn check_changed_verdicts(path: &std::path::Path, cancel: &std::sync::atomic::AtomicBool) -> bool {
+    let before = verdicts_of(path);
+    let saved = check_unchecked_catalogues_in(path, cancel, &mut |_| {})
+        .is_some_and(|checked| checked.checked_any() && !checked.not_saved);
+    saved && verdicts_of(path) != before
+}
+
+type Verdict = (
+    Option<archivefs_core::dat::sources::DatHealthState>,
+    Option<String>,
+    Option<u64>,
+    Option<u64>,
+);
+
+/// Every catalogue's verdict (not when it was given).
+fn verdicts_of(path: &std::path::Path) -> Option<std::collections::BTreeMap<String, Verdict>> {
+    let config = load_dat_sources_config_from(path).ok()?;
+    let (registry, _) = DatSourceRegistry::from_config(&config);
+    Some(
+        registry
+            .entries()
+            .iter()
+            .map(|entry| {
+                let health = &entry.health;
+                let verdict = (
+                    health.state,
+                    health.detail.clone(),
+                    health.entry_count,
+                    health.file_count,
+                );
+                (entry.id.clone(), verdict)
+            })
+            .collect(),
+    )
 }
 
 type DoneSignal = (std::sync::Mutex<bool>, std::sync::Condvar);
@@ -690,6 +731,50 @@ mod startup_check_wait_tests {
         assert!(!wait_at_most(&never, STARTUP_CHECK_WAIT));
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(STARTUP_CHECK_WAIT <= std::time::Duration::from_millis(500));
+    }
+
+    fn list_of(files: &[(&str, &str)]) -> (tempfile::TempDir, std::path::PathBuf) {
+        use archivefs_core::dat::sources::{
+            DatSourceEntry, DatSourceKind, save_dat_sources_config_to, suggest_display_name,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = DatSourceRegistry::new();
+        for (name, body) in files {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let entry = DatSourceEntry::new(
+                registry.suggest_id(&path),
+                suggest_display_name(&path),
+                path,
+                DatSourceKind::File,
+            );
+            registry.add(entry).unwrap();
+        }
+        let config = dir.path().join("dat_sources.toml");
+        save_dat_sources_config_to(&config, &registry.to_config()).unwrap();
+        (dir, config)
+    }
+
+    const GOOD: &str = r#"<?xml version="1.0"?>
+<datafile><header><name>Fixture</name></header>
+<game name="A"><rom name="a.bin" size="1" crc="00000001"/></game></datafile>"#;
+
+    /// A first verdict is a change (the library is read again once); the
+    /// next start has nothing new, and a catalogue that cannot be read
+    /// fails the same way every time: no change, no second load.
+    #[test]
+    fn only_a_new_verdict_counts_as_a_change() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (_good_dir, good) = list_of(&[("good.dat", GOOD)]);
+        assert!(check_changed_verdicts(&good, &cancel));
+        assert!(!check_changed_verdicts(&good, &cancel));
+        let (_broken_dir, broken) = list_of(&[("broken.dat", "this is not a catalogue")]);
+        let _first = check_changed_verdicts(&broken, &cancel);
+        assert!(
+            !check_changed_verdicts(&broken, &cancel),
+            "same failure again"
+        );
+        assert!(!check_changed_verdicts(&broken, &cancel), "and again");
     }
 
     /// A check that finishes within the limit ends the wait at once.

@@ -580,6 +580,8 @@ pub(super) struct App {
     /// The newest Setup check whose answer was shown: an older one finishing
     /// later never replaces it.
     environment_shown: u64,
+    /// The next load is the start-up check's reload, not the person's.
+    quiet_reload: bool,
     big_picture: Option<Box<big_picture::BigPicture>>,
     pad_shell: Option<Box<pad_shell::PadShell>>,
     filter_dirty: Option<Instant>,
@@ -800,6 +802,7 @@ impl App {
             filter_sent: None,
             catalogue_verdicts_seen: crate::dat_catalogue_picker::startup_verdicts_generation(),
             environment_shown: 0,
+            quiet_reload: false,
             big_picture: None,
             pad_shell: None,
             filter_dirty: None,
@@ -1143,6 +1146,12 @@ impl App {
             }
             None => self.activity.finish(id, loaded, None),
         }
+        // Verdicts this library was read with need no second load.
+        self.catalogue_verdicts_seen = self.catalogue_verdicts_seen.max(library.catalogue_verdicts);
+        // A reload nobody asked for keeps the list where the person left it.
+        if std::mem::take(&mut self.quiet_reload) {
+            self.browse_play_remember_place();
+        }
         // The old list is freed elsewhere: this frame still holds a copy, and
         // freeing it here could hold the window for seconds.
         free_later::free_shared_large(std::mem::replace(&mut self.library, library));
@@ -1207,6 +1216,7 @@ impl App {
             && !self.catalogue_being_changed()
             && !self.database_recovery.working()
             && !self.library_repair.working()
+            && !self.library_upgrade.running()
             && std::mem::take(&mut self.library_reload_wanted)
     }
 
@@ -1214,6 +1224,15 @@ impl App {
     /// library right now. A load reads the whole library for a minute or more
     /// and, in the library's journal mode, would keep that operation from
     /// saving, so none starts until it has finished.
+    /// Whether a review a fresh library would throw away is open: missing
+    /// games, duplicate results or a duplicate-move preview.
+    fn reviewing_library_results(&self) -> bool {
+        self.missing.plan.is_some()
+            || self.duplicate_report.is_some()
+            || self.repair_preview.is_some()
+            || self.duplicate_review.view.is_some()
+    }
+
     fn catalogue_being_changed(&self) -> bool {
         self.rename_rule.writing()
             || self.canonical_organisation_job.as_ref().is_some_and(|job| {
@@ -1229,7 +1248,9 @@ impl App {
         if self.load_job.is_some() {
             return;
         }
-        if self.catalogue_being_changed() {
+        // A load during the upgrade would read the library it is rewriting;
+        // the upgrade asks for the load itself when it has finished.
+        if self.catalogue_being_changed() || self.library_upgrade.running() {
             self.library_reload_wanted = true;
             return;
         }
@@ -3912,11 +3933,17 @@ impl eframe::App for App {
                 reload_library = true;
             }
         }
-        // The start-up check gave catalogues a verdict after the library read
-        // the list (it is never waited for long): read it again.
+        // The start-up check gave catalogues a new verdict after the library
+        // read the list (it is never waited for long): read it again, once,
+        // when no load is running and nothing the person is looking through
+        // would be thrown away by it.
         let verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
-        if verdicts != self.catalogue_verdicts_seen {
+        if verdicts > self.catalogue_verdicts_seen
+            && self.load_job.is_none()
+            && !self.reviewing_library_results()
+        {
             self.catalogue_verdicts_seen = verdicts;
+            self.quiet_reload = true;
             reload_library = true;
         }
         if self.library_reload_due(reload_library) {

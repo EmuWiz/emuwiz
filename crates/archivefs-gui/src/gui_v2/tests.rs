@@ -120,6 +120,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter_sent: None,
         catalogue_verdicts_seen: 0,
         environment_shown: 0,
+        quiet_reload: false,
         big_picture: None,
         pad_shell: None,
         filter_dirty: None,

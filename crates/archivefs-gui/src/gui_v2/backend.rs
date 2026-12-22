@@ -1313,10 +1313,13 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             // What RPCS3 has installed now, before the Library is read:
             // looked at off this thread and waited for a few seconds at most.
             super::installed_look::sync_installed_games(&path);
-            // The Setup check no longer runs first: the catalogue verdicts
-            // it starts are in the list before the list is read.
+            // The start-up catalogue check gets a short wait only; its later
+            // verdicts read the library again.
             crate::dat_catalogue_picker::wait_for_startup_catalogue_check();
+            // Read before the list is: a verdict saved after this reloads.
+            let verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
             let mut library = load_library(&path)?;
+            library.catalogue_verdicts = verdicts;
             library.sources = sources;
             library.scan_warning = scan_warning;
             library.scan_note = scan_note;

@@ -283,6 +283,26 @@ mod tests {
         }
     }
 
+    /// A load asked for while the upgrade rewrites the library waits, and
+    /// the library is read exactly once when it has finished.
+    #[test]
+    fn a_load_waits_for_the_upgrade_and_happens_once_after_it() {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.backend = super::super::backend::Backend::disconnected();
+        app.load_job = None;
+        let (done, running) = std::sync::mpsc::channel();
+        app.library_upgrade.running = Some(running);
+        app.load(false);
+        assert!(app.load_job.is_none(), "nothing is read during the upgrade");
+        assert!(app.library_reload_wanted, "the request is kept");
+        assert!(!app.library_reload_due(false));
+        done.send(Ok(())).unwrap();
+        app.poll_library_upgrade(&context);
+        assert!(app.library_reload_due(false));
+        assert!(!app.library_reload_due(false), "and only once");
+    }
+
     fn version(path: &std::path::Path) -> Option<i64> {
         archivefs_core::check_database_health(path).schema_version
     }
