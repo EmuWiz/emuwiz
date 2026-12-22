@@ -1272,7 +1272,10 @@ impl App {
     /// once, in one plain sentence, that it could not.
     fn installed_games_retry_ended(&mut self, end: installed_retry::End) {
         match end {
-            installed_retry::End::Refreshed => self.load(false),
+            // Not `load` itself: a load may be running (the retry can end
+            // before it does) and would be skipped silently. The request is
+            // kept until `library_reload_due` can serve it.
+            installed_retry::End::Refreshed => self.library_reload_wanted = true,
             installed_retry::End::GaveUp => {
                 self.notice = Some(Notice {
                     message: installed_retry::GAVE_UP.into(),

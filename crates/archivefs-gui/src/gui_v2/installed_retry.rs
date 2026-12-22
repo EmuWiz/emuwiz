@@ -10,8 +10,13 @@
 //!
 //! - never on the window thread (its own worker thread);
 //! - one retrier at a time: a newer failed result replaces the waiting one;
-//! - a later successful write of a fresh look makes the waiting result stale,
-//!   and it is dropped;
+//! - every look that gets an answer takes a newer "generation" before it
+//!   writes ([`Retrier::begin_look`]), which makes any waiting result stale
+//!   and drops it; an attempt checks, under the same gate that look's write
+//!   holds, that its result is still the newest right before it writes, so an
+//!   older result is never written after a newer look;
+//! - a look that got no answer in time says nothing about what is installed:
+//!   it neither replaces nor discards a waiting result;
 //! - SQLite admits one writer at a time, so an attempt never overlaps a write
 //!   that is running: it waits for the database's own busy limit and, if the
 //!   database is still held, counts as a failed attempt;
@@ -25,7 +30,7 @@
 use archivefs_core::Database;
 use archivefs_core::launch::installed_game::{InstalledFolderReport, InstallerKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -51,8 +56,16 @@ pub(super) enum End {
 
 type Job = (PathBuf, Vec<InstalledFolderReport>);
 
+/// A waiting result and the generation of the look it came from.
+type Waiting = (u64, Job);
+
 pub(super) struct Retrier {
-    pending: Mutex<Option<Job>>,
+    pending: Mutex<Option<Waiting>>,
+    /// The generation of the newest look that got an answer.
+    latest: AtomicU64,
+    /// Held around every write of a look's result, so "still the newest" and
+    /// the write are one step.
+    gate: Mutex<()>,
     running: AtomicBool,
     closing: Mutex<bool>,
     wake: Condvar,
@@ -83,6 +96,8 @@ impl Retrier {
     pub(super) fn new() -> Self {
         Self {
             pending: Mutex::new(None),
+            latest: AtomicU64::new(0),
+            gate: Mutex::new(()),
             running: AtomicBool::new(false),
             closing: Mutex::new(false),
             wake: Condvar::new(),
@@ -109,7 +124,10 @@ impl Retrier {
             return;
         }
         let mut pending = lock(&self.pending);
-        *pending = Some((path.to_path_buf(), reports));
+        *pending = Some((
+            self.latest.load(Ordering::Acquire),
+            (path.to_path_buf(), reports),
+        ));
         if self.running.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -123,9 +141,38 @@ impl Retrier {
         }
     }
 
-    /// A fresh look was written: a waiting older result is stale.
-    pub(super) fn forget(&self) {
+    /// A look that got an answer is about to write its result: it is now the
+    /// newest, and any waiting older result is stale. Keep the guard until
+    /// the write has finished (and, when it failed, [`Self::start`] has
+    /// taken the result over).
+    pub(super) fn begin_look(&self) -> MutexGuard<'_, ()> {
+        let gate = lock(&self.gate);
+        self.latest.fetch_add(1, Ordering::AcqRel);
         *lock(&self.pending) = None;
+        gate
+    }
+
+    /// Writes `job` only if it is still the newest result, with the gate held
+    /// so no newer look can slip in between the check and the write. `None`
+    /// when a newer look has taken over.
+    fn attempt(&self, job: &Waiting) -> Option<Result<bool, String>> {
+        let _gate = lock(&self.gate);
+        if self.latest.load(Ordering::Acquire) != job.0 {
+            return None;
+        }
+        Some(write(&(job.1).0, &(job.1).1))
+    }
+
+    /// The last try failed: true when that result is still the waiting one
+    /// (it is dropped, and the person is told). False when a newer result is
+    /// waiting, or a newer look has already written: nothing is said then.
+    fn gave_up_for(&self, generation: u64) -> bool {
+        let mut pending = lock(&self.pending);
+        if pending.as_ref().map(|waiting| waiting.0) == Some(generation) {
+            *pending = None;
+            return true;
+        }
+        false
     }
 
     /// The app is closing: no further attempt starts, and a waiting retrier
@@ -172,18 +219,22 @@ impl Retrier {
     }
 
     fn run_once(&self, pauses: &[Duration]) {
+        let mut last = None;
         for pause in pauses {
             if !self.sleep(*pause) {
                 return;
             }
-            // Dropped by a fresh successful write, or by closing.
+            // Dropped by a newer look, or by closing.
             let Some(job) = lock(&self.pending).clone() else {
                 return;
             };
-            match write(&job.0, &job.1) {
-                Ok(changed) => {
+            last = Some(job.0);
+            match self.attempt(&job) {
+                // A newer look took over: its own result decides what is left.
+                None => return,
+                Some(Ok(changed)) => {
                     let mut pending = lock(&self.pending);
-                    if pending.as_ref() == Some(&job) {
+                    if pending.as_ref().map(|waiting| waiting.0) == Some(job.0) {
                         *pending = None;
                     }
                     drop(pending);
@@ -192,14 +243,16 @@ impl Retrier {
                     }
                     return;
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     log::debug!("gui_v2 installed games: retry did not go through: {error}");
                 }
             }
         }
-        // Every try failed (not when closing, which returned above).
-        *lock(&self.pending) = None;
-        if !*lock(&self.closing) {
+        // Every try failed (closing returned above).
+        if let Some(generation) = last
+            && self.gave_up_for(generation)
+            && !*lock(&self.closing)
+        {
             log::warn!(
                 "gui_v2 installed games: gave up refreshing after {} tries",
                 pauses.len()
@@ -332,7 +385,7 @@ mod tests {
         let retrier = Arc::new(Retrier::new());
         let _other = hold_write(&path);
         retrier.start(&path, report("NPEB00747"), &FAST);
-        retrier.forget();
+        drop(retrier.begin_look());
         let until = Instant::now() + Duration::from_secs(30);
         while retrier.running.load(Ordering::Acquire) {
             assert!(Instant::now() < until, "the retrier kept running");
@@ -350,7 +403,42 @@ mod tests {
         retrier.start(&path, report("NPEB00747"), &SLOW);
         retrier.start(&path, report("NPEB00748"), &SLOW);
         let job = lock(&retrier.pending).clone().unwrap();
-        assert_eq!(job.1[0].records[0].identity.stable_id, "NPEB00748");
+        assert_eq!((job.1).1[0].records[0].identity.stable_id, "NPEB00748");
+        retrier.close();
+    }
+
+    #[test]
+    fn an_older_result_is_not_written_after_a_newer_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = library(dir.path());
+        let retrier = Arc::new(Retrier::new());
+        static SLOW: [Duration; 1] = [Duration::from_secs(30)];
+        retrier.start(&path, report("NPEB00747"), &SLOW);
+        let waiting = lock(&retrier.pending).clone().unwrap();
+        // A newer look that got an answer takes over before the attempt.
+        drop(retrier.begin_look());
+        assert!(retrier.attempt(&waiting).is_none());
+        assert_eq!(known(&path), 0);
+        retrier.close();
+    }
+
+    #[test]
+    fn giving_up_is_not_said_when_a_newer_result_is_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = library(dir.path());
+        let retrier = Arc::new(Retrier::new());
+        static SLOW: [Duration; 1] = [Duration::from_secs(30)];
+        let old = retrier.latest.load(Ordering::Acquire);
+        {
+            let _look = retrier.begin_look();
+            retrier.start(&path, report("NPEB00748"), &SLOW);
+        }
+        // The older result's last try failed, but a newer one is waiting.
+        assert!(!retrier.gave_up_for(old));
+        assert!(lock(&retrier.pending).is_some(), "the newer result stays");
+        let newest = retrier.latest.load(Ordering::Acquire);
+        assert!(retrier.gave_up_for(newest));
+        assert!(lock(&retrier.pending).is_none());
         retrier.close();
     }
 }

@@ -105,6 +105,9 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
             PATIENCE.as_secs()
         );
     }
+    // A look that got no answer in time says nothing about what is installed:
+    // it must neither replace nor discard a waiting good result.
+    let answered = reports.is_some();
     let reports = reports.unwrap_or_default();
     // Nothing installed and nothing known: the database is not opened for
     // writing at all.
@@ -115,22 +118,24 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
     if nothing_found && nothing_known {
         return;
     }
+    // An answered look is the newest: it makes a waiting older result stale,
+    // and keeps the others out of the way while it writes.
+    let newest = answered.then(|| super::installed_retry::RETRIER.begin_look());
     let result = Database::open_existing(path).and_then(|mut database| {
         database.sync_installed_game_folders(InstallerKind::Rpcs3, &reports)
     });
     match result {
-        Ok(outcome) => {
-            log::debug!("gui_v2 installed games: {outcome:?}");
-            // This look is newer than any result still waiting for a retry.
-            super::installed_retry::RETRIER.forget();
-        }
-        Err(error) => {
+        Ok(outcome) => log::debug!("gui_v2 installed games: {outcome:?}"),
+        Err(error) if newest.is_some() => {
             log::warn!("gui_v2 installed games were not refreshed: {error}; will try again");
             // The database was busy or unavailable: try again by itself, in
             // the background, instead of waiting for the next load.
             super::installed_retry::RETRIER.start(path, reports, &super::installed_retry::PAUSES);
         }
+        // No answer in time: nothing is retried for it.
+        Err(error) => log::warn!("gui_v2 installed games were not refreshed: {error}"),
     }
+    drop(newest);
 }
 
 #[cfg(test)]

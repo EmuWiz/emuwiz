@@ -637,10 +637,6 @@ where
     })
 }
 
-/// Test teardown: a dropped fixture stops its worker deterministically.
-/// Queued commands that never started are discarded, the wake channel is
-/// closed so the worker's loop ends, and the drop waits for the one command
-/// already running (if any) to finish, so no work outlives its test.
 /// The app is closing: no installed-games retry starts or continues.
 #[cfg(not(test))]
 impl Drop for Backend {
@@ -649,6 +645,10 @@ impl Drop for Backend {
     }
 }
 
+/// Test teardown: a dropped fixture stops its worker deterministically.
+/// Queued commands that never started are discarded, the wake channel is
+/// closed so the worker's loop ends, and the drop waits for the one command
+/// already running (if any) to finish, so no work outlives its test.
 #[cfg(test)]
 impl Drop for Backend {
     fn drop(&mut self) {
