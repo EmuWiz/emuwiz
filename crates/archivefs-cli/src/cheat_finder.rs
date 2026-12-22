@@ -662,7 +662,7 @@ pub fn run(args: Vec<String>) -> Outcome {
             run
         });
         return match run {
-            Ok(mut run) => drive(run, mode, commands, json),
+            Ok(run) => drive(run, mode, commands, json),
             Err(f) => {
                 if let Some(closing) = &f.closing {
                     print(closing, json);
