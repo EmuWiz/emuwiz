@@ -3757,11 +3757,8 @@ impl NativeWorkflows {
                 // Reading again also counts the library again.
                 (!done || *step == Step::ReadAgain).then_some(ask)
             }
-            Ask::FindCatalogue(name) => {
-                let list = &mut self.app.sources_ui.dat_sources_ui;
-                list.local_source_query = name.clone();
-                list.local_source_status = crate::dat_sources_page::LocalDatStatusFilter::All;
-                list.show_all_local_dat_sources = true;
+            Ask::FindCatalogue(id) => {
+                self.app.sources_ui.dat_sources_ui.show_entry(id);
                 self.open_dat_details = true;
                 Some(ask)
             }

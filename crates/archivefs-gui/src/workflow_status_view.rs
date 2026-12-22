@@ -35,7 +35,7 @@ pub(crate) enum Ask {
     Step(Step),
     Cancel,
     Pause,
-    /// Show this catalogue in the full list.
+    /// Show the catalogue with this id in the full list.
     FindCatalogue(String),
     /// The file the person chose for this catalogue.
     FileChosen {
@@ -344,7 +344,7 @@ fn show_list(ui: &mut egui::Ui, status: &WorkflowStatus, step: &Step) -> Option<
                                 });
                             }
                         } else if ui.button("Open it").clicked() {
-                            ask = Some(Ask::FindCatalogue(problem.name.clone()));
+                            ask = Some(Ask::FindCatalogue(problem.id.clone()));
                         }
                     });
                 }
