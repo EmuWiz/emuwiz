@@ -253,10 +253,9 @@ fn run(root: &Path, step: &str) -> Result<(), String> {
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env(STEP, step)
         .env(ROOT, root)
-        .env("HOME", root)
-        .env("EMUWIZ_DATA_HOME", root.join("data"))
-        .env("EMUWIZ_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
+        // Every test program isolates itself; this makes it use the profile
+        // made here instead of one of its own.
+        .env(archivefs_core::test_environment::ADOPT_ENVIRONMENT, root)
         .output()
         .unwrap();
     let said = format!(
@@ -269,39 +268,49 @@ fn run(root: &Path, step: &str) -> Result<(), String> {
         .ok_or(said)
 }
 
-fn profile() -> tempfile::TempDir {
-    let temp = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(temp.path().join("data")).unwrap();
-    std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    temp
+/// A disposable profile in the layout a test program accepts from its parent.
+struct Profile {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
 }
 
-fn closed_midway() -> tempfile::TempDir {
-    let temp = profile();
-    run(temp.path(), "close midway").unwrap();
-    temp
+fn profile() -> Profile {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path())
+        .unwrap()
+        .join("emuwiz-test-env/profile");
+    for folder in ["home", "run"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    Profile { _temp: temp, root }
+}
+
+fn closed_midway() -> Profile {
+    let profile = profile();
+    run(&profile.root, "close midway").unwrap();
+    profile
 }
 
 #[test]
 fn an_import_closed_midway_is_finished_at_the_next_start() {
     let temp = closed_midway();
-    run(temp.path(), "start again").unwrap();
+    run(&temp.root, "start again").unwrap();
 }
 
 #[test]
 fn an_import_closed_midway_can_be_done_again_by_hand() {
     let temp = closed_midway();
-    run(temp.path(), "import by hand").unwrap();
+    run(&temp.root, "import by hand").unwrap();
 }
 
 #[test]
 fn a_leftover_copy_without_a_marker_is_never_touched() {
     let temp = closed_midway();
-    run(temp.path(), "leftover without a marker").unwrap();
+    run(&temp.root, "leftover without a marker").unwrap();
 }
 
 #[test]
 fn an_import_that_did_not_finish_stays_visible_with_its_reason() {
     let temp = profile();
-    run(temp.path(), "other endings").unwrap();
+    run(&temp.root, "other endings").unwrap();
 }

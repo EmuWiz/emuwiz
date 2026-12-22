@@ -14,6 +14,14 @@ use archivefs_core::dat::pack_detect::{DetectedPack, DetectedPackKind, detect_pa
 use archivefs_core::dat::tosec_release_pack::attempts;
 use archivefs_core::source_availability::{Bounded, StorageWatch};
 
+/// What the look at a start found: an import to do again, the packs in
+/// Downloads, and what was brought up to date in the saved list.
+pub(super) type FoundAtStart = (
+    Option<attempts::ImportAttempt>,
+    Vec<DetectedPack>,
+    Reconciled,
+);
+
 impl DatSourcesPageState {
     /// Starts the one look at Downloads, when allowed and nothing else runs.
     pub(super) fn start_pack_detect_once(&mut self) {

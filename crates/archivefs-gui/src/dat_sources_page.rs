@@ -3690,13 +3690,7 @@ pub(crate) struct DatSourcesPageState {
     /// A TOSEC pack import/staging running on its own worker thread.
     tosec_job: Option<tosec_job::RunningTosecJob>,
     /// The once-per-session look at Downloads for a freshly downloaded pack.
-    pack_detect: Option<
-        Receiver<(
-            Option<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
-            Vec<archivefs_core::dat::pack_detect::DetectedPack>,
-            pack_autodetect::Reconciled,
-        )>,
-    >,
+    pack_detect: Option<Receiver<pack_autodetect::FoundAtStart>>,
     pack_detect_started: bool,
     /// The library change the left-off catalogues were last reconciled for.
     pack_reconcile_seen: u64,
