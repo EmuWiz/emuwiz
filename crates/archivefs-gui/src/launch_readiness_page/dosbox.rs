@@ -40,6 +40,7 @@ use eframe::egui;
 
 use super::{StandaloneLaunchRequest, StandaloneLaunchState};
 use crate::ui::{components as widgets, theme};
+use kept_changes::KeptAction;
 
 /// The canonical platform DOSBox serves.
 pub(crate) const DOS_PLATFORM_ID: &str = archivefs_core::launch::DOSBOX_SUPPORTED_PLATFORM_ID;
@@ -507,6 +508,9 @@ pub(crate) struct Panel {
     copy_job: Option<copy::CopyJob>,
     /// The removal whose confirmation is open.
     confirm_remove: Option<Removal>,
+    /// Reset, Use again, Keep or Remove being carried out. It goes on when
+    /// another game is shown: what it moves must not be left half done.
+    kept_job: Option<kept_changes::KeptJob>,
 }
 
 impl Panel {
@@ -611,6 +615,24 @@ pub(super) fn show(
             ui.label("Open this game's Launch page to check DOSBox.");
             return;
         };
+        if let Some(job) = &state.dosbox.kept_job {
+            let for_this_game = job.is_for(&path);
+            if let Some(outcome) = job.finished() {
+                state.dosbox.kept_job = None;
+                if for_this_game {
+                    state.dosbox.reset_note = Some(outcome);
+                    // Checked again below: what is kept has changed.
+                    state.dosbox.key = None;
+                }
+            } else if for_this_game {
+                // Neither Play nor a check while its files are being moved.
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(job.words());
+                });
+                return;
+            }
+        }
         let key = (path, identity.clone());
         let launching = state.is_active();
         if state.dosbox.key.as_ref() != Some(&key) {
@@ -781,9 +803,11 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
             }
         }
     }
-    // Never while the game is running: its layer is in use then.
+    // Never while the game is running: its layer is in use then. One action
+    // at a time, also when the one still running is for another game.
     if let Some(linked) = &ready.linked
         && !state.is_active()
+        && state.dosbox.kept_job.is_none()
     {
         if linked.has_changes()
             && ui
@@ -802,17 +826,13 @@ fn show_ready(ui: &mut egui::Ui, ready: &DosBoxReady, state: &mut StandaloneLaun
             match super::kept_disk::confirm_reset(ui.ctx(), &game, None) {
                 Some(true) => {
                     state.dosbox.confirm_reset = false;
-                    state.dosbox.reset_note = Some(reset_linked_changes(
-                        linked,
-                        &archivefs_core::save_snapshots::history::default_closure_observer(),
-                    ));
-                    check_again = true;
+                    start_kept_action(ui, linked, KeptAction::Reset, state);
                 }
                 Some(false) => state.dosbox.confirm_reset = false,
                 None => {}
             }
         }
-        check_again |= show_kept_storage(ui, ready, linked, state);
+        show_kept_storage(ui, ready, linked, state);
     }
     check_again
 }
@@ -873,7 +893,8 @@ fn show_copy_offer(
         }
         check_again = ui.button("Check again").clicked();
     });
-    check_again | show_kept_storage(ui, ready, linked, state)
+    show_kept_storage(ui, ready, linked, state);
+    check_again
 }
 
 /// What is being removed, while its confirmation is open.
@@ -884,22 +905,21 @@ pub(crate) enum Removal {
 }
 
 /// "Earlier saved disks" with their sizes, unfinished copies, and the
-/// player's own removals behind their confirmations. Returns whether to
-/// check again. Never shown while a game runs.
+/// player's own removals behind their confirmations. Never shown while a
+/// game runs.
 fn show_kept_storage(
     ui: &mut egui::Ui,
     ready: &DosBoxReady,
     linked: &LinkedReady,
     state: &mut StandaloneLaunchState,
-) -> bool {
+) {
     use super::kept_disk::{self, EarlierChoice, EarlierRow};
     let Some(changes) = &linked.changes else {
-        return false;
+        return;
     };
-    if state.is_active() || state.dosbox.copy_job.is_some() {
-        return false;
+    if state.is_active() || state.dosbox.copy_job.is_some() || state.dosbox.kept_job.is_some() {
+        return;
     }
-    let observer = archivefs_core::save_snapshots::history::default_closure_observer();
     let game = kept_disk::game_name(&ready.review.game_directory);
     let earlier: Vec<EarlierRow> = changes
         .earlier()
@@ -913,29 +933,10 @@ fn show_kept_storage(
             ..EarlierRow::from(aside)
         })
         .collect();
-    let mut outcome = None;
+    let mut asked = None;
     match kept_disk::show_earlier(ui, &earlier, true) {
-        Some(EarlierChoice::UseAgain(earlier)) => {
-            outcome = Some(
-                changes
-                    .use_again_when_closed(&earlier, &observer)
-                    .map(|aside| match aside {
-                        Some(aside) => format!(
-                            "Those changes are in use again. The ones they replaced were moved \
-                             aside, not deleted: {}",
-                            aside.display()
-                        ),
-                        None => "Those changes are in use again.".to_owned(),
-                    }),
-            );
-        }
-        Some(EarlierChoice::Tick(earlier, kept)) => {
-            outcome = Some(
-                changes
-                    .set_kept_by_player(&earlier, kept)
-                    .map(|()| "Noted.".to_owned()),
-            );
-        }
+        Some(EarlierChoice::UseAgain(earlier)) => asked = Some(KeptAction::UseAgain(earlier)),
+        Some(EarlierChoice::Tick(earlier, kept)) => asked = Some(KeptAction::Tick(earlier, kept)),
         Some(EarlierChoice::Remove(earlier)) => {
             state.dosbox.confirm_remove = Some(Removal::Earlier(earlier));
         }
@@ -964,7 +965,7 @@ fn show_kept_storage(
                 ) {
                     Some(true) => {
                         state.dosbox.confirm_remove = None;
-                        outcome = Some(changes.remove_earlier(&path, &observer).map(freed));
+                        asked = Some(KeptAction::RemoveEarlier(path));
                     }
                     Some(false) => state.dosbox.confirm_remove = None,
                     None => {}
@@ -983,7 +984,7 @@ fn show_kept_storage(
                     ) {
                         Some(true) => {
                             state.dosbox.confirm_remove = None;
-                            outcome = Some(changes.remove_unfinished(&path).map(freed));
+                            asked = Some(KeptAction::RemoveUnfinished(path));
                         }
                         Some(false) => state.dosbox.confirm_remove = None,
                         None => {}
@@ -993,16 +994,30 @@ fn show_kept_storage(
         }
         None => {}
     }
-    let Some(outcome) = outcome else {
-        return false;
+    if let Some(action) = asked {
+        start_kept_action(ui, linked, action, state);
+    }
+}
+
+/// Carries `action` out on a worker; `show` says what happened and checks
+/// the game again.
+fn start_kept_action(
+    ui: &egui::Ui,
+    linked: &LinkedReady,
+    action: KeptAction,
+    state: &mut StandaloneLaunchState,
+) {
+    let Some(game) = state.dosbox.focus.clone() else {
+        return;
     };
-    state.dosbox.reset_note = Some(outcome.unwrap_or_else(|reason| {
-        format!(
-            "That could not be done: {}. Nothing was deleted.",
-            reason.trim_end_matches('.')
-        )
-    }));
-    true
+    state.dosbox.approval = None;
+    state.dosbox.reset_note = None;
+    state.dosbox.kept_job = Some(kept_changes::KeptJob::start(
+        ui.ctx(),
+        game,
+        linked.clone(),
+        action,
+    ));
 }
 
 fn freed(bytes: u64) -> String {
@@ -1013,6 +1028,7 @@ fn freed(bytes: u64) -> String {
 }
 
 mod copy;
+mod kept_changes;
 
 pub(crate) const RESET_LABEL: &str = "Reset this game's changes";
 

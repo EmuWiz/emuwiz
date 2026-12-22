@@ -1015,3 +1015,140 @@ fn the_removal_questions_name_the_game_what_goes_and_what_stays() {
     assert!(body.contains("It holds no progress"), "{body}");
     assert!(body.contains("Removing it cannot be undone."), "{body}");
 }
+
+// --- the same actions, carried out on a worker -------------------------------
+
+/// Every text the DOSBox card shows in one frame.
+fn card_texts(ctx: &egui::Context, state: &mut StandaloneLaunchState) -> String {
+    fn collect(shape: &egui::Shape, into: &mut String) {
+        match shape {
+            egui::Shape::Text(text) => {
+                into.push_str(text.galley.text());
+                into.push('\n');
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, into)),
+            _ => {}
+        }
+    }
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| show(ui, &dos(), state));
+    });
+    let mut texts = String::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+#[test]
+fn while_kept_changes_are_moved_the_game_is_neither_checked_nor_offered() {
+    let f = fixture(CLEAN);
+    let ctx = egui::Context::default();
+    let mut state = StandaloneLaunchState::default();
+    state.dosbox.focus(Some(&f.game));
+    let (release, wait) = mpsc::channel::<()>();
+    let window = std::thread::current().id();
+    state.dosbox.kept_job = Some(kept_changes::KeptJob::run(
+        &ctx,
+        f.game.clone(),
+        "Moving this game's changes aside…",
+        move || {
+            assert_ne!(std::thread::current().id(), window);
+            let _ = wait.recv();
+            "Moved.".into()
+        },
+    ));
+    // The window goes on drawing, says what is happening, and starts no
+    // check, so there is nothing to approve or to play.
+    let texts = card_texts(&ctx, &mut state);
+    assert!(
+        texts.contains("Moving this game's changes aside"),
+        "{texts}"
+    );
+    assert!(state.dosbox.key.is_none() && state.dosbox.job.is_none());
+    assert!(state.dosbox.request().is_none());
+
+    // Another game can be looked at meanwhile; the work goes on, and is
+    // still there when this game is shown again.
+    let other = f.game.with_file_name("Another game");
+    std::fs::create_dir(&other).unwrap();
+    state.dosbox.focus(Some(&other));
+    let texts = card_texts(&ctx, &mut state);
+    assert!(!texts.contains("Moving this game's changes"), "{texts}");
+    assert!(state.dosbox.key.is_some());
+    state.dosbox.focus(Some(&f.game));
+    let texts = card_texts(&ctx, &mut state);
+    assert!(
+        texts.contains("Moving this game's changes aside"),
+        "{texts}"
+    );
+    assert!(state.dosbox.key.is_none());
+
+    // Done: what happened is kept for the card and the game is checked anew.
+    release.send(()).unwrap();
+    for _ in 0..2000 {
+        card_texts(&ctx, &mut state);
+        if state.dosbox.kept_job.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(state.dosbox.kept_job.is_none(), "the work did not end");
+    assert_eq!(state.dosbox.reset_note.as_deref(), Some("Moved."));
+    assert!(state.dosbox.key.is_some());
+}
+
+#[test]
+fn every_kept_action_says_what_happened_and_refuses_while_dosbox_may_be_running() {
+    use kept_changes::{KeptAction, carry_out};
+    let f = fixture(CLEAN);
+    let real = f.game.canonicalize().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    let row = aliases.path().join("Game One (link)");
+    std::os::unix::fs::symlink(&real, &row).unwrap();
+    let before = listing(&real);
+    let linked = linked_of(&check_without_layering(&f, &row)).clone();
+    let overlay = linked.changes.clone().unwrap();
+    let save = overlay.mount.upper.join("SAVE.DAT");
+    std::fs::write(&save, "level 3").unwrap();
+
+    let running = DosBoxIs(EmulatorQuiescence::Running);
+    let said = carry_out(&linked, &KeptAction::Reset, &running);
+    assert!(said.contains("Nothing was deleted"), "{said}");
+    assert_eq!(std::fs::read_to_string(&save).unwrap(), "level 3");
+
+    let said = carry_out(&linked, &KeptAction::Reset, &DosBoxClosed);
+    assert!(said.contains("moved aside, not deleted"), "{said}");
+    let aside = overlay.earlier()[0].path.clone();
+
+    for action in [
+        KeptAction::UseAgain(aside.clone()),
+        KeptAction::RemoveEarlier(aside.clone()),
+    ] {
+        let said = carry_out(&linked, &action, &running);
+        assert!(said.starts_with("That could not be done"), "{said}");
+        assert!(aside.join("SAVE.DAT").exists());
+    }
+    let said = carry_out(
+        &linked,
+        &KeptAction::Tick(aside.clone(), true),
+        &DosBoxClosed,
+    );
+    assert_eq!(said, "Noted.");
+    let said = carry_out(
+        &linked,
+        &KeptAction::RemoveEarlier(aside.clone()),
+        &DosBoxClosed,
+    );
+    assert!(said.contains("Untick Keep"), "{said}");
+    carry_out(
+        &linked,
+        &KeptAction::Tick(aside.clone(), false),
+        &DosBoxClosed,
+    );
+
+    let said = carry_out(&linked, &KeptAction::UseAgain(aside), &DosBoxClosed);
+    assert!(said.contains("in use again"), "{said}");
+    assert_eq!(std::fs::read_to_string(&save).unwrap(), "level 3");
+    assert_eq!(listing(&real), before);
+}
