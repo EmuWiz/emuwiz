@@ -21,6 +21,8 @@ pub(in crate::gui_v2) struct XemuInstall {
     pub label: String,
     /// xemu's own settings file: the player's choice is kept by it.
     pub config: PathBuf,
+    /// The Flatpak: never chosen without the player asking for it.
+    pub flatpak: bool,
     /// A session can start on it: xemu and its settings were found.
     pub usable: bool,
     /// For an installation that cannot be used: why, in EmuWiz's words.
@@ -64,6 +66,9 @@ pub(in crate::gui_v2) struct XemuStandalone {
     /// EmuWiz holds the verified blank hard disk a fresh game needs. Without
     /// it a fresh game is not offered: the start would refuse.
     pub fresh_available: bool,
+    /// The installation chosen before, when it cannot be used now. Nothing
+    /// takes its place until the player chooses again.
+    pub gone: Option<PathBuf>,
     /// Why the look could not be made, when it could not.
     pub problem: Option<String>,
     /// The look is still running on its own thread; until it answers
@@ -97,6 +102,7 @@ fn install_of(profile: &XemuProfile) -> XemuInstall {
     XemuInstall {
         label: install_label(profile.installation_type).to_string(),
         config: profile.config_path.clone(),
+        flatpak: profile.installation_type == XemuInstallationType::FlatpakUser,
         usable: profile.eligible,
         why_not,
     }
@@ -176,6 +182,7 @@ impl XemuStandalone {
             install: None,
             fresh: false,
             fresh_available: false,
+            gone: None,
             problem: None,
             looking: None,
         };
@@ -183,7 +190,9 @@ impl XemuStandalone {
         page
     }
 
-    /// The one usable installation, when there is exactly one.
+    /// The one usable installation, when there is exactly one and it is not
+    /// the Flatpak: Play may use a program this look cannot see, and its hard
+    /// disk and saves would be other ones (owner 2026-12-22).
     fn only_usable(&self) -> Option<usize> {
         let mut usable = self
             .installs
@@ -192,7 +201,7 @@ impl XemuStandalone {
             .filter(|(_, i)| i.usable)
             .map(|(index, _)| index);
         match (usable.next(), usable.next()) {
-            (Some(only), None) => Some(only),
+            (Some(only), None) if !self.installs[only].flatpak => Some(only),
             _ => None,
         }
     }
@@ -220,13 +229,12 @@ impl XemuStandalone {
         }
         // The player's choices stay theirs, as far as they can still be had.
         self.fresh = fresh && self.fresh_available;
-        if let Some(chosen) = chosen
-            && let Some(index) = self
+        if let Some(chosen) = chosen {
+            self.install = self
                 .installs
                 .iter()
-                .position(|i| i.usable && i.config == chosen)
-        {
-            self.install = Some(index);
+                .position(|i| i.usable && i.config == chosen);
+            self.gone = self.install.is_none().then_some(chosen);
         }
     }
 
@@ -241,12 +249,14 @@ impl XemuStandalone {
             .and_then(|i| self.installs.get(i))
             .map(|i| i.config.clone())
             .or_else(|| self.looking.as_ref().and_then(|l| l.chosen.clone()))
+            .or_else(|| self.gone.clone())
     }
 
     /// The player's choice of installation, when it can be used.
     pub(super) fn choose(&mut self, index: usize) {
         if self.installs.get(index).is_some_and(|i| i.usable) {
             self.install = Some(index);
+            self.gone = None;
         }
     }
 
@@ -275,6 +285,7 @@ mod tests {
         XemuInstall {
             label: format!("xemu {name}"),
             config: PathBuf::from(format!("/home/p/{name}/xemu.toml")),
+            flatpak: false,
             usable,
             why_not: if usable {
                 String::new()
@@ -303,6 +314,43 @@ mod tests {
         );
         assert_eq!(page.install, Some(1));
         assert!(page.may_start());
+    }
+
+    #[test]
+    fn the_flatpak_waits_for_the_player_even_when_it_is_the_only_one() {
+        let mut flatpak = install("a", true);
+        flatpak.flatpak = true;
+        for others in [vec![], vec![install("own", false)]] {
+            let installs = [vec![flatpak.clone()], others].concat();
+            let mut page = XemuStandalone::new("/g/a.iso".into(), installs);
+            assert_eq!(page.install, None);
+            assert!(!page.may_start());
+            page.choose(0);
+            assert!(page.may_start());
+        }
+        // The choice they made before is gone: the Flatpak does not step in.
+        let mut page = XemuStandalone::look(
+            "/g/a.iso".into(),
+            Some("/home/p/own/xemu.toml".into()),
+            move || Ok((vec![flatpak], true)),
+            || {},
+        );
+        waited(&mut page);
+        assert!(page.gone.is_some() && !page.may_start());
+        // Nor does another of their own: its saves are different ones.
+        let mut page = XemuStandalone::look(
+            "/g/a.iso".into(),
+            Some("/home/p/own/xemu.toml".into()),
+            || Ok((vec![install("other", true)], true)),
+            || {},
+        );
+        waited(&mut page);
+        // Looking again does not forget what they had chosen.
+        let mut page = page.looked_again(|| Ok((vec![install("other", true)], true)), || {});
+        waited(&mut page);
+        assert!(page.gone.is_some() && !page.may_start());
+        page.choose(0);
+        assert!(page.gone.is_none() && page.may_start());
     }
 
     #[test]

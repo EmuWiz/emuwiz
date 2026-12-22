@@ -4,6 +4,8 @@
 //! Undo is on the same card (and in History). The checking, writing and Undo are
 //! `archivefs_core::cheat_finder::{code_export, native_undo}`, off the UI thread.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -13,7 +15,7 @@ use archivefs_core::patch_manager::{KnownDiscovery, KnownFit};
 use eframe::egui;
 
 use super::super::history_retroarch_cheats::Source;
-use super::super::museum_copies::{Offer, explorable};
+use super::super::museum_copies::{Offer, OwnGame, explorable};
 use super::super::museum_explore::open_game;
 use super::RowEnv;
 use crate::ui::page_kit as kit;
@@ -28,11 +30,28 @@ enum Step {
     Checking(Answer<(CodePlan, Option<bool>)>),
     /// Shown to the player, waiting for a yes.
     Ready(Box<CodePlan>),
-    Writing(Box<CodePlan>, Answer<String>),
-    /// Written by this run, which Undo needs.
-    Added(Box<CodePlan>, String),
+    Writing(Box<CodePlan>, Answer<Written>, Arc<AtomicU8>),
+    /// Written by this run.
+    Added(Box<CodePlan>, Written),
     Undoing(Answer<String>),
     Said(Result<String, String>),
+}
+
+/// Whether a write may still be left: whoever moves it from `ASKING` first, the
+/// worker or Cancel, decides.
+const ASKING: u8 = 0;
+const SAVING: u8 = 1;
+const LEFT: u8 = 2;
+
+fn first(state: &AtomicU8, to: u8) -> bool {
+    (state.compare_exchange(ASKING, to, Ordering::SeqCst, Ordering::SeqCst)).is_ok()
+}
+
+struct Written {
+    /// What Undo needs.
+    run: String,
+    /// RetroArch may have been started meanwhile.
+    warning: Option<String>,
 }
 
 struct Pressed {
@@ -60,6 +79,12 @@ pub(in crate::gui_v2) struct CodeApply {
     /// The game is known to play in the RetroArch whose file is written, or
     /// the player said so.
     plays_here: bool,
+    /// The copy that was checked.
+    file: PathBuf,
+    /// A Play button was pressed: for this file, or for the page's own game.
+    play: Option<Option<PathBuf>>,
+    /// Play was pressed for this file, but it is not in the library any more.
+    gone: Option<PathBuf>,
     #[cfg(test)]
     test_source: Option<Source>,
 }
@@ -93,17 +118,14 @@ impl CodeApply {
     fn spawn<T: Send + 'static>(
         &self,
         ctx: &egui::Context,
-        work: impl FnOnce(&Source, &Path) -> Result<T, String> + Send + 'static,
+        work: impl FnOnce(&Source) -> Result<T, String> + Send + 'static,
     ) -> Answer<T> {
         let (sender, receiver) = channel();
         let (source, repaint) = (self.source(), ctx.clone());
         std::thread::spawn(move || {
             let done = source()
                 .ok_or_else(|| "EmuWiz's data folder could not be found.".to_string())
-                .and_then(|source| {
-                    let root = source.target_root.clone()?;
-                    work(&source, &root)
-                });
+                .and_then(|source| work(&source));
             let _ = sender.send(done);
             repaint.request_repaint();
         });
@@ -123,10 +145,10 @@ impl CodeApply {
                 Err(TryRecvError::Empty) => Step::Checking(answer),
                 Err(TryRecvError::Disconnected) => Step::Said(stopped()),
             },
-            Step::Writing(plan, answer) => match answer.try_recv() {
-                Ok(Ok(run)) => Step::Added(plan, run),
+            Step::Writing(plan, answer, state) => match answer.try_recv() {
+                Ok(Ok(written)) => Step::Added(plan, written),
                 Ok(Err(why)) => Step::Said(Err(why)),
-                Err(TryRecvError::Empty) => Step::Writing(plan, answer),
+                Err(TryRecvError::Empty) => Step::Writing(plan, answer, state),
                 Err(TryRecvError::Disconnected) => Step::Said(stopped()),
             },
             Step::Undoing(answer) => match answer.try_recv() {
@@ -145,11 +167,53 @@ impl CodeApply {
         {
             pressed.copy = game.map(Path::to_path_buf);
         }
+        if self.play == Some(None) {
+            self.play = game.map(|game| Some(game.to_path_buf()));
+        }
     }
 
     /// The copy a button was just pressed for.
     pub(in crate::gui_v2) fn pressed_copy(&self) -> Option<PathBuf> {
         self.pressed.as_ref()?.copy.clone()
+    }
+
+    pub(super) fn play_file(&mut self, file: &Path) {
+        self.play = Some(Some(file.to_path_buf()));
+    }
+
+    /// The game a Play button was just pressed for.
+    pub(in crate::gui_v2) fn take_play(&mut self) -> Option<PathBuf> {
+        let file = self.play.take().flatten();
+        if file.is_some() {
+            self.gone = None;
+        }
+        file
+    }
+
+    pub(in crate::gui_v2) fn game_gone(&mut self, file: PathBuf) {
+        self.gone = Some(file);
+    }
+
+    /// Under a Play button for `file`: why pressing it started nothing.
+    pub(super) fn say_gone(&self, ui: &mut egui::Ui, file: &Path) {
+        if self.gone.as_deref() == Some(file) {
+            ui.label(
+                egui::RichText::new(
+                    "This game is not in your library any more, so it was not started. Check \
+                     that its drive is connected, then scan its folder again.",
+                )
+                .size(kit::BODY)
+                .color(ui.visuals().error_fg_color),
+            );
+        }
+    }
+
+    /// Whether what is being done with `entry` belongs on this page: on one
+    /// game's page, only when it is that very copy.
+    fn shown_on(&self, entry: &KnownDiscovery, page_game: Option<&Path>) -> bool {
+        self.entry == entry.id
+            && !matches!(self.step, Step::Idle)
+            && page_game.is_none_or(|game| game == self.file)
     }
 
     /// Whether to hold a pressed button while EmuWiz is still looking for the
@@ -180,8 +244,10 @@ impl CodeApply {
             return;
         }
         self.entry = entry.id.clone();
+        self.file = file.clone();
         self.checked = Some(entry.clone());
-        self.step = Step::Checking(self.spawn(ctx, move |source, root| {
+        self.step = Step::Checking(self.spawn(ctx, move |source| {
+            let root = source.target_root.as_deref().map_err(String::clone)?;
             let opened = open_game(&entry, &file)?;
             let files = (opened.path(), opened.played_as());
             let plan = code_export::plan(&entry, files, &plays_in(), enable, root)?;
@@ -192,18 +258,29 @@ impl CodeApply {
 
     fn write(&mut self, ctx: &egui::Context, plan: Box<CodePlan>) {
         let (checked, entry) = (plan.clone(), self.checked.clone());
-        let answer = self.spawn(ctx, move |source, _| {
+        let state = Arc::new(AtomicU8::new(ASKING));
+        let worker = state.clone();
+        let answer = self.spawn(ctx, move |source| {
             // Again: the core may have been replaced while the player was reading.
             let entry = entry.ok_or("This code was not checked, so nothing was changed.")?;
             core_reads(source, &entry, checked.core_folder)?;
-            code_export::apply(&checked, &source.data_dir, &source.idle)
+            if !first(&worker, SAVING) {
+                return Err("Cancelled. Nothing was changed.".into());
+            }
+            let work = match checked.now {
+                Now::Already { .. } => code_export::switch,
+                _ => code_export::apply,
+            };
+            let run = work(&checked, &source.data_dir, &source.idle)?;
+            let warning = code_export::started_meanwhile(&checked, &source.idle);
+            Ok(Written { run, warning })
         });
-        self.step = Step::Writing(plan, answer);
+        self.step = Step::Writing(plan, answer, state);
     }
 
     fn undo(&mut self, ctx: &egui::Context, run: String) {
-        self.step = Step::Undoing(self.spawn(ctx, move |source, root| {
-            native_undo::undo(&source.data_dir, &run, root, &source.idle)
+        self.step = Step::Undoing(self.spawn(ctx, move |source| {
+            native_undo::undo(&source.data_dir, &run, &source.idle)
         }));
     }
 }
@@ -225,7 +302,9 @@ fn core_reads(source: &Source, entry: &KnownDiscovery, folder: &str) -> Result<(
                  Updater, Core Downloader. You can also copy the code and add it yourself."
             )
         })?;
-    (source.reads_folder)(core, folder)
+    (source.reads_folder)(core, folder).map_err(|why| {
+        format!("{why} You can still copy the code and add it in RetroArch yourself.")
+    })
 }
 
 fn small(ui: &mut egui::Ui, text: impl Into<String>) {
@@ -238,6 +317,94 @@ fn small(ui: &mut egui::Ui, text: impl Into<String>) {
 
 fn body(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(egui::RichText::new(text).size(kit::BODY));
+}
+
+/// Play buttons for the player's own copies: a normal game with their own
+/// saves, in which they use the steps or a cheat they added.
+pub(super) fn play_section(
+    ui: &mut egui::Ui,
+    entry: &KnownDiscovery,
+    fit: Option<KnownFit>,
+    env: &mut RowEnv<'_>,
+) {
+    const SHOWN: usize = 3;
+    let own = match (fit, env.copies) {
+        (Some(KnownFit::Other), _) | (None, None) => return,
+        (Some(_), _) => &[][..],
+        (None, Some(copies)) => copies.own(entry),
+    };
+    if fit.is_none() && own.is_empty() {
+        return;
+    }
+    // The exact version first; copies of one title are told apart by folder.
+    let mut own: Vec<_> = own.iter().collect();
+    own.sort_by_key(|game| !game.exact);
+    let more = own.len().saturating_sub(SHOWN);
+    own.truncate(SHOWN);
+    let label = |game: &OwnGame| {
+        let folder = game.file.parent().and_then(Path::file_name);
+        match folder {
+            Some(folder) if own.iter().filter(|o| o.title == game.title).count() > 1 => {
+                format!("Play {} ({})", game.title, folder.to_string_lossy())
+            }
+            _ => format!("Play {}", game.title),
+        }
+    };
+    ui.push_id(("play-own", &entry.id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if fit.is_some() && kit::secondary_button(ui, "Play").clicked() {
+                env.code.play = Some(None);
+            }
+            for game in &own {
+                let pressed = kit::secondary_button(ui, &label(game))
+                    .on_hover_text(game.file.display().to_string())
+                    .clicked();
+                if pressed {
+                    env.code.play = Some(Some(game.file.clone()));
+                }
+            }
+        });
+    });
+    let exact = match fit {
+        Some(fit) => fit == KnownFit::Exact,
+        None => own.iter().all(|game| game.exact),
+    };
+    if more > 0 {
+        small(ui, format!("You have {more} more in your library."));
+    }
+    for file in own.iter().map(|g| g.file.as_path()).chain(env.page_game) {
+        env.code.say_gone(ui, file);
+    }
+    if own.iter().any(|game| game.exact) && !exact {
+        // Some are and some are not: say which button starts which.
+        for game in &own {
+            small(
+                ui,
+                format!(
+                    "{}: {}",
+                    label(game),
+                    if game.exact {
+                        "exactly the version this was made for."
+                    } else {
+                        "not confirmed to be the version this was made for, so it may not work."
+                    }
+                ),
+            );
+        }
+    } else if !exact {
+        small(
+            ui,
+            "Your version is not confirmed to be the one this was made for, so it may not work \
+             in it.",
+        );
+    }
+    if explorable(entry) {
+        small(
+            ui,
+            "Play starts your own game with your own saves. Explore uses a disposable session \
+             and never touches them.",
+        );
+    }
 }
 
 /// The "add it for me" part of an exhibit with a code.
@@ -257,15 +424,16 @@ pub(super) fn section(
     if !explorable(entry) {
         return;
     }
-    if env.code.entry == entry.id && !matches!(env.code.step, Step::Idle) {
+    if env.code.shown_on(entry, env.page_game) {
+        if env.page_game.is_none() {
+            small(ui, format!("Your game: {}", env.code.file.display()));
+        }
         return progress(ui, env.code);
     }
-    if env
-        .code
-        .pressed
-        .as_ref()
-        .is_some_and(|p| p.entry.id == entry.id)
-    {
+    if env.code.pressed.as_ref().is_some_and(|p| {
+        p.entry.id == entry.id
+            && (p.copy.is_none() || env.page_game.is_none() || p.copy.as_deref() == env.page_game)
+    }) {
         return body(ui, "Finding out which emulator you play this game in…");
     }
     // The same copies Explore would open, and one not identified yet: its
@@ -311,13 +479,20 @@ pub(super) fn section(
             });
         });
     }
+    if env.code.busy() || env.code.pressed.is_some() {
+        small(
+            ui,
+            "EmuWiz is still busy with another code. These buttons work again when it is done.",
+        );
+    }
     if let Some(why) = off_only {
         small(ui, why);
     }
     small(
         ui,
         "Puts this code in RetroArch's cheat file for your game. EmuWiz checks your game first \
-         and shows what will change. Nothing is written until you agree.",
+         and shows what will change. Nothing is written until you agree. A code that is there \
+         already can be switched on or off.",
     );
 }
 
@@ -336,9 +511,23 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                 code.step = Step::Checking(answer);
             }
         }
-        Step::Writing(plan, answer) => {
-            body(ui, "Adding the cheat…");
-            code.step = Step::Writing(plan, answer);
+        Step::Writing(plan, answer, state) => {
+            let asking = state.load(Ordering::SeqCst) == ASKING;
+            body(
+                ui,
+                if asking {
+                    "Checking RetroArch's core once more…"
+                } else {
+                    "Saving the cheat file…"
+                },
+            );
+            // Until saving starts it can be left; nothing is written then.
+            let left = asking && kit::secondary_button(ui, "Cancel").clicked();
+            code.step = if left && first(&state, LEFT) {
+                Step::Said(Ok("Cancelled. Nothing was changed.".into()))
+            } else {
+                Step::Writing(plan, answer, state)
+            };
         }
         Step::Undoing(answer) => {
             body(ui, "Undoing…");
@@ -371,9 +560,13 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                             format!("The {n} cheats already in it stay as they are,")
                         }
                     ),
+                    Now::Already { .. } if plan.no_switch.is_some() => format!(
+                        "This code is already in RetroArch's cheat file for your game. {}",
+                        plan.no_switch.unwrap_or_default()
+                    ),
                     Now::Already { on } => format!(
-                        "This code is already in RetroArch's cheat file for your game, switched \
-                         {}. There is nothing to add.",
+                        "This code is already in RetroArch's cheat file for your game, as \
+                         \"{name}\", switched {}.",
                         if on { "on" } else { "off" }
                     ),
                 },
@@ -391,23 +584,27 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                 );
             }
             let already = matches!(plan.now, Now::Already { .. });
-            if !plan.core_known && !already {
+            let writes = !already || plan.switch_to.is_some();
+            if !plan.core_known && writes {
                 ui.checkbox(&mut code.plays_here, PLAYS_HERE);
             }
-            if let Now::Already { on } = plan.now {
+            if let Now::Already { on } = plan.now
+                && plan.no_switch.is_none()
+            {
                 how_to_use(ui, &plan, on, by_itself);
             }
             let (mut yes, mut no) = (false, false);
             ui.horizontal_wrapped(|ui| {
-                yes = !already
+                yes = writes
                     && ui
                         .add_enabled_ui(code.plays_here, |ui| {
                             kit::primary_button(
                                 ui,
-                                if plan.enabled {
-                                    "Yes, add and enable it"
-                                } else {
-                                    "Yes, add it"
+                                match plan.switch_to {
+                                    Some(true) => "Switch it on",
+                                    Some(false) => "Switch it off",
+                                    None if plan.enabled => "Yes, add and enable it",
+                                    None => "Yes, add it",
                                 },
                             )
                         })
@@ -415,36 +612,64 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                         .clicked();
                 no = kit::secondary_button(ui, if already { "Close" } else { "Cancel" }).clicked();
             });
+            if already && writes {
+                small(
+                    ui,
+                    "Only this cheat is switched. The file is backed up first, and Undo switches \
+                     it back.",
+                );
+            }
             if yes {
                 code.write(&ctx, plan);
             } else if !no {
                 code.step = Step::Ready(plan);
             }
         }
-        Step::Added(plan, run) => {
+        Step::Added(plan, written) => {
+            let on = plan.switch_to.unwrap_or(plan.enabled);
+            let state = if on { "on" } else { "off" };
             body(
                 ui,
-                format!(
-                    "Added \"{}\", switched {}.",
-                    plan.name,
-                    if plan.enabled { "on" } else { "off" }
-                ),
+                if plan.switch_to.is_some() {
+                    format!("Switched \"{}\" {state}.", plan.name)
+                } else {
+                    format!("Added \"{}\", switched {state}.", plan.name)
+                },
             );
-            how_to_use(ui, &plan, plan.enabled, by_itself);
+            small(ui, format!("File: {}", plan.destination.display()));
+            if let Some(warning) = &written.warning {
+                ui.label(
+                    egui::RichText::new(warning)
+                        .size(kit::BODY)
+                        .color(ui.visuals().warn_fg_color),
+                );
+            }
+            how_to_use(ui, &plan, on, by_itself);
             small(
                 ui,
-                "Undo also works after you have played: it takes out only this cheat and keeps \
-                 everything else. It is in History too.",
+                if plan.switch_to.is_some() {
+                    "Undo also works after you have played: it switches only this cheat back and \
+                     keeps everything else. If you have switched it yourself since, your own \
+                     choice is changed too. It is in History too."
+                } else {
+                    "Undo also works after you have played: it takes out only this cheat and \
+                     keeps everything else. It is in History too."
+                },
             );
             let (mut undo, mut done) = (false, false);
             ui.horizontal_wrapped(|ui| {
+                if kit::primary_button(ui, "Play").clicked() {
+                    code.play = Some(Some(code.file.clone()));
+                }
                 undo = kit::secondary_button(ui, "Undo").clicked();
                 done = kit::secondary_button(ui, "Done").clicked();
             });
+            let file = code.file.clone();
+            code.say_gone(ui, &file);
             if undo {
-                code.undo(&ctx, run);
+                code.undo(&ctx, written.run);
             } else if !done {
-                code.step = Step::Added(plan, run);
+                code.step = Step::Added(plan, written);
             }
         }
         Step::Said(said) => {
@@ -497,6 +722,7 @@ fn how_to_use(ui: &mut egui::Ui, plan: &CodePlan, on: bool, by_itself: Option<bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui_v2::museum_copies::Copies;
     use archivefs_core::patch_manager::parse_known_discoveries;
     use sha1::{Digest as _, Sha1};
 
@@ -509,6 +735,20 @@ mod tests {
         entry: &KnownDiscovery,
         code: &mut CodeApply,
         press: Option<&str>,
+    ) -> Vec<String> {
+        // The page of the copy it was started for.
+        let page = code.file.clone();
+        let page = (!page.as_os_str().is_empty()).then_some(page.as_path());
+        draw_env((page, None), code, press, |ui, env| {
+            section(ui, entry, Some(fit), env)
+        })
+    }
+
+    fn draw_env(
+        (page_game, copies): (Option<&Path>, Option<&Copies>),
+        code: &mut CodeApply,
+        press: Option<&str>,
+        show: impl Fn(&mut egui::Ui, &mut RowEnv<'_>),
     ) -> Vec<String> {
         let context = egui::Context::default();
         let mut texts = Vec::new();
@@ -530,11 +770,12 @@ mod tests {
                             thumbs: &mut Default::default(),
                             folder: None,
                             explore: &mut Default::default(),
-                            copies: None,
+                            copies,
                             want: &mut None,
                             code,
+                            page_game,
                         };
-                        section(ui, entry, Some(fit), &mut env);
+                        show(ui, &mut env);
                     });
                 },
             );
@@ -618,6 +859,7 @@ mod tests {
                 applies_on_load: Some(true),
                 cores: vec![("genesis_plus_gx".into(), "/c/genesis_plus_gx.so".into())],
                 reads_folder: |_, _| Ok(()),
+                own_name: |_| Err("not asked".into()),
             }),
             ..Default::default()
         };
@@ -677,6 +919,35 @@ mod tests {
         assert!(!file.exists(), "Undo takes the new file away again");
         let texts = draw(&entry, &mut code, None);
         assert!(texts.iter().any(|t| t.contains("Undone")), "{texts:?}");
+    }
+
+    /// Pressing the button for a code that is there already offers the switch.
+    #[test]
+    fn a_player_switches_a_cheat_they_have_and_undoes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mine = "cheats = 1\ncheat0_desc = \"Mine\"\ncheat0_code = \"ATBT-AA5G\"\n\
+                    cheat0_enable = false\n";
+        std::fs::write(&file, mine).unwrap();
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        let folder = dir.path().join("cheats");
+        code.start_pressed(&egui::Context::default(), || {
+            PlaysIn::Core("genesis_plus_gx".into(), Some(folder))
+        });
+        wait(&mut code);
+        let texts = draw(&entry, &mut code, Some("Switch it on"));
+        assert!(texts.iter().any(|t| t.contains("as \"Mine\"")), "{texts:?}");
+        wait(&mut code);
+        let on = mine.replace("enable = false", "enable = true");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), on);
+        draw(&entry, &mut code, Some("Play"));
+        assert_eq!(code.take_play(), Some(game));
+        draw(&entry, &mut code, Some("Undo"));
+        wait(&mut code);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
     }
 
     /// Some packages install one core under another's file name.
@@ -762,6 +1033,46 @@ mod tests {
         assert!(!code.busy());
     }
 
+    /// Cancel works until saving starts, and then nothing is written.
+    #[test]
+    fn adding_can_be_cancelled_until_saving_starts() {
+        static GO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        let folder = dir.path().join("cheats");
+        code.start_pressed(&egui::Context::default(), || {
+            PlaysIn::Core("genesis_plus_gx".into(), Some(folder))
+        });
+        wait(&mut code);
+        code.test_source.as_mut().unwrap().reads_folder = |_, _| {
+            drop(GO.lock());
+            Ok(())
+        };
+        let stuck = GO.lock().unwrap();
+        draw(&entry, &mut code, Some("Yes, add it"));
+        let Step::Writing(_, _, state) = &code.step else {
+            panic!("not adding")
+        };
+        let state = state.clone();
+        draw(&entry, &mut code, Some("Cancel"));
+        assert!(!code.busy());
+        drop(stuck);
+        for _ in 0..400 {
+            if Arc::strong_count(&state) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(Arc::strong_count(&state), 1, "the worker has ended");
+        assert!(!file.exists());
+
+        state.store(SAVING, Ordering::SeqCst);
+        assert!(!first(&state, LEFT), "too late to cancel");
+    }
+
     #[test]
     fn a_code_that_stops_the_game_starting_is_only_added_switched_off() {
         let mut late = entry("verified");
@@ -793,6 +1104,90 @@ mod tests {
         let texts = draw(&entry, &mut code, None);
         assert!(texts.iter().any(|t| t.contains("not used")), "{texts:?}");
         assert!(!file.exists());
+    }
+
+    /// Started for one copy, the same exhibit on another copy's page shows its
+    /// own buttons, not the first copy's change.
+    #[test]
+    fn another_copys_page_never_shows_this_copys_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        code.start_pressed(&egui::Context::default(), || PlaysIn::NotKnown);
+        wait(&mut code);
+        let other = dir.path().join("other/Zed (USA).md");
+        let on = |page: &Path, code: &mut CodeApply| {
+            draw_env((Some(page), None), code, None, |ui, env| {
+                section(ui, &entry, Some(KnownFit::Exact), env)
+            })
+        };
+        let texts = on(&other, &mut code);
+        assert!(texts.iter().any(|t| t == "Add cheat"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Yes, add it"), "{texts:?}");
+        let texts = on(&game, &mut code);
+        assert!(texts.iter().any(|t| t == "Yes, add it"), "{texts:?}");
+        assert!(!file.exists());
+    }
+
+    /// RetroArch started just after the change: the player is told.
+    #[test]
+    fn a_retroarch_started_meanwhile_is_said_after_adding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        code.test_source.as_mut().unwrap().idle = |_| {
+            if ASKED.fetch_add(1, Ordering::SeqCst) < 2 {
+                Ok(())
+            } else {
+                Err("RetroArch is running".into())
+            }
+        };
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        let folder = dir.path().join("cheats");
+        code.start_pressed(&egui::Context::default(), || {
+            PlaysIn::Core("genesis_plus_gx".into(), Some(folder))
+        });
+        wait(&mut code);
+        draw(&entry, &mut code, Some("Yes, add it"));
+        wait(&mut code);
+        assert!(file.exists());
+        let texts = draw(&entry, &mut code, None);
+        assert!(
+            texts.iter().any(|t| t.contains("may have been started")),
+            "{texts:?}"
+        );
+    }
+
+    /// Play is offered for the player's own version only, says when it is not
+    /// confirmed, and says so when the game has left the library.
+    #[test]
+    fn play_is_honest_about_the_version_and_a_missing_game() {
+        let entry = entry("verified");
+        let game = Path::new("/games/Zed (USA).md");
+        let mut code = CodeApply::default();
+        let play = |fit, code: &mut CodeApply, press| {
+            draw_env((Some(game), None), code, press, |ui, env| {
+                play_section(ui, &entry, Some(fit), env)
+            })
+        };
+        let other = play(KnownFit::Other, &mut code, None);
+        assert!(!other.iter().any(|t| t.contains("Play")), "{other:?}");
+        let unsure = |texts: &[String]| texts.iter().any(|t| t.contains("not confirmed"));
+        assert!(unsure(&play(KnownFit::Unchecked, &mut code, None)));
+        assert!(!unsure(&play(KnownFit::Exact, &mut code, Some("Play"))));
+        code.name_copy(Some(game));
+        let file = code.take_play().unwrap();
+        code.game_gone(file);
+        let texts = play(KnownFit::Exact, &mut code, None);
+        assert!(
+            texts.iter().any(|t| t.contains("not in your library")),
+            "{texts:?}"
+        );
     }
 
     #[test]

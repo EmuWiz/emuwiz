@@ -777,9 +777,20 @@ fn a_core_that_is_a_link_is_in_the_list() {
 fn a_question_that_gets_no_answer_is_given_up() {
     let (hold, held) = std::sync::mpsc::channel::<()>();
     let limit = std::time::Duration::from_millis(50);
-    assert_eq!(in_time(limit, move || held.recv().is_ok()), None);
+    assert_eq!(
+        in_time(limit, move || held.recv().is_ok()),
+        Err(NoAnswer::Late)
+    );
     drop(hold);
-    assert_eq!(in_time(std::time::Duration::from_secs(20), || 7), Some(7));
+    assert_eq!(in_time(std::time::Duration::from_secs(20), || 7), Ok(7));
+    // Only a late answer is blamed on the drive being asked.
+    assert!(
+        NoAnswer::Late
+            .said("RetroArch's core")
+            .contains("drive with RetroArch's core")
+    );
+    let busy = NoAnswer::Busy.said("RetroArch's core");
+    assert!(busy.contains("restart EmuWiz") && !busy.contains("RetroArch's core"));
 }
 
 /// Linked cores are listed for cheats only: Play has the same choice with and
