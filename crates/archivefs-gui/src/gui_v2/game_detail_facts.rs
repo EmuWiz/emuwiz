@@ -457,6 +457,42 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
     }
 }
 
+/// Which copy of the emulator this is and who picked it, in words the
+/// player knows; the internal profile id stays in the technical details.
+fn copy_in_words(name: &str, profile: &str) -> String {
+    let id = profile.to_ascii_lowercase();
+    let kind = if id.contains("flatpak") {
+        Some("Flatpak")
+    } else if id.contains("portable") {
+        Some("portable copy")
+    } else {
+        None
+    };
+    let who = if player_chose(name) {
+        "your choice"
+    } else {
+        "chosen automatically"
+    };
+    match kind {
+        Some(kind) => format!("{name} ({kind}) · {who}"),
+        None => format!("{name} · {who}"),
+    }
+}
+
+/// Whether the player saved a choice of copy for this emulator (an
+/// in-memory answer after the first read; no file is read per frame).
+fn player_chose(name: &str) -> bool {
+    #[cfg(test)]
+    {
+        let _ = name;
+        false
+    }
+    #[cfg(not(test))]
+    {
+        archivefs_core::emulator_install_choice::get(name).is_some()
+    }
+}
+
 fn emulator(sources: Sources<'_>) -> Fact {
     let Some(summary) = sources.readiness else {
         return plain("Emulator", CHECKING.into(), None);
@@ -473,11 +509,7 @@ fn emulator(sources: Sources<'_>) -> Fact {
         return plain(
             "Emulator",
             emulator.name.clone(),
-            Some(if emulator.profile.trim().is_empty() {
-                "Chosen by the launch check".into()
-            } else {
-                format!("{} · chosen by the launch check", emulator.profile)
-            }),
+            Some(copy_in_words(&emulator.name, &emulator.profile)),
         );
     }
     if summary.status == ReadinessPresentationState::Checking {
@@ -564,3 +596,20 @@ pub(super) fn show_disc_links(ui: &mut egui::Ui, links: &[(String, i64)]) -> Opt
 #[cfg(test)]
 #[path = "game_detail_facts/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod copy_words_tests {
+    use super::copy_in_words;
+
+    #[test]
+    fn the_copy_is_named_in_words_and_never_by_its_id() {
+        let line = copy_in_words("PCSX2", "pcsx2-flatpak-user-3cbb80dc77e52892");
+        assert_eq!(line, "PCSX2 (Flatpak) · chosen automatically");
+        assert!(!line.contains("3cbb"), "{line}");
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-native-1a2b"),
+            "PCSX2 · chosen automatically"
+        );
+        assert_eq!(copy_in_words("PCSX2", ""), "PCSX2 · chosen automatically");
+    }
+}

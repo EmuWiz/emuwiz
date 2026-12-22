@@ -261,13 +261,7 @@ fn blue_check_button_completes_read_only_journey_at_1024x600() {
     let f = Fixture::new();
     let ctx = egui::Context::default();
     let mut s = State::default();
-    click(
-        &mut s,
-        &ctx,
-        &f.request,
-        "BIOS / firmware evidence for this game",
-    );
-    click(&mut s, &ctx, &f.request, "Check BIOS / firmware evidence");
+    click(&mut s, &ctx, &f.request, "Check the BIOS");
     for _ in 0..400 {
         frame(&mut s, &ctx, &f.request, vec![]);
         if s.result.is_some() {
@@ -279,6 +273,7 @@ fn blue_check_button_completes_read_only_journey_at_1024x600() {
         s.result.as_ref().map(|r| &r.state),
         Some(&GameFirmwareState::Ready)
     );
+    click(&mut s, &ctx, &f.request, "Details");
     let out = frame(&mut s, &ctx, &f.request, vec![]);
     assert!(text_rect(&out, "Firmware: found and verified").is_some());
     for label in ["Launch", "Apply", "Download BIOS", "Save settings"] {
