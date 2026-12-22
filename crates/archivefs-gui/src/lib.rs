@@ -339,6 +339,7 @@ pub(crate) mod conversion_queue_page;
 pub(crate) mod identity_sources_page;
 #[allow(dead_code)]
 pub(crate) mod launch_readiness_page;
+pub(crate) mod why_wont_start;
 pub(crate) mod library_view_history_page;
 pub(crate) mod local_mod_package_page;
 mod mount_operation_controller;
