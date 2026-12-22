@@ -1088,3 +1088,33 @@ fn a_zipped_game_whose_saves_would_be_lost_gets_its_own_words_not_the_generic_re
         Some(ReadinessAction::RecheckReadiness)
     );
 }
+
+#[test]
+fn a_chosen_copy_that_has_gone_says_so_and_offers_emulator_setup() {
+    let mut candidates = vec![blocked(
+        &[LaunchBlockerKind::ProfileIneligible],
+        Some("/games/game.cue"),
+        FirmwareReadiness::NotRequired,
+    )];
+    let found = [crate::emulator_setup::chosen_copy::Unusable {
+        adapter_id: "duckstation",
+        sentence: crate::emulator_setup::chosen_copy::sentence(
+            "DuckStation",
+            &archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone,
+        ),
+    }];
+    crate::emulator_setup::chosen_copy::explain_candidates(&mut candidates, &found);
+    let findings = super::diagnosis::findings_for(&candidates[0]);
+    let finding = findings
+        .iter()
+        .find(|finding| finding.cause == Cause::EmulatorSetupIncomplete)
+        .expect("the refusal is explained");
+    assert_eq!(finding.title, "The emulator copy you chose can't be found");
+    assert_eq!(
+        finding.missing.as_deref(),
+        Some(
+            "The copy of DuckStation you chose can't be found. Open Emulator Setup to choose again"
+        )
+    );
+    assert_eq!(finding.fix, Some(ReadinessAction::SetUpEmulator));
+}

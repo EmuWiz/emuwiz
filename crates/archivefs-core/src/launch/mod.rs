@@ -179,6 +179,7 @@ pub mod oricutron;
 pub mod pcsx2_command;
 pub mod pcsx2_execution;
 pub mod planning;
+pub mod play_installation;
 pub mod platform_map;
 /// Java phone games (FreeJ2ME-Plus) and Palm OS programs (PumpkinOS).
 pub mod pocket;

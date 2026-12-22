@@ -1,0 +1,547 @@
+//! The one answer to "which installation does Play start for this game?".
+//!
+//! Every settings, cheats, mods, saves and firmware panel asks this instead
+//! of finding an emulator by itself. It starts from the candidate Play
+//! selected and runs the same discovery and launch binding Play runs, so it
+//! cannot name a different installation than the one Play starts.
+//!
+//! Read-only: nothing is started, written or repaired.
+//!
+//! [`PlayInstallation::NotYetShared`] means this emulator is not wired yet:
+//! a panel keeps working exactly as it does today. Only
+//! [`PlayInstallation::Ambiguous`] and [`PlayInstallation::Gone`] mean
+//! "offer no changes".
+
+use std::path::PathBuf;
+
+use crate::emulator_install_choice::{self, Choice};
+use crate::launch::installation::LaunchInstallation;
+use crate::launch::planning::{LaunchCandidate, LaunchTarget};
+use crate::patch_manager::{
+    Pcsx2InstallationType, Pcsx2LaunchBlockerKind, Pcsx2ProfileDiscoveryRoots, XemuGameRequest,
+    XemuInstallationType, XemuLaunchBlockerKind, XemuProfileDiscoveryRoots, XemuSystemFileKind,
+    discover_pcsx2_profiles, discover_xemu_profiles, inspect_xemu_game,
+    resolve_pcsx2_native_launch_binding, resolve_xemu_native_launch_binding,
+};
+
+/// What Play starts for one candidate, or why that cannot be said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayInstallation {
+    /// The installation Play starts. Panels read and write here.
+    Exact(PlayInstallationFacts),
+    /// Play itself cannot tell which copy it would start. Offer no changes.
+    Ambiguous { emulator: String, reason: String },
+    /// Play itself cannot start anything for this candidate. Offer no changes.
+    Gone { emulator: String, what: String },
+    /// This emulator is not wired yet: panels keep working as they do today.
+    NotYetShared { emulator: String },
+}
+
+/// How an installation is packaged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallKind {
+    Native,
+    AppImage,
+    Portable,
+    Flatpak { app_id: String, scope: FlatpakScope },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatpakScope {
+    User,
+    System,
+}
+
+/// Where this installation keeps saves. Filled in only from the profile Play
+/// uses, through the save manager's own per-emulator functions; left empty
+/// where none exists yet, so nobody relies on a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveFolder {
+    pub kind: SaveFolderKind,
+    /// A folder, or for [`SaveFolderKind::DriveImage`] the image file.
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveFolderKind {
+    /// PS1/PS2 memory cards.
+    MemoryCards,
+    /// PSP `SAVEDATA` and similar per-game save folders.
+    SaveData,
+    /// RetroArch and other cartridge battery saves.
+    BatterySaves,
+    SaveStates,
+    /// A hard-disk image file, such as xemu's Xbox HDD.
+    DriveImage,
+    /// The console's EEPROM file that belongs with a drive (xemu); backed up
+    /// with the drive, never edited.
+    Eeprom,
+}
+
+/// Something a panel should tell the player alongside the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayNote {
+    /// The installation chosen in Emulator Setup is no longer there; Play
+    /// starts the copy described here instead.
+    SavedChoiceMissing { saved: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayInstallationFacts {
+    /// The launch adapter id, or `"retroarch"`.
+    pub emulator: String,
+    /// The same profile id as the candidate's [`LaunchTarget`].
+    pub profile_id: String,
+    /// One short name for this copy, the same on every page, such as
+    /// "xemu-kvm", "xemu, Flatpak" or "PCSX2, portable (~/Games/PCSX2)".
+    pub display_name: String,
+    pub kind: InstallKind,
+    /// The program Play runs; for a Flatpak, the `flatpak` program.
+    pub program: PathBuf,
+    /// Exactly how Play runs [`Self::program`].
+    pub launch: LaunchInstallation,
+    /// The folder holding the settings this installation reads.
+    pub settings_folder: PathBuf,
+    /// The exact settings file Play makes the emulator read, when there is
+    /// one distinct from the emulator's own default.
+    pub config_file: Option<PathBuf>,
+    /// Override files Play applies on top of the settings, if any.
+    pub overrides: Vec<PathBuf>,
+    pub save_folders: Vec<SaveFolder>,
+    /// RetroArch core stem.
+    pub core: Option<String>,
+    pub notes: Vec<PlayNote>,
+    /// Play must ask the player before starting this copy: the copy they
+    /// chose has gone, and this one may keep different saves.
+    pub confirm_before_start: bool,
+    /// Profile ids of other copies that use the same settings folder or
+    /// drive (the same real path). Filled by [`installations_of`].
+    pub shared_with: Vec<String>,
+}
+
+/// The installation Play starts for `candidate`, discovered from this
+/// user's environment. Blocking filesystem work: call from a worker thread.
+#[must_use]
+pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
+    match &candidate.target {
+        LaunchTarget::Standalone {
+            adapter_id: "pcsx2",
+            profile_id,
+            ..
+        } => match pcsx2_roots() {
+            Ok(roots) => pcsx2(profile_id, &roots),
+            Err(error) => gone("pcsx2", error),
+        },
+        LaunchTarget::Standalone {
+            adapter_id: "xemu",
+            profile_id,
+            ..
+        } => match xemu_roots() {
+            Ok(roots) => xemu(profile_id, &roots),
+            Err(error) => gone("xemu", error),
+        },
+        LaunchTarget::Standalone { adapter_id, .. } => PlayInstallation::NotYetShared {
+            emulator: (*adapter_id).to_string(),
+        },
+        LaunchTarget::RetroArchCore { .. } => PlayInstallation::NotYetShared {
+            emulator: "retroarch".into(),
+        },
+    }
+}
+
+/// The discovery roots exactly as Play builds them for `emulator`.
+fn pcsx2_roots() -> Result<Pcsx2ProfileDiscoveryRoots, String> {
+    Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())
+}
+
+fn xemu_roots() -> Result<XemuProfileDiscoveryRoots, String> {
+    let mut roots =
+        XemuProfileDiscoveryRoots::from_environment().map_err(|error| format!("{error:?}"))?;
+    roots.explicit_executables = emulator_install_choice::chosen_programs("xemu");
+    Ok(roots)
+}
+
+/// One copy of `emulator` by its profile id, with the same discovery and
+/// binding Play uses. For moving saves between copies and for showing a
+/// copy that is not the one Play starts.
+#[must_use]
+pub fn installation_by_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
+    as_listing(|| answer_for_profile(emulator, profile_id))
+}
+
+thread_local! {
+    static LISTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` as an answer about one listed copy, not about the copy Play
+/// starts: the saved-choice rules (a missing-choice note, asking first, a
+/// kept choice) do not apply to it.
+fn as_listing<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LISTING.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(LISTING.with(|flag| flag.replace(true)));
+    work()
+}
+
+fn listing_now() -> bool {
+    LISTING.with(std::cell::Cell::get)
+}
+
+fn answer_for_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
+    match emulator.to_ascii_lowercase().as_str() {
+        "pcsx2" => match pcsx2_roots() {
+            Ok(roots) => pcsx2(profile_id, &roots),
+            Err(error) => gone("pcsx2", error),
+        },
+        "xemu" => match xemu_roots() {
+            Ok(roots) => xemu(profile_id, &roots),
+            Err(error) => gone("xemu", error),
+        },
+        other => PlayInstallation::NotYetShared {
+            emulator: other.to_string(),
+        },
+    }
+}
+
+/// Every copy of `emulator` EmuWiz finds, each answered exactly as
+/// [`installation_by_profile`] would. Copies Play cannot start are included
+/// (as [`PlayInstallation::Gone`] or `Ambiguous`), so their saves can still
+/// be found. Empty for an emulator not wired yet.
+#[must_use]
+pub fn installations_of(emulator: &str) -> Vec<(String, PlayInstallation)> {
+    let profile_ids: Vec<String> = match emulator.to_ascii_lowercase().as_str() {
+        "pcsx2" => pcsx2_roots()
+            .ok()
+            .and_then(|roots| discover_pcsx2_profiles(&roots).ok())
+            .map(|discovery| {
+                discovery
+                    .profiles
+                    .into_iter()
+                    .map(|p| p.profile_id)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "xemu" => xemu_roots()
+            .map(|roots| {
+                discover_xemu_profiles(&roots)
+                    .profiles
+                    .into_iter()
+                    .map(|p| p.profile_id)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut answers: Vec<(String, PlayInstallation)> = profile_ids
+        .into_iter()
+        .map(|id| {
+            let answer = installation_by_profile(emulator, &id);
+            (id, answer)
+        })
+        .collect();
+    mark_shared(&mut answers);
+    answers
+}
+
+/// Fills `shared_with`: copies whose settings folder or drive is the same
+/// real file or folder.
+fn mark_shared(answers: &mut [(String, PlayInstallation)]) {
+    let places: Vec<(String, Vec<PathBuf>)> = answers
+        .iter()
+        .filter_map(|(id, answer)| match answer {
+            PlayInstallation::Exact(facts) => Some((
+                id.clone(),
+                std::iter::once(&facts.settings_folder)
+                    .chain(facts.save_folders.iter().map(|folder| &folder.path))
+                    .filter_map(|path| std::fs::canonicalize(path).ok())
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    for (id, answer) in answers.iter_mut() {
+        let PlayInstallation::Exact(facts) = answer else {
+            continue;
+        };
+        let mine = places
+            .iter()
+            .find(|(other, _)| other == id)
+            .map(|(_, paths)| paths.clone())
+            .unwrap_or_default();
+        facts.shared_with = places
+            .iter()
+            .filter(|(other, paths)| other != id && paths.iter().any(|path| mine.contains(path)))
+            .map(|(other, _)| other.clone())
+            .collect();
+    }
+}
+
+fn gone(emulator: &str, what: impl Into<String>) -> PlayInstallation {
+    PlayInstallation::Gone {
+        emulator: emulator.into(),
+        what: what.into(),
+    }
+}
+
+/// [`PlayNote::SavedChoiceMissing`] when the player saved a choice for
+/// `choice_key` that is not the installation Play starts.
+fn saved_choice_note(
+    choice_key: &str,
+    program: &std::path::Path,
+    launch: &LaunchInstallation,
+) -> Vec<PlayNote> {
+    if listing_now() {
+        return Vec::new();
+    }
+    let Some(saved) = emulator_install_choice::get(choice_key) else {
+        return Vec::new();
+    };
+    let honoured = match (&saved, launch) {
+        (Choice::Flatpak { app_id }, LaunchInstallation::Flatpak { app_id: started }) => {
+            app_id == started
+        }
+        (Choice::Path { path }, launch) => {
+            !matches!(launch, LaunchInstallation::Flatpak { .. }) && path == program
+        }
+        _ => false,
+    };
+    if honoured {
+        return Vec::new();
+    }
+    let saved = match saved {
+        Choice::Path { path } => path.display().to_string(),
+        Choice::Flatpak { app_id } => format!("Flatpak {app_id}"),
+    };
+    vec![PlayNote::SavedChoiceMissing { saved }]
+}
+
+/// The display name of one copy of `emulator` (its usual name, such as
+/// "PCSX2"); `standard_program` is the file name its ordinary native build
+/// has, so a differently named program (xemu-kvm) keeps its own name.
+fn display_name(
+    emulator: &str,
+    standard_program: &str,
+    kind: &InstallKind,
+    program: &std::path::Path,
+    settings_folder: &std::path::Path,
+) -> String {
+    let file = program
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match kind {
+        InstallKind::Flatpak {
+            scope: FlatpakScope::User,
+            ..
+        } => format!("{emulator}, Flatpak"),
+        InstallKind::Flatpak {
+            scope: FlatpakScope::System,
+            ..
+        } => format!("{emulator}, Flatpak (system)"),
+        InstallKind::AppImage => format!("{emulator}, AppImage"),
+        InstallKind::Portable => format!("{emulator}, portable ({})", settings_folder.display()),
+        InstallKind::Native if !file.is_empty() && file != standard_program => file,
+        InstallKind::Native => emulator.to_string(),
+    }
+}
+
+/// Applies the "chosen copy has gone" rules to an answer: Play asks before
+/// starting another copy, and never offers one at all for a kept choice (or
+/// when the keep list cannot be read) - the player chooses again instead.
+fn finish(mut facts: PlayInstallationFacts) -> PlayInstallation {
+    if listing_now() {
+        return PlayInstallation::Exact(facts);
+    }
+    let Some(saved) = facts.notes.iter().find_map(|note| match note {
+        PlayNote::SavedChoiceMissing { saved } => Some(saved.clone()),
+    }) else {
+        return PlayInstallation::Exact(facts);
+    };
+    let kept = crate::installation_keep::is_kept(&facts.emulator).unwrap_or(true);
+    if kept {
+        return PlayInstallation::Gone {
+            emulator: facts.emulator.clone(),
+            what: format!(
+                "the {} you chose to keep ({saved}) is missing. {} is available: choose it in Emulator Setup to use it",
+                facts.emulator, facts.display_name
+            ),
+        };
+    }
+    facts.confirm_before_start = true;
+    PlayInstallation::Exact(facts)
+}
+
+fn kind_of(
+    launch: &LaunchInstallation,
+    portable: bool,
+    scope: Option<FlatpakScope>,
+) -> InstallKind {
+    match launch {
+        LaunchInstallation::Flatpak { app_id } => InstallKind::Flatpak {
+            app_id: app_id.clone(),
+            scope: scope.unwrap_or(FlatpakScope::User),
+        },
+        _ if portable => InstallKind::Portable,
+        LaunchInstallation::AppImage { .. } => InstallKind::AppImage,
+        LaunchInstallation::Native => InstallKind::Native,
+    }
+}
+
+/// PCSX2: the same discovery and binding as Play's PCSX2 launch
+/// (`launch_readiness_page::pcsx2_launch_request` and
+/// [`crate::launch::pcsx2_execution`]).
+pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> PlayInstallation {
+    const EMULATOR: &str = "pcsx2";
+    let discovery = match discover_pcsx2_profiles(roots) {
+        Ok(discovery) => discovery,
+        Err(error) => return gone(EMULATOR, error.to_string()),
+    };
+    let Some(profile) = discovery
+        .profiles
+        .iter()
+        .find(|profile| profile.profile_id == profile_id)
+    else {
+        return gone(
+            EMULATOR,
+            format!("the PCSX2 settings folder {profile_id} is no longer there"),
+        );
+    };
+    let binding = match resolve_pcsx2_native_launch_binding(profile, roots) {
+        Ok(binding) => binding,
+        Err(blocker) if blocker.kind == Pcsx2LaunchBlockerKind::AmbiguousExecutable => {
+            return PlayInstallation::Ambiguous {
+                emulator: EMULATOR.into(),
+                reason: blocker.detail,
+            };
+        }
+        Err(blocker) => return gone(EMULATOR, blocker.detail),
+    };
+    let scope = match profile.installation_type {
+        Pcsx2InstallationType::FlatpakUser => Some(FlatpakScope::User),
+        Pcsx2InstallationType::FlatpakSystem => Some(FlatpakScope::System),
+        _ => None,
+    };
+    let portable = profile.installation_type == Pcsx2InstallationType::Portable;
+    let kind = kind_of(&binding.installation, portable, scope);
+    finish(PlayInstallationFacts {
+        emulator: EMULATOR.into(),
+        profile_id: profile.profile_id.clone(),
+        display_name: display_name(
+            "PCSX2",
+            "pcsx2-qt",
+            &kind,
+            &binding.executable,
+            &profile.configuration_path,
+        ),
+        kind,
+        notes: saved_choice_note("PCSX2", &binding.executable, &binding.installation),
+        program: binding.executable,
+        launch: binding.installation,
+        settings_folder: profile.configuration_path.clone(),
+        config_file: None,
+        overrides: Vec::new(),
+        save_folders: Vec::new(),
+        core: None,
+        confirm_before_start: false,
+        shared_with: Vec::new(),
+    })
+}
+
+const XEMU_FLATPAK: &str = "app.xemu.xemu";
+
+/// xemu: the same discovery and binding as Play's xemu launch
+/// ([`crate::launch::xemu_execution`]), with the player's chosen program
+/// passed in exactly as Play passes it. Each xemu has its own virtual hard
+/// drive, reported as a [`SaveFolderKind::DriveImage`] entry: Xbox saves
+/// live inside it.
+pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayInstallation {
+    const EMULATOR: &str = "xemu";
+    let discovery = discover_xemu_profiles(roots);
+    let Some(profile) = discovery
+        .profiles
+        .iter()
+        .find(|profile| profile.profile_id == profile_id)
+    else {
+        return gone(
+            EMULATOR,
+            format!("the xemu settings folder {profile_id} is no longer there"),
+        );
+    };
+    let binding = match resolve_xemu_native_launch_binding(profile) {
+        Ok(binding) => binding,
+        Err(blocker) if blocker.kind == XemuLaunchBlockerKind::AmbiguousExecutable => {
+            return PlayInstallation::Ambiguous {
+                emulator: EMULATOR.into(),
+                reason: blocker.detail,
+            };
+        }
+        Err(blocker) => return gone(EMULATOR, blocker.detail),
+    };
+    let flatpak = profile.installation_type == XemuInstallationType::FlatpakUser;
+    let launch = if flatpak {
+        LaunchInstallation::Flatpak {
+            app_id: XEMU_FLATPAK.into(),
+        }
+    } else if binding
+        .executable
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"))
+    {
+        LaunchInstallation::AppImage {
+            extract_and_run: false,
+        }
+    } else {
+        LaunchInstallation::Native
+    };
+    let kind = kind_of(
+        &launch,
+        profile.installation_type == XemuInstallationType::Portable,
+        flatpak.then_some(FlatpakScope::User),
+    );
+    let save_folders: Vec<SaveFolder> = inspect_xemu_game(profile, &XemuGameRequest::default())
+        .config
+        .system_files
+        .into_iter()
+        .filter_map(|file| {
+            let kind = match file.kind {
+                XemuSystemFileKind::HddImage => SaveFolderKind::DriveImage,
+                XemuSystemFileKind::Eeprom => SaveFolderKind::Eeprom,
+                _ => return None,
+            };
+            Some(SaveFolder {
+                kind,
+                path: file.configured_path?,
+            })
+        })
+        .collect();
+    finish(PlayInstallationFacts {
+        emulator: EMULATOR.into(),
+        profile_id: profile.profile_id.clone(),
+        display_name: display_name(
+            "xemu",
+            "xemu",
+            &kind,
+            &binding.executable,
+            &profile.configuration_path,
+        ),
+        kind,
+        notes: saved_choice_note("xemu", &binding.executable, &launch),
+        program: binding.executable,
+        launch,
+        settings_folder: profile.configuration_path.clone(),
+        config_file: Some(profile.config_path.clone()),
+        overrides: Vec::new(),
+        save_folders,
+        core: None,
+        confirm_before_start: false,
+        shared_with: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+#[path = "play_installation_tests.rs"]
+mod tests;
