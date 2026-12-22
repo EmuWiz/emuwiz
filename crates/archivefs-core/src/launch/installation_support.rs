@@ -371,10 +371,10 @@ fn assess_every_copy(roots: &AssessmentRoots) -> LaunchAssessment {
         // Each copy on its own: two native copies are a question for Play,
         // never a reason to offer neither in Setup.
         let copies = resolve_rpcs3_each_copy(&profile);
-        if copies.is_empty() {
-            if let Err(error) = resolve_rpcs3_native_launch_binding(&profile) {
-                out.add_blocker(RPCS3.id, error.detail);
-            }
+        if copies.is_empty()
+            && let Err(error) = resolve_rpcs3_native_launch_binding(&profile)
+        {
+            out.add_blocker(RPCS3.id, error.detail);
         }
         for binding in copies {
             out.add_resolved(RPCS3.id, binding.executable, binding.installation);

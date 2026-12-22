@@ -92,7 +92,7 @@ fn profile_id(machine: &Machine, kind: Pcsx2InstallationType) -> String {
 
 fn exact(answer: PlayInstallation) -> PlayInstallationFacts {
     match answer {
-        PlayInstallation::Exact(facts) => facts,
+        PlayInstallation::Exact(facts) => *facts,
         other => panic!("expected Exact, got {other:?}"),
     }
 }

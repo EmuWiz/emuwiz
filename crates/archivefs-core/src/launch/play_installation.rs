@@ -28,7 +28,7 @@ use crate::patch_manager::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlayInstallation {
     /// The installation Play starts. Panels read and write here.
-    Exact(PlayInstallationFacts),
+    Exact(Box<PlayInstallationFacts>),
     /// Play itself cannot tell which copy it would start. Offer no changes.
     Ambiguous { emulator: String, reason: String },
     /// Play itself cannot start anything for this candidate. Offer no changes.
@@ -394,7 +394,7 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
     };
     let portable = profile.installation_type == Pcsx2InstallationType::Portable;
     let kind = kind_of(&binding.installation, portable, scope);
-    PlayInstallation::Exact(PlayInstallationFacts {
+    PlayInstallation::Exact(Box::new(PlayInstallationFacts {
         emulator: EMULATOR.into(),
         profile_id: profile.profile_id.clone(),
         display_name: display_name(
@@ -413,7 +413,7 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
         save_folders: Vec::new(),
         core: None,
         shared_with: Vec::new(),
-    })
+    }))
 }
 
 const XEMU_FLATPAK: &str = "app.xemu.xemu";
@@ -483,7 +483,7 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
             })
         })
         .collect();
-    PlayInstallation::Exact(PlayInstallationFacts {
+    PlayInstallation::Exact(Box::new(PlayInstallationFacts {
         emulator: EMULATOR.into(),
         profile_id: profile.profile_id.clone(),
         display_name: display_name(
@@ -502,7 +502,7 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
         save_folders,
         core: None,
         shared_with: Vec::new(),
-    })
+    }))
 }
 
 #[cfg(test)]
