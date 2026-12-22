@@ -3813,6 +3813,90 @@ mod tests {
         }
     }
 
+    /// A session nothing is asked of.
+    mod quiet {
+        use std::time::Duration;
+
+        use archivefs_memscan::MemoryBackend;
+
+        use crate::cheat_finder::retroarch_stdin::session::Held;
+        use crate::cheat_finder::state_op::{SlotFile, StateFailure};
+        use crate::cheat_finder::work_session::WorkSession;
+        use crate::cheat_finder::write::{
+            ActiveEntry, Order, Refusal, SessionState, Value, WriteRequest,
+        };
+        use crate::cheat_finder::write_op::WriteOutcome;
+
+        pub struct Quiet;
+        impl WorkSession for Quiet {
+            fn memory(&mut self) -> &mut dyn MemoryBackend {
+                unreachable!()
+            }
+            fn running_identity(&self) -> Option<String> {
+                None
+            }
+            fn write_binding(&mut self, _: &str, _: &str) -> Result<(), String> {
+                Err("not in this test".into())
+            }
+            fn write_once(
+                &mut self,
+                _: &WriteRequest,
+                _: SessionState,
+                _: Option<Order>,
+                _: &[ActiveEntry],
+                _: bool,
+                _: Duration,
+            ) -> WriteOutcome {
+                unreachable!()
+            }
+            fn needs_first_write(&self) -> bool {
+                unreachable!()
+            }
+            fn hold(&mut self, _: u32, _: Value) -> Result<(), Refusal> {
+                unreachable!()
+            }
+            fn release(&mut self, _: u32) -> Option<Held> {
+                unreachable!()
+            }
+            fn release_all(&mut self) -> usize {
+                unreachable!()
+            }
+            fn freeze_tick(&mut self, _: Duration, _: Option<Order>) -> Vec<(Held, WriteOutcome)> {
+                unreachable!()
+            }
+            fn save_state(&mut self, _: Duration) -> Result<SlotFile, StateFailure> {
+                unreachable!()
+            }
+            fn load_state(
+                &mut self,
+                _: &[(u32, u8)],
+                _: bool,
+                _: Duration,
+            ) -> Result<(), StateFailure> {
+                unreachable!()
+            }
+            fn close_writes(&mut self, _: &str) {}
+        }
+    }
+
+    /// A real session asks the core which folder it reads.
+    #[test]
+    fn a_session_exports_only_to_a_core_that_was_asked() {
+        let w = Workshop::start(
+            &mut quiet::Quiet,
+            "spectrum-48k-fuse",
+            "session-0123456789abcdef".into(),
+            PathBuf::new(),
+            Err("none".into()),
+            Err("none".into()),
+        );
+        assert!(std::ptr::fn_addr_eq(
+            w.retroarch,
+            native_export::discover_checked_target
+                as fn(&'static native_export::ExportRule) -> Result<RetroArchTarget, String>,
+        ));
+    }
+
     #[test]
     fn a_fresh_ram_session_sets_a_freeze_once_before_holding_it() {
         // Codex P2 on #598: a saved freeze in a fresh CORE_RAM session was

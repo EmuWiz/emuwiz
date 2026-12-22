@@ -49,6 +49,8 @@ const PLAYS_HERE: &str = "This is the RetroArch I play this game in";
 #[derive(Default)]
 pub(in crate::gui_v2) struct CodeApply {
     entry: String,
+    /// The exhibit the plan was made for.
+    checked: Option<KnownDiscovery>,
     step: Step,
     /// An exhibit whose button was pressed, and the copy it named (`None`: the
     /// game whose page this is).
@@ -178,24 +180,22 @@ impl CodeApply {
             return;
         }
         self.entry = entry.id.clone();
+        self.checked = Some(entry.clone());
         self.step = Step::Checking(self.spawn(ctx, move |source, root| {
             let opened = open_game(&entry, &file)?;
             let files = (opened.path(), opened.played_as());
             let plan = code_export::plan(&entry, files, &plays_in(), enable, root)?;
-            let stem = entry
-                .launch
-                .as_ref()
-                .map(|l| l.core.trim_end_matches("_libretro"));
-            if let Some((_, core)) = source.cores.iter().find(|(s, _)| Some(s.as_str()) == stem) {
-                (source.reads_folder)(core, plan.core_folder)?;
-            }
+            core_reads(source, &entry, plan.core_folder)?;
             Ok((plan, source.applies_on_load))
         }));
     }
 
     fn write(&mut self, ctx: &egui::Context, plan: Box<CodePlan>) {
-        let checked = plan.clone();
+        let (checked, entry) = (plan.clone(), self.checked.clone());
         let answer = self.spawn(ctx, move |source, _| {
+            // Again: the core may have been replaced while the player was reading.
+            let entry = entry.ok_or("This code was not checked, so nothing was changed.")?;
+            core_reads(source, &entry, checked.core_folder)?;
             code_export::apply(&checked, &source.data_dir, &source.idle)
         });
         self.step = Step::Writing(plan, answer);
@@ -206,6 +206,26 @@ impl CodeApply {
             native_undo::undo(&source.data_dir, &run, root, &source.idle)
         }));
     }
+}
+
+/// Refuses unless the core this code was tested in is there and reads `folder`.
+fn core_reads(source: &Source, entry: &KnownDiscovery, folder: &str) -> Result<(), String> {
+    let stem = entry
+        .launch
+        .as_ref()
+        .map(|launch| launch.core.trim_end_matches("_libretro"));
+    let (_, core) = source
+        .cores
+        .iter()
+        .find(|(name, _)| Some(name.as_str()) == stem)
+        .ok_or_else(|| {
+            format!(
+                "EmuWiz did not find the {folder} core in your RetroArch, and this code was tested \
+                 in that core, so nothing was changed. You can get cores in RetroArch under Online \
+                 Updater, Core Downloader. You can also copy the code and add it yourself."
+            )
+        })?;
+    (source.reads_folder)(core, folder)
 }
 
 fn small(ui: &mut egui::Ui, text: impl Into<String>) {
@@ -311,7 +331,10 @@ fn progress(ui: &mut egui::Ui, code: &mut CodeApply) {
                 ui,
                 "Checking your game and RetroArch's cheat file… A disc can take a minute or two.",
             );
-            code.step = Step::Checking(answer);
+            // Nothing is written while checking, so it can simply be left.
+            if !kit::secondary_button(ui, "Cancel").clicked() {
+                code.step = Step::Checking(answer);
+            }
         }
         Step::Writing(plan, answer) => {
             body(ui, "Adding the cheat…");
@@ -679,6 +702,64 @@ mod tests {
         );
         assert!(!texts.iter().any(|t| t == "Yes, add it"), "{texts:?}");
         assert!(!file.exists());
+    }
+
+    /// Not in the list is not the same as fine: nothing is offered.
+    #[test]
+    fn a_core_that_is_not_found_gets_no_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        code.test_source.as_mut().unwrap().cores = vec![("picodrive".into(), "/c/p.so".into())];
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        code.start_pressed(&egui::Context::default(), || PlaysIn::NotKnown);
+        wait(&mut code);
+        let texts = draw(&entry, &mut code, None);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("did not find the Genesis Plus GX core")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Yes, add it"), "{texts:?}");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_core_replaced_while_the_change_is_shown_gets_no_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, file, mut code) = rig(dir.path());
+        let entry = entry("verified");
+        draw(&entry, &mut code, Some("Add cheat"));
+        code.name_copy(Some(&game));
+        let folder = dir.path().join("cheats");
+        code.start_pressed(&egui::Context::default(), || {
+            PlaysIn::Core("genesis_plus_gx".into(), Some(folder))
+        });
+        wait(&mut code);
+        code.test_source.as_mut().unwrap().reads_folder =
+            |_, _| Err("it calls itself PicoDrive now".into());
+        draw(&entry, &mut code, Some("Yes, add it"));
+        wait(&mut code);
+        let texts = draw(&entry, &mut code, None);
+        assert!(
+            texts.iter().any(|t| t.contains("PicoDrive now")),
+            "{texts:?}"
+        );
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_check_that_takes_too_long_can_be_left() {
+        let (_never, answer) = channel();
+        let mut code = CodeApply {
+            entry: "warp".into(),
+            step: Step::Checking(answer),
+            ..Default::default()
+        };
+        draw(&entry("verified"), &mut code, Some("Cancel"));
+        assert!(!code.busy());
     }
 
     #[test]

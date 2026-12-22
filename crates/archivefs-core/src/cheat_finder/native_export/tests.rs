@@ -755,3 +755,29 @@ fn home_computer_cheats_use_the_ram_address_itself() {
         assert_eq!(rule.cht_address(last + 1), None, "{profile}");
     }
 }
+
+/// The shared discovery skips links, so a check that relies on it never sees
+/// the packages where one core stands in for another.
+#[test]
+fn a_core_that_is_a_link_is_in_the_list() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("mesen_libretro.so"), b"core").unwrap();
+    std::fs::write(d.path().join("notes.txt"), b"").unwrap();
+    for name in ["fceumm_libretro.so", "readme"] {
+        std::os::unix::fs::symlink("mesen_libretro.so", d.path().join(name)).unwrap();
+    }
+    assert_eq!(
+        linked_cores(d.path()),
+        [("fceumm".to_string(), d.path().join("fceumm_libretro.so"))]
+    );
+    assert!(linked_cores(&d.path().join("gone")).is_empty());
+}
+
+#[test]
+fn a_question_that_gets_no_answer_is_given_up() {
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let limit = std::time::Duration::from_millis(50);
+    assert_eq!(in_time(limit, move || held.recv().is_ok()), None);
+    drop(hold);
+    assert_eq!(in_time(std::time::Duration::from_secs(20), || 7), Some(7));
+}

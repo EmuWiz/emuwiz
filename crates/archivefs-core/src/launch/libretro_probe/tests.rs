@@ -119,7 +119,7 @@ fn a_cheat_for_one_core_is_refused_when_its_file_is_really_another() {
     core_reads_folder(&linked, "Mesen", &ask).unwrap();
     let why = core_reads_folder(&linked, "FCEUmm", &ask).unwrap_err();
     assert!(
-        why.contains("fceumm_libretro.so") && why.contains("really the Mesen core"),
+        why.contains("fceumm_libretro.so") && why.contains("calls itself Mesen, not FCEUmm"),
         "{why}"
     );
     assert!(core_own_name(&dir.path().join("gone.so"), &ask).is_err());
