@@ -1147,6 +1147,12 @@ pub fn launch_prepared_command(
     if let Some(w) = writeback {
         session.after_exit(move || settings_writeback::write_back(&w).words());
     }
+    // A folder the game writes in the scratch system folder is kept; copy it
+    // to EmuWiz's data folder (EMUWIZ_DATA_HOME in scratch profiles) so it
+    // survives a restart.
+    if let Ok(data_root) = crate::app_dirs::data_dir() {
+        session.keep_durably_in(data_root);
+    }
     let live = finish_connection(&mut session, bank1, live, used);
     // Only a real hand-off is a launch. Anything else is reported as the
     // failure it is, with the receipt, never as "launched with cheats".

@@ -6895,7 +6895,8 @@ mod lifecycle_setup_journey_tests {
         LIFECYCLE_AFTER_FORGET, LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction,
         lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_forget_action,
         lifecycle_forget_clears_program, lifecycle_forget_offered, lifecycle_program_after_choice,
-        lifecycle_setup_installations, lifecycle_setup_view, lifecycle_use_button,
+        lifecycle_program_setting_emulator, lifecycle_setup_installations, lifecycle_setup_view,
+        lifecycle_use_button,
     };
     use crate::emulator_install_choice::Choice;
     use archivefs_core::emulator_inventory::{InstallationType, VersionConfidence, VersionSource};
@@ -7315,6 +7316,37 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
+    /// Forget for xemu clears its program setting as for every program
+    /// emulator, so Play picks automatically, as Setup then says, and never
+    /// falls back to the old program. Applied to in-memory settings, as
+    /// `lifecycle_forget` applies it; nothing is pressed or written.
+    #[test]
+    fn forget_for_xemu_clears_its_program_so_play_picks_automatically() {
+        use crate::emulator_setup::readiness_input::xemu_play_program;
+        use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
+        use archivefs_core::emulator_install_choice::set_in_memory_for_test;
+        let old = PathBuf::from("/opt/emuwiz-journey-fixture/xemu-kvm");
+        let mut overrides = EmulatorPathOverrides::default();
+        overrides.set_executable_in_memory(OverridableEmulator::Xemu, Some(old.clone()));
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: old.clone() }));
+        let before = xemu_play_program(overrides.executable(OverridableEmulator::Xemu));
+        assert_eq!(before.as_deref(), Some(old.as_path()));
+
+        // Forget: the choice goes, and the program setting it names.
+        set_in_memory_for_test("xemu", None);
+        let cleared = lifecycle_program_setting_emulator("xemu");
+        assert_eq!(cleared, Some(OverridableEmulator::Xemu));
+        overrides.set_executable_in_memory(OverridableEmulator::Xemu, None);
+        assert_eq!(overrides.executable(OverridableEmulator::Xemu), None);
+        // Play's copy is the automatic one: no program is forced on it.
+        let after = xemu_play_program(overrides.executable(OverridableEmulator::Xemu));
+        assert_eq!(after, None);
+        assert_eq!(
+            LIFECYCLE_AFTER_FORGET,
+            "EmuWiz goes back to picking automatically."
+        );
+    }
+
     /// Before Forget the card says it also clears the program set in EmuWiz,
     /// only while such a setting exists; choosing a program copy again sets
     /// it again (the decision "Use this installation" and Browse act on,
@@ -7366,7 +7398,7 @@ mod lifecycle_setup_journey_tests {
             ),
             Some((OverridableEmulator::Pcsx2, None))
         );
-        // No program setting kept (melonDS), or left alone (xemu): no line.
+        // No program setting kept (melonDS): no line.
         assert_eq!(
             lifecycle_program_after_choice(
                 "melonDS",
@@ -7381,7 +7413,10 @@ mod lifecycle_setup_journey_tests {
             OverridableEmulator::Xemu,
             Some(PathBuf::from("/opt/emuwiz-journey-fixture/xemu")),
         );
-        assert_eq!(lifecycle_forget_clears_program("xemu", &xemu), None);
+        assert_eq!(
+            lifecycle_forget_clears_program("xemu", &xemu),
+            Some("This also clears the program set for xemu in EmuWiz.".into())
+        );
 
         // On the card: only with the setting, and only beside Forget.
         let text = render(&projections, &native);
@@ -7564,10 +7599,12 @@ const LIFECYCLE_AFTER_FORGET: &str = "EmuWiz goes back to picking automatically.
 
 /// "Forget this choice": the saved choice goes (only the choices file is
 /// written), and for an emulator that keeps its own program setting that
-/// setting is cleared too, as "Use this installation" sets it. xemu's own
-/// program setting is left as it is (its drive handling is on hold). The
+/// setting is cleared too, as "Use this installation" sets it (xemu too:
+/// only its program path, never its drive, EEPROM or settings). The
 /// reason, when the choice could not be forgotten.
 fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String> {
+    app.emulator_readiness
+        .note_xemu_drive_before_choice(emulator_id);
     if let Err(reason) = crate::emulator_install_choice::forget(emulator_id) {
         return Some(reason);
     }
@@ -7580,14 +7617,12 @@ fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String>
 }
 
 /// The emulator whose own EmuWiz program setting "Forget this choice" also
-/// clears: one that keeps such a setting, xemu left out (on hold).
+/// clears: one that keeps such a setting. Play would otherwise fall back to
+/// that program while Emulator Setup shows nothing chosen.
 fn lifecycle_program_setting_emulator(
     emulator_id: &str,
 ) -> Option<crate::emulator_setup_overrides::OverridableEmulator> {
-    overridable_emulator(emulator_id).filter(|emulator| {
-        *emulator != crate::emulator_setup_overrides::OverridableEmulator::Xemu
-            && emulator.supports_executable_override()
-    })
+    overridable_emulator(emulator_id).filter(|emulator| emulator.supports_executable_override())
 }
 
 /// Said before "Forget this choice" is pressed, when a program is set for
@@ -7992,6 +8027,8 @@ fn choose_binding(
     let Some(choice) = crate::emulator_install_choice::Choice::for_binding(binding) else {
         return;
     };
+    app.emulator_readiness
+        .note_xemu_drive_before_choice(emulator_id);
     crate::emulator_install_choice::set(emulator_id, Some(choice));
     app.emulator_readiness
         .installation_choice_changed(emulator_id);

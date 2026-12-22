@@ -59,6 +59,7 @@ use super::cheat_launch_plan::{
 use super::retroarch_resource_projection::{
     approved_retroarch_data_launch_root, approved_retroarch_launch_root,
 };
+use super::standalone_save_export::rename_no_replace;
 
 pub const WORKSPACE_MARKER_NAME: &str = ".emuwiz-cheat-runtime.json";
 pub const WORKSPACE_DIR_PREFIX: &str = "cheats-";
@@ -66,6 +67,18 @@ pub const MARKER_SCHEMA_VERSION: u32 = 1;
 pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
 /// Workspaces younger than this are never reported as stale.
 pub const DEFAULT_STALE_GRACE_SECS: u64 = 120;
+/// Workspace folders an emulator core may use for the player's own data (a
+/// RetroArch core can keep saves or settings under its system folder). If
+/// anything new or changed is in one after the game, clean-up moves it out
+/// instead of deleting it.
+const PLAYER_DATA_DIRS: &[&str] = &["retroarch/profile/system"];
+/// Inside a workspace: what EmuWiz itself put in a player-data folder.
+const PLACED_MANIFEST_NAME: &str = ".emuwiz-placed-files.json";
+/// A kept folder's name starts with this, never with [`WORKSPACE_DIR_PREFIX`],
+/// so the stale-workspace scan never lists or removes it.
+pub const KEPT_FOLDER_PREFIX: &str = "kept-";
+/// Inspection bound: past this many entries a folder is kept unread.
+const MAX_KEEP_SCAN_ENTRIES: usize = 10_000;
 
 const MAX_MARKER_BYTES: u64 = 64 * 1024;
 const MAX_RUNTIME_FILE_BYTES: usize = 1024 * 1024;
@@ -1025,12 +1038,44 @@ impl CheatRuntimeWorkspace {
             }
         }
 
+        // Record what EmuWiz itself put in a player-data folder, so clean-up
+        // counts only new or changed files there as the game's.
+        let placed: Vec<PlacedFile> = plan
+            .files
+            .iter()
+            .filter_map(|file| {
+                let relative = file.path.strip_prefix(&plan.root).ok()?;
+                PLAYER_DATA_DIRS
+                    .iter()
+                    .any(|dir| relative.starts_with(dir))
+                    .then(|| PlacedFile {
+                        path: relative.to_string_lossy().into_owned(),
+                        len: file.bytes.len() as u64,
+                        sha256: file.sha256.clone(),
+                    })
+            })
+            .collect();
+        if !placed.is_empty() {
+            let manifest = plan.root.join(PLACED_MANIFEST_NAME);
+            let result = serde_json::to_vec(&placed)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| {
+                    let mut f = private_file(&manifest)?;
+                    f.write_all(&bytes)?;
+                    f.sync_all()
+                });
+            if let Err(e) = result {
+                return Err(fail(&mut created, &plan.root, e.to_string()));
+            }
+            created.push(manifest);
+        }
+
         let names = created
             .iter()
             .skip(1)
             .filter_map(|p| p.strip_prefix(&plan.root).ok())
             .map(|p| p.display().to_string())
-            .filter(|n| n != WORKSPACE_MARKER_NAME)
+            .filter(|n| n != WORKSPACE_MARKER_NAME && n != PLACED_MANIFEST_NAME)
             .collect();
         Ok((
             Self {
@@ -1065,12 +1110,231 @@ impl CheatRuntimeWorkspace {
     /// Removes this workspace after verifying it is still the EmuWiz-owned
     /// directory it claims to be. Never called while the emulator may be
     /// using it; the session enforces that.
-    pub fn cleanup(&self) -> Result<(), CleanupError> {
+    ///
+    /// Returns where a player-data folder the game wrote to was kept
+    /// (see `keep_player_data`); that folder is moved out first, never deleted.
+    pub fn cleanup(&self) -> Result<Option<PathBuf>, CleanupError> {
         let marker = verify_owned(&self.approved_root, &self.root)?;
         if marker.plan_digest != self.marker.plan_digest {
             return Err(CleanupError::WrongLaunch);
         }
-        fs::remove_dir_all(&self.root).map_err(|e| CleanupError::Failed(e.to_string()))
+        remove_keeping_player_data(&self.approved_root, &self.root)
+    }
+}
+
+/// How a kept-folder note starts, so a surface can pick it out of the notes.
+pub const KEPT_FOLDER_NOTE_START: &str = "This game stored files in a temporary folder.";
+
+/// The one plain-language report of a kept folder.
+#[must_use]
+pub fn kept_folder_note(path: &Path) -> String {
+    format!(
+        "{KEPT_FOLDER_NOTE_START} EmuWiz kept them here: {}",
+        path.display()
+    )
+}
+
+/// What EmuWiz itself wrote into a player-data folder (relative to the
+/// workspace root), so an unchanged copy does not count as the game's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PlacedFile {
+    path: String,
+    len: u64,
+    sha256: String,
+}
+
+/// Reads the placed-files record. Missing means EmuWiz placed nothing; an
+/// unreadable or odd record counts as nothing placed, so more is kept.
+fn read_placed(root: &Path) -> Vec<PlacedFile> {
+    let path = root.join(PLACED_MANIFEST_NAME);
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES
+    {
+        return Vec::new();
+    }
+    read_no_follow(&path, MAX_MARKER_BYTES)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Reads a regular file without following a link at its last component.
+fn read_no_follow(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// Whether `dir` (a real directory inside the workspace) holds anything the
+/// game made or changed. Nothing is followed: a link counts as the game's
+/// and is moved as a link. Empty sub-folders do not count.
+fn holds_game_files(root: &Path, dir: &Path, placed: &[PlacedFile]) -> bool {
+    let mut pending = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            // Unreadable: it may hold something, so keep it.
+            return true;
+        };
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_KEEP_SCAN_ENTRIES {
+                return true;
+            }
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                return true;
+            };
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                pending.push(path);
+                continue;
+            }
+            if !metadata.is_file() {
+                return true;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let unchanged = placed.iter().any(|p| {
+                p.path == relative
+                    && p.len == metadata.len()
+                    && read_no_follow(&path, p.len)
+                        .is_some_and(|bytes| sha256_hex(&bytes) == p.sha256)
+            });
+            if !unchanged {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Moves every player-data folder the game wrote to out of the workspace,
+/// next to it under the approved root, as `kept-<workspace>-<folder>`. Such
+/// a name is never a workspace name, so no later clean-up removes it. Both
+/// paths are on one filesystem, so this is a rename (`RENAME_NOREPLACE`):
+/// nothing is copied and no link is followed. An existing destination is
+/// never replaced; then the clean-up fails and the workspace stays whole.
+fn keep_player_data(approved: &Path, root: &Path) -> Result<Option<PathBuf>, CleanupError> {
+    let placed = read_placed(root);
+    let workspace = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(CleanupError::NotAWorkspaceName)?;
+    let mut kept = None;
+    for relative in PLAYER_DATA_DIRS {
+        let dir = root.join(relative);
+        // Every folder on the way must be a real directory inside the
+        // workspace; a link is removed as a link by the clean-up.
+        let mut real = true;
+        let mut at = root.to_path_buf();
+        for part in Path::new(relative).components() {
+            at.push(part);
+            if !is_real_dir(&at) {
+                real = false;
+                break;
+            }
+        }
+        if !real || !holds_game_files(root, &dir, &placed) {
+            continue;
+        }
+        let leaf = Path::new(relative)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("files");
+        let destination = approved.join(format!("{KEPT_FOLDER_PREFIX}{workspace}-{leaf}"));
+        rename_no_replace(&dir, &destination).map_err(|e| {
+            CleanupError::Failed(format!(
+                "{}: {e}; the game's files were left in the workspace",
+                destination.display()
+            ))
+        })?;
+        kept = Some(destination);
+    }
+    Ok(kept)
+}
+
+/// Under the EmuWiz data folder: where kept folders are copied to last.
+pub const DURABLE_KEPT_DIR: &str = "kept-cheat-files";
+
+/// The note for a folder still in the temporary area, which a restart may
+/// empty.
+#[must_use]
+pub fn temporary_kept_folder_note(path: &Path) -> String {
+    format!(
+        "{}. That folder is emptied when the computer restarts; copy them somewhere safe.",
+        kept_folder_note(path)
+    )
+}
+
+/// Copies a folder kept in the temporary area to
+/// `<data_root>/kept-cheat-files/<id>-system`, so it survives a restart. The
+/// copy goes to a new private staging folder through the save library's
+/// verified copy (files written whole and synced, links refused, read back
+/// and compared with the original, which must not have changed meanwhile),
+/// then the staging folder is renamed to its final name without replacing
+/// anything. Only then is the temporary folder removed. On any failure the
+/// temporary folder stays exactly as it was and the error is returned.
+pub fn make_kept_folder_durable(temp_kept: &Path, data_root: &Path) -> Result<PathBuf, String> {
+    let name = temp_kept
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(KEPT_FOLDER_PREFIX))
+        .and_then(|n| n.strip_prefix(WORKSPACE_DIR_PREFIX))
+        .filter(|n| !n.is_empty() && !n.starts_with('.'))
+        .ok_or_else(|| "not a kept folder".to_string())?;
+    if !is_real_dir(temp_kept) {
+        return Err("the kept folder is not a real folder".into());
+    }
+    let durable = data_root.join(DURABLE_KEPT_DIR);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&durable)
+        .map_err(|e| e.to_string())?;
+    let destination = durable.join(name);
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Err(format!("{} already exists", destination.display()));
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let staging = durable.join(format!(".staging-{name}-{}-{nanos}", std::process::id()));
+    crate::save_library::preserve::copy_verified(temp_kept, &staging)
+        .map_err(|e| format!("{e:?}"))?;
+    if let Err(e) = rename_no_replace(&staging, &destination) {
+        // The staging copy is this call's own; the original is untouched.
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e.to_string());
+    }
+    // The durable copy is complete and verified: the temporary one may go.
+    let _ = fs::remove_dir_all(temp_kept);
+    Ok(destination)
+}
+
+/// Every route that removes a workspace goes through here, after its own
+/// ownership checks.
+fn remove_keeping_player_data(
+    approved: &Path,
+    root: &Path,
+) -> Result<Option<PathBuf>, CleanupError> {
+    let kept = keep_player_data(approved, root)?;
+    match fs::remove_dir_all(root) {
+        Ok(()) => Ok(kept),
+        Err(e) => Err(CleanupError::Failed(match &kept {
+            Some(path) => format!("{e}. {}", kept_folder_note(path)),
+            None => e.to_string(),
+        })),
     }
 }
 
@@ -1122,9 +1386,75 @@ pub struct CheatRuntimeSession<P: RuntimeProcess> {
     /// Runs once after the emulator exited, while the workspace still
     /// exists, before cleanup; its words go into the receipt's notes.
     after_exit: Option<Box<dyn FnOnce() -> String + Send>>,
+    /// EmuWiz's data folder: a folder the game wrote to is copied there so
+    /// it survives a restart. `None` keeps it in the temporary area only.
+    durable_root: Option<PathBuf>,
+    /// A folder kept in the temporary area while it is copied.
+    kept_temp: Option<PathBuf>,
+    /// The background copy's note, once it has finished.
+    durable_copy: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl<P: RuntimeProcess> CheatRuntimeSession<P> {
+    /// Where a folder the game wrote to is copied so it survives a restart
+    /// (EmuWiz's data folder). Takes effect for clean-up that has not
+    /// happened yet; the copy runs on its own thread, never in `poll`.
+    pub fn keep_durably_in(&mut self, data_root: PathBuf) {
+        self.durable_root = Some(data_root);
+    }
+
+    /// Picks up the background copy's note once it is ready. Non-blocking.
+    fn collect_durable_copy(&mut self) {
+        let Some(receiver) = self.durable_copy.as_ref() else {
+            return;
+        };
+        let note = match receiver.try_recv() {
+            Ok(note) => note,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self
+                .kept_temp
+                .as_deref()
+                .map(temporary_kept_folder_note)
+                .unwrap_or_default(),
+        };
+        self.durable_copy = None;
+        self.push_kept_note(note);
+    }
+
+    /// Said once, even when the notes are full.
+    fn push_kept_note(&mut self, note: String) {
+        if !note.is_empty() {
+            self.receipt
+                .notes
+                .push(note.chars().take(MAX_ERROR_CHARS).collect());
+        }
+    }
+
+    /// Reports a folder kept in the temporary area: copies it to the data
+    /// folder on a background thread when one is set, else says at once
+    /// that a restart may empty it.
+    fn keep_folder(&mut self, temp_kept: PathBuf) {
+        self.kept_temp = Some(temp_kept.clone());
+        let Some(data_root) = self.durable_root.clone() else {
+            self.push_kept_note(temporary_kept_folder_note(&temp_kept));
+            return;
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let source = temp_kept.clone();
+        let started = std::thread::Builder::new()
+            .name("emuwiz-kept-cheat-files".into())
+            .spawn(move || {
+                let note = match make_kept_folder_durable(&source, &data_root) {
+                    Ok(durable) => kept_folder_note(&durable),
+                    Err(_) => temporary_kept_folder_note(&source),
+                };
+                let _ = sender.send(note);
+            });
+        match started {
+            Ok(_) => self.durable_copy = Some(receiver),
+            Err(_) => self.push_kept_note(temporary_kept_folder_note(&temp_kept)),
+        }
+    }
     /// Sets the one step run after the emulator exits and before the
     /// workspace is removed (RetroArch: settings changed during play).
     pub fn after_exit(&mut self, step: impl FnOnce() -> String + Send + 'static) {
@@ -1150,15 +1480,17 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
         self.receipt.note(text);
     }
 
-    /// True once there is nothing left to do for this launch.
+    /// True once there is nothing left to do for this launch, including the
+    /// background copy of a kept folder.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.finished
+        self.finished && self.durable_copy.is_none()
     }
 
     /// Non-blocking; safe to call every frame. When the emulator has exited it
     /// runs the post-exit checks and cleanup exactly once.
     pub fn poll(&mut self) -> &CheatRuntimeReceipt {
+        self.collect_durable_copy();
         if !self.finished
             && let Some(process) = self.process.as_mut()
             && let Some(exit) = process.poll_exit()
@@ -1174,6 +1506,7 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
     /// Cleans up now if (and only if) the emulator is not running. While it is
     /// running the files are left in place.
     pub fn cleanup_now(&mut self) -> CleanupOutcome {
+        self.collect_durable_copy();
         if self.finished {
             return self.receipt.cleanup.clone();
         }
@@ -1203,7 +1536,10 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
             Some(mut workspace) => {
                 let _ = workspace.set_state(MarkerState::CleanupStarted, None);
                 match workspace.cleanup() {
-                    Ok(()) => {
+                    Ok(kept) => {
+                        if let Some(path) = kept {
+                            self.keep_folder(path);
+                        }
                         self.receipt.cleanup = CleanupOutcome::Completed;
                         self.receipt.reach(CheatRuntimeStage::CleanedUp);
                     }
@@ -1275,6 +1611,9 @@ pub fn execute_cheat_runtime<C, P: RuntimeProcess>(
         expectations: Vec::new(),
         finished: false,
         after_exit: None,
+        durable_root: None,
+        kept_temp: None,
+        durable_copy: None,
     };
 
     // Fingerprint what must not change before anything is created.
@@ -1608,13 +1947,15 @@ fn emulator_unaccounted(marker: &WorkspaceMarker) -> bool {
 }
 
 /// Explicitly removes one stale workspace. Re-verifies ownership and
-/// staleness itself; an entry from an old scan is not trusted.
+/// staleness itself; an entry from an old scan is not trusted. Returns where
+/// a folder the game wrote to was kept in the temporary area (say it with
+/// [`temporary_kept_folder_note`], or copy it with [`make_kept_folder_durable`]).
 pub fn cleanup_stale_workspace(
     roots: &CheatRuntimeRoots,
     path: &Path,
     now_unix_seconds: u64,
     grace_seconds: u64,
-) -> Result<(), CleanupError> {
+) -> Result<Option<PathBuf>, CleanupError> {
     cleanup_with_boot(
         roots,
         path,
@@ -1630,7 +1971,7 @@ fn cleanup_with_boot(
     now_unix_seconds: u64,
     grace_seconds: u64,
     boot_unix: Option<u64>,
-) -> Result<(), CleanupError> {
+) -> Result<Option<PathBuf>, CleanupError> {
     cleanup_with_env(
         roots,
         path,
@@ -1648,7 +1989,7 @@ fn cleanup_with_env(
     grace_seconds: u64,
     boot_unix: Option<u64>,
     processes_visible: bool,
-) -> Result<(), CleanupError> {
+) -> Result<Option<PathBuf>, CleanupError> {
     approved_root_is_ours(&roots.approved_root)?;
     let marker = verify_owned(&roots.approved_root, path)?;
     let entry = scan_with_env(
@@ -1667,7 +2008,7 @@ fn cleanup_with_env(
             if verify_owned(&roots.approved_root, path)? != marker {
                 return Err(CleanupError::WrongLaunch);
             }
-            fs::remove_dir_all(path).map_err(|e| CleanupError::Failed(e.to_string()))
+            remove_keeping_player_data(&roots.approved_root, path)
         }
         _ => Err(CleanupError::Failed(
             "workspace is not provably stale; left in place".into(),

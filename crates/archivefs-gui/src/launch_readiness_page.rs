@@ -1306,12 +1306,14 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
             format!("This multi-disc game cannot be launched safely: {reason}."),
         ));
     }
-    let requests: Vec<TypedLaunchRequest> = plan
-        .candidates
-        .iter()
-        .filter(preferred)
-        .filter_map(|candidate| candidate_launch_request(input, plan, candidate))
-        .collect();
+    let build_requests = || -> Vec<TypedLaunchRequest> {
+        plan.candidates
+            .iter()
+            .filter(preferred)
+            .filter_map(|candidate| candidate_launch_request(input, plan, candidate))
+            .collect()
+    };
+    let mut requests = build_requests();
     // mGBA's offer waits on a one-time Bubblewrap capability check; say so
     // (and keep repainting) rather than showing a generic blocker.
     if requests.is_empty()
@@ -1319,8 +1321,17 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
     {
         return GamerPlayAction::BlockedTyped(blocker);
     }
+    // Set when an adapter asked again below now answers "ready": its one-time
+    // check finished after the requests were built (see the rebuild below).
+    let mut answered_ready = false;
     if requests.is_empty() {
         for candidate in plan.candidates.iter().filter(preferred) {
+            answered_ready |= matches!(flycast::direct_offer_for(plan, candidate), Some(Ok(_)));
+            #[cfg(target_os = "linux")]
+            {
+                answered_ready |= matches!(atari800::offer_for(plan, candidate), Some(Ok(_)))
+                    || matches!(caprice32::offer_for(plan, candidate), Some(Ok(_)));
+            }
             match mgba::offer_for(plan, candidate) {
                 Some(Err(reason)) if mgba::is_checking(&reason) => {
                     return GamerPlayAction::BlockedTyped(GamerBlocker::new(
@@ -1336,6 +1347,7 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
                         reason,
                     ));
                 }
+                Some(Ok(_)) => answered_ready = true,
                 _ => {}
             }
         }
@@ -1390,6 +1402,14 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         } else {
             GamerBlocker::new(GamerBlockerKind::NoSafeEmulator, reason)
         });
+    }
+    // Each reason branch above asks its adapter again. A one-time check (such
+    // as mGBA's Bubblewrap check) can finish between the first ask and that
+    // one, so a second answer of "ready" matches no branch: ask once more
+    // instead of dropping Play as blocked. Only then: Play is worked out every
+    // frame, so a game with no route is not built twice per frame.
+    if requests.is_empty() && answered_ready {
+        requests = build_requests();
     }
     if requests.len() == 1 {
         return GamerPlayAction::Launch(Box::new(
@@ -3850,6 +3870,28 @@ impl RetroArchLaunchState {
             .into_iter()
             .chain(self.tracked_cheat_tracking_warning())
             .chain(self.tracked_game_boy_bank1_notes())
+            .chain(self.tracked_kept_folder_notes())
+            .collect()
+    }
+
+    /// A folder the game stored files in was kept, not deleted: where it is
+    /// (and, if it is still in the temporary area, that a restart empties
+    /// it). Said once the launch has ended.
+    fn tracked_kept_folder_notes(&self) -> Vec<CheatTrackingNote> {
+        use archivefs_core::launch::cheat_runtime::KEPT_FOLDER_NOTE_START;
+        let Some((_, RetroArchLaunchStage::ExitedCheats { session, .. })) = self.tracked.as_ref()
+        else {
+            return Vec::new();
+        };
+        session
+            .receipt()
+            .notes
+            .iter()
+            .filter(|text| text.starts_with(KEPT_FOLDER_NOTE_START))
+            .map(|text| CheatTrackingNote {
+                text: text.clone(),
+                attention: true,
+            })
             .collect()
     }
 

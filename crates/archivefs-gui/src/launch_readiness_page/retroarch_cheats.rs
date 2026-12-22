@@ -288,7 +288,16 @@ pub(super) fn describe(error: RetroArchCheatLaunchError) -> String {
                 }
                 _ => "",
             };
-            format!("{what}.{left}")
+            // A folder the game wrote to is kept, not deleted: say where.
+            let kept: String = receipt
+                .notes
+                .iter()
+                .filter(|note| {
+                    note.starts_with(archivefs_core::launch::cheat_runtime::KEPT_FOLDER_NOTE_START)
+                })
+                .map(|note| format!(" {note}"))
+                .collect();
+            format!("{what}.{left}{kept}")
         }
         RetroArchCheatLaunchError::Preflight(error) => preflight_message(error),
         RetroArchCheatLaunchError::Cheats(error) => {
