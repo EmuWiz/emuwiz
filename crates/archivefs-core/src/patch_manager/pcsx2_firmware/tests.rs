@@ -739,7 +739,7 @@ fn answer(profile: &Pcsx2Profile, evidence: &[FirmwareIdentityRecord]) -> Pcsx2B
     // The BIOS-only answer the planner uses must say the same.
     assert_eq!(
         pcsx2_profile_bios_verification(profile, evidence),
-        inspected.bios_selection.outcome.as_legacy_state()
+        inspected.bios_selection.legacy_state()
     );
     inspected.bios_selection
 }
@@ -1319,8 +1319,31 @@ fn an_unready_bios_never_starts_play_in_a_sandbox_that_cannot_see_the_folder() {
         selection.outcome,
         Pcsx2BiosVerificationOutcome::Ambiguous { .. }
     ));
-    let error = pcsx2_bios_read_grants(&profile, &selection, Some("net.pcsx2.PCSX2")).unwrap_err();
-    assert_eq!(error, selection.summary());
+    // PCSX2 chooses a BIOS itself: the sandbox is given the folder, read-only.
+    assert!(selection.picks_itself);
+    let grants = pcsx2_bios_read_grants(&profile, &selection, Some("net.pcsx2.PCSX2")).unwrap();
+    assert!(
+        grants.contains(&lexical_normal(&selection.folder)),
+        "{grants:?}"
+    );
+    // Nothing BIOS-sized in the folder and the set file absent: still refused.
+    let empty = fixture_root("grants-nothing");
+    let empty_profile_root = empty.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(&empty.join("shared-bios"), "small.bin", BIOS_BYTES);
+    write_ini(
+        &empty_profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = missing.bin\n",
+            empty.join("shared-bios").display()
+        ),
+    );
+    let empty_profile = profile_at(&empty_profile_root);
+    let empty_selection = selected(&empty_profile, &[]);
+    assert!(!empty_selection.picks_itself);
+    let error = pcsx2_bios_read_grants(&empty_profile, &empty_selection, Some("net.pcsx2.PCSX2"))
+        .unwrap_err();
+    assert_eq!(error, empty_selection.summary());
+    fs::remove_dir_all(empty).unwrap();
     // Through the launch binding, as Play asks.
     let binding = Ok(crate::patch_manager::Pcsx2NativeLaunchBinding {
         executable: PathBuf::from("/usr/bin/flatpak"),
@@ -1329,8 +1352,7 @@ fn an_unready_bios_never_starts_play_in_a_sandbox_that_cannot_see_the_folder() {
             .unwrap(),
     });
     assert!(
-        crate::launch::pcsx2_command::pcsx2_bios_grants_for(&binding, &profile, &selection)
-            .is_err()
+        crate::launch::pcsx2_command::pcsx2_bios_grants_for(&binding, &profile, &selection).is_ok()
     );
     // A folder that is the app's own needs no grant, whatever the answer.
     let own = fixture_root("grants-ambiguous-own");
@@ -1489,9 +1511,11 @@ fn an_uncertain_bios_is_not_refused_when_the_sandbox_already_sees_the_folder_rea
         Ok(Vec::new())
     );
     let none = |_: &std::path::Path| FlatpakAccess::None;
-    assert_eq!(
-        pcsx2_bios_read_grants_with(&profile, &selection, &none),
-        Err(selection.summary())
+    // Not visible: the folder is opened read-only for this start (PCSX2 lists it itself).
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    assert!(
+        grants.contains(&lexical_normal(&selection.folder)),
+        "{grants:?}"
     );
     fs::remove_dir_all(root).unwrap();
 }
