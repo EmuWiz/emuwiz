@@ -109,7 +109,9 @@ fn none_found_title(filter: Filter) -> &'static str {
 /// record of this tab's kind EmuWiz found, whatever game it belongs to: it
 /// must not say it found none (real run 2026-12-22), nor claim they are this
 /// game's. Counted once, never matched per game per frame.
-fn tab_empty_text(filter: Filter, total: usize) -> (&'static str, String) {
+/// `sha1_only`: the game is known only by a SHA-1 of its own bytes (see
+/// [`known_only_by_sha1`]), so its earlier states appear after one Play.
+fn tab_empty_text(filter: Filter, total: usize, sha1_only: bool) -> (&'static str, String) {
     if total == 0 {
         return (
             none_found_title(filter),
@@ -125,12 +127,15 @@ fn tab_empty_text(filter: Filter, total: usize) -> (&'static str, String) {
         Filter::NeedsAttention => ("item that needs attention", "items that need attention"),
     };
     let noun = if total == 1 { one } else { many };
-    (
-        "None tied to this game",
-        format!(
-            "EmuWiz found {total} {noun} in total, but none is tied to this game. Some may belong to other games."
-        ),
-    )
+    let mut text = format!(
+        "EmuWiz found {total} {noun} in total, but none is tied to this game. Some may belong to other games."
+    );
+    if sha1_only && matches!(filter, Filter::All | Filter::SaveStates) {
+        text.push_str(
+            " Playing this game once with this version of EmuWiz may list its earlier save states here.",
+        );
+    }
+    ("None tied to this game", text)
 }
 
 impl SavesStatesState {
@@ -811,7 +816,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         let untied_text;
         let (title, detail) = if filtered && app.saves_states.search.trim().is_empty() {
             // Only a tab is chosen: say what is not there, not that a filter hides it.
-            untied_text = tab_empty_text(app.saves_states.filter, total);
+            let sha1_only = selected_game.as_ref().is_some_and(known_only_by_sha1);
+            untied_text = tab_empty_text(app.saves_states.filter, total, sha1_only);
             (untied_text.0, untied_text.1.as_str())
         } else if filtered {
             (
@@ -1598,16 +1604,55 @@ pub(super) fn game_association_listed(
 /// bytes (the ROM's inside a zip), from its catalogue match or a verified
 /// identity report. A game verified only by its catalogue has no report
 /// (real run 2026-12-22: the state stayed off its game's page), so both
-/// count, and any disagreeing key refuses the match. Not listed yet (known
-/// limit): a game with no identity report whose catalogue check holds no
-/// SHA-256 of its own bytes: a loose file matched on SHA-1 (the audit
-/// computed no SHA-256), or a zip whose catalogue lists none for its ROM.
+/// count, and any disagreeing key refuses the match.
+///
+/// A game with no SHA-256 of its own bytes (a loose file its catalogue
+/// matched on SHA-1) is matched by the SHA-1 Play read with the key, in the
+/// same read, once this version has played it. Not listed (known limit): a
+/// zip whose catalogue lists no SHA-256 for its ROM, and such a loose game
+/// until it is played once with this version.
 fn written_while_emuwiz_ran(record: &PersistentStateRecord, game: &Game) -> bool {
-    let Some(key) = archivefs_core::save_library::state_origin::run_candidate_key(record) else {
+    use archivefs_core::save_library::state_origin::{run_candidate_key, run_candidate_sha1};
+    let Some(key) = run_candidate_key(record) else {
         return false;
     };
     let known: Vec<&str> = own_content_sha256(game).collect();
-    !known.is_empty() && known.iter().all(|v| v.eq_ignore_ascii_case(key))
+    if !known.is_empty() {
+        return known.iter().all(|v| v.eq_ignore_ascii_case(key));
+    }
+    let own_sha1 = game
+        .verified_content
+        .as_ref()
+        .and_then(|c| c.sha1.as_deref());
+    match (run_candidate_sha1(record), own_sha1) {
+        (Some(played), Some(own)) => played.eq_ignore_ascii_case(own),
+        _ => false,
+    }
+}
+
+/// The game is known only by a SHA-1 of its own bytes, and is a loose
+/// cartridge file small enough for Play to read that SHA-1 with the game's
+/// key afterwards (`archivefs_core::save_library::state_origin::game_sha1_of`): only then can one Play
+/// list its earlier states. A ZIP, a disc or a larger file never gets one.
+fn known_only_by_sha1(game: &Game) -> bool {
+    use archivefs_core::game_identity::{
+        IdentityPlatform, MAX_LOOSE_ROM_BYTES, supported_loose_rom_format,
+    };
+    use archivefs_core::zip_cartridge_select::is_loose_cartridge_platform;
+    let platform = IdentityPlatform::from_catalogue(Some(&game.platform));
+    let loose_cartridge = game.archive.archive_kind == "direct_game_image"
+        && is_loose_cartridge_platform(platform)
+        && supported_loose_rom_format(&game.archive.absolute_path, platform).is_some()
+        && game
+            .archive
+            .size_bytes
+            .is_some_and(|size| size <= MAX_LOOSE_ROM_BYTES);
+    loose_cartridge
+        && own_content_sha256(game).next().is_none()
+        && game
+            .verified_content
+            .as_ref()
+            .is_some_and(|content| content.sha1.is_some())
 }
 
 fn verified_ps1_serials(game: &Game) -> impl Iterator<Item = &str> {
@@ -2082,16 +2127,173 @@ mod tests {
     /// while a state sat in the folder, untied to the game.
     #[test]
     fn an_empty_tab_says_what_was_found_but_not_tied_to_the_game() {
-        let (title, text) = tab_empty_text(Filter::SaveStates, 1);
+        let (title, text) = tab_empty_text(Filter::SaveStates, 1, false);
         assert_eq!(title, "None tied to this game");
         assert!(text.contains("found 1 save state in total"), "{text}");
         assert!(text.contains("Some may belong to other games"), "{text}");
         assert!(!text.contains("did not find any") && !text.contains("until you confirm"));
-        let (_, text) = tab_empty_text(Filter::SaveStates, 37);
+        assert!(!text.contains("Playing this game once"), "{text}");
+        let (_, text) = tab_empty_text(Filter::SaveStates, 37, false);
         assert!(text.contains("found 37 save states in total"), "{text}");
-        let (title, text) = tab_empty_text(Filter::SaveStates, 0);
+        let (title, text) = tab_empty_text(Filter::SaveStates, 0, false);
         assert_eq!(title, "No save states found");
         assert!(text.contains("did not find any"));
+    }
+
+    /// A game known only by its SHA-1 is told how its earlier states appear,
+    /// on the tabs that list states only, and never when nothing was found.
+    #[test]
+    fn an_empty_tab_tells_a_sha1_only_game_to_play_once() {
+        let hint = "Playing this game once with this version of EmuWiz may list its earlier save states here.";
+        let (_, text) = tab_empty_text(Filter::SaveStates, 2, true);
+        assert!(text.ends_with(hint), "{text}");
+        let (_, text) = tab_empty_text(Filter::All, 2, true);
+        assert!(text.ends_with(hint), "{text}");
+        let (_, text) = tab_empty_text(Filter::MemoryCards, 2, true);
+        assert!(!text.contains(hint), "{text}");
+        let (_, text) = tab_empty_text(Filter::SaveStates, 0, true);
+        assert!(!text.contains(hint), "{text}");
+    }
+
+    /// Real Zelda LA Rev 2 row, 2026-12-22: a loose file its catalogue
+    /// matched on SHA-1 has no SHA-256 anywhere. After one Play with this
+    /// version the run record carries the SHA-1 read with the key, and that
+    /// lists the state; a different or missing SHA-1, or a SHA-256 of the
+    /// game's own that disagrees with the key, lists nothing.
+    #[test]
+    fn a_state_is_listed_under_a_game_known_only_by_its_sha1_after_one_play() {
+        use archivefs_core::game_identity::*;
+        use archivefs_core::save_library::state_origin::{RECORDED_BY_RUN, RUN_GAME_SHA1};
+        let key = "ed42628d5cd8c73a6f8c6a8965f19674876a4fa04e616834e26b81b35963ad87";
+        let sha1 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let state = |diagnostic: String| {
+            let mut record = record_at("/states/Gambatte/Zelda.state");
+            record.emulator = StateEmulator::RetroArch;
+            record.state_type = PersistentStateType::SaveState;
+            record.game_identity.push(IdentityEvidence {
+                kind: IdentityKind::LooseRomSha256,
+                status: IdentityStatus::Candidate,
+                value: Some(key.into()),
+                confidence: IdentityConfidence::StructuredMetadata,
+                provenance: IdentityProvenance {
+                    archive_path: record.path.clone(),
+                    member_path: None,
+                    member_index: None,
+                    method: format!("{RECORDED_BY_RUN}fixture"),
+                },
+                diagnostic,
+            });
+            record
+        };
+        let sha1_game = |own: &str, report_sha256: Option<&str>| {
+            let mut game = gb_game(3, "Zelda", "/roms/Zelda.gb", report_sha256);
+            game.archive.archive_kind = "direct_game_image".into();
+            game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+                sha1: Some(own.into()),
+                sha256: None,
+                ..Default::default()
+            }));
+            game
+        };
+        let associate = |record: &PersistentStateRecord, game: &Game| {
+            game_association(
+                record,
+                game,
+                std::slice::from_ref(game),
+                &Default::default(),
+            )
+        };
+        let played = state(format!("{RUN_GAME_SHA1}{sha1}"));
+        let game = sha1_game(&sha1.to_uppercase(), None);
+        assert!(known_only_by_sha1(&game));
+        assert_eq!(
+            associate(&played, &game),
+            Some(GameAssociation::SameGameContents)
+        );
+        assert_eq!(associate(&played, &sha1_game(&"9".repeat(40), None)), None);
+        assert_eq!(
+            associate(&state(String::new()), &game),
+            None,
+            "a record from before this version names no SHA-1"
+        );
+        assert_eq!(
+            associate(&state(format!("{RUN_GAME_SHA1}not-a-sha1")), &game),
+            None
+        );
+        // Two library games with this one SHA-1 are the same bytes: the
+        // state is listed under each as the same game's contents (never
+        // Confirmed), and under a game with another SHA-1 under none.
+        let copy = sha1_game(sha1, None);
+        let other = sha1_game(&"8".repeat(40), None);
+        let library = vec![game.clone(), copy.clone(), other.clone()];
+        for (each, expected) in [
+            (&game, Some(GameAssociation::SameGameContents)),
+            (&copy, Some(GameAssociation::SameGameContents)),
+            (&other, None),
+        ] {
+            assert_eq!(
+                game_association(&played, each, &library, &Default::default()),
+                expected
+            );
+        }
+        let contradicted = sha1_game(sha1, Some(&"1".repeat(64)));
+        assert!(!known_only_by_sha1(&contradicted));
+        assert_eq!(
+            associate(&played, &contradicted),
+            None,
+            "the game's own SHA-256 decides when it has one"
+        );
+    }
+
+    /// Review of B (F2): the "play once" hint only where one Play can read
+    /// the SHA-1: a loose cartridge file of a loose-ROM system, up to 64 MiB.
+    /// A ZIP, a disc image or a larger file is never told to play once.
+    #[test]
+    fn the_play_once_hint_is_only_for_loose_cartridge_files_play_can_read() {
+        let sha1_only = |path: &str, kind: &str, platform: &str, size: u64| {
+            let mut archive = super::super::tests::archive(9, "Zelda", Some(platform));
+            archive.absolute_path = path.into();
+            archive.archive_kind = kind.into();
+            archive.size_bytes = Some(size);
+            let mut game = Game::from_archive(archive);
+            game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+                sha1: Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into()),
+                sha256: None,
+                ..Default::default()
+            }));
+            known_only_by_sha1(&game)
+        };
+        let max = archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES;
+        assert!(sha1_only(
+            "/roms/Zelda.gb",
+            "direct_game_image",
+            "GB",
+            1 << 20
+        ));
+        assert!(sha1_only("/roms/Zelda.gb", "direct_game_image", "GB", max));
+        assert!(!sha1_only("/roms/Zelda.zip", "zip", "GB", 1 << 20), "ZIP");
+        assert!(
+            !sha1_only(
+                "/roms/Game.iso",
+                "direct_game_image",
+                "PlayStation 2",
+                1 << 20
+            ),
+            "disc"
+        );
+        assert!(
+            !sha1_only(
+                "/roms/Game.cue",
+                "direct_game_image",
+                "PlayStation",
+                1 << 10
+            ),
+            "disc"
+        );
+        assert!(
+            !sha1_only("/roms/Big.z64", "direct_game_image", "N64", max + 1),
+            "over 64 MiB"
+        );
     }
 
     /// Real run 2026-12-22: a game verified only by its DAT has no identity
