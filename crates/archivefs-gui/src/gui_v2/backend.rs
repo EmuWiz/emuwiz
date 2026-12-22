@@ -665,8 +665,82 @@ impl Queues {
     }
 }
 
+/// The game list's own lane. Sorting and searching the list works only on
+/// the library snapshot each request carries (no database, no files), so it
+/// needs nothing the queue's other commands change. Waiting behind them is
+/// what kept a large library's first list on "Updating results…" for
+/// seconds after the library itself had loaded. Only the newest request
+/// waits: a newer one replaces an older one that has not started.
+#[derive(Default)]
+struct ListLaneSlot {
+    waiting: Option<(u64, Command)>,
+    closed: bool,
+}
+
+type ListLane = Arc<(std::sync::Mutex<ListLaneSlot>, std::sync::Condvar)>;
+
+impl ListLaneSlot {
+    /// Puts `request` in line and returns the one it replaced, if any.
+    fn replace(&mut self, request: (u64, Command)) -> Option<(u64, Command)> {
+        self.waiting.replace(request)
+    }
+}
+
+/// Runs the game list's requests one at a time until the backend closes.
+fn run_list_lane(lane: ListLane, answers: Sender<Event>, context: eframe::egui::Context) {
+    loop {
+        let (id, command) = {
+            let (slot, ready) = &*lane;
+            let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if slot.closed {
+                    return;
+                }
+                if let Some(request) = slot.waiting.take() {
+                    break request;
+                }
+                slot = ready
+                    .wait(slot)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+        if answers.send(Event::Started(id)).is_err() {
+            return;
+        }
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(id, command, &answers)
+        }))
+        .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()));
+        if answers.send(Event::Finished { id, outcome }).is_err() {
+            return;
+        }
+        context.request_repaint();
+    }
+}
+
+/// The answer for a list request a newer one replaced before it started:
+/// every request is answered once, and its generation is older than the
+/// window's, so its (empty) list is never shown.
+fn replaced_list_answer(id: u64, command: Command) -> Option<Event> {
+    match command {
+        Command::Filter { generation, .. } => Some(Event::Finished {
+            id,
+            outcome: Ok(Payload::Filter {
+                indices: Vec::new(),
+                generation,
+            }),
+        }),
+        _ => None,
+    }
+}
+
 pub(super) struct Backend {
     queues: Arc<std::sync::Mutex<Queues>>,
+    list_lane: ListLane,
+    /// Answers for replaced list requests, from the window's side.
+    list_answers: Option<Sender<Event>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    list_worker: Option<std::thread::JoinHandle<()>>,
     wake: Sender<()>,
     /// Test seam: a raw request channel standing in for the worker, so a
     /// test can read the exact command the App sent. Never set in production.
@@ -731,6 +805,7 @@ where
 impl Drop for Backend {
     fn drop(&mut self) {
         super::installed_retry::RETRIER.close();
+        self.close_list_lane();
     }
 }
 
@@ -741,6 +816,12 @@ impl Drop for Backend {
 #[cfg(test)]
 impl Drop for Backend {
     fn drop(&mut self) {
+        self.close_list_lane();
+        if let Some(list_worker) = self.list_worker.take()
+            && !std::thread::panicking()
+        {
+            let _ = list_worker.join();
+        }
         let Some(worker) = self.worker.take() else {
             return;
         };
@@ -771,6 +852,15 @@ impl Backend {
         let (wake, tokens) = mpsc::channel::<()>();
         let (answers, rx) = mpsc::channel();
         let queues = Arc::new(std::sync::Mutex::new(Queues::default()));
+        let list_lane = ListLane::default();
+        let list_worker = {
+            let (lane, sent, repaint) = (Arc::clone(&list_lane), answers.clone(), context.clone());
+            std::thread::Builder::new()
+                .name("game-list".into())
+                .spawn_worker_thread(move || run_list_lane(lane, sent, repaint))
+                .ok()
+        };
+        let list_answers = list_worker.is_some().then(|| answers.clone());
         let worker_queues = Arc::clone(&queues);
         // A retried installed-games refresh that ends wakes the window.
         let wake_window = context.clone();
@@ -859,6 +949,9 @@ impl Backend {
         });
         Self {
             queues,
+            list_lane,
+            list_answers,
+            list_worker,
             wake,
             raw: None,
             rx,
@@ -872,6 +965,9 @@ impl Backend {
         let (wake, _) = mpsc::channel();
         Self {
             queues: Arc::new(std::sync::Mutex::new(Queues::default())),
+            list_lane: ListLane::default(),
+            list_answers: None,
+            list_worker: None,
             wake,
             raw: Some(requests),
             rx,
@@ -886,16 +982,45 @@ impl Backend {
         let (_, rx) = mpsc::channel();
         Self {
             queues: Arc::new(std::sync::Mutex::new(Queues::default())),
+            list_lane: ListLane::default(),
+            list_answers: None,
+            list_worker: None,
             wake,
             raw: None,
             rx,
             worker: None,
         }
     }
+    /// Ends the game list's lane: a request still waiting is dropped and the
+    /// one running finishes on its own; nothing waits for it.
+    fn close_list_lane(&self) {
+        let (slot, ready) = &*self.list_lane;
+        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.closed = true;
+        slot.waiting = None;
+        ready.notify_all();
+    }
+
     pub fn send(&self, id: u64, command: Command) -> Result<(), String> {
         const GONE: &str = "The background worker is unavailable. Close and reopen GUI v2; your games have not been changed.";
         if let Some(raw) = &self.raw {
             return raw.send((id, command)).map_err(|_| GONE.into());
+        }
+        if matches!(command, Command::Filter { .. })
+            && let Some(answers) = &self.list_answers
+        {
+            let (slot, ready) = &*self.list_lane;
+            let replaced = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .replace((id, command));
+            ready.notify_one();
+            if let Some((old, command)) = replaced
+                && let Some(answer) = replaced_list_answer(old, command)
+            {
+                let _ = answers.send(answer);
+            }
+            return Ok(());
         }
         self.queues
             .lock()

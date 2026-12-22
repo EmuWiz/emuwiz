@@ -191,3 +191,99 @@ fn a_blue_playing_library_preview_is_cancellable_and_other_kinds_are_not() {
         .expect("apply queued");
     assert!(apply.cancel.is_none(), "apply must run to its safe end");
 }
+
+fn list_request(library: &Arc<Library>, generation: u64) -> super::backend::Command {
+    super::backend::Command::Filter {
+        library: Arc::clone(library),
+        filter: Filter::default(),
+        generation,
+    }
+}
+
+/// The game list's first answer never waits behind background work: with a
+/// long command running on the queue, the list is still sorted and answered
+/// (on a large library it used to stay on "Updating results…" for seconds
+/// after the library itself had loaded).
+#[test]
+fn the_game_list_is_answered_while_a_long_command_runs() {
+    let context = egui::Context::default();
+    let backend = super::backend::Backend::start(context);
+    let blocker = gate(false);
+    backend
+        .send(1, super::backend::Command::Block(Arc::clone(&blocker)))
+        .unwrap();
+    loop {
+        if let super::backend::Event::Started(1) = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+        {
+            break;
+        }
+    }
+    let library = Arc::new(Library::new(vec![
+        archive(1, "Beta", Some("NES")),
+        archive(2, "Alpha", Some("NES")),
+    ]));
+    backend.send(2, list_request(&library, 7)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let indices = loop {
+        assert!(std::time::Instant::now() < deadline, "no list answer");
+        if let super::backend::Event::Finished {
+            id: 2,
+            outcome:
+                Ok(super::backend::Payload::Filter {
+                    indices,
+                    generation,
+                }),
+        } = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap()
+        {
+            assert_eq!(generation, 7);
+            break indices;
+        }
+    };
+    // The same list, in the same order, as the queue would have given.
+    assert_eq!(indices, library.filter(&Filter::default()));
+    release(&blocker);
+    assert_eq!(finished_order(&backend, 1), vec![1]);
+}
+
+/// Every list request is answered exactly once, with its own generation, so
+/// the window's waiting state always ends and an older answer can never be
+/// shown over a newer one (the window keeps only its newest generation).
+#[test]
+fn every_list_request_gets_one_answer_with_its_own_generation() {
+    let context = egui::Context::default();
+    let backend = super::backend::Backend::start(context);
+    let library = Arc::new(Library::new(vec![archive(1, "Alpha", Some("NES"))]));
+    for generation in 1..=20u64 {
+        backend
+            .send(100 + generation, list_request(&library, generation))
+            .unwrap();
+    }
+    let mut answered = std::collections::BTreeMap::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while answered.len() < 20 {
+        assert!(std::time::Instant::now() < deadline, "{answered:?}");
+        if let super::backend::Event::Finished {
+            id,
+            outcome: Ok(super::backend::Payload::Filter { generation, .. }),
+        } = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap()
+        {
+            assert!(answered.insert(id, generation).is_none(), "answered twice");
+        }
+    }
+    assert!(
+        answered
+            .iter()
+            .all(|(id, generation)| *id == 100 + generation)
+    );
+    // The newest is always worked out in full.
+    assert!(answered.contains_key(&120));
+}
