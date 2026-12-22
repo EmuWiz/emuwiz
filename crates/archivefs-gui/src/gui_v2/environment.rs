@@ -66,10 +66,13 @@ pub(super) struct EnvironmentSnapshot {
     pub identification_data_ready: bool,
     pub dat_setup: Option<archivefs_core::dat::catalogue_selection::setup_status::DatSetupStatus>,
     pub lifecycle: Vec<EmulatorLifecycleProjection>,
-    /// For a chosen program that is not there: the folder it is in, when
-    /// that folder itself is not available (a drive that isn't connected).
-    /// Read here, off the window thread.
-    pub lifecycle_unavailable: BTreeMap<String, PathBuf>,
+    /// What this check found about chosen programs its scan did not list
+    /// (a folder that isn't available, a link). Read here, off the window
+    /// thread; the card only shows it.
+    pub lifecycle_chosen_notes: BTreeMap<String, crate::emulator_install_choice::ChosenNote>,
+    /// The installation choices this check looked at. A choice made since
+    /// is shown as still being checked, never as gone.
+    pub lifecycle_checked_choices: BTreeMap<String, crate::emulator_install_choice::Choice>,
     /// libretro core names found in the usual core folders (read once, here).
     pub retroarch_cores: std::collections::BTreeSet<String>,
     /// The same names kept apart per RetroArch (system or Flatpak), so a
@@ -144,7 +147,8 @@ impl Default for EnvironmentSnapshot {
             identification_data_ready: false,
             dat_setup: None,
             lifecycle: Vec::new(),
-            lifecycle_unavailable: BTreeMap::new(),
+            lifecycle_chosen_notes: BTreeMap::new(),
+            lifecycle_checked_choices: BTreeMap::new(),
             retroarch_cores: std::collections::BTreeSet::new(),
             retroarch_cores_by_install: Default::default(),
             legacy_config_present: false,
@@ -211,22 +215,7 @@ pub(super) fn gather() -> EnvironmentSnapshot {
     let identification_data_count = dat_setup.as_ref().map_or(0, |status| status.configured);
     let identification_data_ready = dat_setup.as_ref().is_some_and(|status| status.ready > 0);
 
-    let lifecycle = lifecycle_projections();
-    let lifecycle_unavailable =
-        lifecycle
-            .iter()
-            .filter(|projection| projection.stale_selected)
-            .filter_map(|projection| {
-                match archivefs_core::emulator_install_choice::chosen_copy_problem(
-                &projection.emulator_id,
-            ) {
-                Some(archivefs_core::emulator_install_choice::ChosenCopyProblem::PlaceUnavailable {
-                    folder,
-                }) => Some((projection.emulator_id.clone(), folder)),
-                _ => None,
-            }
-            })
-            .collect();
+    let (lifecycle, lifecycle_chosen_notes, lifecycle_checked_choices) = lifecycle_projections();
     let retroarch_cores = installed_retroarch_cores();
     let (database_schema, database_error) = if database_present {
         let report = data_path.as_deref().map(archivefs_core::diagnose_database);
@@ -278,7 +267,8 @@ pub(super) fn gather() -> EnvironmentSnapshot {
         identification_data_ready,
         dat_setup,
         lifecycle,
-        lifecycle_unavailable,
+        lifecycle_chosen_notes,
+        lifecycle_checked_choices,
         retroarch_cores: retroarch_cores.merged(),
         retroarch_cores_by_install: retroarch_cores,
         legacy_config_present,
@@ -333,7 +323,14 @@ fn path_present(path: &std::path::Path) -> bool {
     }
 }
 
-fn lifecycle_projections() -> Vec<EmulatorLifecycleProjection> {
+/// The emulators Setup lists, with the saved installation choices applied,
+/// what was found about chosen programs the scan did not list, and the
+/// choices looked at. On the setup check's worker.
+fn lifecycle_projections() -> (
+    Vec<EmulatorLifecycleProjection>,
+    BTreeMap<String, crate::emulator_install_choice::ChosenNote>,
+    BTreeMap<String, crate::emulator_install_choice::Choice>,
+) {
     let overrides = crate::emulator_setup_overrides::EmulatorPathOverrides::load();
     let mut selected_bindings = crate::emulator_setup_overrides::OverridableEmulator::ALL
         .into_iter()
@@ -378,9 +375,11 @@ fn lifecycle_projections() -> Vec<EmulatorLifecycleProjection> {
             ));
         }
     }
-    crate::emulator_install_choice::apply(&mut projections, &crate::emulator_install_choice::all());
+    let choices = crate::emulator_install_choice::all();
+    let notes = crate::emulator_install_choice::add_chosen_programs(&mut projections, &choices);
+    crate::emulator_install_choice::apply(&mut projections, &choices, &choices);
     projections.sort_by(|left, right| left.emulator_id.cmp(&right.emulator_id));
-    projections
+    (projections, notes, choices)
 }
 
 /// RetroArch's own saved installation choice (the same sidecar launch
