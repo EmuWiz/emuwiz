@@ -175,6 +175,37 @@ fn the_summary_groups_every_kind_of_catalogue() {
 }
 
 #[test]
+fn a_page_that_looks_at_the_files_elsewhere_shows_the_same_recognition() {
+    let setup = Setup::new(&[
+        ("safe", "a.dat", "Nintendo - Game Boy Color"),
+        ("twin", "b.dat", "Nintendo - Game Boy Color"),
+        ("extra", "c.dat", "Nintendo - Game Boy Advance (e-Reader)"),
+        ("changed", "d.dat", "Sega - Game Gear"),
+        ("gone", "e.dat", "Nintendo - Virtual Boy"),
+    ]);
+    let registry = setup.registry();
+    let before = (recognition_rows(&registry), safe_matches(&registry));
+    touch(&setup.path("d.dat"));
+    std::fs::remove_file(setup.path("e.dat")).unwrap();
+
+    let mut recogniser = Recogniser::default();
+    // Twice: the second time every header name is known already.
+    for _ in 0..2 {
+        let seen = recogniser.recognise(&registry, |entry| {
+            let (size, seconds, nanos) = super::super::validation::observe_file(&entry.path);
+            size.map_or(FileNow::Gone, |size| {
+                FileNow::Seen(size, seconds.zip(nanos))
+            })
+        });
+        assert_eq!(seen.rows, recognition_rows(&registry));
+        assert_eq!(seen.safe, safe_matches(&registry));
+        assert_eq!(seen.safe.len(), 2, "not the changed one or the missing one");
+    }
+    let unseen = recogniser.recognise(&registry, |_| FileNow::NotLookedAt);
+    assert_eq!((unseen.rows, unseen.safe), before);
+}
+
+#[test]
 fn apply_sets_only_the_previewed_safe_matches() {
     let setup = Setup::new(&[
         ("gbc", "gbc.dat", "Nintendo - Game Boy Color"),

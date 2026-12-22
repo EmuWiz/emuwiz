@@ -338,13 +338,11 @@ impl DatSourceHealth {
     /// `size:seconds:nanoseconds` of the observation this record was made
     /// with, or `None` when the file was not observed.
     pub fn observation(&self) -> Option<String> {
-        let size = self.observed_size_bytes?;
-        let modified = self.observed_modified_unix_seconds?;
-        Some(format!(
-            "{size}:{modified}:{}",
-            self.observed_modified_subsec_nanos
-                .map_or_else(|| "-".to_string(), |nanos| nanos.to_string())
-        ))
+        observation_of(
+            self.observed_size_bytes,
+            self.observed_modified_unix_seconds,
+            self.observed_modified_subsec_nanos,
+        )
     }
 
     /// The header this record's own validation read, if it is still the one
@@ -651,6 +649,13 @@ impl UnresolvedDatSetting {
             ),
         }
     }
+}
+
+/// `size:seconds:nanoseconds`, or `None` when the file was not observed.
+fn observation_of(size: Option<u64>, seconds: Option<i64>, nanos: Option<u32>) -> Option<String> {
+    let (size, seconds) = (size?, seconds?);
+    let nanos = nanos.map_or_else(|| "-".to_string(), |nanos| nanos.to_string());
+    Some(format!("{size}:{seconds}:{nanos}"))
 }
 
 /// The registered DAT sources, the DAT matching policy, and everything in the

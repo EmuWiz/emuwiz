@@ -135,6 +135,7 @@ mod auto_adopt;
 mod auto_card;
 mod custom;
 mod family_status_panel;
+mod file_looks;
 mod libretro_card;
 mod native_verification;
 mod no_intro_check;
@@ -3322,6 +3323,15 @@ fn authored_language_list(config: &DatPolicyConfig, scope: &Option<String>) -> V
     }
 }
 
+/// The list's entries by id: looking each one up in the list itself takes
+/// longer than drawing them when there are thousands.
+fn by_id(list: &DatSourceRegistry) -> std::collections::HashMap<&str, &DatSourceEntry> {
+    list.entries()
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect()
+}
+
 /// A preference list rendered as one line for the summary, or "Any" when the
 /// list is empty (an empty preference list means no preference - all regions
 /// or languages are treated as equal).
@@ -3812,6 +3822,8 @@ pub(crate) struct DatSourcesPageState {
     tosec_job: Option<tosec_job::RunningTosecJob>,
     /// Asks whether a pack's drive answers; only the import worker waits.
     storage: archivefs_core::source_availability::StorageWatch,
+    /// Size and time of the catalogue files, for the page to show.
+    file_looks: file_looks::FileLooks,
     /// The once-per-session look at Downloads for a freshly downloaded pack.
     pack_detect: Option<Receiver<pack_autodetect::FoundAtStart>>,
     pack_detect_started: bool,
@@ -4181,6 +4193,7 @@ impl DatSourcesPageState {
             mame_replacement_job: None,
             tosec_job: None,
             storage: archivefs_core::source_availability::StorageWatch::shared().clone(),
+            file_looks: Default::default(),
             pack_detect: None,
             pack_detect_started: false,
             pack_reconcile_seen: 0,
@@ -4373,7 +4386,8 @@ impl DatSourcesPageState {
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        self.draft.to_config() != self.saved.to_config()
+        // Equal lists, the usual case, need no copy of either.
+        self.draft != self.saved && self.draft.to_config() != self.saved.to_config()
     }
 
     /// Whether a background job is running.
@@ -7726,12 +7740,11 @@ impl DatSourcesPageState {
 
     /// The recognition summary for the catalogues as they are on this page.
     fn recognition_view(&self) -> RecognitionView {
-        use archivefs_core::dat::sources::recognition::{
-            last_undoable_apply, recognition_rows, safe_matches,
-        };
+        use archivefs_core::dat::sources::recognition::last_undoable_apply;
+        let recognition = self.file_looks.recognition(&self.storage, &self.draft);
         RecognitionView {
-            rows: recognition_rows(&self.draft),
-            safe: safe_matches(&self.draft),
+            rows: recognition.rows,
+            safe: recognition.safe,
             undo: last_undoable_apply(&self.saved),
             message: self.recognition_message.clone(),
             checks_finished: self.recognition_checks_finished,
@@ -8529,13 +8542,14 @@ impl DatSourcesPageState {
             .iter()
             .map(|row| (row.source_id.as_str(), row.catalogue_use()))
             .collect();
+        let saved = by_id(&self.saved);
         let rows: Vec<DatSourceRowView> = self
             .draft
             .sorted_all()
             .into_iter()
             .map(|entry| DatSourceRowView {
                 catalogue_use: uses.remove(entry.id.as_str()).unwrap_or_default(),
-                ..self.row_view(entry)
+                ..self.row_view(entry, saved.get(entry.id.as_str()).copied())
             })
             .collect();
 
@@ -9502,8 +9516,7 @@ impl DatSourcesPageState {
         options
     }
 
-    fn row_view(&self, entry: &DatSourceEntry) -> DatSourceRowView {
-        let saved = self.saved.get(&entry.id);
+    fn row_view(&self, entry: &DatSourceEntry, saved: Option<&DatSourceEntry>) -> DatSourceRowView {
         let changed = match saved {
             None => true,
             Some(saved) => saved != entry,
@@ -9532,7 +9545,7 @@ impl DatSourcesPageState {
             .flatten();
         let mame_replacement_available = mame_replacement_contract(entry).is_some();
         // Never waits: a drive that has not answered says nothing yet.
-        let look = self.storage.stat_shown(&entry.path, true).known();
+        let look = self.file_looks.look(&self.storage, &self.draft, entry);
         let is_no_file = match &look {
             Some(Bounded::Answered(facts)) => !facts.is_file(),
             Some(Bounded::Absent) => true,
@@ -9622,8 +9635,9 @@ impl DatSourcesPageState {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let (listed, drafted) = (by_id(&self.saved), by_id(&self.draft));
         for row in rows.iter().filter(|row| row.changed) {
-            match self.saved.get(&row.id) {
+            match listed.get(row.id.as_str()) {
                 None => out.push(format!(
                     "'{}' will be added to EmuWiz, using {}.",
                     row.display_name, row.path
@@ -9669,7 +9683,7 @@ impl DatSourcesPageState {
         }
         // Removals: named from the saved side, since they are gone from the draft.
         for saved in self.saved.sorted_all() {
-            if self.draft.get(&saved.id).is_none() {
+            if !drafted.contains_key(saved.id.as_str()) {
                 out.push(format!(
                     "'{}' will be removed from EmuWiz. The file at {} is not deleted.",
                     saved.display_name,
@@ -17595,6 +17609,13 @@ impl ArchiveFsApp {
             self.needs_attention.invalidate();
         }
         page.look_again(ui.ctx(), dat_changed);
+        if page
+            .file_looks
+            .poll(&page.storage, &page.draft, dat_changed)
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if page.no_intro_checking() || page.coverage_loading() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
