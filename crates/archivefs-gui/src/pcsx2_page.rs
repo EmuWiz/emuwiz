@@ -372,10 +372,8 @@ pub(crate) fn show_save_vault_landing(
         Pcsx2StatusState::Ready {
             outcome: Pcsx2StatusOutcome::NotDecided(answer),
             ..
-        } => {
-            if play_copy::show_unanswered(ui, "PCSX2", answer) {
-                action = Some(Pcsx2StatusAction::OpenEmulatorSetup);
-            }
+        } if play_copy::show_unanswered(ui, "PCSX2", answer) => {
+            action = Some(Pcsx2StatusAction::OpenEmulatorSetup);
         }
         _ => {}
     }
