@@ -9,15 +9,70 @@ use archivefs_core::launch::{
     StandaloneProfileInput,
 };
 
-/// The emulators whose finders honour a saved Flatpak or program choice,
-/// with their display names.
-const CHOOSABLE: [(&str, &str); 6] = [
-    ("pcsx2", "PCSX2"),
-    ("duckstation", "DuckStation"),
-    ("ppsspp", "PPSSPP"),
-    ("rpcs3", "RPCS3"),
-    ("melonds", "melonDS"),
-    ("cemu", "Cemu"),
+/// How an emulator's finders follow the saved choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    /// `prefer_chosen_installation`: a program or a Flatpak.
+    Installation,
+    /// `prefer_chosen`: a program only
+    /// (`emulator_install_choice::PROGRAM_CHOICE_EMULATORS`).
+    Program,
+}
+
+/// One emulator whose finders keep only the chosen copy, so a chosen copy
+/// that cannot be used leaves Play nothing to start for it.
+#[derive(Clone, Copy, Debug)]
+struct Choosable {
+    /// The launch adapter's id.
+    adapter_id: &'static str,
+    /// The id the choice is saved under (and the finder asks with).
+    choice_id: &'static str,
+    display_name: &'static str,
+    rule: Rule,
+}
+
+const fn choosable(
+    adapter_id: &'static str,
+    choice_id: &'static str,
+    display_name: &'static str,
+    rule: Rule,
+) -> Choosable {
+    Choosable {
+        adapter_id,
+        choice_id,
+        display_name,
+        rule,
+    }
+}
+
+/// Every emulator whose finders honour a saved choice: Play refuses for each
+/// of them, and this page explains each refusal the same way.
+const CHOOSABLE: [Choosable; 20] = [
+    choosable("pcsx2", "PCSX2", "PCSX2", Rule::Installation),
+    choosable(
+        "duckstation",
+        "DuckStation",
+        "DuckStation",
+        Rule::Installation,
+    ),
+    choosable("ppsspp", "PPSSPP", "PPSSPP", Rule::Installation),
+    choosable("rpcs3", "RPCS3", "RPCS3", Rule::Installation),
+    choosable("melonds", "melonDS", "melonDS", Rule::Installation),
+    choosable("cemu", "Cemu", "Cemu", Rule::Installation),
+    choosable("amiberry", "Amiberry", "Amiberry", Rule::Program),
+    choosable("desmume", "DeSmuME", "DeSmuME", Rule::Program),
+    choosable("fsuae", "FS-UAE", "FS-UAE", Rule::Program),
+    choosable("flycast", "Flycast", "Flycast", Rule::Program),
+    choosable("hatari", "Hatari", "Hatari", Rule::Program),
+    choosable("mesen", "Mesen", "Mesen", Rule::Program),
+    choosable("mgba", "mGBA", "mGBA", Rule::Program),
+    choosable("openmsx", "openMSX", "openMSX", Rule::Program),
+    choosable("rmg", "RMG", "RMG", Rule::Program),
+    choosable("sameboy", "SameBoy", "SameBoy", Rule::Program),
+    choosable("snes9x", "Snes9x", "Snes9x", Rule::Program),
+    choosable("stella", "Stella", "Stella", Rule::Program),
+    choosable("vice", "VICE", "VICE", Rule::Program),
+    choosable("vita3k", "Vita3K", "Vita3K", Rule::Program),
 ];
 
 /// One emulator whose chosen copy explains why Play has nothing to start.
@@ -27,18 +82,42 @@ pub(crate) struct Unusable {
     pub(crate) sentence: String,
 }
 
-/// The sentence shown wherever Play's refusal is shown.
+/// The chosen copy of `choice_id`, as the player would recognise it: the
+/// program's path, or the Flatpak's id. Reads the saved choices, so it is
+/// never called from a test.
 #[must_use]
-pub(crate) fn sentence(display_name: &str, problem: &ChosenCopyProblem) -> String {
+pub(crate) fn chosen_copy_named(choice_id: &str) -> Option<String> {
+    use archivefs_core::emulator_install_choice::Choice;
+    Some(
+        match archivefs_core::emulator_install_choice::get(choice_id)? {
+            Choice::Path { path } => path.display().to_string(),
+            Choice::Flatpak { app_id } => format!("the Flatpak {app_id}"),
+        },
+    )
+}
+
+/// The sentence shown wherever Play's refusal is shown. `chosen` names the
+/// chosen copy (its path, or its Flatpak) when it is known.
+#[must_use]
+pub(crate) fn sentence(
+    display_name: &str,
+    problem: &ChosenCopyProblem,
+    chosen: Option<&str>,
+) -> String {
     match problem {
-        ChosenCopyProblem::Gone => format!(
-            "The copy of {display_name} you chose can't be found. Open Emulator Setup to choose again."
-        ),
+        ChosenCopyProblem::Gone => match chosen {
+            Some(chosen) => format!(
+                "The copy of {display_name} you chose can't be found: EmuWiz looked for {chosen} and it isn't there. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy."
+            ),
+            None => format!(
+                "The copy of {display_name} you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy."
+            ),
+        },
         ChosenCopyProblem::NotReady => format!(
             "The copy of {display_name} you chose isn't ready to play yet (a copy that has never been opened has no settings folder). Open it once on its own, or open Emulator Setup to choose another copy."
         ),
         ChosenCopyProblem::PlaceUnavailable { folder } => format!(
-            "The copy of {display_name} you chose is in {}, which isn't available. Connect that drive, or open Emulator Setup to choose another copy.",
+            "The copy of {display_name} you chose is in {}, which isn't available. Connect that drive and press Look again, or press Choose another to pick another copy.",
             folder.display()
         ),
         ChosenCopyProblem::ChoicesUnreadable { kept_copy } => {
@@ -73,23 +152,41 @@ pub(crate) fn is_not_ready(detail: &str) -> bool {
 /// The emulators, among those offered in `profiles`, for which Play has no
 /// usable settings folder because of the chosen copy. Worked out from this
 /// search's own answer, never from an earlier one. `problem` is
-/// `emulator_install_choice::chosen_copy_problem`.
+/// `emulator_install_choice::chosen_copy_problem` and `chosen` is
+/// [`chosen_copy_named`]; both take the id the choice is saved under.
 #[must_use]
 pub(crate) fn unusable(
     profiles: &[StandaloneProfileInput],
     problem: impl Fn(&str) -> Option<ChosenCopyProblem>,
+    chosen: impl Fn(&str) -> Option<String>,
 ) -> Vec<Unusable> {
     CHOOSABLE
         .iter()
-        .filter(|(adapter_id, _)| {
+        .filter(|entry| {
             !profiles
                 .iter()
-                .any(|profile| profile.adapter_id == *adapter_id && profile.eligible)
+                .any(|profile| profile.adapter_id == entry.adapter_id && profile.eligible)
         })
-        .filter_map(|(adapter_id, display_name)| {
-            problem(adapter_id).map(|problem| Unusable {
-                adapter_id,
-                sentence: sentence(display_name, &problem),
+        .filter_map(|entry| {
+            let problem = problem(entry.choice_id)?;
+            // A program that is there but not offered is only "not ready"
+            // when this search looked for that emulator at all; some are
+            // looked for only for certain games (WHDLoad, for example).
+            if entry.rule == Rule::Program
+                && problem == ChosenCopyProblem::NotReady
+                && !profiles
+                    .iter()
+                    .any(|profile| profile.adapter_id == entry.adapter_id)
+            {
+                return None;
+            }
+            Some(Unusable {
+                adapter_id: entry.adapter_id,
+                sentence: sentence(
+                    entry.display_name,
+                    &problem,
+                    chosen(entry.choice_id).as_deref(),
+                ),
             })
         })
         .collect()
@@ -163,7 +260,7 @@ mod tests {
     fn only_an_emulator_with_nothing_usable_is_explained_and_an_entry_added_once() {
         let mut profiles = vec![input("ppsspp", false), input("rpcs3", true)];
         let gone = |_: &str| Some(ChosenCopyProblem::Gone);
-        let found = unusable(&profiles, gone);
+        let found = unusable(&profiles, gone, |_| None);
         // RPCS3 has a usable folder, so its choice explains nothing.
         assert!(found.iter().all(|entry| entry.adapter_id != "rpcs3"));
         add_missing_entries(&mut profiles, &found);
@@ -176,27 +273,32 @@ mod tests {
                 .iter()
                 .any(|p| p.adapter_id == "pcsx2" && !p.eligible)
         );
-        assert!(unusable(&profiles, |_| None).is_empty());
+        assert!(unusable(&profiles, |_| None, |_| None).is_empty());
     }
 
     #[test]
     fn an_unplugged_drive_is_not_called_gone() {
-        let gone = sentence("PCSX2", &ChosenCopyProblem::Gone);
+        let gone = sentence(
+            "PCSX2",
+            &ChosenCopyProblem::Gone,
+            Some("/opt/pcsx2/pcsx2-qt"),
+        );
         assert_eq!(
             gone,
-            "The copy of PCSX2 you chose can't be found. Open Emulator Setup to choose again."
+            "The copy of PCSX2 you chose can't be found: EmuWiz looked for /opt/pcsx2/pcsx2-qt and it isn't there. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy."
         );
         let away = sentence(
             "PCSX2",
             &ChosenCopyProblem::PlaceUnavailable {
                 folder: "/media/usb/emulators".into(),
             },
+            None,
         );
         assert!(away.contains("/media/usb/emulators, which isn't available"));
         assert!(!away.contains("can't be found"));
         assert!(is_refusal(&gone) && is_refusal(&away));
         assert!(is_place_unavailable(&away) && !is_place_unavailable(&gone));
-        let unopened = sentence("PCSX2", &ChosenCopyProblem::NotReady);
+        let unopened = sentence("PCSX2", &ChosenCopyProblem::NotReady, None);
         assert!(is_refusal(&unopened) && is_not_ready(&unopened));
         assert!(!is_not_ready(&gone) && !unopened.contains("can't be found"));
     }
@@ -263,7 +365,7 @@ mod tests {
         };
         let found = [Unusable {
             adapter_id: "pcsx2",
-            sentence: sentence("PCSX2", &ChosenCopyProblem::Gone),
+            sentence: sentence("PCSX2", &ChosenCopyProblem::Gone, None),
         }];
         explain(&mut plan, &found);
         let core = &plan.candidates[1];
@@ -274,5 +376,53 @@ mod tests {
                 .any(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable)
         );
         assert_eq!(plan.candidates[0].blockers[0].detail, found[0].sentence);
+    }
+    /// Every emulator whose finder keeps only the chosen program (the core
+    /// list) is explained here too, under the id its choice is saved with.
+    #[test]
+    fn every_program_choice_emulator_is_explained() {
+        let mut ours: Vec<&str> = CHOOSABLE
+            .iter()
+            .filter(|entry| entry.rule == Rule::Program)
+            .map(|entry| entry.choice_id)
+            .collect();
+        let mut core = archivefs_core::emulator_install_choice::PROGRAM_CHOICE_EMULATORS.to_vec();
+        core.sort_unstable();
+        ours.sort_unstable();
+        assert_eq!(ours, core);
+        // A gone choice of each, with nothing of it offered, is explained
+        // and names the copy that was looked for.
+        let found = unusable(
+            &[],
+            |_| Some(ChosenCopyProblem::Gone),
+            |id| Some(format!("/gone/{id}")),
+        );
+        for entry in CHOOSABLE {
+            let explained = found
+                .iter()
+                .find(|unusable| unusable.adapter_id == entry.adapter_id)
+                .unwrap_or_else(|| panic!("{} is not explained", entry.display_name));
+            assert!(
+                explained
+                    .sentence
+                    .contains(&format!("looked for /gone/{}", entry.choice_id)),
+                "{}",
+                explained.sentence
+            );
+            assert!(is_refusal(&explained.sentence));
+        }
+    }
+
+    /// A program that is there is "not ready" only where this search looked
+    /// for that emulator; elsewhere (a WHDLoad-only route, say) it says
+    /// nothing, so a working choice never holds another route.
+    #[test]
+    fn a_program_choice_is_not_called_unready_where_it_was_not_looked_for() {
+        let unready = |_: &str| Some(ChosenCopyProblem::NotReady);
+        let found = unusable(&[], unready, |_| None);
+        assert!(found.iter().all(|entry| entry.adapter_id != "fsuae"));
+        assert!(found.iter().any(|entry| entry.adapter_id == "pcsx2"));
+        let found = unusable(&[input("fsuae", false)], unready, |_| None);
+        assert!(found.iter().any(|entry| entry.adapter_id == "fsuae"));
     }
 }

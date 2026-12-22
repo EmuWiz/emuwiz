@@ -255,31 +255,52 @@ pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
     chosen_program(emulator_id).into_iter().collect()
 }
 
-/// Keeps only the installation the player chose, when it is among `items`.
-/// When no choice is saved, or the chosen program is no longer among the
-/// usable ones (it was uninstalled or moved), every item is returned and the
-/// adapter's own selection rules apply, exactly as before; the player's
-/// choice is never silently replaced by a guess while it still exists.
+/// The emulators whose program finders keep only the chosen program through
+/// [`prefer_chosen`], by the id each finder passes. Their finders, Play's
+/// refusal and Emulator Setup's explanation all follow this one list; a
+/// test checks that each finder named here really asks with its id.
+pub const PROGRAM_CHOICE_EMULATORS: [&str; 14] = [
+    "Amiberry", "DeSmuME", "FS-UAE", "Flycast", "Hatari", "Mesen", "mGBA", "openMSX", "RMG",
+    "SameBoy", "Snes9x", "Stella", "VICE", "Vita3K",
+];
+
+/// Keeps only the program the player chose for this emulator. With no
+/// choice saved every item is returned and the adapter's own selection rules
+/// apply. A saved choice that is not among `items` (the program was removed,
+/// moved, or is on a drive that is not connected), or choices that cannot be
+/// read, return nothing: Play refuses and names the chosen copy instead of
+/// silently starting a different one, which may keep other saves and
+/// settings. The same rule as [`prefer_chosen_installation`].
 ///
-/// Only for finders that never report a Flatpak; a finder that does uses
-/// [`prefer_chosen_installation`], or a saved Flatpak choice is ignored.
+/// For finders that never report a Flatpak; a saved Flatpak choice matches
+/// none of their items, so it too starts nothing here.
 #[must_use]
 pub fn prefer_chosen<T>(emulator_id: &str, items: Vec<T>, path_of: impl Fn(&T) -> &Path) -> Vec<T> {
+    keep_chosen(emulator_id, items, |chosen, item| {
+        chosen.is(Found::Program(path_of(item)))
+    })
+}
+
+/// The one rule behind [`prefer_chosen`] and [`prefer_chosen_installation`].
+fn keep_chosen<T>(
+    emulator_id: &str,
+    items: Vec<T>,
+    is_chosen: impl Fn(&Choice, &T) -> bool,
+) -> Vec<T> {
     if ignoring_choices() {
         return items;
     }
-    let Some(chosen) = chosen_program(emulator_id) else {
+    // Choices that cannot be read are never "nothing chosen": the player may
+    // have chosen any of these, so none is started by a guess.
+    if choices_unreadable().is_some() {
+        return Vec::new();
+    }
+    let Some(chosen) = get(emulator_id) else {
         return items;
     };
-    if !items
-        .iter()
-        .any(|item| same_program(&chosen, path_of(item)))
-    {
-        return items;
-    }
     items
         .into_iter()
-        .filter(|item| same_program(&chosen, path_of(item)))
+        .filter(|item| is_chosen(&chosen, item))
         .collect()
 }
 
@@ -318,21 +339,7 @@ pub fn prefer_chosen_installation<T>(
     items: Vec<T>,
     found: impl Fn(&T) -> Found<'_>,
 ) -> Vec<T> {
-    if ignoring_choices() {
-        return items;
-    }
-    // Choices that cannot be read are never "nothing chosen": the player may
-    // have chosen any of these, so none is started by a guess.
-    if choices_unreadable().is_some() {
-        return Vec::new();
-    }
-    let Some(chosen) = get(emulator_id) else {
-        return items;
-    };
-    items
-        .into_iter()
-        .filter(|item| chosen.is(found(item)))
-        .collect()
+    keep_chosen(emulator_id, items, |chosen, item| chosen.is(found(item)))
 }
 
 thread_local! {
@@ -669,6 +676,90 @@ mod tests {
         );
         // Readable and nothing chosen: every copy, as before.
         assert_eq!(readable.len(), 2);
+    }
+
+    /// One rule for every program finder: a chosen copy that has gone is
+    /// never replaced by another. With a choice that matches, only that copy;
+    /// with a gone choice or unreadable choices, nothing; with no choice,
+    /// every copy; and Emulator Setup still lists every copy.
+    #[test]
+    fn every_program_finder_keeps_only_the_chosen_copy_and_never_replaces_a_gone_one() {
+        let _guard = test_guard();
+        let items = || {
+            vec![
+                PathBuf::from("/nonexistent-emuwiz-choice/a/emu"),
+                PathBuf::from("/nonexistent-emuwiz-choice/b/emu"),
+            ]
+        };
+        let choose = |id: &str, path: &str| {
+            set_in_memory_for_test(id, Some(Choice::Path { path: path.into() }));
+        };
+        for id in PROGRAM_CHOICE_EMULATORS {
+            set_in_memory_for_test(id, None);
+            let unchosen = prefer_chosen(id, items(), PathBuf::as_path);
+            choose(id, "/nonexistent-emuwiz-choice/b/emu");
+            let chosen = prefer_chosen(id, items(), PathBuf::as_path);
+            choose(id, "/nonexistent-emuwiz-choice/gone/emu");
+            let gone = prefer_chosen(id, items(), PathBuf::as_path);
+            let listed = without_choice(|| prefer_chosen(id, items(), PathBuf::as_path));
+            set_in_memory_for_test(id, None);
+            set_unreadable_for_test(Some(PathBuf::from("/cfg/choices.json.unreadable-1")));
+            let unreadable = prefer_chosen(id, items(), PathBuf::as_path);
+            set_unreadable_for_test(None);
+            assert_eq!(unchosen, items(), "{id}: no choice keeps every copy");
+            assert_eq!(
+                chosen,
+                [PathBuf::from("/nonexistent-emuwiz-choice/b/emu")],
+                "{id}: only the chosen copy"
+            );
+            assert!(
+                gone.is_empty(),
+                "{id}: a gone choice was replaced: {gone:?}"
+            );
+            assert_eq!(listed, items(), "{id}: Emulator Setup lists every copy");
+            assert!(
+                unreadable.is_empty(),
+                "{id}: unreadable choices: {unreadable:?}"
+            );
+        }
+    }
+
+    /// Each emulator in [`PROGRAM_CHOICE_EMULATORS`] has a finder that asks
+    /// [`prefer_chosen`] with exactly that id, so the list above is the one
+    /// Play follows.
+    #[test]
+    fn each_listed_program_finder_asks_with_its_own_id() {
+        let finders: [(&str, &str); 14] = [
+            (
+                "Amiberry",
+                include_str!("patch_manager/amiga_whdload_local.rs"),
+            ),
+            ("DeSmuME", include_str!("launch/desmume_profile.rs")),
+            (
+                "FS-UAE",
+                include_str!("patch_manager/amiga_whdload_local.rs"),
+            ),
+            ("Flycast", include_str!("patch_manager/flycast_local.rs")),
+            ("Hatari", include_str!("patch_manager/hatari_local.rs")),
+            ("Mesen", include_str!("patch_manager/mesen_local.rs")),
+            ("mGBA", include_str!("patch_manager/mgba_local.rs")),
+            ("openMSX", include_str!("patch_manager/openmsx_local.rs")),
+            ("RMG", include_str!("patch_manager/rmg_local.rs")),
+            ("SameBoy", include_str!("patch_manager/sameboy_local.rs")),
+            ("Snes9x", include_str!("patch_manager/snes9x_local.rs")),
+            ("Stella", include_str!("patch_manager/stella_local.rs")),
+            ("VICE", include_str!("patch_manager/vice_local.rs")),
+            ("Vita3K", include_str!("patch_manager/vita3k_local.rs")),
+        ];
+        let ids: Vec<&str> = finders.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, PROGRAM_CHOICE_EMULATORS);
+        for (id, source) in finders {
+            let compact: String = source.split_whitespace().collect();
+            assert!(
+                compact.contains(&format!("emulator_install_choice::prefer_chosen(\"{id}\",")),
+                "{id}'s finder does not keep only the chosen program"
+            );
+        }
     }
 
     fn native(path: &str) -> ExactBinding {

@@ -1101,6 +1101,7 @@ fn a_chosen_copy_that_has_gone_says_so_and_offers_emulator_setup() {
         sentence: crate::emulator_setup::chosen_copy::sentence(
             "DuckStation",
             &archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone,
+            None,
         ),
     }];
     crate::emulator_setup::chosen_copy::explain_candidates(&mut candidates, &found);
@@ -1113,8 +1114,91 @@ fn a_chosen_copy_that_has_gone_says_so_and_offers_emulator_setup() {
     assert_eq!(
         finding.missing.as_deref(),
         Some(
-            "The copy of DuckStation you chose can't be found. Open Emulator Setup to choose again"
+            "The copy of DuckStation you chose can't be found. If it's on a drive that isn't connected, connect it and press Look again. Or press Choose another to pick another copy"
         )
     );
     assert_eq!(finding.fix, Some(ReadinessAction::SetUpEmulator));
+}
+
+/// An emulator that was not explained before (#1201 covered six): a gone
+/// mGBA choice names the copy EmuWiz looked for and offers both ways out.
+#[test]
+fn a_gone_mgba_choice_names_the_copy_and_offers_choose_another_and_look_again() {
+    let mut candidate = blocked(
+        &[LaunchBlockerKind::ProfileIneligible],
+        Some("/games/game.gba"),
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::Standalone {
+        adapter_id: "mgba",
+        profile_id: "mgba:chosen-copy-unusable".into(),
+        profile_path: None,
+    };
+    let mut candidates = vec![candidate];
+    // No mGBA folder offered, a gone choice: what readiness_input works out.
+    let found = crate::emulator_setup::chosen_copy::unusable(
+        &[],
+        |id| {
+            (id == "mGBA")
+                .then_some(archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone)
+        },
+        |id| (id == "mGBA").then(|| "/media/usb/emulators/mgba".to_owned()),
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    crate::emulator_setup::chosen_copy::explain_candidates(&mut candidates, &found);
+    let findings = super::diagnosis::findings_for(&candidates[0]);
+    let finding = findings
+        .iter()
+        .find(|finding| finding.cause == Cause::EmulatorSetupIncomplete)
+        .expect("the refusal is explained");
+    assert_eq!(finding.title, "The emulator copy you chose can't be found");
+    let named = finding.missing.as_deref().unwrap_or_default();
+    assert!(
+        named.starts_with("The copy of mGBA you chose can't be found")
+            && named.contains("EmuWiz looked for /media/usb/emulators/mgba and it isn't there"),
+        "{named}"
+    );
+    assert_eq!(
+        finding.fixes(),
+        vec![
+            (ReadinessAction::SetUpEmulator, "Choose another"),
+            (ReadinessAction::RecheckReadiness, "Look again"),
+        ]
+    );
+    // An unplugged drive offers both too; a copy that isn't ready only
+    // offers another choice.
+    for (problem, both) in [
+        (
+            archivefs_core::emulator_install_choice::ChosenCopyProblem::PlaceUnavailable {
+                folder: "/media/usb".into(),
+            },
+            true,
+        ),
+        (
+            archivefs_core::emulator_install_choice::ChosenCopyProblem::NotReady,
+            false,
+        ),
+    ] {
+        let mut candidates = vec![blocked(
+            &[LaunchBlockerKind::ProfileIneligible],
+            Some("/games/game.cue"),
+            FirmwareReadiness::NotRequired,
+        )];
+        let found = [crate::emulator_setup::chosen_copy::Unusable {
+            adapter_id: "duckstation",
+            sentence: crate::emulator_setup::chosen_copy::sentence("DuckStation", &problem, None),
+        }];
+        crate::emulator_setup::chosen_copy::explain_candidates(&mut candidates, &found);
+        let findings = super::diagnosis::findings_for(&candidates[0]);
+        let finding = findings
+            .iter()
+            .find(|finding| finding.cause == Cause::EmulatorSetupIncomplete)
+            .expect("the refusal is explained");
+        assert_eq!(
+            finding.fixes().len(),
+            if both { 2 } else { 1 },
+            "{problem:?}"
+        );
+        assert_eq!(finding.fixes()[0].1, "Choose another");
+    }
 }

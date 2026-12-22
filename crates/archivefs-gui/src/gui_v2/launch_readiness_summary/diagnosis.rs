@@ -418,6 +418,35 @@ const CHOSEN_COPY_AWAY: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+impl Finding {
+    /// Whether this is Play's refusal of a chosen emulator copy it cannot
+    /// use (gone, on a drive that isn't available, or not ready).
+    fn is_chosen_copy_refusal(&self) -> bool {
+        [CHOSEN_COPY_GONE, CHOSEN_COPY_AWAY, CHOSEN_COPY_NOT_READY]
+            .iter()
+            .any(|wording| wording.cause == self.cause && wording.title == self.title)
+    }
+
+    /// The fixes offered for this finding, in order, with their button
+    /// labels. A chosen copy that can't be found, or whose drive isn't
+    /// available, offers "Choose another" (Emulator Setup) and "Look again"
+    /// (check again: the drive may only need connecting).
+    #[must_use]
+    pub(crate) fn fixes(&self) -> Vec<(ReadinessAction, &'static str)> {
+        let Some(fix) = self.fix else {
+            return Vec::new();
+        };
+        if !self.is_chosen_copy_refusal() {
+            return vec![(fix, super::action_label(fix))];
+        }
+        let mut fixes = vec![(fix, "Choose another")];
+        if self.title != CHOSEN_COPY_NOT_READY.title {
+            fixes.push((ReadinessAction::RecheckReadiness, "Look again"));
+        }
+        fixes
+    }
+}
+
 const AMIBERRY_REFUSES_FILE: Wording = Wording {
     cause: Cause::FormatUnsupported,
     title: "Amiberry will not start this game file as it is",

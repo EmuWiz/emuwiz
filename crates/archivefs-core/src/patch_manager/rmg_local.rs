@@ -136,9 +136,13 @@ fn candidate_executables(roots: &RmgProfileDiscoveryRoots) -> Vec<RmgExecutable>
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| &entry.0);
-    paths
+    paths.retain(|(p, _)| executable(p));
+    // The program the player chose in Emulator Setup is the only one offered;
+    // a chosen program that has gone offers none (another copy on `PATH`
+    // never stands in for it). See
+    // [`crate::emulator_install_choice::prefer_chosen`].
+    crate::emulator_install_choice::prefer_chosen("RMG", paths, |entry| entry.0.as_path())
         .into_iter()
-        .filter(|(p, _)| executable(p))
         .map(|(path, installation_type)| RmgExecutable {
             version: roots
                 .known_version_outputs

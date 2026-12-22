@@ -2110,12 +2110,17 @@ fn show_findings(
             ui.label(missing);
         }
         ui.label(finding.why);
-        if index > 0
-            && let Some(fix) = finding.fix
-            && ui.button(action_label(fix)).clicked()
-        {
-            action = Some(fix);
-        }
+        // The first finding's own fix is already the card's primary action;
+        // any further way out it offers ("Look again") is shown here.
+        let fixes = finding.fixes();
+        let skip = usize::from(index == 0);
+        ui.horizontal_wrapped(|ui| {
+            for (fix, label) in fixes.iter().skip(skip) {
+                if ui.button(*label).clicked() {
+                    action = Some(*fix);
+                }
+            }
+        });
     }
     if !brief {
         ui.label(NOT_CHANGED);

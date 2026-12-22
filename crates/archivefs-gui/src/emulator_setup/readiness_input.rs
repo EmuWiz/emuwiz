@@ -2158,6 +2158,7 @@ impl ReadinessSources<'_> {
         let chosen_unusable = crate::emulator_setup::chosen_copy::unusable(
             &standalone_profiles,
             archivefs_core::emulator_install_choice::chosen_copy_problem,
+            crate::emulator_setup::chosen_copy::chosen_copy_named,
         );
         crate::emulator_setup::chosen_copy::add_missing_entries(
             &mut standalone_profiles,
