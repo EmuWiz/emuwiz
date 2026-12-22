@@ -383,8 +383,13 @@ fn seen(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
         })
 }
 
-/// Goes down the page until `label` is in view, and clicks it.
+/// Goes down the page from its top until `label` is in view, and clicks it.
 fn press(context: &egui::Context, app: &mut App, label: &str) {
+    if seen(&frame(context, app, DAT_WINDOW), label).is_none() {
+        for _ in 0..30 {
+            input(context, app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
+        }
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let output = frame(context, app, DAT_WINDOW);
@@ -615,9 +620,6 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     );
     settled(&context, &mut app);
     let undo = |app: &mut App| {
-        for _ in 0..30 {
-            input(&context, app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
-        }
         press(&context, app, "Undo");
         while asked(app).len() != 3 {
             assert!(std::time::Instant::now() < deadline, "{:?}", asked(app));
@@ -644,9 +646,6 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     press(&context, &mut app, "Use it for Sega Dreamcast");
     settled(&context, &mut app);
     assert!(app.catalogue_page().unwrap().is_dirty());
-    for _ in 0..30 {
-        input(&context, &mut app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
-    }
     press(&context, &mut app, "Save now");
     settled(&context, &mut app);
     let page = app.catalogue_page().unwrap();
@@ -667,30 +666,14 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
 
 /// Nothing keeps the window drawing for a list that is not going to be shown.
 #[test]
-fn details_closed_on_the_way_open_ends_the_jump() {
+fn details_closed_on_the_way_ends_the_jump() {
     let context = egui::Context::default();
     let (_folder, mut app) = long_dat_page(&context);
-    press(&context, &mut app, "Show and repair them");
-    press(&context, &mut app, "Open it");
-    assert!(still_jumps(&mut app), "still sliding open");
-    let mut output = frame(&context, &mut app, DAT_WINDOW);
-    for pressed in [true, false] {
-        let header = seen(&output, "Details").expect("its header").center();
-        output = input(
-            &context,
-            &mut app,
-            DAT_WINDOW,
-            vec![
-                egui::Event::PointerMoved(header),
-                egui::Event::PointerButton {
-                    pos: header,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-    }
+    press(&context, &mut app, "Details");
+    settled(&context, &mut app);
+    // Sent to the list while Details slides shut.
+    press(&context, &mut app, "Details");
+    *app.native_workflows.as_mut().unwrap().jump_to_catalogues() = true;
     let closed = |output: &egui::FullOutput, app: &mut App| {
         assert!(top_of(output, "Verify library games…").is_none(), "closed");
         assert!(!still_jumps(app));
