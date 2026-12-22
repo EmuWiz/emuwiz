@@ -135,7 +135,7 @@ fn nothing_startable_and_nothing_chosen_is_not_found() {
 #[test]
 fn a_write_is_refused_when_the_copy_play_uses_changed_since_the_plan() {
     let planned = Path::new("/home/a/.config/emu");
-    let folder = |profile: &PathBuf| profile.as_path();
+    let folder = PathBuf::as_path;
     let same = PlayCopy::Exact(PathBuf::from("/home/a/.config/emu"));
     assert_eq!(still_the_copy("PCSX2", planned, &same, folder), Ok(()));
     let refused = Err(

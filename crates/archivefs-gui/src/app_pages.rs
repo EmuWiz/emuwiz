@@ -850,6 +850,9 @@ pub(crate) fn show_pages(
                     .as_ref()
                     .filter(|workflow| workflow.adapter == CheatEmulatorAdapter::Xenia)
                     .map(|workflow| local_xenia_install_context(workflow, &app.emulator_readiness.xenia_profiles));
+                // Set inside the page (which borrows the library view) and
+                // acted on after it.
+                let mut open_emulator_setup = false;
                 let (action, catalogue_action, dolphin_catalogue_action, bsfree_action, cheatbase_action) = ui_layout::page(
                     ui,
                     ui_layout::ContentWidth::Wide,
@@ -905,7 +908,7 @@ pub(crate) fn show_pages(
                                 crate::ready_game_identity(workflow),
                             )
                         {
-                            app.navigate_to_main_view(MainView::EmulatorSetup);
+                            open_emulator_setup = true;
                         }
                         // Keep these renderers running each frame: they also
                         // poll existing jobs and invalidate stale selections.
@@ -987,6 +990,9 @@ pub(crate) fn show_pages(
                         )
                     })
                     .unwrap_or_default();
+                if open_emulator_setup {
+                    app.navigate_to_main_view(MainView::EmulatorSetup);
+                }
                 if let Some(catalogue_action) = catalogue_action {
                     app.handle_catalogue_manager_action(context, catalogue_action);
                 }
