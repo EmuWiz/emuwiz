@@ -118,6 +118,7 @@ fn a_saved_program_is_the_installation_and_settings_play_uses() {
     assert_eq!(facts.settings_folder, machine.native_settings);
     assert_eq!(facts.profile_id, id);
     assert!(facts.notes.is_empty(), "{:?}", facts.notes);
+    assert!(!facts.confirm_before_start);
 }
 
 #[test]
@@ -168,24 +169,40 @@ fn a_saved_flatpak_beside_a_native_copy_is_the_flatpak_and_its_own_settings() {
 fn a_saved_copy_that_has_gone_answers_with_the_copy_play_starts_and_says_so() {
     let _guard = test_guard();
     let machine = machine(false);
+    let gone_program = PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt");
+    let native = profile_id(&machine, Pcsx2InstallationType::Native);
     set_in_memory_for_test(
         "PCSX2",
         Some(Choice::Path {
-            path: PathBuf::from("/nonexistent/emuwiz-test/pcsx2-qt"),
+            path: gone_program.clone(),
         }),
     );
-    let answer = pcsx2(
-        &profile_id(&machine, Pcsx2InstallationType::Native),
-        &machine.roots,
-    );
+    crate::installation_keep::set_for_test(Some(Ok(Default::default())));
+    let fallback = pcsx2(&native, &machine.roots);
+    crate::installation_keep::set_for_test(Some(Ok(["pcsx2".to_string()].into())));
+    let kept = pcsx2(&native, &machine.roots);
+    crate::installation_keep::set_for_test(Some(Err(crate::installation_keep::UnreadableKeep {
+        file: "/x/installation_keep.json".into(),
+    })));
+    let unreadable = pcsx2(&native, &machine.roots);
+    crate::installation_keep::set_for_test(None);
     set_in_memory_for_test("PCSX2", None);
-    let facts = exact(answer);
+
+    // Not kept: Play may use the other copy, but asks first.
+    let facts = exact(fallback);
     assert_eq!(facts.program, machine.native);
+    assert!(facts.confirm_before_start);
     assert_eq!(
         facts.notes,
         vec![PlayNote::SavedChoiceMissing {
-            saved: "/nonexistent/emuwiz-test/pcsx2-qt".into()
+            saved: gone_program.display().to_string()
         }]
+    );
+    // Kept, or the keep list unreadable: never another copy by itself.
+    assert!(matches!(kept, PlayInstallation::Gone { .. }), "{kept:?}");
+    assert!(
+        matches!(unreadable, PlayInstallation::Gone { .. }),
+        "{unreadable:?}"
     );
 }
 

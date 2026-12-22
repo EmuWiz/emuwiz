@@ -111,6 +111,9 @@ pub struct PlayInstallationFacts {
     /// RetroArch core stem.
     pub core: Option<String>,
     pub notes: Vec<PlayNote>,
+    /// Play must ask the player before starting this copy: the copy they
+    /// chose has gone, and this one may keep different saves.
+    pub confirm_before_start: bool,
 }
 
 /// The installation Play starts for `candidate`, discovered from this
@@ -212,6 +215,29 @@ fn display_name(
     }
 }
 
+/// Applies the "chosen copy has gone" rules to an answer: Play asks before
+/// starting another copy, and never offers one at all for a kept choice (or
+/// when the keep list cannot be read) - the player chooses again instead.
+fn finish(mut facts: PlayInstallationFacts) -> PlayInstallation {
+    let Some(saved) = facts.notes.iter().find_map(|note| match note {
+        PlayNote::SavedChoiceMissing { saved } => Some(saved.clone()),
+    }) else {
+        return PlayInstallation::Exact(facts);
+    };
+    let kept = crate::installation_keep::is_kept(&facts.emulator).unwrap_or(true);
+    if kept {
+        return PlayInstallation::Gone {
+            emulator: facts.emulator.clone(),
+            what: format!(
+                "the {} you chose to keep ({saved}) is missing. {} is available: choose it in Emulator Setup to use it",
+                facts.emulator, facts.display_name
+            ),
+        };
+    }
+    facts.confirm_before_start = true;
+    PlayInstallation::Exact(facts)
+}
+
 fn kind_of(
     launch: &LaunchInstallation,
     portable: bool,
@@ -264,7 +290,7 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
     };
     let portable = profile.installation_type == Pcsx2InstallationType::Portable;
     let kind = kind_of(&binding.installation, portable, scope);
-    PlayInstallation::Exact(PlayInstallationFacts {
+    finish(PlayInstallationFacts {
         emulator: EMULATOR.into(),
         profile_id: profile.profile_id.clone(),
         display_name: display_name(
@@ -283,6 +309,7 @@ pub(crate) fn pcsx2(profile_id: &str, roots: &Pcsx2ProfileDiscoveryRoots) -> Pla
         overrides: Vec::new(),
         save_folders: Vec::new(),
         core: None,
+        confirm_before_start: false,
     })
 }
 
@@ -353,7 +380,7 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
             })
         })
         .collect();
-    PlayInstallation::Exact(PlayInstallationFacts {
+    finish(PlayInstallationFacts {
         emulator: EMULATOR.into(),
         profile_id: profile.profile_id.clone(),
         display_name: display_name(
@@ -372,6 +399,7 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
         overrides: Vec::new(),
         save_folders,
         core: None,
+        confirm_before_start: false,
     })
 }
 
