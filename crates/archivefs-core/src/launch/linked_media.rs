@@ -476,7 +476,11 @@ fn lock_layout_within(
             return Ok(file);
         }
         if std::time::Instant::now() >= deadline {
-            return Err("this game is already starting or running through EmuWiz".into());
+            return Err(
+                "this game is already starting or running through EmuWiz, or EmuWiz is \
+                        still tidying up after it: try again in a moment"
+                    .into(),
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -923,6 +927,11 @@ const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// [`layouts_in_use_in`] on its own thread, given up on after `limit`: not
 /// finished in time counts as in use, like anything else that cannot be told.
+///
+/// A scan that was given up on keeps its thread until the stuck entry lets go.
+/// While one is still out for a process folder no other is started for it
+/// (each would only add a thread that waits on the same entry): the answer is
+/// "in use" at once.
 fn layouts_in_use_within(
     proc_root: PathBuf,
     probes: Vec<LayoutProbe>,
@@ -930,19 +939,43 @@ fn layouts_in_use_within(
     euid: u32,
     limit: std::time::Duration,
 ) -> Vec<bool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Scans given up on, by process folder, with whether each has ended.
+    static GIVEN_UP: std::sync::Mutex<Vec<(PathBuf, std::sync::Arc<AtomicBool>)>> =
+        std::sync::Mutex::new(Vec::new());
     let count = probes.len();
+    {
+        let mut given_up = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+        given_up.retain(|(_, ended)| !ended.load(Ordering::Acquire));
+        if given_up.iter().any(|(root, _)| *root == proc_root) {
+            return vec![true; count];
+        }
+    }
+    let ended = std::sync::Arc::new(AtomicBool::new(false));
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("linked-layout-scan".into())
-        .spawn(move || {
-            let _ = sender.send(layouts_in_use_in(&proc_root, &probes, own_pid, euid));
+        .spawn({
+            let ended = std::sync::Arc::clone(&ended);
+            let root = proc_root.clone();
+            move || {
+                let answer = layouts_in_use_in(&root, &probes, own_pid, euid);
+                ended.store(true, Ordering::Release);
+                let _ = sender.send(answer);
+            }
         });
     if spawned.is_err() {
         return vec![true; count];
     }
-    receiver
-        .recv_timeout(limit)
-        .unwrap_or_else(|_| vec![true; count])
+    receiver.recv_timeout(limit).unwrap_or_else(|_| {
+        if !ended.load(Ordering::Acquire) {
+            GIVEN_UP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((proc_root, ended));
+        }
+        vec![true; count]
+    })
 }
 
 /// What the scan needs to know about one layout.

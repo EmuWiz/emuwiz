@@ -844,6 +844,22 @@ fn a_process_entry_that_never_answers_ends_the_scan_at_the_limit_as_in_use() {
         "{:?}",
         started.elapsed()
     );
+    // The given-up scan is still out: the next look does not start another
+    // thread on the same stuck entry, it answers "in use" at once.
+    let again_started = Instant::now();
+    let again = layouts_in_use_within(
+        f.p("proc-stuck"),
+        vec![LayoutProbe::of(&dir)],
+        std::process::id(),
+        euid,
+        Duration::from_secs(30),
+    );
+    assert_eq!(again, vec![true]);
+    assert!(
+        again_started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        again_started.elapsed()
+    );
     // Let the abandoned reader go.
     drop(fs::OpenOptions::new().write(true).open(&cmdline));
 }
@@ -923,8 +939,26 @@ fn a_start_during_the_process_scan_is_turned_away_and_the_layout_survives() {
             retire_idle_linked_layouts(&managed)
         })
     };
-    // Let the scan take the layout's lock and reach the stuck entry.
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    // The scan has begun once it holds the layout's lock (it takes it before
+    // looking at any process): waited for, not slept for.
+    let lock_path = managed.join(format!("{}.lock", layout_key(&link)));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path);
+        let held = probe.as_ref().is_ok_and(|file| {
+            // SAFETY: a valid, owned descriptor; result checked.
+            let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            taken != 0
+        });
+        if held {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "the scan never began");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let refused = stage_linked_media(&managed, &media).err();
     assert!(
         refused
