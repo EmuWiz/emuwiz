@@ -77,6 +77,7 @@ const CHOOSABLE: &[Choosable] = &[
     choosable("openmsx", "openMSX", "openMSX", Rule::Program),
     choosable("rmg", "RMG", "RMG", Rule::Program),
     choosable("sameboy", "SameBoy", "SameBoy", Rule::Program),
+    choosable("shadps4", "shadPS4", "shadPS4", Rule::Program),
     choosable("snes9x", "Snes9x", "Snes9x", Rule::Program),
     choosable("stella", "Stella", "Stella", Rule::Program),
     choosable("vice", "VICE", "VICE", Rule::Program),
