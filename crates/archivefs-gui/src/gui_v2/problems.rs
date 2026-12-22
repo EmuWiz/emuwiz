@@ -351,6 +351,11 @@ impl ProblemSummary {
                 &b.id,
             ))
         });
+        Self::from_problems(problems)
+    }
+
+    /// Indexes and counts `problems`, which are shown in the order given.
+    pub(super) fn from_problems(problems: Vec<Problem>) -> Self {
         let mut category_indices = BTreeMap::new();
         let mut severity_counts = [0; 3];
         for (index, problem) in problems.iter().enumerate() {
@@ -1236,6 +1241,39 @@ pub(in crate::gui_v2) mod tests {
             .count();
         assert_eq!(summary.attention_count(), listed);
         assert_eq!(listed, 1);
+    }
+
+    #[test]
+    fn the_stored_counts_match_a_mixed_list() {
+        let summary = ProblemSummary::from_problems(
+            ProblemKind::ALL
+                .into_iter()
+                .chain([ProblemKind::FileMissing])
+                .map(sample_problem)
+                .collect(),
+        );
+        for severity in [
+            Severity::NeedsAttention,
+            Severity::Warning,
+            Severity::Informational,
+        ] {
+            let listed = summary
+                .problems
+                .iter()
+                .filter(|problem| problem.severity == severity)
+                .count();
+            assert!(listed > 0, "the list holds {severity:?}");
+            assert_eq!(summary.count(severity), listed, "{severity:?}");
+        }
+        for (category, indices) in &summary.category_indices {
+            assert!(
+                indices
+                    .iter()
+                    .all(|&index| summary.problems[index].category == *category)
+            );
+        }
+        let indexed: usize = summary.category_indices.values().map(Vec::len).sum();
+        assert_eq!(indexed, summary.problems.len());
     }
 
     // ---- action coverage -------------------------------------------------

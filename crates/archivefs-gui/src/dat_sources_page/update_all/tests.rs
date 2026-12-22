@@ -217,36 +217,88 @@ fn the_validation_summary_counts_unknown_as_unchecked_and_lists_failures() {
     assert!(summary.attention[0].technical.contains("detail"));
 }
 
-/// Counting the library read its whole index on the window thread. The page
-/// now shows the previous rows until the worker answers, and keeps them when
-/// the library could not be read.
+fn coverage_text(page: &DatSourcesPageState) -> String {
+    let view = page.view();
+    let output = egui::Context::default().run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| show_coverage(ui, &view));
+    });
+    let mut text = String::new();
+    for shape in &output.shapes {
+        if let egui::Shape::Text(shape) = &shape.shape {
+            text.push_str(shape.galley.text());
+            text.push('\n');
+        }
+    }
+    text
+}
+
+fn wait_for_coverage(page: &mut DatSourcesPageState) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.coverage_loading() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the count never ended"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!page.poll_update_all(), "no catalogue changed");
+    }
+}
+
+/// Counting the library read its whole index on the window thread.
 #[test]
-fn counting_the_library_never_holds_the_page_and_a_failed_count_keeps_the_rows() {
-    let row = |games| CoverageRow {
-        games,
-        support: platform_catalogue_support("NES", &Default::default(), &Default::default()),
-    };
+fn counting_the_library_runs_on_a_worker_and_the_page_says_so() {
     let temp = tempfile::tempdir().unwrap();
     let mut page = page(temp.path());
     page.update_all.coverage_loaded = true;
-    page.update_all.coverage = vec![row(1)];
+    assert_eq!(coverage_text(&page), "");
 
-    let (sender, receiver) = std::sync::mpsc::channel();
-    page.update_all.coverage_job = Some(receiver);
-    assert!(!page.poll_update_all(), "nothing has answered yet");
-    assert!(page.coverage_loading());
-    assert!(!page.is_busy(), "the page's buttons keep working");
-    assert_eq!(page.update_all.coverage, vec![row(1)]);
-
-    sender.send(Some(vec![row(2)])).unwrap();
-    assert!(page.poll_update_all());
-    assert!(!page.coverage_loading());
-    assert_eq!(page.update_all.coverage, vec![row(2)]);
-
-    let (sender, receiver) = std::sync::mpsc::channel();
-    page.update_all.coverage_job = Some(receiver);
-    sender.send(None).unwrap();
+    let (thread, counted_on) = std::sync::mpsc::channel();
+    let (answer, wait) = std::sync::mpsc::channel::<()>();
+    page.read_coverage_with(move || {
+        thread.send(std::thread::current().id()).unwrap();
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+        Some(vec![CoverageRow {
+            games: 2,
+            support: platform_catalogue_support("NES", &Default::default(), &Default::default()),
+        }])
+    });
+    assert_ne!(counted_on.recv().unwrap(), std::thread::current().id());
     assert!(!page.poll_update_all());
-    assert!(!page.coverage_loading());
-    assert_eq!(page.update_all.coverage, vec![row(2)]);
+    assert!(page.coverage_loading(), "the page did not wait for it");
+    assert!(!page.is_busy(), "the page's buttons keep working");
+    assert!(coverage_text(&page).contains("Counting your library"));
+
+    answer.send(()).unwrap();
+    wait_for_coverage(&mut page);
+    assert_eq!(page.update_all.coverage.len(), 1);
+    let text = coverage_text(&page);
+    assert!(text.contains("Your systems"), "{text}");
+    assert!(!text.contains("Counting"), "{text}");
+}
+
+/// The real count, of a library that cannot be read: it is started, not
+/// waited for, and its failure is said instead of the section being absent.
+#[test]
+fn a_library_that_cannot_be_counted_is_said_and_keeps_the_earlier_figures() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.database_path = Some(temp.path().join("missing.sqlite3"));
+    page.poll_update_all();
+    assert!(page.update_all.coverage_loaded);
+    wait_for_coverage(&mut page);
+    assert!(coverage_text(&page).contains("could not be read"));
+
+    let earlier = CoverageRow {
+        games: 1,
+        support: platform_catalogue_support("NES", &Default::default(), &Default::default()),
+    };
+    page.update_all.coverage = vec![earlier.clone()];
+    page.refresh_catalogue_coverage();
+    assert!(
+        page.coverage_loading(),
+        "the answer is only taken by a poll"
+    );
+    wait_for_coverage(&mut page);
+    assert_eq!(page.update_all.coverage, vec![earlier]);
+    assert!(coverage_text(&page).contains("figures from before"));
 }

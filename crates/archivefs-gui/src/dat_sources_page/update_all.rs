@@ -40,8 +40,10 @@ pub(super) struct Coordinator {
     /// The recommended-catalogues preview is showing, waiting for a Confirm.
     pub(super) confirm_recommended: bool,
     pub(super) coverage_loaded: bool,
+    /// The last count could not read the library.
+    pub(super) coverage_unreadable: bool,
     /// `None` inside: the library could not be read.
-    coverage_job: Option<Receiver<Option<Vec<CoverageRow>>>>,
+    pub(super) coverage_job: Option<Receiver<Option<Vec<CoverageRow>>>>,
     pub(super) job: Option<Receiver<RunResult>>,
     /// What the last run said for each source, in plain English.
     pub(super) report: Vec<ReportLine>,
@@ -300,15 +302,22 @@ impl DatSourcesPageState {
             .filter(|line| line.failed)
             .map(|line| line.source_id.source_key.clone())
             .collect();
+        self.read_coverage_with(move || read_coverage(&path, &failed_sources));
+    }
+
+    /// Runs `read` on a worker, never on the window thread.
+    fn read_coverage_with(
+        &mut self,
+        read: impl FnOnce() -> Option<Vec<CoverageRow>> + Send + 'static,
+    ) {
         let (sender, receiver) = std::sync::mpsc::channel();
         let started = std::thread::Builder::new()
             .name("catalogue-coverage".into())
             .spawn(move || {
-                let _ = sender.send(read_coverage(&path, &failed_sources));
+                let _ = sender.send(read());
             });
-        if started.is_ok() {
-            self.update_all.coverage_job = Some(receiver);
-        }
+        self.update_all.coverage_unreadable = started.is_err();
+        self.update_all.coverage_job = started.is_ok().then_some(receiver);
     }
 
     /// The systems in the library are being counted; nothing waits for it.
@@ -316,29 +325,31 @@ impl DatSourcesPageState {
         self.update_all.coverage_job.is_some()
     }
 
-    fn poll_coverage(&mut self) -> bool {
+    /// Takes up a finished count. The page is drawn after this in the same
+    /// frame, and no catalogue has changed, so it is not reported as a change.
+    fn poll_coverage(&mut self) {
         let Some(receiver) = &self.update_all.coverage_job else {
-            return false;
+            return;
         };
         let rows = match receiver.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Ok(rows) => rows,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
         self.update_all.coverage_job = None;
         // A library that could not be read leaves the previous rows.
-        let Some(rows) = rows else {
-            return false;
-        };
-        self.update_all.coverage = rows;
-        true
+        self.update_all.coverage_unreadable = rows.is_none();
+        if let Some(rows) = rows {
+            self.update_all.coverage = rows;
+        }
     }
 
     pub(super) fn poll_update_all(&mut self) -> bool {
         if !self.update_all.coverage_loaded && self.update_all.job.is_none() {
             self.refresh_catalogue_coverage();
         }
-        self.poll_coverage() | self.poll_update_run()
+        self.poll_coverage();
+        self.poll_update_run()
     }
 
     fn poll_update_run(&mut self) -> bool {
@@ -996,11 +1007,21 @@ fn show_validation_summary(ui: &mut egui::Ui, view: &DatSourcesPageView) {
 
 /// Every system in the library, grouped by its honest catalogue state.
 fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
-    if view.catalogue_coverage.is_empty() {
+    let unknown = view.catalogue_coverage.is_empty();
+    if unknown && !view.coverage_loading && !view.coverage_unreadable {
         return;
     }
     ui.add_space(4.0);
     ui.strong("Your systems");
+    if view.coverage_unreadable {
+        ui.label(if unknown {
+            "Your library could not be read, so your systems are not listed. Nothing was changed. Close and reopen EmuWiz to try again."
+        } else {
+            "Your library could not be read just now. These are the figures from before."
+        });
+    } else if unknown {
+        ui.weak("Counting your library…");
+    }
     for state in [
         CatalogueSupport::InstalledWorking,
         CatalogueSupport::AvailableNotInstalled,

@@ -9296,10 +9296,7 @@ fn informational_findings_are_not_attention_and_have_no_fix_button() {
     let context = egui::Context::default();
     let mut app = problem_app_with_library(&context);
     let info = super::problems::tests::sample_problem(ProblemKind::NoReferenceSource);
-    let summary = Arc::new(ProblemSummary {
-        category_indices: [(info.category, vec![0])].into_iter().collect(),
-        problems: vec![info],
-    });
+    let summary = Arc::new(ProblemSummary::from_problems(vec![info]));
     assert_eq!(summary.attention_count(), 0);
     assert_eq!(summary.actionable_count(), 0);
     assert_eq!(summary.count(Severity::Informational), 1);
@@ -9345,17 +9342,7 @@ fn actionable_findings_show_their_primary_and_secondary_buttons() {
     .into_iter()
     .map(super::problems::tests::sample_problem)
     .collect();
-    let mut category_indices = std::collections::BTreeMap::new();
-    for (index, problem) in problems.iter().enumerate() {
-        category_indices
-            .entry(problem.category)
-            .or_insert_with(Vec::new)
-            .push(index);
-    }
-    app.problem_summary = Some(Arc::new(ProblemSummary {
-        problems,
-        category_indices,
-    }));
+    app.problem_summary = Some(Arc::new(ProblemSummary::from_problems(problems)));
     app.router.current = Route::Section(Section::Problems);
     let strings = text(&frame(&context, &mut app, [1280.0, 1600.0]));
     for label in [

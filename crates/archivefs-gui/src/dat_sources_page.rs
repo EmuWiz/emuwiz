@@ -854,6 +854,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) update_all_report: Vec<update_all::ReportLine>,
     pub(crate) update_all_running: bool,
     pub(crate) catalogue_coverage: Vec<update_all::CoverageRow>,
+    pub(crate) coverage_loading: bool,
+    pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
     /// A replace-in-place update can be undone in one step.
     pub(crate) pack_undo_available: bool,
@@ -8037,6 +8039,8 @@ impl DatSourcesPageState {
             update_all_report: self.update_all.report.clone(),
             update_all_running: self.update_all.job.is_some(),
             catalogue_coverage: self.update_all.coverage.clone(),
+            coverage_loading: self.coverage_loading(),
+            coverage_unreadable: self.update_all.coverage_unreadable,
             pack_notice: self.update_all.pack_notice.clone(),
             pack_undo_available: self.update_all.pack_undo_available,
             recommended_preview: self.update_all.confirm_recommended,
