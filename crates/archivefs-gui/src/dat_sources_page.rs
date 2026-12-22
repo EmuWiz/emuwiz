@@ -17704,7 +17704,6 @@ impl ArchiveFsApp {
         } else {
             dat_sources_page::show_dat_sources_page(ui, &view, &mut self.sources_ui.dat_sources_ui)
         };
-        page.give_back(view);
         if !identify_rename && !simple_check {
             // One entry for everything technical, each part under its own name.
             widgets::technical_details(ui, "dat-page-technical", |ui| {
@@ -17725,6 +17724,7 @@ impl ArchiveFsApp {
                 ));
             });
         }
+        page.give_back(view);
         let action = action.or(assignment_action);
         if let Some(action) = action {
             // Source-card verification joins the same bounded Preview/Confirm
