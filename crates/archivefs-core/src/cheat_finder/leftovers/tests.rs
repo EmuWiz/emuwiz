@@ -490,8 +490,12 @@ fn a_sweep_reports_a_locked_session_a_recent_folder_and_an_uncheckable_process()
             .reason
             .contains("running Cheat Finder session")
     );
+    // Once its finder is gone, the same (old) folder is cleared.
     drop(live);
-    // Recently changed.
+    assert_eq!(sweep_among(&p, &none, &all, true).unwrap().cleared, 1);
+    // Recently changed: kept, with the reason.
+    let fresh = ScratchFolder::create(&p).unwrap();
+    drop(fresh);
     let recent = sweep_among(&p, &none, &all, true).unwrap();
     assert_eq!(recent.cleared, 0);
     assert!(recent.still_here[0].reason.contains("may still be in use"));
