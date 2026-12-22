@@ -1859,3 +1859,53 @@ fn look_alikes_are_not_the_emulator_and_the_emulator_still_is() {
     .unwrap();
     assert_eq!(check(scoped.path(), "hatari").state, Running);
 }
+
+/// Two checks back to back (as a caller checks again just before writing):
+/// the second never finds the first one's slot still taken.
+#[test]
+fn two_checks_back_to_back_both_answer() {
+    let quiet = fake_proc(&[("7400", "bash", "/bin/bash", None)]);
+    let scanner = ProcScanQuiescence::with_root(quiet.path().to_path_buf());
+    for _ in 0..50 {
+        assert_eq!(
+            scanner.running_check("pcsx2", &|_| false).state,
+            EmulatorQuiescence::Closed
+        );
+        assert_eq!(
+            scanner.running_check("pcsx2", &|_| false).state,
+            EmulatorQuiescence::Closed
+        );
+    }
+}
+
+/// A marker after a `-` or `_` still names the emulator (a GNOME app scope,
+/// an AppImage mount folder), and a marker inside another word still does
+/// not.
+#[test]
+fn markers_after_a_separator_still_count() {
+    use EmulatorQuiescence::{Closed, Running};
+    let scoped = fake_proc(&[("7500", "main", "/opt/main", None)]);
+    fs::write(
+        scoped.path().join("7500/cgroup"),
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-retroarch-123.scope\n",
+    )
+    .unwrap();
+    with_program(scoped.path(), "7500", None);
+    assert_eq!(check(scoped.path(), "retroarch").state, Running);
+
+    let mounted = fake_proc(&[("7501", "AppRun", "/tmp/.mount_rpcs3Ab12Cd/AppRun", None)]);
+    with_program(mounted.path(), "7501", None);
+    assert_eq!(check(mounted.path(), "rpcs3").state, Running);
+
+    let picture = fake_proc(&[(
+        "7502",
+        "convert",
+        "/usr/bin/convert 1024x1280 out_x1280.png",
+        None,
+    )]);
+    with_program(picture.path(), "7502", None);
+    assert_eq!(check(picture.path(), "vice").state, Closed);
+    let sky = fake_proc(&[("7503", "python3", "/usr/bin/python3 constellation.py", None)]);
+    with_program(sky.path(), "7503", None);
+    assert_eq!(check(sky.path(), "stella").state, Closed);
+}

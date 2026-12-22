@@ -251,8 +251,12 @@ impl ProcScanQuiescence {
         let spawned = std::thread::Builder::new()
             .name("running-check".into())
             .spawn(move || {
-                let _slot = slot;
-                let _ = sender.send(scanner.report_emulator(&asked, &|_| false));
+                let report = scanner.report_emulator(&asked, &|_| false);
+                // Freed before the answer is sent, so a check made straight
+                // after this one (as callers do before writing) never finds
+                // the slot still taken.
+                drop(slot);
+                let _ = sender.send(report);
             });
         let report = match spawned.map(|_| receiver.recv_timeout(limit)) {
             Ok(Ok(report)) => report,
@@ -1188,21 +1192,35 @@ impl EmulatorIdentity {
         false
     }
 
-    /// A marker as a whole word of `text` (words are runs of letters,
-    /// digits, `-` and `_`), or a word that starts with it and `-` or `_`
-    /// (`retrodeck-1234` in a scope name): never inside another word, so
-    /// `x128` is not in `1024x1280`, nor `stella` in `constellation`.
+    /// A marker as whole parts of `text`: the text is cut at every
+    /// character that is not a letter or digit, and the marker's own parts
+    /// (`fs-uae` is `fs`, `uae`) must appear there one after another. So
+    /// `app-gnome-retroarch-123.scope` and `net.retrodeck.retrodeck-1234`
+    /// name theirs, and `x128` is not in `1024x1280`, nor `stella` in
+    /// `constellation`. An AppImage's mount folder (`/tmp/.mount_<first
+    /// letters of its name><random>`) names it when it starts with the
+    /// marker's first six letters.
     fn marker(&self, text: &str) -> bool {
         let text = text.to_ascii_lowercase();
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            .any(|word| {
-                self.markers.iter().any(|marker| {
-                    word == *marker
-                        || word
-                            .strip_prefix(marker)
-                            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'))
-                })
-            })
+        let parts: Vec<&str> = text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mounts: Vec<&str> = text
+            .split(".mount_")
+            .skip(1)
+            .map(|rest| rest.split('/').next().unwrap_or(""))
+            .collect();
+        self.markers.iter().any(|marker| {
+            let wanted: Vec<&str> = marker
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|part| !part.is_empty())
+                .collect();
+            let joined: String = wanted.concat();
+            let head = &joined[..joined.len().min(6)];
+            (!wanted.is_empty() && parts.windows(wanted.len()).any(|window| window == wanted))
+                || (!head.is_empty() && mounts.iter().any(|mount| mount.starts_with(head)))
+        })
     }
 
     /// [`Self::marker`] in one command-line argument: options
