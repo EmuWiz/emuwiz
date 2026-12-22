@@ -884,7 +884,7 @@ fn show_side_by_side_assessment(ui: &mut egui::Ui, plan: &EmulatorDownloadPlan) 
             Err(reason) => { ui.label(format!("Metadata refused: {}", reason.explanation())); }
         }
         ui.label(side_by_side::DISABLED_REASON);
-        ui.label("The existing Install emulator action below uses the ordinary downloader and keeps its existing replacement rules.");
+        ui.label("Installing from this review is not available yet. Download emulator offers PCSX2 and PPSSPP; for the others, use the project's official page, then EmuWiz finds the program.");
     });
 }
 

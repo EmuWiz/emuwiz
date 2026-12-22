@@ -178,6 +178,7 @@ mod rename_games;
 mod rename_scope;
 mod research_centre;
 mod rosetta_hub;
+mod setup_for_game;
 #[cfg(test)]
 pub(crate) use r2_rename::validate_selection_for_test;
 mod card_art;

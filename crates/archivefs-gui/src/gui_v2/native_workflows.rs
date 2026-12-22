@@ -134,6 +134,9 @@ pub(super) struct NativeWorkflows {
     /// The pass number is the last egui pass this game's Launch page was
     /// drawn in: see [`pending_play_is_live`].
     pending_play: Option<(i64, u64)>,
+    /// The game whose "Set up emulator" or "Check BIOS / Firmware" opened
+    /// Emulators or Firmware, so those pages can name it and lead back.
+    pub(super) setup_for_game: Option<i64>,
     /// The pending Play waits on the card it was pressed on, not on the
     /// Launch page: only its BIOS check is unfinished.
     pending_on_card: bool,
@@ -732,6 +735,7 @@ impl NativeWorkflows {
             launch_refusal_new: false,
             shown_readiness: None,
             pending_play: None,
+            setup_for_game: None,
             pending_on_card: false,
             play_asked: None,
             waiting_for_bios: false,
@@ -1739,6 +1743,14 @@ impl NativeWorkflows {
         action: ReadinessAction,
         game_id: i64,
     ) -> Option<Route> {
+        if matches!(
+            action,
+            ReadinessAction::SetUpEmulator
+                | ReadinessAction::CheckFirmware
+                | ReadinessAction::AddArcadeFolder
+        ) {
+            self.setup_for_game = Some(game_id);
+        }
         if action == ReadinessAction::PlayWithoutCheats {
             return self.play_without_cheats(context, game_id);
         }
@@ -6355,6 +6367,17 @@ fn lifecycle_setup_panel(
                     egui::Color32::from_rgb(235, 120, 100),
                     "Your selected installation can no longer be found.",
                 );
+                // Without this the old choice stayed for ever: nothing else
+                // clears it, and every page kept reporting it as broken.
+                if ui
+                    .button("Forget this choice")
+                    .on_hover_text(
+                        "EmuWiz goes back to the installation it finds. Choose another one below at any time.",
+                    )
+                    .clicked()
+                {
+                    crate::emulator_install_choice::set(&projection.emulator_id, None);
+                }
             }
             if let Some(notice) =
                 lifecycle_selection_notice(projection.state, projection.selected.is_some())
