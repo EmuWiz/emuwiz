@@ -1,0 +1,206 @@
+//! Why one game has no verified result, in one plain sentence, and what fixes it.
+//!
+//! The reasons are not a second list: they are the parts that
+//! [collection_counts](super::collection_counts) already places every game in
+//! (its [Buckets], and [WaitingFor] for the games that wait). The counting pass
+//! places each current game in exactly one part; [check_of] reads that one part
+//! back as a [GameCheck], so a game's sentence and the collection's numbers can
+//! never disagree. Nothing here reads a game or the library.
+use super::collection_counts::{Buckets, WaitingFor};
+
+/// Why a game is not verified (never given for a verified game).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckWhy {
+    /// A catalogue is ready and can check it now.
+    Ready,
+    /// Checked against the installed catalogues; none lists it.
+    NoMatch,
+    /// Checked, but the catalogues could not settle it; the reason in words.
+    Unsettled(String),
+    /// More than one catalogue entry fits; waits for a choice.
+    NeedsChoice,
+    /// A scan found the file gone from this place (an old location).
+    FileMoved,
+    /// An earlier result no longer applies (the file or a catalogue changed).
+    NeedsCheckingAgain,
+    /// Cannot be checked yet, for a stated reason.
+    Waiting(WaitingFor),
+}
+
+/// The existing action that fixes it. The page maps each to its own button;
+/// none of them acts by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckFix {
+    /// Check this one game now (its existing one-game check).
+    CheckNow,
+    /// Choose which catalogue entry it is.
+    ChooseMatch,
+    /// Set which system the game is for.
+    SetSystem,
+    /// Add a catalogue that lists this kind of game.
+    AddCatalogue,
+    /// Reconnect the drive or folder the file lives on.
+    ReconnectStorage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameCheck {
+    pub why: CheckWhy,
+}
+
+impl GameCheck {
+    /// One plain sentence for an ordinary person.
+    pub fn sentence(&self) -> String {
+        match &self.why {
+            CheckWhy::Ready => {
+                "Not checked yet. A catalogue is ready, so it can be checked now.".into()
+            }
+            CheckWhy::NoMatch => {
+                "Checked against your catalogues: none of them lists this file.".into()
+            }
+            CheckWhy::Unsettled(reason) => format!("Checked, but not settled: {reason}."),
+            CheckWhy::NeedsChoice => {
+                "More than one catalogue entry fits this game, so it waits for your choice.".into()
+            }
+            CheckWhy::FileMoved => {
+                "This is an old location: the file has moved on. EmuWiz keeps the record and nothing is lost."
+                    .into()
+            }
+            CheckWhy::NeedsCheckingAgain => {
+                "An earlier check no longer applies because the file or a catalogue changed. It needs checking again."
+                    .into()
+            }
+            CheckWhy::Waiting(WaitingFor::SystemKnown) => {
+                "Not checked yet: EmuWiz does not know which system this game is for.".into()
+            }
+            CheckWhy::Waiting(WaitingFor::Catalogue) => {
+                "Not checked yet: no installed catalogue lists this kind of game, so nothing is read."
+                    .into()
+            }
+            CheckWhy::Waiting(WaitingFor::FileAccess) => {
+                "Not checked yet: the file cannot be reached right now (it is missing or its drive is not connected)."
+                    .into()
+            }
+            CheckWhy::Waiting(WaitingFor::NetworkStorage) => {
+                "Not checked yet: it is on network or archive-mounted storage, which is read only when you ask or turn that on."
+                    .into()
+            }
+        }
+    }
+
+    /// The existing action that solves it, where there is one.
+    pub fn fix(&self) -> Option<CheckFix> {
+        match &self.why {
+            CheckWhy::Ready
+            | CheckWhy::NeedsCheckingAgain
+            | CheckWhy::Waiting(WaitingFor::NetworkStorage) => Some(CheckFix::CheckNow),
+            CheckWhy::NeedsChoice | CheckWhy::Unsettled(_) => Some(CheckFix::ChooseMatch),
+            CheckWhy::Waiting(WaitingFor::SystemKnown) => Some(CheckFix::SetSystem),
+            CheckWhy::Waiting(WaitingFor::Catalogue) => Some(CheckFix::AddCatalogue),
+            CheckWhy::Waiting(WaitingFor::FileAccess) => Some(CheckFix::ReconnectStorage),
+            CheckWhy::NoMatch | CheckWhy::FileMoved => None,
+        }
+    }
+}
+
+/// Reads one game's placement back: [Buckets] with only that game in it, as the
+/// counting pass builds it. [None] for a verified game, an arcade set or a game
+/// nothing could place (nothing to explain).
+pub fn check_of(one: &Buckets) -> Option<GameCheck> {
+    let why = if one.verified > 0 || one.arcade_sets_checked > 0 {
+        return None;
+    } else if one.checked_no_match > 0 {
+        CheckWhy::NoMatch
+    } else if one.checked_unsettled > 0 {
+        CheckWhy::Unsettled(
+            one.unsettled_reasons
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| super::collection_counts::plain_unsettled_reason("")),
+        )
+    } else if one.needs_choice > 0 {
+        CheckWhy::NeedsChoice
+    } else if one.file_moved > 0 {
+        CheckWhy::FileMoved
+    } else if one.needs_checking_again > 0 {
+        CheckWhy::NeedsCheckingAgain
+    } else if one.ready_to_check > 0 {
+        CheckWhy::Ready
+    } else if let Some(wait) = one.waiting.keys().next() {
+        CheckWhy::Waiting(*wait)
+    } else {
+        return None;
+    };
+    Some(GameCheck { why })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(edit: impl FnOnce(&mut Buckets)) -> Buckets {
+        let mut b = Buckets {
+            current_games: 1,
+            ..Default::default()
+        };
+        edit(&mut b);
+        b
+    }
+
+    #[test]
+    fn a_verified_game_has_nothing_to_explain() {
+        assert_eq!(check_of(&one(|b| b.verified = 1)), None);
+        assert_eq!(check_of(&one(|b| b.arcade_sets_checked = 1)), None);
+        assert_eq!(check_of(&one(|b| b.unplaced = 1)), None);
+    }
+
+    #[test]
+    fn every_waiting_reason_has_a_sentence_and_the_right_fix() {
+        for (wait, fix) in [
+            (WaitingFor::SystemKnown, CheckFix::SetSystem),
+            (WaitingFor::Catalogue, CheckFix::AddCatalogue),
+            (WaitingFor::FileAccess, CheckFix::ReconnectStorage),
+            (WaitingFor::NetworkStorage, CheckFix::CheckNow),
+        ] {
+            let check = check_of(&one(|b| {
+                b.waiting.insert(wait, 1);
+            }))
+            .unwrap();
+            assert_eq!(check.why, CheckWhy::Waiting(wait));
+            assert!(check.sentence().starts_with("Not checked yet:"), "{wait:?}");
+            assert_eq!(check.fix(), Some(fix), "{wait:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsettled_game_says_why_in_the_counts_own_words() {
+        let check = check_of(&one(|b| {
+            b.checked_unsettled = 1;
+            b.unsettled_reasons
+                .insert("the catalogue lists it more than once".into(), 1);
+        }))
+        .unwrap();
+        assert_eq!(
+            check.sentence(),
+            "Checked, but not settled: the catalogue lists it more than once."
+        );
+        assert_eq!(check.fix(), Some(CheckFix::ChooseMatch));
+    }
+
+    #[test]
+    fn checked_with_no_match_or_moved_away_has_no_button() {
+        let no_match = check_of(&one(|b| b.checked_no_match = 1)).unwrap();
+        let moved = check_of(&one(|b| b.file_moved = 1)).unwrap();
+        assert_eq!((no_match.fix(), moved.fix()), (None, None));
+        assert!(moved.sentence().contains("nothing is lost"));
+    }
+
+    #[test]
+    fn ready_and_changed_games_point_at_the_one_game_check() {
+        let ready = check_of(&one(|b| b.ready_to_check = 1)).unwrap();
+        let again = check_of(&one(|b| b.needs_checking_again = 1)).unwrap();
+        assert_eq!(ready.fix(), Some(CheckFix::CheckNow));
+        assert_eq!(again.fix(), Some(CheckFix::CheckNow));
+    }
+}

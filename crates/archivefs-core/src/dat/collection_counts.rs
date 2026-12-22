@@ -120,6 +120,10 @@ pub struct CollectionCounts {
     pub extras: Vec<super::extras_lists::ExtrasProposal>,
     /// What the last change of the catalogues did, once compared.
     pub change: Option<super::catalogue_change::ChangeTally>,
+    /// For each current game that is not verified: why, in the same terms the
+    /// parts above use (see [game_check](super::game_check)). Verified games,
+    /// arcade sets and old locations are not listed.
+    pub by_game: HashMap<i64, super::game_check::GameCheck>,
 }
 
 impl std::ops::Deref for CollectionCounts {
@@ -294,6 +298,9 @@ fn counts_by_game(
         let mut one = Buckets::default();
         place(&mut one, &facts);
         each(archive, &system, Some(&one));
+        if let Some(check) = super::game_check::check_of(&one) {
+            counts.by_game.insert(archive.id, check);
+        }
         place(counts.by_system.entry(system).or_default(), &facts);
     }
     counts.extras =
