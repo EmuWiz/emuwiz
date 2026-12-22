@@ -187,8 +187,17 @@ pub(crate) fn xemu_roots_for_program(
     program: Option<&std::path::Path>,
     managed: Vec<std::path::PathBuf>,
 ) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
-    let mut roots =
+    let roots =
         archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment().ok()?;
+    Some(xemu_roots_on(roots, program, managed))
+}
+
+/// [`xemu_roots_for_program`] on `roots` instead of the real home folder.
+pub(crate) fn xemu_roots_on(
+    mut roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    program: Option<&std::path::Path>,
+    managed: Vec<std::path::PathBuf>,
+) -> archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
     if let Some(chosen) = program {
         roots.explicit_executables = vec![chosen.to_path_buf()];
         roots.path_override = Some(Vec::new());
@@ -196,7 +205,7 @@ pub(crate) fn xemu_roots_for_program(
     } else {
         roots.explicit_executables.extend(managed);
     }
-    Some(roots)
+    roots
 }
 
 /// Shown on a GameCube or Wii route while the disc's header has not been

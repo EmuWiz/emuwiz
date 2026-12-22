@@ -338,6 +338,8 @@ impl ArchiveFsApp {
                 // does: the shared choice every page and Play read, and the
                 // program setting.
                 if let Some(choice_id) = program_choice_id(emulator) {
+                    self.emulator_readiness
+                        .note_xemu_drive_before_choice(choice_id);
                     crate::emulator_install_choice::set(
                         choice_id,
                         Some(crate::emulator_install_choice::Choice::Path { path: path.clone() }),
@@ -368,6 +370,8 @@ impl ArchiveFsApp {
                 // nothing is uninstalled). A choices file that can't be read
                 // is left alone: Emulator Setup already says so.
                 if let Some(choice_id) = program_choice_id(emulator) {
+                    self.emulator_readiness
+                        .note_xemu_drive_before_choice(choice_id);
                     let _ = crate::emulator_install_choice::forget(choice_id);
                     self.emulator_readiness
                         .installation_choice_changed(choice_id);

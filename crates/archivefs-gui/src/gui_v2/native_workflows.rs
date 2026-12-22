@@ -7601,6 +7601,8 @@ const LIFECYCLE_AFTER_FORGET: &str = "EmuWiz goes back to picking automatically.
 /// only its program path, never its drive, EEPROM or settings). The
 /// reason, when the choice could not be forgotten.
 fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String> {
+    app.emulator_readiness
+        .note_xemu_drive_before_choice(emulator_id);
     if let Err(reason) = crate::emulator_install_choice::forget(emulator_id) {
         return Some(reason);
     }
@@ -8023,6 +8025,8 @@ fn choose_binding(
     let Some(choice) = crate::emulator_install_choice::Choice::for_binding(binding) else {
         return;
     };
+    app.emulator_readiness
+        .note_xemu_drive_before_choice(emulator_id);
     crate::emulator_install_choice::set(emulator_id, Some(choice));
     app.emulator_readiness
         .installation_choice_changed(emulator_id);

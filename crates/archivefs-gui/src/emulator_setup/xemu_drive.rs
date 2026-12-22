@@ -16,6 +16,13 @@ pub(crate) struct XemuDriveNote {
     others: Vec<archivefs_core::launch::XemuInstall>,
     /// What the last change of program did to the save location.
     changed: Option<String>,
+    /// The drive Play used before the choice now being saved, read while
+    /// the earlier choice still applied (see
+    /// [`EmulatorReadinessState::note_xemu_drive_before_choice`]).
+    before: Option<Option<PathBuf>>,
+    /// Tests only: the home folder to read instead of the real one.
+    #[cfg(test)]
+    pub(crate) test_roots: Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots>,
 }
 
 /// What the player is told after choosing a different program.
@@ -54,7 +61,9 @@ impl EmulatorReadinessState {
     /// The xemu installs Play is not using, each with its own virtual hard
     /// drive. Reads settings files only.
     fn read_other_xemus(&self) -> Vec<archivefs_core::launch::XemuInstall> {
-        let Some(roots) = super::readiness_input::xemu_launch_roots(None, Vec::new()) else {
+        let Some(roots) =
+            self.xemu_roots(super::readiness_input::xemu_play_program(None).as_deref())
+        else {
             return Vec::new();
         };
         let in_use = self.read_xemu_profile();
@@ -65,9 +74,31 @@ impl EmulatorReadinessState {
         all
     }
 
+    /// Play's xemu roots for `program` ([`super::readiness_input::xemu_roots_for_program`]).
+    fn xemu_roots(
+        &self,
+        program: Option<&Path>,
+    ) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
+        #[cfg(test)]
+        if let Some(roots) = &self.xemu_drive.test_roots {
+            return Some(super::readiness_input::xemu_roots_on(
+                roots.clone(),
+                program,
+                Vec::new(),
+            ));
+        }
+        super::readiness_input::xemu_roots_for_program(program, Vec::new())
+    }
+
+    /// Play's xemu roots now: the chosen copy, or the program setting.
+    fn xemu_play_roots(&self) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
+        self.xemu_roots(
+            super::readiness_input::xemu_play_program(self.chosen_xemu().as_deref()).as_deref(),
+        )
+    }
+
     fn read_xemu_profile(&self) -> Option<String> {
-        let roots =
-            super::readiness_input::xemu_launch_roots(self.chosen_xemu().as_deref(), Vec::new())?;
+        let roots = self.xemu_play_roots()?;
         let remembered = self
             .remembered_emulator_profiles
             .iter()
@@ -79,8 +110,8 @@ impl EmulatorReadinessState {
     }
 
     fn read_xemu(&self) -> Result<(PathBuf, Option<PathBuf>), String> {
-        let chosen = self.chosen_xemu();
-        let roots = super::readiness_input::xemu_launch_roots(chosen.as_deref(), Vec::new())
+        let roots = self
+            .xemu_play_roots()
             .ok_or("the home folder could not be read")?;
         let remembered = self
             .remembered_emulator_profiles
@@ -91,12 +122,24 @@ impl EmulatorReadinessState {
             .map(|choice| (choice.program, choice.drive))
     }
 
-    /// The drive Play used before the choice now being made: read with the
-    /// program setting as it still is, whatever the new choice keeps.
+    /// Call before an xemu installation choice is saved or forgotten: the
+    /// drive Play uses until then, read while the earlier choice (a chosen
+    /// Flatpak too) still applies. `choose_program` compares it with the
+    /// drive Play uses afterwards. Reads settings files only.
+    pub(crate) fn note_xemu_drive_before_choice(&mut self, emulator_id: &str) {
+        if emulator_id.eq_ignore_ascii_case("xemu") {
+            let drive = self.read_xemu().ok().and_then(|(_, drive)| drive);
+            self.xemu_drive.before = Some(drive);
+        }
+    }
+
+    /// Without a noted drive (the program setting changed with no choice
+    /// saved): the drive Play used with the program setting as it still is.
+    /// Never the choice, which may already be the new one.
     fn read_drive_before_choice(&self) -> Option<PathBuf> {
-        let roots = super::readiness_input::xemu_roots_for_program(
-            self.chosen_xemu().as_deref(),
-            Vec::new(),
+        let roots = self.xemu_roots(
+            self.emulator_setup_overrides
+                .executable(OverridableEmulator::Xemu),
         )?;
         let remembered = self
             .remembered_emulator_profiles
@@ -122,8 +165,16 @@ impl EmulatorReadinessState {
     /// choice, and the effect on the save location is noted.
     pub(crate) fn choose_program(&mut self, emulator: OverridableEmulator, path: Option<PathBuf>) {
         let xemu = emulator == OverridableEmulator::Xemu;
-        let before = xemu.then(|| self.read_drive_before_choice());
+        let noted = self.xemu_drive.before.take();
+        let before = xemu.then(|| noted.unwrap_or_else(|| self.read_drive_before_choice()));
+        // Test builds never write the player's settings files.
+        #[cfg(not(test))]
         self.emulator_setup_overrides.set_executable(emulator, path);
+        #[cfg(test)]
+        if emulator.supports_executable_override() {
+            self.emulator_setup_overrides
+                .set_executable_in_memory(emulator, path);
+        }
         let Some(before) = before else { return };
         #[cfg(not(test))]
         let forgotten = archivefs_core::patch_manager::forget_emulator_profile_default("xemu");
@@ -204,6 +255,7 @@ impl EmulatorReadinessState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
 
     #[test]
     fn a_different_drive_is_said_plainly_and_the_same_one_is_not_alarming() {
@@ -242,6 +294,106 @@ mod tests {
             state.installation_choice_changed(id);
             assert!(state.xemu_drive.now.is_none(), "{id}");
             assert!(state.xemu_drive.others.is_empty(), "{id}");
+        }
+    }
+
+    /// The owner's Xbox setup in a scratch folder: xemu-kvm with the native
+    /// settings and the Flatpak with its own, each naming its own (fake)
+    /// drive. Nothing is started; only settings files are read.
+    struct Xbox {
+        _temp: tempfile::TempDir,
+        roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+        kvm: PathBuf,
+        kvm_drive: PathBuf,
+        flatpak_drive: PathBuf,
+    }
+
+    fn xbox() -> Xbox {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let kvm = home.join("Applications/xemu-kvm");
+        std::fs::create_dir_all(kvm.parent().unwrap()).unwrap();
+        std::fs::write(&kvm, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kvm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let native = home.join(".local/share/xemu/xemu");
+        let flatpak = home.join(".var/app/app.xemu.xemu/data/xemu/xemu");
+        let (kvm_drive, flatpak_drive) = (
+            native.join("xbox_hdd.qcow2"),
+            flatpak.join("xbox_hdd.qcow2"),
+        );
+        for (folder, drive) in [(&native, &kvm_drive), (&flatpak, &flatpak_drive)] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(drive, b"drive").unwrap();
+            std::fs::write(
+                folder.join("xemu.toml"),
+                format!("[sys.files]\nhdd_path = '{}'\n", drive.display()),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(home.join(".local/share/flatpak/app/app.xemu.xemu")).unwrap();
+        let roots = archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            home,
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: std::collections::BTreeMap::new(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        };
+        Xbox {
+            _temp: temp,
+            roots,
+            kvm,
+            kvm_drive,
+            flatpak_drive,
+        }
+    }
+
+    /// "Use this installation" or Browse for xemu-kvm, as the callers do it:
+    /// the drive is noted, the new choice saved, then `choose_program`.
+    /// What the page says afterwards.
+    fn choose_kvm(xbox: &Xbox, earlier: Option<Choice>, note: bool) -> String {
+        set_in_memory_for_test("xemu", earlier);
+        let mut state = EmulatorReadinessState::default();
+        state.xemu_drive.test_roots = Some(xbox.roots.clone());
+        if note {
+            state.note_xemu_drive_before_choice("xemu");
+        }
+        set_in_memory_for_test(
+            "xemu",
+            Some(Choice::Path {
+                path: xbox.kvm.clone(),
+            }),
+        );
+        state.installation_choice_changed("xemu");
+        state.choose_program(OverridableEmulator::Xemu, Some(xbox.kvm.clone()));
+        set_in_memory_for_test("xemu", None);
+        state.xemu_drive.changed.clone().unwrap_or_default()
+    }
+
+    /// Moving Play from the Flatpak (chosen, or the default with nothing
+    /// chosen and no program setting) to xemu-kvm says honestly that the
+    /// saves are on the other drive, naming both, never "stay where they
+    /// were". Also when the drive was not noted first: the program setting
+    /// alone is read then, never the choice that is already the new one.
+    #[test]
+    fn moving_play_to_xemu_kvm_names_the_flatpak_drive_as_before() {
+        let xbox = xbox();
+        let flatpak = Choice::Flatpak {
+            app_id: "app.xemu.xemu".into(),
+        };
+        let honest = format!(
+            "This changed where Xbox saves are kept. Before: {}. Now: {}.",
+            xbox.flatpak_drive.display(),
+            xbox.kvm_drive.display()
+        );
+        for (earlier, note) in [(None, true), (Some(flatpak), true), (None, false)] {
+            let said = choose_kvm(&xbox, earlier.clone(), note);
+            assert!(said.starts_with(&honest), "{earlier:?} {note}: {said}");
+            assert!(!said.contains("stay where they were"), "{said}");
         }
     }
 }
