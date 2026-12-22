@@ -1325,7 +1325,14 @@ fn adopt_interrupted_install(directory: &Path, spec: &EmulatorDownloadSpec) -> b
         .and_then(|_| {
             let mut file = fs::File::open(&destination).ok()?;
             let mut hash = Sha256::new();
-            io::copy(&mut file, &mut hash).ok()?;
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let read = file.read(&mut chunk).ok()?;
+                if read == 0 {
+                    break;
+                }
+                hash.update(&chunk[..read]);
+            }
             Some(
                 hash.finalize()
                     .iter()
