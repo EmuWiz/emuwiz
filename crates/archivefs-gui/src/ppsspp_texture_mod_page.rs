@@ -189,6 +189,7 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
     state: &mut PpssppTextureModPageState,
     archive_path: &Path,
     profile: &PpssppProfile,
+    same_copy: &play_copy::SameCopy,
     identity_report: Option<&GameIdentityReport>,
 ) {
     widgets::section_header(
@@ -348,13 +349,13 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
         if let Some(plan) = state.transaction.take() {
             let (sender, receiver) = mpsc::channel();
             let overrides = state.overrides.clone();
-            let planned_folder = profile.configuration_path.clone();
+            let planned = same_copy.clone();
             std::thread::spawn(move || {
                 let result = (|| {
                     // Right before writing: Play must still use the PPSSPP
                     // this plan was made for.
                     install_target_unchanged(
-                        &planned_folder,
+                        &planned,
                         &play_copy::ppsspp_play_copy_now(&overrides),
                     )?;
                     let history_root = default_shared_history_root().map_err(|e| e.detail)?;
@@ -451,14 +452,12 @@ pub(crate) fn show_ppsspp_texture_mod_panel(
 }
 
 /// `Ok` only when the PPSSPP Play uses now has the settings folder the
-/// install was planned for.
+/// install was planned for, started by the same program.
 pub(crate) fn install_target_unchanged(
-    planned_folder: &Path,
+    planned: &play_copy::SameCopy,
     now: &PlayCopy<PpssppProfile>,
 ) -> Result<(), String> {
-    play_copy::still_the_copy("PPSSPP", planned_folder, now, |profile| {
-        profile.configuration_path.as_path()
-    })
+    play_copy::still_the_copy("PPSSPP", planned, now)
 }
 
 /// The PPSSPP texture-pack panel for the copy Play uses: the answer comes
@@ -489,8 +488,15 @@ pub(crate) fn show_for_play_copy(
             });
             false
         }
-        Some(PlayCopy::Exact(profile)) => {
-            show_ppsspp_texture_mod_panel(ui, state, archive_path, &profile, identity_report);
+        Some(PlayCopy::Exact(profile, same_copy)) => {
+            show_ppsspp_texture_mod_panel(
+                ui,
+                state,
+                archive_path,
+                &profile,
+                &same_copy,
+                identity_report,
+            );
             false
         }
         Some(other) => play_copy::show_unanswered(ui, "PPSSPP", &other),

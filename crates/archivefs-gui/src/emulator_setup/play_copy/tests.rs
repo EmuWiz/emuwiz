@@ -11,6 +11,7 @@ const PCSX2_FLATPAK: &str = "net.pcsx2.PCSX2";
 fn native(folder: &str, program: &str) -> Candidate<PathBuf> {
     Candidate {
         profile: PathBuf::from(folder),
+        folder: PathBuf::from(folder),
         program: PathBuf::from(program),
         launch: LaunchInstallation::Native,
     }
@@ -19,11 +20,25 @@ fn native(folder: &str, program: &str) -> Candidate<PathBuf> {
 fn flatpak(folder: &str, app_id: &str) -> Candidate<PathBuf> {
     Candidate {
         profile: PathBuf::from(folder),
+        folder: PathBuf::from(folder),
         program: PathBuf::from("/usr/bin/flatpak"),
         launch: LaunchInstallation::Flatpak {
             app_id: app_id.into(),
         },
     }
+}
+
+/// The answer `decide` gives for one candidate.
+fn exact(candidate: Candidate<PathBuf>) -> PlayCopy<PathBuf> {
+    PlayCopy::Exact(
+        candidate.profile,
+        SameCopy {
+            folder: candidate.folder,
+            program: candidate.program,
+            launch: candidate.launch,
+            data: None,
+        },
+    )
 }
 
 /// A native copy and a Flatpak copy of one emulator, as every writer sees
@@ -48,21 +63,24 @@ fn with_a_saved_choice_the_chosen_copy_is_the_one_every_page_acts_on() {
         path: "/usr/bin/emu".into(),
     });
     assert_eq!(
-        decide(two_copies(), &native_choice),
-        PlayCopy::Exact(PathBuf::from("/home/a/.config/emu"))
+        decide(two_copies(), 0, &native_choice),
+        exact(native("/home/a/.config/emu", "/usr/bin/emu"))
     );
     let flatpak_choice = chosen(Choice::Flatpak {
         app_id: "org.emu.Emu".into(),
     });
     assert_eq!(
-        decide(two_copies(), &flatpak_choice),
-        PlayCopy::Exact(PathBuf::from("/home/a/.var/app/org.emu.Emu/config/emu"))
+        decide(two_copies(), 0, &flatpak_choice),
+        exact(flatpak(
+            "/home/a/.var/app/org.emu.Emu/config/emu",
+            "org.emu.Emu"
+        ))
     );
 }
 
 #[test]
 fn with_two_copies_and_none_chosen_the_page_asks_and_names_no_copy() {
-    let answer = decide(two_copies(), &SavedChoice::default());
+    let answer = decide(two_copies(), 0, &SavedChoice::default());
     assert_eq!(answer, PlayCopy::ChooseOne { copies: 2 });
     assert!(answer.exact().is_none());
     assert_eq!(
@@ -79,7 +97,7 @@ fn unreadable_choices_are_never_read_as_nothing_chosen() {
     };
     // Even one copy is not taken: the player may have chosen another.
     let one = vec![native("/home/a/.config/emu", "/usr/bin/emu")];
-    let answer = decide(one, &saved);
+    let answer = decide(one, 0, &saved);
     assert_eq!(
         answer,
         PlayCopy::ChoicesUnreadable {
@@ -105,7 +123,7 @@ fn a_chosen_copy_that_is_gone_is_refused_and_no_other_copy_is_guessed() {
         }),
         ..SavedChoice::default()
     };
-    let answer = decide(two_copies(), &saved);
+    let answer = decide(two_copies(), 0, &saved);
     assert_eq!(
         answer.sentence("Cemu").as_deref(),
         Some(
@@ -117,7 +135,7 @@ fn a_chosen_copy_that_is_gone_is_refused_and_no_other_copy_is_guessed() {
         ..saved
     };
     assert_eq!(
-        decide(two_copies(), &gone),
+        decide(two_copies(), 0, &gone),
         PlayCopy::ChosenUnusable {
             reason: "it can't be found".into()
         }
@@ -127,23 +145,52 @@ fn a_chosen_copy_that_is_gone_is_refused_and_no_other_copy_is_guessed() {
 #[test]
 fn nothing_startable_and_nothing_chosen_is_not_found() {
     assert_eq!(
-        decide::<PathBuf>(Vec::new(), &SavedChoice::default()),
+        decide::<PathBuf>(Vec::new(), 0, &SavedChoice::default()),
         PlayCopy::NotFound
     );
 }
 
+/// Two programs that both start one settings folder, nothing chosen: Play
+/// would have to ask which, so the page asks too (never "not found").
+#[test]
+fn one_settings_folder_two_programs_and_none_chosen_asks_which() {
+    let answer = decide::<PathBuf>(Vec::new(), 1, &SavedChoice::default());
+    assert_eq!(answer, PlayCopy::ChooseOne { copies: 2 });
+    // Beside another copy that does bind, still asked, never that copy.
+    let answer = decide(
+        vec![native("/home/a/.config/emu", "/usr/bin/emu")],
+        1,
+        &SavedChoice::default(),
+    );
+    assert_eq!(answer, PlayCopy::ChooseOne { copies: 2 });
+}
+
 #[test]
 fn a_write_is_refused_when_the_copy_play_uses_changed_since_the_plan() {
-    let planned = Path::new("/home/a/.config/emu");
-    let folder = PathBuf::as_path;
-    let same = PlayCopy::Exact(PathBuf::from("/home/a/.config/emu"));
-    assert_eq!(still_the_copy("PCSX2", planned, &same, folder), Ok(()));
+    let same = exact(native("/home/a/.config/emu", "/usr/bin/emu"));
+    let planned = same.same_copy().cloned().unwrap();
+    assert_eq!(still_the_copy("PCSX2", &planned, &same), Ok(()));
     let refused = Err(
         "The PCSX2 Play uses changed since this page was opened. Nothing was changed. Look again."
             .to_string(),
     );
-    let other = PlayCopy::Exact(PathBuf::from("/home/a/.var/app/org.emu.Emu/config/emu"));
-    assert_eq!(still_the_copy("PCSX2", planned, &other, folder), refused);
+    let other = exact(flatpak(
+        "/home/a/.var/app/org.emu.Emu/config/emu",
+        "org.emu.Emu",
+    ));
+    assert_eq!(still_the_copy("PCSX2", &planned, &other), refused);
+    // The same settings folder started by another program is another copy.
+    let other_program = exact(native("/home/a/.config/emu", "/opt/emu/emu"));
+    assert_eq!(still_the_copy("PCSX2", &planned, &other_program), refused);
+    // And so is the same program keeping its data somewhere else.
+    let moved_data = PlayCopy::Exact(
+        PathBuf::from("/home/a/.config/emu"),
+        SameCopy {
+            data: Some("/games/dev_hdd0".into()),
+            ..planned.clone()
+        },
+    );
+    assert_eq!(still_the_copy("PCSX2", &planned, &moved_data), refused);
     for now in [
         PlayCopy::ChooseOne { copies: 2 },
         PlayCopy::NotFound,
@@ -151,7 +198,7 @@ fn a_write_is_refused_when_the_copy_play_uses_changed_since_the_plan() {
             reason: "it can't be found".into(),
         },
     ] {
-        assert_eq!(still_the_copy("PCSX2", planned, &now, folder), refused);
+        assert_eq!(still_the_copy("PCSX2", &planned, &now), refused);
     }
 }
 
@@ -205,17 +252,20 @@ fn pcsx2_native_beside_its_flatpak_follows_the_saved_choice_with_play_s_binding(
         emulator_install_choice::without_choice(|| pcsx2_play_copy(&roots, &saved))
             .map(|profile| profile.configuration_path)
     };
-    assert_eq!(
-        answer(chosen(Choice::Path {
-            path: native_program.clone()
-        })),
-        PlayCopy::Exact(native_settings.clone())
-    );
+    let native = answer(chosen(Choice::Path {
+        path: native_program.clone(),
+    }));
+    assert_eq!(native.exact(), Some(&native_settings));
+    // What makes it that copy: its folder and the program Play starts.
+    let native_copy = native.same_copy().unwrap();
+    assert_eq!(native_copy.folder, native_settings);
+    assert_eq!(native_copy.program, native_program);
     assert_eq!(
         answer(chosen(Choice::Flatpak {
             app_id: PCSX2_FLATPAK.into()
-        })),
-        PlayCopy::Exact(flatpak_settings)
+        }))
+        .exact(),
+        Some(&flatpak_settings)
     );
     assert_eq!(
         answer(SavedChoice::default()),
@@ -325,13 +375,15 @@ fn ppsspp_native_beside_its_flatpak_packs_go_only_to_the_chosen_copy() {
 
     // (a) The chosen copy is the one, with its own settings folder.
     let native = answer(chosen(Choice::Path {
-        path: native_program,
+        path: native_program.clone(),
     }));
     let flatpak = answer(chosen(Choice::Flatpak {
         app_id: PPSSPP_FLATPAK.into(),
     }));
     assert_eq!(folder(&native), Some(native_settings.clone()));
     assert_eq!(folder(&flatpak), Some(flatpak_settings.clone()));
+    let planned = native.same_copy().cloned().unwrap();
+    assert_eq!(planned.program, native_program);
 
     // (b) None chosen: the page asks, and the install's recheck refuses
     // before anything is written.
@@ -343,7 +395,7 @@ fn ppsspp_native_beside_its_flatpak_packs_go_only_to_the_chosen_copy() {
     );
     let refused = Err(changed_sentence("PPSSPP"));
     assert_eq!(
-        crate::ppsspp_texture_mod_page::install_target_unchanged(&native_settings, &unchosen),
+        crate::ppsspp_texture_mod_page::install_target_unchanged(&planned, &unchosen),
         refused
     );
     assert_eq!(
@@ -353,11 +405,11 @@ fn ppsspp_native_beside_its_flatpak_packs_go_only_to_the_chosen_copy() {
 
     // (c) Planned for the native copy, Play now uses the Flatpak: refused.
     assert_eq!(
-        crate::ppsspp_texture_mod_page::install_target_unchanged(&native_settings, &native),
+        crate::ppsspp_texture_mod_page::install_target_unchanged(&planned, &native),
         Ok(())
     );
     assert_eq!(
-        crate::ppsspp_texture_mod_page::install_target_unchanged(&native_settings, &flatpak),
+        crate::ppsspp_texture_mod_page::install_target_unchanged(&planned, &flatpak),
         refused
     );
     assert!(matches!(
@@ -449,6 +501,9 @@ fn rpcs3_native_beside_its_flatpak_mods_go_only_to_the_chosen_copy() {
     // (a)
     assert_eq!(folder(&native), Some(machine.native_settings.clone()));
     assert_eq!(folder(&flatpak), Some(machine.flatpak_settings.clone()));
+    let planned = native.same_copy().cloned().unwrap();
+    // dev_hdd0 is part of the copy: here RPCS3's default place.
+    assert_eq!(planned.data, Some(machine.native_settings.join("dev_hdd0")));
 
     // (b) None chosen: asked, and the install never runs.
     let unchosen = machine.answer(SavedChoice::default());
@@ -461,7 +516,7 @@ fn rpcs3_native_beside_its_flatpak_mods_go_only_to_the_chosen_copy() {
         snapshot(&machine.flatpak_settings),
     );
     let mut installed = false;
-    let result = install_after_check(&machine.native_settings, &unchosen, || {
+    let result = install_after_check(&planned, &unchosen, || {
         installed = true;
         fs::write(machine.native_settings.join("mod.bin"), b"mod").map_err(|e| e.to_string())
     });
@@ -476,14 +531,20 @@ fn rpcs3_native_beside_its_flatpak_mods_go_only_to_the_chosen_copy() {
     );
 
     // (c)
+    assert_eq!(install_target_unchanged(&planned, &native), Ok(()));
     assert_eq!(
-        install_target_unchanged(&machine.native_settings, &native),
-        Ok(())
-    );
-    assert_eq!(
-        install_target_unchanged(&machine.native_settings, &flatpak),
+        install_target_unchanged(&planned, &flatpak),
         Err(changed_sentence("RPCS3"))
     );
+    // Still the chosen copy: the install runs, into that copy only.
+    let flatpak_before = snapshot(&machine.flatpak_settings);
+    let installed_into = install_after_check(&planned, &native, || {
+        let target = planned.folder.join("mod.bin");
+        fs::write(&target, b"mod").map_err(|e| e.to_string())?;
+        Ok(target)
+    });
+    assert_eq!(installed_into, Ok(machine.native_settings.join("mod.bin")));
+    assert_eq!(snapshot(&machine.flatpak_settings), flatpak_before);
     assert!(matches!(
         machine.answer(gone_choice(&machine.root, "rpcs3")),
         PlayCopy::ChosenUnusable { .. }
@@ -497,7 +558,7 @@ fn rpcs3_native_beside_its_flatpak_mods_go_only_to_the_chosen_copy() {
 #[test]
 fn rpcs3_native_beside_its_flatpak_packages_go_only_to_the_chosen_copy() {
     use crate::launch_readiness_page::ps3_package::{
-        install_target_unchanged, package_target_folder,
+        install_target_unchanged, package_target_copy, package_target_folder,
     };
     let machine = rpcs3_machine();
     // (a)
@@ -518,22 +579,15 @@ fn rpcs3_native_beside_its_flatpak_packages_go_only_to_the_chosen_copy() {
         )
     );
     // (c)
+    let native = package_target_copy(machine.native()).unwrap();
+    let flatpak = package_target_copy(machine.flatpak()).unwrap();
+    assert_eq!(install_target_unchanged(Some(&native), &native), Ok(()));
     assert_eq!(
-        install_target_unchanged(
-            Some(machine.native_settings.as_path()),
-            &machine.native_settings
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        install_target_unchanged(
-            Some(machine.native_settings.as_path()),
-            &machine.flatpak_settings
-        ),
+        install_target_unchanged(Some(&native), &flatpak),
         Err(changed_sentence("RPCS3"))
     );
     assert_eq!(
-        install_target_unchanged(None, &machine.flatpak_settings),
+        install_target_unchanged(None, &flatpak),
         Err(changed_sentence("RPCS3"))
     );
 }
@@ -598,7 +652,8 @@ fn cemu_two_settings_folders_are_never_guessed_and_packs_go_only_to_the_one() {
     );
     let before = (snapshot(&folder_a), snapshot(&folder_b));
     let mut installed = false;
-    let result = install_after_check(&folder_a, &unchosen, || {
+    let planned = only_a.same_copy().cloned().unwrap();
+    let result = install_after_check(&planned, &unchosen, || {
         installed = true;
         fs::write(folder_a.join("pack.txt"), b"pack").map_err(|e| e.to_string())
     });
@@ -607,9 +662,9 @@ fn cemu_two_settings_folders_are_never_guessed_and_packs_go_only_to_the_one() {
     assert_eq!((snapshot(&folder_a), snapshot(&folder_b)), before);
 
     // (c)
-    assert_eq!(install_target_unchanged(&folder_a, &only_a), Ok(()));
+    assert_eq!(install_target_unchanged(&planned, &only_a), Ok(()));
     assert_eq!(
-        install_target_unchanged(&folder_a, &only_b),
+        install_target_unchanged(&planned, &only_b),
         Err(changed_sentence("Cemu"))
     );
     assert!(matches!(

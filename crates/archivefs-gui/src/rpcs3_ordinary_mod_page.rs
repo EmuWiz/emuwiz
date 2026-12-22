@@ -31,15 +31,14 @@ pub struct Rpcs3OrdinaryModPageState {
     error: Option<String>,
     /// Which RPCS3 Play uses, found on a worker.
     play_copy: PlayCopyLookup<Rpcs3Profile>,
-    /// The settings folder the reviewed plan was made for.
-    planned_folder: Option<PathBuf>,
+    /// The copy (settings folder, program) the reviewed plan was made for.
+    planned_copy: Option<play_copy::SameCopy>,
     /// "Open Emulator Setup" was pressed; the host takes it.
     open_setup: bool,
     /// The Install click's check of which RPCS3 Play uses, on a worker.
     install_check: play_copy::RecheckOnWorker<Rpcs3Profile>,
-    /// The reviewed plan, its profile id and settings folder, waiting for
-    /// that check.
-    pending_install: Option<(Rpcs3OrdinaryModPlan, String, PathBuf)>,
+    /// The reviewed plan, its profile id and copy, waiting for that check.
+    pending_install: Option<(Rpcs3OrdinaryModPlan, String, play_copy::SameCopy)>,
 }
 
 impl Drop for Rpcs3OrdinaryModPageState {
@@ -64,7 +63,7 @@ impl Rpcs3OrdinaryModPageState {
         self.plan = None;
         self.applied = None;
         self.error = None;
-        self.planned_folder = None;
+        self.planned_copy = None;
         // A check still running for the previous game only reads; its
         // answer is dropped with it.
         self.install_check = play_copy::RecheckOnWorker::default();
@@ -170,7 +169,7 @@ pub(crate) fn show_rpcs3_ordinary_mod_panel(
             });
             return;
         }
-        Some(PlayCopy::Exact(profile)) => profile,
+        Some(PlayCopy::Exact(profile, same_copy)) => (profile, same_copy),
         Some(other) => {
             if play_copy::show_unanswered(ui, "RPCS3", &other) {
                 state.open_setup = true;
@@ -178,15 +177,15 @@ pub(crate) fn show_rpcs3_ordinary_mod_panel(
             return;
         }
     };
-    let profile = &profile;
+    let (profile, same_copy) = (&profile.0, &profile.1);
     if state
-        .planned_folder
+        .planned_copy
         .as_ref()
-        .is_some_and(|planned| planned != &profile.configuration_path)
+        .is_some_and(|planned| planned != same_copy)
     {
         // The copy changed under a reviewed plan: review again.
         state.plan = None;
-        state.planned_folder = None;
+        state.planned_copy = None;
     }
     let Ok(destination_root) = rpcs3_ordinary_mod_destination_root(profile, &title_id) else {
         return;
@@ -221,7 +220,7 @@ pub(crate) fn show_rpcs3_ordinary_mod_panel(
             ) {
                 Ok(plan) => {
                     state.plan = Some(plan);
-                    state.planned_folder = Some(profile.configuration_path.clone());
+                    state.planned_copy = Some(same_copy.clone());
                     state.error = None;
                 }
                 Err(error) => state.error = Some(error.to_string()),
@@ -367,16 +366,16 @@ fn show_plan(
             // Right before writing: Play must still use the RPCS3 this plan
             // was reviewed for. Found on a worker; the install follows in
             // `finish_pending_install`.
-            state.pending_install = Some((
-                plan.clone(),
-                profile_id.to_string(),
-                state.planned_folder.clone().unwrap_or_default(),
-            ));
-            state.install_check.start(|| {
-                play_copy::rpcs3_play_copy_now(
-                    &crate::emulator_setup_overrides::EmulatorPathOverrides::load(),
-                )
-            });
+            if let Some(planned) = state.planned_copy.clone() {
+                state.pending_install = Some((plan.clone(), profile_id.to_string(), planned));
+                state.install_check.start(|| {
+                    play_copy::rpcs3_play_copy_now(
+                        &crate::emulator_setup_overrides::EmulatorPathOverrides::load(),
+                    )
+                });
+            } else {
+                state.error = Some(play_copy::changed_sentence("RPCS3"));
+            }
         } else if !plan.report.complete || plan.report.summary.blocked != 0 {
             ui.label(
                 "Install is blocked until every file and destination is safe and unambiguous.",
@@ -411,7 +410,7 @@ fn finish_pending_install(state: &mut Rpcs3OrdinaryModPageState) {
 /// `install` runs only when the RPCS3 Play uses `now` has the settings
 /// folder the plan was reviewed for; otherwise nothing is written.
 pub(crate) fn install_after_check<R>(
-    planned: &Path,
+    planned: &play_copy::SameCopy,
     now: &PlayCopy<Rpcs3Profile>,
     install: impl FnOnce() -> Result<R, String>,
 ) -> Result<R, String> {
@@ -422,12 +421,10 @@ pub(crate) fn install_after_check<R>(
 /// `Ok` only when the RPCS3 Play uses now has the settings folder the plan
 /// was reviewed for.
 pub(crate) fn install_target_unchanged(
-    planned: &Path,
+    planned: &play_copy::SameCopy,
     now: &PlayCopy<Rpcs3Profile>,
 ) -> Result<(), String> {
-    play_copy::still_the_copy("RPCS3", planned, now, |profile| {
-        profile.configuration_path.as_path()
-    })
+    play_copy::still_the_copy("RPCS3", planned, now)
 }
 
 fn apply_transaction(

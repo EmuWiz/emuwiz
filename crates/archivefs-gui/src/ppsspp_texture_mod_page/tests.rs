@@ -210,12 +210,16 @@ fn ppsspp_profile_at(folder: &str) -> PpssppProfile {
 
 #[test]
 fn an_install_refuses_when_play_s_ppsspp_changed_since_the_plan() {
-    let planned = Path::new("/native/ppsspp");
+    let copy_at = |folder: &str| crate::emulator_setup::play_copy::SameCopy {
+        folder: PathBuf::from(folder),
+        program: PathBuf::from("/usr/bin/ppsspp"),
+        launch: archivefs_core::launch::installation::LaunchInstallation::Native,
+        data: None,
+    };
+    let exact_at = |folder: &str| PlayCopy::Exact(ppsspp_profile_at(folder), copy_at(folder));
+    let planned = &copy_at("/native/ppsspp");
     assert_eq!(
-        install_target_unchanged(
-            planned,
-            &PlayCopy::Exact(ppsspp_profile_at("/native/ppsspp"))
-        ),
+        install_target_unchanged(planned, &exact_at("/native/ppsspp")),
         Ok(())
     );
     let refused = Err(
@@ -223,10 +227,7 @@ fn an_install_refuses_when_play_s_ppsspp_changed_since_the_plan() {
             .to_string(),
     );
     assert_eq!(
-        install_target_unchanged(
-            planned,
-            &PlayCopy::Exact(ppsspp_profile_at("/flatpak/ppsspp"))
-        ),
+        install_target_unchanged(planned, &exact_at("/flatpak/ppsspp")),
         refused
     );
     assert_eq!(

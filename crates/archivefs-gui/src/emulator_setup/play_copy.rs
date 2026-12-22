@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 
 use archivefs_core::emulator_install_choice::{self, Choice, ChosenCopyProblem};
 use archivefs_core::launch::installation::LaunchInstallation;
+use archivefs_core::launch::rpcs3_installed::{Rpcs3HddLocation, rpcs3_dev_hdd0_location};
 use archivefs_core::patch_manager::{
-    CemuProfile, CemuProfileDiscoveryRoots, Pcsx2Profile, Pcsx2ProfileDiscoveryRoots,
-    PpssppProfile, PpssppProfileDiscoveryRoots, Rpcs3Profile, Rpcs3ProfileDiscoveryRoots,
+    CemuLaunchBlockerKind, CemuProfile, CemuProfileDiscoveryRoots, Pcsx2LaunchBlockerKind,
+    Pcsx2Profile, Pcsx2ProfileDiscoveryRoots, PpssppLaunchBlockerKind, PpssppProfile,
+    PpssppProfileDiscoveryRoots, Rpcs3LaunchBlockerKind, Rpcs3Profile, Rpcs3ProfileDiscoveryRoots,
     discover_cemu_profiles, discover_pcsx2_profiles, discover_ppsspp_profiles,
     discover_rpcs3_profiles, resolve_cemu_native_launch_binding,
     resolve_pcsx2_native_launch_binding, resolve_ppsspp_native_launch_binding,
@@ -30,8 +32,9 @@ use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator
 /// Which copy of an emulator Play uses, or why that cannot be said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PlayCopy<P> {
-    /// The settings folder (profile) Play starts. Pages act only here.
-    Exact(P),
+    /// The settings folder (profile) Play starts, and what makes it that
+    /// copy. Pages act only here, and write only while [`SameCopy`] holds.
+    Exact(P, SameCopy),
     /// More than one copy could be started and none is chosen.
     ChooseOne { copies: usize },
     /// The player chose a copy that cannot be used now.
@@ -47,7 +50,15 @@ impl<P> PlayCopy<P> {
     #[cfg(test)]
     pub(crate) fn exact(&self) -> Option<&P> {
         match self {
-            Self::Exact(profile) => Some(profile),
+            Self::Exact(profile, _) => Some(profile),
+            _ => None,
+        }
+    }
+
+    /// What makes the answer that copy; `None` unless `Exact`.
+    pub(crate) fn same_copy(&self) -> Option<&SameCopy> {
+        match self {
+            Self::Exact(_, copy) => Some(copy),
             _ => None,
         }
     }
@@ -56,7 +67,7 @@ impl<P> PlayCopy<P> {
     #[cfg(test)]
     pub(crate) fn map<Q>(self, f: impl FnOnce(P) -> Q) -> PlayCopy<Q> {
         match self {
-            Self::Exact(profile) => PlayCopy::Exact(f(profile)),
+            Self::Exact(profile, copy) => PlayCopy::Exact(f(profile), copy),
             Self::ChooseOne { copies } => PlayCopy::ChooseOne { copies },
             Self::ChosenUnusable { reason } => PlayCopy::ChosenUnusable { reason },
             Self::ChoicesUnreadable { kept_copy } => PlayCopy::ChoicesUnreadable { kept_copy },
@@ -67,7 +78,7 @@ impl<P> PlayCopy<P> {
     /// The answer without its profile, for a page's state.
     pub(crate) fn without_profile(&self) -> PlayCopy<()> {
         match self {
-            Self::Exact(_) => PlayCopy::Exact(()),
+            Self::Exact(_, copy) => PlayCopy::Exact((), copy.clone()),
             Self::ChooseOne { copies } => PlayCopy::ChooseOne { copies: *copies },
             Self::ChosenUnusable { reason } => PlayCopy::ChosenUnusable {
                 reason: reason.clone(),
@@ -82,7 +93,7 @@ impl<P> PlayCopy<P> {
     /// One heading for a page that cannot act; `None` for `Exact`.
     pub(crate) fn title(&self, emulator: &str) -> Option<String> {
         match self {
-            Self::Exact(_) => None,
+            Self::Exact(..) => None,
             Self::ChooseOne { .. } => Some(format!("Choose which {emulator} Play uses")),
             Self::ChosenUnusable { .. } => Some(format!("The {emulator} you chose can't be used")),
             Self::ChoicesUnreadable { .. } => {
@@ -95,7 +106,7 @@ impl<P> PlayCopy<P> {
     /// The plain sentence for a page that cannot act; `None` for `Exact`.
     pub(crate) fn sentence(&self, emulator: &str) -> Option<String> {
         match self {
-            Self::Exact(_) => None,
+            Self::Exact(..) => None,
             Self::ChooseOne { .. } => Some(format!(
                 "More than one {emulator} is set up. Choose the one Play uses in Emulator Setup."
             )),
@@ -259,11 +270,36 @@ impl SavedChoice {
     }
 }
 
+/// What makes a copy the same copy for a write: its settings folder, the
+/// program Play starts and how, and where it keeps its data when that is
+/// set apart from the folder (RPCS3's `dev_hdd0`). A write goes ahead only
+/// when all of them are still what the preview or plan was made for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SameCopy {
+    pub(crate) folder: PathBuf,
+    pub(crate) program: PathBuf,
+    pub(crate) launch: LaunchInstallation,
+    pub(crate) data: Option<PathBuf>,
+}
+
 /// One settings folder with the program Play's binding starts for it.
 pub(crate) struct Candidate<P> {
     pub(crate) profile: P,
+    /// The settings folder of `profile`.
+    pub(crate) folder: PathBuf,
     pub(crate) program: PathBuf,
     pub(crate) launch: LaunchInstallation,
+}
+
+/// What Play's binding said for one settings folder.
+pub(crate) enum Bound<P> {
+    /// One program starts it.
+    One(Candidate<P>),
+    /// More than one program could start it and none is distinguished
+    /// (two programs sharing one settings folder): Play would ask.
+    Ambiguous,
+    /// Nothing Play may start uses it.
+    Unusable,
 }
 
 /// Whether the program a binding starts is the chosen installation.
@@ -300,13 +336,21 @@ fn chosen_reason(problem: Option<&ChosenCopyProblem>) -> String {
 /// No copy binds and nothing is chosen: `NotFound`, not `ChosenUnusable`.
 /// Nothing was chosen, so "the copy you chose" would be untrue; and Play
 /// itself offers no copy then, so "set one up" is the honest next step.
-pub(crate) fn decide<P>(bound: Vec<Candidate<P>>, saved: &SavedChoice) -> PlayCopy<P> {
+///
+/// A settings folder that more than one program could start (`ambiguous`,
+/// counted by the caller from Play's binding) is never `NotFound`: Play
+/// would have to ask which one, so the page asks too.
+pub(crate) fn decide<P>(
+    bound: Vec<Candidate<P>>,
+    ambiguous: usize,
+    saved: &SavedChoice,
+) -> PlayCopy<P> {
     if let Some(kept_copy) = &saved.unreadable {
         return PlayCopy::ChoicesUnreadable {
             kept_copy: kept_copy.clone(),
         };
     }
-    let mut bound: Vec<P> = bound
+    let mut bound: Vec<Candidate<P>> = bound
         .into_iter()
         .filter(|candidate| {
             saved
@@ -314,16 +358,45 @@ pub(crate) fn decide<P>(bound: Vec<Candidate<P>>, saved: &SavedChoice) -> PlayCo
                 .as_ref()
                 .is_none_or(|choice| is_chosen(choice, &candidate.program, &candidate.launch))
         })
-        .map(|candidate| candidate.profile)
         .collect();
+    if ambiguous > 0 {
+        return PlayCopy::ChooseOne {
+            copies: (bound.len() + ambiguous).max(2),
+        };
+    }
     match bound.len() {
-        1 => PlayCopy::Exact(bound.remove(0)),
+        1 => {
+            let candidate = bound.remove(0);
+            PlayCopy::Exact(
+                candidate.profile,
+                SameCopy {
+                    folder: candidate.folder,
+                    program: candidate.program,
+                    launch: candidate.launch,
+                    data: None,
+                },
+            )
+        }
         0 if saved.chosen.is_some() => PlayCopy::ChosenUnusable {
             reason: chosen_reason(saved.problem.as_ref()),
         },
         0 => PlayCopy::NotFound,
         copies => PlayCopy::ChooseOne { copies },
     }
+}
+
+/// [`decide`] over each settings folder's binding answer.
+pub(crate) fn decide_bound<P>(answers: Vec<Bound<P>>, saved: &SavedChoice) -> PlayCopy<P> {
+    let mut bound = Vec::new();
+    let mut ambiguous = 0;
+    for answer in answers {
+        match answer {
+            Bound::One(candidate) => bound.push(candidate),
+            Bound::Ambiguous => ambiguous += 1,
+            Bound::Unusable => {}
+        }
+    }
+    decide(bound, ambiguous, saved)
 }
 
 /// The sentence a writer shows when the copy changed before its write.
@@ -333,16 +406,16 @@ pub(crate) fn changed_sentence(emulator: &str) -> String {
     )
 }
 
-/// Right before a write: `Ok` only when Play still uses the settings folder
-/// the preview or plan was made for.
+/// Right before a write: `Ok` only when Play still uses the copy the
+/// preview or plan was made for: the same settings folder, the same program
+/// started the same way, and the same data folder.
 pub(crate) fn still_the_copy<P>(
     emulator: &str,
-    planned_folder: &Path,
+    planned: &SameCopy,
     now: &PlayCopy<P>,
-    folder_of: impl Fn(&P) -> &Path,
 ) -> Result<(), String> {
-    match now {
-        PlayCopy::Exact(profile) if folder_of(profile) == planned_folder => Ok(()),
+    match now.same_copy() {
+        Some(copy) if copy == planned => Ok(()),
         _ => Err(changed_sentence(emulator)),
     }
 }
@@ -404,56 +477,85 @@ pub(crate) fn pcsx2_play_copy(
     let profiles = discover_pcsx2_profiles(roots)
         .map(|discovery| discovery.profiles)
         .unwrap_or_default();
-    let bound = profiles
+    let answers = profiles
         .into_iter()
-        .filter_map(|profile| {
-            let binding = resolve_pcsx2_native_launch_binding(&profile, roots).ok()?;
-            Some(Candidate {
-                program: binding.executable,
-                launch: binding.installation,
-                profile,
-            })
-        })
+        .map(
+            |profile| match resolve_pcsx2_native_launch_binding(&profile, roots) {
+                Ok(binding) => Bound::One(Candidate {
+                    folder: profile.configuration_path.clone(),
+                    program: binding.executable,
+                    launch: binding.installation,
+                    profile,
+                }),
+                Err(blocker) if blocker.kind == Pcsx2LaunchBlockerKind::AmbiguousExecutable => {
+                    Bound::Ambiguous
+                }
+                Err(_) => Bound::Unusable,
+            },
+        )
         .collect();
-    decide(bound, saved)
+    decide_bound(answers, saved)
 }
 
 pub(crate) fn ppsspp_play_copy(
     roots: &PpssppProfileDiscoveryRoots,
     saved: &SavedChoice,
 ) -> PlayCopy<PpssppProfile> {
-    let bound = discover_ppsspp_profiles(roots)
+    let answers = discover_ppsspp_profiles(roots)
         .profiles
         .into_iter()
-        .filter_map(|profile| {
-            let binding = resolve_ppsspp_native_launch_binding(&profile).ok()?;
-            Some(Candidate {
-                program: binding.executable,
-                launch: binding.installation,
-                profile,
-            })
-        })
+        .map(
+            |profile| match resolve_ppsspp_native_launch_binding(&profile) {
+                Ok(binding) => Bound::One(Candidate {
+                    folder: profile.configuration_path.clone(),
+                    program: binding.executable,
+                    launch: binding.installation,
+                    profile,
+                }),
+                Err(blocker) if blocker.kind == PpssppLaunchBlockerKind::AmbiguousExecutable => {
+                    Bound::Ambiguous
+                }
+                Err(_) => Bound::Unusable,
+            },
+        )
         .collect();
-    decide(bound, saved)
+    decide_bound(answers, saved)
 }
 
 pub(crate) fn rpcs3_play_copy(
     roots: &Rpcs3ProfileDiscoveryRoots,
     saved: &SavedChoice,
 ) -> PlayCopy<Rpcs3Profile> {
-    let bound = discover_rpcs3_profiles(roots)
+    let answers = discover_rpcs3_profiles(roots)
         .profiles
         .into_iter()
-        .filter_map(|profile| {
-            let binding = resolve_rpcs3_native_launch_binding(&profile).ok()?;
-            Some(Candidate {
-                program: binding.executable,
-                launch: binding.installation,
-                profile,
-            })
-        })
+        .map(
+            |profile| match resolve_rpcs3_native_launch_binding(&profile) {
+                Ok(binding) => Bound::One(Candidate {
+                    folder: profile.configuration_path.clone(),
+                    program: binding.executable,
+                    launch: binding.installation,
+                    profile,
+                }),
+                Err(blocker) if blocker.kind == Rpcs3LaunchBlockerKind::AmbiguousExecutable => {
+                    Bound::Ambiguous
+                }
+                Err(_) => Bound::Unusable,
+            },
+        )
         .collect();
-    decide(bound, saved)
+    // RPCS3 keeps installed games and saves in `dev_hdd0`, which its own
+    // `vfs.yml` may move: part of what makes it the same copy.
+    match decide_bound(answers, saved) {
+        PlayCopy::Exact(profile, mut copy) => {
+            copy.data = match rpcs3_dev_hdd0_location(&profile.configuration_path) {
+                Rpcs3HddLocation::Default(path) | Rpcs3HddLocation::Custom(path) => Some(path),
+                Rpcs3HddLocation::Unresolved(_) => None,
+            };
+            PlayCopy::Exact(profile, copy)
+        }
+        other => other,
+    }
 }
 
 /// Cemu: native programs only. Its finder keeps every program when the
@@ -464,19 +566,25 @@ pub(crate) fn cemu_play_copy(
     roots: &CemuProfileDiscoveryRoots,
     saved: &SavedChoice,
 ) -> PlayCopy<CemuProfile> {
-    let bound = discover_cemu_profiles(roots)
+    let answers = discover_cemu_profiles(roots)
         .profiles
         .into_iter()
-        .filter_map(|profile| {
-            let binding = resolve_cemu_native_launch_binding(&profile).ok()?;
-            Some(Candidate {
-                program: binding.executable,
-                launch: LaunchInstallation::Native,
-                profile,
-            })
-        })
+        .map(
+            |profile| match resolve_cemu_native_launch_binding(&profile) {
+                Ok(binding) => Bound::One(Candidate {
+                    folder: profile.configuration_path.clone(),
+                    program: binding.executable,
+                    launch: LaunchInstallation::Native,
+                    profile,
+                }),
+                Err(blocker) if blocker.kind == CemuLaunchBlockerKind::AmbiguousExecutable => {
+                    Bound::Ambiguous
+                }
+                Err(_) => Bound::Unusable,
+            },
+        )
         .collect();
-    decide(bound, saved)
+    decide_bound(answers, saved)
 }
 
 /// The PCSX2 Play uses now. Production only.
@@ -484,7 +592,7 @@ pub(crate) fn pcsx2_play_copy_now() -> PlayCopy<Pcsx2Profile> {
     let saved = SavedChoice::current("pcsx2");
     match pcsx2_play_roots(&managed_appimages("PCSX2")) {
         Ok(roots) => pcsx2_play_copy(&roots, &saved),
-        Err(_) => decide(Vec::new(), &saved),
+        Err(_) => decide(Vec::new(), 0, &saved),
     }
 }
 
@@ -493,7 +601,7 @@ pub(crate) fn ppsspp_play_copy_now(overrides: &EmulatorPathOverrides) -> PlayCop
     let saved = SavedChoice::current("ppsspp");
     match ppsspp_play_roots(overrides, &managed_appimages("PPSSPP")) {
         Some(roots) => ppsspp_play_copy(&roots, &saved),
-        None => decide(Vec::new(), &saved),
+        None => decide(Vec::new(), 0, &saved),
     }
 }
 
@@ -502,7 +610,7 @@ pub(crate) fn rpcs3_play_copy_now(overrides: &EmulatorPathOverrides) -> PlayCopy
     let saved = SavedChoice::current("rpcs3");
     match rpcs3_play_roots(overrides, &managed_appimages("RPCS3")) {
         Some(roots) => rpcs3_play_copy(&roots, &saved),
-        None => decide(Vec::new(), &saved),
+        None => decide(Vec::new(), 0, &saved),
     }
 }
 
@@ -511,7 +619,7 @@ pub(crate) fn cemu_play_copy_now() -> PlayCopy<CemuProfile> {
     let saved = SavedChoice::current("cemu");
     match CemuProfileDiscoveryRoots::from_environment() {
         Ok(roots) => cemu_play_copy(&roots, &saved),
-        Err(_) => decide(Vec::new(), &saved),
+        Err(_) => decide(Vec::new(), 0, &saved),
     }
 }
 

@@ -30,8 +30,9 @@ pub(crate) fn is_package(path: &Path) -> bool {
 struct Emulator {
     binding: Rpcs3LaunchBinding,
     dev_hdd0: PathBuf,
-    /// The settings folder of the RPCS3 Play uses.
-    configuration_path: PathBuf,
+    /// What makes it the copy Play uses: its settings folder, program and
+    /// `dev_hdd0`.
+    same_copy: play_copy::SameCopy,
 }
 
 /// Where RPCS3 keeps `dev_hdd0` for this profile: the folder its own
@@ -53,8 +54,8 @@ fn find_emulator() -> Result<Emulator, String> {
 fn emulator_from(
     answer: PlayCopy<archivefs_core::patch_manager::Rpcs3Profile>,
 ) -> Result<Emulator, String> {
-    let profile = match answer {
-        PlayCopy::Exact(profile) => profile,
+    let (profile, same_copy) = match answer {
+        PlayCopy::Exact(profile, same_copy) => (profile, same_copy),
         PlayCopy::NotFound => {
             return Err("RPCS3 was not found. Set it up in Emulator Setup first.".into());
         }
@@ -65,7 +66,7 @@ fn emulator_from(
     Ok(Emulator {
         binding,
         dev_hdd0,
-        configuration_path: profile.configuration_path,
+        same_copy,
     })
 }
 
@@ -172,7 +173,7 @@ pub(crate) struct Controller {
     play_wanted: bool,
     /// The RPCS3 settings folder the install preview was shown for; Install
     /// now refuses when the fresh check names another.
-    previewed_with: Option<PathBuf>,
+    previewed_with: Option<play_copy::SameCopy>,
     checker: fn(&Path) -> Checked,
 }
 
@@ -369,7 +370,7 @@ impl Controller {
                                 .emulator
                                 .as_ref()
                                 .ok()
-                                .map(|emulator| emulator.configuration_path.clone());
+                                .map(|emulator| emulator.same_copy.clone());
                         }
                         if ui.button(wording::CHECK_AGAIN).clicked() {
                             again = true;
@@ -513,7 +514,7 @@ impl Controller {
         };
         // The fresh check must still name the RPCS3 the preview was for.
         if let Err(sentence) =
-            install_target_unchanged(self.previewed_with.as_deref(), &emulator.configuration_path)
+            install_target_unchanged(self.previewed_with.as_ref(), &emulator.same_copy)
         {
             return Flow::Result(sentence);
         }
@@ -544,11 +545,23 @@ impl Controller {
 pub(crate) fn package_target_folder(
     answer: PlayCopy<archivefs_core::patch_manager::Rpcs3Profile>,
 ) -> Result<PathBuf, String> {
-    emulator_from(answer).map(|emulator| emulator.configuration_path)
+    emulator_from(answer).map(|emulator| emulator.same_copy.folder)
 }
 
-/// `Ok` only when the RPCS3 of the fresh check is the one previewed.
-pub(crate) fn install_target_unchanged(previewed: Option<&Path>, now: &Path) -> Result<(), String> {
+/// What makes the copy a package would be installed with that copy.
+#[cfg(test)]
+pub(crate) fn package_target_copy(
+    answer: PlayCopy<archivefs_core::patch_manager::Rpcs3Profile>,
+) -> Result<play_copy::SameCopy, String> {
+    emulator_from(answer).map(|emulator| emulator.same_copy)
+}
+
+/// `Ok` only when the RPCS3 of the fresh check is the one previewed: the
+/// same settings folder, program and `dev_hdd0`.
+pub(crate) fn install_target_unchanged(
+    previewed: Option<&play_copy::SameCopy>,
+    now: &play_copy::SameCopy,
+) -> Result<(), String> {
     if previewed == Some(now) {
         Ok(())
     } else {
@@ -612,17 +625,31 @@ mod tests {
 
     #[test]
     fn install_now_refuses_when_play_s_rpcs3_changed_since_the_preview() {
-        let native = Path::new("/native/rpcs3");
-        assert_eq!(install_target_unchanged(Some(native), native), Ok(()));
+        let copy = |folder: &str, dev_hdd0: &str| play_copy::SameCopy {
+            folder: PathBuf::from(folder),
+            program: PathBuf::from("/usr/bin/rpcs3"),
+            launch: archivefs_core::launch::installation::LaunchInstallation::Native,
+            data: Some(PathBuf::from(dev_hdd0)),
+        };
+        let native = copy("/native/rpcs3", "/native/rpcs3/dev_hdd0");
+        assert_eq!(install_target_unchanged(Some(&native), &native), Ok(()));
         let refused = Err(
             "The RPCS3 Play uses changed since this page was opened. Nothing was changed. Look again."
                 .to_string(),
         );
         assert_eq!(
-            install_target_unchanged(Some(native), Path::new("/flatpak/rpcs3")),
+            install_target_unchanged(
+                Some(&native),
+                &copy("/flatpak/rpcs3", "/flatpak/rpcs3/dev_hdd0")
+            ),
             refused
         );
-        assert_eq!(install_target_unchanged(None, native), refused);
+        // The same settings folder whose dev_hdd0 moved is another place.
+        assert_eq!(
+            install_target_unchanged(Some(&native), &copy("/native/rpcs3", "/games/dev_hdd0")),
+            refused
+        );
+        assert_eq!(install_target_unchanged(None, &native), refused);
     }
 
     #[test]

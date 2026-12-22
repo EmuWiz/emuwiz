@@ -31,8 +31,8 @@ pub struct CemuGraphicPackPageState {
     confirm_replace: bool,
     /// Which Cemu Play uses, found on a worker.
     play_copy: PlayCopyLookup<CemuProfile>,
-    /// The settings folder the reviewed plan was made for.
-    planned_folder: Option<PathBuf>,
+    /// The copy (settings folder, program) the reviewed plan was made for.
+    planned_copy: Option<play_copy::SameCopy>,
     /// "Open Emulator Setup" was pressed; the host takes it.
     open_setup: bool,
     /// The Install click's work on a worker: the check of which Cemu Play
@@ -62,7 +62,7 @@ impl CemuGraphicPackPageState {
         self.plan = None;
         self.applied = None;
         self.error = None;
-        self.planned_folder = None;
+        self.planned_copy = None;
         self.confirm_replace = false;
         // An install already running finishes on its worker with its own
         // journal; its answer belonged to the previous game's page.
@@ -163,7 +163,7 @@ pub fn show_cemu_graphic_pack_panel(
             });
             return;
         }
-        Some(PlayCopy::Exact(profile)) => profile,
+        Some(PlayCopy::Exact(profile, same_copy)) => (profile, same_copy),
         Some(other) => {
             if play_copy::show_unanswered(ui, "Cemu", &other) {
                 state.open_setup = true;
@@ -171,15 +171,15 @@ pub fn show_cemu_graphic_pack_panel(
             return;
         }
     };
-    let profile = &profile;
+    let (profile, same_copy) = (&profile.0, &profile.1);
     if state
-        .planned_folder
+        .planned_copy
         .as_ref()
-        .is_some_and(|planned| planned != &profile.configuration_path)
+        .is_some_and(|planned| planned != same_copy)
     {
         // The copy changed under a reviewed plan: review again.
         state.plan = None;
-        state.planned_folder = None;
+        state.planned_copy = None;
     }
     let Ok(destination_root) = cemu_graphic_packs_root(profile) else {
         return;
@@ -220,7 +220,7 @@ pub fn show_cemu_graphic_pack_panel(
             }) {
                 Ok(plan) => {
                     state.plan = Some(plan);
-                    state.planned_folder = Some(profile.configuration_path.clone());
+                    state.planned_copy = Some(same_copy.clone());
                     state.error = None;
                 }
                 Err(error) => state.error = Some(error.to_string()),
@@ -364,12 +364,16 @@ fn show_plan(
             {
                 // Right before writing: Play must still use the Cemu this
                 // plan was reviewed for. Checked and installed on a worker.
-                let planned = state.planned_folder.clone().unwrap_or_default();
+                let planned = state.planned_copy.clone();
                 let plan = plan.clone();
                 let profile_id = profile_id.to_string();
                 let (sender, receiver) = std::sync::mpsc::channel();
                 crate::gui_v2::backend::spawn_worker(move || {
                     let now = play_copy::cemu_play_copy_now();
+                    let Some(planned) = planned else {
+                        let _ = sender.send(Err(play_copy::changed_sentence("Cemu")));
+                        return;
+                    };
                     let result = install_after_check(&planned, &now, || {
                         build_cemu_graphic_pack_transaction_plan(&plan, &profile_id)
                             .map_err(|error| error.to_string())
@@ -412,7 +416,7 @@ fn finish_install(state: &mut CemuGraphicPackPageState) {
 /// `install` runs only when the Cemu Play uses `now` has the settings
 /// folder the plan was reviewed for; otherwise nothing is written.
 pub(crate) fn install_after_check<R>(
-    planned: &Path,
+    planned: &play_copy::SameCopy,
     now: &PlayCopy<CemuProfile>,
     install: impl FnOnce() -> Result<R, String>,
 ) -> Result<R, String> {
@@ -423,12 +427,10 @@ pub(crate) fn install_after_check<R>(
 /// `Ok` only when the Cemu Play uses now has the settings folder the plan
 /// was reviewed for.
 pub(crate) fn install_target_unchanged(
-    planned: &Path,
+    planned: &play_copy::SameCopy,
     now: &PlayCopy<CemuProfile>,
 ) -> Result<(), String> {
-    play_copy::still_the_copy("Cemu", planned, now, |profile| {
-        profile.configuration_path.as_path()
-    })
+    play_copy::still_the_copy("Cemu", planned, now)
 }
 
 fn apply_transaction(

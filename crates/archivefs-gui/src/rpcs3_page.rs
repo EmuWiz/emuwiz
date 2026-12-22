@@ -76,7 +76,7 @@ pub(crate) fn gather_rpcs3_status(verified_title_id: Option<String>) -> Rpcs3Sta
     // the saved choice: the one settings folder Play starts, or why not.
     let overrides = crate::emulator_setup_overrides::EmulatorPathOverrides::load();
     let profile = match play_copy::rpcs3_play_copy_now(&overrides) {
-        PlayCopy::Exact(profile) => profile,
+        PlayCopy::Exact(profile, _) => profile,
         PlayCopy::NotFound => return Rpcs3StatusOutcome::NotFound,
         other => return Rpcs3StatusOutcome::NotDecided(other.without_profile()),
     };
