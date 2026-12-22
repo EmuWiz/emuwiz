@@ -7154,6 +7154,30 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
+    /// After a restart the saved program setting names the chosen copy under
+    /// another kind than the scan does, so the scan calls it broken. The
+    /// choice itself is found, so the card must not say "Needs attention".
+    #[test]
+    fn a_chosen_copy_that_is_found_never_needs_attention_after_a_restart() {
+        for (emulator_id, app_id) in ASSESSED {
+            let mut scanned = native_and_flatpak(emulator_id, app_id);
+            scanned.state = LifecycleState::Broken;
+            scanned.stale_selected = true;
+            let chosen = choices(
+                emulator_id,
+                Choice::Path {
+                    path: native_path(emulator_id),
+                },
+            );
+            let view = lifecycle_setup_view(&[scanned.clone()], &chosen);
+            assert!(!view[0].stale_selected, "{emulator_id}");
+            assert_eq!(view[0].state, LifecycleState::MultipleInstallations);
+            let text = render(&[scanned], &chosen);
+            assert!(!text.contains("Needs attention"), "{emulator_id}\n{text}");
+            assert_eq!(text.matches(SELECTED).count(), 1, "{emulator_id}\n{text}");
+        }
+    }
+
     #[test]
     fn a_chosen_copy_that_is_gone_offers_both_copies() {
         for (emulator_id, app_id) in ASSESSED {

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use archivefs_core::emulator_lifecycle::{EmulatorLifecycleProjection, LifecycleState};
+use archivefs_core::emulator_lifecycle::{EmulatorLifecycleProjection, lifecycle_state};
 
 pub(crate) use archivefs_core::emulator_install_choice::{
     Choice, all, chosen_program, forget, set, start_fresh_choices, unreadable_choices_file,
@@ -33,8 +33,8 @@ pub(crate) fn apply(
         }
         projection.stale_selected = found.is_none();
         projection.selected = found;
-        if projection.stale_selected {
-            projection.state = LifecycleState::Broken;
-        }
+        // From the installations as they are now: a choice that was found
+        // never keeps a "needs attention" set from the saved program setting.
+        projection.state = lifecycle_state(&projection.installations, projection.stale_selected);
     }
 }

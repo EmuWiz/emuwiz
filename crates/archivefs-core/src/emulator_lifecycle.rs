@@ -829,41 +829,7 @@ pub fn inspect_all_emulator_lifecycles(
             .find(|item| item.selected)
             .map(|item| item.exact_binding.clone());
         let stale_selected = has_selection && selected.is_none();
-        let state = if stale_selected {
-            LifecycleState::Broken
-        } else if installations.len() > 1 {
-            LifecycleState::MultipleInstallations
-        } else if installations.is_empty() {
-            LifecycleState::Missing
-        } else if installations.iter().any(|i| {
-            matches!(
-                i.local_health,
-                LocalHealth::MissingExecutable
-                    | LocalHealth::ChangedExecutable
-                    | LocalHealth::ManifestMismatch
-                    | LocalHealth::BrokenProfile
-            )
-        }) {
-            LifecycleState::Broken
-        } else if installations.iter().any(|i| i.version.version.is_none()) {
-            LifecycleState::InstalledUnknownVersion
-        } else if installations
-            .iter()
-            .any(|i| i.update_status == Some(UpdateStatus::UpdateAvailable))
-        {
-            LifecycleState::InstalledUpdateAvailable
-        } else if installations.iter().any(|i| {
-            matches!(
-                i.ownership_category,
-                OwnershipCategory::FlatpakManaged
-                    | OwnershipCategory::SystemPackageManaged
-                    | OwnershipCategory::PortableUserManaged
-            )
-        }) {
-            LifecycleState::ManagedExternally
-        } else {
-            LifecycleState::InstalledCurrent
-        };
+        let state = lifecycle_state(&installations, stale_selected);
         result.push(EmulatorLifecycleProjection {
             schema_version: LIFECYCLE_SCHEMA_VERSION,
             emulator_id: id,
@@ -874,6 +840,52 @@ pub fn inspect_all_emulator_lifecycles(
         });
     }
     result
+}
+
+/// One emulator's state from its installations: a stale choice is
+/// `Broken`, then several copies, none, a broken copy, an unknown version,
+/// an update, an externally managed copy, else current. The one rule, also
+/// used when the saved installation choice is applied afterwards.
+#[must_use]
+pub fn lifecycle_state(
+    installations: &[EmulatorLifecycleInstallation],
+    stale_selected: bool,
+) -> LifecycleState {
+    if stale_selected {
+        LifecycleState::Broken
+    } else if installations.len() > 1 {
+        LifecycleState::MultipleInstallations
+    } else if installations.is_empty() {
+        LifecycleState::Missing
+    } else if installations.iter().any(|i| {
+        matches!(
+            i.local_health,
+            LocalHealth::MissingExecutable
+                | LocalHealth::ChangedExecutable
+                | LocalHealth::ManifestMismatch
+                | LocalHealth::BrokenProfile
+        )
+    }) {
+        LifecycleState::Broken
+    } else if installations.iter().any(|i| i.version.version.is_none()) {
+        LifecycleState::InstalledUnknownVersion
+    } else if installations
+        .iter()
+        .any(|i| i.update_status == Some(UpdateStatus::UpdateAvailable))
+    {
+        LifecycleState::InstalledUpdateAvailable
+    } else if installations.iter().any(|i| {
+        matches!(
+            i.ownership_category,
+            OwnershipCategory::FlatpakManaged
+                | OwnershipCategory::SystemPackageManaged
+                | OwnershipCategory::PortableUserManaged
+        )
+    }) {
+        LifecycleState::ManagedExternally
+    } else {
+        LifecycleState::InstalledCurrent
+    }
 }
 
 /// Inspect one canonical identity, including a deliberate `Missing` result
