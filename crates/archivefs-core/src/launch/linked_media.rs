@@ -614,7 +614,14 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
     let dir = root.join(&key);
     real_folder(&dir)?;
     let previous = read_manifest(&dir, &media.link)?;
-    let was_ours = |name: &Path| previous.iter().find(|entry| entry.name() == name);
+    // Every record of a name: after an interrupted rebuild with a changed
+    // target, both the old and the new may be what sits on disk.
+    let was_ours = |name: &Path| -> Vec<&ManagedEntry> {
+        previous
+            .iter()
+            .filter(|entry| entry.name() == name)
+            .collect()
+    };
 
     // Written before anything is made: if EmuWiz stops partway, the record
     // already names what may exist, so the next launch (or the crash cleanup)
@@ -646,13 +653,12 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
             name: media.launch_name(),
             sha256: sha256_hex(&media.descriptor_body),
         });
-        // What was recorded before stays unless this layout names it again.
-        let mut intended: Vec<ManagedEntry> = previous
-            .iter()
-            .filter(|old| !planned.iter().any(|new| new.name() == old.name()))
-            .cloned()
-            .collect();
-        intended.extend(planned);
+        // What was recorded before stays unless this layout names it again
+        // the same way. A name that is now made differently (another link
+        // target, another descriptor) keeps its old record beside the new
+        // one until the rebuild is done: if EmuWiz stops between, either may
+        // be on disk and each is provably its own.
+        let intended = intended_entries(&previous, planned);
         write_manifest(&dir, &media.link, &intended)?;
     }
 
@@ -678,15 +684,21 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
             name: member.name.clone(),
             target: member.real.clone(),
         };
-        occupied_by_other(&path, was_ours(&member.name))?;
+        occupied_by_other(&path, &was_ours(&member.name))?;
         replace_link(&dir, &path, &member.real)?;
         entries.push(entry);
     }
     let launch_name = media.launch_name();
     let launch_path = dir.join(&launch_name);
-    if let Some(entry) = was_ours(&launch_name).filter(|_| launch_path.exists())
-        && !proves(&launch_path, entry)
-        && matches!(entry, ManagedEntry::Descriptor { .. })
+    let recorded_launch = was_ours(&launch_name);
+    if launch_path.exists()
+        && !recorded_launch.is_empty()
+        && !recorded_launch
+            .iter()
+            .any(|entry| proves(&launch_path, entry))
+        && recorded_launch
+            .iter()
+            .all(|entry| matches!(entry, ManagedEntry::Descriptor { .. }))
     {
         // Changed by something else (an emulator, a person): keep it.
         let aside = dir.join(format!(
@@ -698,7 +710,7 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
             format!("{} could not be kept aside: {error}", launch_path.display())
         })?;
     } else {
-        occupied_by_other(&launch_path, was_ours(&launch_name))?;
+        occupied_by_other(&launch_path, &recorded_launch)?;
     }
     replace_file(&dir, &launch_path, &media.descriptor_body)?;
     entries.push(ManagedEntry::Descriptor {
@@ -725,12 +737,24 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
     })
 }
 
+/// The record written before a rebuild: the old entries the new layout does
+/// not make the same way, then the new ones.
+fn intended_entries(previous: &[ManagedEntry], planned: Vec<ManagedEntry>) -> Vec<ManagedEntry> {
+    let mut intended: Vec<ManagedEntry> = previous
+        .iter()
+        .filter(|old| !planned.iter().any(|new| new == *old))
+        .cloned()
+        .collect();
+    intended.extend(planned);
+    intended
+}
+
 /// Refuses when something this layout did not make sits at `path`.
-fn occupied_by_other(path: &Path, recorded: Option<&ManagedEntry>) -> Result<(), String> {
+fn occupied_by_other(path: &Path, recorded: &[&ManagedEntry]) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("{} cannot be examined: {error}", path.display())),
-        Ok(_) if recorded.is_some_and(|entry| proves(path, entry)) => Ok(()),
+        Ok(_) if recorded.iter().any(|entry| proves(path, entry)) => Ok(()),
         Ok(_) => Err(format!(
             "{} holds a file EmuWiz did not put there; it is left as it is, so this layout \
              cannot be prepared",
@@ -745,6 +769,15 @@ fn remove_entries(dir: &Path, entries: &[ManagedEntry], report: &mut RetireRepor
     let mut folders = Vec::new();
     for entry in entries {
         let path = dir.join(entry.name());
+        // A name recorded twice (an interrupted rebuild): the record that
+        // proves what is there decides; the other is not a complaint.
+        if !proves(&path, entry)
+            && entries
+                .iter()
+                .any(|other| other.name() == entry.name() && other != entry && proves(&path, other))
+        {
+            continue;
+        }
         if matches!(entry, ManagedEntry::Folder { .. }) {
             folders.push(path);
             continue;

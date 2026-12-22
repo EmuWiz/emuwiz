@@ -847,3 +847,44 @@ fn a_process_entry_that_never_answers_ends_the_scan_at_the_limit_as_in_use() {
     // Let the abandoned reader go.
     drop(fs::OpenOptions::new().write(true).open(&cmdline));
 }
+
+/// A rebuild whose link target changed writes its record before it makes
+/// anything. If EmuWiz stops between, the old link may still be on disk: it
+/// must still be recognised as EmuWiz's own, or the game is refused for good.
+#[test]
+fn a_rebuild_with_a_changed_link_target_still_proves_the_old_link_after_a_stop() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Moved");
+    let link = f.link("library/psx/Moved.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    let old = staged.entries.clone();
+    drop(staged);
+    // The same names, made another way (a member's link now points elsewhere).
+    let moved: Vec<ManagedEntry> = old
+        .iter()
+        .map(|entry| match entry {
+            ManagedEntry::Link { name, .. } => ManagedEntry::Link {
+                name: name.clone(),
+                target: PathBuf::from("/somewhere/else").join(name),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    let written = intended_entries(&old, moved.clone());
+    for entry in old.iter().chain(moved.iter()) {
+        assert!(written.contains(entry), "{entry:?} must stay recorded");
+    }
+    // Stopped after the record, before the links: the disk holds the old
+    // links, the record both.
+    write_manifest(&dir, &media.link, &written).unwrap();
+    let again = stage_linked_media(&f.managed(), &media)
+        .expect("the old links are EmuWiz's own and are replaced, not refused");
+    drop(again);
+    // A record holding both names the same path twice: the clean-up judges
+    // each by what is on disk and retires the layout without complaint.
+    write_manifest(&dir, &media.link, &written).unwrap();
+    let report = retire_idle_linked_layouts(&f.managed());
+    assert!(!dir.exists(), "{report:?}");
+}
