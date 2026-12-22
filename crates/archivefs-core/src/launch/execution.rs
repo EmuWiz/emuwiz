@@ -1472,7 +1472,7 @@ impl LaunchedRetroArchProcess {
             if let Some(layout) = self.linked_media.take() {
                 // Removes only the links EmuWiz made; anything else in the
                 // folder (a save the core wrote there) stays.
-                super::linked_media::retire_linked_media(layout);
+                super::linked_media::retire_linked_media_in_background(layout);
             }
         }
         self.watched.poll()

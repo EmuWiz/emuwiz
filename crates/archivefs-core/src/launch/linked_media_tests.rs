@@ -569,7 +569,12 @@ fn what_the_process_scan_cannot_determine_counts_as_in_use() {
     // The layout was last changed 500 s after boot; "started" below is
     // seconds after boot.
     let changed = Some(UNIX_EPOCH + Duration::from_secs(boot + 500));
-    let scan = |proc_root: &Path| layout_in_use_in(proc_root, &dir, 1, euid, changed);
+    let probe = LayoutProbe {
+        names: vec![dir.clone()],
+        created: changed,
+    };
+    let scan =
+        |proc_root: &Path| layouts_in_use_in(proc_root, std::slice::from_ref(&probe), 1, euid)[0];
     let root = Path::new("/");
 
     // No process folder at all: unknown.
@@ -612,10 +617,20 @@ fn what_the_process_scan_cannot_determine_counts_as_in_use() {
 
     // A Flatpak sandbox started after the change is kept while it runs; one
     // that started before it is not.
-    let sandbox: &[u8] = b"bwrap\x00/.flatpak-info\x00";
-    fake_proc(&proc_root, euid, boot, &[(203, sandbox, Some(root), 900)]);
+    let sandbox = |started: u64| {
+        fake_proc(
+            &proc_root,
+            euid,
+            boot,
+            &[(203, b"bwrap\x00--args\x003\x00", Some(root), started)],
+        );
+        // A real Flatpak's command line does not say so; its root does.
+        fs::create_dir_all(proc_root.join("203/root")).unwrap();
+        fs::write(proc_root.join("203/root/.flatpak-info"), b"[Application]").unwrap();
+    };
+    sandbox(900);
     assert!(scan(&proc_root));
-    fake_proc(&proc_root, euid, boot, &[(203, sandbox, Some(root), 100)]);
+    sandbox(100);
     assert!(!scan(&proc_root));
     fs::remove_dir_all(proc_root.join("203")).unwrap();
 
@@ -680,6 +695,63 @@ fn a_layouts_creation_time_never_moves_so_a_running_emulator_is_never_ruled_out(
     fs::write(proc_root.join("300/cwd"), b"x").unwrap();
     assert!(!layout_in_use(&dir));
     TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+}
+
+/// EmuWiz died during a game and was restarted: the same game is started
+/// again, finds the folder, and that second start ends first. It must not
+/// take the layout from under the first, which is still running.
+#[test]
+fn a_second_launch_ending_does_not_take_the_layout_from_a_game_still_running() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Twice");
+    let link = f.link("library/psx/Twice.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let first = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = first.dir.clone();
+    let mut emulator = std::process::Command::new("sleep")
+        .arg("5")
+        .arg(&first.launch_path)
+        .spawn()
+        .unwrap();
+    // EmuWiz died with the first game: its lock is gone, the layout is not.
+    drop(first);
+    let second = stage_linked_media(&f.managed(), &media).unwrap();
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(PathBuf::from("/proc")));
+    let report = retire_linked_media(second);
+    let still_there = fs::read_dir(&dir).map(|folder| folder.count()).unwrap_or(0);
+    let _ = emulator.kill();
+    let _ = emulator.wait();
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+    assert_eq!(report.busy, vec![dir.clone()], "{report:?}");
+    assert!(
+        still_there > 0,
+        "the running game's layout was taken: {report:?}"
+    );
+}
+
+/// A creation time in the future is unknown, and a record that never had one
+/// stays without when it is written again.
+#[test]
+fn a_future_creation_time_is_unknown_and_an_old_record_stays_without_one() {
+    let f = Fixture::new();
+    let cue = f.psx_disc("store", "Future");
+    let link = f.link("library/psx/Future.cue", &cue);
+    let media = resolve_linked_media(&link).unwrap().unwrap();
+    let staged = stage_linked_media(&f.managed(), &media).unwrap();
+    let dir = staged.dir.clone();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join(MANIFEST)).unwrap()).unwrap();
+    record["created"] = serde_json::json!(u32::MAX as u64 * 4);
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(
+        layout_creation(&dir).is_none(),
+        "a time in the future counts as unknown"
+    );
+    // A record from before the creation time existed: written again, it stays empty.
+    record.as_object_mut().unwrap().remove("created");
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&record).unwrap()).unwrap();
+    write_manifest(&dir, &media.link, &staged.entries).unwrap();
+    assert_eq!(layout_created(&dir), None);
 }
 
 /// Two games really running: the clean-up waits once for both, not once each.
