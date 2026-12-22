@@ -245,7 +245,6 @@ mod tests {
     use super::*;
     use archivefs_core::launch::{CandidatePreference, FirmwareReadiness, LaunchContentRef};
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture(
         code: i32,
@@ -272,8 +271,10 @@ mod tests {
         rom[0x14d] = checksum;
         std::fs::write(&game, rom).unwrap();
         let executable = dir.path().join("sameboy");
-        std::fs::write(&executable, format!("#!/bin/sh\nexit {code}\n")).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::launch_readiness_page::script_for_tests::write_executable(
+            &executable,
+            format!("#!/bin/sh\nexit {code}\n"),
+        );
         let config = dir.path().join("profile");
         std::fs::create_dir(&config).unwrap();
         let roots = SameBoyProfileDiscoveryRoots {

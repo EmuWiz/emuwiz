@@ -196,3 +196,31 @@ fn detach_falls_back_to_the_multiprocess_form() {
     let gdb = GdbRemote::connect(Stub::new(&[b"E22", b"E22"])).unwrap();
     assert!(gdb.detach().is_err());
 }
+
+#[test]
+fn an_unconfirmed_stop_is_never_taken_for_stopped_and_a_resume_is_really_sent() {
+    use super::super::rpcs3_backend::fake::game;
+    let mut fake = game();
+    fake.garble_stop = true;
+    let mut gdb = GdbRemote::connect(fake).unwrap();
+    gdb.resume().unwrap();
+    assert!(gdb.interrupt().is_err());
+    assert!(gdb.is_running(), "an unconfirmed stop counts as running");
+    assert!(gdb.is_out_of_step());
+    // The pretend machine did stop on the 0x03; the resume must still be sent.
+    assert!(!gdb.stream().running);
+    gdb.resume().unwrap();
+    assert!(gdb.stream().running, "the resume was really sent");
+}
+
+#[test]
+fn after_a_lost_reply_nothing_more_is_asked_on_that_connection() {
+    use super::super::rpcs3_backend::fake::game;
+    let mut fake = game();
+    fake.lose_reply_to = Some("m");
+    let mut gdb = GdbRemote::connect(fake).unwrap();
+    assert!(gdb.read_memory(0x1_0000, 4).is_err());
+    assert!(gdb.is_out_of_step());
+    let error = gdb.read_memory(0x1_0000, 4).unwrap_err();
+    assert!(format!("{error:?}").contains("out of step"), "{error:?}");
+}

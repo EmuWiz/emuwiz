@@ -15,10 +15,9 @@ use archivefs_core::launch::rpcs3_packages::{
     Ps3InstallPreview, Ps3PackageStatus, installed_ps3_title_play_command, ps3_package_status,
     rpcs3_install_package_command, wording,
 };
-use archivefs_core::patch_manager::{
-    Rpcs3LaunchBinding, Rpcs3ProfileDiscoveryRoots, discover_rpcs3_profiles,
-    resolve_rpcs3_native_launch_binding,
-};
+use archivefs_core::patch_manager::{Rpcs3LaunchBinding, resolve_rpcs3_native_launch_binding};
+
+use crate::emulator_setup::play_copy::{self, PlayCopy};
 use archivefs_core::ps3_packages::PackageFact;
 use eframe::egui;
 
@@ -31,6 +30,9 @@ pub(crate) fn is_package(path: &Path) -> bool {
 struct Emulator {
     binding: Rpcs3LaunchBinding,
     dev_hdd0: PathBuf,
+    /// What makes it the copy Play uses: its settings folder, program and
+    /// `dev_hdd0`.
+    same_copy: play_copy::SameCopy,
 }
 
 /// Where RPCS3 keeps `dev_hdd0` for this profile: the folder its own
@@ -42,25 +44,30 @@ fn dev_hdd0_of(configuration_path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// The RPCS3 Play uses (Play's roots and the saved choice), never simply
+/// the first startable copy. Runs on the check worker.
 fn find_emulator() -> Result<Emulator, String> {
-    let roots = Rpcs3ProfileDiscoveryRoots::from_environment()
-        .map_err(|_| "RPCS3 could not be looked for: the home folder is not known.".to_string())?;
-    let mut unresolved = None;
-    for profile in discover_rpcs3_profiles(&roots)
-        .profiles
-        .into_iter()
-        .filter(|profile| profile.eligible)
-    {
-        let Ok(binding) = resolve_rpcs3_native_launch_binding(&profile) else {
-            continue;
-        };
-        match dev_hdd0_of(&profile.configuration_path) {
-            Ok(dev_hdd0) => return Ok(Emulator { binding, dev_hdd0 }),
-            Err(reason) => unresolved = Some(reason),
+    let overrides = crate::emulator_setup_overrides::EmulatorPathOverrides::load();
+    emulator_from(play_copy::rpcs3_play_copy_now(&overrides))
+}
+
+fn emulator_from(
+    answer: PlayCopy<archivefs_core::patch_manager::Rpcs3Profile>,
+) -> Result<Emulator, String> {
+    let (profile, same_copy) = match answer {
+        PlayCopy::Exact(profile, same_copy) => (profile, same_copy),
+        PlayCopy::NotFound => {
+            return Err("RPCS3 was not found. Set it up in Emulator Setup first.".into());
         }
-    }
-    Err(unresolved
-        .unwrap_or_else(|| "RPCS3 was not found. Set it up in Emulator Setup first.".into()))
+        other => return Err(other.sentence("RPCS3").unwrap_or_default()),
+    };
+    let binding = resolve_rpcs3_native_launch_binding(&profile).map_err(|error| error.detail)?;
+    let dev_hdd0 = dev_hdd0_of(&profile.configuration_path)?;
+    Ok(Emulator {
+        binding,
+        dev_hdd0,
+        same_copy,
+    })
 }
 
 /// The package as it is on disk: a row reached through a library link is
@@ -164,6 +171,9 @@ pub(crate) struct Controller {
     queued: bool,
     /// Play was pressed: it starts when the fresh check says it still can.
     play_wanted: bool,
+    /// The RPCS3 settings folder the install preview was shown for; Install
+    /// now refuses when the fresh check names another.
+    previewed_with: Option<play_copy::SameCopy>,
     checker: fn(&Path) -> Checked,
 }
 
@@ -177,6 +187,7 @@ impl Default for Controller {
             running: None,
             queued: false,
             play_wanted: false,
+            previewed_with: None,
             checker: check,
         }
     }
@@ -311,6 +322,7 @@ impl Controller {
         let mut again = false;
         let mut play = false;
         let mut install_now = false;
+        let mut previewed_with = None;
         if self
             .playing
             .as_mut()
@@ -354,6 +366,11 @@ impl Controller {
                             && let Some(preview) = &checked.preview
                         {
                             next = Some(Flow::Preview(preview.clone()));
+                            previewed_with = checked
+                                .emulator
+                                .as_ref()
+                                .ok()
+                                .map(|emulator| emulator.same_copy.clone());
                         }
                         if ui.button(wording::CHECK_AGAIN).clicked() {
                             again = true;
@@ -448,6 +465,9 @@ impl Controller {
         if let Some(flow) = next {
             self.flow = flow;
         }
+        if previewed_with.is_some() {
+            self.previewed_with = previewed_with;
+        }
         if install_now {
             self.request_check();
         }
@@ -492,6 +512,12 @@ impl Controller {
         let (Ok((_, real)), Ok(emulator)) = (&checked.fact, &checked.emulator) else {
             return could_not(checked.status.sentence());
         };
+        // The fresh check must still name the RPCS3 the preview was for.
+        if let Err(sentence) =
+            install_target_unchanged(self.previewed_with.as_ref(), &emulator.same_copy)
+        {
+            return Flow::Result(sentence);
+        }
         if !checked.status.can_install() {
             return could_not(checked.status.sentence());
         }
@@ -510,6 +536,36 @@ impl Controller {
             Ok(process) => Flow::Open(Box::new(process)),
             Err(error) => could_not(error.to_string()),
         }
+    }
+}
+
+/// The settings folder a package would be installed with for `answer`, or
+/// the sentence shown instead (nothing is started then).
+#[cfg(test)]
+pub(crate) fn package_target_folder(
+    answer: PlayCopy<archivefs_core::patch_manager::Rpcs3Profile>,
+) -> Result<PathBuf, String> {
+    emulator_from(answer).map(|emulator| emulator.same_copy.folder)
+}
+
+/// What makes the copy a package would be installed with that copy.
+#[cfg(test)]
+pub(crate) fn package_target_copy(
+    answer: PlayCopy<archivefs_core::patch_manager::Rpcs3Profile>,
+) -> Result<play_copy::SameCopy, String> {
+    emulator_from(answer).map(|emulator| emulator.same_copy)
+}
+
+/// `Ok` only when the RPCS3 of the fresh check is the one previewed: the
+/// same settings folder, program and `dev_hdd0`.
+pub(crate) fn install_target_unchanged(
+    previewed: Option<&play_copy::SameCopy>,
+    now: &play_copy::SameCopy,
+) -> Result<(), String> {
+    if previewed == Some(now) {
+        Ok(())
+    } else {
+        Err(play_copy::changed_sentence("RPCS3"))
     }
 }
 
@@ -565,6 +621,62 @@ mod tests {
             checked.status,
             Ps3PackageStatus::CouldNotBeChecked(_)
         ));
+    }
+
+    #[test]
+    fn install_now_refuses_when_play_s_rpcs3_changed_since_the_preview() {
+        let copy = |folder: &str, dev_hdd0: &str| play_copy::SameCopy {
+            folder: PathBuf::from(folder),
+            program: PathBuf::from("/usr/bin/rpcs3"),
+            launch: archivefs_core::launch::installation::LaunchInstallation::Native,
+            data: Some(PathBuf::from(dev_hdd0)),
+        };
+        let native = copy("/native/rpcs3", "/native/rpcs3/dev_hdd0");
+        assert_eq!(install_target_unchanged(Some(&native), &native), Ok(()));
+        let refused = Err(
+            "The RPCS3 Play uses changed since this page was opened. Nothing was changed. Look again."
+                .to_string(),
+        );
+        assert_eq!(
+            install_target_unchanged(
+                Some(&native),
+                &copy("/flatpak/rpcs3", "/flatpak/rpcs3/dev_hdd0")
+            ),
+            refused
+        );
+        // The same settings folder whose dev_hdd0 moved is another place.
+        assert_eq!(
+            install_target_unchanged(Some(&native), &copy("/native/rpcs3", "/games/dev_hdd0")),
+            refused
+        );
+        assert_eq!(install_target_unchanged(None, &native), refused);
+    }
+
+    #[test]
+    fn several_rpcs3_copies_or_an_unusable_choice_install_nothing_and_say_why() {
+        for (answer, words) in [
+            (
+                PlayCopy::ChooseOne { copies: 2 },
+                "More than one RPCS3 is set up",
+            ),
+            (
+                PlayCopy::ChosenUnusable {
+                    reason: "it can't be found".into(),
+                },
+                "The RPCS3 you chose can't be used",
+            ),
+            (
+                PlayCopy::ChoicesUnreadable {
+                    kept_copy: PathBuf::from("/kept/choices.json"),
+                },
+                "could not read your saved emulator choices",
+            ),
+        ] {
+            let Err(reason) = emulator_from(answer) else {
+                panic!("no RPCS3 may be used for {words}");
+            };
+            assert!(reason.contains(words), "{reason}");
+        }
     }
 
     #[test]

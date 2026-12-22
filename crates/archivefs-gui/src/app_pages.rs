@@ -850,6 +850,9 @@ pub(crate) fn show_pages(
                     .as_ref()
                     .filter(|workflow| workflow.adapter == CheatEmulatorAdapter::Xenia)
                     .map(|workflow| local_xenia_install_context(workflow, &app.emulator_readiness.xenia_profiles));
+                // Set inside the page (which borrows the library view) and
+                // acted on after it.
+                let mut open_emulator_setup = false;
                 let (action, catalogue_action, dolphin_catalogue_action, bsfree_action, cheatbase_action) = ui_layout::page(
                     ui,
                     ui_layout::ContentWidth::Wide,
@@ -893,26 +896,19 @@ pub(crate) fn show_pages(
                             &mut app.dolphin_texture_mod,
                             &mut app.local_mod_package,
                         );
+                        // The PPSSPP Play uses (found on a worker with
+                        // Play's own inputs), never simply the first found.
                         if let Some(workflow) = app.cheat_workflow.as_ref()
                             && workflow.platform.as_deref() == Some("PSP")
-                            && let Some(profile) = app.ppsspp_texture_mod.eligible_profile(
-                                std::time::Instant::now(),
-                                || {
-                                    let roots = archivefs_core::patch_manager::PpssppProfileDiscoveryRoots::from_environment().ok()?;
-                                    archivefs_core::patch_manager::discover_ppsspp_profiles(&roots)
-                                        .profiles
-                                        .into_iter()
-                                        .find(|profile| profile.eligible)
-                                },
-                            )
-                        {
-                            crate::ppsspp_texture_mod_page::show_ppsspp_texture_mod_panel(
+                            && crate::ppsspp_texture_mod_page::show_for_play_copy(
                                 ui,
                                 &mut app.ppsspp_texture_mod,
                                 &workflow.archive_path,
-                                &profile,
+                                &app.emulator_readiness.emulator_setup_overrides,
                                 crate::ready_game_identity(workflow),
-                            );
+                            )
+                        {
+                            open_emulator_setup = true;
                         }
                         // Keep these renderers running each frame: they also
                         // poll existing jobs and invalidate stale selections.
@@ -994,6 +990,9 @@ pub(crate) fn show_pages(
                         )
                     })
                     .unwrap_or_default();
+                if open_emulator_setup {
+                    app.navigate_to_main_view(MainView::EmulatorSetup);
+                }
                 if let Some(catalogue_action) = catalogue_action {
                     app.handle_catalogue_manager_action(context, catalogue_action);
                 }
@@ -1361,6 +1360,9 @@ pub(crate) fn show_pages(
                             });
                         app.shared_history = SharedHistoryState::NotLoaded;
                         app.view = MainView::HistoryLogs;
+                    }
+                    Some(CheatWorkflowAction::OpenEmulatorSetup) => {
+                        app.navigate_to_main_view(MainView::EmulatorSetup);
                     }
                     None => {}
                 }

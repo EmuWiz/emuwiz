@@ -42,6 +42,8 @@ fn rig() -> Rig {
             rule: crate::cheat_finder::native_export::rule_for(GAME_BOY_PROFILE).unwrap(),
             cheat_root: root,
             core_file: None,
+            cores: Vec::new(),
+            applies_on_load: None,
         },
         _d: d,
     }
@@ -125,25 +127,233 @@ fn an_export_and_an_update_are_listed_and_undone_newest_first() {
     assert!(!r.dest.exists());
 }
 
+/// The file as RetroArch saves it when a game closes: every field of every
+/// cheat, sorted by name, the count last.
+fn as_retroarch_saves_it(text: &str) -> String {
+    let doc = read_certain(text.as_bytes()).unwrap();
+    let mut lines = Vec::new();
+    for e in &doc.entries {
+        let i = e.index;
+        lines.push(format!(
+            "cheat{i}_code = \"{}\"",
+            e.code.clone().unwrap_or_default()
+        ));
+        lines.push(format!(
+            "cheat{i}_desc = \"{}\"",
+            e.description.clone().unwrap()
+        ));
+        lines.push(format!("cheat{i}_enable = \"{}\"", e.enabled_by_default));
+        let mut extra = e.extra_fields.clone();
+        for (k, v) in [
+            ("handler", "0"),
+            ("rumble_type", "0"),
+            ("big_endian", "false"),
+        ] {
+            if extra.iter().all(|(have, _)| have != k) {
+                extra.push((k.into(), v.into()));
+            }
+        }
+        lines.extend(extra.iter().map(|(k, v)| format!("cheat{i}_{k} = \"{v}\"")));
+    }
+    lines.sort();
+    lines.push(format!("cheats = \"{}\"", doc.entries.len()));
+    lines.join("\n") + "\n"
+}
+
+fn names(text: &str) -> Vec<String> {
+    let doc = read_certain(text.as_bytes()).unwrap();
+    assert_eq!(doc.declared_count, Some(doc.entries.len() as u32));
+    doc.entries
+        .iter()
+        .map(ChtEntry::effective_description)
+        .collect()
+}
+
+/// RetroArch's own rewrite after a game: Undo still takes our cheat out.
 #[test]
-fn retroarchs_rewrite_is_refused_and_named() {
+fn undo_still_works_after_retroarch_rewrote_the_file() {
     let r = rig();
     r.export("run-1", 5, &[time()]);
     let rewritten = include_str!("../native_export/testdata/retroarch-rewrite.cht");
     std::fs::write(&r.dest, rewritten).unwrap();
     let rec = r.get("run-1");
-    assert_eq!(rec.state, UndoState::Refused);
-    let why = rec.why.join(" ");
-    assert!(why.contains("rewrites the file when it closes"), "{why}");
-    assert!(why.contains("\"Level time held\" was turned on."), "{why}");
-    assert!(r.undo("run-1").is_err());
-    assert_eq!(r.text(), rewritten);
-    // An update from there is undone back to RetroArch's own file; the
-    // export itself stays refused.
+    assert!(
+        rec.state == UndoState::Available && rec.only_added,
+        "{rec:?}"
+    );
+    // An update from there is undone back to RetroArch's own file first.
     r.export("run-2", 6, &[time(), tribe()]);
+    assert_eq!(r.get("run-1").state, UndoState::Refused);
     r.undo("run-2").unwrap();
     assert_eq!(r.text(), rewritten);
-    assert_eq!(r.get("run-1").state, UndoState::Refused);
+    let said = r.undo("run-1").unwrap();
+    assert!(said.contains("\"Level time held\" was taken out"), "{said}");
+    assert!(names(&r.text()).is_empty(), "{}", r.text());
+    assert_eq!(r.get("run-1").state, UndoState::AlreadyUndone);
+    assert!(r.undo("run-1").is_err());
+    // The Undo is in History itself, and undoing it brings the file back.
+    let (all, _) = records(&r.data);
+    let out = all.iter().find(|x| x.took_out).unwrap();
+    assert_eq!(out.did, ["\"Level time held\" was removed."]);
+    let run = out.run_id.clone();
+    r.undo(&run).unwrap();
+    assert_eq!(r.text(), rewritten);
+    assert_eq!(r.get("run-1").state, UndoState::Available);
+}
+
+/// The player's cheats, their later changes and RetroArch's own settings stay.
+#[test]
+fn undo_after_playing_keeps_everything_that_is_not_ours() {
+    let r = rig();
+    let mut own = String::from("# my notes\ncheats = 11\nmine = \"1\"\n");
+    for i in 0..11 {
+        own += &format!(
+            "cheat{i}_desc = \"Own {i}\"\ncheat{i}_code = \"0{i:02}0C0D1+0{i:02}1C0D2\"\ncheat{i}_enable = false\n"
+        );
+    }
+    std::fs::create_dir_all(r.dest.parent().unwrap()).unwrap();
+    std::fs::write(&r.dest, &own).unwrap();
+    r.export("run-1", 5, &[time()]);
+    // They play; RetroArch saves. Then they add one and switch another on.
+    let saved = as_retroarch_saves_it(&r.text())
+        .replace("cheat3_enable = \"false\"", "cheat3_enable = \"true\"")
+        .replace("cheat3_rumble_type = \"0\"", "cheat3_rumble_type = \"4\"")
+        .replace("cheats = \"12\"", "cheats = \"13\"")
+        + "cheat12_code = \"010ACFE1\"\ncheat12_desc = \"Later\"\ncheat12_enable = \"true\"\n";
+    std::fs::write(&r.dest, &saved).unwrap();
+    r.undo("run-1").unwrap();
+    let after = r.text();
+    let mut want: Vec<String> = (0..11).map(|i| format!("Own {i}")).collect();
+    want.push("Later".into());
+    assert_eq!(names(&after), want);
+    // Every line but ours is there, only "Later" moved up by one.
+    let expected: String = saved
+        .split_inclusive('\n')
+        .filter(|l| !l.starts_with("cheat11_"))
+        .map(|l| {
+            l.replace("cheat12_", "cheat11_")
+                .replace("\"13\"", "\"12\"")
+        })
+        .collect();
+    assert_eq!(after, expected);
+}
+
+/// Two changes, played after both: each can go on its own, in any order.
+#[test]
+fn each_added_cheat_can_be_taken_out_after_playing() {
+    let r = rig();
+    r.export("run-1", 5, &[time()]);
+    r.export("run-2", 6, &[time(), tribe()]);
+    std::fs::write(&r.dest, as_retroarch_saves_it(&r.text())).unwrap();
+    r.undo("run-1").unwrap();
+    assert_eq!(names(&r.text()), ["Tribesmen held"]);
+    r.undo("run-2").unwrap();
+    assert!(names(&r.text()).is_empty());
+}
+
+#[test]
+fn a_cheat_that_cannot_be_told_for_sure_is_left_alone() {
+    let r = rig();
+    r.export("run-1", 5, &[time()]);
+    let saved = as_retroarch_saves_it(&r.text());
+    let twice = saved.replace("cheats = \"1\"", "cheats = \"2\"")
+        + &saved
+            .lines()
+            .filter(|l| l.starts_with("cheat0_"))
+            .map(|l| l.replace("cheat0_", "cheat1_") + "\n")
+            .collect::<String>();
+    let changed = saved.replace("value = \"2\"", "value = \"3\"");
+    assert_ne!(changed, saved);
+    let renamed = saved.replace("Level time held", "My name");
+    let odd = saved.replace("cheats = \"1\"", "cheats = \"4\"");
+    for (text, says) in [
+        (twice, "more than once"),
+        (changed, "was changed since"),
+        (renamed, "was changed since"),
+        (odd, "cannot be read with certainty"),
+    ] {
+        std::fs::write(&r.dest, &text).unwrap();
+        let rec = r.get("run-1");
+        assert_eq!(rec.state, UndoState::Refused);
+        assert!(r.undo("run-1").unwrap_err().contains(says), "{rec:?}");
+        assert_eq!(r.text(), text);
+    }
+    // Taken out by the player already: nothing left to undo.
+    std::fs::write(&r.dest, "cheats = 0\n\n").unwrap();
+    assert_eq!(r.get("run-1").state, UndoState::NothingToUndo);
+}
+
+/// The file changes between reading the record and writing: nothing happens.
+#[test]
+fn a_change_at_the_last_moment_stops_the_undo() {
+    let r = rig();
+    r.export("run-1", 5, &[time()]);
+    let saved = as_retroarch_saves_it(&r.text());
+    std::fs::write(&r.dest, &saved).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let no = undo(&r.data, "run-1", &r.target.cheat_root, &|_| {
+        asked.set(asked.get() + 1);
+        if asked.get() == 2 {
+            std::fs::write(&r.dest, format!("{saved}# new\n")).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(no.contains("Nothing was changed"), "{no}");
+    assert_eq!(r.text(), format!("{saved}# new\n"));
+}
+
+/// An Undo that did not happen, or that RetroArch wrote over, can be done again.
+#[test]
+fn a_cheat_that_is_still_there_is_never_called_undone() {
+    let r = rig();
+    r.export("run-1", 5, &[time()]);
+    let saved = as_retroarch_saves_it(&r.text());
+    // Stopped after its record and before the change: the same file. Then
+    // RetroArch's own next save: a slightly different one.
+    for back in [saved.clone(), format!("{saved}other = \"1\"\n")] {
+        std::fs::write(&r.dest, &saved).unwrap();
+        r.undo("run-1").unwrap();
+        assert_eq!(r.get("run-1").state, UndoState::AlreadyUndone);
+        std::fs::write(&r.dest, &back).unwrap();
+        assert_eq!(r.get("run-1").state, UndoState::Available);
+        r.undo("run-1").unwrap();
+        assert!(names(&r.text()).is_empty());
+    }
+    // One that was really undone may be the player's own now: it says so.
+    std::fs::write(&r.dest, format!("{saved}other = \"2\"\n")).unwrap();
+    let rec = r.get("run-1");
+    assert!(
+        rec.back_again && rec.why[0].contains("added it yourself"),
+        "{rec:?}"
+    );
+    r.undo("run-1").unwrap();
+    // Added again later: that is the newer change's cheat.
+    r.export("run-2", 6, &[time()]);
+    assert_eq!(r.get("run-1").state, UndoState::AlreadyUndone);
+    std::fs::write(&r.dest, as_retroarch_saves_it(&r.text())).unwrap();
+    assert_eq!(r.get("run-1").state, UndoState::AlreadyUndone);
+    assert_eq!(r.get("run-2").state, UndoState::Available);
+}
+
+/// What the records of an Undo say once the file has moved on.
+#[test]
+fn a_taken_out_record_explains_itself() {
+    let r = rig();
+    r.export("run-1", 5, &[time(), tribe()]);
+    r.export("run-2", 6, &[time(), tribe(), gb("Third", 0xc200, 1)]);
+    std::fs::write(&r.dest, as_retroarch_saves_it(&r.text())).unwrap();
+    let last = |r: &Rig| records(&r.data).0.into_iter().find(|x| x.took_out).unwrap();
+    r.undo("run-2").unwrap();
+    let first = last(&r).run_id;
+    r.undo("run-1").unwrap();
+    assert!(r.get(&first).why[0].contains("Undo that one first"));
+    std::fs::write(&r.dest, "cheats = \"0\"\n# saved\n").unwrap();
+    let why = r.get(&first).why.join(" ");
+    assert!(
+        why.contains("add it again") && !why.contains("outside"),
+        "{why}"
+    );
 }
 
 #[test]
@@ -153,14 +363,15 @@ fn a_hand_added_cheat_is_never_discarded() {
     let text = r.text().replace("cheats = 1", "cheats = 2")
         + "cheat1_desc = \"Mine\"\ncheat1_code = \"010ACFE1\"\ncheat1_enable = \"true\"\n";
     std::fs::write(&r.dest, &text).unwrap();
-    let why = r.get("run-1").why.join(" ");
+    r.undo("run-1").unwrap();
+    assert_eq!(names(&r.text()), ["Mine"]);
     assert!(
-        why.contains("outside EmuWiz") && why.contains("\"Mine\" was added."),
-        "{why}"
+        r.text()
+            .contains("cheat0_code = \"010ACFE1\"\ncheat0_enable = \"true\"\n")
     );
-    assert!(r.undo("run-1").unwrap_err().contains("\"Mine\" was added."));
-    assert_eq!(r.text(), text);
     // Removed by hand: left removed.
+    let r = rig();
+    r.export("run-1", 5, &[time()]);
     std::fs::remove_file(&r.dest).unwrap();
     assert_eq!(r.get("run-1").state, UndoState::NothingToUndo);
     assert!(r.undo("run-1").is_err());

@@ -73,6 +73,16 @@ pub struct LocalModPackagePageState {
     pub(crate) rpcs3: crate::rpcs3_ordinary_mod_page::Rpcs3OrdinaryModPageState,
 }
 
+impl LocalModPackagePageState {
+    /// Whether a Cemu or RPCS3 panel asked to open Emulator Setup (to
+    /// choose which copy Play uses) since the last call.
+    pub(crate) fn take_open_setup(&mut self) -> bool {
+        let cemu = self.cemu.take_open_setup();
+        let rpcs3 = self.rpcs3.take_open_setup();
+        cemu || rpcs3
+    }
+}
+
 #[derive(Default)]
 struct StandalonePatchPageState {
     recovery: patch_output_recovery::RecoveryPageState,

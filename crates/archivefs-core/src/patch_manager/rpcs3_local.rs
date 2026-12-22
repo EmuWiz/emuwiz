@@ -214,6 +214,27 @@ fn rpcs3_launch_blocker(
 /// AppImages bind only to an eligible discovered profile using RPCS3's
 /// per-AppImage `.home` location when present or the normal XDG root
 /// otherwise. Flatpak binds to its exact installed app and profile root.
+/// Each program a profile could be started with, bound on its own, for
+/// Emulator Setup. Two native RPCS3 copies make Play's binding ambiguous
+/// (Play then needs the player's choice), but each copy must still be
+/// offered so the player can make that choice.
+#[must_use]
+pub fn resolve_rpcs3_each_copy(profile: &Rpcs3Profile) -> Vec<Rpcs3LaunchBinding> {
+    match resolve_rpcs3_native_launch_binding(profile) {
+        Ok(binding) => vec![binding],
+        Err(error) if error.kind == Rpcs3LaunchBlockerKind::AmbiguousExecutable => profile
+            .executable_candidates
+            .iter()
+            .filter_map(|candidate| {
+                let mut one = profile.clone();
+                one.executable_candidates = vec![candidate.clone()];
+                resolve_rpcs3_native_launch_binding(&one).ok()
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 pub fn resolve_rpcs3_native_launch_binding(
     profile: &Rpcs3Profile,
 ) -> Result<Rpcs3LaunchBinding, Rpcs3LaunchBlocker> {
@@ -2134,7 +2155,14 @@ mod tests {
             version: None,
         });
         let error = resolve_rpcs3_native_launch_binding(&profile).unwrap_err();
-        assert_eq!(error.kind, Rpcs3LaunchBlockerKind::AmbiguousExecutable);
+        assert_eq!(error.kind, Rpcs3LaunchBlockerKind::AmbiguousExecutable); // Play refuses to guess, but Emulator Setup offers each copy.
+        let each = resolve_rpcs3_each_copy(&profile);
+        let programs: Vec<_> = each
+            .iter()
+            .map(|binding| binding.executable.clone())
+            .collect();
+        assert_eq!(programs.len(), 2, "{programs:?}");
+        assert_ne!(programs[0], programs[1]);
     }
 
     #[test]

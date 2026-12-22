@@ -10,6 +10,8 @@ mod database_recovery;
 mod first_start_preferences;
 #[path = "tests/launch_refusal.rs"]
 mod launch_refusal;
+#[path = "tests/scheduled_maintenance.rs"]
+mod scheduled_maintenance;
 #[path = "tests/visual_polish.rs"]
 mod visual_polish;
 
@@ -105,6 +107,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         indices: Vec::new(),
         filter: Filter::default(),
         collections: Default::default(),
+        bulk_setup: Default::default(),
+        emulator_scheduler: Default::default(),
         game_rename: Default::default(),
         rename_rule: Default::default(),
         rename_games: Default::default(),
@@ -11726,6 +11730,9 @@ fn the_history_page_lists_retroarch_cheat_files_with_undo() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.retroarch_cheat_history.test_source = Some(Source {
+        applies_on_load: None,
+        cores: Vec::new(),
+        reads_folder: |_, _| Ok(()),
         data_dir: dir.path().join("data"),
         target_root: Ok(dir.path().join("cheats")),
         idle: |_| Ok(()),
