@@ -308,3 +308,56 @@ fn a_preparing_launch_job_is_settled_from_an_input_built_now() {
         "the drawn input was neither replaced nor refreshed"
     );
 }
+
+/// A dropped MAME answer rebuilds the card of a game MAME could have been
+/// asked about (a ZIP set or a set folder), and no other game's.
+#[test]
+fn a_dropped_mame_answer_rebuilds_a_set_but_not_another_game() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut workflows, other) = settled(directory.path());
+    let now = workflows.launch_input_memo.now();
+    let other_key = workflows.launch_input_key(now);
+    assert!(other_key.is_some());
+    crate::arcade_mame_probe::note_answer_dropped_for_test();
+    assert_eq!(
+        workflows.launch_input_key(now),
+        other_key,
+        "a game of no known set kind is not rebuilt"
+    );
+    for name in ["pacman.zip", "PACMAN.ZIP", "pacman"] {
+        workflows.selected = Some(directory.path().join(name));
+        let before = workflows.launch_input_key(now);
+        crate::arcade_mame_probe::note_answer_dropped_for_test();
+        assert_ne!(
+            workflows.launch_input_key(now),
+            before,
+            "{name}: a dropped answer must be asked again"
+        );
+    }
+    workflows.selected = Some(other);
+}
+
+/// A Play pressed on the card that waits for the storage (or firmware, or a
+/// save question) must show it was pressed: a spinner, the reason, Cancel and
+/// Play off, never a card that looks the same and seems to ignore the click.
+#[test]
+fn a_play_waiting_on_the_card_shows_what_it_waits_for() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut workflows, path) = settled(directory.path());
+    let summary = workflows.readiness_summary(1, &path).expect("a summary");
+    let before = workflows.compact_of(&summary);
+    assert!(!before.spinner);
+    workflows.pending_play = Some((1, 0));
+    workflows.pending_on_card = true;
+    workflows.waiting_for_source = true;
+    let waiting = workflows.compact_of(&summary);
+    assert!(waiting.spinner && !waiting.play_enabled, "{waiting:?}");
+    assert_eq!(
+        waiting.fix,
+        Some(launch_readiness_summary::ReadinessAction::CancelCheck)
+    );
+    assert!(waiting.reason.contains("storage"), "{}", waiting.reason);
+    // Answered: the card is as before.
+    workflows.waiting_for_source = false;
+    assert_eq!(workflows.compact_of(&summary).spinner, before.spinner);
+}

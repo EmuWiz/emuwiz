@@ -40,6 +40,7 @@ pub mod audit_cache;
 pub mod audit_run;
 pub mod audit_targets;
 pub mod auto_validate;
+pub mod change;
 pub mod config;
 pub mod recognition;
 pub mod removed;
@@ -53,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use crate::dat::model::DatEcosystem;
 
 pub use crate::dat::policy::{DatPolicyConfig, default_dat_policy};
+pub use change::{ListChange, TakenOut};
 pub use config::{
     DatSourceConfigEntry, DatSourcesConfig, DatSourcesRevision, DatSourcesSaveError,
     default_dat_sources_config_path, load_dat_sources_config_default, load_dat_sources_config_from,

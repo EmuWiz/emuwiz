@@ -282,7 +282,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn free_bytes(dir: &Path) -> Option<u64> {
+pub(super) fn free_bytes(dir: &Path) -> Option<u64> {
     #[cfg(test)]
     if let Some(free) = FREE_BYTES.with(std::cell::Cell::get) {
         return Some(free);

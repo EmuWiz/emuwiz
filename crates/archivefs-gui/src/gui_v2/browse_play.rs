@@ -120,7 +120,7 @@ pub(super) const SURPRISE_ME: &str = "Surprise me";
 pub(super) const VERIFY_GAMES: &str = "Verify Games";
 /// Below this height the selected-game panel uses the compact cover so Play
 /// stays beside it instead of below a tall picture.
-const TIGHT_PANEL_HEIGHT: f32 = 440.0;
+const TIGHT_PANEL_HEIGHT: f32 = 560.0;
 /// The shortest body the Library lays itself out in; a shorter window scrolls
 /// the page to it rather than squeezing the shelf and the selected game.
 pub(super) const MIN_BODY_HEIGHT: f32 = 300.0;
@@ -2359,12 +2359,15 @@ impl App {
                                         dat.on_hover_text(note);
                                     }
                                 }
-                                this.game_collection_actions(ui, id, &game.title);
                                 if tight {
                                     // The detail scroll bar takes 12 points.
                                     let scrollbar = if compact { 0.0 } else { 12.0 };
+                                    // Play, Cancel and the reason come before
+                                    // Favourite and Collections, so they are in
+                                    // view without scrolling.
                                     Self::play_row(this, ui, game, text_width - scrollbar, tight);
                                 }
+                                this.game_collection_actions(ui, id, &game.title);
                             });
                         });
                     };
@@ -2447,6 +2450,13 @@ impl App {
                                     id,
                                     &game.archive.absolute_path,
                                     &game.title,
+                                );
+                            }
+                            if super::controller_panel::applies_to_platform(&game.platform) {
+                                super::controller_panel::show(
+                                    ui,
+                                    &mut self.pcsx2_controller,
+                                    id,
                                 );
                             }
                             if super::ps2_style::applies_to_platform(&game.platform) {

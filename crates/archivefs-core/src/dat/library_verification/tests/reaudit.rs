@@ -1745,6 +1745,140 @@ mod first_matching {
         f
     }
 
+    // ---- X68000 answers from before raw disks were compared with DIM images.
+
+    /// `lists` catalogues of X68000 games; none lists what [`old_library`] has.
+    fn x68000_lists(f: &Fixture, lists: usize) -> DatSourceRegistry {
+        let mut registry = DatSourceRegistry::default();
+        for n in 0..lists {
+            let id = format!("x68k-{n}");
+            let path = f.dir.path().join(format!("{id}.dat"));
+            let dat = std::fs::read_to_string(&f.dat).unwrap();
+            std::fs::write(&path, dat.replace("synthetic-1", &format!("synthetic-{n}"))).unwrap();
+            let mut entry = DatSourceEntry::new(id.clone(), id, path, DatSourceKind::File);
+            entry.set_platform_by_person(Some("Sharp X68000".into()));
+            validated(&mut entry);
+            registry.add(entry).unwrap();
+        }
+        registry
+    }
+
+    /// What a start does by itself: the games it would read.
+    fn automatic_games(f: &Fixture, inputs: CatalogueInventoryInputs<'_>) -> usize {
+        let mut plan = plan_with(&f.db, inputs);
+        plan.for_automatic_run();
+        plan.plan.games()
+    }
+
+    fn read_all(f: &Fixture, inputs: CatalogueInventoryInputs<'_>) -> ReauditReport {
+        let plan = plan_with(&f.db, inputs);
+        run_with(
+            &f.db,
+            inputs,
+            &plan.plan,
+            10,
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+    }
+
+    #[test]
+    fn an_older_undecided_x68000_answer_is_read_once_more() {
+        let disk = raw_disk(3);
+        for lists in [1, 2] {
+            let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+            f.add(1, "game.zip", Some(b"placeholder"), Some("Sharp X68000"));
+            f.zip_members("game.zip", &[("Game.hdm", &raw_disk(9))]);
+            f.sized();
+            let registry = x68000_lists(&f, lists);
+            let inputs = inputs_for(&registry, &f);
+            assert_eq!(automatic_games(&f, inputs), 1);
+            let report = read_all(&f, inputs);
+            assert_eq!(report.not_checked.len(), 1, "{report:#?}");
+            assert_eq!(automatic_games(&f, inputs), 0, "answered, {lists} list(s)");
+
+            // The digest the version before this one kept with its answer.
+            let shas: Vec<(String, String)> = (0..lists)
+                .map(|n| {
+                    let id = format!("x68k-{n}");
+                    let path = f.dir.path().join(format!("{id}.dat"));
+                    (id, digest(&path).unwrap())
+                })
+                .collect();
+            let old = if lists == 1 {
+                shas[0].1.clone()
+            } else {
+                use sha2::Digest;
+                let set = serde_json::json!({"platform": "Sharp X68000", "catalogues": shas});
+                sha2::Sha256::digest(serde_json::to_vec(&set).unwrap())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            };
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE dat_recheck_attempts SET catalogue_sha256 = ?1",
+                    [old],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            drop(conn);
+            assert_eq!(automatic_games(&f, inputs), 1, "{lists} list(s)");
+            read_all(&f, inputs);
+            assert_eq!(
+                automatic_games(&f, inputs),
+                0,
+                "second start, {lists} list(s)"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_saved_x68000_no_match_is_read_once_more() {
+        let disk = raw_disk(3);
+        // The list also has raw images, so "not listed" was a saved result.
+        let raw = ("Raw (1990)(Maker)", "hdm", 5, 1, sha1_hex(b"raw"));
+        let f = Fixture::x68000(&[raw, as_dim(ONE_DISK, &disk)]);
+        f.add(1, "Unknown.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
+        f.sized();
+        let registry = x68000_lists(&f, 1);
+        let inputs = inputs_for(&registry, &f);
+        assert_eq!(read_all(&f, inputs).no_match, 1);
+        assert_eq!(automatic_games(&f, inputs), 0);
+
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE library_dat_identities SET facts_json = \
+                 CAST(json_remove(CAST(facts_json AS TEXT), '$.raw_disks_as_dim') AS BLOB)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(conn);
+        assert_eq!(automatic_games(&f, inputs), 1);
+        assert_eq!(read_all(&f, inputs).no_match, 1);
+        assert_eq!(automatic_games(&f, inputs), 0, "second start");
+    }
+
+    #[test]
+    fn an_x68000_disk_that_could_not_be_read_again_is_tried_later() {
+        let disk = raw_disk(3);
+        for lists in [1, 2] {
+            let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+            zip_with_a_disk_that_cannot_be_read_again(&f, &disk);
+            f.sized();
+            let registry = x68000_lists(&f, lists);
+            let inputs = inputs_for(&registry, &f);
+            let report = read_all(&f, inputs);
+            assert_eq!(report.not_checked.len(), 1, "{report:#?}");
+            let plan = plan_with(&f.db, inputs);
+            assert!(plan.settled_before.is_empty(), "{lists} list(s)");
+            assert!(plan.retry_later.contains(&1), "{lists} list(s)");
+        }
+    }
+
     /// Owner report 2026-11-26: one catalogue of a system's set that lists
     /// none of the library's formats (Amiga "Bitstream" lists only .raw)
     /// stopped the whole first-time run. It is now read as "not listed in
@@ -2506,6 +2640,58 @@ mod first_matching {
             assert!(!no_catalogue_lists_kind(&dim, &["dim".to_string()].into()));
         }
 
+        /// Judging a large zip reads its directory, not the disks in it.
+        /// Counted in bytes read by this thread.
+        #[test]
+        fn judging_a_large_zip_reads_only_its_directory() {
+            use crate::dat::reaudit::no_catalogue_lists_kind;
+            fn read_so_far() -> u64 {
+                let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+                io.lines()
+                    .find_map(|line| line.strip_prefix("rchar: "))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap()
+            }
+            let c = c64();
+            let path = c.f.dir.path().join("large.zip");
+            let disk = vec![7_u8; 8 * 1024 * 1024];
+            let zip = crate::synthetic_media::stored_zip(&[("a.dim", &disk), ("b.dim", b"b")]);
+            std::fs::write(&path, zip).unwrap();
+            let before = read_so_far();
+            let refused = no_catalogue_lists_kind(&path, &["tap".to_string()].into());
+            let read = read_so_far() - before;
+            assert!(refused);
+            assert!(read < 300 * 1024, "{read} bytes");
+        }
+
+        /// A zip with something before or after it is still searched for its
+        /// directory, so it is judged exactly as before.
+        #[test]
+        fn a_zip_with_a_prefix_or_trailing_bytes_is_judged_as_before() {
+            use crate::dat::reaudit::no_catalogue_lists_kind;
+            let c = c64();
+            let zip = crate::synthetic_media::stored_zip(&[("game.dim", b"disk")]);
+            let odd = [
+                ("prefix.zip", [&[0x55_u8; 5000][..], &zip].concat()),
+                ("trailing.zip", [&zip[..], &[0_u8; 9]].concat()),
+            ];
+            for (name, bytes) in odd {
+                let path = c.f.dir.path().join(name);
+                std::fs::write(&path, bytes).unwrap();
+                zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+                assert!(
+                    no_catalogue_lists_kind(&path, &["tap".to_string()].into()),
+                    "{name}"
+                );
+                assert!(
+                    !no_catalogue_lists_kind(&path, &["dim".to_string()].into()),
+                    "{name}"
+                );
+            }
+        }
+
         /// Planning asks the same question of every zip each time it runs, so
         /// the answer is kept while the file (recorded size and time) and the
         /// lists' extensions stay the same: an unchanged zip is not opened
@@ -2820,6 +3006,47 @@ mod first_matching {
                 vec![(game.0.into(), game.1)],
             ));
             c.write();
+        }
+
+        /// (ready to check, checked and not listed, checked and not settled)
+        fn ready_not_listed_unsettled(c: &C64Library) -> (usize, usize, usize) {
+            c.f.sized();
+            let registry = c.registry();
+            let counts = crate::dat::collection_counts::collection_counts(
+                &c.f.db,
+                inputs_for(&registry, &c.f),
+            )
+            .unwrap();
+            assert!(counts.is_consistent(), "{counts:?}");
+            (
+                counts.ready_to_check,
+                counts.checked_no_match,
+                counts.checked_unsettled,
+            )
+        }
+
+        /// A "not found" game shows as ready while a list added since has
+        /// not been asked, and as not found again once it has answered. So does
+        /// the disk image that the first list could not settle.
+        #[test]
+        fn a_not_found_game_counts_as_ready_while_another_list_waits() {
+            let mut c = c64_checked_against_one_list();
+            let before = ready_not_listed_unsettled(&c);
+            let (ready, not_listed, unsettled) = before;
+            assert!(not_listed >= 1, "{before:?}");
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            assert_eq!(
+                ready_not_listed_unsettled(&c),
+                (ready + not_listed + unsettled, 0, 0),
+                "before: {before:?}"
+            );
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(ready_not_listed_unsettled(&c), before);
         }
 
         /// The common set-up: one catalogue first, a second added later. The

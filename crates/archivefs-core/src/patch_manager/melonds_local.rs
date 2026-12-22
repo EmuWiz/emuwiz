@@ -162,12 +162,7 @@ fn executable_candidates(roots: &MelonDsProfileDiscoveryRoots) -> Vec<MelonDsExe
 }
 
 fn executable_candidates_all(roots: &MelonDsProfileDiscoveryRoots) -> Vec<MelonDsExecutable> {
-    let mut paths: Vec<(PathBuf, MelonDsInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .cloned()
-        .map(|p| (p, MelonDsInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, MelonDsInstallationType)> = Vec::new();
     if let Some(dir) = &roots.appimage_directory {
         for name in ["melonDS.AppImage", "melonds.AppImage"] {
             paths.push((dir.join(name), MelonDsInstallationType::Portable));
@@ -196,6 +191,16 @@ fn executable_candidates_all(roots: &MelonDsProfileDiscoveryRoots) -> Vec<MelonD
             .into_iter()
             .map(|found| (found.path, MelonDsInstallationType::Native)),
     );
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "melonDS",
+        &roots.explicit_executables,
+        &paths,
+        MelonDsInstallationType::Explicit,
+        MelonDsInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| &entry.0);

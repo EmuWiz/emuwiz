@@ -30,7 +30,9 @@ type Staged = Result<(TosecManagedCandidate, tosec::TosecSnapshotPreview), Strin
 pub(super) struct Activated {
     pack_id: String,
     outcome: tosec::TosecRegistrationOutcome,
-    replaced: Option<tosec::SupersedeOutcome>,
+    replaced: tosec::SupersedeOutcome,
+    /// Ticked catalogues that preparing the pack left out.
+    left_out: Vec<tosec::UnusableDat>,
     older_packs: Vec<String>,
     /// The verified games before it were noted, to compare with.
     noted: bool,
@@ -56,6 +58,8 @@ pub(super) enum TosecJobResult {
     Cancelled,
     Refreshed(super::update_all::RefreshedPacks),
     Activated(Box<Result<Activated, String>>),
+    /// An earlier release is in use again, and what that did to the list.
+    RolledBack(Box<Result<tosec::TosecRegistrationOutcome, String>>),
     NoIntroInspected(Box<Result<NoIntroPackInspection, String>>),
     NoIntroStaged(Box<NoIntroStagedParts>),
     NoIntroActivated(Box<Result<NoIntroPackActivationReport, String>>),
@@ -479,6 +483,11 @@ impl DatSourcesPageState {
                 Some("Wait for the running catalogue operation to finish first.".to_string());
             return;
         }
+        if self.tosec_managed_reading.is_some() {
+            self.tosec_action_error =
+                Some("EmuWiz is still reading the pack in use. Try again in a moment.".to_string());
+            return;
+        }
         let Some(candidate) = self.tosec_managed_staged.clone() else {
             self.tosec_action_error = Some(
                 "Add the selected catalogues and review the preview before you start using them."
@@ -554,19 +563,12 @@ impl DatSourcesPageState {
                         Ok(None) => true,
                         Err(()) => false,
                     };
-                    let replaced = if older_packs.is_empty() {
-                        None
-                    } else {
-                        let older: BTreeSet<String> = older_packs.iter().cloned().collect();
-                        Some(
-                            tosec::supersede_in_registry(&config_path, &pack_id, &older, now)
-                                .map_err(|error| {
-                                    format!(
-                                        "The new catalogues are active, but replacing the older pack's entries failed ({error}); nothing was removed."
-                                    )
-                                })?,
-                        )
-                    };
+                    let replaced = tosec::supersede_in_registry(&config_path, &pack_id, now)
+                        .map_err(|error| {
+                            format!(
+                                "The new catalogues are active, but replacing the older pack's entries failed ({error}); nothing was removed."
+                            )
+                        })?;
                     tosec::finish_undo_record(&config_path, &undo).map_err(|error| {
                         format!("The new catalogues are in use, but the record for Undo could not be completed ({error}).")
                     })?;
@@ -574,6 +576,7 @@ impl DatSourcesPageState {
                         pack_id: pack_id.clone(),
                         outcome,
                         replaced,
+                        left_out: candidate.unusable.clone(),
                         older_packs,
                         noted,
                     })
@@ -586,9 +589,74 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Uses an earlier stored release again. Its file is read whole and every
+    /// catalogue of it is written and registered: never on this thread.
+    pub(super) fn start_tosec_rollback(&mut self, hash: &str) {
+        self.tosec_action_error = None;
+        self.tosec_managed_error = None;
+        if self.has_unsaved_edits() {
+            return;
+        }
+        let store = match self.tosec_managed_store() {
+            Ok(store) => store,
+            Err(error) => {
+                self.tosec_managed_error = Some(error.clone());
+                self.tosec_action_error = Some(error);
+                return;
+            }
+        };
+        let config_path = self.config_path.clone();
+        let hash = hash.to_string();
+        self.start_tosec_worker(
+            "Going back to an earlier release. The window stays usable.",
+            move || {
+                let result = store
+                    .rollback(&hash)
+                    .and_then(|_| {
+                        store.register_active_snapshot_to_registry(&config_path, unix_now())
+                    })
+                    .map_err(|error| error.to_string());
+                TosecJobResult::RolledBack(Box::new(result))
+            },
+        );
+    }
+
+    fn finish_tosec_rollback(&mut self, result: Result<tosec::TosecRegistrationOutcome, String>) {
+        match result {
+            Ok(outcome) => {
+                self.reload_registry_after_tosec_activation(outcome, "rollback");
+                self.identity_enrichment_generation += 1;
+                self.tosec_managed_staged = None;
+                self.tosec_managed_preview = None;
+                // Catalogues that came back may never have been read.
+                self.start_catalogue_check();
+            }
+            Err(error) => {
+                // It may have ended after the list was changed.
+                let signalled = self.identity_enrichment_generation;
+                let before = self.saved_revision.clone();
+                self.reload_setup();
+                if self.saved_revision != before {
+                    self.signal_identification_since(signalled);
+                }
+                self.tosec_managed_error = Some(error.clone());
+                self.tosec_action_error = Some(error);
+            }
+        }
+        self.refresh_tosec_managed_view();
+    }
+
     fn finish_tosec_activation(&mut self, result: Result<Activated, String>) {
         match result {
             Ok(done) => {
+                let refused = done.outcome.failed.iter();
+                let refused = refused.chain(&done.outcome.conflicts);
+                let refused: Vec<String> = refused
+                    .chain(&done.outcome.deferred)
+                    .map(|(path, why)| format!("{}: {why}", path.display()))
+                    .collect();
+                let registered = done.outcome.registered.iter();
+                let added: BTreeSet<_> = registered.map(|dat| dat.entry.id.clone()).collect();
                 self.reload_registry_after_tosec_activation(done.outcome, &done.pack_id);
                 // The catalogue set changed: the library reloads and the
                 // automatic identification looks again at games no catalogue
@@ -596,21 +664,34 @@ impl DatSourcesPageState {
                 self.identity_enrichment_generation += 1;
                 self.tosec_managed_staged = None;
                 self.tosec_managed_preview = None;
+                // A catalogue checks games only once its system is known, and
+                // that is read from it first.
+                self.start_catalogue_check();
                 self.update_all.pack_undo_available =
                     tosec::latest_pack_update_journal(&self.config_path).is_some();
-                let new = self
-                    .tosec_last_apply
-                    .as_ref()
-                    .map_or(0, |applied| applied.registered);
-                let older = done.replaced.as_ref().map_or(0, |one| one.replaced);
-                let mut said = if new == 1 {
-                    "1 new catalogue is now in use.".to_string()
-                } else {
-                    format!("{new} new catalogues are now in use.")
-                };
-                if older > 0 {
-                    said.push_str(&format!(" Of the older versions, {older} were replaced."));
+                let applied = self.tosec_last_apply.as_ref();
+                let left_out = &done.left_out;
+                let not_recognised = left_out.iter().filter(|dat| dat.not_recognised).count();
+                let mut said = archivefs_core::dat::workflow_status::PackUsed {
+                    added: applied.map_or(0, |applied| applied.registered),
+                    // Also one that took over a catalogue that was off.
+                    off: self
+                        .saved
+                        .entries()
+                        .iter()
+                        .filter(|entry| !entry.enabled && added.contains(&entry.id))
+                        .count(),
+                    replaced: done.replaced.replaced,
+                    had: applied.map_or(0, |applied| applied.already_registered),
+                    not_recognised,
+                    unusable: left_out.len() - not_recognised + refused.len(),
                 }
+                .sentence();
+                self.status_counts.not_added = left_out
+                    .iter()
+                    .map(|dat| dat.text())
+                    .chain(refused)
+                    .collect();
                 if !done.noted {
                     said.push_str(
                         " How many games gain or lose a verified result can\u{2019}t be shown this time.",
@@ -619,12 +700,16 @@ impl DatSourcesPageState {
                 self.update_all.activity_notes.push(said.clone());
                 self.status_counts.said = Some(said);
                 self.status_counts.pack_just_used = true;
-                if let Some(replaced) = done.replaced.filter(|r| r.replaced > 0) {
+                let replaced = done.replaced;
+                if replaced.replaced > 0 {
                     // The older pack records only hold inventory choices; they
                     // go when every one of their registrations was replaced.
-                    if replaced.kept == 0 {
+                    let goes = |id: &String| {
+                        done.older_packs.contains(id) && replaced.emptied.contains(id)
+                    };
+                    if self.tosec_packs.iter().any(|pack| goes(&pack.pack_id)) {
                         let mut next = self.tosec_packs.to_vec();
-                        next.retain(|pack| !done.older_packs.contains(&pack.pack_id));
+                        next.retain(|pack| !goes(&pack.pack_id));
                         if tosec::save_tosec_packs(&self.tosec_packs_path, &next).is_ok() {
                             self.tosec_packs = next.into();
                         }
@@ -741,6 +826,10 @@ impl DatSourcesPageState {
 
     pub(super) fn poll_tosec_job(&mut self) -> bool {
         self.note_cancel();
+        // What follows a prepared pack depends on the one in use.
+        if self.tosec_managed_reading.is_some() {
+            return false;
+        }
         let Some(job) = self.tosec_job.as_ref() else {
             return false;
         };
@@ -764,6 +853,7 @@ impl DatSourcesPageState {
     pub(super) fn apply_tosec_job_result(&mut self, result: TosecJobResult) {
         match result {
             TosecJobResult::Activated(result) => self.finish_tosec_activation(*result),
+            TosecJobResult::RolledBack(result) => self.finish_tosec_rollback(*result),
             TosecJobResult::NoIntroInspected(result) => match *result {
                 Ok(inspection) => self.no_intro_inspection = Some(inspection),
                 Err(error) => self.no_intro_action_error = Some(error),

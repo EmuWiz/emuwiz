@@ -387,6 +387,11 @@ struct Manifest {
     record: String,
     link: PathBuf,
     entries: Vec<ManagedEntry>,
+    /// When this layout was first made (seconds since the epoch). A layout
+    /// reused for a later launch keeps its first time: a program that started
+    /// before it cannot have been launched with the layout.
+    #[serde(default)]
+    created: Option<u64>,
 }
 
 const RECORD: &str = "emuwiz_linked_layout_v1";
@@ -441,6 +446,15 @@ fn real_folder(path: &Path) -> Result<(), String> {
 }
 
 fn lock_layout(base: &Path, key: &str) -> Result<fs::File, String> {
+    lock_layout_within(base, key, LOCK_PATIENCE)
+}
+
+/// [`lock_layout`] with the wait given (the clean-up pass shares one budget).
+fn lock_layout_within(
+    base: &Path,
+    key: &str,
+    patience: std::time::Duration,
+) -> Result<fs::File, String> {
     let path = base.join(format!("{key}.lock"));
     let file = fs::OpenOptions::new()
         .read(true)
@@ -455,14 +469,18 @@ fn lock_layout(base: &Path, key: &str) -> Result<fs::File, String> {
     // wait covers the moment after a launch let go: a child process that was
     // forked just then (by any thread) still has a copy of the descriptor
     // until it execs, and a flock lives as long as any copy does.
-    let deadline = std::time::Instant::now() + LOCK_PATIENCE;
+    let deadline = std::time::Instant::now() + patience;
     loop {
         // SAFETY: a valid, owned descriptor; result checked.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(file);
         }
         if std::time::Instant::now() >= deadline {
-            return Err("this game is already starting or running through EmuWiz".into());
+            return Err(
+                "this game is already starting or running through EmuWiz, or EmuWiz is \
+                        still tidying up after it: try again in a moment"
+                    .into(),
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -491,11 +509,28 @@ fn read_manifest(dir: &Path, link: &Path) -> Result<Vec<ManagedEntry>, String> {
     Ok(manifest.entries)
 }
 
+/// The creation time (seconds) the layout's own record holds, if it has one.
+fn layout_created(dir: &Path) -> Option<u64> {
+    let bytes = fs::read(dir.join(MANIFEST)).ok()?;
+    serde_json::from_slice::<Manifest>(&bytes).ok()?.created
+}
+
 fn write_manifest(dir: &Path, link: &Path, entries: &[ManagedEntry]) -> Result<(), String> {
+    // The first staging writes the time; a later write keeps it, and a record
+    // that never had one stays without (the folder's birth time is then used).
+    let created = if dir.join(MANIFEST).exists() {
+        layout_created(dir)
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|since| since.as_secs())
+    };
     let manifest = Manifest {
         record: RECORD.into(),
         link: link.to_path_buf(),
         entries: entries.to_vec(),
+        created,
     };
     let bytes = serde_json::to_vec_pretty(&manifest).expect("a plain record serialises");
     replace_file(dir, &dir.join(MANIFEST), &bytes)
@@ -583,7 +618,53 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
     let dir = root.join(&key);
     real_folder(&dir)?;
     let previous = read_manifest(&dir, &media.link)?;
-    let was_ours = |name: &Path| previous.iter().find(|entry| entry.name() == name);
+    // Every record of a name: after an interrupted rebuild with a changed
+    // target, both the old and the new may be what sits on disk.
+    let was_ours = |name: &Path| -> Vec<&ManagedEntry> {
+        previous
+            .iter()
+            .filter(|entry| entry.name() == name)
+            .collect()
+    };
+
+    // Written before anything is made: if EmuWiz stops partway, the record
+    // already names what may exist, so the next launch (or the crash cleanup)
+    // can prove those links are its own instead of refusing the game for good
+    // over files it cannot tell from someone else's.
+    {
+        let mut planned: Vec<ManagedEntry> = Vec::new();
+        let mut seen_folders = BTreeSet::new();
+        for member in &media.members {
+            let mut parent = PathBuf::new();
+            if let Some(folder) = member.name.parent() {
+                for component in folder.components() {
+                    parent.push(component);
+                    if seen_folders.insert(parent.clone()) {
+                        planned.push(ManagedEntry::Folder {
+                            name: parent.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        for member in &media.members {
+            planned.push(ManagedEntry::Link {
+                name: member.name.clone(),
+                target: member.real.clone(),
+            });
+        }
+        planned.push(ManagedEntry::Descriptor {
+            name: media.launch_name(),
+            sha256: sha256_hex(&media.descriptor_body),
+        });
+        // What was recorded before stays unless this layout names it again
+        // the same way. A name that is now made differently (another link
+        // target, another descriptor) keeps its old record beside the new
+        // one until the rebuild is done: if EmuWiz stops between, either may
+        // be on disk and each is provably its own.
+        let intended = intended_entries(&previous, planned);
+        write_manifest(&dir, &media.link, &intended)?;
+    }
 
     let mut entries = Vec::new();
     let mut folders = BTreeSet::new();
@@ -607,15 +688,21 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
             name: member.name.clone(),
             target: member.real.clone(),
         };
-        occupied_by_other(&path, was_ours(&member.name))?;
+        occupied_by_other(&path, &was_ours(&member.name))?;
         replace_link(&dir, &path, &member.real)?;
         entries.push(entry);
     }
     let launch_name = media.launch_name();
     let launch_path = dir.join(&launch_name);
-    if let Some(entry) = was_ours(&launch_name).filter(|_| launch_path.exists())
-        && !proves(&launch_path, entry)
-        && matches!(entry, ManagedEntry::Descriptor { .. })
+    let recorded_launch = was_ours(&launch_name);
+    if launch_path.exists()
+        && !recorded_launch.is_empty()
+        && !recorded_launch
+            .iter()
+            .any(|entry| proves(&launch_path, entry))
+        && recorded_launch
+            .iter()
+            .all(|entry| matches!(entry, ManagedEntry::Descriptor { .. }))
     {
         // Changed by something else (an emulator, a person): keep it.
         let aside = dir.join(format!(
@@ -627,7 +714,7 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
             format!("{} could not be kept aside: {error}", launch_path.display())
         })?;
     } else {
-        occupied_by_other(&launch_path, was_ours(&launch_name))?;
+        occupied_by_other(&launch_path, &recorded_launch)?;
     }
     replace_file(&dir, &launch_path, &media.descriptor_body)?;
     entries.push(ManagedEntry::Descriptor {
@@ -654,12 +741,24 @@ pub fn stage_linked_media(root: &Path, media: &LinkedMedia) -> Result<StagedLink
     })
 }
 
+/// The record written before a rebuild: the old entries the new layout does
+/// not make the same way, then the new ones.
+fn intended_entries(previous: &[ManagedEntry], planned: Vec<ManagedEntry>) -> Vec<ManagedEntry> {
+    let mut intended: Vec<ManagedEntry> = previous
+        .iter()
+        .filter(|old| !planned.iter().any(|new| new == *old))
+        .cloned()
+        .collect();
+    intended.extend(planned);
+    intended
+}
+
 /// Refuses when something this layout did not make sits at `path`.
-fn occupied_by_other(path: &Path, recorded: Option<&ManagedEntry>) -> Result<(), String> {
+fn occupied_by_other(path: &Path, recorded: &[&ManagedEntry]) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("{} cannot be examined: {error}", path.display())),
-        Ok(_) if recorded.is_some_and(|entry| proves(path, entry)) => Ok(()),
+        Ok(_) if recorded.iter().any(|entry| proves(path, entry)) => Ok(()),
         Ok(_) => Err(format!(
             "{} holds a file EmuWiz did not put there; it is left as it is, so this layout \
              cannot be prepared",
@@ -674,6 +773,15 @@ fn remove_entries(dir: &Path, entries: &[ManagedEntry], report: &mut RetireRepor
     let mut folders = Vec::new();
     for entry in entries {
         let path = dir.join(entry.name());
+        // A name recorded twice (an interrupted rebuild): the record that
+        // proves what is there decides; the other is not a complaint.
+        if !proves(&path, entry)
+            && entries
+                .iter()
+                .any(|other| other.name() == entry.name() && other != entry && proves(&path, other))
+        {
+            continue;
+        }
         if matches!(entry, ManagedEntry::Folder { .. }) {
             folders.push(path);
             continue;
@@ -748,10 +856,30 @@ pub fn recheck_linked_media(staged: &StagedLinkedMedia) -> Result<(), String> {
 /// After the emulator exits: removes the entries this layout made (proved
 /// first), its record, and the folder if nothing else is in it. A save or
 /// any other file stays, with the folder. Releases the per-game lock.
+///
+/// A layout that a program still uses (another launch of the same game began
+/// while an earlier one kept running after EmuWiz had been restarted) is left
+/// as it is and reported busy: a later clean-up takes it. This looks at the
+/// processes, so it does not belong on a window's thread: see
+/// [`retire_linked_media_in_background`].
 pub fn retire_linked_media(staged: StagedLinkedMedia) -> RetireReport {
     let mut report = RetireReport::default();
+    if layout_in_use(&staged.dir) {
+        report.busy.push(staged.dir.clone());
+        return report;
+    }
     retire_dir(&staged.dir, &staged.entries, &mut report);
     report
+}
+
+/// [`retire_linked_media`] on its own thread, for the places a window polls
+/// every frame. The per-game lock is held until it has finished.
+pub fn retire_linked_media_in_background(staged: StagedLinkedMedia) {
+    let _ = std::thread::Builder::new()
+        .name("linked-layout-retire".into())
+        .spawn(move || {
+            let _ = retire_linked_media(staged);
+        });
 }
 
 fn retire_dir(dir: &Path, entries: &[ManagedEntry], report: &mut RetireReport) {
@@ -770,13 +898,329 @@ fn retire_dir(dir: &Path, entries: &[ManagedEntry], report: &mut RetireReport) {
     }
 }
 
+/// Whether a program of this user may still be using the layout folder.
+/// What cannot be determined counts as "in use", never as free: a layout left
+/// a while costs nothing, one taken from a running game can break it.
+///
+/// An open file, the working folder or the command line inside the layout
+/// always counts. A process that cannot be read (a long-running agent or a
+/// program with file capabilities) and any Flatpak sandbox (which may see the
+/// layout under another path) count too, unless the program started before
+/// the layout was first made: it cannot have been launched with it. When
+/// that is doubtful, it counts.
+fn layout_in_use(dir: &Path) -> bool {
+    layouts_in_use(&[dir]).first().copied().unwrap_or(true)
+}
+
+/// One scan over the processes for all the given layouts together.
+fn layouts_in_use(dirs: &[&Path]) -> Vec<bool> {
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    let probes: Vec<LayoutProbe> = dirs.iter().map(|dir| LayoutProbe::of(dir)).collect();
+    layouts_in_use_within(proc_root(), probes, std::process::id(), euid, SCAN_LIMIT)
+}
+
+/// How long the look at the processes may take. One stuck entry (a program
+/// hung inside the kernel, a dead mount) would otherwise keep every game that
+/// reaches the clean-up at "already starting or running" until EmuWiz closes.
+const SCAN_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`layouts_in_use_in`] on its own thread, given up on after `limit`: not
+/// finished in time counts as in use, like anything else that cannot be told.
+///
+/// A scan that was given up on keeps its thread until the stuck entry lets go.
+/// While one is still out for a process folder no other is started for it
+/// (each would only add a thread that waits on the same entry): the answer is
+/// "in use" at once.
+fn layouts_in_use_within(
+    proc_root: PathBuf,
+    probes: Vec<LayoutProbe>,
+    own_pid: u32,
+    euid: u32,
+    limit: std::time::Duration,
+) -> Vec<bool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Scans given up on, by process folder, with whether each has ended.
+    static GIVEN_UP: std::sync::Mutex<Vec<(PathBuf, std::sync::Arc<AtomicBool>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let count = probes.len();
+    {
+        let mut given_up = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+        given_up.retain(|(_, ended)| !ended.load(Ordering::Acquire));
+        if given_up.iter().any(|(root, _)| *root == proc_root) {
+            return vec![true; count];
+        }
+    }
+    let ended = std::sync::Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("linked-layout-scan".into())
+        .spawn({
+            let ended = std::sync::Arc::clone(&ended);
+            let root = proc_root.clone();
+            move || {
+                let answer = layouts_in_use_in(&root, &probes, own_pid, euid);
+                ended.store(true, Ordering::Release);
+                let _ = sender.send(answer);
+            }
+        });
+    if spawned.is_err() {
+        return vec![true; count];
+    }
+    receiver.recv_timeout(limit).unwrap_or_else(|_| {
+        if !ended.load(Ordering::Acquire) {
+            GIVEN_UP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((proc_root, ended));
+        }
+        vec![true; count]
+    })
+}
+
+/// What the scan needs to know about one layout.
+struct LayoutProbe {
+    /// The folder as named and as it really is (the data folder can be a link).
+    names: Vec<PathBuf>,
+    /// When it was first made; `None` = unknown.
+    created: Option<std::time::SystemTime>,
+}
+
+impl LayoutProbe {
+    fn of(dir: &Path) -> Self {
+        let mut names = vec![dir.to_path_buf()];
+        if let Ok(real) = fs::canonicalize(dir)
+            && real != dir
+        {
+            names.push(real);
+        }
+        Self {
+            names,
+            created: layout_creation(dir),
+        }
+    }
+}
+
+/// When the layout was first made, which never moves later (the folder's own
+/// change time does, with any lock, temporary file or later launch): the time
+/// its record holds, else the folder's birth time. A time in the future, or
+/// none, is unknown.
+fn layout_creation(dir: &Path) -> Option<std::time::SystemTime> {
+    let seconds = layout_created(dir).or_else(|| {
+        fs::metadata(dir)
+            .ok()?
+            .created()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|since| since.as_secs())
+    })?;
+    let created = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+    (created <= std::time::SystemTime::now()).then_some(created)
+}
+
+#[cfg(not(test))]
+fn proc_root() -> PathBuf {
+    PathBuf::from("/proc")
+}
+
+// Tests do not look at the real machine's processes (any other program's
+// state would make them flaky) unless a test asks to: by default a folder
+// with no processes in it.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PROC_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn proc_root() -> PathBuf {
+    TEST_PROC_ROOT.with(|root| {
+        root.borrow().clone().unwrap_or_else(|| {
+            let empty =
+                std::env::temp_dir().join(format!("emuwiz-empty-proc-{}", std::process::id()));
+            let _ = fs::create_dir_all(&empty);
+            empty
+        })
+    })
+}
+
+fn gone(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::NotFound)
+        || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// The user a process belongs to, from its status file (the folder itself
+/// belongs to root while the program is not dumpable).
+fn process_user(base: &Path) -> Result<Option<u32>, std::io::Error> {
+    let status = fs::read_to_string(base.join("status"))?;
+    Ok(status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1))
+        .and_then(|id| id.parse().ok()))
+}
+
+/// Whether the process started before `created`. `None` when that cannot be
+/// told (the caller then counts the process as in use).
+fn started_before(
+    proc_root: &Path,
+    base: &Path,
+    created: Option<std::time::SystemTime>,
+) -> Option<bool> {
+    let created = created?;
+    let stat = fs::read_to_string(base.join("stat")).ok()?;
+    // The command name may hold spaces and brackets: fields start after the
+    // last ')'; the start time is the 22nd field overall (the 20th from there).
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect();
+    let ticks: u64 = fields.get(19)?.parse().ok()?;
+    let boot: u64 = fs::read_to_string(proc_root.join("stat"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    // SAFETY: a plain system call with a constant argument.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    if per_second == 0 {
+        return None;
+    }
+    let started = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(boot)
+        + std::time::Duration::from_millis(ticks.saturating_mul(1000) / per_second);
+    // A margin of a second: clocks and rounding must not rule a program out.
+    Some(started + std::time::Duration::from_secs(1) < created)
+}
+
+/// [`layouts_in_use`] over the given process folder (tests give a made-up one).
+fn layouts_in_use_in(
+    proc_root: &Path,
+    layouts: &[LayoutProbe],
+    own_pid: u32,
+    euid: u32,
+) -> Vec<bool> {
+    let mut in_use = vec![false; layouts.len()];
+    let Ok(processes) = fs::read_dir(proc_root) else {
+        return vec![true; layouts.len()];
+    };
+    for process in processes {
+        if in_use.iter().all(|used| *used) {
+            break;
+        }
+        let Ok(process) = process else {
+            return vec![true; layouts.len()];
+        };
+        let name = process.file_name();
+        let Some(pid) = name
+            .to_str()
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let base = process.path();
+        match process_user(&base) {
+            Ok(Some(user)) if user != euid => continue,
+            Ok(Some(_)) => {}
+            Ok(None) => return vec![true; layouts.len()],
+            Err(error) if gone(&error) => continue,
+            Err(_) => return vec![true; layouts.len()],
+        }
+        // What this program shows about itself.
+        let mut doubtful = false;
+        let mut command = Vec::new();
+        match fs::read(base.join("cmdline")) {
+            Ok(bytes) => command = bytes,
+            Err(error) if gone(&error) => continue,
+            Err(_) => doubtful = true,
+        }
+        let mut places: Vec<PathBuf> = Vec::new();
+        match fs::read_link(base.join("cwd")) {
+            Ok(cwd) => places.push(cwd),
+            Err(error) if gone(&error) => continue,
+            Err(_) => doubtful = true,
+        }
+        match fs::read_dir(base.join("fd")) {
+            Ok(descriptors) => {
+                for descriptor in descriptors {
+                    let Ok(descriptor) = descriptor else {
+                        doubtful = true;
+                        break;
+                    };
+                    match fs::read_link(descriptor.path()) {
+                        Ok(target) => places.push(target),
+                        Err(error) if gone(&error) => {}
+                        Err(_) => doubtful = true,
+                    }
+                }
+            }
+            Err(error) if gone(&error) => {}
+            Err(_) => doubtful = true,
+        }
+        // A Flatpak sandbox sees the layout under its own paths, and its
+        // command line says nothing about it: it has its own `/.flatpak-info`
+        // as its root. Any answer but "not there" is doubtful.
+        match fs::metadata(base.join("root/.flatpak-info")) {
+            Ok(_) => doubtful = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => doubtful = true,
+        }
+        let own = pid.parse::<u32>() == Ok(own_pid);
+        for (index, layout) in layouts.iter().enumerate() {
+            if in_use[index] {
+                continue;
+            }
+            // An open file, working folder or command line inside the layout
+            // always counts.
+            let uses = layout.names.iter().any(|name| {
+                let needle = name.as_os_str().as_bytes();
+                (!own && command.windows(needle.len()).any(|part| part == needle))
+                    || places.iter().any(|place| place.starts_with(name))
+            });
+            // A program that could not be looked into, or that is a sandbox,
+            // counts unless it started before the layout was first made (it
+            // cannot then have been launched with it); when that is unknown,
+            // it counts.
+            if uses || (doubtful && started_before(proc_root, &base, layout.created) != Some(true))
+            {
+                in_use[index] = true;
+            }
+        }
+    }
+    in_use
+}
+
 /// Crash recovery: retires every layout no launch holds (by its lock), using
 /// its own record. A layout without a readable record is left as it is.
 pub fn retire_idle_linked_layouts(root: &Path) -> RetireReport {
+    retire_idle_linked_layouts_locking(root, &mut |key, patience| {
+        let waited_from = std::time::Instant::now();
+        let locked = lock_layout_within(root, key, patience);
+        (locked, waited_from.elapsed())
+    })
+}
+
+/// [`retire_idle_linked_layouts`] with the locking given: it is asked for each
+/// layout's lock with the waiting that is left, and answers with the lock (or
+/// the refusal) and how long it waited. Tests count the waits through it.
+fn retire_idle_linked_layouts_locking(
+    root: &Path,
+    lock: &mut dyn FnMut(
+        &str,
+        std::time::Duration,
+    ) -> (Result<fs::File, String>, std::time::Duration),
+) -> RetireReport {
     let mut report = RetireReport::default();
     let Ok(listing) = fs::read_dir(root) else {
         return report;
     };
+    // One waiting budget for the whole pass: each game that is really running
+    // would otherwise add its own wait to the start of the next launch.
+    let mut patience = LOCK_PATIENCE;
+    let mut held: Vec<(PathBuf, String, fs::File)> = Vec::new();
     for entry in listing.flatten() {
         let dir = entry.path();
         let Some(key) = dir
@@ -789,10 +1233,23 @@ pub fn retire_idle_linked_layouts(root: &Path) -> RetireReport {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || key.len() != 16 {
             continue;
         }
-        let Ok(_lock) = lock_layout(root, &key) else {
+        let (locked, waited) = lock(&key, patience);
+        patience = patience.saturating_sub(waited);
+        match locked {
+            Ok(lock) => held.push((dir, key, lock)),
+            Err(_) => report.busy.push(dir),
+        }
+    }
+    // EmuWiz may have died while the game kept running: a layout that a
+    // program still uses (by its command line, its folder or an open file) is
+    // never taken away from it. One look at the processes for all of them.
+    let dirs: Vec<&Path> = held.iter().map(|(dir, _, _)| dir.as_path()).collect();
+    let used = layouts_in_use(&dirs);
+    for ((dir, key, _lock), used) in held.into_iter().zip(used) {
+        if used {
             report.busy.push(dir);
             continue;
-        };
+        }
         let manifest = dir.join(MANIFEST);
         let Some(entries) = fs::read(&manifest)
             .ok()

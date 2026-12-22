@@ -31,6 +31,8 @@ pub(super) struct Counter {
     looking: Option<(Receiver<FoundFiles>, usize)>,
     /// What the last change made from the status did, in plain words.
     pub(super) said: Option<String>,
+    /// The catalogues `said` counts as not added, by name.
+    pub(super) not_added: Vec<String>,
     just_removed: Option<String>,
     pub(super) pack_just_used: bool,
     /// Looks whether the files of entries that come back are the same.
@@ -73,7 +75,7 @@ fn new_removal() -> (String, u64) {
     (since.as_nanos().to_string(), since.as_secs())
 }
 
-fn undo_dropped(one: &Removal) -> String {
+pub(super) fn undo_dropped(one: &Removal) -> String {
     format!(
         "History keeps the last {REMOVALS_KEPT} removals. The Undo of the oldest one ({}, from {}) made room for this one.",
         format_unix_timestamp(one.unix_seconds),
@@ -254,8 +256,15 @@ impl DatSourcesPageState {
                 })
             });
         }
-        if self.catalogue_check.is_some() {
-            return Some(work(WorkKind::CheckingCatalogues));
+        if let Some(check) = &self.catalogue_check {
+            let (done, total) = check.numbers();
+            return Some(Work {
+                done,
+                total: (total > 0).then_some(total),
+                can_cancel: true,
+                stopping: check.cancel.load(Ordering::Relaxed),
+                ..work(WorkKind::CheckingCatalogues)
+            });
         }
         self.background_activity().map(|activity| {
             work(WorkKind::Other {
@@ -337,8 +346,16 @@ impl DatSourcesPageState {
     }
 
     pub(super) fn pack_change(&self, pack_id: &str) -> Option<PackChange> {
-        self.tosec_packs
-            .change(pack_id, self.saved.entries(), &self.saved_revision)
+        let prepared = self.tosec_managed_staged.as_ref();
+        let left_out = prepared
+            .filter(|staged| staged.snapshot.pack_id == pack_id && !self.ticks_changed)
+            .map_or(&[][..], |staged| &staged.unusable);
+        self.tosec_packs.change(
+            pack_id,
+            left_out,
+            self.saved.entries(),
+            &self.saved_revision,
+        )
     }
 
     /// Whether "Undo" takes back the pack that was just taken into use.
@@ -348,7 +365,7 @@ impl DatSourcesPageState {
 
     /// The newest imported pack, when its ticked catalogues are not in use.
     fn ready_pack(&self) -> Option<ReadyPack> {
-        if self.tosec_job.is_some() {
+        if self.tosec_job.is_some() || self.tosec_managed_reading.is_some() {
             return None;
         }
         if let (Some(staged), Some(preview)) =
@@ -541,6 +558,16 @@ impl DatSourcesPageState {
 
     pub(crate) fn status_said(&self) -> Option<&str> {
         self.status_counts.said.as_deref()
+    }
+
+    /// The names behind "were not added" in what was just said.
+    pub(crate) fn not_added(&self) -> &[String] {
+        let used = self.pack_just_used() && self.status_counts.said.is_some();
+        if used {
+            &self.status_counts.not_added
+        } else {
+            &[]
+        }
     }
 
     /// Uses the file the person chose for this entry.

@@ -179,6 +179,8 @@ pub struct GameCounts {
     pub to_check: usize,
     /// Cannot be checked now: no catalogue, no system, or no file.
     pub waiting: usize,
+    /// Why those wait.
+    pub why_waiting: WhyWaiting,
     /// Old places a file has left.
     pub moved: usize,
     /// Checked since EmuWiz was opened, and how many of those are verified,
@@ -187,9 +189,23 @@ pub struct GameCounts {
     pub verified_now: usize,
 }
 
+/// Why games cannot be checked now. All zero in a count that was kept by a
+/// version that did not note it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhyWaiting {
+    /// No catalogue in use lists their system or their kind of file.
+    pub no_catalogue: usize,
+    pub system_unknown: usize,
+    pub file_away: usize,
+    /// Read only when the person allows it.
+    pub on_network: usize,
+}
+
 impl GameCounts {
     pub fn from_collection(counts: &CollectionCounts) -> Self {
         let all = &counts.all;
+        let wait = |why| all.waiting.get(&why).copied().unwrap_or(0);
         Self {
             games: all.current_games,
             verified: all.verified,
@@ -199,6 +215,12 @@ impl GameCounts {
             need_choice: all.needs_choice,
             to_check: all.ready_to_check + all.needs_checking_again,
             waiting: all.waiting_total() + all.unplaced,
+            why_waiting: WhyWaiting {
+                no_catalogue: wait(WaitingFor::Catalogue),
+                system_unknown: wait(WaitingFor::SystemKnown),
+                file_away: wait(WaitingFor::FileAccess),
+                on_network: wait(WaitingFor::NetworkStorage),
+            },
             moved: all.file_moved,
             checked_now: 0,
             verified_now: 0,
@@ -477,12 +499,25 @@ impl WorkflowStatus {
                 "Your catalogue list could not be read.".to_string()
             }
             None => "Counting your catalogues\u{2026}".into(),
-            Some(c) if c.in_use == 0 => "No catalogue checks your games yet.".into(),
-            Some(c) => format!(
-                "{} your games on {}.",
-                counted(c.in_use, "catalogue checks", "catalogues check"),
-                counted(c.systems.len(), "system", "systems"),
-            ),
+            Some(c) => {
+                let mut line = if c.in_use == 0 {
+                    "No catalogue checks your games yet.".to_string()
+                } else {
+                    format!(
+                        "{} your games on {}.",
+                        counted(c.in_use, "catalogue checks", "catalogues check"),
+                        counted(c.systems.len(), "system", "systems"),
+                    )
+                };
+                if c.new > 0 {
+                    line.push_str(&format!(
+                        " {} read first; until then no game is checked with {}.",
+                        counted(c.new, "new one must be", "new ones must be"),
+                        if c.new == 1 { "it" } else { "them" }
+                    ));
+                }
+                line
+            }
         };
         let games = match &self.games {
             None if self.games_unreadable => {
@@ -523,6 +558,41 @@ impl WorkflowStatus {
         [catalogues, games]
     }
 
+    /// Why games wait, most first. `None` when none waits.
+    pub fn waiting_line(&self) -> Option<String> {
+        let why = &self.games.as_ref()?.why_waiting;
+        let named: Vec<&str> = self
+            .systems_without_catalogue
+            .iter()
+            .take(2)
+            .map(|one| one.system.as_str())
+            .collect();
+        let named = match named.is_empty() {
+            true => String::new(),
+            false => format!(", such as {}", named.join(" and ")),
+        };
+        let mut parts = [
+            (
+                why.no_catalogue,
+                format!("no catalogue in use lists their system or kind of file{named}"),
+            ),
+            (why.system_unknown, "their system is not known yet".into()),
+            (why.file_away, "their file can\u{2019}t be reached now".into()),
+            (
+                why.on_network,
+                "they are on network storage or in an archive mount, which is read only if you allow it"
+                    .into(),
+            ),
+        ];
+        parts.sort_by_key(|(games, _)| std::cmp::Reverse(*games));
+        let parts: Vec<String> = parts
+            .iter()
+            .filter(|(games, _)| *games > 0)
+            .map(|(games, why)| format!("{} because {why}", number(*games)))
+            .collect();
+        (!parts.is_empty()).then(|| format!("Waiting: {}.", parts.join("; ")))
+    }
+
     /// What the last change of the catalogues did to the results. How many
     /// games lost theirs is always said, also when none did.
     pub fn change_line(&self) -> Option<String> {
@@ -533,6 +603,7 @@ impl WorkflowStatus {
             && !self.games_updating
             && !self.games_wait_for_game
             && !self.games_last_known
+            && self.catalogues.as_ref().is_none_or(|c| c.new == 0)
             && change.to_recheck == 0;
         if !done {
             let still = match change.to_recheck {
@@ -554,8 +625,15 @@ impl WorkflowStatus {
                 number(n)
             ),
         };
+        let since_unknown = match change.since_unknown {
+            0 => String::new(),
+            n => format!(
+                " {} hold any more. EmuWiz had not counted your games before the change, so it can\u{2019}t say since when.",
+                counted(n, "saved result does not", "saved results do not")
+            ),
+        };
         Some(format!(
-            "Since the catalogues changed: {new} newly verified, {lost}.{away}"
+            "Since the catalogues changed: {new} newly verified, {lost}.{away}{since_unknown}"
         ))
     }
 
@@ -637,8 +715,11 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
         );
     }
     if let Some(pack) = &facts.ready_pack {
-        let what = match (pack.change.added, pack.change.newer) {
-            (_, 0) => format!(
+        let PackChange {
+            added, newer, same, ..
+        } = pack.change;
+        let what = match (added, newer, same) {
+            (_, 0, 0) => format!(
                 "{} not used yet.",
                 counted(
                     pack.catalogues,
@@ -646,11 +727,35 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
                     "imported TOSEC catalogues are"
                 )
             ),
-            (added, newer) => format!(
-                "An imported TOSEC pack is not used yet. If you use it, {} added and {} older ones.",
-                counted(added, "catalogue is", "catalogues are"),
-                counted(newer, "newer version replaces", "newer versions replace"),
-            ),
+            _ => {
+                let mut parts = Vec::new();
+                if added > 0 {
+                    // Only using it finds one the person has as their own file.
+                    let more = counted(added, "catalogue is added", "catalogues are added");
+                    parts.push(format!("up to {more}"));
+                }
+                if newer > 0 {
+                    parts.push(counted(
+                        newer,
+                        "newer version replaces an older one",
+                        "newer versions replace older ones",
+                    ));
+                }
+                if same > 0 {
+                    parts.push(counted(
+                        same,
+                        "takes the place of the same one in your list",
+                        "take the place of the same ones in your list",
+                    ));
+                }
+                let last = parts.pop().unwrap_or_default();
+                let all = if parts.is_empty() {
+                    last
+                } else {
+                    format!("{} and {last}", parts.join(", "))
+                };
+                format!("An imported TOSEC pack is not used yet. If you use it, {all}.")
+            }
         };
         add(
             pack.prepared,
@@ -852,6 +957,73 @@ fn need_you(n: usize) -> String {
     format!("{} you", counted(n, "thing needs", "things need"))
 }
 
+/// What taking an imported pack into use did, each number as it happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PackUsed {
+    /// Catalogues of the pack that came to the list.
+    pub added: usize,
+    /// How many of those are switched off, and so are not read.
+    pub off: usize,
+    /// Entries of earlier packs that made way for one of them.
+    pub replaced: usize,
+    /// In the list already, so not added again.
+    pub had: usize,
+    /// Left out: not recognised as TOSEC catalogues.
+    pub not_recognised: usize,
+    /// Left out: the file or its place in the list cannot be used.
+    pub unusable: usize,
+}
+
+impl PackUsed {
+    pub fn sentence(&self) -> String {
+        let mut said = match self.added {
+            0 => "No catalogue of the pack was added.".to_string(),
+            n if self.off >= n => counted(
+                n,
+                "catalogue of the pack was added. It is switched off.",
+                "catalogues of the pack were added. They are switched off.",
+            ),
+            n if self.off > 0 => format!(
+                "{} catalogues of the pack were added. {} switched off, the rest are being read now.",
+                number(n),
+                counted(self.off, "is", "are")
+            ),
+            n => counted(
+                n,
+                "catalogue of the pack was added and is being read now.",
+                "catalogues of the pack were added and are being read now.",
+            ),
+        };
+        let mut add = |n: usize, one: &str, many: &str| {
+            if n > 0 {
+                said.push(' ');
+                said.push_str(&counted(n, one, many));
+            }
+        };
+        add(
+            self.replaced,
+            "took the place of the same or an older one in your list.",
+            "took the place of the same or older ones in your list.",
+        );
+        add(
+            self.had,
+            "was in your list already.",
+            "were in your list already.",
+        );
+        add(
+            self.not_recognised,
+            "was not added: EmuWiz does not recognise it as a TOSEC catalogue yet.",
+            "were not added: EmuWiz does not recognise them as TOSEC catalogues yet.",
+        );
+        add(
+            self.unusable,
+            "was not added: it cannot be used.",
+            "were not added: they cannot be used.",
+        );
+        said
+    }
+}
+
 fn counted(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", number(n), if n == 1 { one } else { many })
 }
@@ -1008,6 +1180,29 @@ mod tests {
     }
 
     #[test]
+    fn the_page_says_why_games_wait() {
+        let mut counts = CollectionCounts::default();
+        counts.all.waiting = [(WaitingFor::Catalogue, 5_073), (WaitingFor::FileAccess, 3)].into();
+        let mut facts = counted_facts();
+        assert_eq!(WorkflowStatus::new(facts.clone()).waiting_line(), None);
+        facts.games = Some(GameCounts::from_collection(&counts));
+        facts.systems_without_catalogue = [("Sharp X68000", 2_945), ("Amiga", 2_128)]
+            .map(|(system, games)| SystemWithoutCatalogue {
+                system: system.into(),
+                games,
+            })
+            .into();
+        assert_eq!(
+            WorkflowStatus::new(facts).waiting_line().unwrap(),
+            "Waiting: 5,073 because no catalogue in use lists their system or kind of file, \
+             such as Sharp X68000 and Amiga; 3 because their file can\u{2019}t be reached now."
+        );
+        // A count kept by an earlier version has no reasons.
+        let kept: GameCounts = serde_json::from_str(r#"{"games":9,"waiting":4}"#).unwrap();
+        assert_eq!((kept.waiting, kept.why_waiting), (4, WhyWaiting::default()));
+    }
+
+    #[test]
     fn the_last_count_is_shown_while_a_new_one_is_made() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("count.json");
@@ -1082,6 +1277,18 @@ mod tests {
             line(&facts),
             "Since the catalogues changed: 120 games newly verified, none lost a verified result."
         );
+        facts.change.as_mut().unwrap().since_unknown = 286;
+        let said = line(&facts);
+        assert!(said.contains("none lost a verified result."), "{said}");
+        assert!(said.contains("286 saved results do not hold"), "{said}");
+        facts.catalogues.as_mut().unwrap().new = 5;
+        assert!(line(&facts).starts_with("So far"), "5 are not read yet");
+        let lines = WorkflowStatus::new(facts.clone()).count_lines();
+        assert!(
+            lines[0].contains("5 new ones must be read first"),
+            "{lines:?}"
+        );
+        facts.catalogues.as_mut().unwrap().new = 0;
         facts.change.as_mut().unwrap().lost = 3;
         assert!(line(&facts).contains("3 lost a verified result"));
         facts.change.as_mut().unwrap().to_recheck = 9;
@@ -1098,21 +1305,52 @@ mod tests {
             catalogues: 2884,
             prepared: true,
             change: PackChange {
-                added: 2830,
-                newer: 54,
+                added: 2750,
+                newer: 3,
+                same: 54,
                 ..Default::default()
             },
         });
         let status = WorkflowStatus::new(facts);
         let said = &status.needs[0].sentence;
         for part in [
-            "2,830 catalogues are added",
-            "54 newer versions replace older ones",
+            "If you use it, up to 2,750 catalogues are added, 3 newer versions replace older ones \
+             and 54 take the place of the same ones in your list.",
             "some results can change",
             "You can undo this",
         ] {
             assert!(said.contains(part), "{said}");
         }
         assert_eq!(status.next_step().unwrap().label(), "Use them now");
+        let used = PackUsed {
+            added: 2789,
+            off: 0,
+            replaced: 54,
+            had: 15,
+            not_recognised: 80,
+            unusable: 0,
+        };
+        assert_eq!(
+            used.sentence(),
+            "2,789 catalogues of the pack were added and are being read now. 54 took the place of the same or older \
+             ones in your list. 15 were in your list already. 80 were not added: EmuWiz does not \
+             recognise them as TOSEC catalogues yet."
+        );
+        let some_off = |added, off| {
+            let used = PackUsed {
+                added,
+                off,
+                ..Default::default()
+            };
+            used.sentence()
+        };
+        assert_eq!(
+            some_off(3, 1),
+            "3 catalogues of the pack were added. 1 is switched off, the rest are being read now."
+        );
+        assert_eq!(
+            some_off(1, 1),
+            "1 catalogue of the pack was added. It is switched off."
+        );
     }
 }

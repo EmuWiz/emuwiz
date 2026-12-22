@@ -599,7 +599,13 @@ fn discover_executables_all(roots: &HatariProfileDiscoveryRoots) -> Vec<HatariEx
         .into_iter()
         .filter(|p| is_regular(p))
         .map(|path| HatariExecutable {
-            installation_type: if roots.explicit_executables.contains(&path) {
+            // Only a program set by hand is `Explicit`; the chosen one keeps
+            // its location's type (see `emulator_install_choice::set_by_hand`).
+            installation_type: if crate::emulator_install_choice::set_by_hand(
+                "Hatari",
+                &path,
+                &roots.explicit_executables,
+            ) {
                 HatariInstallationType::Explicit
             } else if roots
                 .appimage_directory

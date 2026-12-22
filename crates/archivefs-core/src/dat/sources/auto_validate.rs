@@ -59,15 +59,28 @@ fn claims_valid_but_is_missing(entry: &super::DatSourceEntry) -> bool {
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Validates every enabled, present file catalogue in the list at
-/// `config_path` that has no current verdict, then saves the verdicts.
-/// `cancel` is checked between catalogues; `progress` is told which one is
-/// being read. A missing or empty list is a no-op.
+/// As [`check_catalogues`], told only by name which one is being read.
 pub fn validate_unchecked_catalogues(
     config_path: &Path,
     limits: DatLimits,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&str),
+) -> Result<AutoValidation, ArchiveFsError> {
+    check_catalogues(config_path, limits, cancel, &mut |name, _, _| {
+        progress(&format!("Checking {name}…"));
+    })
+}
+
+/// Validates every enabled, present file catalogue in the list at
+/// `config_path` that has no current verdict, then saves the verdicts.
+/// `cancel` is checked between catalogues, and what was read until then is
+/// saved; `progress` is told which one is being read, how many were read and
+/// how many there are. A missing or empty list is a no-op.
+pub fn check_catalogues(
+    config_path: &Path,
+    limits: DatLimits,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&str, usize, usize),
 ) -> Result<AutoValidation, ArchiveFsError> {
     let mut outcome = AutoValidation::default();
     if !config_path.exists() {
@@ -84,14 +97,15 @@ pub fn validate_unchecked_catalogues(
     if todo.is_empty() {
         return Ok(outcome);
     }
-    for id in todo {
+    let total = todo.len();
+    for (done, id) in todo.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let Some(entry) = registry.get(&id).cloned() else {
             continue;
         };
-        progress(&format!("Checking {}…", entry.display_name));
+        progress(&entry.display_name, done, total);
         let (report, _expected) = validate_dat_source(&entry, limits);
         let health = report.to_health(&entry.path, entry.kind);
         match health.state() {

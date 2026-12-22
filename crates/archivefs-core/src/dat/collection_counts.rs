@@ -120,6 +120,10 @@ pub struct CollectionCounts {
     pub extras: Vec<super::extras_lists::ExtrasProposal>,
     /// What the last change of the catalogues did, once compared.
     pub change: Option<super::catalogue_change::ChangeTally>,
+    /// For each current game that is not verified: why, in the same terms the
+    /// parts above use (see [game_check](super::game_check)). Verified games,
+    /// arcade sets and old locations are not listed.
+    pub by_game: HashMap<i64, super::game_check::GameCheck>,
 }
 
 impl std::ops::Deref for CollectionCounts {
@@ -294,6 +298,9 @@ fn counts_by_game(
         let mut one = Buckets::default();
         place(&mut one, &facts);
         each(archive, &system, Some(&one));
+        if let Some(check) = super::game_check::check_of(&one) {
+            counts.by_game.insert(archive.id, check);
+        }
         place(counts.by_system.entry(system).or_default(), &facts);
     }
     counts.extras =
@@ -363,6 +370,11 @@ pub fn unsettled_text(raw: &str, ext: &str) -> String {
     plain_unsettled_reason(raw)
 }
 
+/// The two unsettled reasons a person can settle by choosing between entries.
+pub const REASON_DIFFERENT_NAMES: &str =
+    "the catalogues give it different names and none ranks first";
+pub const REASON_LISTED_TWICE: &str = "the catalogue lists it more than once";
+
 pub fn plain_unsettled_reason(raw: &str) -> String {
     let raw = raw.trim();
     if raw.starts_with("No catalogue of the system could give a definitive result") {
@@ -370,9 +382,9 @@ pub fn plain_unsettled_reason(raw: &str) -> String {
     } else if raw.starts_with("Archive member evidence") {
         "its archive's contents could not be matched to a catalogue entry".into()
     } else if raw.contains("catalogues disagree") || raw.contains("name it differently") {
-        "the catalogues give it different names and none ranks first".into()
+        REASON_DIFFERENT_NAMES.into()
     } else if raw.contains("lists it more than once") {
-        "the catalogue lists it more than once".into()
+        REASON_LISTED_TWICE.into()
     } else if raw.starts_with("Not settled by") {
         "the catalogue has no usable content evidence for it".into()
     } else if raw.starts_with("Format not represented") {
@@ -396,6 +408,11 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
     } = facts;
     let (id, rows, ready, plan, arcade, reason) = (*id, *rows, *ready, *plan, *arcade, *reason);
     buckets.current_games += 1;
+    // "Not in this list" is no answer from a list added since: such a game is
+    // planned again, and the next pass reads it.
+    let another_list_waits = ready.contains(&id)
+        && !plan.settled_before.contains(&id)
+        && !plan.retry_later.contains(&id);
     let current = |verdict: &dyn Fn(&str) -> bool| {
         rows.iter()
             .any(|row| row.status == S::Current && verdict(&row.saved_verdict))
@@ -411,7 +428,9 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         buckets.verified_unconfirmed += 1;
     } else if current(&|v| matches!(v, "conflicting" | "ambiguous_multiple_candidates")) {
         buckets.needs_choice += 1;
-    } else if current(&|v| v == "no_match") || plan.not_listed_games.contains(&id) {
+    } else if (current(&|v| v == "no_match") && !another_list_waits)
+        || plan.not_listed_games.contains(&id)
+    {
         buckets.checked_no_match += 1;
     } else if *missing {
         // Its file is gone from this place and nothing current is saved for

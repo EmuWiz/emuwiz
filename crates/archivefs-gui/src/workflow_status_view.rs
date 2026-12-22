@@ -110,6 +110,9 @@ pub(crate) fn show(
         for line in status.count_lines() {
             ui.label(line);
         }
+        if let Some(line) = status.waiting_line() {
+            ui.label(line);
+        }
         if let Some(line) = status.change_line() {
             ui.label(line);
         }
@@ -285,6 +288,26 @@ pub(crate) fn show_way_back(
         }
     });
     ask
+}
+
+/// Which catalogues of a pack were not added, and why.
+pub(crate) fn show_not_added(ui: &mut egui::Ui, not_added: &[String]) {
+    if not_added.is_empty() {
+        return;
+    }
+    let row = ui.text_style_height(&egui::TextStyle::Body);
+    egui::CollapsingHeader::new("Show the catalogues that were not added")
+        .id_salt("pack-not-added")
+        .show(ui, |ui| {
+            egui::ScrollArea::both()
+                .id_salt("pack-not-added-list")
+                .max_height(200.0)
+                .show_rows(ui, row, not_added.len(), |ui, rows| {
+                    for line in &not_added[rows] {
+                        ui.add(egui::Label::new(line).extend());
+                    }
+                });
+        });
 }
 
 /// The list behind a step, drawn row by row as far as it can be seen.

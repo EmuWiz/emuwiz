@@ -67,7 +67,7 @@ fn it_runs_once_per_session_and_a_changed_catalogue_reloads() {
             std::time::Instant::now() < deadline,
             "the run never finished"
         );
-        changed |= app.poll_dat_auto_update();
+        changed |= app.poll_dat_auto_update(&context);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(changed);
@@ -170,4 +170,333 @@ fn a_pack_check_says_what_it_ticked_or_why_it_could_not() {
     assert!(!text.contains("are ticked"), "{text}");
     let nothing = pack_check_summary(&Default::default(), &Ok(0));
     assert!(nothing.len() > 20, "never a bare full stop: {nothing}");
+}
+
+/// A downloaded list recorded in a journal, beside an empty catalogue list.
+fn downloaded_list(directory: &std::path::Path, listed: Option<bool>) -> (Files, AutoAdded) {
+    let files = Files {
+        list: directory.join("dat_sources.toml"),
+        journal: directory.join("auto_catalogues.json"),
+    };
+    let objects = directory.join("store/objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    let text = "clrmamepro (\n\tname \"Sharp - X68000\"\n)\n\ngame (\n\tname \"One\"\n\trom ( name \"One.dim\" size 4 crc CDECC90F )\n)\n";
+    let name: String = <sha2::Sha256 as sha2::Digest>::digest(text)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let dat_path = objects.join(name);
+    std::fs::write(&dat_path, text).unwrap();
+    let added = AutoAdded {
+        list_key: "metadat/tosec/Sharp - X68000.dat".into(),
+        label: "Sharp - X68000".into(),
+        provider: "TOSEC".into(),
+        source_id: "libretro-x68000".into(),
+        dat_path,
+        formats: vec!["dim".into()],
+        entries: 1,
+        added_unix: 1,
+        undone: false,
+        listed,
+    };
+    AutoState {
+        added: vec![added.clone()],
+        ..AutoState::default()
+    }
+    .save(&files.journal)
+    .unwrap();
+    (files, added)
+}
+
+fn in_the_saved_list(files: &Files, added: &AutoAdded) -> bool {
+    archivefs_core::dat::sources::load_dat_sources_config_from(&files.list)
+        .unwrap()
+        .sources
+        .iter()
+        .flatten()
+        .any(|entry| std::path::Path::new(&entry.path) == added.dat_path)
+}
+
+fn activity_says(app: &super::super::App, text: &str) -> bool {
+    app.activity
+        .jobs
+        .values()
+        .any(|job| job.summary.contains(text))
+}
+
+fn hand_over(app: &mut super::super::App, context: &eframe::egui::Context, report: CatalogueRun) {
+    let (sender, receiver) = mpsc::channel();
+    sender.send(report).unwrap();
+    app.dat_auto_update.catalogues = Some(receiver);
+    settle(app, context);
+}
+
+/// Polls until the workers have put the lists in, or the lists wait for the
+/// page. Says whether the library was asked to look again.
+fn settle(app: &mut super::super::App, context: &eframe::egui::Context) -> bool {
+    let start = std::time::Instant::now();
+    let mut again = false;
+    loop {
+        again |= app.poll_dat_auto_update(context);
+        let state = &app.dat_auto_update;
+        if state.step.is_none() && (state.steps.is_empty() || !app.catalogue_page_is_free()) {
+            return again;
+        }
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// The catalogue page has a change that is not saved when a download ends.
+/// That change is not saved with the new list, nor refused because of it.
+#[test]
+fn a_list_waits_for_unsaved_changes_on_the_page_and_does_not_save_them() {
+    use crate::dat_sources_page::DatSourcesPageAction;
+    let context = eframe::egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    let directory = tempfile::tempdir().unwrap();
+    let (files, added) = downloaded_list(directory.path(), Some(false));
+    app.dat_auto_update.files = Some(files.clone());
+    let own = directory.path().join("own.dat");
+    std::fs::copy(&added.dat_path, &own).unwrap();
+    let mut workflows = Box::new(super::super::native_workflows::NativeWorkflows::new(
+        context.clone(),
+    ));
+    workflows.app.load_dat_sources_page(files.list.clone());
+    app.native_workflows = Some(workflows);
+    fn on_page(app: &mut super::super::App, action: DatSourcesPageAction) {
+        let workflows = app.native_workflows.as_mut().unwrap();
+        let page = workflows.app.sources_ui.dat_sources_page.as_mut().unwrap();
+        page.apply(action);
+    }
+    on_page(
+        &mut app,
+        DatSourcesPageAction::AddFile { path: own.clone() },
+    );
+    hand_over(
+        &mut app,
+        &context,
+        Ok(auto_catalogues::RunReport {
+            added: vec![added.clone()],
+            ..Default::default()
+        }),
+    );
+    assert!(!files.list.exists(), "neither change was saved");
+    on_page(&mut app, DatSourcesPageAction::Save);
+    assert!(settle(&mut app, &context), "identification looks again");
+    assert!(in_the_saved_list(&files, &added));
+    let mut mine = added.clone();
+    mine.dat_path = own;
+    assert!(in_the_saved_list(&files, &mine));
+    // The page, which read the list before, has it too and can undo it.
+    let workflows = app.native_workflows.as_mut().unwrap();
+    let page = workflows.app.sources_ui.dat_sources_page.as_mut().unwrap();
+    assert!(page.knows(&added.dat_path));
+    let said = page.undo_auto_added(&files.journal, &added.list_key);
+    assert!(said.contains("was removed"), "{said}");
+    assert!(!page.knows(&added.dat_path));
+    assert!(!in_the_saved_list(&files, &added));
+    assert!(in_the_saved_list(&files, &mine));
+}
+
+type Page = crate::dat_sources_page::DatSourcesPageState;
+
+/// An app with the DATs page open on an empty list, and a downloaded list
+/// that is not in it yet.
+fn with_open_page(
+    context: &eframe::egui::Context,
+    directory: &std::path::Path,
+) -> (super::super::App, Files, AutoAdded, AutoAdded) {
+    let mut app = super::super::tests::fixture(context);
+    let (files, added) = downloaded_list(directory, Some(false));
+    app.dat_auto_update.files = Some(files.clone());
+    let mut mine = added.clone();
+    mine.dat_path = directory.join("own.dat");
+    std::fs::copy(&added.dat_path, &mine.dat_path).unwrap();
+    let mut workflows = Box::new(super::super::native_workflows::NativeWorkflows::new(
+        context.clone(),
+    ));
+    workflows.app.load_dat_sources_page(files.list.clone());
+    app.native_workflows = Some(workflows);
+    (app, files, added, mine)
+}
+
+fn page(app: &mut super::super::App) -> &mut Page {
+    app.catalogue_page().unwrap()
+}
+
+/// The list is in the file, and the run, busy with the next one, has not said
+/// so. Undo takes it out of the file, and says so only then. The page's own
+/// edit is neither saved with it nor lost.
+#[test]
+fn undo_works_for_a_list_the_open_page_has_not_heard_of() {
+    use crate::dat_sources_page::DatSourcesPageAction;
+    let context = eframe::egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, files, added, mine) = with_open_page(&context, directory.path());
+    let path = mine.dat_path.clone();
+    page(&mut app).apply(DatSourcesPageAction::AddFile { path });
+    let entered = auto_catalogues::enter_in_list(&files.journal, &files.list, &added, false);
+    let Entered::Added(entered) = entered else {
+        panic!("{entered:?}");
+    };
+    assert!(!page(&mut app).knows(&added.dat_path));
+
+    // While the saved list cannot be read, nothing is called removed.
+    let good = std::fs::read(&files.list).unwrap();
+    std::fs::write(&files.list, "not = [toml").unwrap();
+    let said = page(&mut app).undo_auto_added(&files.journal, &added.list_key);
+    assert!(said.contains("did not finish"), "{said}");
+    std::fs::write(&files.list, good).unwrap();
+
+    let said = page(&mut app).undo_auto_added(&files.journal, &added.list_key);
+    assert!(said.contains("was removed"), "{said}");
+    assert!(!in_the_saved_list(&files, &added));
+    assert!(!in_the_saved_list(&files, &mine), "that edit is not saved");
+
+    // The run's news comes after that of the Undo, though it was first.
+    page(&mut app).hand_over_change(entered);
+    assert!(!page(&mut app).knows(&added.dat_path));
+    page(&mut app).apply(DatSourcesPageAction::Save);
+    assert!(in_the_saved_list(&files, &mine));
+    assert!(!in_the_saved_list(&files, &added));
+}
+
+/// An edit made on the page while the worker adds a list: both are kept.
+#[test]
+fn an_edit_made_while_a_list_is_added_can_still_be_saved() {
+    use crate::dat_sources_page::DatSourcesPageAction;
+    let context = eframe::egui::Context::default();
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, files, added, mine) = with_open_page(&context, directory.path());
+    let (sender, receiver) = mpsc::channel();
+    let report = auto_catalogues::RunReport {
+        added: vec![added.clone()],
+        ..Default::default()
+    };
+    sender.send(Ok(report)).unwrap();
+    app.dat_auto_update.catalogues = Some(receiver);
+    app.poll_dat_auto_update(&context);
+    assert!(app.dat_auto_update.step.is_some(), "the worker has begun");
+    let path = mine.dat_path.clone();
+    page(&mut app).apply(DatSourcesPageAction::AddFile { path });
+    settle(&mut app, &context);
+    assert!(in_the_saved_list(&files, &added));
+    assert!(!in_the_saved_list(&files, &mine), "nobody saved it yet");
+    page(&mut app).apply(DatSourcesPageAction::Save);
+    assert!(in_the_saved_list(&files, &added));
+    assert!(in_the_saved_list(&files, &mine));
+}
+
+/// Activity promises another try only where there is one.
+#[test]
+fn what_activity_promises_after_a_failure_is_true() {
+    let directory = tempfile::tempdir().unwrap();
+    for (listed, outcome, promise) in [
+        (
+            Some(false),
+            Entered::Failed("busy".into()),
+            Some("tries again"),
+        ),
+        (None, Entered::Failed("busy".into()), Some("asks again")),
+        (Some(false), Entered::Refused("gone".into()), None),
+    ] {
+        let (_, added) = downloaded_list(directory.path(), listed);
+        let (_, text) = entered_note(&added, Why::Lost, outcome).unwrap();
+        for words in ["tries again", "asks again"] {
+            assert_eq!(text.contains(words), promise == Some(words), "{text}");
+        }
+    }
+}
+
+/// The player stays on Home: no page has made the workflows yet when the
+/// download ends. The list must still reach the saved catalogue list.
+#[test]
+fn a_list_downloaded_before_any_page_was_opened_reaches_the_catalogue_list() {
+    let context = eframe::egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    let directory = tempfile::tempdir().unwrap();
+    let (files, added) = downloaded_list(directory.path(), Some(false));
+    app.dat_auto_update.files = Some(files.clone());
+    assert!(app.native_workflows.is_none(), "still on Home");
+    hand_over(
+        &mut app,
+        &context,
+        Ok(auto_catalogues::RunReport {
+            added: vec![added.clone()],
+            ..Default::default()
+        }),
+    );
+    assert!(in_the_saved_list(&files, &added));
+    assert!(activity_says(&app, "Added the Sharp - X68000 catalogue"));
+    let journal = AutoState::load(&files.journal).unwrap();
+    assert_eq!(journal.added[0].listed, Some(true));
+}
+
+/// A list an earlier start lost is put back; one undone meanwhile is not.
+#[test]
+fn a_list_lost_earlier_is_put_back_unless_it_was_undone() {
+    for undone in [false, true] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        let directory = tempfile::tempdir().unwrap();
+        let (files, added) = downloaded_list(directory.path(), Some(false));
+        app.dat_auto_update.files = Some(files.clone());
+        let unlisted = auto_catalogues::unlisted(&files.journal, &files.list).unwrap();
+        assert_eq!(unlisted.lost, [added.clone()]);
+        if undone {
+            AutoState::update(&files.journal, |state| state.mark_undone(&added.list_key)).unwrap();
+        }
+        hand_over(
+            &mut app,
+            &context,
+            Ok(auto_catalogues::RunReport {
+                unlisted,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(in_the_saved_list(&files, &added), !undone);
+        assert_eq!(activity_says(&app, "It is there now"), !undone);
+    }
+}
+
+/// An old record does not say whether the person took the list out: nothing
+/// is added, Activity asks, and either answer is the last one.
+#[test]
+fn an_old_record_is_asked_about_in_activity_and_the_answer_is_kept() {
+    for add in [true, false] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        let directory = tempfile::tempdir().unwrap();
+        let (files, added) = downloaded_list(directory.path(), None);
+        app.dat_auto_update.files = Some(files.clone());
+        let unlisted = auto_catalogues::unlisted(&files.journal, &files.list).unwrap();
+        assert_eq!(unlisted.unsure, [added.clone()]);
+        hand_over(
+            &mut app,
+            &context,
+            Ok(auto_catalogues::RunReport {
+                unlisted,
+                ..Default::default()
+            }),
+        );
+        assert!(!in_the_saved_list(&files, &added), "never by itself");
+        let output = context.run(Default::default(), |context| {
+            eframe::egui::CentralPanel::default()
+                .show(context, |ui| app.show_unlisted_catalogues(ui));
+        });
+        let shown = super::super::tests::text(&output);
+        for expected in [
+            "EmuWiz downloaded the Sharp - X68000 catalogue, but it isn't in your list.",
+            "Add",
+            "Leave it out",
+        ] {
+            assert!(shown.iter().any(|line| line == expected), "{shown:?}");
+        }
+        app.answer_unlisted_catalogue(0, add);
+        settle(&mut app, &context);
+        assert_eq!(in_the_saved_list(&files, &added), add);
+        let later = auto_catalogues::unlisted(&files.journal, &files.list).unwrap();
+        assert_eq!(later, Default::default(), "not asked again");
+    }
 }

@@ -656,7 +656,12 @@ fn evidence_from_text(
 ) -> Vec<DatPlatformEvidence> {
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
     let mut evidence = Vec::new();
-    for segment in header_segments(text) {
+    // A reviewed TOSEC system may hold a separator itself ("Nintendo Super
+    // Famicom & Super Entertainment System"), so it is also tried unsplit.
+    let system = text.split(" - ").next().unwrap_or(text).trim();
+    let reviewed = crate::dat::catalogue_recognition::reviewed_tosec_system(system)
+        .map(|_| system.to_string());
+    for segment in reviewed.into_iter().chain(header_segments(text)) {
         let Some(platform) = resolve_segment(&segment) else {
             continue;
         };
