@@ -12240,9 +12240,12 @@ mod history_page {
         );
         let shown = page_text(&mut app);
         assert!(shown.contains("Undo preview - nothing has been changed"));
-        assert!(shown.contains("Original operation: Renamed 1 file"));
         assert!(shown.contains("Undo would: Put 1 file back at the original name or location."));
-        assert!(shown.contains("Journal receipt t"));
+        // The original operation and the journal receipt are under Details
+        // (ORACLE 2026-12-22), closed until the person opens it.
+        assert!(shown.contains("Details"));
+        assert!(!shown.contains("Original operation: Renamed 1 file"));
+        assert!(!shown.contains("Journal receipt t"));
         assert!(shown.contains("looked unchanged"));
         // The output changes; the next preview refuses and says so.
         std::fs::write(&destination, b"edited later, longer").unwrap();

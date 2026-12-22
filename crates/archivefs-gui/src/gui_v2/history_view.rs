@@ -2013,6 +2013,16 @@ impl super::App {
                         view.notice = Some(MAME_UNDO_NOT_NOW.into());
                     } else {
                         view.notice = None;
+                        // The confirm box says what happens now, not what the
+                        // preview found earlier: things may have changed since.
+                        if let Some(entry) = view.entries.iter().find(|e| e.transaction_id == id)
+                            && entry.source == Source::CanonicalOrganisation
+                        {
+                            let preview = check_undo_safety(entry);
+                            view.previews.insert(id.clone(), preview);
+                            view.save_outlooks.insert(id.clone(), None);
+                            view.outlook_requests.push(id.clone());
+                        }
                         view.confirm_undo = Some(id);
                     }
                 }
@@ -2351,6 +2361,20 @@ impl super::App {
                     ui.label(crate::rom_organisation_page::undo_confirmation_heading(
                         &transaction,
                     ));
+                    match view.save_outlooks.get(&id) {
+                        Some(Some(Ok(found))) => {
+                            for line in undo_outlook_lines(found, &[]) {
+                                ui.strong(line);
+                            }
+                        }
+                        Some(Some(Err(refused))) => {
+                            ui.strong(format!("Undo would not run now: {refused}"));
+                        }
+                        Some(None) => {
+                            ui.weak("Checking for saves made since this change…");
+                        }
+                        None => {}
+                    }
                     for line in
                         crate::rom_organisation_page::undo_confirmation_lines(&transaction, 8)
                     {
@@ -2721,11 +2745,14 @@ fn show_row(
                         .get(&entry.transaction_id)
                         .and_then(|id| activity.jobs.get(id))
                         .is_some_and(|job| job.technical.starts_with(UNDO_SAVE_IN_THE_WAY));
-                    ui.strong(if held_by_save {
-                        "Try Undo again"
+                    if held_by_save {
+                        // Reads again what is in the way, then asks to confirm.
+                        if ui.button(RichText::new("Try Undo again").strong()).clicked() {
+                            *requests.undo = Some(entry.transaction_id.clone());
+                        }
                     } else {
-                        status.label()
-                    });
+                        ui.strong(status.label());
+                    }
                     if let Outcome::PartlyUndone { kept, .. } = entry.outcome {
                         ui.label(format!(
                             "{} kept by the last Undo: a game list still used {}, or could not be checked. Undo again checks afresh and removes whatever no list needs. A list that stays damaged keeps its links until it is repaired or removed.",
