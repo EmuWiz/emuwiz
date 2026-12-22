@@ -127,13 +127,7 @@ fn executable(path: &Path) -> bool {
 const STELLA_EXECUTABLE_NAME: &str = "stella";
 
 fn candidate_executables(roots: &StellaProfileDiscoveryRoots) -> Vec<StellaExecutable> {
-    let mut paths: Vec<(PathBuf, StellaInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .take(STELLA_MAX_EXPLICIT_EXECUTABLES)
-        .cloned()
-        .map(|p| (p, StellaInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, StellaInstallationType)> = Vec::new();
     if let Some(path_env) = &roots.path_env {
         for dir in env::split_paths(path_env) {
             paths.push((
@@ -142,6 +136,26 @@ fn candidate_executables(roots: &StellaProfileDiscoveryRoots) -> Vec<StellaExecu
             ));
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "Stella",
+        &roots.explicit_executables[..roots
+            .explicit_executables
+            .len()
+            .min(STELLA_MAX_EXPLICIT_EXECUTABLES)],
+        &paths,
+        StellaInstallationType::Explicit,
+        // The ordinary profile is the one on `PATH`; without `PATH` there is
+        // only the `Explicit` profile, so a chosen program found nowhere
+        // else belongs to it.
+        if roots.path_env.is_some() {
+            StellaInstallationType::Native
+        } else {
+            StellaInstallationType::Explicit
+        },
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| &entry.0);

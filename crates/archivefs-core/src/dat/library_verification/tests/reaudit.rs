@@ -1745,6 +1745,140 @@ mod first_matching {
         f
     }
 
+    // ---- X68000 answers from before raw disks were compared with DIM images.
+
+    /// `lists` catalogues of X68000 games; none lists what [`old_library`] has.
+    fn x68000_lists(f: &Fixture, lists: usize) -> DatSourceRegistry {
+        let mut registry = DatSourceRegistry::default();
+        for n in 0..lists {
+            let id = format!("x68k-{n}");
+            let path = f.dir.path().join(format!("{id}.dat"));
+            let dat = std::fs::read_to_string(&f.dat).unwrap();
+            std::fs::write(&path, dat.replace("synthetic-1", &format!("synthetic-{n}"))).unwrap();
+            let mut entry = DatSourceEntry::new(id.clone(), id, path, DatSourceKind::File);
+            entry.set_platform_by_person(Some("Sharp X68000".into()));
+            validated(&mut entry);
+            registry.add(entry).unwrap();
+        }
+        registry
+    }
+
+    /// What a start does by itself: the games it would read.
+    fn automatic_games(f: &Fixture, inputs: CatalogueInventoryInputs<'_>) -> usize {
+        let mut plan = plan_with(&f.db, inputs);
+        plan.for_automatic_run();
+        plan.plan.games()
+    }
+
+    fn read_all(f: &Fixture, inputs: CatalogueInventoryInputs<'_>) -> ReauditReport {
+        let plan = plan_with(&f.db, inputs);
+        run_with(
+            &f.db,
+            inputs,
+            &plan.plan,
+            10,
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+    }
+
+    #[test]
+    fn an_older_undecided_x68000_answer_is_read_once_more() {
+        let disk = raw_disk(3);
+        for lists in [1, 2] {
+            let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+            f.add(1, "game.zip", Some(b"placeholder"), Some("Sharp X68000"));
+            f.zip_members("game.zip", &[("Game.hdm", &raw_disk(9))]);
+            f.sized();
+            let registry = x68000_lists(&f, lists);
+            let inputs = inputs_for(&registry, &f);
+            assert_eq!(automatic_games(&f, inputs), 1);
+            let report = read_all(&f, inputs);
+            assert_eq!(report.not_checked.len(), 1, "{report:#?}");
+            assert_eq!(automatic_games(&f, inputs), 0, "answered, {lists} list(s)");
+
+            // The digest the version before this one kept with its answer.
+            let shas: Vec<(String, String)> = (0..lists)
+                .map(|n| {
+                    let id = format!("x68k-{n}");
+                    let path = f.dir.path().join(format!("{id}.dat"));
+                    (id, digest(&path).unwrap())
+                })
+                .collect();
+            let old = if lists == 1 {
+                shas[0].1.clone()
+            } else {
+                use sha2::Digest;
+                let set = serde_json::json!({"platform": "Sharp X68000", "catalogues": shas});
+                sha2::Sha256::digest(serde_json::to_vec(&set).unwrap())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            };
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE dat_recheck_attempts SET catalogue_sha256 = ?1",
+                    [old],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            drop(conn);
+            assert_eq!(automatic_games(&f, inputs), 1, "{lists} list(s)");
+            read_all(&f, inputs);
+            assert_eq!(
+                automatic_games(&f, inputs),
+                0,
+                "second start, {lists} list(s)"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_saved_x68000_no_match_is_read_once_more() {
+        let disk = raw_disk(3);
+        // The list also has raw images, so "not listed" was a saved result.
+        let raw = ("Raw (1990)(Maker)", "hdm", 5, 1, sha1_hex(b"raw"));
+        let f = Fixture::x68000(&[raw, as_dim(ONE_DISK, &disk)]);
+        f.add(1, "Unknown.hdm", Some(&raw_disk(9)), Some("Sharp X68000"));
+        f.sized();
+        let registry = x68000_lists(&f, 1);
+        let inputs = inputs_for(&registry, &f);
+        assert_eq!(read_all(&f, inputs).no_match, 1);
+        assert_eq!(automatic_games(&f, inputs), 0);
+
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE library_dat_identities SET facts_json = \
+                 CAST(json_remove(CAST(facts_json AS TEXT), '$.raw_disks_as_dim') AS BLOB)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(conn);
+        assert_eq!(automatic_games(&f, inputs), 1);
+        assert_eq!(read_all(&f, inputs).no_match, 1);
+        assert_eq!(automatic_games(&f, inputs), 0, "second start");
+    }
+
+    #[test]
+    fn an_x68000_disk_that_could_not_be_read_again_is_tried_later() {
+        let disk = raw_disk(3);
+        for lists in [1, 2] {
+            let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+            zip_with_a_disk_that_cannot_be_read_again(&f, &disk);
+            f.sized();
+            let registry = x68000_lists(&f, lists);
+            let inputs = inputs_for(&registry, &f);
+            let report = read_all(&f, inputs);
+            assert_eq!(report.not_checked.len(), 1, "{report:#?}");
+            let plan = plan_with(&f.db, inputs);
+            assert!(plan.settled_before.is_empty(), "{lists} list(s)");
+            assert!(plan.retry_later.contains(&1), "{lists} list(s)");
+        }
+    }
+
     /// Owner report 2026-11-26: one catalogue of a system's set that lists
     /// none of the library's formats (Amiga "Bitstream" lists only .raw)
     /// stopped the whole first-time run. It is now read as "not listed in

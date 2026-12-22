@@ -1106,7 +1106,7 @@ pub(super) fn show(
                 })
                 .as_deref(),
         );
-        super::save_snapshots::unwatchable_notice(ui, app, reason, &location.path);
+        super::save_snapshots::unwatchable_notice(ui, app, reason, &location.path, false);
     } else if !create_allowed && !busy {
         tip(
             ui,

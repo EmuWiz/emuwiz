@@ -750,11 +750,13 @@ fn featured_retroarch_launch_action(
     // Integration: the executor state machine, polling and running/closed/
     // error presentation are 934c9ec's; the plain beginner label is
     // 1c825e7's (`GAMER_PLAY_LABEL`).
-    if matches!(display, RetroArchLaunchDisplay::Idle)
-        && launch_state.blocked_by_other_launch(request)
+    if (matches!(display, RetroArchLaunchDisplay::Idle)
+        && launch_state.blocked_by_other_launch(request))
+        || (matches!(display, RetroArchLaunchDisplay::Exited { .. })
+            && launch_state.waiting_for_close().is_some())
     {
         featured_primary_button(ui, GAMER_PLAY_LABEL, false);
-        ui.small(launch_readiness_page::RETROARCH_BUSY_HINT);
+        ui.small(launch_state.busy_hint());
         return false;
     }
     match display {

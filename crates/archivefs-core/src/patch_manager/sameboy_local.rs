@@ -122,12 +122,7 @@ fn executable_candidates(roots: &SameBoyProfileDiscoveryRoots) -> Vec<SameBoyExe
 }
 
 fn executable_candidates_all(roots: &SameBoyProfileDiscoveryRoots) -> Vec<SameBoyExecutable> {
-    let mut paths: Vec<(PathBuf, SameBoyInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .cloned()
-        .map(|p| (p, SameBoyInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, SameBoyInstallationType)> = Vec::new();
     for root in &roots.portable_configuration_roots {
         paths.push((root.join("sameboy"), SameBoyInstallationType::Portable));
     }
@@ -136,6 +131,16 @@ fn executable_candidates_all(roots: &SameBoyProfileDiscoveryRoots) -> Vec<SameBo
             paths.push((dir.join("sameboy"), SameBoyInstallationType::Native));
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "SameBoy",
+        &roots.explicit_executables,
+        &paths,
+        SameBoyInstallationType::Explicit,
+        SameBoyInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     paths

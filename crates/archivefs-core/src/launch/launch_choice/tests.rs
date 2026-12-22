@@ -1135,3 +1135,138 @@ fn a_saved_choice_keeps_applying_when_the_same_file_becomes_catalogue_verified()
         vec![LaunchPreference::game(CPC, other_verified, "x")]
     );
 }
+
+/// A default saved by dev.10.4 for a program chosen in Emulator Setup (then
+/// typed "explicit", which is part of these profile ids) still names the
+/// same copy now that the chosen program is typed by where it is; a default
+/// for another program does not.
+#[test]
+fn a_default_saved_with_the_old_id_still_starts_the_chosen_copy() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+    let _guard = test_guard();
+    let folder = tempfile::TempDir::new().unwrap();
+    let standalone = |adapter_id: &'static str, profile_id: &str| LaunchTarget::Standalone {
+        adapter_id,
+        profile_id: profile_id.into(),
+        profile_path: None,
+    };
+    // VICE and DeSmuME: the same program, explicit then native.
+    for adapter in ["vice", "desmume"] {
+        let now = standalone(adapter, &format!("{adapter}:native:/usr/bin/x{adapter}"));
+        let old = format!("standalone/{adapter}/{adapter}:explicit:/usr/bin/x{adapter}");
+        assert!(option_id_matches(&now, &old), "{adapter}");
+        let other = format!("standalone/{adapter}/{adapter}:explicit:/opt/other/x{adapter}");
+        assert!(!option_id_matches(&now, &other), "{adapter}");
+        assert!(
+            option_id_matches(&now, &launch_option_id(&now)),
+            "{adapter}"
+        );
+    }
+    // RMG and Stella: `<emu>:<path>` names the native profile only when
+    // that path is the chosen program.
+    for (adapter, choice_id, file) in [("rmg", "RMG", "RMG"), ("stella", "Stella", "stella")] {
+        let chosen = folder.path().join(adapter).join(file);
+        std::fs::create_dir_all(chosen.parent().unwrap()).unwrap();
+        std::fs::write(&chosen, b"x").unwrap();
+        let elsewhere = folder.path().join("elsewhere").join(file);
+        let now = standalone(adapter, &format!("{adapter}:native"));
+        let old = format!("standalone/{adapter}/{adapter}:{}", chosen.display());
+        let other = format!("standalone/{adapter}/{adapter}:{}", elsewhere.display());
+        set_in_memory_for_test(choice_id, None);
+        assert!(!option_id_matches(&now, &old), "{adapter}: nothing chosen");
+        set_in_memory_for_test(
+            choice_id,
+            Some(Choice::Path {
+                path: chosen.clone(),
+            }),
+        );
+        assert!(option_id_matches(&now, &old), "{adapter}");
+        assert!(!option_id_matches(&now, &other), "{adapter}");
+        let explicit = standalone(adapter, &format!("{adapter}:{}", chosen.display()));
+        assert!(!option_id_matches(
+            &explicit,
+            &format!("standalone/{adapter}/{adapter}:native")
+        ));
+        set_in_memory_for_test(choice_id, None);
+    }
+}
+
+/// A PCSX2 default saved by dev.10.4 for an AppImage with a marker beside
+/// it (then typed portable, `pcsx2-portable-<hash of its folder>`) still
+/// names the ordinary profile that AppImage uses now, but only while that
+/// AppImage is the program chosen in Emulator Setup.
+#[test]
+fn a_pcsx2_default_saved_for_a_portable_typed_appimage_still_names_its_copy() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    let _guard = test_guard();
+    let folder = tempfile::TempDir::new().unwrap();
+    // How dev.10.4 named a portable profile: its folder's hash.
+    let old_id = |folder: &std::path::Path| {
+        let digest = Sha256::digest(folder.as_os_str().as_bytes());
+        format!(
+            "pcsx2-portable-{:016x}",
+            u64::from_be_bytes(digest[..8].try_into().unwrap())
+        )
+    };
+    let beside = folder.path().join("Applications/PCSX2");
+    std::fs::create_dir_all(&beside).unwrap();
+    let appimage = beside.join("pcsx2-v2.2.0-linux-appimage-x64-Qt.AppImage");
+    std::fs::write(&appimage, b"x").unwrap();
+    std::fs::write(beside.join("portable.ini"), b"").unwrap();
+    let elsewhere = folder.path().join("Elsewhere/PCSX2");
+
+    // The helper itself: only the AppImage's own folder, only AppImages.
+    assert!(crate::patch_manager::pcsx2_old_portable_id_names(
+        &old_id(&beside),
+        &appimage
+    ));
+    assert!(!crate::patch_manager::pcsx2_old_portable_id_names(
+        &old_id(&elsewhere),
+        &appimage
+    ));
+    let native = beside.join("pcsx2-qt");
+    std::fs::write(&native, b"x").unwrap();
+    assert!(!crate::patch_manager::pcsx2_old_portable_id_names(
+        &old_id(&beside),
+        &native
+    ));
+
+    // Through the saved default, with the AppImage chosen in Emulator Setup.
+    let now = LaunchTarget::Standalone {
+        adapter_id: "pcsx2",
+        profile_id: "pcsx2-native-0123456789abcdef".into(),
+        profile_path: None,
+    };
+    let saved = |id: &str| format!("standalone/pcsx2/{id}");
+    set_in_memory_for_test(
+        "PCSX2",
+        Some(Choice::Path {
+            path: appimage.clone(),
+        }),
+    );
+    assert!(option_id_matches(&now, &saved(&old_id(&beside))));
+    assert!(!option_id_matches(&now, &saved(&old_id(&elsewhere))));
+    // A Flatpak profile is never named by it.
+    let flatpak = LaunchTarget::Standalone {
+        adapter_id: "pcsx2",
+        profile_id: "pcsx2-flatpak-user-0123456789abcdef".into(),
+        profile_path: None,
+    };
+    assert!(!option_id_matches(&flatpak, &saved(&old_id(&beside))));
+    // Another program chosen, or none: the old default is not taken over,
+    // although the AppImage it named is still there. The player is asked.
+    let another = elsewhere.join("PCSX2.AppImage");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(&another, b"x").unwrap();
+    for other in [Some(another), Some(native), None] {
+        let chosen = other.clone().map(|path| Choice::Path { path });
+        set_in_memory_for_test("PCSX2", chosen);
+        assert!(
+            !option_id_matches(&now, &saved(&old_id(&beside))),
+            "{other:?}"
+        );
+    }
+    set_in_memory_for_test("PCSX2", None);
+}

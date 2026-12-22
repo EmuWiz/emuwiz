@@ -733,18 +733,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parent_pid_path = dir.path().join("parent.pid");
         let descendant_pid_path = dir.path().join("descendant.pid");
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(
-                "printf '%s' \"$$\" > \"$1\"; sleep 30 & \
-                 printf '%s' \"$!\" > \"$2\"; exit 0",
-            )
-            .arg("sh")
-            .arg(&parent_pid_path)
-            .arg(&descendant_pid_path);
-
-        let result = run(command, Duration::from_millis(200));
+        // The deadline runs from the start of the shell, which a busy machine
+        // can delay. An attempt that ended before the shell had written both
+        // numbers says nothing about the descendant: it gets a longer one.
+        let written = |path| std::fs::metadata(path).is_ok_and(|file| file.len() > 0);
+        let mut timeout = Duration::from_millis(200);
+        let result = loop {
+            let mut command = Command::new("sh");
+            command
+                .arg("-c")
+                .arg(
+                    "printf '%s' \"$$\" > \"$1\"; sleep 30 & \
+                     printf '%s' \"$!\" > \"$2\"; exit 0",
+                )
+                .arg("sh")
+                .arg(&parent_pid_path)
+                .arg(&descendant_pid_path);
+            let result = run(command, timeout);
+            if written(&parent_pid_path) && written(&descendant_pid_path) {
+                break result;
+            }
+            assert!(
+                timeout < Duration::from_secs(20),
+                "the shell never wrote both numbers: {result:?}"
+            );
+            for path in [&parent_pid_path, &descendant_pid_path] {
+                let _ = std::fs::remove_file(path);
+            }
+            timeout *= 10;
+        };
         let parent_pid = read_pid(&parent_pid_path);
         let descendant_pid = read_pid(&descendant_pid_path);
 

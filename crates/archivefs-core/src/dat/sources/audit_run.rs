@@ -788,7 +788,7 @@ pub fn run_dat_audit_with_targets(
     let population = hashed.population;
     let scan = hashed.scan;
     let known = hashed.known;
-    let unhashed = hashed.unhashed;
+    let mut unhashed = hashed.unhashed;
     let bytes_hashed = hashed.bytes_hashed;
     let fingerprints = hashed.fingerprints;
 
@@ -852,6 +852,15 @@ pub fn run_dat_audit_with_targets(
         trusted,
         cancel,
     );
+    unhashed.extend(match_raw_disks_with_dim_images(
+        &mut report.entries,
+        &known,
+        &fingerprints,
+        &index,
+        request.platform.as_deref(),
+        trusted,
+        cancel,
+    ));
     if cancelled(cancel) {
         return Err(DatAuditError::Cancelled);
     }
@@ -923,13 +932,21 @@ pub fn run_dat_audit_with_targets(
         };
 
     let mut archives = archives;
-    let normalized = match_zip_members_after_header_removal(
+    let mut normalized = match_zip_members_after_header_removal(
         &mut archives,
         &index,
         request.platform.as_deref(),
         trusted,
         cancel,
     );
+    normalized.extend(match_zipped_raw_disks_with_dim_images(
+        &mut archives,
+        &index,
+        request.platform.as_deref(),
+        trusted,
+        cancel,
+        &mut unhashed,
+    ));
     if cancelled(cancel) {
         return Err(DatAuditError::Cancelled);
     }
@@ -1189,6 +1206,132 @@ fn match_zip_members_after_header_removal(
         }
     }
     normalized
+}
+
+/// Raw X68000 disks that matched nothing, compared as the DIM image the
+/// catalogue lists (see [`crate::dat::dim_contents`]).
+fn match_raw_disks_with_dim_images(
+    entries: &mut [AuditEntry],
+    known: &[KnownFileEvidence],
+    fingerprints: &std::collections::BTreeMap<
+        String,
+        crate::identity_source::hashing::FileFingerprint,
+    >,
+    index: &DatIndex,
+    platform: Option<&str>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+) -> Vec<UnhashedFile> {
+    use crate::dat::dim_contents::{compare, is_x68000, not_read_again, raw_disk_name, read_file};
+    let mut unread = Vec::new();
+    if !is_x68000(platform) {
+        return unread;
+    }
+    let known: std::collections::HashMap<&str, &KnownFileEvidence> = known
+        .iter()
+        .map(|evidence| (evidence.filepath.as_str(), evidence))
+        .collect();
+    for entry in entries.iter_mut() {
+        if cancelled(cancel) {
+            return unread;
+        }
+        let path = Path::new(&entry.local_path);
+        if !matches!(entry.verdict, AuditVerdict::NotInDat) || !raw_disk_name(path) {
+            continue;
+        }
+        let (Some(evidence), Some(fingerprint)) = (
+            known.get(entry.local_path.as_str()),
+            fingerprints.get(&entry.local_path),
+        ) else {
+            continue;
+        };
+        let (Some(size), Some(crc32)) = (evidence.size_bytes, evidence.crc32.as_deref()) else {
+            continue;
+        };
+        if let Some((verdict, _)) = compare(path, size, crc32, index, |hashes| {
+            read_file(path, trusted, cancel, fingerprint, hashes)
+        }) {
+            if matches!(verdict, AuditVerdict::NoUsableEvidence) {
+                unread.push(not_read_again(path));
+            }
+            entry.verdict = verdict;
+        }
+    }
+    unread
+}
+
+/// The same for the disks inside ZIP archives, streamed in memory. Returns
+/// the archives whose members changed; `unread` gets the ones with a disk that
+/// could not be read again.
+fn match_zipped_raw_disks_with_dim_images(
+    archives: &mut [DatArchiveAudit],
+    index: &DatIndex,
+    platform: Option<&str>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    unread: &mut Vec<UnhashedFile>,
+) -> std::collections::HashSet<PathBuf> {
+    use crate::dat::archive::limits::ArchiveLimits;
+    use crate::dat::archive::zip::{ZipMemberRequest, stream_zip_member_into};
+    use crate::dat::dim_contents::{compare, is_x68000, not_read_again};
+    let mut changed = std::collections::HashSet::new();
+    if !is_x68000(platform) {
+        return changed;
+    }
+    for archive in archives.iter_mut() {
+        if archive.format != "zip" || !matches!(archive.completion, ArchivePassCompletion::Complete)
+        {
+            continue;
+        }
+        for member in archive.members.iter_mut() {
+            if cancelled(cancel) {
+                return changed;
+            }
+            if !matches!(member.verdict, Some(AuditVerdict::NotInDat))
+                || member.evidence.is_nested_archive
+                || !member.evidence.is_hash_complete()
+            {
+                continue;
+            }
+            let (Some(hashes), Ok(name)) = (
+                member.evidence.hashes.as_ref(),
+                std::str::from_utf8(&member.evidence.member_name_raw),
+            ) else {
+                continue;
+            };
+            let size = member.evidence.logical_size;
+            let request = ZipMemberRequest {
+                member_name: Some(name.to_string()),
+                require_exact_name: true,
+                size_bytes: Some(size),
+                sha1: Some(hashes.sha1.clone()),
+                crc32: Some(hashes.crc32.clone()),
+            };
+            let found = compare(Path::new(name), size, &hashes.crc32, index, |with_header| {
+                stream_zip_member_into(
+                    &archive.archive_path,
+                    trusted,
+                    &ArchiveLimits::default(),
+                    cancel,
+                    &request,
+                    with_header,
+                )
+                .is_ok()
+            });
+            if let Some((verdict, evidence)) = found {
+                if matches!(verdict, AuditVerdict::NoUsableEvidence) {
+                    let failed = not_read_again(&archive.archive_path);
+                    if !unread.contains(&failed) {
+                        unread.push(failed);
+                    }
+                }
+                member.matched_refs = matched_refs_for_verdict(&verdict, &evidence, index);
+                member.verdict = Some(verdict);
+                changed.insert(archive.archive_path.clone());
+            }
+        }
+    }
+    changed
 }
 
 /// S03-05 for one catalogue. `platform` is the request's platform: the

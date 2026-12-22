@@ -248,13 +248,61 @@ pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
     chosen_program(emulator_id).into_iter().collect()
 }
 
+/// Whether `path` is the program the player chose for `emulator_id`.
+fn is_chosen_program(emulator_id: &str, path: &Path) -> bool {
+    chosen_program(emulator_id).is_some_and(|chosen| same_program(&chosen, path))
+}
+
+/// Whether `path`, one of an adapter's `explicit_executables`, was set by
+/// hand outside the known places (an older program override, an
+/// EmuWiz-managed copy, a test's exact path), which a finder types
+/// `Explicit`. The program the player chose in Emulator Setup is not: the
+/// choice only narrows which programs are offered ([`prefer_chosen`]) and
+/// never changes a program's type. A chosen program keeps the type its
+/// location gives it, and one found in no known place takes the type of the
+/// emulator's ordinary settings folder, so it starts with the settings Play
+/// would use without a choice. Typing it `Explicit` instead, which no
+/// ordinary profile is, left a working copy unstartable once chosen.
+#[must_use]
+pub fn set_by_hand(emulator_id: &str, path: &Path, explicit: &[PathBuf]) -> bool {
+    explicit.iter().any(|listed| listed == path) && !is_chosen_program(emulator_id, path)
+}
+
+/// The same rule for finders that list `(program, type)` pairs: the pairs
+/// for `explicit` given what the finder already `found` at its known
+/// places. A program set by hand is `by_hand`; the chosen program adds
+/// nothing when it was found anyway (its found pair keeps its type) and is
+/// `ordinary` (the type of the emulator's normal settings folder) when it
+/// was found nowhere else.
+#[must_use]
+pub fn listed_programs<T: Copy>(
+    emulator_id: &str,
+    explicit: &[PathBuf],
+    found: &[(PathBuf, T)],
+    by_hand: T,
+    ordinary: T,
+) -> Vec<(PathBuf, T)> {
+    explicit
+        .iter()
+        .filter_map(|path| {
+            if !is_chosen_program(emulator_id, path) {
+                Some((path.clone(), by_hand))
+            } else if found.iter().any(|(other, _)| other == path) {
+                None
+            } else {
+                Some((path.clone(), ordinary))
+            }
+        })
+        .collect()
+}
+
 /// The emulators whose program finders keep only the chosen program through
 /// [`prefer_chosen`], by the id each finder passes. Their finders, Play's
 /// refusal and Emulator Setup's explanation all follow this one list; a
 /// test checks that each finder named here really asks with its id.
 pub const PROGRAM_CHOICE_EMULATORS: &[&str] = &[
     "Amiberry", "Azahar", "DeSmuME", "FS-UAE", "Flycast", "Hatari", "Mesen", "mGBA", "openMSX",
-    "RMG", "SameBoy", "shadPS4", "Snes9x", "Stella", "VICE", "Vita3K",
+    "RMG", "SameBoy", "shadPS4", "Snes9x", "Stella", "VICE", "Vita3K", "xemu",
 ];
 
 /// How far EmuWiz can start one emulator's Flatpak yet.
@@ -1183,6 +1231,7 @@ mod tests {
             ("Stella", include_str!("patch_manager/stella_local.rs")),
             ("VICE", include_str!("patch_manager/vice_local.rs")),
             ("Vita3K", include_str!("patch_manager/vita3k_local.rs")),
+            ("xemu", include_str!("patch_manager/xemu_local.rs")),
         ];
         let ids: Vec<&str> = finders.iter().map(|&(id, _)| id).collect();
         assert_eq!(ids, PROGRAM_CHOICE_EMULATORS);

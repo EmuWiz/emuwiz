@@ -119,3 +119,44 @@ fn a_3ds_installer_is_named_as_one_and_other_reasons_keep_their_words() {
             .contains("catalogues")
     );
 }
+
+#[test]
+fn each_unverified_game_has_the_reason_the_numbers_give() {
+    use crate::dat::game_check::{CheckFix, CheckWhy};
+    let f = library();
+    f.mark_missing(3);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    let why = |id: i64| c.by_game.get(&id).map(|check| check.why.clone());
+    assert_eq!(why(1), Some(CheckWhy::Ready));
+    assert_eq!(why(3), Some(CheckWhy::FileMoved));
+    assert_eq!(why(4), Some(CheckWhy::Waiting(WaitingFor::Catalogue)));
+    assert_eq!(why(5), Some(CheckWhy::Waiting(WaitingFor::SystemKnown)));
+    assert_eq!(c.by_game[&5].fix(), Some(CheckFix::SetSystem));
+    // One reason per game, and the same games the numbers call unchecked or old.
+    assert_eq!(c.by_game.len(), c.current_games);
+}
+
+#[test]
+fn a_checked_game_loses_its_waiting_reason_and_a_verified_one_has_none() {
+    use crate::dat::game_check::CheckWhy;
+    let f = library();
+    f.sized();
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([1, 2, 3, 4, 5]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let c = counts(&f);
+    assert!(
+        !c.by_game.contains_key(&1) && !c.by_game.contains_key(&2),
+        "verified"
+    );
+    assert_eq!(c.by_game[&3].why, CheckWhy::NoMatch);
+    assert_eq!(c.by_game.len(), 3);
+}
