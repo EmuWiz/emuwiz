@@ -292,9 +292,7 @@ pub(super) fn describe(error: RetroArchCheatLaunchError) -> String {
             let kept: String = receipt
                 .notes
                 .iter()
-                .filter(|note| {
-                    note.starts_with(archivefs_core::launch::cheat_runtime::KEPT_FOLDER_NOTE_START)
-                })
+                .filter(|note| archivefs_core::launch::cheat_runtime::is_kept_folder_note(note))
                 .map(|note| format!(" {note}"))
                 .collect();
             format!("{what}.{left}{kept}")

@@ -44,9 +44,9 @@ use super::cheat_launch_plan::{
 };
 use super::cheat_runtime::{
     CheatRuntimePlan, CheatRuntimePlanParts, CheatRuntimeReceipt, CheatRuntimeRoots,
-    CheatRuntimeSession, ExitSummary, HandoffOutcome, LiveLaunchBinding, ReceiptCheat, RuntimeFile,
-    RuntimeFileKind, RuntimeProcess, RuntimeRefusal, SourceBinding, execute_cheat_runtime,
-    workspace_name,
+    CheatRuntimeSession, EmulatorClosedCheck, ExitSummary, HandoffOutcome, LiveLaunchBinding,
+    ReceiptCheat, RuntimeFile, RuntimeFileKind, RuntimeProcess, RuntimeRefusal, SourceBinding,
+    execute_cheat_runtime, workspace_name,
 };
 use super::execution::{
     LaunchPreflightError, LaunchSpawnError, LaunchedRetroArchProcess, RetroArchLaunchRequest,
@@ -1072,6 +1072,16 @@ pub fn launch_prepared_command(
         game_identity: request.expected_game_key.clone(),
         adapter_id: RETROARCH_ADAPTER_ID.into(),
     };
+    // The RetroArch program itself (a renamed AppImage is found through
+    // it); the Flatpak launcher names every Flatpak app, and Flatpak
+    // RetroArch is found by its app id.
+    let program = Some(command.executable.clone())
+        .filter(|program| program.file_name().is_none_or(|name| name != "flatpak"));
+    let workspace = launch_root.clone();
+    // Before RetroArch starts: one already running then is not this launch's.
+    // Counted from the computer's start, so setting the clock never makes
+    // this launch's RetroArch look older than the launch.
+    let launched_at = crate::cheat_finder::running_guard::LaunchMoment::now();
     let mut session = execute_cheat_runtime(
         &runtime,
         &binding,
@@ -1147,11 +1157,32 @@ pub fn launch_prepared_command(
     if let Some(w) = writeback {
         session.after_exit(move || settings_writeback::write_back(&w).words());
     }
+    // The watched child can be a launcher (the AppImage runtime) that ends
+    // while RetroArch still runs on the launch's copy of the settings: the
+    // write-back and the clean-up wait until no RetroArch using this
+    // launch's folder is running (one the player opened separately does not
+    // count).
+    session.wait_until_emulator_closed(move || {
+        retroarch_closed_check(
+            crate::cheat_finder::running_guard::launch_retroarch_running_now(
+                &workspace,
+                program.as_deref(),
+                launched_at,
+            ),
+        )
+    });
     // A folder the game writes in the scratch system folder is kept; copy it
     // to EmuWiz's data folder (EMUWIZ_DATA_HOME in scratch profiles) so it
-    // survives a restart.
+    // survives a restart. Folders earlier launches left (EmuWiz closed
+    // during their copy) are found and copied now.
     if let Ok(data_root) = crate::app_dirs::data_dir() {
         session.keep_durably_in(data_root);
+        session.recover_earlier_kept_folders(
+            CheatRuntimeRoots::all_known()
+                .into_iter()
+                .map(|roots| roots.approved_root)
+                .collect(),
+        );
     }
     let live = finish_connection(&mut session, bank1, live, used);
     // Only a real hand-off is a launch. Anything else is reported as the
@@ -1182,6 +1213,41 @@ pub fn launch_prepared_command(
         }
     }
 }
+
+/// The running check's answer, in the words the player sees while a cheat
+/// launch waits for RetroArch to close.
+pub(crate) fn retroarch_closed_check(
+    check: crate::memory_card_inventory::restore_guard::RunningCheck,
+) -> EmulatorClosedCheck {
+    use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+    match check.state {
+        EmulatorQuiescence::Closed => EmulatorClosedCheck::Closed,
+        EmulatorQuiescence::Running | EmulatorQuiescence::CardInUse => {
+            EmulatorClosedCheck::Running(RETROARCH_STILL_RUNNING.into())
+        }
+        EmulatorQuiescence::Unknown => {
+            if let Some(why) = &check.message {
+                log::warn!("Cheat launch: is RetroArch still running? {why}");
+            }
+            EmulatorClosedCheck::Unknown(RETROARCH_CLOSED_UNKNOWN.into())
+        }
+    }
+}
+
+/// Said once while the launch waits for RetroArch to close.
+pub const RETROARCH_STILL_RUNNING: &str = "RetroArch is still running. Settings you changed \
+     during play will be saved to your RetroArch settings, and this launch's temporary files \
+     removed, after RetroArch closes.";
+
+/// Said once when it could not be told whether this launch's RetroArch has
+/// closed. EmuWiz keeps asking and finishes both steps once it has.
+pub const RETROARCH_CLOSED_UNKNOWN: &str = "EmuWiz can't tell yet whether this launch's \
+     RetroArch has closed, so the settings you changed during play aren't saved yet: EmuWiz never \
+     changes them while RetroArch may still be running. It keeps checking while EmuWiz stays \
+     open and saves them once RetroArch has closed; if EmuWiz is closed first, those settings \
+     are not saved. Until then no other RetroArch game can be started. Closing RetroArch helps, \
+     or restarting EmuWiz (the game's files are kept, those settings are not). A RetroArch you \
+     opened yourself saves its own settings.";
 
 /// A bank-1 launch's prepared state (see [`gb_bank1`]).
 struct GbBank1 {
