@@ -2014,6 +2014,44 @@ pub struct Pcsx2BiosInfo {
 /// (no trusted BIOS hash database exists in this codebase - see
 /// [`Pcsx2BiosVerification::Verified`]'s own doc comment) - only lists
 /// candidate files by extension and reports the first one found.
+/// A PCSX2 data folder (`[Folders] Bios`, `MemoryCards`, `Savestates`) as PCSX2
+/// itself resolves it for the global configuration: the value from the
+/// settings, absolute or relative to the configuration folder (with `..`
+/// allowed, exactly as PCSX2 joins it), else the stock name. An empty,
+/// missing or unusable (NUL-containing) value is the stock name. Nothing is
+/// read from disk and nothing is canonicalised: this only names the place.
+pub fn pcsx2_configured_folder(
+    configuration_path: &Path,
+    global_config: &Pcsx2Config,
+    key: &str,
+    default: &str,
+) -> PathBuf {
+    let wanted = format!("Folders/{key}");
+    let value = global_config
+        .settings
+        .unknown
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&wanted))
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty() && !value.contains('\0'));
+    match value {
+        Some(value) if Path::new(value).is_absolute() => PathBuf::from(value),
+        Some(value) => configuration_path.join(value),
+        None => configuration_path.join(default),
+    }
+}
+
+/// The BIOS folder PCSX2 reads for this profile's global configuration.
+pub fn pcsx2_bios_folder(configuration_path: &Path, global_config: &Pcsx2Config) -> PathBuf {
+    pcsx2_configured_folder(configuration_path, global_config, "Bios", "bios")
+}
+
+/// [`pcsx2_configured_folder`] for a profile, reading its global configuration.
+pub fn pcsx2_profile_folder(profile: &Pcsx2Profile, key: &str, default: &str) -> PathBuf {
+    let config = inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
+    pcsx2_configured_folder(&profile.configuration_path, &config, key, default)
+}
+
 fn inspect_pcsx2_bios(bios_root: &Path) -> Pcsx2BiosInfo {
     let mut warnings = Vec::new();
     let read_dir = match fs::read_dir(bios_root) {
@@ -2659,7 +2697,12 @@ pub fn inspect_pcsx2_game(
         .as_deref()
         .map(|serial| inspect_pcsx2_textures(&profile.configuration_path.join("textures"), serial));
     let memcards = inspect_pcsx2_memcards(
-        &profile.configuration_path.join("memcards"),
+        &pcsx2_configured_folder(
+            &profile.configuration_path,
+            &global_config,
+            "MemoryCards",
+            "memcards",
+        ),
         serial.as_deref(),
     );
     let memcard_slots = resolve_pcsx2_memcard_slots(
@@ -2668,11 +2711,19 @@ pub fn inspect_pcsx2_game(
         per_game_config.as_ref(),
     );
     let savestates = inspect_pcsx2_savestates(
-        &profile.configuration_path.join("sstates"),
+        &pcsx2_configured_folder(
+            &profile.configuration_path,
+            &global_config,
+            "Savestates",
+            "sstates",
+        ),
         serial.as_deref(),
     );
     let controllers = controller_info_from(&global_config.settings);
-    let bios = inspect_pcsx2_bios(&profile.configuration_path.join("bios"));
+    let bios = inspect_pcsx2_bios(&pcsx2_bios_folder(
+        &profile.configuration_path,
+        &global_config,
+    ));
     for warning in &bios.warnings {
         health_warnings.push(warning.clone());
     }

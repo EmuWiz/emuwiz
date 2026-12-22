@@ -42,8 +42,9 @@ use crate::dat::firmware_evidence::{
 
 use super::pcsx2_local::{
     Pcsx2BiosVerification, Pcsx2Config, Pcsx2GameInspection, Pcsx2GameRequest, Pcsx2Profile,
-    inspect_pcsx2_config, inspect_pcsx2_game, pcsx2_global_config_path,
+    inspect_pcsx2_config, inspect_pcsx2_game, pcsx2_bios_folder, pcsx2_global_config_path,
 };
+use crate::bounded_paths::PathGate;
 
 const HASH_CHUNK_BYTES: usize = 256 * 1024;
 /// A real PS2 BIOS dump is a few MiB; this is a generous ceiling against a
@@ -212,21 +213,94 @@ fn configured_bios_filename(global_config: &Pcsx2Config) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-/// Resolves and verifies the BIOS a real PCSX2 launch of `profile` would
-/// actually load, against `evidence`. Pure/read-only beyond the bounded
-/// BIOS-file reads it performs itself; never writes anything, never
-/// touches the network.
-pub fn resolve_pcsx2_bios(
+/// A file PCSX2 itself would try when the configured BIOS is missing: PCSX2's
+/// `FindBiosImage` looks at every plain file directly in the folder whose size
+/// is between 4 and 8 MiB (it then parses the content, which is not repeated
+/// here) and takes the FIRST in the order the folder lists them, an order
+/// nothing can predict. EmuWiz therefore counts those files and only names one
+/// when there is exactly one.
+const PCSX2_MIN_BIOS_BYTES: u64 = 4 * 1024 * 1024;
+const PCSX2_MAX_BIOS_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FALLBACK_ENTRIES: usize = 2048;
+fn fallback_choice(
     bios_root: &Path,
-    global_config: &Pcsx2Config,
     evidence: &[FirmwareIdentityRecord],
 ) -> Pcsx2BiosVerificationOutcome {
-    if let Some(name) = configured_bios_filename(global_config) {
-        return verify_one_bios_path(&bios_root.join(name), evidence);
+    let entries = match fs::read_dir(bios_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Pcsx2BiosVerificationOutcome::Missing;
+        }
+        Err(error) => {
+            return Pcsx2BiosVerificationOutcome::Unreadable {
+                detail: format!("the BIOS folder cannot be read: {error}"),
+            };
+        }
+    };
+    let mut candidates = Vec::new();
+    let mut looked = 0usize;
+    for entry in entries.flatten() {
+        looked += 1;
+        if looked > MAX_FALLBACK_ENTRIES {
+            return Pcsx2BiosVerificationOutcome::Ambiguous {
+                detail: format!(
+                    "the BIOS folder has more than {MAX_FALLBACK_ENTRIES} entries, too many to say which one PCSX2 would pick"
+                ),
+            };
+        }
+        let path = entry.path();
+        let Ok(link) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // PCSX2 follows links when it looks at a size; EmuWiz never verifies a
+        // link, but a link PCSX2 could pick still makes the answer uncertain.
+        let size = if link.file_type().is_symlink() {
+            match fs::metadata(&path) {
+                Ok(target) if target.is_file() => target.len(),
+                _ => continue,
+            }
+        } else if link.is_file() {
+            link.len()
+        } else {
+            continue;
+        };
+        if (PCSX2_MIN_BIOS_BYTES..=PCSX2_MAX_BIOS_BYTES).contains(&size) {
+            candidates.push(path);
+        }
+    }
+    match candidates.as_slice() {
+        [] => Pcsx2BiosVerificationOutcome::Missing,
+        [only] => verify_one_bios_path(only, evidence),
+        many => Pcsx2BiosVerificationOutcome::Ambiguous {
+            detail: format!(
+                "{} files in the BIOS folder are the size of a PS2 BIOS, and PCSX2 picks one of them \
+                 itself in an order nothing can predict",
+                many.len()
+            ),
+        },
+    }
+}
+
+/// The selection itself, on the thread that may wait on the storage. Returns
+/// the answer and whether PCSX2's own fallback (configured file missing) was
+/// the route.
+fn resolve_in_folder(
+    bios_root: &Path,
+    configured: Option<&str>,
+    evidence: &[FirmwareIdentityRecord],
+) -> (Pcsx2BiosVerificationOutcome, bool) {
+    if let Some(name) = configured {
+        let wanted = bios_root.join(name);
+        return match fs::symlink_metadata(&wanted) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (fallback_choice(bios_root, evidence), true)
+            }
+            _ => (verify_one_bios_path(&wanted, evidence), false),
+        };
     }
 
     let candidates = discover_bios_candidates(bios_root);
-    match candidates.as_slice() {
+    let outcome = match candidates.as_slice() {
         [] => Pcsx2BiosVerificationOutcome::Missing,
         [only] => verify_one_bios_path(only, evidence),
         many => {
@@ -255,7 +329,151 @@ pub fn resolve_pcsx2_bios(
                 },
             }
         }
+    };
+    (outcome, false)
+}
+
+/// Where the BIOS answer came from, for words the player can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pcsx2BiosSelection {
+    /// The folder EmuWiz looked in (`[Folders] Bios`, else `bios`).
+    pub folder: PathBuf,
+    /// The BIOS file name PCSX2 is set to, if any.
+    pub configured_name: Option<String>,
+    /// The configured file was missing and PCSX2 would choose for itself.
+    pub fallback: bool,
+    pub outcome: Pcsx2BiosVerificationOutcome,
+}
+
+impl Pcsx2BiosSelection {
+    /// Plain words: which file PCSX2 is set to, where EmuWiz looked, what was
+    /// found, and what the player can do. Never changes any setting.
+    pub fn explain(&self) -> String {
+        let folder = self.folder.display();
+        let set_to = match &self.configured_name {
+            Some(name) => {
+                format!("PCSX2 is set to use the BIOS file \"{name}\" in the folder {folder}.")
+            }
+            None => format!("PCSX2 has no BIOS file chosen; EmuWiz looked in {folder}."),
+        };
+        let fix_choose =
+            "In PCSX2 choose the BIOS under Settings > BIOS, or put that file in the folder.";
+        let found = match &self.outcome {
+            Pcsx2BiosVerificationOutcome::Verified(v) if self.fallback => format!(
+                "That file is not there, so PCSX2 will use the only BIOS-sized file in the folder, {}, which matches the catalogue.",
+                v.path.display()
+            ),
+            Pcsx2BiosVerificationOutcome::Verified(v) => {
+                format!(
+                    "It is there and matches the catalogue ({}).",
+                    v.path.display()
+                )
+            }
+            Pcsx2BiosVerificationOutcome::Unknown { path } => format!(
+                "The file {} is there but is not in the catalogue, so it is not verified.",
+                path.display()
+            ),
+            Pcsx2BiosVerificationOutcome::Missing if self.configured_name.is_some() => {
+                format!(
+                    "That file is not in the folder, and nothing else there looks like a BIOS. {fix_choose}"
+                )
+            }
+            Pcsx2BiosVerificationOutcome::Missing => {
+                format!("No BIOS file was found there. {fix_choose}")
+            }
+            Pcsx2BiosVerificationOutcome::Unreadable { detail } => {
+                format!("The folder or file could not be read: {detail}.")
+            }
+            Pcsx2BiosVerificationOutcome::Unsafe { path, detail } => {
+                format!("{} was not used: {detail}.", path.display())
+            }
+            Pcsx2BiosVerificationOutcome::Ambiguous { detail } if self.fallback => format!(
+                "That file is not in the folder, so PCSX2 would choose one itself: {detail}. EmuWiz cannot say which, so it is not treated as ready. {fix_choose}"
+            ),
+            Pcsx2BiosVerificationOutcome::Ambiguous { detail } => format!("{detail}. {fix_choose}"),
+        };
+        format!("{set_to} {found}")
     }
+}
+
+/// PCSX2's configured BIOS name for one game: the per-game settings layer wins
+/// over the global one, as PCSX2 loads it before the BIOS.
+fn effective_bios_name(global: &Pcsx2Config, per_game: Option<&Pcsx2Config>) -> Option<String> {
+    per_game
+        .and_then(configured_bios_filename)
+        .or_else(|| configured_bios_filename(global))
+        .map(str::to_string)
+}
+
+/// Resolves and verifies the BIOS PCSX2 would load from `bios_root`, waiting on
+/// the storage only as long as [`PathGate`] allows: a BIOS folder on a share
+/// that does not answer gives `Unreadable`, never a hang.
+fn select_in_folder(
+    bios_root: &Path,
+    configured: Option<String>,
+    evidence: &[FirmwareIdentityRecord],
+) -> Pcsx2BiosSelection {
+    select_in_folder_with(&PathGate::new(), bios_root, configured, evidence)
+}
+
+fn select_in_folder_with(
+    gate: &PathGate,
+    bios_root: &Path,
+    configured: Option<String>,
+    evidence: &[FirmwareIdentityRecord],
+) -> Pcsx2BiosSelection {
+    let folder = bios_root.to_path_buf();
+    let (look_root, look_name, look_evidence) =
+        (folder.clone(), configured.clone(), evidence.to_vec());
+    let answered = gate.ask(bios_root, move || {
+        resolve_in_folder(&look_root, look_name.as_deref(), &look_evidence)
+    });
+    let (outcome, fallback) = answered.unwrap_or_else(|| {
+        (
+            Pcsx2BiosVerificationOutcome::Unreadable {
+                detail: "the storage holding the BIOS folder did not answer in time".to_string(),
+            },
+            false,
+        )
+    });
+    Pcsx2BiosSelection {
+        folder,
+        configured_name: configured,
+        fallback,
+        outcome,
+    }
+}
+
+/// Resolves and verifies the BIOS a real PCSX2 launch of `profile` would
+/// actually load, against `evidence`. Pure/read-only beyond the bounded
+/// BIOS-file reads it performs itself; never writes anything, never
+/// touches the network.
+pub fn resolve_pcsx2_bios(
+    bios_root: &Path,
+    global_config: &Pcsx2Config,
+    evidence: &[FirmwareIdentityRecord],
+) -> Pcsx2BiosVerificationOutcome {
+    select_in_folder(
+        bios_root,
+        configured_bios_filename(global_config).map(str::to_string),
+        evidence,
+    )
+    .outcome
+}
+
+/// The same answer with its folder and file name, for a profile and
+/// (optionally) a game whose own settings may name another BIOS file.
+pub fn select_pcsx2_bios(
+    profile: &Pcsx2Profile,
+    global_config: &Pcsx2Config,
+    per_game: Option<&Pcsx2Config>,
+    evidence: &[FirmwareIdentityRecord],
+) -> Pcsx2BiosSelection {
+    select_in_folder(
+        &pcsx2_bios_folder(&profile.configuration_path, global_config),
+        effective_bios_name(global_config, per_game),
+        evidence,
+    )
 }
 
 /// [`super::pcsx2_local::inspect_pcsx2_game`], with the BIOS status
@@ -267,6 +485,7 @@ pub fn resolve_pcsx2_bios(
 pub struct Pcsx2GameInspectionWithFirmware {
     pub inspection: Pcsx2GameInspection,
     pub bios_verification: Pcsx2BiosVerificationOutcome,
+    pub bios_selection: Pcsx2BiosSelection,
 }
 
 pub fn inspect_pcsx2_game_with_firmware_evidence(
@@ -275,15 +494,20 @@ pub fn inspect_pcsx2_game_with_firmware_evidence(
     firmware_evidence: &[FirmwareIdentityRecord],
 ) -> Pcsx2GameInspectionWithFirmware {
     let mut inspection = inspect_pcsx2_game(profile, request);
-    let bios_root = profile.configuration_path.join("bios");
-    let bios_verification =
-        resolve_pcsx2_bios(&bios_root, &inspection.global_config, firmware_evidence);
+    let bios_selection = select_pcsx2_bios(
+        profile,
+        &inspection.global_config,
+        inspection.per_game_config.as_ref(),
+        firmware_evidence,
+    );
+    let bios_verification = bios_selection.outcome.clone();
     let legacy_state = bios_verification.as_legacy_state();
     inspection.bios.verification = legacy_state;
     inspection.health.bios = legacy_state;
     Pcsx2GameInspectionWithFirmware {
         inspection,
         bios_verification,
+        bios_selection,
     }
 }
 
@@ -298,12 +522,9 @@ pub fn pcsx2_profile_bios_verification(
 ) -> Pcsx2BiosVerification {
     let global_config =
         inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
-    resolve_pcsx2_bios(
-        &profile.configuration_path.join("bios"),
-        &global_config,
-        firmware_evidence,
-    )
-    .as_legacy_state()
+    select_pcsx2_bios(profile, &global_config, None, firmware_evidence)
+        .outcome
+        .as_legacy_state()
 }
 
 /// The files [`pcsx2_profile_bios_verification`] reads its answer from: the
@@ -314,10 +535,12 @@ pub fn pcsx2_profile_bios_verification(
 /// configured BIOS name that is not a plain file name in that folder (one
 /// with a subfolder, `..` or an absolute path in it) is not covered by that.
 pub fn pcsx2_profile_bios_inputs(profile: &Pcsx2Profile) -> Vec<PathBuf> {
+    let global_config =
+        inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
     vec![
         profile.configuration_path.join("inis/PCSX2.ini"),
         profile.configuration_path.join("PCSX2.ini"),
-        profile.configuration_path.join("bios"),
+        pcsx2_bios_folder(&profile.configuration_path, &global_config),
     ]
 }
 

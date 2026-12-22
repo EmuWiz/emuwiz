@@ -5,35 +5,10 @@ use archivefs_core::game_firmware_adapters as adapters;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 const MAX_BIOS_ENTRIES: usize = 64;
-const MAX_BIOS_BYTES: u64 = 128 * 1024 * 1024;
-fn pcsx2_bound(profile: &Pcsx2Profile) -> std::result::Result<(), String> {
-    let root = profile.configuration_path.join("bios");
-    let entries = match fs::read_dir(&root) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("Cannot inspect selected BIOS directory: {e}")),
-    };
-    let mut bytes = 0u64;
-    for (n, e) in entries.enumerate() {
-        if n >= MAX_BIOS_ENTRIES {
-            return Err("Selected BIOS directory exceeds the 64-entry guidance bound. Existing Launch behaviour is unchanged.".into());
-        }
-        let e = e.map_err(|e| e.to_string())?;
-        let m = fs::symlink_metadata(e.path()).map_err(|e| e.to_string())?;
-        if m.is_file() {
-            bytes = bytes.checked_add(m.len()).ok_or("BIOS size overflow")?;
-        }
-        if bytes > MAX_BIOS_BYTES {
-            return Err("Selected BIOS inventory exceeds the 128 MiB guidance read bound.".into());
-        }
-    }
-    Ok(())
-}
 fn sample(r: &Request) -> std::result::Result<(GameFirmwareReadiness, Vec<PathBuf>, bool), String> {
     let mut paths = vec![r.game_path.clone()];
     let (result, readable) = match &r.source {
         Source::Pcsx2(profile, evidence) => {
-            pcsx2_bound(profile)?;
             let inspected = inspect_pcsx2_game_with_firmware_evidence(
                 profile,
                 &Pcsx2GameRequest {
@@ -45,22 +20,28 @@ fn sample(r: &Request) -> std::result::Result<(GameFirmwareReadiness, Vec<PathBu
             );
             paths.extend([
                 profile.configuration_path.clone(),
-                profile.configuration_path.join("bios"),
+                inspected.bios_selection.folder.clone(),
                 inspected.inspection.global_config.path.clone(),
             ]);
-            let root = profile.configuration_path.join("bios");
-            if let Ok(entries) = fs::read_dir(root) {
-                for e in entries.take(MAX_BIOS_ENTRIES) {
-                    paths.push(e.map_err(|e| e.to_string())?.path());
-                }
+            // The folder may be on storage that does not answer: ask through
+            // the shared gate, never with a bare read.
+            let root = inspected.bios_selection.folder.clone();
+            let listed_root = root.clone();
+            if let Some(Ok(names)) =
+                archivefs_core::bounded_paths::PathGate::new().ask(&root, move || {
+                    fs::read_dir(&listed_root).map(|entries| {
+                        entries
+                            .flatten()
+                            .take(MAX_BIOS_ENTRIES)
+                            .map(|e| e.path())
+                            .collect::<Vec<_>>()
+                    })
+                })
+            {
+                paths.extend(names);
             }
             (
-                adapters::pcsx2(
-                    &r.context,
-                    &r.candidate,
-                    profile,
-                    &inspected.bios_verification,
-                ),
+                adapters::pcsx2(&r.context, &r.candidate, profile, &inspected.bios_selection),
                 inspected.inspection.global_config.readable,
             )
         }
