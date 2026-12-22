@@ -298,10 +298,10 @@ pub(crate) fn verified_content_sha256(
 }
 
 /// A checksum of the game itself, never an archive's. For a game inside an
-/// archive: the one matched catalogue entry's. For a loose file: its own
-/// audited value, else the one matched entry's, but the entry's only when
-/// the match itself was on SHA-1 or SHA-256; a match on MD5 or CRC32 does
-/// not let a stronger checksum stand for bytes no one hashed that way.
+/// archive: the one matched catalogue entry's (member audits keep the
+/// entry's checksums). For a loose file: only its own audited value. Loose
+/// audits keep no entry checksums, and the audit need not have computed
+/// every algorithm, so a loose file matched on SHA-1 has no SHA-256 here.
 fn verified_content_hash(
     saved: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
     name: &str,
@@ -311,22 +311,14 @@ fn verified_content_hash(
     if algorithm == crate::dat::chd_track_audit::TRACK_SHA1 || algorithm.contains("header") {
         return None;
     }
-    // The one matched entry's checksum describes the same bytes: the whole
-    // file matched exactly (header matches are excluded above), or the one
-    // member inside an archive. A loose file's own audited hash comes first;
-    // the audit need not have computed every algorithm the entry lists.
-    let strong_match = matches!(algorithm, "SHA-1" | "SHA-256");
-    let entry = || match saved.matched_entries.as_slice() {
-        [entry] => (entry.checksums.iter())
-            .find(|(label, _)| label.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.clone()),
-        _ => None,
-    };
     let value = if saved.archive_member.is_none() {
         own.cloned()
-            .or_else(|| if strong_match { entry() } else { None })
+    } else if let [entry] = saved.matched_entries.as_slice() {
+        (entry.checksums.iter())
+            .find(|(label, _)| label.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
     } else {
-        entry()
+        None
     };
     value
         .map(|value| value.trim().to_ascii_lowercase())

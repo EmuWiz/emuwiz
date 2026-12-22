@@ -1585,8 +1585,10 @@ pub(super) fn game_association_listed(
 /// bytes (the ROM's inside a zip), from its catalogue match or a verified
 /// identity report. A game verified only by its catalogue has no report
 /// (real run 2026-12-22: the state stayed off its game's page), so both
-/// count, and any disagreeing key refuses the match. A zip whose catalogue
-/// lists no SHA-256 for its ROM and that has no report is not listed.
+/// count, and any disagreeing key refuses the match. Not listed yet (known
+/// limit): a game with no identity report whose catalogue check holds no
+/// SHA-256 of its own bytes: a loose file matched on SHA-1 (the audit
+/// computed no SHA-256), or a zip whose catalogue lists none for its ROM.
 fn written_while_emuwiz_ran(record: &PersistentStateRecord, game: &Game) -> bool {
     let Some(key) = archivefs_core::save_library::state_origin::run_candidate_key(record) else {
         return false;

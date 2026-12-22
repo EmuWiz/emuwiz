@@ -1129,31 +1129,23 @@ fn a_verified_game_in_an_archive_has_its_own_sha256_when_the_catalogue_lists_it(
     f.zip("b.zip", "b.tap", b"matching synthetic tape");
     f.run();
     let e = f.evidence();
-    assert_eq!(
-        e.content_sha256.get(&1).map(String::as_str),
-        Some(game),
-        "{e:?}"
-    );
+    // The member's comes from its catalogue entry; the loose file matched on
+    // SHA-1 has none (the audit computed no SHA-256 and keeps no entry
+    // checksums for a loose file): a known limit, never guessed.
     assert_eq!(
         e.content_sha256.get(&2).map(String::as_str),
         Some(game),
         "{e:?}"
     );
+    assert_eq!(e.content_sha256.get(&1), None, "{e:?}");
     assert_ne!(e.exact_hashes[&2].sha256.as_deref(), Some(game));
 }
 
-/// A loose file matched only on MD5 (or CRC32) never takes the entry's
-/// SHA-256 as its own: nobody hashed the file that way (ORACLE, #1240).
+/// A loose file's SHA-256 is only its own audited one, whatever the match
+/// was on: never taken from elsewhere (ORACLE, #1240).
 #[test]
-fn a_loose_file_matched_on_md5_does_not_take_the_entrys_sha256() {
-    let mut f = Fixture::new();
-    f.write_dat("Sinclair ZX Spectrum - Games - [TAP]");
-    let game = "d755ca91351a15339526436ef242c1c74cbf6ebce9aa63113474c6efd3e9072e";
-    let text = std::fs::read_to_string(&f.dat).unwrap().replace(
-        "size=\"23\" sha1=",
-        &format!("size=\"23\" sha256=\"{game}\" sha1="),
-    );
-    std::fs::write(&f.dat, text).unwrap();
+fn a_loose_file_has_only_its_own_audited_sha256() {
+    let f = Fixture::new();
     f.add(
         1,
         "a.tap",
@@ -1166,19 +1158,19 @@ fn a_loose_file_matched_on_md5_does_not_take_the_entrys_sha256() {
         .library_dat_identity_for_item(1, "synthetic")
         .unwrap()
         .expect("a saved result");
-    saved.audited_hashes.sha256 = None;
-    saved.hash_evidence.matched_algorithm = Some("SHA-1".into());
-    assert_eq!(
-        crate::database::verified_content_sha256(&saved).as_deref(),
-        Some(game),
-        "a SHA-1 match may use the entry's SHA-256"
-    );
-    for weak in ["MD5", "CRC32"] {
-        saved.hash_evidence.matched_algorithm = Some(weak.into());
+    for algorithm in ["SHA-1", "MD5", "CRC32"] {
+        saved.hash_evidence.matched_algorithm = Some(algorithm.into());
+        saved.audited_hashes.sha256 = None;
         assert_eq!(
             crate::database::verified_content_sha256(&saved),
             None,
-            "{weak}"
+            "{algorithm}"
+        );
+        saved.audited_hashes.sha256 = Some("AB".repeat(32));
+        assert_eq!(
+            crate::database::verified_content_sha256(&saved).as_deref(),
+            Some("ab".repeat(32).as_str()),
+            "{algorithm}"
         );
     }
 }
