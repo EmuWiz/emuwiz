@@ -512,8 +512,8 @@ fn the_sessions_own_connection_is_closed_before_waiting_for_the_emulator_to_leav
 fn the_after_exit_step_learns_whether_the_program_ended_by_itself_whatever_its_exit_code() {
     for (script, ended, clean) in [
         // Asked to leave, it ends with the code a terminated program gives.
-        ("echo $$ > pid; : > ready; exit 143", true, false),
-        ("echo $$ > pid; : > ready; exit 0", true, true),
+        ("echo $$ > pid; : > ready; sleep 1; exit 143", true, false),
+        ("echo $$ > pid; : > ready; sleep 1; exit 0", true, true),
         // Never leaves: EmuWiz has to stop it.
         (NEVER_LEAVES, false, false),
     ] {
@@ -521,7 +521,7 @@ fn the_after_exit_step_learns_whether_the_program_ended_by_itself_whatever_its_e
         let mut script_emulator = Script::new(script);
         script_emulator.polite = true;
         let session = start(tmp.path(), script_emulator).unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(1500));
         let closed = session.close();
         assert_eq!(closed.notes, [format!("ended={ended}")], "{script}");
         assert_eq!(closed.quit_cleanly, clean, "{script}");
