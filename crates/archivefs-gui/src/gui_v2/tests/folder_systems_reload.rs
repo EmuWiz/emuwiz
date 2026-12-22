@@ -10,6 +10,7 @@ fn nothing_found() -> confirmed_folders_page::FolderSystems {
         reasons: Vec::new(),
         review: None,
         stopped_part_way: None,
+        unsystemed: Default::default(),
     }
 }
 
