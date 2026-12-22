@@ -329,6 +329,15 @@ fn long_dat_page(context: &egui::Context) -> (tempfile::TempDir, App) {
     }
     let path = folder.path().join("dat_sources.toml");
     std::fs::write(&path, registry).unwrap();
+    // What a catalogue is for is known once it has been read.
+    let read = archivefs_core::dat::sources::auto_validate::check_catalogues(
+        &path,
+        archivefs_core::dat::limits::DatLimits::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(read.failed.len(), 0);
     let mut app = blue_app(context, Vec::new());
     app.router.current = Route::Section(Section::Dat);
     frame(context, &mut app, DAT_WINDOW);
@@ -398,7 +407,7 @@ fn a_catalogue_opened_from_the_status_is_in_view_when_details_was_closed() {
     press(&context, &mut app, "Open it");
     let output = settled(&context, &mut app);
     assert!(
-        seen(&output, "Catalogue 40 · File").is_some(),
+        seen(&output, "Catalogue 40 · DAT file").is_some(),
         "in view: {:#?}",
         text(&output)
     );
@@ -412,7 +421,7 @@ fn choose_the_system_goes_to_the_list_when_details_was_closed() {
     press(&context, &mut app, "Choose the system");
     let output = settled(&context, &mut app);
     assert!(
-        seen(&output, "Catalogue 50 · File").is_some(),
+        seen(&output, "Catalogue 50 · DAT file").is_some(),
         "in view: {:#?}",
         text(&output)
     );
