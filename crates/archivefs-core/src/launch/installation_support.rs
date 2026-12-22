@@ -291,7 +291,16 @@ pub fn add_chosen_programs(
         let Some(path) = chosen(emulator_id) else {
             continue;
         };
-        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        if !std::fs::metadata(&path).is_ok_and(|meta| {
+            #[cfg(unix)]
+            let runnable = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let runnable = true;
+            meta.is_file() && runnable
+        }) {
             continue;
         }
         if appimages
@@ -689,6 +698,14 @@ mod tests {
         std::fs::write(&flycast, b"x").unwrap();
         let pcsx2 = unusual.join("pcsx2-v2.AppImage");
         std::fs::write(&pcsx2, b"x").unwrap();
+        // A file that can't be run is not a copy, as for Play.
+        let not_runnable = unusual.join("mGBA.AppImage");
+        std::fs::write(&not_runnable, b"x").unwrap();
+        #[cfg(unix)]
+        for program in [&flycast, &pcsx2] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(unusual.join("portable.ini"), b"").unwrap();
         let gone = unusual.join("RMG");
         let known = folder.path().join("Stella");
@@ -703,6 +720,7 @@ mod tests {
             "PCSX2" => Some(pcsx2.clone()),
             "RMG" => Some(gone.clone()),
             "Stella" => Some(known.clone()),
+            "mGBA" => Some(not_runnable.clone()),
             _ => None,
         });
         let listed = |id: &str| {
@@ -715,6 +733,8 @@ mod tests {
         assert_eq!(listed("Flycast"), vec![flycast.clone()]);
         assert_eq!(listed("PCSX2"), vec![pcsx2.clone()]);
         assert!(listed("RMG").is_empty(), "{appimages:?}");
+        #[cfg(unix)]
+        assert!(listed("mGBA").is_empty(), "{appimages:?}");
         assert_eq!(listed("Stella"), vec![known]);
         let marker = appimages
             .iter()

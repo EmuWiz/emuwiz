@@ -1135,3 +1135,58 @@ fn a_saved_choice_keeps_applying_when_the_same_file_becomes_catalogue_verified()
         vec![LaunchPreference::game(CPC, other_verified, "x")]
     );
 }
+
+/// A default saved by dev.10.4 for a program chosen in Emulator Setup (then
+/// typed "explicit", which is part of these profile ids) still names the
+/// same copy now that the chosen program is typed by where it is; a default
+/// for another program does not.
+#[test]
+fn a_default_saved_with_the_old_id_still_starts_the_chosen_copy() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+    let _guard = test_guard();
+    let folder = tempfile::TempDir::new().unwrap();
+    let standalone = |adapter_id: &'static str, profile_id: &str| LaunchTarget::Standalone {
+        adapter_id,
+        profile_id: profile_id.into(),
+        profile_path: None,
+    };
+    // VICE and DeSmuME: the same program, explicit then native.
+    for adapter in ["vice", "desmume"] {
+        let now = standalone(adapter, &format!("{adapter}:native:/usr/bin/x{adapter}"));
+        let old = format!("standalone/{adapter}/{adapter}:explicit:/usr/bin/x{adapter}");
+        assert!(option_id_matches(&now, &old), "{adapter}");
+        let other = format!("standalone/{adapter}/{adapter}:explicit:/opt/other/x{adapter}");
+        assert!(!option_id_matches(&now, &other), "{adapter}");
+        assert!(
+            option_id_matches(&now, &launch_option_id(&now)),
+            "{adapter}"
+        );
+    }
+    // RMG and Stella: `<emu>:<path>` names the native profile only when
+    // that path is the chosen program.
+    for (adapter, choice_id, file) in [("rmg", "RMG", "RMG"), ("stella", "Stella", "stella")] {
+        let chosen = folder.path().join(adapter).join(file);
+        std::fs::create_dir_all(chosen.parent().unwrap()).unwrap();
+        std::fs::write(&chosen, b"x").unwrap();
+        let elsewhere = folder.path().join("elsewhere").join(file);
+        let now = standalone(adapter, &format!("{adapter}:native"));
+        let old = format!("standalone/{adapter}/{adapter}:{}", chosen.display());
+        let other = format!("standalone/{adapter}/{adapter}:{}", elsewhere.display());
+        set_in_memory_for_test(choice_id, None);
+        assert!(!option_id_matches(&now, &old), "{adapter}: nothing chosen");
+        set_in_memory_for_test(
+            choice_id,
+            Some(Choice::Path {
+                path: chosen.clone(),
+            }),
+        );
+        assert!(option_id_matches(&now, &old), "{adapter}");
+        assert!(!option_id_matches(&now, &other), "{adapter}");
+        let explicit = standalone(adapter, &format!("{adapter}:{}", chosen.display()));
+        assert!(!option_id_matches(
+            &explicit,
+            &format!("standalone/{adapter}/{adapter}:native")
+        ));
+        set_in_memory_for_test(choice_id, None);
+    }
+}
