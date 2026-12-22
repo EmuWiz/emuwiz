@@ -819,41 +819,114 @@ fn retire_dir(dir: &Path, entries: &[ManagedEntry], report: &mut RetireReport) {
     }
 }
 
-/// Whether any process of this user still uses the layout folder: it is on
-/// its command line (how the emulator was given the game), is its working
-/// folder, or one of its open files lies inside it. Unreadable processes are
-/// skipped (they are not this user's); this process's own command line does
-/// not count.
+/// Whether a program of this user may still be using the layout folder.
+/// Whatever cannot be determined counts as "in use", never as free: a layout
+/// left a while costs nothing, one taken from a running game can break it.
+/// A program uses it when the folder is on its command line, is its working
+/// folder, or holds one of its open files; a process of this user that cannot
+/// be read, and any Flatpak sandbox (which may see the layout under another
+/// path), also count.
 fn layout_in_use(dir: &Path) -> bool {
+    // SAFETY: a plain system call without arguments.
+    let euid = unsafe { libc::geteuid() };
+    layout_in_use_in(&proc_root(), dir, std::process::id(), euid)
+}
+
+#[cfg(not(test))]
+fn proc_root() -> PathBuf {
+    PathBuf::from("/proc")
+}
+
+// Tests do not look at the real machine's processes (any other program's
+// state would make them flaky) unless a test asks to: by default a folder
+// with no processes in it.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PROC_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn proc_root() -> PathBuf {
+    TEST_PROC_ROOT.with(|root| {
+        root.borrow().clone().unwrap_or_else(|| {
+            let empty =
+                std::env::temp_dir().join(format!("emuwiz-empty-proc-{}", std::process::id()));
+            let _ = fs::create_dir_all(&empty);
+            empty
+        })
+    })
+}
+
+fn gone(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::NotFound)
+        || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// [`layout_in_use`] over the given process folder (tests give a made-up one).
+fn layout_in_use_in(proc_root: &Path, dir: &Path, own_pid: u32, euid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let needle = dir.as_os_str().as_bytes();
-    let own = std::process::id().to_string();
-    let Ok(processes) = fs::read_dir("/proc") else {
-        return false;
+    let Ok(processes) = fs::read_dir(proc_root) else {
+        return true;
     };
-    for process in processes.flatten() {
+    for process in processes {
+        let Ok(process) = process else {
+            return true;
+        };
         let name = process.file_name();
         let Some(pid) = name
             .to_str()
-            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         else {
             continue;
         };
         let base = process.path();
-        if pid != own
-            && fs::read(base.join("cmdline"))
-                .is_ok_and(|command| command.windows(needle.len()).any(|part| part == needle))
-        {
-            return true;
+        match fs::metadata(&base) {
+            Ok(metadata) if metadata.uid() != euid => continue,
+            Ok(_) => {}
+            Err(error) if gone(&error) => continue,
+            Err(_) => return true,
         }
-        if fs::read_link(base.join("cwd")).is_ok_and(|cwd| cwd.starts_with(dir)) {
-            return true;
-        }
-        if let Ok(descriptors) = fs::read_dir(base.join("fd")) {
-            for descriptor in descriptors.flatten() {
-                if fs::read_link(descriptor.path()).is_ok_and(|target| target.starts_with(dir)) {
+        match fs::read(base.join("cmdline")) {
+            Ok(command) => {
+                if pid.parse::<u32>() != Ok(own_pid)
+                    && command.windows(needle.len()).any(|part| part == needle)
+                {
+                    return true;
+                }
+                // A Flatpak sandbox: its command line holds the sandbox's
+                // paths, not necessarily this folder.
+                let flatpak = b"/.flatpak-info";
+                if command.windows(flatpak.len()).any(|part| part == flatpak) {
                     return true;
                 }
             }
+            Err(error) if gone(&error) => continue,
+            Err(_) => return true,
+        }
+        match fs::read_link(base.join("cwd")) {
+            Ok(cwd) if cwd.starts_with(dir) => return true,
+            Ok(_) => {}
+            Err(error) if gone(&error) => continue,
+            Err(_) => return true,
+        }
+        match fs::read_dir(base.join("fd")) {
+            Ok(descriptors) => {
+                for descriptor in descriptors {
+                    let Ok(descriptor) = descriptor else {
+                        return true;
+                    };
+                    match fs::read_link(descriptor.path()) {
+                        Ok(target) if target.starts_with(dir) => return true,
+                        Ok(_) => {}
+                        Err(error) if gone(&error) => {}
+                        Err(_) => return true,
+                    }
+                }
+            }
+            Err(error) if gone(&error) => {}
+            Err(_) => return true,
         }
     }
     false

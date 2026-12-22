@@ -504,6 +504,8 @@ fn a_layout_a_program_is_still_using_is_not_taken_after_emuwiz_died() {
     let staged = stage_linked_media(&f.managed(), &media).unwrap();
     let dir = staged.dir.clone();
     // The emulator was given the layout's launch file on its command line.
+    // This one looks at the machine's real processes.
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = Some(PathBuf::from("/proc")));
     let mut emulator = std::process::Command::new("sleep")
         .arg("2")
         .arg(&staged.launch_path)
@@ -515,11 +517,59 @@ fn a_layout_a_program_is_still_using_is_not_taken_after_emuwiz_died() {
     assert!(dir.exists(), "{report:?}");
     assert_eq!(report.busy, vec![dir.clone()], "{report:?}");
     assert!(report.removed.is_empty(), "{report:?}");
-    // The game ends: the next pass retires it.
     let _ = emulator.kill();
     let _ = emulator.wait();
-    let report = retire_idle_linked_layouts(&f.managed());
-    assert!(!dir.exists(), "{report:?}");
+    TEST_PROC_ROOT.with(|root| *root.borrow_mut() = None);
+}
+
+/// What the scan cannot determine counts as "in use", never as free.
+#[test]
+fn what_the_process_scan_cannot_determine_counts_as_in_use() {
+    let f = Fixture::new();
+    let dir = f.p("managed/0123456789abcdef");
+    let euid = unsafe { libc::geteuid() };
+    let own = 1;
+    // No process folder at all: unknown.
+    assert!(layout_in_use_in(&f.p("no-such-proc"), &dir, own, euid));
+    // A readable, ordinary process that does not touch the layout: free.
+    let proc_root = f.p("proc");
+    let ordinary = proc_root.join("200");
+    fs::create_dir_all(ordinary.join("fd")).unwrap();
+    fs::write(ordinary.join("cmdline"), b"sleep\0100\0").unwrap();
+    symlink("/", ordinary.join("cwd")).unwrap();
+    assert!(!layout_in_use_in(&proc_root, &dir, own, euid));
+    // A process of this user whose command line cannot be read: unknown.
+    let unreadable = proc_root.join("201");
+    fs::create_dir_all(unreadable.join("cmdline")).unwrap();
+    assert!(layout_in_use_in(&proc_root, &dir, own, euid));
+    fs::remove_dir(unreadable.join("cmdline")).unwrap();
+    // One whose working folder cannot be read (here: not a link at all).
+    fs::write(unreadable.join("cmdline"), b"sleep\0100\0").unwrap();
+    fs::write(unreadable.join("cwd"), b"x").unwrap();
+    assert!(layout_in_use_in(&proc_root, &dir, own, euid));
+    // A Flatpak sandbox sees the layout under its own paths: kept while it runs.
+    let sandbox = proc_root.join("202");
+    fs::create_dir_all(sandbox.join("fd")).unwrap();
+    fs::write(
+        sandbox.join("cmdline"),
+        b"bwrap\0--ro-bind\0x\0/.flatpak-info\0",
+    )
+    .unwrap();
+    symlink("/", sandbox.join("cwd")).unwrap();
+    fs::remove_dir_all(&unreadable).unwrap();
+    assert!(layout_in_use_in(&proc_root, &dir, own, euid));
+    // Without it, the ordinary process alone leaves the layout free again.
+    fs::remove_dir_all(&sandbox).unwrap();
+    assert!(!layout_in_use_in(&proc_root, &dir, own, euid));
+    // A program using the layout (its folder as the working folder) is found,
+    // and once it is gone the layout is free.
+    let using = proc_root.join("203");
+    fs::create_dir_all(using.join("fd")).unwrap();
+    fs::write(using.join("cmdline"), b"emulator\0").unwrap();
+    symlink(&dir, using.join("cwd")).unwrap();
+    assert!(layout_in_use_in(&proc_root, &dir, own, euid));
+    fs::remove_dir_all(&using).unwrap();
+    assert!(!layout_in_use_in(&proc_root, &dir, own, euid));
 }
 
 /// Two games really running: the clean-up waits once for both, not once each.
