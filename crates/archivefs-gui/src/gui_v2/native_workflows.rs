@@ -5608,6 +5608,11 @@ impl NativeWorkflows {
         }
     }
 
+    /// The Activity job of the launch in progress, until the game ends.
+    pub(super) fn launch_job(&self) -> Option<u64> {
+        self.launch_job
+    }
+
     pub(super) fn launch_active(&self) -> bool {
         self.app.launch_retroarch.is_active()
             || self.app.launch_dolphin.is_active()
