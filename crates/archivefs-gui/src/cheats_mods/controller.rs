@@ -668,6 +668,7 @@ impl ArchiveFsApp {
             adf_trainer: Default::default(),
             selected_profile_id,
             selected_pcsx2_profile_id,
+            pcsx2_play_copy: Default::default(),
             pcsx2_inventory_profile_id: None,
             pcsx2_inventory: CheatStepResource::NotLoaded,
             pcsx2_activation: CheatActivationReadiness::Unknown,
@@ -6803,7 +6804,7 @@ pub(crate) type Pcsx2CheatPlayCopy = std::sync::Arc<
 /// What the PCSX2 cheat worker asks right before writing: Play's own
 /// lookup.
 #[cfg(not(test))]
-fn pcsx2_cheat_play_copy_finder() -> Option<Pcsx2CheatPlayCopy> {
+pub(crate) fn pcsx2_cheat_play_copy_finder() -> Option<Pcsx2CheatPlayCopy> {
     Some(std::sync::Arc::new(
         crate::emulator_setup::play_copy::pcsx2_play_copy_now,
     ))
@@ -6813,7 +6814,7 @@ fn pcsx2_cheat_play_copy_finder() -> Option<Pcsx2CheatPlayCopy> {
 /// test sets [`set_pcsx2_cheat_play_copy_for_test`], the picked profile is
 /// taken as Play's.
 #[cfg(test)]
-fn pcsx2_cheat_play_copy_finder() -> Option<Pcsx2CheatPlayCopy> {
+pub(crate) fn pcsx2_cheat_play_copy_finder() -> Option<Pcsx2CheatPlayCopy> {
     PCSX2_CHEAT_PLAY_COPY.with(|hook| hook.borrow().clone())
 }
 
