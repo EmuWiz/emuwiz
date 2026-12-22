@@ -7,17 +7,17 @@ use std::path::{Path, PathBuf};
 
 use archivefs_core::game_identity::GameIdentityReport;
 use archivefs_core::patch_manager::{
-    Rpcs3OrdinaryModInspection, Rpcs3OrdinaryModPlan, Rpcs3ProfileDiscovery,
-    Rpcs3ProfileDiscoveryRoots, SharedApplyConfirmation, SharedApplyOptions, SharedApplyResult,
-    SharedApplyStatus, SharedRollbackConfirmation, SharedRollbackOptions,
-    build_rpcs3_ordinary_mod_plan, build_rpcs3_ordinary_mod_transaction_plan,
-    default_shared_backup_root, default_shared_history_root, discover_rpcs3_profiles,
-    execute_shared_rollback, generate_shared_operation_id, inspect_rpcs3_ordinary_mod,
-    inspect_rpcs3_ordinary_mod_zip, preview_rpcs3_ordinary_mod_rollback,
-    rpcs3_ordinary_mod_destination_root,
+    Rpcs3OrdinaryModInspection, Rpcs3OrdinaryModPlan, Rpcs3Profile, SharedApplyConfirmation,
+    SharedApplyOptions, SharedApplyResult, SharedApplyStatus, SharedRollbackConfirmation,
+    SharedRollbackOptions, build_rpcs3_ordinary_mod_plan,
+    build_rpcs3_ordinary_mod_transaction_plan, default_shared_backup_root,
+    default_shared_history_root, execute_shared_rollback, generate_shared_operation_id,
+    inspect_rpcs3_ordinary_mod, inspect_rpcs3_ordinary_mod_zip,
+    preview_rpcs3_ordinary_mod_rollback, rpcs3_ordinary_mod_destination_root,
 };
 use eframe::egui;
 
+use crate::emulator_setup::play_copy::{self, PlayCopy, PlayCopyLookup};
 use crate::ui::components as widgets;
 
 #[derive(Default)]
@@ -29,7 +29,12 @@ pub struct Rpcs3OrdinaryModPageState {
     plan: Option<Rpcs3OrdinaryModPlan>,
     applied: Option<SharedApplyResult>,
     error: Option<String>,
-    selected_profile: Option<String>,
+    /// Which RPCS3 Play uses, found on a worker.
+    play_copy: PlayCopyLookup<Rpcs3Profile>,
+    /// The settings folder the reviewed plan was made for.
+    planned_folder: Option<PathBuf>,
+    /// "Open Emulator Setup" was pressed; the host takes it.
+    open_setup: bool,
 }
 
 impl Drop for Rpcs3OrdinaryModPageState {
@@ -54,7 +59,12 @@ impl Rpcs3OrdinaryModPageState {
         self.plan = None;
         self.applied = None;
         self.error = None;
-        self.selected_profile = None;
+        self.planned_folder = None;
+    }
+
+    /// Whether "Open Emulator Setup" was pressed since the last call.
+    pub(crate) fn take_open_setup(&mut self) -> bool {
+        std::mem::take(&mut self.open_setup)
     }
 }
 
@@ -75,13 +85,6 @@ pub(crate) fn show_rpcs3_ordinary_mod_panel(
             "Inspect a normal RPCS3 file-layer mod, review every change, install it into the selected game, and undo it safely.",
         ),
     );
-    let discovery = Rpcs3ProfileDiscoveryRoots::from_environment()
-        .map(|roots| discover_rpcs3_profiles(&roots))
-        .unwrap_or(Rpcs3ProfileDiscovery {
-            profiles: Vec::new(),
-            warnings: Vec::new(),
-            complete: false,
-        });
     widgets::card(ui, |ui| {
         ui.label("Choose a mod folder or ZIP. EmuWiz reads the package without changing it.");
         ui.horizontal_wrapped(|ui| {
@@ -132,33 +135,43 @@ pub(crate) fn show_rpcs3_ordinary_mod_panel(
         );
         return;
     };
-    let eligible: Vec<_> = discovery
-        .profiles
-        .iter()
-        .filter(|profile| profile.eligible)
-        .collect();
-    if eligible.is_empty() {
-        widgets::banner(
-            ui,
-            "RPCS3 profile unavailable",
-            "No eligible RPCS3 profile was discovered. EmuWiz will not invent a game destination.",
-            widgets::StatusTone::Warning,
-        );
-        return;
+    // The RPCS3 Play uses (Play's roots and the saved choice), found on a
+    // worker; never simply the first copy found.
+    let answer = state.play_copy.answer(std::time::Instant::now(), || {
+        play_copy::rpcs3_play_copy_now(
+            &crate::emulator_setup_overrides::EmulatorPathOverrides::load(),
+        )
+    });
+    if state.play_copy.is_running() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
     }
-    let selected_id = state
-        .selected_profile
-        .clone()
-        .or_else(|| eligible.first().map(|profile| profile.profile_id.clone()));
-    state.selected_profile = selected_id.clone();
-    let Some(profile) = selected_id.as_deref().and_then(|id| {
-        discovery
-            .profiles
-            .iter()
-            .find(|profile| profile.profile_id == id)
-    }) else {
-        return;
+    let profile = match answer {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking which RPCS3 Play uses…");
+            });
+            return;
+        }
+        Some(PlayCopy::Exact(profile)) => profile,
+        Some(other) => {
+            if play_copy::show_unanswered(ui, "RPCS3", &other) {
+                state.open_setup = true;
+            }
+            return;
+        }
     };
+    let profile = &profile;
+    if state
+        .planned_folder
+        .as_ref()
+        .is_some_and(|planned| planned != &profile.configuration_path)
+    {
+        // The copy changed under a reviewed plan: review again.
+        state.plan = None;
+        state.planned_folder = None;
+    }
     let Ok(destination_root) = rpcs3_ordinary_mod_destination_root(profile, &title_id) else {
         return;
     };
@@ -175,19 +188,6 @@ pub(crate) fn show_rpcs3_ordinary_mod_panel(
             inspection.total_bytes
         ));
         ui.label(format!("Destination: {}", destination_root.display()));
-        if eligible.len() > 1 {
-            egui::ComboBox::from_label("RPCS3 profile")
-                .selected_text(profile.profile_id.as_str())
-                .show_ui(ui, |ui| {
-                    for candidate in &eligible {
-                        ui.selectable_value(
-                            &mut state.selected_profile,
-                            Some(candidate.profile_id.clone()),
-                            candidate.profile_id.as_str(),
-                        );
-                    }
-                });
-        }
         if state.plan.is_none()
             && widgets::action_button(
                 ui,
@@ -205,6 +205,7 @@ pub(crate) fn show_rpcs3_ordinary_mod_panel(
             ) {
                 Ok(plan) => {
                     state.plan = Some(plan);
+                    state.planned_folder = Some(profile.configuration_path.clone());
                     state.error = None;
                 }
                 Err(error) => state.error = Some(error.to_string()),
@@ -342,9 +343,20 @@ fn show_plan(
             )
             .clicked()
         {
-            match build_rpcs3_ordinary_mod_transaction_plan(plan, profile_id)
-                .map_err(|error| error.to_string())
-                .and_then(apply_transaction)
+            // Right before writing: Play must still use the RPCS3 this plan
+            // was reviewed for.
+            let planned = state.planned_folder.clone().unwrap_or_default();
+            match install_target_unchanged(
+                &planned,
+                &play_copy::rpcs3_play_copy_now(
+                    &crate::emulator_setup_overrides::EmulatorPathOverrides::load(),
+                ),
+            )
+            .and_then(|()| {
+                build_rpcs3_ordinary_mod_transaction_plan(plan, profile_id)
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(apply_transaction)
             {
                 Ok(result) => {
                     state.applied = Some(result.apply);
@@ -358,6 +370,14 @@ fn show_plan(
             );
         }
     });
+}
+
+/// `Ok` only when the RPCS3 Play uses now has the settings folder the plan
+/// was reviewed for.
+fn install_target_unchanged(planned: &Path, now: &PlayCopy<Rpcs3Profile>) -> Result<(), String> {
+    play_copy::still_the_copy("RPCS3", planned, now, |profile| {
+        profile.configuration_path.as_path()
+    })
 }
 
 fn apply_transaction(

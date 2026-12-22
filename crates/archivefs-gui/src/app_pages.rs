@@ -893,26 +893,19 @@ pub(crate) fn show_pages(
                             &mut app.dolphin_texture_mod,
                             &mut app.local_mod_package,
                         );
+                        // The PPSSPP Play uses (found on a worker with
+                        // Play's own inputs), never simply the first found.
                         if let Some(workflow) = app.cheat_workflow.as_ref()
                             && workflow.platform.as_deref() == Some("PSP")
-                            && let Some(profile) = app.ppsspp_texture_mod.eligible_profile(
-                                std::time::Instant::now(),
-                                || {
-                                    let roots = archivefs_core::patch_manager::PpssppProfileDiscoveryRoots::from_environment().ok()?;
-                                    archivefs_core::patch_manager::discover_ppsspp_profiles(&roots)
-                                        .profiles
-                                        .into_iter()
-                                        .find(|profile| profile.eligible)
-                                },
-                            )
-                        {
-                            crate::ppsspp_texture_mod_page::show_ppsspp_texture_mod_panel(
+                            && crate::ppsspp_texture_mod_page::show_for_play_copy(
                                 ui,
                                 &mut app.ppsspp_texture_mod,
                                 &workflow.archive_path,
-                                &profile,
+                                &app.emulator_readiness.emulator_setup_overrides,
                                 crate::ready_game_identity(workflow),
-                            );
+                            )
+                        {
+                            app.navigate_to_main_view(MainView::EmulatorSetup);
                         }
                         // Keep these renderers running each frame: they also
                         // poll existing jobs and invalidate stale selections.

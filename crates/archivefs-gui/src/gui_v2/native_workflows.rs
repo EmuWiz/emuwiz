@@ -2668,7 +2668,9 @@ impl NativeWorkflows {
         );
     }
 
-    pub(super) fn show_save_vault(&mut self, ui: &mut egui::Ui, advanced: bool) {
+    /// Returns whether the player asked to open Emulator Setup (to choose
+    /// which PCSX2 Play uses); Blue's caller routes there.
+    pub(super) fn show_save_vault(&mut self, ui: &mut egui::Ui, advanced: bool) -> bool {
         let context = ui.ctx().clone();
         let action = crate::pcsx2_page::show_save_vault_landing(
             ui,
@@ -2677,7 +2679,14 @@ impl NativeWorkflows {
             &self.app.emulator_readiness.pcsx2_status,
             &mut self.app.emulator_readiness.pcsx2_save_vault,
         );
+        if matches!(
+            action,
+            Some(crate::pcsx2_page::Pcsx2StatusAction::OpenEmulatorSetup)
+        ) {
+            return true;
+        }
         self.app.handle_pcsx2_action(&context, action);
+        false
     }
 
     pub(super) fn show_firmware(&mut self, ui: &mut egui::Ui) {

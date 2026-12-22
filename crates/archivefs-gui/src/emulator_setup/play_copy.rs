@@ -1,0 +1,480 @@
+//! The one copy of an emulator Play uses, for pages that act without a game
+//! (mods, texture packs, packages, memory cards, settings).
+//!
+//! Each answer is built from Play's own inputs: the same discovery roots
+//! Play's readiness builds (the root builders below are the ones
+//! `readiness_input` and the PCSX2 launch scan call) and the same launch
+//! binding Play offers a settings folder with. A page acts only on
+//! [`PlayCopy::Exact`]; every other answer is shown in plain words with a
+//! way to Emulator Setup, and nothing is written.
+//!
+//! The saved choice is a parameter ([`SavedChoice`]) so the rule can be
+//! tested without the player's real choices file; production passes
+//! [`SavedChoice::current`]. Blocking filesystem work: call from a worker.
+
+use std::path::{Path, PathBuf};
+
+use archivefs_core::emulator_install_choice::{self, Choice, ChosenCopyProblem};
+use archivefs_core::launch::installation::LaunchInstallation;
+use archivefs_core::patch_manager::{
+    CemuProfile, CemuProfileDiscoveryRoots, Pcsx2Profile, Pcsx2ProfileDiscoveryRoots,
+    PpssppProfile, PpssppProfileDiscoveryRoots, Rpcs3Profile, Rpcs3ProfileDiscoveryRoots,
+    discover_cemu_profiles, discover_pcsx2_profiles, discover_ppsspp_profiles,
+    discover_rpcs3_profiles, resolve_cemu_native_launch_binding,
+    resolve_pcsx2_native_launch_binding, resolve_ppsspp_native_launch_binding,
+    resolve_rpcs3_native_launch_binding,
+};
+
+use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
+
+/// Which copy of an emulator Play uses, or why that cannot be said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlayCopy<P> {
+    /// The settings folder (profile) Play starts. Pages act only here.
+    Exact(P),
+    /// More than one copy could be started and none is chosen.
+    ChooseOne { copies: usize },
+    /// The player chose a copy that cannot be used now.
+    ChosenUnusable { reason: String },
+    /// The saved choices file could not be read: never treated as "nothing
+    /// chosen", so no copy is guessed.
+    ChoicesUnreadable { kept_copy: PathBuf },
+    /// No copy Play could start was found.
+    NotFound,
+}
+
+impl<P> PlayCopy<P> {
+    #[cfg(test)]
+    pub(crate) fn exact(&self) -> Option<&P> {
+        match self {
+            Self::Exact(profile) => Some(profile),
+            _ => None,
+        }
+    }
+
+    /// The same answer about something derived from the profile.
+    #[cfg(test)]
+    pub(crate) fn map<Q>(self, f: impl FnOnce(P) -> Q) -> PlayCopy<Q> {
+        match self {
+            Self::Exact(profile) => PlayCopy::Exact(f(profile)),
+            Self::ChooseOne { copies } => PlayCopy::ChooseOne { copies },
+            Self::ChosenUnusable { reason } => PlayCopy::ChosenUnusable { reason },
+            Self::ChoicesUnreadable { kept_copy } => PlayCopy::ChoicesUnreadable { kept_copy },
+            Self::NotFound => PlayCopy::NotFound,
+        }
+    }
+
+    /// The answer without its profile, for a page's state.
+    pub(crate) fn without_profile(&self) -> PlayCopy<()> {
+        match self {
+            Self::Exact(_) => PlayCopy::Exact(()),
+            Self::ChooseOne { copies } => PlayCopy::ChooseOne { copies: *copies },
+            Self::ChosenUnusable { reason } => PlayCopy::ChosenUnusable {
+                reason: reason.clone(),
+            },
+            Self::ChoicesUnreadable { kept_copy } => PlayCopy::ChoicesUnreadable {
+                kept_copy: kept_copy.clone(),
+            },
+            Self::NotFound => PlayCopy::NotFound,
+        }
+    }
+
+    /// One heading for a page that cannot act; `None` for `Exact`.
+    pub(crate) fn title(&self, emulator: &str) -> Option<String> {
+        match self {
+            Self::Exact(_) => None,
+            Self::ChooseOne { .. } => Some(format!("Choose which {emulator} Play uses")),
+            Self::ChosenUnusable { .. } => Some(format!("The {emulator} you chose can't be used")),
+            Self::ChoicesUnreadable { .. } => {
+                Some("Your saved emulator choices could not be read".into())
+            }
+            Self::NotFound => Some(format!("{emulator} not found")),
+        }
+    }
+
+    /// The plain sentence for a page that cannot act; `None` for `Exact`.
+    pub(crate) fn sentence(&self, emulator: &str) -> Option<String> {
+        match self {
+            Self::Exact(_) => None,
+            Self::ChooseOne { .. } => Some(format!(
+                "More than one {emulator} is set up. Choose the one Play uses in Emulator Setup."
+            )),
+            Self::ChosenUnusable { reason } => Some(format!(
+                "The {emulator} you chose can't be used: {reason}. Open Emulator Setup to choose again."
+            )),
+            Self::ChoicesUnreadable { kept_copy } => Some(format!(
+                "EmuWiz could not read your saved emulator choices (a copy is kept at {}), so it will not guess which {emulator} to use. Open Emulator Setup.",
+                kept_copy.display()
+            )),
+            Self::NotFound => Some(format!(
+                "No {emulator} that Play can start was found. Set one up in Emulator Setup."
+            )),
+        }
+    }
+}
+
+/// Shows a non-`Exact` answer as a card with an "Open Emulator Setup"
+/// button. Returns whether that button was pressed.
+pub(crate) fn show_unanswered<P>(
+    ui: &mut eframe::egui::Ui,
+    emulator: &str,
+    answer: &PlayCopy<P>,
+) -> bool {
+    let (Some(title), Some(sentence)) = (answer.title(emulator), answer.sentence(emulator)) else {
+        return false;
+    };
+    crate::ui::components::empty_state(ui, &title, &sentence, Some(OPEN_SETUP))
+}
+
+pub(crate) const OPEN_SETUP: &str = "Open Emulator Setup";
+
+/// How long a page reuses an answer before a worker asks again, so the
+/// filesystem is not probed on every frame.
+pub(crate) const LOOKUP_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A page's answer, found on a worker and never on the window thread.
+pub(crate) struct PlayCopyLookup<P> {
+    answer: Option<(std::time::Instant, PlayCopy<P>)>,
+    running: Option<std::sync::mpsc::Receiver<PlayCopy<P>>>,
+}
+
+impl<P> Default for PlayCopyLookup<P> {
+    fn default() -> Self {
+        Self {
+            answer: None,
+            running: None,
+        }
+    }
+}
+
+impl<P: Clone + Send + 'static> PlayCopyLookup<P> {
+    /// The latest answer; `None` until the first one arrives. When none is
+    /// fresh (older than [`LOOKUP_TTL`]) and no worker runs, `find` is
+    /// started on a worker.
+    pub(crate) fn answer(
+        &mut self,
+        now: std::time::Instant,
+        find: impl FnOnce() -> PlayCopy<P> + Send + 'static,
+    ) -> Option<PlayCopy<P>> {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(receiver) = &self.running {
+            match receiver.try_recv() {
+                Ok(answer) => {
+                    self.answer = Some((now, answer));
+                    self.running = None;
+                }
+                Err(TryRecvError::Disconnected) => self.running = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let fresh = self
+            .answer
+            .as_ref()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < LOOKUP_TTL);
+        if !fresh && self.running.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            crate::gui_v2::backend::spawn_worker(move || {
+                let _ = sender.send(find());
+            });
+            self.running = Some(receiver);
+        }
+        self.answer.as_ref().map(|(_, answer)| answer.clone())
+    }
+
+    /// Whether a worker is still looking (the page repaints until it ends).
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+}
+
+/// What the player saved for one emulator.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SavedChoice {
+    /// Where the unreadable choices file was kept, when it could not be read.
+    pub(crate) unreadable: Option<PathBuf>,
+    pub(crate) chosen: Option<Choice>,
+    /// Why the chosen copy cannot be used, when it cannot.
+    pub(crate) problem: Option<ChosenCopyProblem>,
+}
+
+impl SavedChoice {
+    /// What is saved now. Production only: this reads the player's choices
+    /// file, so tests build a `SavedChoice` themselves.
+    pub(crate) fn current(emulator_id: &str) -> Self {
+        // `get` loads the file first, so an unreadable file is known after it.
+        let chosen = emulator_install_choice::get(emulator_id);
+        let unreadable = emulator_install_choice::unreadable_choices_file();
+        let problem = chosen
+            .as_ref()
+            .and_then(|_| emulator_install_choice::chosen_copy_problem(emulator_id));
+        Self {
+            unreadable,
+            chosen,
+            problem,
+        }
+    }
+}
+
+/// One settings folder with the program Play's binding starts for it.
+pub(crate) struct Candidate<P> {
+    pub(crate) profile: P,
+    pub(crate) program: PathBuf,
+    pub(crate) launch: LaunchInstallation,
+}
+
+/// Whether the program a binding starts is the chosen installation.
+fn is_chosen(choice: &Choice, program: &Path, launch: &LaunchInstallation) -> bool {
+    match (choice, launch) {
+        (Choice::Flatpak { app_id }, LaunchInstallation::Flatpak { app_id: found }) => {
+            app_id == found
+        }
+        (Choice::Path { .. }, LaunchInstallation::Flatpak { .. }) => false,
+        (Choice::Path { path }, _) => emulator_install_choice::same_program(path, program),
+        _ => false,
+    }
+}
+
+fn chosen_reason(problem: Option<&ChosenCopyProblem>) -> String {
+    match problem {
+        Some(ChosenCopyProblem::Gone) => "it can't be found".into(),
+        Some(ChosenCopyProblem::PlaceUnavailable { folder }) => {
+            format!("it is in {}, which isn't available", folder.display())
+        }
+        Some(ChosenCopyProblem::NotReady) => {
+            "it isn't ready to play yet (a copy that has never been opened has no settings folder)"
+                .into()
+        }
+        None => "Play can't start it".into(),
+    }
+}
+
+/// The rule every page follows, from the settings folders Play's binding
+/// accepts. With a saved choice only the chosen copy counts (the finders
+/// already keep only it; this repeats the rule so no other copy can slip
+/// in). An unreadable choices file is never read as "nothing chosen".
+///
+/// No copy binds and nothing is chosen: `NotFound`, not `ChosenUnusable`.
+/// Nothing was chosen, so "the copy you chose" would be untrue; and Play
+/// itself offers no copy then, so "set one up" is the honest next step.
+pub(crate) fn decide<P>(bound: Vec<Candidate<P>>, saved: &SavedChoice) -> PlayCopy<P> {
+    if let Some(kept_copy) = &saved.unreadable {
+        return PlayCopy::ChoicesUnreadable {
+            kept_copy: kept_copy.clone(),
+        };
+    }
+    let mut bound: Vec<P> = bound
+        .into_iter()
+        .filter(|candidate| {
+            saved
+                .chosen
+                .as_ref()
+                .is_none_or(|choice| is_chosen(choice, &candidate.program, &candidate.launch))
+        })
+        .map(|candidate| candidate.profile)
+        .collect();
+    match bound.len() {
+        1 => PlayCopy::Exact(bound.remove(0)),
+        0 if saved.chosen.is_some() => PlayCopy::ChosenUnusable {
+            reason: chosen_reason(saved.problem.as_ref()),
+        },
+        0 => PlayCopy::NotFound,
+        copies => PlayCopy::ChooseOne { copies },
+    }
+}
+
+/// The sentence a writer shows when the copy changed before its write.
+pub(crate) fn changed_sentence(emulator: &str) -> String {
+    format!(
+        "The {emulator} Play uses changed since this page was opened. Nothing was changed. Look again."
+    )
+}
+
+/// Right before a write: `Ok` only when Play still uses the settings folder
+/// the preview or plan was made for.
+pub(crate) fn still_the_copy<P>(
+    emulator: &str,
+    planned_folder: &Path,
+    now: &PlayCopy<P>,
+    folder_of: impl Fn(&P) -> &Path,
+) -> Result<(), String> {
+    match now {
+        PlayCopy::Exact(profile) if folder_of(profile) == planned_folder => Ok(()),
+        _ => Err(changed_sentence(emulator)),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Play's discovery roots (shared with readiness_input and the PCSX2 scan)
+// ---------------------------------------------------------------------
+
+/// EmuWiz-managed AppImages for `emulator` (catalogue display name), as
+/// Play feeds them to discovery. Bounded and read-only.
+pub(crate) fn managed_appimages(emulator: &str) -> Vec<PathBuf> {
+    super::managed_appimage_explicit_executables(
+        &archivefs_core::diagnostics::profiles::discover_managed_appimage_installations(),
+        emulator,
+    )
+}
+
+/// PCSX2's roots as Play's launch scan builds them.
+pub(crate) fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscoveryRoots, String> {
+    let mut roots =
+        Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())?;
+    roots.explicit_executables.extend(managed.iter().cloned());
+    Ok(roots)
+}
+
+/// PPSSPP's roots as Play's readiness builds them: Setup's overrides plus
+/// managed AppImages.
+pub(crate) fn ppsspp_play_roots(
+    overrides: &EmulatorPathOverrides,
+    managed: &[PathBuf],
+) -> Option<PpssppProfileDiscoveryRoots> {
+    super::profile_resolution::ppsspp::PpssppResolutionInputs::from_environment(overrides)
+        .ok()
+        .map(|inputs| {
+            let mut roots = inputs.roots;
+            roots.explicit_executables.extend(managed.iter().cloned());
+            roots
+        })
+}
+
+/// RPCS3's roots as Play's launch context builds them: managed AppImages
+/// and the executable chosen in Emulator Setup.
+pub(crate) fn rpcs3_play_roots(
+    overrides: &EmulatorPathOverrides,
+    managed: &[PathBuf],
+) -> Option<Rpcs3ProfileDiscoveryRoots> {
+    let mut roots = Rpcs3ProfileDiscoveryRoots::from_environment().ok()?;
+    roots.explicit_executables.extend(managed.iter().cloned());
+    roots.selected_executable = overrides
+        .executable(OverridableEmulator::Rpcs3)
+        .map(Path::to_path_buf);
+    Some(roots)
+}
+
+// ---------------------------------------------------------------------
+// Per emulator
+// ---------------------------------------------------------------------
+
+pub(crate) fn pcsx2_play_copy(
+    roots: &Pcsx2ProfileDiscoveryRoots,
+    saved: &SavedChoice,
+) -> PlayCopy<Pcsx2Profile> {
+    let profiles = discover_pcsx2_profiles(roots)
+        .map(|discovery| discovery.profiles)
+        .unwrap_or_default();
+    let bound = profiles
+        .into_iter()
+        .filter_map(|profile| {
+            let binding = resolve_pcsx2_native_launch_binding(&profile, roots).ok()?;
+            Some(Candidate {
+                program: binding.executable,
+                launch: binding.installation,
+                profile,
+            })
+        })
+        .collect();
+    decide(bound, saved)
+}
+
+pub(crate) fn ppsspp_play_copy(
+    roots: &PpssppProfileDiscoveryRoots,
+    saved: &SavedChoice,
+) -> PlayCopy<PpssppProfile> {
+    let bound = discover_ppsspp_profiles(roots)
+        .profiles
+        .into_iter()
+        .filter_map(|profile| {
+            let binding = resolve_ppsspp_native_launch_binding(&profile).ok()?;
+            Some(Candidate {
+                program: binding.executable,
+                launch: binding.installation,
+                profile,
+            })
+        })
+        .collect();
+    decide(bound, saved)
+}
+
+pub(crate) fn rpcs3_play_copy(
+    roots: &Rpcs3ProfileDiscoveryRoots,
+    saved: &SavedChoice,
+) -> PlayCopy<Rpcs3Profile> {
+    let bound = discover_rpcs3_profiles(roots)
+        .profiles
+        .into_iter()
+        .filter_map(|profile| {
+            let binding = resolve_rpcs3_native_launch_binding(&profile).ok()?;
+            Some(Candidate {
+                program: binding.executable,
+                launch: binding.installation,
+                profile,
+            })
+        })
+        .collect();
+    decide(bound, saved)
+}
+
+/// Cemu: native programs only. Its finder keeps every program when the
+/// chosen one has gone (path-only choice), so [`decide`]'s own choice
+/// filter is what refuses a guess here: a saved choice no settings folder
+/// binds to is `ChosenUnusable`.
+pub(crate) fn cemu_play_copy(
+    roots: &CemuProfileDiscoveryRoots,
+    saved: &SavedChoice,
+) -> PlayCopy<CemuProfile> {
+    let bound = discover_cemu_profiles(roots)
+        .profiles
+        .into_iter()
+        .filter_map(|profile| {
+            let binding = resolve_cemu_native_launch_binding(&profile).ok()?;
+            Some(Candidate {
+                program: binding.executable,
+                launch: LaunchInstallation::Native,
+                profile,
+            })
+        })
+        .collect();
+    decide(bound, saved)
+}
+
+/// The PCSX2 Play uses now. Production only.
+pub(crate) fn pcsx2_play_copy_now() -> PlayCopy<Pcsx2Profile> {
+    let saved = SavedChoice::current("pcsx2");
+    match pcsx2_play_roots(&managed_appimages("PCSX2")) {
+        Ok(roots) => pcsx2_play_copy(&roots, &saved),
+        Err(_) => decide(Vec::new(), &saved),
+    }
+}
+
+/// The PPSSPP Play uses now, with Setup's `overrides`. Production only.
+pub(crate) fn ppsspp_play_copy_now(overrides: &EmulatorPathOverrides) -> PlayCopy<PpssppProfile> {
+    let saved = SavedChoice::current("ppsspp");
+    match ppsspp_play_roots(overrides, &managed_appimages("PPSSPP")) {
+        Some(roots) => ppsspp_play_copy(&roots, &saved),
+        None => decide(Vec::new(), &saved),
+    }
+}
+
+/// The RPCS3 Play uses now, with Setup's `overrides`. Production only.
+pub(crate) fn rpcs3_play_copy_now(overrides: &EmulatorPathOverrides) -> PlayCopy<Rpcs3Profile> {
+    let saved = SavedChoice::current("rpcs3");
+    match rpcs3_play_roots(overrides, &managed_appimages("RPCS3")) {
+        Some(roots) => rpcs3_play_copy(&roots, &saved),
+        None => decide(Vec::new(), &saved),
+    }
+}
+
+/// The Cemu Play uses now. Production only.
+pub(crate) fn cemu_play_copy_now() -> PlayCopy<CemuProfile> {
+    let saved = SavedChoice::current("cemu");
+    match CemuProfileDiscoveryRoots::from_environment() {
+        Ok(roots) => cemu_play_copy(&roots, &saved),
+        Err(_) => decide(Vec::new(), &saved),
+    }
+}
+
+#[cfg(test)]
+#[path = "play_copy/tests.rs"]
+mod tests;

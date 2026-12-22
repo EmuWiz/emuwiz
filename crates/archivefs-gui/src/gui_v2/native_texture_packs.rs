@@ -116,12 +116,12 @@ impl NativeWorkflows {
                 return None;
             }
         }
+        let _ = activity;
         match engine {
             Engine::Dolphin => self.show_dolphin_packs(ui),
             Engine::Pcsx2 => self.show_pcsx2_packs(ui),
-            Engine::Ppsspp => self.show_ppsspp_packs(ui),
+            Engine::Ppsspp => return self.show_ppsspp_packs(ui),
         }
-        let _ = activity;
         None
     }
 
@@ -272,44 +272,18 @@ impl NativeWorkflows {
         }
     }
 
-    fn show_ppsspp_packs(&mut self, ui: &mut egui::Ui) {
-        let Some(workflow) = self.app.cheat_workflow.as_ref() else {
-            return;
-        };
-        let profile =
-            self.app
-                .ppsspp_texture_mod
-                .eligible_profile(std::time::Instant::now(), || {
-                    let roots =
-                    archivefs_core::patch_manager::PpssppProfileDiscoveryRoots::from_environment()
-                        .ok()?;
-                    // The settings folder Play would start: the one a
-                    // program binds to (with a saved choice, only the
-                    // chosen copy binds). Several: no guess.
-                    let mut bound: Vec<_> =
-                        archivefs_core::patch_manager::discover_ppsspp_profiles(&roots)
-                            .profiles
-                            .into_iter()
-                            .filter(|profile| {
-                                archivefs_core::patch_manager::resolve_ppsspp_native_launch_binding(
-                                    profile,
-                                )
-                                .is_ok()
-                            })
-                            .collect();
-                    (bound.len() == 1).then(|| bound.remove(0))
-                });
-        let Some(profile) = profile else {
-            ui.label("EmuWiz can't tell which PPSSPP Play uses (none was found, or more than one is set up and none is chosen in Emulator Setup), so texture packs are unavailable. Nothing was created.");
-            return;
-        };
-        crate::ppsspp_texture_mod_page::show_ppsspp_texture_mod_panel(
+    /// The PPSSPP Play uses, found on a worker with Play's own inputs;
+    /// returns Emulator Setup when the player asks to choose there.
+    fn show_ppsspp_packs(&mut self, ui: &mut egui::Ui) -> Option<Route> {
+        let workflow = self.app.cheat_workflow.as_ref()?;
+        crate::ppsspp_texture_mod_page::show_for_play_copy(
             ui,
             &mut self.app.ppsspp_texture_mod,
             &workflow.archive_path,
-            &profile,
+            &self.app.emulator_readiness.emulator_setup_overrides,
             crate::ready_game_identity(workflow),
-        );
+        )
+        .then_some(Route::Section(Section::Emulators))
     }
 }
 
