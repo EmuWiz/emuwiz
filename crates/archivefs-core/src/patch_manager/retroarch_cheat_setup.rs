@@ -272,12 +272,7 @@ impl RetroArchCheatSetupDiscovery {
             .profiles
             .iter()
             .position(|profile| profile.profile_id == profile_id)?;
-        let folder = &self
-            .environment
-            .profiles
-            .get(index)?
-            .config_directory
-            .path;
+        let folder = &self.environment.profiles.get(index)?.config_directory.path;
         (!folder.lossy).then(|| PathBuf::from(&folder.display))
     }
 

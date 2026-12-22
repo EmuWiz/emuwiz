@@ -53,7 +53,8 @@ impl PlayPick {
             .profiles
             .iter()
             .find(|p| {
-                p.eligible && (p.installation_type, p.scope) == (profile.profile_kind, profile.scope)
+                p.eligible
+                    && (p.installation_type, p.scope) == (profile.profile_kind, profile.scope)
             })
             .map(|p| p.profile_id.clone())
     }
@@ -95,9 +96,11 @@ fn same_as_play(target: &Target, play: &PlayInstallation) -> Result<(), String> 
             ));
         }
         PlayInstallation::NotYetShared { .. } => {
-            return Err("EmuWiz cannot tell which RetroArch Play starts for this game. \
+            return Err(
+                "EmuWiz cannot tell which RetroArch Play starts for this game. \
                         Nothing was changed."
-                .into());
+                    .into(),
+            );
         }
     };
     let name = &facts.display_name;

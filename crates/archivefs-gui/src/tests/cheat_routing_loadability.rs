@@ -1044,6 +1044,34 @@ fn cheats_and_mods_adds_to_the_players_own_retroarch_cheats() {
     assert!(!cheats.join("mednafen_psx_hw").exists());
 }
 
+/// The catalogue route: the RetroArch chosen here is not the one Play uses.
+#[test]
+fn catalogue_cheats_are_refused_for_a_retroarch_play_does_not_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let cheats = dir.path().join("cheats");
+    std::fs::create_dir_all(&cheats).unwrap();
+    let mut app = app_with_core_and_cheats(&cheats);
+    app.cheat_emulator_selections.insert(
+        PathBuf::from("/roms/ff7.chd"),
+        CheatRouteTarget::retroarch(Some("mednafen_psx_hw")),
+    );
+    assert!(app.prepare_cheats_mods_workspace(PathBuf::from("/roms/ff7.chd")));
+    crate::tests::workflow_at_cheat_selection_stage(&mut app);
+    let workflow = app.cheat_workflow.as_mut().unwrap();
+    workflow.selected_profile_id = Some("native-user".into());
+    workflow.add_to_retroarch.test_place = Some(crate::cheats_mods::add_to_retroarch::Place {
+        data_dir: dir.path().join("data"),
+        own_name: |_| Ok("Beetle PSX HW".into()),
+        idle: |_| Ok(()),
+        plays: |_| Err("Play starts another copy".into()),
+    });
+    app.start_generated_cheat_preview(egui::Context::default());
+    let add = &mut app.cheat_workflow.as_mut().unwrap().add_to_retroarch;
+    add.settle();
+    assert_eq!(add.said(), Some(&Err("Play starts another copy".into())));
+    assert_eq!(std::fs::read_dir(&cheats).unwrap().count(), 0);
+}
+
 /// Opened before RetroArch was looked at, the page had no cores to offer and
 /// stayed that way after the scan had found them.
 #[test]

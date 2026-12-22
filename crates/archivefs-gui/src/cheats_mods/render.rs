@@ -9347,8 +9347,8 @@ pub(crate) fn show_cheat_workflow_step1(
                 );
             } else if eligible.len() > 1 && workflow.selected_profile_id.is_none() {
                 ui.label(format!(
-                    "{} eligible profiles were found, and Play has not settled on one for \
-                     this game — choose one explicitly.",
+                    "{} eligible profiles were found, and Play has not settled on one \
+                     for this game — choose one explicitly.",
                     eligible.len()
                 ));
             }
