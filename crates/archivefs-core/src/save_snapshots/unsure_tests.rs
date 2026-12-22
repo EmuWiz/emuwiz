@@ -357,3 +357,62 @@ fn older_emuwiz_versions_read_both_kinds_of_manifest() {
     let old: SaveSnapshotManifest = serde_json::from_str(&text).unwrap();
     assert!(!old.made_while_unsure);
 }
+
+#[test]
+fn a_snapshot_removed_by_hand_leaves_the_others_listed_and_whole() {
+    // The page sends players to the snapshot folder to remove checked
+    // copies themselves: the rest must not be affected by that.
+    let _drive = Drive::unwatchable(true);
+    let dir = tempdir().unwrap();
+    let save = dir.path().join("Game.srm");
+    fs::write(&save, b"battery").unwrap();
+    let root = dir.path().join("snapshots");
+    let safe = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Closed,
+    )
+    .unwrap();
+    let checked = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Unknown,
+    )
+    .unwrap();
+    let half = snapshot(
+        StateEmulator::RetroArch,
+        &save,
+        &root,
+        EmulatorQuiescence::Unknown,
+    )
+    .unwrap();
+
+    // One removed whole, one only partly (its files folder).
+    fs::remove_dir_all(&checked.storage_path).unwrap();
+    fs::remove_dir_all(half.storage_path.join("files")).unwrap();
+
+    let listed = list_snapshots(&root);
+    let ids: Vec<&str> = listed
+        .snapshots
+        .iter()
+        .map(|s| s.manifest.snapshot_id.as_str())
+        .collect();
+    assert!(ids.contains(&safe.manifest.snapshot_id.as_str()), "{ids:?}");
+    assert!(
+        !ids.contains(&checked.manifest.snapshot_id.as_str()),
+        "{ids:?}"
+    );
+    for listed in &listed.snapshots {
+        if listed.manifest.snapshot_id == safe.manifest.snapshot_id {
+            verify_snapshot(listed).unwrap();
+        }
+        if listed.manifest.snapshot_id == half.manifest.snapshot_id {
+            // Still listed from its manifest, but it can no longer be used.
+            assert!(verify_snapshot(listed).is_err());
+        }
+    }
+    // The save itself is untouched.
+    assert_eq!(fs::read(&save).unwrap(), b"battery");
+}

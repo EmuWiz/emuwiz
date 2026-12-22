@@ -551,6 +551,17 @@ pub fn create_snapshot_checked(
 /// the game was open, in the list and when it is restored.
 pub const MADE_WHILE_UNSURE: &str = "Made while EmuWiz couldn't tell whether the game was open. EmuWiz read the save twice and both readings matched, but that can't prove the game wasn't partway through saving.";
 
+/// The two kinds of snapshot, as a player tells them apart (owner
+/// 2026-12-22): a readable, unchanged copy versus a backup proven safe while
+/// the emulator was closed. A checked copy never replaces, clears out or
+/// outranks a safe backup.
+pub const CHECKED_COPY: &str = "Checked copy: the game may have been open";
+pub const SAFE_BACKUP: &str = "Safe backup: the emulator was closed";
+/// Said on the page where checked copies can be made.
+pub const CHECKED_COPIES_KEPT: &str = "EmuWiz never removes checked copies by itself. Each one takes as much space as the save, in EmuWiz's snapshot folder, until you remove it from that folder.";
+/// Said on the Create snapshot button where only a checked copy can be made.
+pub const CHECKED_COPY_HOVER: &str = "EmuWiz can't tell whether the game is open on this drive. It reads the save twice and keeps the snapshot only if both readings match, marked as a checked copy. Your save is only read.";
+
 /// A snapshot of a save on a drive where EmuWiz cannot tell whether the game
 /// is open (owner 2026-12-22: "Preserve safe, verified backups wherever
 /// possible"). Only the save is read, never changed. It is read in full

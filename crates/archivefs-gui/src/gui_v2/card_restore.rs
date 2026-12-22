@@ -194,6 +194,11 @@ pub(super) fn create_card_snapshot(
         SaveSnapshotError::EmulatorUseUnknown => {
             "EmuWiz could not confirm PCSX2 is closed, so nothing was copied.".to_string()
         }
+        SaveSnapshotError::SourceChanged(_)
+            if archivefs_core::save_storage_guard::on_unwatchable_storage(&location.path) =>
+        {
+            "The card changed while EmuWiz was reading it, so no snapshot was kept. The game may be saving; try again when it isn't.".to_string()
+        }
         SaveSnapshotError::SourceChanged(_) => {
             "The card changed while it was being copied. Nothing was kept; close PCSX2 and try again.".to_string()
         }
@@ -626,6 +631,9 @@ pub(super) enum Job {
     Create {
         root: PathBuf,
         location: SaveLocation,
+        /// On a drive EmuWiz cannot watch: runs off the shared queue, so a
+        /// stalled read never holds up other work.
+        off_queue: bool,
     },
     Inspect {
         snapshot: Box<SaveSnapshot>,
@@ -703,7 +711,7 @@ pub(super) fn run(job: Job) -> Outcome {
                 .collect(),
             generation,
         },
-        Job::Create { root, location } => Outcome::Created {
+        Job::Create { root, location, .. } => Outcome::Created {
             result: create_card_snapshot(&root, &location, &observer),
             card: location.path,
         },
@@ -1019,10 +1027,34 @@ pub(super) fn show(
         });
     }
     let mut inspect = None;
+    // Both kinds are named only when this card has a checked copy.
+    let kinds = history
+        .snapshots
+        .iter()
+        .any(|entry| entry.snapshot.manifest.made_while_unsure);
     for entry in &history.snapshots {
         ui.push_id(&entry.snapshot.storage_path, |ui| {
+            if entry.snapshot.manifest.made_while_unsure {
+                ui.label(
+                    egui::RichText::new(archivefs_core::save_snapshots::MADE_WHILE_UNSURE)
+                        .color(theme::warning(ui)),
+                );
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format_unix_seconds(entry.snapshot.manifest.snapshot_unix_seconds));
+                if entry.snapshot.manifest.made_while_unsure {
+                    status_badge(
+                        ui,
+                        archivefs_core::save_snapshots::CHECKED_COPY,
+                        StatusTone::Warning,
+                    );
+                } else if kinds {
+                    status_badge(
+                        ui,
+                        archivefs_core::save_snapshots::SAFE_BACKUP,
+                        StatusTone::Success,
+                    );
+                }
                 match &entry.integrity {
                     Ok(()) => {
                         status_badge(ui, "Verified", StatusTone::Success);
@@ -1051,17 +1083,29 @@ pub(super) fn show(
             });
         });
     }
-    let create_allowed = idle && history.emulator_use == Some(EmulatorUseStatus::NotDetected);
+    // On a drive EmuWiz cannot watch, a checked copy can still be kept
+    // (owner 2026-12-22): read twice, marked, never a way to restore there.
+    let create_allowed = idle
+        && (history.emulator_use == Some(EmulatorUseStatus::NotDetected)
+            || history.unwatchable.is_some());
     let create = ui
         .add_enabled(create_allowed, egui::Button::new("Create card snapshot"))
-        .on_hover_text("Copies the whole card into EmuWiz's local snapshot folder and verifies it. Your card is only read.")
-        .on_disabled_hover_text(if blocked {
-            archivefs_core::save_storage_guard::CANNOT_BACK_UP_HERE
+        .on_hover_text(if blocked {
+            archivefs_core::save_snapshots::CHECKED_COPY_HOVER
         } else {
-            closure_message(StateEmulator::Pcsx2, history.emulator_use)
+            "Copies the whole card into EmuWiz's local snapshot folder and verifies it. Your card is only read."
         })
+        .on_disabled_hover_text(closure_message(StateEmulator::Pcsx2, history.emulator_use))
         .clicked();
     if let Some(reason) = &history.unwatchable {
+        super::save_snapshots::kept_copies_note(
+            ui,
+            app.saves_states
+                .card_restore
+                .paths
+                .as_ref()
+                .map(|paths| paths.snapshot_root.as_path()),
+        );
         super::save_snapshots::unwatchable_notice(ui, app, reason, &location.path);
     } else if !create_allowed && !busy {
         tip(
@@ -1081,6 +1125,7 @@ pub(super) fn show(
             Job::Create {
                 root: paths.snapshot_root,
                 location,
+                off_queue: blocked,
             },
         );
     } else if let Some(snapshot) = inspect.filter(|_| !blocked) {
@@ -1109,6 +1154,12 @@ fn show_flow(ui: &mut egui::Ui, app: &mut super::App, location: &SaveLocation) {
             ..
         } => {
             ui.heading("Choose one save folder to restore");
+            if snapshot.manifest.made_while_unsure {
+                ui.label(
+                    egui::RichText::new(archivefs_core::save_snapshots::MADE_WHILE_UNSURE)
+                        .color(theme::warning(ui)),
+                );
+            }
             ui.label(format!(
                 "From the card snapshot made {}. Only the folder you choose is changed on your card; every other save on the card stays as it is. The whole card is never replaced.",
                 format_unix_seconds(snapshot.manifest.snapshot_unix_seconds)

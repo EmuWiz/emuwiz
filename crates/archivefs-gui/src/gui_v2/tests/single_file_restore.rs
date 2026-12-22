@@ -954,6 +954,43 @@ fn a_save_on_a_drive_emuwiz_cannot_watch_explains_before_any_preview_and_offers_
 }
 
 #[test]
+fn on_a_drive_emuwiz_cannot_watch_a_checked_copy_can_still_be_made_and_is_named_apart() {
+    // Owner 2026-12-22: keep safe backups wherever the save can be read, and
+    // tell a readable, unchanged copy apart from a backup made while the
+    // emulator was closed.
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    let records = &mut app.saves_states.snapshots.report.as_mut().unwrap().records;
+    let record = records.get_mut(&world.save).unwrap();
+    record.unwatchable = Some(archivefs_core::save_storage_guard::UnwatchableSave {
+        filesystem: "NFS".into(),
+        cannot_copy: None,
+    });
+    record.emulator_use = Some(archivefs_core::save_snapshots::EmulatorUseStatus::Unknown);
+    let mut checked = record.entries[0].clone();
+    checked.snapshot.manifest.made_while_unsure = true;
+    checked.snapshot.storage_path = checked.snapshot.storage_path.with_extension("checked");
+    record.entries.insert(0, checked);
+
+    let strings = shown(&context, &mut app);
+    for expected in [
+        archivefs_core::save_snapshots::CHECKED_COPY,
+        archivefs_core::save_snapshots::SAFE_BACKUP,
+        "EmuWiz read the save twice and both readings matched",
+        "EmuWiz never removes checked copies by itself.",
+        "Snapshot folder:",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    // Create snapshot is offered and starts a job.
+    click(&context, &mut app, "Create snapshot");
+    assert!(app.saves_states.snapshots.create_job.is_some());
+}
+
+#[test]
 fn a_finished_local_copy_is_shown_with_where_it_is_and_that_the_game_uses_the_original() {
     let context = egui::Context::default();
     let world = World::new();

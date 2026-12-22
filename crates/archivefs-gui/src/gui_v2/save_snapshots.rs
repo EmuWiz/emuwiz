@@ -408,6 +408,11 @@ pub(super) fn create(
         }
         SaveSnapshotError::CardInUse => "This save is in use. Another application may have it open. Close applications accessing it and try again. Nothing was copied.".to_string(),
         SaveSnapshotError::EmulatorUseUnknown => "EmuWiz could not confirm the emulator is closed, so nothing was copied.".to_string(),
+        SaveSnapshotError::SourceChanged(_)
+            if archivefs_core::save_storage_guard::on_unwatchable_storage(&target.location.path) =>
+        {
+            "The save changed while EmuWiz was reading it, so no snapshot was kept. The game may be saving; try again when it isn't.".to_string()
+        }
         SaveSnapshotError::SourceChanged(_) => "The save changed while it was being copied. Nothing was kept; close the emulator and try again.".to_string(),
         SaveSnapshotError::InsufficientSpace { .. } => "There is not enough free space for this snapshot. Nothing was copied.".to_string(),
         other => format!("The snapshot was not created. Your save was not changed. ({other})"),
@@ -717,6 +722,11 @@ pub(super) fn show(
     let blocked = unwatchable.as_ref().map(|reason| reason.sentence());
     let restore_busy = busy || app.saves_states.single_file.job.is_some();
     let copies = record_snapshots.working_copies.clone();
+    // Both kinds are named only when this save has a checked copy.
+    let kinds = record_snapshots
+        .entries
+        .iter()
+        .any(|entry| entry.snapshot.manifest.made_while_unsure);
     let mut preview = None;
     let mut preview_into_copy = None;
     for entry in &record_snapshots.entries {
@@ -724,7 +734,7 @@ pub(super) fn show(
         let into_copy = (restorable && !copies.is_empty()).then_some(!restore_busy);
         let (original, copy) = ui
             .push_id(&entry.snapshot.storage_path, |ui| {
-                history_row(ui, entry, restore, blocked, into_copy)
+                history_row(ui, entry, restore, blocked, into_copy, kinds)
             })
             .inner;
         if original {
@@ -737,16 +747,20 @@ pub(super) fn show(
     let undoable = record_snapshots.undoable.clone();
     let played_since = record_snapshots.played_since.clone();
     let emulator_use = record_snapshots.emulator_use;
-    let create_allowed = !busy && emulator_use == Some(EmulatorUseStatus::NotDetected);
+    // On a drive EmuWiz cannot watch, a checked copy can still be kept
+    // (owner 2026-12-22): read twice, marked, never a way to restore there.
+    let create_allowed =
+        !busy && (emulator_use == Some(EmulatorUseStatus::NotDetected) || unwatchable.is_some());
     let mut start = false;
     ui.horizontal_wrapped(|ui| {
         start = ui
             .add_enabled(create_allowed, egui::Button::new("Create snapshot"))
-            .on_hover_text("Copies this save into EmuWiz's local snapshot folder and verifies it. Your save is only read.")
-            .on_disabled_hover_text(match &unwatchable {
-                Some(_) => archivefs_core::save_storage_guard::CANNOT_BACK_UP_HERE,
-                None => closure_message(target.emulator, emulator_use),
+            .on_hover_text(if unwatchable.is_some() {
+                archivefs_core::save_snapshots::CHECKED_COPY_HOVER
+            } else {
+                "Copies this save into EmuWiz's local snapshot folder and verifies it. Your save is only read."
             })
+            .on_disabled_hover_text(closure_message(target.emulator, emulator_use))
             .clicked();
         if !restorable {
             ui.add_enabled(false, egui::Button::new("Restore"))
@@ -821,6 +835,7 @@ pub(super) fn show(
         }
     }
     if let Some(reason) = &unwatchable {
+        kept_copies_note(ui, app.saves_states.snapshots.root.as_deref());
         unwatchable_notice(ui, app, reason, &target.location.path);
     } else if !create_allowed && !busy {
         tip(
@@ -831,7 +846,7 @@ pub(super) fn show(
         );
     }
     if start && let Some(root) = app.saves_states.snapshots.root.clone() {
-        app.start_snapshot_create(root, target.clone());
+        app.start_snapshot_create(root, target.clone(), unwatchable.is_some());
     }
 }
 
@@ -879,6 +894,20 @@ pub(super) fn closure_message(
 /// reviewed restore; the return value is whether Restore was clicked.
 /// Why this save cannot be changed where it is, what to do instead, and the
 /// copy to this computer.
+/// That checked copies stay until removed by hand, and where they are.
+pub(super) fn kept_copies_note(ui: &mut egui::Ui, folder: Option<&std::path::Path>) {
+    ui.weak(archivefs_core::save_snapshots::CHECKED_COPIES_KEPT);
+    if let Some(folder) = folder {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Snapshot folder:");
+            ui.add(
+                egui::Label::new(egui::RichText::new(folder.display().to_string()).monospace())
+                    .selectable(true),
+            );
+        });
+    }
+}
+
 pub(super) fn unwatchable_notice(
     ui: &mut egui::Ui,
     app: &mut super::App,
@@ -1035,6 +1064,7 @@ fn history_row(
     restore: Option<bool>,
     blocked: Option<&str>,
     into_copy: Option<bool>,
+    kinds: bool,
 ) -> (bool, bool) {
     let mut clicked = false;
     let mut clicked_copy = false;
@@ -1051,7 +1081,26 @@ fn history_row(
             if is_pre_cheat(&entry.snapshot) {
                 status_badge(ui, PRE_CHEAT_BADGE, StatusTone::Info);
             }
+            if manifest.made_while_unsure {
+                status_badge(
+                    ui,
+                    archivefs_core::save_snapshots::CHECKED_COPY,
+                    StatusTone::Warning,
+                );
+            } else if kinds {
+                status_badge(
+                    ui,
+                    archivefs_core::save_snapshots::SAFE_BACKUP,
+                    StatusTone::Success,
+                );
+            }
         });
+        if manifest.made_while_unsure {
+            ui.label(
+                egui::RichText::new(archivefs_core::save_snapshots::MADE_WHILE_UNSURE)
+                    .color(theme::warning(ui)),
+            );
+        }
         ui.label(freshness_label(entry.freshness));
         if manifest.artifact_type == SaveArtifactType::SaveState {
             ui.label(egui::RichText::new(STATE_NOTE).color(theme::warning(ui)));
