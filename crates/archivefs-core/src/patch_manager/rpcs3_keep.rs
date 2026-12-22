@@ -70,7 +70,7 @@ pub fn keep_class(address: u32, width: u8) -> KeepClass {
 pub fn keep_notice(class: KeepClass) -> &'static str {
     match class {
         KeepClass::AfterRestart => {
-            "This cheat can be kept: it is applied again each time the game starts."
+            "This value is in the game's program data, so EmuWiz can try to keep it for the next start. It counts as kept only once EmuWiz has seen it work after a restart."
         }
         KeepClass::SessionOnly => {
             "This one can only be used while the game is running. The game keeps this value in memory it sets up as it plays, so it cannot be kept for the next start."

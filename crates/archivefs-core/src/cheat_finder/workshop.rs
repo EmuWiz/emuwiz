@@ -2264,6 +2264,28 @@ values again, close this session and start a new one. {kept}"
                 &format!("{address:#06x}: the game never tried to change the frozen value"),
             );
         }
+        // PlayStation 3: the game's heap is set up as it plays, and its
+        // addresses are different each time the game starts. A value found
+        // there works for this session only; it is never saved, so no
+        // address that was not checked in a running session is used again.
+        if self.profile_id == super::profiles::RPCS3_PROFILE_ID {
+            use crate::patch_manager::rpcs3_keep::{KeepClass, keep_class, keep_notice};
+            let width = match &value {
+                Value::U8(_) => 1u8,
+                Value::U16 { .. } => 2,
+                Value::U32 { .. } => 4,
+            };
+            if keep_class(address, width) == KeepClass::SessionOnly {
+                return refused(
+                    "save",
+                    &format!(
+                        "{address:#010x} is not saved. {} It stays available here, in this \
+                         session, with set and freeze.",
+                        keep_notice(KeepClass::SessionOnly)
+                    ),
+                );
+            }
+        }
         let core_sha256 = session.running_identity().unwrap_or_default();
         let (store, key) = match self.store() {
             Ok(s) => s,
@@ -2669,6 +2691,21 @@ values again, close this session and start a new one. {kept}"
     fn playable(&self, c: &SavedCheat) -> Result<(), String> {
         if c.profile != self.profile_id {
             return Err("that cheat was saved for another machine".into());
+        }
+        if self.profile_id == super::profiles::RPCS3_PROFILE_ID {
+            use crate::patch_manager::rpcs3_keep::{KeepClass, keep_class};
+            let width = match c.ty.as_str() {
+                "u8" => 1u8,
+                "u16le" | "u16be" => 2,
+                _ => 4,
+            };
+            if keep_class(c.address, width) == KeepClass::SessionOnly {
+                return Err(
+                    "that place is in the game's heap, whose addresses change each \
+                            time the game starts, so it is not used again"
+                        .into(),
+                );
+            }
         }
         if c.stage != Stage::BehaviourVerified {
             return Err(if c.stage == Stage::Imported {
