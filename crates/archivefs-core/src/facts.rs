@@ -367,10 +367,19 @@ const FILLER: [&str; 24] = [
 ];
 
 fn keywords(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
+    let mut out: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
         .filter(|w| w.len() > 2 && !FILLER.contains(&w.as_str()))
-        .collect()
+        // "catalogue" and "catalogues" are the same word to a person.
+        .map(|w| match w.strip_suffix('s') {
+            Some(base) if base.len() > 3 && !base.ends_with('s') => base.to_string(),
+            _ => w,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The VERIFIED facts that best fit a question, as plain `text (source)`
@@ -390,7 +399,16 @@ pub fn grounding(ctx: &PageContext<'_>, question: &str, max: usize) -> Vec<Strin
         .filter_map(|r| {
             let have = keywords(&format!("{} {}", r.topic, r.text));
             let hits = wanted.iter().filter(|w| have.contains(w)).count();
-            (hits > 0).then_some((hits, r))
+            // One shared word is not a match: two are needed, or no fact is
+            // given at all.
+            // A fact about exactly this game is already narrow, so one shared
+            // word is enough for it; every other fact needs two.
+            let needed = if r.kind.as_deref() == Some("game-specific") {
+                1
+            } else {
+                MIN_SHARED_WORDS
+            };
+            (hits >= needed).then_some((hits, r))
         })
         .collect();
     // Most matching words first; the id keeps equal scores in a fixed order.
@@ -398,9 +416,15 @@ pub fn grounding(ctx: &PageContext<'_>, question: &str, max: usize) -> Vec<Strin
     scored
         .into_iter()
         .take(max)
-        .map(|(_, r)| format!("{} ({})", r.text, r.source))
+        .map(|(_, r)| format!("{} ({GROUNDED_SOURCE})", r.text))
         .collect()
 }
+
+/// How many question words a fact must share before it is offered to the model.
+const MIN_SHARED_WORDS: usize = 2;
+/// The only source the model and the person see for a grounded fact: internal
+/// file and folder names never leave the program.
+const GROUNDED_SOURCE: &str = "Mr Wizzy's checked notes";
 
 pub fn about_collection(summary: &CollectionSummary) -> Vec<Fact> {
     let src = "your library, as EmuWiz currently sees it";
@@ -733,15 +757,49 @@ mod tests {
         let verified: Vec<String> = rows()
             .iter()
             .filter(|r| r.status == "verified")
-            .map(|r| format!("{} ({})", r.text, r.source))
+            .map(|r| format!("{} ({GROUNDED_SOURCE})", r.text))
             .collect();
         assert!(lines.iter().all(|l| verified.contains(l)));
+        // No internal file or folder name is ever shown as a source.
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("bigbrain") && !l.contains("docs/") && !l.contains(".md"))
+        );
+        // A single shared word is not enough.
+        assert!(grounding(&none, "cheats", 4).is_empty());
         // A question that matches nothing returns nothing, not a guess.
         assert!(grounding(&none, "zxqv plorf", 4).is_empty());
         assert!(grounding(&none, "", 4).is_empty());
         assert!(grounding(&none, "cheats safe", 0).is_empty());
         // Same question, same order.
         assert_eq!(lines, grounding(&none, "Are cheats safe to use?", 4));
+    }
+
+    #[test]
+    fn an_ordinary_question_still_finds_its_fact_with_two_words_needed() {
+        let none = ctx(None);
+        let has = |question: &str, id_text: &str| {
+            let lines = grounding(&none, question, 4);
+            let row = rows().iter().find(|r| r.id == id_text).unwrap();
+            lines.iter().any(|l| l.starts_with(&row.text))
+        };
+        // Plural or singular, the same fact.
+        assert!(has(
+            "How do I update all catalogues?",
+            "catalogues.update-all"
+        ));
+        assert!(has(
+            "Does recognising a system mean I have its catalogue?",
+            "catalogues.recognised-is-not-supported"
+        ));
+        assert!(has(
+            "How do I undo an installed cheat?",
+            "cheats.undo-install"
+        ));
+        // One meaningful word is not enough: no fact, so the model says it
+        // does not know instead of being handed something loosely related.
+        assert!(grounding(&none, "Where are my saves?", 4).is_empty());
     }
 
     #[test]

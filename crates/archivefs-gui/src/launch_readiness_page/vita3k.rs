@@ -390,7 +390,6 @@ mod tests {
 
     use archivefs_core::launch::{FirmwareReadiness, StandaloneProfileInput, build_launch_plan};
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
 
     fn sfo(entries: &[(&str, &str)]) -> Vec<u8> {
         let key_start = 20 + entries.len() * 16;
@@ -456,8 +455,10 @@ mod tests {
             std::fs::create_dir_all(cfg.join("ux0/license/app").join(id)).unwrap();
         }
         let executable = dir.path().join("Vita3K");
-        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::launch_readiness_page::script_for_tests::write_executable(
+            &executable,
+            "#!/bin/sh\nexit 0\n",
+        );
         let roots = Vita3kProfileDiscoveryRoots {
             home: dir.path().join("home"),
             xdg_data_home: dir.path().join("xdg"),

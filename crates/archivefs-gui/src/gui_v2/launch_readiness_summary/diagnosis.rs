@@ -404,6 +404,13 @@ const CHOSEN_COPY_GONE: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+const CHOSEN_COPY_NOT_READY: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "The emulator copy you chose isn't ready to play yet",
+    why: "EmuWiz will not start a different copy by itself, because it may keep other saves and settings. Your game file was found and is unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
 const CHOSEN_COPY_AWAY: Wording = Wording {
     cause: Cause::EmulatorSetupIncomplete,
     title: "The drive or folder with the emulator copy you chose isn't available",
@@ -439,6 +446,8 @@ fn own_refusal(blocker: &LaunchBlocker, adapter: Option<&str>) -> Option<(Wordin
         {
             if crate::emulator_setup::chosen_copy::is_place_unavailable(&blocker.detail) {
                 CHOSEN_COPY_AWAY
+            } else if crate::emulator_setup::chosen_copy::is_not_ready(&blocker.detail) {
+                CHOSEN_COPY_NOT_READY
             } else {
                 CHOSEN_COPY_GONE
             }

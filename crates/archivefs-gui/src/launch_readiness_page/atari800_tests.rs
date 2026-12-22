@@ -707,8 +707,10 @@ fn a_program_off_path_chosen_in_emulator_setup_makes_atari800_a_candidate() {
     let root = dir.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("elsewhere")).unwrap();
     let program = root.join("elsewhere/atari800");
-    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(
+        &program,
+        "#!/bin/sh\nexit 0\n",
+    );
     let paths = Atari800Paths {
         setup_file: root.join("config/atari800_setup.json"),
         seed_directory: root.join("data/atari800"),
