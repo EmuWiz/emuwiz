@@ -986,6 +986,125 @@ fn a_folder_for_pcsx2_to_choose_from_is_opened_read_only_only_when_not_visible()
 }
 
 #[test]
+fn links_in_the_folder_add_the_real_folders_they_lead_to_up_to_a_small_limit() {
+    // The owner's layout: the folder holds links to files in its parent.
+    let root = fixture_root("fallback-links");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let real = root.join("bios");
+    write_bios(&real, "a.bin", &a);
+    write_bios(&real, "b.bin", &b);
+    let folder = real.join("ps2");
+    fs::create_dir_all(&folder).unwrap();
+    symlink(real.join("a.bin"), folder.join("a.bin")).unwrap();
+    symlink(real.join("b.bin"), folder.join("b.bin")).unwrap();
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    assert!(selection.picks_itself, "{selection:?}");
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    assert!(
+        grants.contains(&lexical_normal(&selection.folder)),
+        "{grants:?}"
+    );
+    assert!(
+        grants.contains(&fs::canonicalize(&real).unwrap()),
+        "the folder the links lead to is opened too: {grants:?}"
+    );
+    // The start arguments the code makes from these grants (the owner's layout:
+    // game folder, the BIOS folder, the folder its links lead to).
+    let game = root.join("games/ps2/game.iso");
+    let mut visibility = crate::launch::installation::VisibilityPlan::new();
+    visibility.content(&game);
+    for grant in &grants {
+        visibility.read_only(grant, "the selected PCSX2 BIOS (read-only)");
+    }
+    let arguments = crate::launch::installation::LaunchInstallation::flatpak("net.pcsx2.PCSX2")
+        .unwrap()
+        .wrap_arguments(&visibility, vec![game.clone().into_os_string()])
+        .unwrap();
+    assert_eq!(
+        arguments,
+        vec![
+            std::ffi::OsString::from("run"),
+            format!("--filesystem={}:ro", game.parent().unwrap().display()).into(),
+            format!("--filesystem={}:ro", folder.display()).into(),
+            format!(
+                "--filesystem={}:ro",
+                fs::canonicalize(&real).unwrap().display()
+            )
+            .into(),
+            "net.pcsx2.PCSX2".into(),
+            game.into_os_string(),
+        ]
+    );
+    // Links into more folders than the limit: refused with the reason.
+    for i in 0..4 {
+        let other = root.join(format!("store{i}"));
+        write_bios(&other, "x.bin", &big_bios(10 + i));
+        symlink(other.join("x.bin"), folder.join(format!("l{i}.bin"))).unwrap();
+    }
+    let error = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap_err();
+    assert!(error.contains("more than"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_start_arguments_for_a_folder_pcsx2_chooses_from_are_exactly_these() {
+    // From the settings the code finds the grants, and from the grants the
+    // arguments of the start (the same VisibilityPlan the command builder uses).
+    let root = fixture_root("fallback-args");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let folder = root.join("bios/ps2");
+    write_bios(&folder, "a.bin", &a);
+    write_bios(&folder, "b.bin", &b);
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    let game = root.join("games/ps2/game.iso");
+    let mut visibility = crate::launch::installation::VisibilityPlan::new();
+    visibility.content(&game);
+    for grant in &grants {
+        visibility.read_only(grant, "the selected PCSX2 BIOS (read-only)");
+    }
+    let arguments = crate::launch::installation::LaunchInstallation::flatpak("net.pcsx2.PCSX2")
+        .unwrap()
+        .wrap_arguments(&visibility, vec![game.clone().into_os_string()])
+        .unwrap();
+    let canonical = fs::canonicalize(&folder).unwrap();
+    let mut expected: Vec<std::ffi::OsString> = vec![
+        "run".into(),
+        format!("--filesystem={}:ro", game.parent().unwrap().display()).into(),
+        format!(
+            "--filesystem={}:ro",
+            lexical_normal(&selection.folder).display()
+        )
+        .into(),
+    ];
+    if canonical != lexical_normal(&selection.folder) {
+        expected.push(format!("--filesystem={}:ro", canonical.display()).into());
+    }
+    expected.push("net.pcsx2.PCSX2".into());
+    expected.push(game.into_os_string());
+    assert_eq!(arguments, expected);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_folder_grant_is_never_a_drive_root_the_home_folder_or_a_parent_of_it() {
     use super::bios_folder_grant_is_safe;
     assert!(bios_folder_grant_is_safe(std::path::Path::new("/")).is_err());

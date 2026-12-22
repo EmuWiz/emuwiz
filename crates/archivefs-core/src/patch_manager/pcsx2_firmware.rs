@@ -831,7 +831,41 @@ pub fn pcsx2_profile_bios_selection(
 }
 
 /// The most folders one start may open read-only for PCSX2 to find its BIOS.
-const PCSX2_BIOS_FOLDER_GRANT_LIMIT: usize = 2;
+const PCSX2_BIOS_FOLDER_GRANT_LIMIT: usize = 3;
+
+/// The real folders that the BIOS-sized links in `folder` lead to (a link to a
+/// file in the same folder adds nothing). Bounded; links to anything that is
+/// not a regular BIOS-sized file are ignored, as PCSX2 would ignore them.
+fn bios_link_target_folders(folder: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return found;
+    };
+    for entry in entries.flatten().take(MAX_FALLBACK_ENTRIES) {
+        let path = entry.path();
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || !(PCSX2_MIN_BIOS_BYTES..=PCSX2_MAX_BIOS_BYTES).contains(&meta.len()) {
+            continue;
+        }
+        if let Ok(real) = fs::canonicalize(&path)
+            && let Some(parent) = real.parent()
+            && parent != folder
+            && !found.iter().any(|seen| seen == parent)
+        {
+            found.push(parent.to_path_buf());
+            // More than the limit can only end in a refusal; stop looking.
+            if found.len() > PCSX2_BIOS_FOLDER_GRANT_LIMIT {
+                break;
+            }
+        }
+    }
+    found
+}
 
 /// Whether a BIOS folder may be opened read-only for the sandbox: an absolute,
 /// plain path that is not a drive root (a mount point), not the home folder
@@ -964,6 +998,20 @@ pub fn pcsx2_bios_read_grants_with(
             let mut folders = vec![configured.clone()];
             if real_folder != configured {
                 folders.push(real_folder.clone());
+            }
+            // A BIOS in the folder that is a link leads to a file the sandbox
+            // cannot follow unless it sees the folder the file is really in
+            // (real start: the owner's `ps2` folder holds links into `bios`).
+            let listed = real_folder.clone();
+            let Some(targets) = gate.ask(&lexical_normal(&real_folder), move || {
+                bios_link_target_folders(&listed)
+            }) else {
+                return Err(did_not_answer(&selection.folder));
+            };
+            for target in targets {
+                if !folders.contains(&target) {
+                    folders.push(target);
+                }
             }
             if folders.len() > PCSX2_BIOS_FOLDER_GRANT_LIMIT {
                 return Err(format!(
