@@ -6,7 +6,39 @@
 //! worked out on a worker, held, and drawn from. Words are plain; the only
 //! button the caller adds is the one that opens Emulator Setup.
 
+use crate::launch::LaunchTarget;
 use crate::launch::play_installation::{InstallKind, PlayInstallation};
+
+/// What the candidate Play picks says for certain, before the shared answer
+/// names the exact copy: the emulator and, for RetroArch, the core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub emulator: String,
+    pub core: Option<String>,
+}
+
+/// The route named by the candidate's own target (never guessed).
+#[must_use]
+pub fn route_of(target: &LaunchTarget) -> Route {
+    match target {
+        LaunchTarget::Standalone { adapter_id, .. } => Route {
+            emulator: (*adapter_id).to_string(),
+            core: None,
+        },
+        LaunchTarget::RetroArchCore { core_stem, .. } => Route {
+            emulator: "RetroArch".into(),
+            core: Some(core_stem.trim_end_matches("_libretro").to_string()),
+        },
+    }
+}
+
+fn capitalised(name: &str) -> String {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
+}
 
 /// What is known about the answer for this game.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +50,11 @@ pub enum Held<'a> {
     PlayWillAsk,
     /// This kind of game starts some other way than the shared answer covers.
     NotCovered,
+    /// The worker has not answered for a few seconds.
+    Slow,
+    /// The shared answer does not name the exact copy for this emulator yet,
+    /// but the candidate Play picks names the emulator (and core).
+    Route(&'a Route),
     Answer(&'a PlayInstallation),
 }
 
@@ -46,6 +83,26 @@ pub fn emulator_text(held: &Held<'_>) -> EmulatorText {
             lines: vec!["It is worked out when this game's launch check finishes.".into()],
             offer_setup: false,
         },
+        Held::Slow => EmulatorText {
+            headline: "This is taking longer than usual, probably because a drive isn't answering."
+                .into(),
+            lines: vec!["The answer appears here when it arrives.".into()],
+            offer_setup: false,
+        },
+        Held::Route(route) => {
+            let name = match &route.core {
+                Some(core) => format!("{} with the {core} core", route.emulator),
+                None => capitalised(&route.emulator),
+            };
+            EmulatorText {
+                headline: format!("Play uses {name} for this game."),
+                lines: vec![format!(
+                    "I cannot tell yet which {} copy, if you have more than one.",
+                    capitalised(&route.emulator)
+                )],
+                offer_setup: true,
+            }
+        }
         Held::NotCovered => EmulatorText {
             headline: "I cannot tell yet which emulator Play will use for this game.".into(),
             lines: vec!["The game's launch check shows what it will start.".into()],
@@ -108,6 +165,44 @@ mod tests {
         let text = emulator_text(&Held::NotChecked);
         assert!(text.headline.contains("not checked yet"));
         assert!(!all_text(&text).contains("installed"));
+        assert!(!text.offer_setup);
+    }
+
+    #[test]
+    fn a_retroarch_route_names_the_core_and_not_a_copy() {
+        let route = route_of(&LaunchTarget::RetroArchCore {
+            profile: crate::emulator_environment::retroarch::ProfileRef {
+                profile_kind: crate::emulator_environment::retroarch::ProfileKind::Native,
+                scope: crate::emulator_environment::retroarch::ProfileScope::User,
+            },
+            core_stem: "mesen_libretro".into(),
+            platform_id: "nes",
+        });
+        assert_eq!(route.core.as_deref(), Some("mesen"));
+        let text = emulator_text(&Held::Route(&route));
+        assert_eq!(
+            text.headline,
+            "Play uses RetroArch with the mesen core for this game."
+        );
+        assert!(text.lines[0].contains("which RetroArch copy"));
+    }
+
+    #[test]
+    fn a_standalone_route_names_the_emulator_only() {
+        let route = Route {
+            emulator: "dolphin".into(),
+            core: None,
+        };
+        assert_eq!(
+            emulator_text(&Held::Route(&route)).headline,
+            "Play uses Dolphin for this game."
+        );
+    }
+
+    #[test]
+    fn a_slow_answer_says_so_instead_of_not_checked_forever() {
+        let text = emulator_text(&Held::Slow);
+        assert!(text.headline.contains("taking longer"));
         assert!(!text.offer_setup);
     }
 

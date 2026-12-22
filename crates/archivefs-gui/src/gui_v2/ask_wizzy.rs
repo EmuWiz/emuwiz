@@ -309,6 +309,10 @@ struct AiBox(Arc<Mutex<AiState>>);
 struct EmuState {
     key: Option<(i64, archivefs_core::launch::LaunchCandidate)>,
     result: Option<archivefs_core::launch::play_installation::PlayInstallation>,
+    /// When the current look began, for the "taking longer" note.
+    since: Option<std::time::Instant>,
+    /// A look is running; only one at a time, so hung looks never pile up.
+    busy: bool,
 }
 
 #[derive(Clone, Default)]
@@ -318,8 +322,12 @@ fn emu_id() -> egui::Id {
     egui::Id::new("ask_wizzy_emulator")
 }
 
+/// How long a look may take before the page says it is slow.
+const EMULATOR_SLOW_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// The words for "Which emulator should I use?" for `game`. Reads only held
-/// data; the filesystem work of the shared answer runs on its own thread.
+/// data; the filesystem work of the shared answer runs on its own thread, one
+/// at a time, and a late answer still replaces the "taking longer" note.
 fn emulator_for(
     ctx: &egui::Context,
     held: &EmuBox,
@@ -327,7 +335,8 @@ fn emulator_for(
     source: &super::native_workflows::PlaySource,
 ) -> archivefs_core::wizzy_emulator::EmulatorText {
     use super::native_workflows::PlaySource;
-    use archivefs_core::wizzy_emulator::{Held, emulator_text};
+    use archivefs_core::launch::play_installation::{PlayInstallation, installation_for_play};
+    use archivefs_core::wizzy_emulator::{Held, emulator_text, route_of};
     match source {
         PlaySource::Waiting => emulator_text(&Held::NotChecked),
         PlaySource::WillAsk => emulator_text(&Held::PlayWillAsk),
@@ -338,20 +347,39 @@ fn emulator_for(
             if state.key.as_ref() != Some(&want) {
                 state.key = Some(want.clone());
                 state.result = None;
+                state.since = Some(std::time::Instant::now());
+            }
+            if state.result.is_none() && !state.busy {
+                state.busy = true;
                 let (shared, ctx) = (held.clone(), ctx.clone());
+                let asked = state.key.clone();
                 std::thread::spawn(move || {
-                    let answer =
-                        archivefs_core::launch::play_installation::installation_for_play(&want.1);
+                    let answer = asked.as_ref().map(|(_, c)| installation_for_play(c));
                     let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if state.key.as_ref() == Some(&want) {
-                        state.result = Some(answer);
+                    state.busy = false;
+                    if state.key == asked {
+                        state.result = answer;
                     }
                     ctx.request_repaint();
                 });
             }
             match &state.result {
+                Some(PlayInstallation::NotYetShared { .. }) => {
+                    emulator_text(&Held::Route(&route_of(&candidate.target)))
+                }
                 Some(answer) => emulator_text(&Held::Answer(answer)),
-                None => emulator_text(&Held::NotChecked),
+                None => {
+                    let slow = state
+                        .since
+                        .is_some_and(|since| since.elapsed() >= EMULATOR_SLOW_AFTER);
+                    if slow {
+                        emulator_text(&Held::Slow)
+                    } else {
+                        // Look again when the note is due, even if nothing else repaints.
+                        ctx.request_repaint_after(EMULATOR_SLOW_AFTER);
+                        emulator_text(&Held::NotChecked)
+                    }
+                }
             }
         }
     }
