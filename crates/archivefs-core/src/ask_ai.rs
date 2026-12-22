@@ -12,8 +12,21 @@ use std::time::Duration;
 
 use crate::daedalus::redact_ai::AiRedactor;
 
-/// How long one request may take.
-pub const TIMEOUT: Duration = Duration::from_secs(120);
+/// How long one request may take in total. The reply is capped at 500 tokens and
+/// the local model writes 25-50 tokens a second (slower while it is also busy),
+/// so a normal answer needs up to about 20 s. 45 s leaves room for that and
+/// still stops a model that is stuck behind other work. The page shows the
+/// built-in answers first and offers Cancel while waiting.
+pub const TIMEOUT: Duration = Duration::from_secs(45);
+/// How long to wait to reach the model at all. A model that is switched off
+/// refuses at once; this only bounds a computer that does not answer.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Shown when nothing is listening at the saved address.
+pub const NOT_RUNNING: &str =
+    "The AI helper is not running right now. Mr Wizzy's built-in answers still work.";
+/// Shown when the model is reached but does not answer in time.
+pub const BUSY: &str =
+    "The AI helper is busy or slow, so I stopped waiting. Mr Wizzy's built-in answers still work.";
 /// The label that always accompanies an AI answer.
 pub const LABEL: &str = "AI advice: check before acting";
 /// Replies larger than this are refused.
@@ -97,6 +110,30 @@ pub struct OpenAiChat(pub Provider);
 
 impl Ask for OpenAiChat {
     fn ask(&self, system: &str, prompt: &str) -> Result<String, String> {
+        self.chat(system, prompt, CONNECT_TIMEOUT, TIMEOUT)
+    }
+}
+
+/// What the person is told when the request itself failed.
+fn failure_message(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Timeout(which)
+            if !matches!(which, ureq::Timeout::Connect | ureq::Timeout::Resolve) =>
+        {
+            BUSY.into()
+        }
+        _ => NOT_RUNNING.into(),
+    }
+}
+
+impl OpenAiChat {
+    fn chat(
+        &self,
+        system: &str,
+        prompt: &str,
+        connect: Duration,
+        total: Duration,
+    ) -> Result<String, String> {
         let base = self.0.base_url.trim().trim_end_matches('/');
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err("The AI address must start with http:// or https://".into());
@@ -108,6 +145,10 @@ impl Ask for OpenAiChat {
             "model": self.0.model,
             "stream": false,
             "max_tokens": 500,
+            // A short piece of advice needs no hidden reasoning, which would
+            // use up the token limit before any answer. Servers that do not
+            // know the option ignore it.
+            "chat_template_kwargs": {"enable_thinking": false},
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
@@ -117,14 +158,15 @@ impl Ask for OpenAiChat {
             builder
                 .max_redirects(0)
                 .http_status_as_error(false)
-                .timeout_global(Some(TIMEOUT))
+                .timeout_connect(Some(connect))
+                .timeout_global(Some(total))
         });
         let agent = config.new_agent();
         let mut response = agent
             .post(&format!("{base}/chat/completions"))
             .header("Content-Type", "application/json")
             .send(body.to_string())
-            .map_err(|_| "I could not reach the AI service.".to_string())?;
+            .map_err(|error| failure_message(&error))?;
         if !(200..300).contains(&response.status().as_u16()) {
             return Err(format!(
                 "The AI service answered with an error ({}).",
@@ -145,20 +187,90 @@ impl Ask for OpenAiChat {
     }
 }
 
+/// Shown when the model produced no usable text.
+pub const NO_ANSWER: &str = "The AI gave no usable answer. Mr Wizzy's built-in answers still work.";
+/// Shown when the model used up its room before it got to an answer.
+pub const RAN_OUT: &str =
+    "The AI ran out of room before it gave an answer. Mr Wizzy's built-in answers still work.";
+/// Added after an answer that was stopped at the length limit.
+pub const CUT_SHORT: &str = "(The answer was cut short.)";
+
+/// The answer text without any reasoning. Reasoning normally arrives in a
+/// separate field that is never read, but some servers leave it in the text
+/// between think tags; it is removed here and never shown.
+fn without_reasoning(text: &str) -> String {
+    let mut rest = text;
+    let mut out = String::new();
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("</think>") {
+            Some(end) => rest = &rest[start + end + "</think>".len()..],
+            // Reasoning that never finished: nothing after it is an answer.
+            None => return out.trim().to_string(),
+        }
+    }
+    out.push_str(rest);
+    // A closing tag with no opening one: everything before it was reasoning.
+    match out.rfind("</think>") {
+        Some(end) => out[end + "</think>".len()..].trim().to_string(),
+        None => out.trim().to_string(),
+    }
+}
+
 fn parse_reply(bytes: &[u8]) -> Result<String, String> {
     let json: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| "The AI answer was not readable.".to_string())?;
-    json["choices"][0]["message"]["content"]
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "The AI gave an empty answer.".to_string())
+    let choice = &json["choices"][0];
+    let text = without_reasoning(choice["message"]["content"].as_str().unwrap_or(""));
+    let cut_short = choice["finish_reason"].as_str() == Some("length");
+    if text.is_empty() {
+        return Err(if cut_short { RAN_OUT } else { NO_ANSWER }.to_string());
+    }
+    Ok(if cut_short {
+        format!("{text}\n\n{CUT_SHORT}")
+    } else {
+        text
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn provider(port: u16) -> OpenAiChat {
+        OpenAiChat(Provider {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            model: "m".into(),
+        })
+    }
+
+    #[test]
+    fn nothing_listening_is_reported_at_once_as_not_running() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let started = std::time::Instant::now();
+        let result = provider(port).chat("s", "p", Duration::from_secs(2), Duration::from_secs(5));
+        assert_eq!(result, Err(NOT_RUNNING.to_string()));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_model_that_never_answers_is_reported_as_busy() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let holder = std::thread::spawn(move || {
+            let _held = listener.accept();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let started = std::time::Instant::now();
+        let result =
+            provider(port).chat("s", "p", Duration::from_secs(2), Duration::from_millis(400));
+        assert_eq!(result, Err(BUSY.to_string()));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        holder.join().unwrap();
+    }
 
     struct Fake(Result<String, String>);
     impl Ask for Fake {
@@ -202,6 +314,55 @@ mod tests {
         assert_eq!(parse_reply(good).unwrap(), "hello");
         assert!(parse_reply(br#"{"choices":[]}"#).is_err());
         assert!(parse_reply(b"not json").is_err());
+    }
+
+    fn reply(content: &str, finish: &str, reasoning: &str) -> Vec<u8> {
+        serde_json::json!({"choices": [{
+            "finish_reason": finish,
+            "message": {"content": content, "reasoning_content": reasoning},
+        }]})
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_reply_with_only_reasoning_gives_no_answer_and_never_shows_it() {
+        let body = reply("", "stop", "secret chain of thought");
+        assert_eq!(parse_reply(&body), Err(NO_ANSWER.to_string()));
+        let body = reply("  ", "stop", "");
+        assert_eq!(parse_reply(&body), Err(NO_ANSWER.to_string()));
+    }
+
+    #[test]
+    fn running_out_of_room_before_an_answer_is_said_plainly() {
+        let body = reply("", "length", "still thinking");
+        assert_eq!(parse_reply(&body), Err(RAN_OUT.to_string()));
+        let body = reply("<think>endless", "length", "");
+        assert_eq!(parse_reply(&body), Err(RAN_OUT.to_string()));
+    }
+
+    #[test]
+    fn an_answer_stopped_at_the_limit_is_marked_as_cut_short() {
+        let body = reply("Open Emulators and pick the system", "length", "");
+        let text = parse_reply(&body).unwrap();
+        assert!(text.starts_with("Open Emulators and pick the system"));
+        assert!(text.ends_with(CUT_SHORT));
+        let whole = parse_reply(&reply("All done.", "stop", "")).unwrap();
+        assert_eq!(whole, "All done.");
+    }
+
+    #[test]
+    fn reasoning_left_in_the_text_is_removed() {
+        for (content, want) in [
+            ("<think>plan it</think>Use Set up.", "Use Set up."),
+            ("Hi. <think>aside</think> Use Set up.", "Hi.  Use Set up."),
+            ("plan it</think>\nUse Set up.", "Use Set up."),
+        ] {
+            let body = reply(content, "stop", "");
+            assert_eq!(parse_reply(&body).unwrap(), want, "{content}");
+        }
+        let only = reply("<think>just thinking</think>", "stop", "");
+        assert_eq!(parse_reply(&only), Err(NO_ANSWER.to_string()));
     }
 
     #[test]
