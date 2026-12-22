@@ -416,26 +416,21 @@ impl State {
         game_id: i64,
         installations: &[archivefs_core::save_library::by_game::InstallationLabel],
     ) -> Option<archivefs_core::save_library::by_game::SavesAnswer> {
-        use archivefs_core::save_library::by_game::{SavesAnswer, where_are_saves};
         let settled = self.looked
             && self.job.is_none()
             && self.match_job.is_none()
             && !self.match_wanted
             && self.associations.len() == self.games.len();
-        if !settled {
-            return None;
-        }
-        let Some(game) = self.library_games.iter().find(|game| game.id == game_id) else {
-            return Some(SavesAnswer::not_covered());
-        };
-        Some(where_are_saves(
-            &self.library,
-            &self.games,
-            &self.associations,
-            game_id,
-            Some(&game.path),
-            installations,
-        ))
+        settled.then(|| {
+            archivefs_core::save_library::by_game::where_are_saves(
+                &self.library,
+                &self.games,
+                &self.associations,
+                &self.library_games,
+                game_id,
+                installations,
+            )
+        })
     }
 
     pub(super) fn start_on_game(&mut self, id: i64, title: &str) {

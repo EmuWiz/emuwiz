@@ -1755,15 +1755,50 @@ fn where_are_saves_answers_only_from_what_the_page_has_looked_at() {
     assert!(scene.state.where_are_saves(5, &[]).is_none());
 }
 
-/// Drawing the page marks it started before anything has been looked at:
-/// that alone never gives an answer.
+/// Drawing the page marks it started, and a first look that fails finishes
+/// nothing: once matching has settled there is still no answer, because
+/// nothing was looked at.
 #[test]
-fn where_are_saves_has_no_answer_before_the_first_look_finishes() {
+fn where_are_saves_has_no_answer_before_a_look_has_finished() {
     let mut scene = scene();
     scene
         .state
         .set_library(vec![psx(5, "Star Racer (Europe)", "/games/Star.chd")]);
     scene.state.library_known = true;
     scene.state.started = true;
+    scene.state.finish(Outcome::Failed(
+        "the save folders could not be found".into(),
+    ));
+    let ctx = scene.ctx.clone();
+    wait(&mut scene.state, &ctx);
+    assert!(
+        !scene.state.matching() && scene.state.job.is_none(),
+        "matching has settled, so only the failed look can hold the answer back"
+    );
+    assert!(scene.state.where_are_saves(5, &[]).is_none());
+}
+
+/// A look that fails after a good one withdraws the answer: the saves may
+/// have changed and were not looked at again.
+#[test]
+fn a_failed_look_after_a_good_one_gives_no_answer() {
+    let mut scene = scene();
+    scene
+        .state
+        .set_library(vec![psx(5, "Star Racer (Europe)", "/games/Star.chd")]);
+    let ctx = scene.ctx.clone();
+    scene.state.started = true;
+    scene.state.refresh(&ctx);
+    wait(&mut scene.state, &ctx);
+    scene.state.library_known = true;
+    draw(&mut scene, 1300.0);
+    wait(&mut scene.state, &ctx);
+    assert!(scene.state.where_are_saves(5, &[]).is_some());
+    scene.state.refresh(&ctx);
+    scene.state.job = None;
+    scene.state.finish(Outcome::Failed(
+        "the save folders could not be found".into(),
+    ));
+    wait(&mut scene.state, &ctx);
     assert!(scene.state.where_are_saves(5, &[]).is_none());
 }

@@ -5,7 +5,7 @@
 //! and when did I last play" (Home, a game's own page) take it from here: a
 //! pure pass over those two lists, so no card, folder or disc is read again.
 
-use super::associate::{Association, Strength};
+use super::associate::{Association, GameCopy, LibraryGame, Strength};
 use super::{GameSaves, SaveLibrary};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -141,10 +141,13 @@ pub struct SavesAnswer {
     pub certainty: Certainty,
     /// Best first, then newest first.
     pub spots: Vec<SaveSpot>,
-    /// Save folders that were not looked into, as "what: path (because)",
-    /// and what could not be read, so an empty answer is never presented as
-    /// "no saves".
+    /// Save folders that were not looked into or are not read, as
+    /// "what: path (because)", and what could not be read, so an empty
+    /// answer is never presented as "no saves".
     pub not_looked: Vec<String>,
+    /// Saves of the same system that are matched to no library game: one of
+    /// them may still be this game's ("check or link them on the Saves page").
+    pub unmatched_saves: usize,
 }
 
 impl SavesAnswer {
@@ -156,79 +159,95 @@ impl SavesAnswer {
             certainty: Certainty::Unknown,
             spots: Vec::new(),
             not_looked: Vec::new(),
+            unmatched_saves: 0,
         }
     }
 }
 
-const RECORDED_ANOTHER_FILE: &str =
-    "The emulator recorded a different game file in this save state, so it may be another version.";
+const RECORDED_ANOTHER_FILE: &str = "The emulator recorded another game file in your library in this save state, so it may be another version.";
+const RECORDED_EARLIER: &str = "The emulator recorded this game under an earlier name or location.";
 const ONLY_OTHER_STATES: &str = "Only other save states name this game file; this one does not. Check the disc to confirm, or link the game yourself.";
 
 /// How sure one save is, judged on its own. A state that records its game
-/// file is judged by that file alone: what the group's disc code says does
-/// not make another version's state this game's. Everything else takes the
-/// group's link, except a link that only states' recorded files made.
+/// file is judged by that file: this game's file confirms it; another file
+/// in the library may be another version; a file the library no longer has
+/// is an earlier name or location, as sure as the rest of the group's link
+/// can make it but never confirmed. Every other save takes the group's link
+/// without what recorded states added, so a link the player made stays.
 fn judged(
     entry: &super::SaveEntry,
-    copy_strength: Strength,
-    game_file: Option<&std::path::Path>,
+    copy: &GameCopy,
+    game: &LibraryGame,
+    library_games: &[LibraryGame],
 ) -> (Certainty, &'static str) {
+    let besides = copy.besides_states;
     if let super::EntryKind::State {
         game_file: Some(recorded),
         ..
     } = &entry.kind
     {
-        return if game_file == Some(recorded.as_path()) {
-            (
+        if *recorded == game.path {
+            return (
                 Certainty::Confirmed,
                 Strength::RecordedByEmulator.explanation(),
-            )
-        } else {
-            (Certainty::Unknown, RECORDED_ANOTHER_FILE)
-        };
+            );
+        }
+        if library_games.iter().any(|other| other.path == *recorded) {
+            return (Certainty::Unknown, RECORDED_ANOTHER_FILE);
+        }
+        let certainty = besides.map_or(Certainty::Unknown, Certainty::of);
+        return (certainty.min(Certainty::Likely), RECORDED_EARLIER);
     }
-    if copy_strength == Strength::RecordedByEmulator {
-        return (Certainty::Unknown, ONLY_OTHER_STATES);
+    match besides {
+        Some(strength) => (Certainty::of(strength), strength.explanation()),
+        None => (Certainty::Unknown, ONLY_OTHER_STATES),
     }
-    (Certainty::of(copy_strength), copy_strength.explanation())
 }
 
 /// Answers "where are this game's saves?" from what the Save Manager already
 /// holds: no card, folder or disc is read, so it is safe on the window
-/// thread. `game_file` is the game's own file, which a save state's
-/// recorded file must be to confirm it. `installations` labels each place
+/// thread. `library_games` are the games the Save Manager looks after; a
+/// game not among them is "not covered". `installations` labels each place
 /// with the copy that owns it (the deepest folder wins, so a Flatpak copy
 /// inside the home folder is not taken for the native one).
 pub fn where_are_saves(
     library: &SaveLibrary,
     games: &[GameSaves],
     associations: &[Association],
+    library_games: &[LibraryGame],
     game_id: i64,
-    game_file: Option<&std::path::Path>,
     installations: &[InstallationLabel],
 ) -> SavesAnswer {
+    let Some(game) = library_games.iter().find(|game| game.id == game_id) else {
+        return SavesAnswer::not_covered();
+    };
     let mut spots: Vec<SaveSpot> = Vec::new();
-    for (game, association) in games.iter().zip(associations) {
+    let mut unmatched_saves = 0;
+    for (group, association) in games.iter().zip(associations) {
         let Some(copy) = association
             .copies
             .iter()
             .filter(|copy| copy.id == game_id && copy.strength >= Strength::PossibleByName)
             .max_by_key(|copy| copy.strength)
         else {
+            if group.platform == game.platform && association.copies.is_empty() {
+                unmatched_saves += group.entries.len();
+            }
             continue;
         };
-        for entry in game
+        for entry in group
             .entries
             .iter()
             .filter_map(|at| library.entries.get(*at))
         {
-            let (certainty, why) = judged(entry, copy.strength, game_file);
+            let (certainty, why) = judged(entry, copy, game, library_games);
             let known = spots
                 .iter()
                 .position(|spot| spot.path == entry.source && spot.certainty == certainty);
             let index = known.unwrap_or_else(|| {
                 let owner = installations
                     .iter()
+                    .filter(|label| label.emulator.eq_ignore_ascii_case(&entry.emulator))
                     .filter_map(|label| {
                         label
                             .folders
@@ -236,7 +255,6 @@ pub fn where_are_saves(
                             .filter(|folder| entry.source.starts_with(folder))
                             .map(|folder| folder.components().count())
                             .max()
-                            .filter(|_| label.emulator.eq_ignore_ascii_case(&entry.emulator))
                             .map(|depth| (depth, label))
                     })
                     .max_by_key(|(depth, _)| *depth)
@@ -272,6 +290,7 @@ pub fn where_are_saves(
     let not_looked = library
         .skipped
         .iter()
+        .chain(&library.not_read)
         .map(|folder| {
             format!(
                 "{}: {} ({})",
@@ -289,13 +308,13 @@ pub fn where_are_saves(
             .first()
             .map_or(Certainty::Unknown, |spot| spot.certainty),
         not_looked,
+        unmatched_saves,
         spots,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::associate::GameCopy;
     use super::super::storage::Storage;
     use super::super::{CardPlatform, EntryKind, SaveEntry, states};
     use super::*;
@@ -341,6 +360,25 @@ mod tests {
         }
     }
 
+    fn usa() -> LibraryGame {
+        LibraryGame {
+            id: 7,
+            title: "Game (USA)".into(),
+            path: PathBuf::from("/games/Game (USA).iso"),
+            platform: CardPlatform::PlayStation,
+            verified_codes: Vec::new(),
+        }
+    }
+
+    fn europe() -> LibraryGame {
+        LibraryGame {
+            id: 8,
+            title: "Game (Europe)".into(),
+            path: PathBuf::from("/games/Game (Europe).iso"),
+            ..usa()
+        }
+    }
+
     fn matched(id: i64, strength: Strength) -> Association {
         Association {
             strength,
@@ -348,6 +386,7 @@ mod tests {
                 id,
                 strength,
                 storage: Storage::Local,
+                besides_states: (strength != Strength::RecordedByEmulator).then_some(strength),
             }],
         }
     }
@@ -439,8 +478,8 @@ mod tests {
             &library,
             &[group(vec![0, 1, 2])],
             &[matched(7, Strength::DiscVerified)],
+            &[usa()],
             7,
-            None,
             &installations,
         );
         assert!(answer.exists);
@@ -469,8 +508,8 @@ mod tests {
             &library,
             &[group(vec![0])],
             &[matched(7, Strength::PossibleByName)],
+            &[usa()],
             7,
-            None,
             &[],
         );
         assert!(!by_name.exists);
@@ -481,8 +520,8 @@ mod tests {
             &library,
             &[group(vec![0])],
             &[matched(7, Strength::ChosenByYou)],
+            &[usa()],
             7,
-            None,
             &[],
         );
         assert!(linked.exists);
@@ -491,8 +530,8 @@ mod tests {
             &library,
             &[group(vec![0])],
             &[matched(8, Strength::DiscVerified)],
+            &[usa()],
             7,
-            None,
             &[],
         );
         assert!(!other_game.exists && other_game.spots.is_empty());
@@ -509,15 +548,22 @@ mod tests {
                 storage: Storage::Remote,
                 because: "on network storage",
             }],
+            not_read: vec![super::super::SkippedFolder {
+                path: PathBuf::from("/home/p/.config/retroarch/states"),
+                what: "RetroArch save states".into(),
+                storage: Storage::Local,
+                because: super::super::RETROARCH_STATES_NOT_READ,
+            }],
             problems: vec!["Mcd002.ps2 could not be read".into()],
             ..SaveLibrary::default()
         };
-        let answer = where_are_saves(&library, &[], &[], 7, None, &[]);
+        let answer = where_are_saves(&library, &[], &[], &[usa()], 7, &[]);
         assert!(!answer.exists && answer.spots.is_empty());
         assert_eq!(
             answer.not_looked,
             vec![
                 "RetroArch save folder: /mnt/share/saves (on network storage)".to_string(),
+                "RetroArch save states: /home/p/.config/retroarch/states (EmuWiz does not read RetroArch save states yet)".to_string(),
                 "Mcd002.ps2 could not be read".to_string(),
             ]
         );
@@ -549,8 +595,8 @@ mod tests {
             &library,
             &[group(vec![0, 1])],
             &[matched(7, Strength::DiscVerified)],
+            &[usa(), europe()],
             7,
-            Some(std::path::Path::new("/games/Game (USA).iso")),
             &[],
         );
         let of = |path: &str| {
@@ -581,8 +627,8 @@ mod tests {
             &library,
             &[group(vec![0, 1])],
             &[matched(7, Strength::RecordedByEmulator)],
+            &[usa()],
             7,
-            Some(std::path::Path::new("/games/Game (USA).iso")),
             &[],
         );
         let card = answer
@@ -617,8 +663,8 @@ mod tests {
                 &library,
                 &[group(vec![0])],
                 &[matched(7, Strength::DiscVerified)],
+                &[usa()],
                 7,
-                None,
                 &given,
             );
             assert_eq!(
@@ -627,5 +673,113 @@ mod tests {
             );
             assert!(answer.spots[0].play_uses);
         }
+    }
+
+    /// Saves of the same system that no game claims are counted: one of
+    /// them may be this game's. Another system's are not.
+    #[test]
+    fn saves_matched_to_no_game_of_the_same_system_are_counted() {
+        let library = SaveLibrary {
+            entries: vec![
+                at("/c/Mcd001.mcd", "DuckStation", false, 100),
+                at("/c/Mcd001.mcd", "DuckStation", false, 200),
+                at("/c/Mcd001.ps2", "PCSX2", false, 300),
+            ],
+            ..SaveLibrary::default()
+        };
+        let ps2 = GameSaves {
+            platform: CardPlatform::PlayStation2,
+            ..group(vec![2])
+        };
+        let nobody = Association {
+            strength: Strength::NotInLibrary,
+            copies: Vec::new(),
+        };
+        let answer = where_are_saves(
+            &library,
+            &[group(vec![0, 1]), ps2],
+            &[nobody.clone(), nobody],
+            &[usa()],
+            7,
+            &[],
+        );
+        assert!(!answer.exists && answer.spots.is_empty());
+        assert_eq!(answer.unmatched_saves, 2);
+    }
+
+    /// After a rename the states still record the old path: with the disc
+    /// code verified they are this game's, "likely", never "confirmed".
+    #[test]
+    fn a_state_recorded_under_an_earlier_name_is_likely() {
+        let library = SaveLibrary {
+            entries: vec![state_of("/s/game.p2s", "/old/Game.iso", 100)],
+            ..SaveLibrary::default()
+        };
+        let answer = where_are_saves(
+            &library,
+            &[group(vec![0])],
+            &[matched(7, Strength::DiscVerified)],
+            &[usa(), europe()],
+            7,
+            &[],
+        );
+        assert!(answer.exists, "{answer:?}");
+        assert_eq!(answer.certainty, Certainty::Likely);
+        assert_eq!(answer.spots[0].why, RECORDED_EARLIER);
+        // Only a name besides: still listed, not confirmed.
+        let by_name = where_are_saves(
+            &library,
+            &[group(vec![0])],
+            &[matched(7, Strength::PossibleByName)],
+            &[usa()],
+            7,
+            &[],
+        );
+        assert_eq!(by_name.certainty, Certainty::Unknown);
+        assert!(!by_name.exists);
+    }
+
+    /// The player linked the game and a state recorded it too: the link
+    /// still makes the card saves "likely".
+    #[test]
+    fn the_players_own_link_stays_when_a_state_also_recorded_the_game() {
+        let library = SaveLibrary {
+            entries: vec![
+                state_of("/s/game.p2s", "/games/Game (USA).iso", 100),
+                at("/c/Mcd001.ps2", "PCSX2", false, 50),
+            ],
+            ..SaveLibrary::default()
+        };
+        let association = Association {
+            strength: Strength::RecordedByEmulator,
+            copies: vec![GameCopy {
+                id: 7,
+                strength: Strength::RecordedByEmulator,
+                storage: Storage::Local,
+                besides_states: Some(Strength::ChosenByYou),
+            }],
+        };
+        let answer = where_are_saves(
+            &library,
+            &[group(vec![0, 1])],
+            &[association],
+            &[usa()],
+            7,
+            &[],
+        );
+        let card = answer
+            .spots
+            .iter()
+            .find(|spot| spot.path == PathBuf::from("/c/Mcd001.ps2"))
+            .unwrap();
+        assert_eq!(card.certainty, Certainty::Likely);
+        assert_eq!(answer.spots[0].certainty, Certainty::Confirmed);
+    }
+
+    /// A game the Save Manager does not look after is "not covered".
+    #[test]
+    fn a_game_outside_the_save_managers_systems_is_not_covered() {
+        let answer = where_are_saves(&SaveLibrary::default(), &[], &[], &[usa()], 999, &[]);
+        assert!(!answer.covered && !answer.exists);
     }
 }
