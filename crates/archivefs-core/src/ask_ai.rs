@@ -184,11 +184,7 @@ impl Ask for OpenAiChat {
 /// What the person is told when the request itself failed.
 fn failure_message(error: &ureq::Error) -> String {
     match error {
-        ureq::Error::Timeout(which)
-            if matches!(which, ureq::Timeout::Connect | ureq::Timeout::Resolve) =>
-        {
-            NO_REPLY.into()
-        }
+        ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => NO_REPLY.into(),
         ureq::Error::Timeout(_) => BUSY.into(),
         ureq::Error::ConnectionFailed => SWITCHED_OFF.into(),
         ureq::Error::Io(io) => match io.kind() {
