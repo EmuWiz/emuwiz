@@ -527,11 +527,16 @@ fn discover_executables_all(roots: &FlycastProfileDiscoveryRoots) -> Vec<Flycast
         // choosing Flycast stopped it from starting. Only a program set by
         // hand is `Explicit` (see `emulator_install_choice::set_by_hand`).
         .map(|path| FlycastExecutable {
+            // With a settings folder given explicitly, its `Explicit` profile is
+            // the one that runs, so every listed program, the chosen one too,
+            // is `Explicit` for it.
             installation_type: if crate::emulator_install_choice::set_by_hand(
                 "Flycast",
                 &path,
                 &roots.explicit_executables,
-            ) {
+            ) || (!roots.explicit_configuration_roots.is_empty()
+                && roots.explicit_executables.contains(&path))
+            {
                 FlycastInstallationType::Explicit
             } else if roots
                 .appimage_directory

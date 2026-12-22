@@ -137,7 +137,14 @@ fn candidate_executables(roots: &RmgProfileDiscoveryRoots) -> Vec<RmgExecutable>
             .min(RMG_MAX_EXPLICIT_EXECUTABLES)],
         &paths,
         RmgInstallationType::Explicit,
-        RmgInstallationType::Native,
+        // The ordinary profile is the one on `PATH`; without `PATH` there is
+        // only the `Explicit` profile, so a chosen program found nowhere
+        // else belongs to it.
+        if roots.path_env.is_some() {
+            RmgInstallationType::Native
+        } else {
+            RmgInstallationType::Explicit
+        },
     );
     paths.extend(listed);
     paths.sort();
