@@ -63,6 +63,21 @@ fn is_still(path: &Path, open: &File) -> bool {
     }
 }
 
+/// Whether the opened `marker` is one that an interrupted import left behind.
+/// Takes its lock, which `lock` then holds.
+fn is_left_behind(marker: &Path, lock: &mut File) -> bool {
+    let mut written = String::new();
+    lock.try_lock().is_ok()
+        && (&mut *lock)
+            .take(WRITTEN.len() as u64 + 1)
+            .read_to_string(&mut written)
+            .is_ok()
+        && written == WRITTEN
+        // An import that finished just now took its marker away before it
+        // let go of the lock: what is locked here is then no marker.
+        && is_still(marker, lock)
+}
+
 /// Clears what interrupted imports left in `parent` and returns how many
 /// copies that were. `registered` are the folders of the saved packs.
 pub fn clear_unfinished(parent: &Path, registered: &[PathBuf]) -> usize {
@@ -83,17 +98,7 @@ pub fn clear_unfinished(parent: &Path, registered: &[PathBuf]) -> usize {
         let Ok(mut lock) = File::open(&marker) else {
             continue;
         };
-        let mut written = String::new();
-        if lock.try_lock().is_err()
-            || (&mut lock)
-                .take(WRITTEN.len() as u64 + 1)
-                .read_to_string(&mut written)
-                .is_err()
-            || written != WRITTEN
-            // An import that finished just now took its marker away before it
-            // let go of the lock: what is locked here is then no marker.
-            || !is_still(&marker, &lock)
-        {
+        if !is_left_behind(&marker, &mut lock) {
             continue;
         }
         if registered.iter().any(|root| root.starts_with(&folder)) {
@@ -113,14 +118,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_marker_taken_away_before_the_lock_came_free_is_no_marker() {
+    fn a_copy_that_finished_while_its_marker_was_looked_at_is_not_left_behind() {
         let temp = tempfile::tempdir().unwrap();
         let copy = UnfinishedCopy::create(&temp.path().join("copy")).unwrap();
         let marker = copy.folder().join(MARKER);
-        let open = File::open(&marker).unwrap();
-        assert!(is_still(&marker, &open));
+        // The cleaning opened the marker; the import finishes before it is locked.
+        let mut open = File::open(&marker).unwrap();
         copy.finish();
-        assert!(!is_still(&marker, &open));
+        assert!(!is_left_behind(&marker, &mut open));
+        drop(open);
+
+        std::fs::write(&marker, WRITTEN).unwrap();
+        let mut open = File::open(&marker).unwrap();
+        assert!(is_left_behind(&marker, &mut open));
     }
 
     #[test]
