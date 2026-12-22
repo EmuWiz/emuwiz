@@ -2183,6 +2183,8 @@ fn screen_pool(
         seen: rows.keys().map(|id| (*id, Vec::new())).collect(),
         shas: Vec::new(),
     };
+    // Every archive is unpacked once for all of them.
+    let _screening = super::sources::archive_reads::Screening::begin();
     let mut watch = None;
     for (index, catalogue) in group.pool.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
