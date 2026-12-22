@@ -3,11 +3,17 @@
 
 use std::collections::BTreeMap;
 
-use archivefs_core::emulator_lifecycle::{EmulatorLifecycleProjection, LifecycleState};
+use archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection;
 
 pub(crate) use archivefs_core::emulator_install_choice::{
     Choice, all, chosen_program, forget, set, start_fresh_choices, unreadable_choices_file,
 };
+
+/// An existing file that can be run (a link to one counts).
+fn is_program(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
 
 fn key(emulator_id: &str) -> String {
     emulator_id.to_ascii_lowercase()
@@ -31,10 +37,28 @@ pub(crate) fn apply(
                 found = Some(installation.exact_binding.clone());
             }
         }
+        // A program chosen under a name the scan does not know (xemu-kvm)
+        // is still there: listed as itself and selected, never "can no
+        // longer be found".
+        if found.is_none()
+            && let Some(path) = choice.path()
+            && is_program(path)
+        {
+            let chosen = archivefs_core::emulator_lifecycle::chosen_program_installation(
+                &projection.emulator_id,
+                path,
+            );
+            found = Some(chosen.exact_binding.clone());
+            projection.installations.push(chosen);
+        }
         projection.stale_selected = found.is_none();
         projection.selected = found;
-        if projection.stale_selected {
-            projection.state = LifecycleState::Broken;
-        }
+        // From the installations as they are now: a choice that was found
+        // never keeps a "needs attention" set from an earlier program
+        // setting.
+        projection.state = archivefs_core::emulator_lifecycle::lifecycle_state(
+            &projection.installations,
+            projection.stale_selected,
+        );
     }
 }
