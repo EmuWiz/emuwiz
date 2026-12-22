@@ -1,10 +1,11 @@
-//! Recognised systems for the registered catalogues, and the one explicit
-//! step that applies the safe ones.
+//! Recognised systems for the registered catalogues, and the one step that
+//! applies the safe ones: for the person, or by itself
+//! ([`apply_automatic_matches`]).
 //!
 //! Validation records each file catalogue's header (see
-//! [`super::RecordedDatHeader`]). Nothing here changes a setting on its own:
-//! [`recognition_rows`] and [`safe_matches`] only describe, and
-//! [`apply_safe_matches`] is the single write. It writes nothing unless the
+//! [`super::RecordedDatHeader`]). [`recognition_rows`] and [`safe_matches`]
+//! only describe, and [`apply_safe_matches`] is the single write that sets a
+//! system. It writes nothing unless the
 //! settings file is byte-for-byte what the preview was made from and every
 //! catalogue in the preview is still exactly the file whose header was read.
 //! It assigns systems only; it never enables a catalogue, reads a game file,
@@ -247,6 +248,32 @@ pub fn safe_matches(registry: &DatSourceRegistry) -> Vec<SafeMatch> {
     matches
 }
 
+/// Sets the system of every safe match in the saved settings without anybody
+/// asking, through [`apply_safe_matches`], so Undo reverses it like any other
+/// apply. Leaves out catalogues whose system the person undid or cleared
+/// ([`DatSourceEntry::automatic_system_declined`]). Returns `None`, writing
+/// nothing, when there is nothing to set.
+///
+/// Reads the settings and looks at each unassigned catalogue's size and
+/// modification time only, so it can run at every start.
+pub fn apply_automatic_matches(config_path: &Path) -> Result<Option<AppliedMatches>, ApplyRefusal> {
+    let (config, revision) = load_dat_sources_config_with_revision(config_path)
+        .map_err(|error| ApplyRefusal::Settings(DatSourcesSaveError::Failed(error)))?;
+    let (registry, _) = DatSourceRegistry::from_config(&config);
+    let mut matches: Vec<SafeMatch> = registry
+        .entries()
+        .iter()
+        // Cheapest first: an assigned catalogue's file is not looked at.
+        .filter(|entry| entry.platform.is_none() && !entry.automatic_system_declined)
+        .filter_map(safe_match)
+        .collect();
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    matches.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+    apply_safe_matches(config_path, &revision, &registry, &matches).map(Some)
+}
+
 fn safe_match(entry: &DatSourceEntry) -> Option<SafeMatch> {
     let state = recognition_state(entry);
     if group(entry, &state) != RecognitionGroup::SafeMatch {
@@ -372,6 +399,7 @@ pub fn apply_safe_matches(
             entry.platform = Some(item.platform.to_string());
             entry.platform_recognised_from = Some(item.header_name.clone());
             entry.platform_chosen_by_person = false;
+            entry.automatic_system_declined = false;
             entry.recognition_receipt = Some(RecognitionReceipt {
                 batch: batch.clone(),
                 platform: item.platform.to_string(),
@@ -502,6 +530,7 @@ pub fn undo_apply(
         if still_as_applied(entry, &receipt) {
             entry.platform = None;
             entry.platform_recognised_from = None;
+            entry.automatic_system_declined = true;
             cleared.push(id.clone());
         } else {
             // Changed afterwards by something that does not record who set

@@ -653,6 +653,7 @@ fn local_source(id: &str, path: &str) -> DatSourceConfigEntry {
         platform_recognised_batch: None,
         platform_recognised_platform: None,
         platform_set_by: None,
+        platform_automatic_declined: None,
         origin: None,
         added_unix_seconds: None,
         health_state: None,

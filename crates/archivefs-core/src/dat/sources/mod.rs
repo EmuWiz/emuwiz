@@ -422,6 +422,9 @@ pub struct DatSourceEntry {
     /// system saved by an older build has neither this nor a recognised
     /// origin, and is reported as unrecorded rather than guessed.
     pub platform_chosen_by_person: bool,
+    /// The person undid or cleared this catalogue's system, so EmuWiz never
+    /// sets it by itself again. They can still set or apply one themselves.
+    pub automatic_system_declined: bool,
     /// How this source came to be registered, for provenance. Free text set by
     /// whoever added it (`"added via GUI"`), never interpreted.
     pub origin: Option<String>,
@@ -440,8 +443,8 @@ pub enum PlatformProvenance {
     NotSet,
     /// The person chose it.
     ChosenByPerson,
-    /// "Apply all safe matches" set it from the catalogue's recognised
-    /// header. The person approved the batch, but did not choose this
+    /// It was set from the catalogue's recognised header, by EmuWiz itself
+    /// or by "Apply all safe matches". The person did not choose this
     /// system for this catalogue, so it is never treated as their choice.
     AppliedFromRecognition,
     /// Saved without a record of who set it (for example by an older
@@ -466,6 +469,9 @@ impl DatSourceEntry {
     /// recognised origin and Undo receipt is dropped, so a later Undo can
     /// never remove a choice the person made.
     pub fn set_platform_by_person(&mut self, platform: Option<String>) {
+        // Clearing a system that was set is a "no" to setting it by itself.
+        self.automatic_system_declined =
+            platform.is_none() && (self.platform.is_some() || self.automatic_system_declined);
         self.platform_chosen_by_person = platform.is_some();
         self.platform = platform;
         self.platform_recognised_from = None;
@@ -514,6 +520,7 @@ impl DatSourceEntry {
             platform_recognised_from: None,
             recognition_receipt: None,
             platform_chosen_by_person: false,
+            automatic_system_declined: false,
             origin: None,
             added_unix_seconds: Some(now_unix()),
             health: DatSourceHealth::default(),

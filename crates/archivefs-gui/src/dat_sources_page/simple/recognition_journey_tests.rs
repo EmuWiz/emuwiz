@@ -703,3 +703,83 @@ fn arcade_setup_does_not_claim_success_without_a_usable_mame_catalogue() {
     assert!(!text.contains("checked and saved"), "{text}");
     assert!(text.contains("No usable MAME catalogue"), "{text}");
 }
+
+#[test]
+fn a_reconcile_sets_certain_systems_says_so_and_undo_is_remembered() {
+    use crate::dat_sources_page::pack_autodetect::{Reconciled, reconcile_catalogues};
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup(dir.path(), CATALOGUES);
+    let automatic = dir.path().join("auto_catalogues.json");
+    let mut state = page(dir.path());
+    // Never checked: nothing is certain yet, so nothing is set.
+    assert_eq!(
+        reconcile_catalogues(&automatic, &config, None),
+        Reconciled::default()
+    );
+    // The check of a pack just imported saves itself.
+    state.apply(DatSourcesPageAction::ValidateAll);
+    state.pack_checks_autosave = true;
+    finish(&mut state);
+    assert!(!state.is_dirty(), "the checks were saved");
+
+    let reconciled = reconcile_catalogues(&automatic, &config, None);
+    assert_eq!(reconciled.systems_set, 1);
+    assert!(state.take_reconciled(&reconciled));
+    assert_eq!(
+        saved_platforms(&config)[0].1.as_deref(),
+        Some("Game Boy Color")
+    );
+    assert_eq!(
+        state.draft.get("src-165").unwrap().platform.as_deref(),
+        Some("Game Boy Color")
+    );
+    let notice = state.view().pack_notice.unwrap();
+    assert!(
+        notice.contains("set the system for 1 catalogue"),
+        "{notice}"
+    );
+
+    state.apply(DatSourcesPageAction::UndoRecognisedSystems);
+    assert!(!state.is_dirty());
+    assert_eq!(
+        reconcile_catalogues(&automatic, &config, None),
+        Reconciled::default(),
+        "an undone system stays undone"
+    );
+    assert_eq!(saved_platforms(&config)[0].1, None);
+}
+
+#[test]
+fn a_reconcile_leaves_systems_alone_when_automatic_catalogues_are_off() {
+    use crate::dat_sources_page::pack_autodetect::{Reconciled, reconcile_catalogues};
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup(dir.path(), CATALOGUES);
+    let mut state = page(dir.path());
+    state.apply(DatSourcesPageAction::ValidateAll);
+    state.pack_checks_autosave = true;
+    finish(&mut state);
+    let automatic = dir.path().join("auto_catalogues.json");
+    std::fs::write(&automatic, r#"{"enabled": false}"#).unwrap();
+    assert_eq!(
+        reconcile_catalogues(&automatic, &config, None),
+        Reconciled::default()
+    );
+    assert_eq!(saved_platforms(&config)[0].1, None);
+}
+
+#[test]
+fn the_checks_of_an_import_never_save_an_edit_made_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup(dir.path(), CATALOGUES);
+    let before = std::fs::read(&config).unwrap();
+    let mut state = page(dir.path());
+    state.apply(DatSourcesPageAction::ValidateAll);
+    state.pack_checks_autosave = true;
+    state.apply(DatSourcesPageAction::SetEnabled {
+        id: "src-901".into(),
+        enabled: false,
+    });
+    finish(&mut state);
+    assert!(state.is_dirty(), "left for the person to save");
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+}

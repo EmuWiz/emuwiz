@@ -1488,3 +1488,105 @@ mod tosec_release_pack_bulk {
         assert_eq!(pack.platform(RACING).as_deref(), Some("Commodore 128"));
     }
 }
+
+#[test]
+fn automatic_matches_set_the_certain_systems_only_and_settle() {
+    let setup = Setup::new(&[
+        ("gbc", "gbc.dat", "Nintendo - Game Boy Color"),
+        ("extra", "e.dat", "Nintendo - Game Boy Advance (e-Reader)"),
+        ("off", "off.dat", "Nintendo - Game Boy"),
+        ("mine", "mine.dat", "Sega - Game Gear"),
+    ]);
+    setup.edit(|registry| {
+        registry.get_mut("off").unwrap().enabled = false;
+        registry
+            .get_mut("mine")
+            .unwrap()
+            .set_platform_by_person(Some("MasterSystem".into()));
+    });
+    let applied = apply_automatic_matches(&setup.config).unwrap().unwrap();
+    assert_eq!(applied.applied.len(), 1);
+    let after = setup.registry();
+    assert_eq!(
+        platforms(&after),
+        vec![
+            ("extra".into(), None),
+            ("gbc".into(), Some("Game Boy Color".into())),
+            ("mine".into(), Some("MasterSystem".into())),
+            ("off".into(), None),
+        ]
+    );
+    assert_eq!(
+        after.get("gbc").unwrap().platform_provenance(),
+        PlatformProvenance::AppliedFromRecognition
+    );
+    // Nothing left to set: a second run writes nothing.
+    let saved = std::fs::read(&setup.config).unwrap();
+    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
+}
+
+#[test]
+fn an_undone_automatic_system_is_never_set_by_itself_again() {
+    let setup = Setup::new(&[("gbc", "gbc.dat", "Nintendo - Game Boy Color")]);
+    apply_automatic_matches(&setup.config).unwrap().unwrap();
+    // As after a restart: everything is read back from the settings.
+    let last = last_undoable_apply(&setup.registry()).unwrap();
+    undo_apply(&setup.config, &setup.revision(), &last.batch).unwrap();
+    assert_eq!(platforms(&setup.registry())[0].1, None);
+    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert_eq!(platforms(&setup.registry())[0].1, None);
+    // The person can still apply it themselves, which takes the "no" back.
+    let preview = safe_matches(&setup.registry());
+    assert_eq!(preview.len(), 1);
+    apply_safe_matches(
+        &setup.config,
+        &setup.revision(),
+        &setup.registry(),
+        &preview,
+    )
+    .unwrap();
+    assert!(
+        !setup
+            .registry()
+            .get("gbc")
+            .unwrap()
+            .automatic_system_declined
+    );
+}
+
+#[test]
+fn a_system_the_person_cleared_is_not_set_by_itself() {
+    let setup = Setup::new(&[
+        ("cleared", "c.dat", "Nintendo - Game Boy Color"),
+        ("never", "n.dat", "Nintendo - Game Boy Advance"),
+    ]);
+    setup.edit(|registry| {
+        let cleared = registry.get_mut("cleared").unwrap();
+        cleared.set_platform_by_person(Some("Game Boy Color".into()));
+        cleared.set_platform_by_person(None);
+        // Clearing what was never set is no decision.
+        registry
+            .get_mut("never")
+            .unwrap()
+            .set_platform_by_person(None);
+    });
+    apply_automatic_matches(&setup.config).unwrap().unwrap();
+    assert_eq!(
+        platforms(&setup.registry()),
+        vec![
+            ("cleared".into(), None),
+            ("never".into(), Some("Game Boy Advance".into())),
+        ]
+    );
+}
+
+#[test]
+fn a_catalogue_changed_since_its_check_is_not_set_by_itself() {
+    let setup = Setup::new(&[("gbc", "gbc.dat", "Nintendo - Game Boy Color")]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    touch(&setup.path("gbc.dat"));
+    let saved = std::fs::read(&setup.config).unwrap();
+    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
+}

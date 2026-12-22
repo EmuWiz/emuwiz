@@ -3618,11 +3618,19 @@ pub(crate) struct DatSourcesPageState {
     /// A TOSEC pack import/staging running on its own worker thread.
     tosec_job: Option<tosec_job::RunningTosecJob>,
     /// The once-per-session look at Downloads for a freshly downloaded pack.
-    pack_detect: Option<Receiver<(Vec<archivefs_core::dat::pack_detect::DetectedPack>, usize)>>,
+    pack_detect: Option<
+        Receiver<(
+            Vec<archivefs_core::dat::pack_detect::DetectedPack>,
+            pack_autodetect::Reconciled,
+        )>,
+    >,
     pack_detect_started: bool,
     /// The library change the left-off catalogues were last reconciled for.
     pack_reconcile_seen: u64,
-    pack_reconcile: Option<Receiver<usize>>,
+    pack_reconcile: Option<Receiver<pack_autodetect::Reconciled>>,
+    /// The running check is of a pack just imported into a saved list: its
+    /// results are saved when it ends.
+    pack_checks_autosave: bool,
     pack_detect_pending: Vec<archivefs_core::dat::pack_detect::DetectedPack>,
     mame_replacement_candidate: Option<MameReplacementCandidate>,
     /// Decides whether a symlinked ROM may be followed while hashing, exactly
@@ -3980,6 +3988,7 @@ impl DatSourcesPageState {
             pack_detect_started: false,
             pack_reconcile_seen: 0,
             pack_reconcile: None,
+            pack_checks_autosave: false,
             pack_detect_pending: Vec::new(),
             mame_replacement_candidate: None,
             trusted,
@@ -4818,6 +4827,7 @@ impl DatSourcesPageState {
                 self.finish_arcade_setup();
             }
             self.finish_import_autosave();
+            self.finish_pack_checks();
         }
         changed
     }
@@ -5867,18 +5877,7 @@ impl DatSourcesPageState {
                 self.no_intro_status = status;
                 self.no_intro_status_error = status_error;
                 self.no_intro_inspection = None;
-                let old_pack_ids: Vec<String> = self
-                    .draft
-                    .entries()
-                    .iter()
-                    .filter(|entry| {
-                        entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
-                    })
-                    .map(|entry| entry.id.clone())
-                    .collect();
-                for id in old_pack_ids {
-                    let _ = self.draft.remove(&id);
-                }
+                let (replaced, left_off_before) = self.take_no_intro_pack_entries();
                 let mut name_counts = std::collections::BTreeMap::<String, usize>::new();
                 for source in &report.import.accepted {
                     *name_counts.entry(source.system_name.clone()).or_default() += 1;
@@ -5919,6 +5918,11 @@ impl DatSourcesPageState {
                     );
                     let mut entry = entry;
                     entry.enabled = wanted;
+                    archivefs_core::identity_source::no_intro::carry_over_pack_choices(
+                        &mut entry,
+                        &replaced,
+                        &left_off_before,
+                    );
                     let id = entry.id.clone();
                     if let Err(error) = self.draft.add(entry) {
                         self.no_intro_action_error = Some(error.to_string());
@@ -5933,13 +5937,36 @@ impl DatSourcesPageState {
                 // A new catalogue set: let identification look again at games
                 // that were in no catalogue (see finish_tosec_activation).
                 self.identity_enrichment_generation += 1;
-                // New catalogues are checked straight away so their systems
-                // are offered without a separate step. Reads DAT files only;
-                // Apply still waits for the person.
+                // New catalogues are checked straight away, the checks are
+                // saved, and the systems that are certain are then set by
+                // the reconcile (see `finish_pack_checks`). Reads DAT files
+                // only.
+                let clean = !self.is_dirty();
                 self.start_validate_matching(true);
+                self.pack_checks_autosave = clean && self.job.is_some();
             }
             Err(error) => self.no_intro_action_error = Some(error),
         }
+    }
+
+    /// Takes every No-Intro pack catalogue out of the list, for the ones that
+    /// replace them. Returns them with the ids EmuWiz had left off by itself.
+    fn take_no_intro_pack_entries(
+        &mut self,
+    ) -> (Vec<DatSourceEntry>, std::collections::BTreeSet<String>) {
+        let replaced: Vec<DatSourceEntry> = self
+            .draft
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
+            })
+            .cloned()
+            .collect();
+        for entry in &replaced {
+            let _ = self.draft.remove(&entry.id);
+        }
+        (replaced, pack_autodetect::left_off_pack_ids())
     }
 
     fn rollback_no_intro_pack(&mut self) {
@@ -5958,18 +5985,7 @@ impl DatSourcesPageState {
                 let (status, status_error) = load_no_intro_lifecycle_status();
                 self.no_intro_status = status;
                 self.no_intro_status_error = status_error;
-                let old_pack_ids: Vec<String> = self
-                    .draft
-                    .entries()
-                    .iter()
-                    .filter(|entry| {
-                        entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
-                    })
-                    .map(|entry| entry.id.clone())
-                    .collect();
-                for id in old_pack_ids {
-                    let _ = self.draft.remove(&id);
-                }
+                let (replaced, left_off_before) = self.take_no_intro_pack_entries();
                 let mut name_counts = std::collections::BTreeMap::<String, usize>::new();
                 for source in &report.import.accepted {
                     *name_counts.entry(source.system_name.clone()).or_default() += 1;
@@ -5999,6 +6015,12 @@ impl DatSourcesPageState {
                             DatSourceKind::File,
                         )
                     };
+                    let mut entry = entry;
+                    archivefs_core::identity_source::no_intro::carry_over_pack_choices(
+                        &mut entry,
+                        &replaced,
+                        &left_off_before,
+                    );
                     if let Err(error) = self.draft.add(entry) {
                         self.no_intro_action_error = Some(error.to_string());
                         break;
@@ -7300,6 +7322,7 @@ impl DatSourcesPageState {
                 draft.platform_recognised_from = saved.platform_recognised_from.clone();
                 draft.recognition_receipt = saved.recognition_receipt.clone();
                 draft.platform_chosen_by_person = saved.platform_chosen_by_person;
+                draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }
         self.saved = applied.registry;
@@ -7357,6 +7380,7 @@ impl DatSourcesPageState {
                 draft.platform_recognised_from = saved.platform_recognised_from.clone();
                 draft.recognition_receipt = saved.recognition_receipt.clone();
                 draft.platform_chosen_by_person = saved.platform_chosen_by_person;
+                draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }
         self.saved = undone.registry;
