@@ -380,6 +380,12 @@ fn judge_saved_row(
     }
 }
 
+/// The saved states that only say one catalogue did not settle the game. They
+/// are no answer from the system's other catalogues: such a row neither stops
+/// the game being tried against the whole set nor the set's own "listed in
+/// none" being saved. Every other state does both.
+const UNLISTED_STATES: &str = "('no_match', 'no_usable_evidence')";
+
 impl Database {
     /// For each library game with saved DAT results, the catalogues they
     /// came from.
@@ -405,16 +411,15 @@ impl Database {
         Ok(sources)
     }
 
-    /// The games and catalogues whose saved result only says that this one
-    /// catalogue did not settle the game: "not in this catalogue" or no
-    /// usable evidence. It says nothing about the system's other catalogues.
+    /// The games and catalogues whose saved result is one of
+    /// [`UNLISTED_STATES`].
     pub fn saved_dat_unlisted_sources(&self) -> Result<std::collections::HashSet<(i64, String)>> {
         let mut statement = self
             .connection
-            .prepare(
+            .prepare(&format!(
                 "SELECT DISTINCT archive_id, dat_source_id FROM library_dat_identities \
-                 WHERE verification_state IN ('no_match', 'no_usable_evidence')",
-            )
+                 WHERE verification_state IN {UNLISTED_STATES}"
+            ))
             .map_err(|error| db_error("failed to prepare unlisted DAT result list", error))?;
         statement
             .query_map([], |row| {
@@ -1321,7 +1326,7 @@ impl Database {
     /// against every catalogue in `set` and is listed in none, replacing the
     /// game's earlier record. A game is skipped (and not counted) when it is
     /// no longer at that path, or when any catalogue of the set now has a
-    /// saved result for it. Records of games in `matched` are removed: those
+    /// saved result for it other than [`UNLISTED_STATES`]. Records of games in `matched` are removed: those
     /// games now have a result. Sets no record names any more are removed.
     /// Returns the games whose record was written.
     pub fn record_catalogue_set_no_matches(
@@ -1364,8 +1369,11 @@ impl Database {
             for (source_id, _) in &set.catalogues {
                 has_result |= tx
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
-                         WHERE archive_id = ?1 AND dat_source_id = ?2)",
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
+                             WHERE archive_id = ?1 AND dat_source_id = ?2 \
+                             AND verification_state NOT IN {UNLISTED_STATES})"
+                        ),
                         params![archive_id, source_id],
                         |row| row.get::<_, bool>(0),
                     )

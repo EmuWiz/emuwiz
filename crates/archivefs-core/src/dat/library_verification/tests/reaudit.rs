@@ -2884,6 +2884,135 @@ mod first_matching {
                 ("Nobody Lists Me", tape("Nobody lists me")),
             );
             assert!(is_planned(&c.plan(), 5), "another set: tried again");
+
+            // Off and on again: the answer for that very set still holds.
+            let added = c.dats.pop().unwrap();
+            assert!(!is_planned(&c.plan(), 5), "the set it was settled for");
+            c.dats.push(added);
+            assert!(is_planned(&c.plan(), 5));
+        }
+
+        fn set_state(c: &C64Library, id: i64, state: &str) {
+            let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE library_dat_identities SET verification_state = ?2 WHERE archive_id = ?1",
+                    rusqlite::params![id, state],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+
+        fn current_set(c: &C64Library) -> crate::database::CatalogueSet {
+            crate::database::CatalogueSet::new(
+                C64,
+                c.dats
+                    .iter()
+                    .map(|(id, _, _)| (id.clone(), c.digest(id)))
+                    .collect(),
+            )
+        }
+
+        #[test]
+        fn a_game_without_usable_evidence_in_one_list_is_tried_and_then_left_alone() {
+            let mut c = c64_checked_against_one_list();
+            set_state(&c, 5, "no_usable_evidence");
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            // The whole set gives no usable evidence either: an automatic run
+            // does not try the game again.
+            assert!(is_planned(&c.plan(), 5));
+            Database::open_existing(&c.f.db)
+                .unwrap()
+                .record_dat_recheck_attempts(
+                    "catalogue-set:Commodore 64",
+                    Some(&current_set(&c).sha256()),
+                    &[(
+                        5,
+                        c.f.root.join("unlisted.tap"),
+                        "Not settled by c64-arcade: no usable content evidence".into(),
+                    )],
+                )
+                .unwrap();
+            let mut automatic = c.plan();
+            automatic.for_automatic_run();
+            assert!(!is_planned(&automatic, 5));
+
+            // Read and listed in none: settled for every kind of run.
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert!(c.not_listed_rows().iter().any(|row| row.0 == 5));
+            assert!(!is_planned(&c.plan(), 5));
+        }
+
+        /// Any other saved answer from one list still counts as checked, and
+        /// still stops "listed in none" being saved over it.
+        #[test]
+        fn other_saved_answers_still_block_the_set_check_and_its_record() {
+            let mut c = c64_checked_against_one_list();
+            let facts = Database::open_read_only(&c.f.db)
+                .unwrap()
+                .library_dat_identities_for_item(5)
+                .unwrap()
+                .remove(0);
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            let set = current_set(&c);
+            let record = |c: &C64Library| {
+                Database::open_existing(&c.f.db)
+                    .unwrap()
+                    .record_catalogue_set_no_matches(
+                        &set,
+                        &[(5, c.f.root.join("unlisted.tap"), facts.clone())],
+                        &[],
+                    )
+                    .unwrap()
+            };
+            for state in [
+                "verified_single_match",
+                "ambiguous_multiple_candidates",
+                "conflicting",
+                "probable",
+                "filename_only_not_verified",
+            ] {
+                set_state(&c, 5, state);
+                assert!(!is_planned(&c.plan(), 5), "{state}");
+                assert!(record(&c).is_empty(), "{state}");
+            }
+            for state in ["no_match", "no_usable_evidence"] {
+                set_state(&c, 5, state);
+                assert_eq!(record(&c), vec![5], "{state}");
+            }
+        }
+
+        #[test]
+        fn a_zip_in_neither_list_is_not_read_again() {
+            let mut c = c64();
+            c.dats.truncate(1);
+            c.f.zip("pack.zip", "pack.tap", &tape("In no list"));
+            c.f.add(7, "pack.zip", None, Some(C64));
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(
+                rows_of(&c, 7),
+                vec![("c64-adventure".to_string(), "no_match".to_string())]
+            );
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            assert!(is_planned(&c.plan(), 7));
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert!(c.not_listed_rows().iter().any(|row| row.0 == 7));
+            assert!(!is_planned(&c.plan(), 7), "settled");
         }
 
         /// Screening takes the hashes saved with the earlier answer instead
