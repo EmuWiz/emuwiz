@@ -101,13 +101,15 @@ fn executable(path: &Path) -> bool {
     regular(path)
 }
 
-/// The installation the player chose in Emulator Setup wins over every other
-/// one found; see [`crate::emulator_install_choice::prefer_chosen`].
+/// The installation the player chose in Emulator Setup is the only one
+/// kept. A chosen program that has gone, or choices that cannot be read,
+/// keep none: Play refuses rather than start another copy (see
+/// [`crate::emulator_install_choice::prefer_chosen_installation`]).
 fn executable_candidates(roots: &CemuProfileDiscoveryRoots) -> Vec<CemuExecutable> {
-    crate::emulator_install_choice::prefer_chosen(
+    crate::emulator_install_choice::prefer_chosen_installation(
         "Cemu",
         executable_candidates_all(roots),
-        |executable| &executable.path,
+        |executable| crate::emulator_install_choice::Found::Program(&executable.path),
     )
 }
 
@@ -998,9 +1000,11 @@ mod chosen_installation_tests {
     use std::fs;
 
     /// With two installations found, the one the player chose in Emulator
-    /// Setup is the only executable the launch is built for.
+    /// Setup is the only executable the launch is built for. A chosen one
+    /// that has gone, or choices that cannot be read, leave none: Play never
+    /// falls back to the other copy.
     #[test]
-    fn the_chosen_installation_alone_is_offered_for_launch() {
+    fn the_chosen_installation_alone_is_offered_and_a_gone_one_offers_none() {
         let _guard = crate::emulator_install_choice::test_guard();
         let directory = tempfile::tempdir().unwrap();
         let mut programs = Vec::new();
@@ -1024,6 +1028,7 @@ mod chosen_installation_tests {
                 .map(|executable| executable.path)
                 .collect()
         };
+        crate::emulator_install_choice::set_in_memory_for_test("Cemu", None);
         let before = paths(&roots);
         assert!(programs.iter().all(|program| before.contains(program)));
         crate::emulator_install_choice::set_in_memory_for_test(
@@ -1033,16 +1038,22 @@ mod chosen_installation_tests {
             }),
         );
         let chosen = paths(&roots);
-        // A chosen installation that has gone falls back to the adapter's rules.
+        // A chosen installation that has gone: nothing, never the other one.
         crate::emulator_install_choice::set_in_memory_for_test(
             "Cemu",
             Some(crate::emulator_install_choice::Choice::Path {
                 path: directory.path().join("gone"),
             }),
         );
-        let fallback = paths(&roots);
+        let gone = paths(&roots);
         crate::emulator_install_choice::set_in_memory_for_test("Cemu", None);
+        crate::emulator_install_choice::set_unreadable_for_test(Some(
+            directory.path().join("choices.json.unreadable-1"),
+        ));
+        let unreadable = paths(&roots);
+        crate::emulator_install_choice::set_unreadable_for_test(None);
         assert_eq!(chosen, vec![programs[1].clone()]);
-        assert_eq!(fallback, before);
+        assert!(gone.is_empty(), "{gone:?}");
+        assert!(unreadable.is_empty(), "{unreadable:?}");
     }
 }

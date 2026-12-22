@@ -8,7 +8,6 @@ use crate::*;
 use archivefs_core::launch::unverified_media::MediaSystemEvidence;
 
 use super::controller::disc_files_diagnostic;
-use super::profile_resolution::ppsspp::PpssppResolutionInputs;
 use super::profile_resolution::{
     DuckStationLaunchAuthority, DuckStationLaunchSelection, DuckStationResolutionInputs,
     select_for_launch,
@@ -1632,28 +1631,15 @@ impl ReadinessSources<'_> {
             managed_appimage_explicit_executables(&managed_appimage_installs, "PPSSPP");
         let managed_rpcs3_appimages: Vec<PathBuf> =
             managed_appimage_explicit_executables(&managed_appimage_installs, "RPCS3");
-        // The user's persisted RPCS3 executable choice (Emulator Setup). It
-        // decides between several discovered AppImages; it never adds a
-        // guessed candidate and is refused with an explanation when stale.
-        let rpcs3_selected_executable: Option<PathBuf> = self
-            .readiness
-            .emulator_setup_overrides
-            .executable(crate::emulator_setup_overrides::OverridableEmulator::Rpcs3)
-            .map(Path::to_path_buf);
         let managed_duckstation_appimages: Vec<PathBuf> =
             managed_appimage_explicit_executables(&managed_appimage_installs, "DuckStation");
         let managed_xemu_appimages: Vec<PathBuf> =
             managed_appimage_explicit_executables(&managed_appimage_installs, "xemu");
-        let ppsspp_launch_roots =
-            PpssppResolutionInputs::from_environment(&self.readiness.emulator_setup_overrides)
-                .ok()
-                .map(|inputs| {
-                    let mut roots = inputs.roots;
-                    roots
-                        .explicit_executables
-                        .extend(managed_ppsspp_appimages.iter().cloned());
-                    roots
-                });
+        // The same roots every page uses to find the PPSSPP Play starts.
+        let ppsspp_launch_roots = super::play_copy::ppsspp_play_roots(
+            &self.readiness.emulator_setup_overrides,
+            &managed_ppsspp_appimages,
+        );
         // Launch consumes the shared resolver's answer for DuckStation: only
         // the pair it authorises is offered, and a refusal blocks DuckStation
         // outright instead of falling back to a separate discovery.
@@ -1727,10 +1713,11 @@ impl ReadinessSources<'_> {
                 }
             }));
         }
-        if let Ok(mut roots) =
-            archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots::from_environment()
-        {
-            roots.selected_executable = rpcs3_selected_executable.clone();
+        // The same roots Play's RPCS3 launch context and every page use.
+        if let Some(roots) = super::play_copy::rpcs3_play_roots(
+            &self.readiness.emulator_setup_overrides,
+            &managed_rpcs3_appimages,
+        ) {
             let discovery = archivefs_core::patch_manager::discover_rpcs3_profiles(&roots);
             let request = archivefs_core::patch_manager::Rpcs3GameRequest {
                 verified_ps3_title_id: verified_facts.iter().find_map(|fact| match fact {
@@ -1785,9 +1772,7 @@ impl ReadinessSources<'_> {
                 }
             }));
         }
-        if let Ok(roots) =
-            archivefs_core::patch_manager::MelonDsProfileDiscoveryRoots::from_environment()
-        {
+        if let Some(roots) = crate::emulator_setup::play_copy::melonds_play_roots() {
             let discovery = archivefs_core::patch_manager::discover_melonds_profiles(&roots);
             standalone_profiles.extend(discovery.profiles.iter().map(|profile| {
                 archivefs_core::launch::StandaloneProfileInput {
@@ -2025,28 +2010,18 @@ impl ReadinessSources<'_> {
                     _ => None,
                 }),
             });
-        let rpcs3_context =
-            archivefs_core::patch_manager::Rpcs3ProfileDiscoveryRoots::from_environment()
-                .ok()
-                .map(|mut roots| {
-                    // Already-validated EmuWiz-managed RPCS3 AppImage (if
-                    // any) as a caller-confirmed explicit executable. Empty
-                    // -> no-op, behaviour unchanged.
-                    roots
-                        .explicit_executables
-                        .extend(managed_rpcs3_appimages.iter().cloned());
-                    roots.selected_executable = rpcs3_selected_executable.clone();
-                    launch_readiness_page::Rpcs3LaunchContext {
-                        discovery: archivefs_core::patch_manager::discover_rpcs3_profiles(&roots),
-                        roots,
-                        verified_ps3_title_id: verified_facts.iter().find_map(|fact| match fact {
-                            archivefs_core::launch::VerifiedIdentityFact::Ps3TitleId(id) => {
-                                Some(id.clone())
-                            }
-                            _ => None,
-                        }),
-                    }
-                });
+        let rpcs3_context = super::play_copy::rpcs3_play_roots(
+            &self.readiness.emulator_setup_overrides,
+            &managed_rpcs3_appimages,
+        )
+        .map(|roots| launch_readiness_page::Rpcs3LaunchContext {
+            discovery: archivefs_core::patch_manager::discover_rpcs3_profiles(&roots),
+            roots,
+            verified_ps3_title_id: verified_facts.iter().find_map(|fact| match fact {
+                archivefs_core::launch::VerifiedIdentityFact::Ps3TitleId(id) => Some(id.clone()),
+                _ => None,
+            }),
+        });
         // The chosen program, else an already-validated EmuWiz-managed
         // AppImage. MCPX/BIOS/EEPROM/HDD readiness stays separate: the xemu
         // command planner checks it at preflight.
@@ -2064,19 +2039,18 @@ impl ReadinessSources<'_> {
                 _ => None,
             }),
         });
-        let melonds_context =
-            archivefs_core::patch_manager::MelonDsProfileDiscoveryRoots::from_environment()
-                .ok()
-                .map(|roots| launch_readiness_page::MelonDsLaunchContext {
-                    discovery: archivefs_core::patch_manager::discover_melonds_profiles(&roots),
-                    roots,
-                    verified_game_key: verified_facts.iter().find_map(|fact| match fact {
-                        archivefs_core::launch::VerifiedIdentityFact::NintendoDsGameKey(key) => {
-                            Some(key.clone())
-                        }
-                        _ => None,
-                    }),
-                });
+        let melonds_context = crate::emulator_setup::play_copy::melonds_play_roots().map(|roots| {
+            launch_readiness_page::MelonDsLaunchContext {
+                discovery: archivefs_core::patch_manager::discover_melonds_profiles(&roots),
+                roots,
+                verified_game_key: verified_facts.iter().find_map(|fact| match fact {
+                    archivefs_core::launch::VerifiedIdentityFact::NintendoDsGameKey(key) => {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                }),
+            }
+        });
         let xenia_context =
             game_identity_report.map(|report| launch_readiness_page::XeniaLaunchContext {
                 discovery: xenia_discovery,
