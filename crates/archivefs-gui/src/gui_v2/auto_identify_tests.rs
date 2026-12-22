@@ -731,3 +731,16 @@ fn pause_says_pausing_until_the_pass_and_the_count_have_really_stopped() {
     state.resume(now);
     assert!(state.counts_wanted(ready()));
 }
+
+#[test]
+fn a_profile_that_has_not_scanned_is_not_a_problem_but_a_lost_library_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("library.sqlite3");
+    let error = "database error: library database does not exist at /x/library.sqlite3";
+    assert!(never_scanned_at(error, &database));
+    // Any other error stays an error.
+    assert!(!never_scanned_at("database error: disk is full", &database));
+    // A library that may have existed keeps the warning.
+    std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
+    assert!(!never_scanned_at(error, &database));
+}

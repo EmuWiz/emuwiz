@@ -108,6 +108,8 @@ pub(super) struct State {
     pub totals: Totals,
     /// Why the last pass could not run (shown until the next one does).
     pub problem: Option<String>,
+    /// The profile has no library yet (never scanned): not a problem.
+    pub nothing_scanned: bool,
     /// The exact technical reason behind `problem`, shown under Advanced.
     pub problem_details: Option<String>,
     /// The Activity entry of the running pass, so a background pass shows up
@@ -165,6 +167,7 @@ impl Default for State {
             running: None,
             totals: Totals::default(),
             problem: None,
+            nothing_scanned: false,
             problem_details: None,
             backup_taken: None,
             up_to_date: false,
@@ -415,7 +418,8 @@ impl State {
                 self.counts_receiver = None;
             }
             Ok(Err(error)) => {
-                self.counts_error = Some(error);
+                self.nothing_scanned = is_never_scanned(&error);
+                self.counts_error = (!self.nothing_scanned).then_some(error);
                 self.counts_receiver = None;
             }
             Err(TryRecvError::Disconnected) => {
@@ -563,7 +567,8 @@ impl State {
                 }
             }
             Err(error) => {
-                self.problem = Some(error);
+                self.nothing_scanned = is_never_scanned(&error);
+                self.problem = (!self.nothing_scanned).then_some(error);
                 self.problem_details = None;
                 self.ask(now + AFTER_REFUSAL);
             }
@@ -606,6 +611,9 @@ impl State {
         }
         if let Some(problem) = &self.problem {
             return format!("Waiting to try again: {problem}");
+        }
+        if self.nothing_scanned {
+            return "Nothing is scanned yet. This starts by itself once you add a game folder and scan it.".into();
         }
         if self.waiting_for_other_work {
             if let Some(game) = &self.gaming {
@@ -925,6 +933,18 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
     }
     lines.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     lines.into_iter().map(|(_, line)| line).take(12).collect()
+}
+
+/// True when `error` is only "there is no library database" and nothing
+/// suggests a library ever existed: a profile that has not scanned yet. Any
+/// other error, or a library that may have gone missing, stays an error.
+fn is_never_scanned(error: &str) -> bool {
+    archivefs_core::default_database_path().is_ok_and(|path| never_scanned_at(error, &path))
+}
+
+fn never_scanned_at(error: &str, database: &std::path::Path) -> bool {
+    error.contains("library database does not exist")
+        && archivefs_core::library_absence(database) == archivefs_core::LibraryAbsence::NeverCreated
 }
 
 fn count(n: usize) -> String {
