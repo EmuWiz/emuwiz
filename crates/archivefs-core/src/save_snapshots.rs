@@ -633,13 +633,16 @@ pub fn create_snapshot_of_file_for(
 
 /// [`create_snapshot_checked`] of `request.location`, with its files taken from
 /// `source`.
+/// Decides, from what was copied, whether the save stayed the same throughout.
+type StayedTheSame<'a> = dyn Fn(&[SaveArtifact]) -> bool + 'a;
+
 /// `unsure`: only from [`create_snapshot_while_unsure`], which then decides,
 /// from what was copied, whether the save stayed the same throughout.
 fn create_snapshot_from(
     source: &Path,
     request: &SaveSnapshotRequest,
     still_consistent: &dyn Fn() -> bool,
-    unsure: Option<&dyn Fn(&[SaveArtifact]) -> bool>,
+    unsure: Option<&StayedTheSame<'_>>,
 ) -> Result<SaveSnapshot, SaveSnapshotError> {
     let source = validate_source(source)?;
     match (request.emulator_use, unsure.is_some()) {
