@@ -164,7 +164,10 @@ fn a_native_copy_is_named_with_its_program_settings_folder_and_core() {
     );
     assert_eq!(facts.save_folders_state, SaveFoldersState::Known);
     assert!(facts.save_folders.is_empty(), "not set is Known and empty");
-    assert_eq!(facts.config_file, None);
+    assert_eq!(
+        facts.config_file,
+        Some(PathBuf::from("/home/p/.config/retroarch/retroarch.cfg"))
+    );
 }
 
 #[test]
