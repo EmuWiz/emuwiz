@@ -404,55 +404,56 @@ pub(crate) const FIRST_SAVE_LOADED: &str = "RetroArch has this game open and it 
 pub(crate) const FIRST_SAVE_MAYBE: &str = "RetroArch was open. If you were playing this game, quit it in RetroArch, then check that its save is beside the game in the new folder";
 
 /// Whether a first save of `games` could land beside them in the old folder
-/// while RetroArch has them: only where RetroArch keeps saves beside games.
+/// while RetroArch has them: only where a RetroArch profile keeps a first
+/// save beside the game (decided per profile from its `savefile_directory`).
 fn first_save_risk(games: &[&Path], locations: &RetroArchSaveLocations) -> RetroArchHas {
-    #[cfg(test)]
-    let _ = games;
-    #[cfg(test)]
-    return TEST_FIRST_SAVE.with(|t| {
-        let (beside, has) = *t.borrow();
-        if beside || locations.directories.is_empty() {
-            has
-        } else {
-            RetroArchHas::NotRunning
-        }
-    });
-    #[cfg(not(test))]
-    {
-        let beside = locations.directories.is_empty()
-            || crate::dat::rom_organisation::game_rename::retroarch_keeps_saves_beside_games();
-        if !beside {
-            return RetroArchHas::NotRunning;
-        }
-        crate::retroarch_playlist_relink::retroarch_has_open(games)
+    if !locations.first_save_beside {
+        return RetroArchHas::NotRunning;
     }
+    locations.retroarch_has(games)
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Tests: (RetroArch keeps saves beside games, what RetroArch has open).
-    pub(crate) static TEST_FIRST_SAVE: std::cell::RefCell<(bool, RetroArchHas)> =
-        const { std::cell::RefCell::new((false, RetroArchHas::NotRunning)) };
-}
+/// Undo notice (O8): RetroArch is open, and EmuWiz cannot tell which game.
+pub(crate) const FIRST_SAVE_MAYBE_UNDO: &str = "RetroArch was open. If you were playing this game, quit it in RetroArch, then check that its save is beside the game in its old folder";
 
 /// Undo (O8): saved progress made at the new place since the move. Undo
 /// takes only what the move took, so such a save would stay behind; Undo is
 /// refused, naming it, and nothing at the old place is overwritten.
-pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<(), String> {
+/// `Ok(Some(notice))` when RetroArch is open and cannot be read.
+pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<Option<&'static str>, String> {
     let locations = save_locations();
     let known: Vec<&Path> = plan
         .members()
         .flat_map(|m| [m.source_path.as_path(), m.destination_path.as_path()])
         .collect();
+    let mut notice = None;
     if locations.retroarch_running {
+        // Undo takes back the saves the move brought: as the move, never
+        // while RetroArch may be writing them.
+        let mut brings_saves = false;
+        for m in plan.members() {
+            brings_saves |= find_retroarch_saves(m.destination_path, &locations)?
+                .iter()
+                .any(|save| known.contains(&save.as_path()));
+        }
+        if brings_saves {
+            return Err(
+                "RetroArch is running and may be writing this game's progress; close it first"
+                    .into(),
+            );
+        }
         let games: Vec<&Path> = plan
             .members()
             .map(|m| m.destination_path.as_path())
             .collect();
-        if first_save_risk(&games, &locations) == RetroArchHas::Loaded {
-            return Err(
-                "RetroArch has this game open: a save it writes when you quit would stay in the new folder after Undo. Quit the game in RetroArch first".into(),
-            );
+        match first_save_risk(&games, &locations) {
+            RetroArchHas::Loaded => {
+                return Err(
+                    "RetroArch has this game open: a save it writes when you quit would stay in the new folder after Undo. Quit the game in RetroArch first".into(),
+                );
+            }
+            RetroArchHas::CannotTell => notice = Some(FIRST_SAVE_MAYBE_UNDO),
+            RetroArchHas::NotRunning => {}
         }
     }
     for m in plan.members() {
@@ -474,7 +475,7 @@ pub(crate) fn no_progress_made_since_move(plan: &Plan) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(notice)
 }
 
 fn save_locations() -> RetroArchSaveLocations {

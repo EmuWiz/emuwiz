@@ -239,7 +239,7 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
         }
         published.push(identity);
     }
-    super::plan::no_progress_made_since_move(fwd)?;
+    let first_save_notice = super::plan::no_progress_made_since_move(fwd)?;
     let retired: Vec<_> = fwd.members().map(|m| m.retired_path.cloned()).collect();
     let (steps, pnr) = super::shape::undo(
         fwd.strategy,
@@ -276,9 +276,12 @@ pub fn plan_undo(ctx: &Context<'_>, txn_id: &str) -> Result<Plan, String> {
         point_of_no_return: pnr,
         retention: fwd.retention,
         dependency_digest: fwd.dependency_digest.clone(),
-        effects: vec![
-            "restores the original to its library location and the catalogue to name it".into(),
-        ],
+        effects: std::iter::once(
+            "restores the original to its library location and the catalogue to name it",
+        )
+        .chain(first_save_notice)
+        .map(String::from)
+        .collect(),
         filesystems: filesystems(fwd)?,
         filesystem_policy: fwd.filesystem_policy,
         published_identity: published.into_iter().next(),

@@ -92,16 +92,22 @@ pub fn retroarch_has_open_in(
     proc_root: &std::path::Path,
     games: &[&std::path::Path],
 ) -> RetroArchHas {
+    let (running, open) = retroarch_open_paths_in(proc_root);
+    retroarch_has_among(running, &open, games)
+}
+
+/// What every running RetroArch names on its command line or holds open,
+/// read once from `/proc` (read-only); `false` when none runs. A batch reads
+/// this once and asks [`retroarch_has_among`] for each game.
+pub fn retroarch_open_paths() -> (bool, Vec<std::path::PathBuf>) {
+    retroarch_open_paths_in(std::path::Path::new("/proc"))
+}
+
+/// [`retroarch_open_paths`] with the process table at `proc_root` (tests).
+pub fn retroarch_open_paths_in(proc_root: &std::path::Path) -> (bool, Vec<std::path::PathBuf>) {
     use std::os::unix::ffi::OsStrExt;
-    let names = |path: &std::path::Path| {
-        games.iter().any(|game| {
-            let game = game.as_os_str().as_bytes();
-            let path = path.as_os_str().as_bytes();
-            path == game
-                || (path.len() > game.len() && path.starts_with(game) && path[game.len()] == b'#')
-        })
-    };
     let mut running = false;
+    let mut open = Vec::new();
     for entry in std::fs::read_dir(proc_root).into_iter().flatten().flatten() {
         if !entry
             .file_name()
@@ -119,27 +125,46 @@ pub fn retroarch_has_open_in(
         }
         running = true;
         let command_line = std::fs::read(process.join("cmdline")).unwrap_or_default();
-        if command_line
-            .split(|byte| *byte == 0)
-            .filter(|argument| !argument.is_empty())
-            .any(|argument| names(std::path::Path::new(std::ffi::OsStr::from_bytes(argument))))
-        {
-            return RetroArchHas::Loaded;
-        }
-        if std::fs::read_dir(process.join("fd"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-            .any(|open| names(&open))
-        {
-            return RetroArchHas::Loaded;
-        }
+        open.extend(
+            command_line
+                .split(|byte| *byte == 0)
+                .filter(|argument| !argument.is_empty())
+                .map(|argument| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(argument))),
+        );
+        open.extend(
+            std::fs::read_dir(process.join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok()),
+        );
     }
-    if running {
-        RetroArchHas::CannotTell
+    (running, open)
+}
+
+/// [`RetroArchHas`] for `games` from what [`retroarch_open_paths`] read: a
+/// path equal to a game, or a `#member` of it, means it is loaded.
+pub fn retroarch_has_among(
+    running: bool,
+    open: &[std::path::PathBuf],
+    games: &[&std::path::Path],
+) -> RetroArchHas {
+    use std::os::unix::ffi::OsStrExt;
+    if !running {
+        return RetroArchHas::NotRunning;
+    }
+    let names = |path: &std::path::Path| {
+        games.iter().any(|game| {
+            let game = game.as_os_str().as_bytes();
+            let path = path.as_os_str().as_bytes();
+            path == game
+                || (path.len() > game.len() && path.starts_with(game) && path[game.len()] == b'#')
+        })
+    };
+    if open.iter().any(|path| names(path)) {
+        RetroArchHas::Loaded
     } else {
-        RetroArchHas::NotRunning
+        RetroArchHas::CannotTell
     }
 }
 

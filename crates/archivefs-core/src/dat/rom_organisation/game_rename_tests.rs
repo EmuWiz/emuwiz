@@ -3580,3 +3580,62 @@ fn a_case_only_collision_between_two_windowed_renames_is_caught() {
     let dir = games[0].0.parent().unwrap();
     assert!(!dir.join("Same.nes").exists() && !dir.join("SAME.nes").exists());
 }
+
+/// O8 (reviewer C B1): a game with no save yet that RetroArch has loaded is
+/// not renamed (its first save would keep the old name), wherever RetroArch
+/// keeps saves; open with another game it is renamed with a notice.
+#[test]
+fn a_game_retroarch_has_loaded_without_a_save_yet_is_not_renamed() {
+    let lib = Lib::new("Zelda.nes", Some("nes"));
+    let saves = lib.temp.path().join("saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    let loaded = RetroArchSaveLocations {
+        directories: vec![saves],
+        retroarch_running: true,
+        retroarch_open: vec![lib.game.clone()],
+        ..Default::default()
+    };
+    let error = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &loaded).unwrap_err();
+    assert_eq!(error, super::game_rename::FIRST_SAVE_RENAME);
+    assert!(lib.game.exists());
+
+    let other = RetroArchSaveLocations {
+        retroarch_open: vec![lib.temp.path().join("Other.nes")],
+        ..loaded.clone()
+    };
+    let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &other).unwrap();
+    assert!(
+        preview
+            .notes
+            .iter()
+            .any(|n| n == super::game_rename::FIRST_SAVE_RENAME_MAYBE),
+        "{:?}",
+        preview.notes
+    );
+}
+
+/// O8 (reviewer C B2): where a first save lands is decided per profile from
+/// `savefile_directory` (and `savefiles_in_content_dir`) alone: a save-state
+/// folder never counts, an unset or missing save folder means beside.
+#[test]
+fn a_first_save_lands_beside_the_game_unless_the_profile_has_a_save_folder() {
+    for (cfg, make, beside) in [
+        ("", false, true),
+        ("savefile_directory = \"default\"\n", false, true),
+        ("savefile_directory = \"~/saves\"\n", true, false),
+        ("savefile_directory = \"~/saves\"\n", false, true),
+        ("savestate_directory = \"~/saves\"\n", true, true),
+        (
+            "savefile_directory = \"~/saves\"\nsavefiles_in_content_dir = \"true\"\n",
+            true,
+            true,
+        ),
+    ] {
+        let (home, env) = retroarch_home(cfg);
+        if make {
+            std::fs::create_dir_all(home.path().join("saves")).unwrap();
+        }
+        let found = RetroArchSaveLocations::discover_in(&env);
+        assert_eq!(found.first_save_beside, beside, "{cfg:?} folder {make}");
+    }
+}

@@ -1474,6 +1474,11 @@ impl Run<'_, '_, '_> {
         {
             super::plan::no_new_saved_progress(p).map_err(StepError::Refused)?;
         }
+        // An interrupted Undo resumed later: a save made at the new place
+        // meanwhile would be left behind (O8), as at its start.
+        if !compensating && !towards_destination && matches!(p.kind, PlanKind::Undo { .. }) {
+            super::plan::no_progress_made_since_move(p).map_err(StepError::Refused)?;
+        }
         // Re-prove the content the row is about to name, and that the
         // original is unmodified (I6), immediately before the swap.
         let source = capture_identity(m.source_path);

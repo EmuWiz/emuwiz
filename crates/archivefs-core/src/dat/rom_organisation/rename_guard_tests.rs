@@ -1440,3 +1440,26 @@ fn bulk_rename_still_refuses_saves_the_one_game_rename_refuses() {
         "{reason}"
     );
 }
+
+/// O8 (reviewer C B1): Bulk Rename holds back only the game RetroArch has
+/// loaded without a save yet, with the reason, and carries on with the rest.
+#[test]
+fn bulk_rename_holds_back_only_the_game_retroarch_has_loaded() {
+    let mut lib = Lib::new();
+    let loaded = lib.game("nes", "Quest.nes", "nes");
+    let free = lib.game("nes", "Other.nes", "nes");
+    let locations = RetroArchSaveLocations {
+        retroarch_running: true,
+        retroarch_open: vec![loaded.clone()],
+        ..Default::default()
+    };
+    let mut plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&loaded, "Quest (USA).nes"), (&free, "Other (USA).nes")],
+    );
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 1);
+    let rows = statuses(&plan);
+    assert_eq!(rows["Quest.nes"].0, OrganisationStatus::Blocked);
+    assert!(rows["Quest.nes"].1.contains("RetroArch has this game open"));
+    assert_eq!(rows["Other.nes"].0, OrganisationStatus::Suggested);
+}

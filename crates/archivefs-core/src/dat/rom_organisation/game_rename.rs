@@ -318,6 +318,12 @@ pub struct RetroArchSaveLocations {
     /// RetroArch was running when this was read: it may be playing the game
     /// and write its save under the old name, so saves are not renamed then.
     pub retroarch_running: bool,
+    /// What a running RetroArch names on its command line or holds open,
+    /// read once with `retroarch_running` (a batch never scans per game).
+    pub retroarch_open: Vec<PathBuf>,
+    /// A RetroArch profile may write a game's first battery save beside the
+    /// game (see [`first_save_lands_beside`]).
+    pub first_save_beside: bool,
 }
 
 impl RetroArchSaveLocations {
@@ -330,6 +336,9 @@ impl RetroArchSaveLocations {
             ),
         );
         locations.retroarch_running = crate::retroarch_playlist_relink::retroarch_is_running();
+        if locations.retroarch_running {
+            locations.retroarch_open = crate::retroarch_playlist_relink::retroarch_open_paths().1;
+        }
         locations
     }
 
@@ -347,11 +356,15 @@ impl RetroArchSaveLocations {
                 return Self {
                     directories: Vec::new(),
                     uncheckable: vec![format!("RetroArch settings could not be read ({error})")],
-                    retroarch_running: false,
+                    first_save_beside: true,
+                    ..Self::default()
                 };
             }
         };
-        let mut locations = Self::default();
+        let mut locations = Self {
+            first_save_beside: first_save_lands_beside(&report),
+            ..Self::default()
+        };
         for profile in &report.profiles {
             // A settings file that exists but was not read completely could
             // name a save folder this check never sees.
@@ -403,36 +416,108 @@ impl RetroArchSaveLocations {
     }
 }
 
-/// Whether a RetroArch profile here keeps battery saves beside each game
-/// ("savefiles_in_content_dir"), read by name from each profile's settings
-/// (read-only). A settings file that cannot be read counts as yes: a first
-/// save could then land beside the game.
-pub fn retroarch_keeps_saves_beside_games() -> bool {
-    use crate::emulator_environment::HostReadOnlyFilesystem;
-    use crate::emulator_environment::retroarch::{
-        DiscoveryEnvironment, discover_retroarch_environment,
-    };
-    let Ok(report) = discover_retroarch_environment(
-        &HostReadOnlyFilesystem,
-        &DiscoveryEnvironment::from_process_environment(),
-    ) else {
-        return true;
-    };
-    report.profiles.iter().any(|profile| {
-        let path = &profile.config_file.path;
-        if path.lossy {
-            return true;
-        }
-        match std::fs::read(&path.display) {
-            Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => String::from_utf8_lossy(&bytes)
-                .lines()
-                .filter_map(|line| line.split_once('='))
-                .rfind(|(name, _)| name.trim() == "savefiles_in_content_dir")
-                .is_some_and(|(_, value)| value.trim().trim_matches('"') == "true"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            _ => true,
-        }
-    })
+impl RetroArchSaveLocations {
+    /// [`RetroArchHas`](crate::retroarch_playlist_relink::RetroArchHas) for
+    /// `games`, from what was read with `retroarch_running` (no new scan).
+    pub fn retroarch_has(&self, games: &[&Path]) -> crate::retroarch_playlist_relink::RetroArchHas {
+        crate::retroarch_playlist_relink::retroarch_has_among(
+            self.retroarch_running,
+            &self.retroarch_open,
+            games,
+        )
+    }
+}
+
+/// Whether a RetroArch profile could write a game's first battery save
+/// beside the game: per profile, from `savefile_directory` alone (unset,
+/// missing or not a folder: beside), or `savefiles_in_content_dir`. Any doubt
+/// (settings not fully read, an unresolved or unusable folder, a per-core
+/// override that cannot be ruled out) counts as beside.
+fn first_save_lands_beside(
+    report: &crate::emulator_environment::retroarch::RetroArchEnvironmentReport,
+) -> bool {
+    use crate::emulator_environment::FsProbe;
+    use crate::emulator_environment::retroarch::{ConfigReadOutcome, SaveDirectoryStatus};
+    report.profiles.is_empty()
+        || report.profiles.iter().any(|profile| {
+            let file = &profile.config_file;
+            if file.probe == FsProbe::Missing {
+                return true;
+            }
+            if !matches!(file.read, ConfigReadOutcome::Parsed { complete: true, .. })
+                || file.path.lossy
+            {
+                return true;
+            }
+            let in_content_dir = match std::fs::read(&file.path.display) {
+                Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter_map(|line| line.split_once('='))
+                    .rfind(|(name, _)| name.trim() == "savefiles_in_content_dir")
+                    .is_some_and(|(_, value)| value.trim().trim_matches('"') == "true"),
+                _ => true,
+            };
+            if in_content_dir {
+                return true;
+            }
+            let mut set_here = false;
+            for finding in profile
+                .save_directories
+                .iter()
+                .filter(|finding| finding.config_key == "savefile_directory")
+            {
+                match (&finding.directory, finding.status) {
+                    (
+                        Some(directory),
+                        SaveDirectoryStatus::Usable | SaveDirectoryStatus::NotWritable,
+                    ) if !directory.lossy => {
+                        if finding.core_name.is_none() {
+                            set_here = true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+            !set_here
+        })
+}
+
+/// Rename refusal (O8): RetroArch names saves after the game file, so a
+/// first save of a game it has loaded would keep the old name.
+pub(crate) const FIRST_SAVE_RENAME: &str = "RetroArch has this game open and it has no save yet: RetroArch names saves after the game file, so a first save it writes when you quit would keep the old name and not be found under the new one. Quit the game in RetroArch first. Nothing was changed.";
+
+/// Rename notice (O8): RetroArch is open, and EmuWiz cannot tell which game.
+pub(crate) const FIRST_SAVE_RENAME_MAYBE: &str = "RetroArch was open. If you were playing this game, quit it in RetroArch, then check that its save has the game's new name.";
+
+/// O8 for a game with no RetroArch save yet whose file is renamed or moved:
+/// `Err` when RetroArch has it loaded and a first save would be left under
+/// the old name or in the old folder; a notice when RetroArch is open and
+/// cannot be read. A renamed game is at risk wherever RetroArch keeps saves
+/// (it finds them by the game's file name); a game that only moves, only
+/// where a first save lands beside the game.
+pub(crate) fn first_save_check(
+    game: &Path,
+    destination: &Path,
+    locations: &RetroArchSaveLocations,
+) -> Result<Option<&'static str>, String> {
+    use crate::retroarch_playlist_relink::RetroArchHas;
+    if !locations.retroarch_running {
+        return Ok(None);
+    }
+    let renamed = game.file_name() != destination.file_name();
+    let moved = game.parent() != destination.parent();
+    if !(renamed || moved && locations.first_save_beside) {
+        return Ok(None);
+    }
+    match locations.retroarch_has(&[game]) {
+        RetroArchHas::Loaded if renamed => Err(FIRST_SAVE_RENAME.into()),
+        RetroArchHas::Loaded => Err(format!(
+            "{} Nothing was changed.",
+            crate::transform::plan::FIRST_SAVE_LOADED
+        )),
+        RetroArchHas::CannotTell => Ok(Some(FIRST_SAVE_RENAME_MAYBE)),
+        RetroArchHas::NotRunning => Ok(None),
+    }
 }
 
 /// Turns what the person typed into the full new file name. The file keeps its
@@ -596,6 +681,16 @@ fn preview_game_rename_with(
         ));
     }
     let found = find_retroarch_saves(source, save_locations)?;
+    // O8: no save yet, but RetroArch may be playing it.
+    let mut first_save_notice = if found.is_empty() {
+        first_save_check(
+            source,
+            &source.with_file_name(&new_file_name),
+            save_locations,
+        )?
+    } else {
+        None
+    };
     let saves = plan_save_renames(
         database,
         source,
@@ -667,6 +762,10 @@ fn preview_game_rename_with(
             // sheet's name and rides with the sheet.
             if owners.contains(&old) {
                 let found = find_retroarch_saves(old, save_locations)?;
+                if found.is_empty() {
+                    first_save_notice =
+                        first_save_check(old, new, save_locations)?.or(first_save_notice);
+                }
                 let new_name = file_name_of(new);
                 saves.extend(plan_save_renames(
                     database,
@@ -705,6 +804,9 @@ fn preview_game_rename_with(
     ];
     if saves.is_empty() {
         notes.push("No RetroArch saves or save states were found for this game.".into());
+    }
+    if let Some(notice) = first_save_notice {
+        notes.push(notice.into());
     }
     for save in &saves {
         notes.push(format!(
@@ -912,6 +1014,14 @@ fn recheck_preview(
     }
     if !preview.saves.is_empty() && save_locations.retroarch_running {
         return Err(RETROARCH_RUNNING.into());
+    }
+    // O8: a game with no save yet that RetroArch loaded since the preview.
+    let games: Vec<&Path> = owners.iter().map(PathBuf::as_path).collect();
+    if preview.saves.is_empty()
+        && save_locations.retroarch_has(&games)
+            == crate::retroarch_playlist_relink::RetroArchHas::Loaded
+    {
+        return Err(FIRST_SAVE_RENAME.into());
     }
     for save in &preview.saves {
         if std::fs::symlink_metadata(&save.destination).is_ok() {

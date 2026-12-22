@@ -317,7 +317,11 @@ fn refusal_for(
     }
     match find_retroarch_saves_with(source, save_locations, saves) {
         Err(reason) => Some(reason),
-        Ok(found) if found.is_empty() => None,
+        // O8: no save yet; only the game RetroArch has loaded is held back
+        // (from the one process scan of this run).
+        Ok(found) if found.is_empty() => {
+            super::game_rename::first_save_check(source, destination, save_locations).err()
+        }
         // Rename in place: the saves go with the game, as in the one-game
         // Rename. Only what that rename refuses is refused here.
         Ok(found) if mode == OrganisationMode::RenameInPlace => {
