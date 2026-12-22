@@ -335,10 +335,11 @@ impl App {
         // renamed or moved game is looked for at its path in the database.
         // Here, on the path every frame takes (eframe and tests alike).
         if self.load_job.is_none()
-            && self
-                .native_workflows
-                .as_mut()
-                .is_some_and(|workflows| workflows.take_library_reload())
+            && self.native_workflows.as_mut().is_some_and(|workflows| {
+                // Evaluate both: each flag is taken once.
+                let scanned = workflows.take_scan_finished();
+                workflows.take_library_reload() || scanned
+            })
         {
             self.load(false);
         }

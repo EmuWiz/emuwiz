@@ -2871,6 +2871,10 @@ impl App {
                                 }
                                 Payload::Library(library) => {
                                     self.library_loaded(id, library);
+                                    // The library changed (a scan, a confirmation,
+                                    // an Undo): the folder preview and any error
+                                    // it showed are read again, ticks kept.
+                                    self.folder_systems.loaded = false;
                                 }
                                 Payload::Filter {
                                     indices,
