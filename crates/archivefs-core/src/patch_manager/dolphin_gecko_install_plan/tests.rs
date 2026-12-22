@@ -89,6 +89,7 @@ fn inventory_for(configuration_path: &Path) -> DolphinGameIniInventory {
         running_commands: Vec::new(),
         selected_launch_commands: Vec::new(),
         selected_executable: None,
+        play_copy: None,
     };
     roots
         .explicit_configuration_roots

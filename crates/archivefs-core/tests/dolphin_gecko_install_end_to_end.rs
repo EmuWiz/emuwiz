@@ -121,6 +121,7 @@ impl Workflow {
             running_commands: Vec::new(),
             selected_launch_commands: Vec::new(),
             selected_executable: None,
+            play_copy: None,
         };
         roots
             .explicit_configuration_roots

@@ -465,7 +465,25 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
         .unwrap_or_else(|why| Err(why.said("RetroArch's folders")))
 }
 
-fn find_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
+/// The settings file of the one RetroArch there is to use, found again now
+/// with the saved choice; refused when there is none or more than one.
+pub fn only_retroarch() -> Result<PathBuf, String> {
+    in_time(FIND_TIME, || {
+        let (_, profile) = find_profile()?;
+        (!profile.configuration_path.lossy)
+            .then(|| PathBuf::from(&profile.configuration_path.display))
+            .ok_or_else(|| "RetroArch's settings file has a name EmuWiz cannot use.".into())
+    })
+    .unwrap_or_else(|why| Err(why.said("RetroArch's folders")))
+}
+
+fn find_profile() -> Result<
+    (
+        crate::patch_manager::RetroArchCheatSetupDiscovery,
+        crate::patch_manager::RetroArchCheatSetupProfile,
+    ),
+    String,
+> {
     use crate::emulator_environment::retroarch::DiscoveryEnvironment;
     use crate::patch_manager::{
         discover_retroarch_cheat_setup_profiles, resolve_retroarch_cheat_setup_profile,
@@ -491,6 +509,11 @@ fn find_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
             _ => format!("This RetroArch cannot be used: {}", e.detail),
         }
     })?;
+    Ok((discovery, profile))
+}
+
+fn find_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
+    let (discovery, profile) = find_profile()?;
     let root = profile
         .cheat_destination_root
         .as_ref()

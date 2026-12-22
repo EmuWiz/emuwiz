@@ -735,3 +735,23 @@ fn trainer_option_routes_are_named_in_plain_words() {
         );
     }
 }
+
+#[test]
+fn the_core_play_uses_settles_which_core_cheats_are_for() {
+    let mut req = request("SNES");
+    req.retroarch_installed = Some(true);
+    req.retroarch_cores = vec!["bsnes".into(), "snes9x".into()];
+    let core = |req: &CheatRouteRequest| {
+        let decision = route_cheat_install(req);
+        routed(&decision).target.retroarch_core().map(str::to_owned)
+    };
+    assert_eq!(core(&req), None);
+    req.play_core = Some("snes9x".into());
+    assert_eq!(core(&req).as_deref(), Some("snes9x"));
+    // An explicit core stays; a core that is not installed is never used.
+    req.selected = Some(CheatRouteTarget::retroarch(Some("bsnes")));
+    assert_eq!(core(&req).as_deref(), Some("bsnes"));
+    req.selected = None;
+    req.play_core = Some("mesen-s".into());
+    assert_eq!(core(&req), None);
+}

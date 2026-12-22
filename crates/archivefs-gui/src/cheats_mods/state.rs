@@ -10,6 +10,8 @@ pub(crate) struct CheatRoutingState {
     /// Filled after a filesystem transaction completes. `None` before any
     /// install, and for results that predate this check.
     pub(crate) loadability: Option<archivefs_core::patch_manager::CheatLoadabilityReport>,
+    /// What Play starts this game in, as last planned.
+    pub(crate) plays: super::play_pick::PlayPick,
 }
 
 impl Default for CheatRoutingState {
@@ -20,6 +22,7 @@ impl Default for CheatRoutingState {
             },
             selected_emulator: None,
             loadability: None,
+            plays: Default::default(),
         }
     }
 }
@@ -33,6 +36,7 @@ impl CheatRoutingState {
             decision,
             selected_emulator,
             loadability: None,
+            plays: Default::default(),
         }
     }
 }

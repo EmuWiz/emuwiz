@@ -111,6 +111,7 @@ impl Fixture {
             mode: EmulatorSelectionMode::Auto,
             selection_file: Some(selection_file),
             override_file: Some(override_file),
+            follow_choice: false,
         };
         let selection = Selection {
             path: game.clone(),
@@ -630,4 +631,33 @@ fn the_gamer_view_never_presents_a_shadps4_launch_as_plainly_ready() {
         crate::gamer_view::gamer_readiness_short_label(&readiness),
         "Ready, compatibility unverified"
     );
+}
+/// A gone chosen shadPS4 (the owner's `~/Applications/shadPS4/shadps4`) is
+/// refused on shadPS4's own entry with the shared sentence, shown as it is
+/// so the card offers Choose another and Look again; a chosen copy that is
+/// there, or no choice, keeps shadPS4's own refusal.
+#[test]
+fn a_gone_chosen_shadps4_is_refused_with_the_chosen_copy_sentence() {
+    let chosen = "/home/player/Applications/shadPS4/shadps4";
+    let refusal = chosen_copy_refusal(Some(ChosenCopyProblem::Gone), Some(chosen.into())).unwrap();
+    assert!(refusal.detail.contains(&format!("looked for {chosen}")));
+    assert!(crate::emulator_setup::chosen_copy::is_refusal(
+        &refusal.detail
+    ));
+    assert!(chosen_copy_refusal(Some(ChosenCopyProblem::NotReady), Some(chosen.into())).is_none());
+    assert!(chosen_copy_refusal(None, None).is_none());
+
+    let f = Fixture::new();
+    let mut snapshot = f.snapshot();
+    snapshot.inspection = Some(Arc::new(Inspection {
+        resolution: ResolutionOutcome::NoInstallation {
+            assessments: Vec::new(),
+        },
+        binding: f.binding.clone(),
+        request: Err(refusal.clone()),
+        files: Vec::new(),
+    }));
+    let plan = f.launch_plan(&snapshot);
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].blockers[0].detail, refusal.detail);
 }

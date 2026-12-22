@@ -448,6 +448,7 @@ fn unusable_fixed_text(reason: UnusableReason) -> &'static str {
         UnusableReason::ExecutableIdentityUnconfirmed => {
             "the program's identity is not confirmed; choose it explicitly to use it"
         }
+        UnusableReason::NotTheChosenCopy => "it isn't the copy you chose in Emulator Setup",
     }
 }
 

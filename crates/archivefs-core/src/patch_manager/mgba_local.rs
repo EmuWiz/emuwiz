@@ -435,7 +435,7 @@ mod chosen_installation_tests {
             }),
         );
         let chosen = paths(&roots);
-        // A chosen installation that has gone falls back to the adapter's rules.
+        // A chosen installation that has gone never lets another copy start.
         crate::emulator_install_choice::set_in_memory_for_test(
             "mGBA",
             Some(crate::emulator_install_choice::Choice::Path {
@@ -445,6 +445,6 @@ mod chosen_installation_tests {
         let fallback = paths(&roots);
         crate::emulator_install_choice::set_in_memory_for_test("mGBA", None);
         assert_eq!(chosen, vec![programs[1].clone()]);
-        assert_eq!(fallback, before);
+        assert!(fallback.is_empty(), "{fallback:?}");
     }
 }

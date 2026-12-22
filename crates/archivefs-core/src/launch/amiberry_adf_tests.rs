@@ -763,6 +763,59 @@ fn a_flatpak_installation_is_reviewed_and_bound_to_its_program_and_build() {
     assert_ne!(reviewed.request.executable, f.lab.exe);
 }
 
+/// The copy chosen in Emulator Setup decides: a chosen Flatpak is started
+/// with its own settings folder, and a chosen native Amiberry is never
+/// replaced by the Flatpak beside it.
+#[test]
+fn the_chosen_amiberry_decides_between_the_flatpak_and_a_native_copy() {
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+    let _guard = test_guard();
+    let f = flatpak_lab();
+    let profile = f.profile("A500.uae", &f.lab.plain());
+    f.deploy(&f.roots.xdg_data_home, "build-1");
+    f.flatpak_program();
+    set_in_memory_for_test(
+        "Amiberry",
+        Some(Choice::Flatpak {
+            app_id: AMIBERRY_FLATPAK_APP_ID.into(),
+        }),
+    );
+    let flatpak_present =
+        amiberry_adf_program_present(&f.installation(vec![profile.clone()]), &f.roots);
+    let flatpak_chosen = f.select(vec![profile.clone()]);
+    set_in_memory_for_test(
+        "Amiberry",
+        Some(Choice::Path {
+            path: f.lab.exe.clone(),
+        }),
+    );
+    let native_present =
+        amiberry_adf_program_present(&f.installation(vec![profile.clone()]), &f.roots);
+    let native_chosen = f.select(vec![profile]);
+    set_in_memory_for_test("Amiberry", None);
+    assert!(flatpak_present);
+    let reviewed = flatpak_chosen.expect("the chosen Flatpak is started");
+    assert_eq!(
+        reviewed.program.installation,
+        LaunchInstallation::Flatpak {
+            app_id: AMIBERRY_FLATPAK_APP_ID.into()
+        }
+    );
+    assert_eq!(
+        reviewed.program.flatpak_user_dir,
+        Some(f.roots.xdg_data_home.join("flatpak"))
+    );
+    assert!(!native_present);
+    let refusal = native_chosen.unwrap_err();
+    assert!(
+        refusal
+            .reason()
+            .contains("You chose another copy of Amiberry"),
+        "{}",
+        refusal.reason()
+    );
+}
+
 /// A system-wide Flatpak needs no folder named to `flatpak`; a person's own
 /// installation is preferred when both exist, as `flatpak run` prefers it.
 #[test]

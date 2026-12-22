@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use archivefs_core::emulator_lifecycle::{EmulatorLifecycleProjection, LifecycleState};
 
 pub(crate) use archivefs_core::emulator_install_choice::{
-    Choice, all, chosen_program, set, start_fresh_choices, unreadable_choices_file,
+    Choice, all, chosen_program, forget, set, start_fresh_choices, unreadable_choices_file,
 };
 
 fn key(emulator_id: &str) -> String {

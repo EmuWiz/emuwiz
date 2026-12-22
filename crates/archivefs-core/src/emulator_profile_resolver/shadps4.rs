@@ -25,6 +25,10 @@ pub struct ShadPs4Adapter {
     /// Explicit consent for this exact AppImage/profile pair. Supplies facts,
     /// never overrides generic ranking, ambiguity or forced-refusal policy.
     pub trusted_appimage: Option<CandidateIdentity>,
+    /// Follow the copy chosen in Emulator Setup: Play then finds and uses
+    /// only that copy (a gone choice finds none), and a pin of another copy
+    /// is unusable. Off only where the saved choices must not be read.
+    pub follow_choice: bool,
 }
 impl ShadPs4Adapter {
     /// Bind exactly the resolver's chosen executable/profile pair. A pin or
@@ -76,6 +80,17 @@ impl ShadPs4Adapter {
         let mut evidence = Vec::new();
         let mut warnings = Vec::new();
         let mut unusable = Vec::new();
+        if self.follow_choice
+            && let Some(executable) = &identity.executable
+            && crate::emulator_install_choice::prefer_chosen(
+                "shadPS4",
+                vec![executable.clone()],
+                PathBuf::as_path,
+            )
+            .is_empty()
+        {
+            unusable.push(UnusableReason::NotTheChosenCopy);
+        }
         let root = identity.profile_root.clone();
         let mut config = root.join("config.json");
         let mut installation = LaunchInstallation::Native;
@@ -191,6 +206,22 @@ impl EmulatorProfileAdapter for ShadPs4Adapter {
                 user_selected: false,
             });
         }
+        if self.follow_choice {
+            // The copy chosen in Emulator Setup, wherever it is, was picked
+            // by the player; every other copy is left out.
+            if let Some(chosen) = crate::emulator_install_choice::chosen_program("shadPS4")
+                && chosen.is_file()
+            {
+                found.retain(|candidate| candidate.executable != chosen);
+                found.push(ShadPs4DiscoveryCandidate {
+                    executable: chosen,
+                    user_selected: true,
+                });
+            }
+            found = crate::emulator_install_choice::prefer_chosen("shadPS4", found, |candidate| {
+                candidate.executable.as_path()
+            });
+        }
         found
             .into_iter()
             .map(|candidate| {
@@ -286,6 +317,7 @@ mod tests {
                 configured,
                 path: None,
                 trusted_appimage: None,
+                follow_choice: false,
             }
         }
     }
@@ -334,6 +366,90 @@ mod tests {
             unconfirmed.unusable,
             vec![UnusableReason::ExecutableIdentityUnconfirmed]
         );
+    }
+
+    /// Only the shadPS4 chosen in Emulator Setup starts. The owner's shape:
+    /// `~/Applications/shadPS4/shadps4` chosen beside another copy (a path
+    /// set earlier); a FORCED pin of the other copy is refused, not started.
+    /// A chosen copy that has gone finds nothing; no choice changes nothing.
+    #[test]
+    fn only_the_chosen_shadps4_starts_and_a_gone_choice_starts_none() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        let lab = Lab::new();
+        let chosen = lab.executable("Applications/shadPS4/shadps4", false);
+        let other = lab.executable("bin/shadps4", false);
+        let following = || ShadPs4Adapter {
+            follow_choice: true,
+            ..lab.adapter(vec![other.clone()])
+        };
+        let started = |adapter: &ShadPs4Adapter, mode: &EmulatorSelectionMode| {
+            resolve_emulator_profile(adapter, mode)
+                .resolved()
+                .map(|resolution| resolution.profile.executable.clone())
+        };
+        let identities = |adapter: &ShadPs4Adapter| -> Vec<CandidateIdentity> {
+            let mut found: Vec<_> = adapter.discover().into_iter().map(|c| c.identity).collect();
+            found.sort();
+            found
+        };
+        let pin_other = EmulatorSelectionMode::Forced(CandidateIdentity {
+            emulator: InventoryEmulator::ShadPs4,
+            executable: Some(other.clone()),
+            profile_root: lab.data().join("shadPS4"),
+        });
+
+        // No choice: both copies are found, exactly as without following.
+        set_in_memory_for_test("shadPS4", None);
+        assert_eq!(
+            identities(&following()),
+            identities(&lab.adapter(vec![other.clone()]))
+        );
+        assert_eq!(identities(&following()).len(), 2);
+        assert_eq!(started(&following(), &pin_other), Some(other.clone()));
+
+        // The native copy chosen: only it starts, in AUTO; the other copy
+        // pinned FORCED is refused as not the chosen copy.
+        set_in_memory_for_test(
+            "shadPS4",
+            Some(Choice::Path {
+                path: chosen.clone(),
+            }),
+        );
+        assert_eq!(
+            started(&following(), &EmulatorSelectionMode::Auto),
+            Some(chosen.clone())
+        );
+        let refused = resolve_emulator_profile(&following(), &pin_other);
+        assert!(
+            matches!(refused, ResolutionOutcome::Refused(_)),
+            "{refused:?}"
+        );
+        assert_eq!(
+            following()
+                .assess(&CandidateIdentity {
+                    emulator: InventoryEmulator::ShadPs4,
+                    executable: Some(other.clone()),
+                    profile_root: lab.data().join("shadPS4"),
+                })
+                .unusable,
+            vec![UnusableReason::NotTheChosenCopy]
+        );
+
+        // The chosen copy gone: nothing is found and nothing starts.
+        set_in_memory_for_test(
+            "shadPS4",
+            Some(Choice::Path {
+                path: chosen.with_file_name("shadps4-old"),
+            }),
+        );
+        assert!(identities(&following()).is_empty());
+        assert!(matches!(
+            resolve_emulator_profile(&following(), &EmulatorSelectionMode::Auto),
+            ResolutionOutcome::NoInstallation { .. }
+        ));
+        assert_eq!(started(&following(), &pin_other), None);
+        set_in_memory_for_test("shadPS4", None);
     }
 
     #[test]

@@ -140,6 +140,7 @@ impl ArchiveFsApp {
     /// a workflow and for Review/Apply-time revalidation.
     pub(crate) fn cheat_route_request(
         &self,
+        archive: &Path,
         platform: Option<&str>,
         selected: Option<CheatRouteTarget>,
     ) -> CheatRouteRequest {
@@ -147,7 +148,7 @@ impl ArchiveFsApp {
             .and_then(canonical_cheat_platform)
             .map(|platform_id| self.standalone_emulator_discovery.discover_now(platform_id))
             .unwrap_or_default();
-        self.cheat_route_request_with(platform, selected, installed)
+        self.cheat_route_request_with(archive, platform, selected, installed)
     }
 
     /// Per-frame variant: never touches the filesystem. Uses the last
@@ -155,6 +156,7 @@ impl ArchiveFsApp {
     /// at a bounded interval); `None` until one has been observed.
     pub(crate) fn cached_cheat_route_request(
         &self,
+        archive: &Path,
         platform: Option<&str>,
         selected: Option<CheatRouteTarget>,
         context: &egui::Context,
@@ -165,11 +167,12 @@ impl ArchiveFsApp {
                 .cached(platform_id, context)?,
             None => Vec::new(),
         };
-        Some(self.cheat_route_request_with(platform, selected, installed))
+        Some(self.cheat_route_request_with(archive, platform, selected, installed))
     }
 
     fn cheat_route_request_with(
         &self,
+        archive: &Path,
         platform: Option<&str>,
         selected: Option<CheatRouteTarget>,
         installed_standalone: Vec<String>,
@@ -209,6 +212,7 @@ impl ArchiveFsApp {
             installed_standalone,
             retroarch_cores,
             retroarch_installed,
+            play_core: self.cheat_play_pick(archive).core().map(str::to_owned),
         }
     }
 
@@ -221,6 +225,7 @@ impl ArchiveFsApp {
         };
         let live = archivefs_core::patch_manager::route_cheat_install(
             &self.cheat_route_request(
+                &workflow.archive_path,
                 workflow.platform.as_deref(),
                 self.cheat_emulator_selections
                     .get(&workflow.archive_path)
@@ -242,6 +247,7 @@ impl ArchiveFsApp {
             return Some(true);
         };
         let request = self.cached_cheat_route_request(
+            &workflow.archive_path,
             workflow.platform.as_deref(),
             self.cheat_emulator_selections
                 .get(&workflow.archive_path)
@@ -267,11 +273,15 @@ impl ArchiveFsApp {
     /// preview, review or confirmation built for the old target) is
     /// discarded and rebuilt for the current target, so the user can preview
     /// again without reselecting the emulator. Never interrupts an apply in
-    /// flight or a busy adapter task. Returns whether it rebuilt.
+    /// flight or a busy adapter task. Returns whether it rebuilt. `shown` is the
+    /// launch input the window already has for the game (Blue); Classic gives
+    /// none and the plan is built here.
     pub(crate) fn refresh_cheat_workflow_after_target_change(
         &mut self,
         context: &egui::Context,
+        shown: Option<&launch_readiness_page::LaunchReadinessInput>,
     ) -> bool {
+        self.refresh_cheat_play_pick(shown);
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return false;
         };
@@ -331,6 +341,7 @@ impl ArchiveFsApp {
             None => Vec::new(),
         };
         let request = self.cheat_route_request_with(
+            &workflow.archive_path,
             workflow.platform.as_deref(),
             self.cheat_emulator_selections
                 .get(&workflow.archive_path)

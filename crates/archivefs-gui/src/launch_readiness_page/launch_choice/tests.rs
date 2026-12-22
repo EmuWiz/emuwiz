@@ -46,6 +46,7 @@ fn two_dolphins(home: &Path) -> super::super::DolphinLaunchContext {
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     };
     super::super::DolphinLaunchContext {
         discovery: discover_dolphin_local_profiles(&roots),
@@ -374,4 +375,47 @@ fn a_one_time_choice_is_used_up_by_the_next_launch_that_starts() {
         dolphin_requests(&plan_for(&context, &state), &context).is_empty(),
         "the tie asks again after the one-time launch"
     );
+}
+
+/// "Choose another emulator" (owner 2026-12-22): an emulator that can't
+/// start this game is shown as unavailable with its reason before anyone
+/// picks it, from the same candidate readiness the choice gate reads; one
+/// that can start it is choosable and has no such reason.
+#[test]
+fn a_blocked_candidate_is_offered_as_unavailable_with_its_reason() {
+    use crate::gui_v2::launch_readiness_summary::tests::{candidate, plan};
+    use archivefs_core::launch::{
+        CandidatePreference, FirmwareReadiness, LaunchBlocker, LaunchBlockerKind,
+    };
+    let blocked = candidate(
+        LaunchReadiness::Blocked,
+        FirmwareReadiness::NotRequired,
+        vec![LaunchBlocker::new(
+            LaunchBlockerKind::ProfileIneligible,
+            "The copy of DuckStation you chose can't be found.",
+        )],
+        vec![],
+        CandidatePreference::Undetermined,
+        Some("/game.chd"),
+    );
+    let ready = candidate(
+        LaunchReadiness::Ready,
+        FirmwareReadiness::NotRequired,
+        vec![],
+        vec![],
+        CandidatePreference::Undetermined,
+        Some("/game.chd"),
+    );
+    let crate::launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } =
+        plan(vec![blocked.clone(), ready.clone()])
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        unavailable_reason(&plan, &blocked).as_deref(),
+        Some("Can't start this game: The copy of DuckStation you chose can't be found.")
+    );
+    assert!(!core_choice::is_choosable(&plan, &blocked));
+    assert_eq!(unavailable_reason(&plan, &ready), None);
+    assert!(core_choice::is_choosable(&plan, &ready));
 }

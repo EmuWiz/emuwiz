@@ -132,6 +132,103 @@ fn fresh_session_opens_the_game_without_loading_the_library() {
     ));
 }
 
+/// Reached from the Cheats centre, never through Game details: the page itself
+/// makes this game the one the readiness checks belong to, so Play's pick for
+/// it can be read, and a pick that is not there yet is "not checked", never a
+/// guess from RetroArch's settings file.
+#[test]
+fn the_cheats_page_selects_its_game_and_waits_for_play() {
+    let root = tempfile::tempdir().unwrap();
+    let first = game_file(&root, "first.chd");
+    let second = game_file(&root, "second.chd");
+    let context = egui::Context::default();
+    let mut workflows = fresh(&context);
+    assert!(workflows.selected.is_none());
+    let game = Game::from_archive(row(&first, "PlayStation"));
+    frame(&context, &mut workflows, &game);
+    assert_eq!(workflows.selected.as_deref(), Some(first.as_path()));
+    assert_eq!(
+        workflows.app.archive_context.focused.as_deref(),
+        Some(first.as_path())
+    );
+    // Nothing has said which RetroArch and core Play uses yet.
+    assert_eq!(
+        workflows.app.cheat_play_pick(&first),
+        crate::cheats_mods::play_pick::PlayPick::NotChecked
+    );
+    // Another game takes the selection with it.
+    let other = Game::from_archive(row(&second, "PlayStation"));
+    frame(&context, &mut workflows, &other);
+    assert_eq!(workflows.selected.as_deref(), Some(second.as_path()));
+}
+
+/// The same route, a loose ROM and one RetroArch with two cores where Play
+/// prefers one: once the checks have finished the pick is that core, and the
+/// other core is refused.
+#[test]
+fn the_cheats_page_takes_the_core_play_prefers() {
+    use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};
+    use archivefs_core::launch::{
+        CandidatePreference, FirmwareReadiness, LaunchReadiness, LaunchTarget,
+    };
+    let candidate = |core: &str, preference| {
+        let mut c = crate::gui_v2::launch_readiness_summary::tests::candidate(
+            LaunchReadiness::Ready,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![],
+            preference,
+            Some("/roms/first.chd"),
+        );
+        c.target = LaunchTarget::RetroArchCore {
+            profile: ProfileRef {
+                profile_kind: ProfileKind::Native,
+                scope: ProfileScope::User,
+            },
+            core_stem: core.into(),
+            platform_id: "PSX",
+        };
+        c
+    };
+    let root = tempfile::tempdir().unwrap();
+    let first = game_file(&root, "first.chd");
+    let context = egui::Context::default();
+    let mut workflows = fresh(&context);
+    workflows.shown_input_for_test =
+        Some(crate::gui_v2::launch_readiness_summary::tests::plan(vec![
+            candidate("swanstation", CandidatePreference::Remembered),
+            candidate("pcsx_rearmed", CandidatePreference::Undetermined),
+        ]));
+    let game = Game::from_archive(row(&first, "PlayStation"));
+    frame(&context, &mut workflows, &game);
+    let pick = workflows.app.cheat_play_pick(&first);
+    assert_eq!(pick.core(), Some("swanstation"), "{pick:?}");
+    // The planner was given this game's own library row and identity, not
+    // the previous game's.
+    assert_eq!(
+        workflows
+            .app
+            .catalogued_platform_hint
+            .as_ref()
+            .map(|(path, system)| (path.as_path(), system.as_str())),
+        Some((first.as_path(), "PlayStation"))
+    );
+    assert!(workflows.catalogue_identity_report.is_none());
+    let second = game_file(&root, "second.chd");
+    let mut other = row(&second, "PlayStation 2");
+    other.id = 2;
+    other.identity_report = None;
+    frame(&context, &mut workflows, &Game::from_archive(other));
+    assert_eq!(
+        workflows
+            .app
+            .catalogued_platform_hint
+            .as_ref()
+            .map(|(path, system)| (path.as_path(), system.as_str())),
+        Some((second.as_path(), "PlayStation 2"))
+    );
+}
+
 #[test]
 fn fresh_session_follows_another_game_an_emulator_choice_and_a_system_change() {
     let root = tempfile::tempdir().unwrap();
