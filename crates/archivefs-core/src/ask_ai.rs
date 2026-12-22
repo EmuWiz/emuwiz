@@ -230,9 +230,11 @@ pub fn display_address(base_url: &str) -> String {
     }
 }
 
-/// A quiet look at whether anything listens at a local address: one connection
-/// attempt, no request, bounded by `wait`. Call it off the window thread. An
-/// address that is not local is never contacted and reads as `Off`.
+/// A quiet look at whether anything listens at a local address: connection
+/// attempts only, no request, bounded by `wait` in total. Call it off the
+/// window thread. A name can have several addresses (IPv6 first, say) and the
+/// real request tries them all, so the look does too. An address that is not
+/// local is never contacted and reads as `Off`.
 #[must_use]
 pub fn probe(base_url: &str, wait: Duration) -> Reach {
     use std::net::ToSocketAddrs;
@@ -245,16 +247,33 @@ pub fn probe(base_url: &str, wait: Duration) -> Reach {
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
         return Reach::Off;
     };
-    let Ok(mut addresses) = (host.trim_matches(['[', ']']), port).to_socket_addrs() else {
+    let Ok(addresses) = (host.trim_matches(['[', ']']), port).to_socket_addrs() else {
         return Reach::Off;
     };
-    let Some(address) = addresses.next() else {
-        return Reach::Off;
-    };
-    match std::net::TcpStream::connect_timeout(&address, wait) {
-        Ok(_) => Reach::Up,
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Reach::NoAnswer,
-        Err(_) => Reach::Off,
+    probe_addresses(&addresses.collect::<Vec<_>>(), wait)
+}
+
+/// Tries each address in turn within `wait` in total: `Up` as soon as one
+/// answers, `NoAnswer` when none did and one ran out of time, else `Off`.
+fn probe_addresses(addresses: &[std::net::SocketAddr], wait: Duration) -> Reach {
+    let deadline = std::time::Instant::now() + wait;
+    let mut timed_out = false;
+    for address in addresses {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            timed_out = true;
+            break;
+        }
+        match std::net::TcpStream::connect_timeout(address, left) {
+            Ok(_) => return Reach::Up,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => timed_out = true,
+            Err(_) => {}
+        }
+    }
+    if timed_out {
+        Reach::NoAnswer
+    } else {
+        Reach::Off
     }
 }
 
@@ -416,6 +435,25 @@ mod tests {
         assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Off);
         let _back = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Up);
+    }
+
+    #[test]
+    fn a_name_with_two_addresses_is_up_when_only_the_second_answers() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_address = open.local_addr().unwrap();
+        assert_eq!(
+            probe_addresses(&[closed, open_address], Duration::from_secs(1)),
+            Reach::Up
+        );
+        assert_eq!(
+            probe_addresses(&[closed], Duration::from_secs(1)),
+            Reach::Off
+        );
+        assert_eq!(probe_addresses(&[], Duration::from_secs(1)), Reach::Off);
     }
 
     #[test]

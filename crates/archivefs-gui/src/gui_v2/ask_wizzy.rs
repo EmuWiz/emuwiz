@@ -405,13 +405,19 @@ fn ai_section(
         Look::Done(ask_ai::Reach::NoAnswer) => Some(ask_ai::NO_REPLY),
         _ => None,
     };
-    if let Some(message) = down {
+    // The look never hides anything: it adds a note while the person is
+    // writing or reviewing a question, and the question box stays usable
+    // whatever the look says (the real request tries every address itself). A
+    // running or finished answer, or its failure, is shown as it is.
+    if let Some(message) = down
+        && matches!(state.phase, Phase::Idle | Phase::Review(_))
+    {
         let (again, settings) = unreachable_block(ui, message, &address);
         if again {
+            // Looks again only; nothing the person wrote or received is dropped.
             state.look = Look::NotYet;
-            state.phase = Phase::Idle;
         }
-        return settings;
+        open_settings = settings;
     }
     match &state.phase {
         Phase::Idle => {
