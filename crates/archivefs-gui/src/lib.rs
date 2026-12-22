@@ -339,7 +339,6 @@ pub(crate) mod conversion_queue_page;
 pub(crate) mod identity_sources_page;
 #[allow(dead_code)]
 pub(crate) mod launch_readiness_page;
-pub(crate) mod why_wont_start;
 pub(crate) mod library_view_history_page;
 pub(crate) mod local_mod_package_page;
 mod mount_operation_controller;
@@ -356,6 +355,7 @@ mod platform_source_actions;
 pub(crate) mod ready_to_play_page;
 pub(crate) mod rpcs3_ordinary_mod_page;
 pub(crate) mod storage_health_page;
+pub(crate) mod why_wont_start;
 pub(crate) mod zip_converter_page;
 use platform_source_actions::*;
 pub(crate) mod playing_library_page;
