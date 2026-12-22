@@ -59,6 +59,7 @@ fn classify(kind: LaunchBlockerKind) -> Cause {
         InspectionIncomplete => Cause::InspectionIncomplete,
         MameCheckDidNotFinish => Cause::ArcadeCheckDidNotFinish,
         MameCouldNotRun => Cause::EmulatorSetupIncomplete,
+        MameSetFolderNotUsable => Cause::GameFileUnavailable,
         ContentNotResolved => Cause::GameFileUnavailable,
         MediaTopologyBlocked => Cause::DiscSetProblem,
         MediaTopologyReviewRequired => Cause::DiscSetNeedsReview,
@@ -236,6 +237,14 @@ const ARCADE_MAME_COULD_NOT_RUN: Wording = Wording {
     fix: Some(ReadinessAction::SetUpEmulator),
 };
 
+/// The set's folder cannot be handed to MAME as it is named or placed.
+const ARCADE_FOLDER_NOT_USABLE: Wording = Wording {
+    cause: Cause::GameFileUnavailable,
+    title: "MAME can't be given this game's folder",
+    why: "The folder's name or place has a character MAME cannot accept (for example a semicolon). Rename or move the folder, then check again. Your files are unchanged.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
 const ARCADE_NEEDS_REVIEW: Wording = Wording {
     cause: Cause::IdentityNotConfirmed,
     title: "This arcade set needs a closer look",
@@ -372,6 +381,7 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
         ContentNotResolved if adapter == Some("mame") => ARCADE_CATALOGUE_NEEDED,
         MameCheckDidNotFinish => ARCADE_CHECK_DID_NOT_FINISH,
         MameCouldNotRun => ARCADE_MAME_COULD_NOT_RUN,
+        MameSetFolderNotUsable => ARCADE_FOLDER_NOT_USABLE,
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,

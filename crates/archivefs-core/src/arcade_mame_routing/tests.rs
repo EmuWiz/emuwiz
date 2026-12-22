@@ -1404,7 +1404,27 @@ fn mame_that_ends_with_an_error_and_says_nothing_has_not_answered_and_is_not_an_
         Some(ArcadeBlockReason::MameCouldNotRun),
         "{probe:#?}"
     );
-    assert!(probe.verdict.blockers[0].contains("without saying anything"));
+    assert!(probe.verdict.blockers[0].contains("gave no answer"));
+}
+
+#[test]
+fn mame_that_ends_with_an_error_message_and_no_machine_data_has_not_answered_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("broken-mame");
+    write_script(
+        &exe,
+        "#!/bin/sh\necho 'error while loading shared libraries: libSDL2.so: cannot open shared object file' >&2\nexit 127\n",
+    );
+    let set_dir = dir.path().join("arcade").join("blk");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (probe, _) =
+        probe_arcade_set_traced(&exe, "blk", &set_dir, &[], Duration::from_secs(10), &cancel);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::MameCouldNotRun),
+        "{probe:#?}"
+    );
 }
 
 #[test]

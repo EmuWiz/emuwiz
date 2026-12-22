@@ -5720,6 +5720,9 @@ mod source_presentation_tests {
 #[path = "native_workflows/launch_input_memo_tests.rs"]
 mod launch_input_memo_tests;
 #[cfg(test)]
+#[path = "native_workflows/arcade_cancel_tests.rs"]
+mod arcade_cancel_tests;
+#[cfg(test)]
 #[path = "native_workflows/launch_recovery_tests.rs"]
 mod launch_recovery_tests;
 #[cfg(test)]

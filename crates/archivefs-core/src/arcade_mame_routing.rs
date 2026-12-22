@@ -1824,21 +1824,26 @@ fn probe_arcade_set_traced(
             trace,
         );
     };
-    // MAME that ended with an error and said nothing at all has not answered:
-    // it must not read as "your MAME does not know this game".
-    if !xml_output.status.success() && xml_output.text.trim().is_empty() {
+    let facts = parse_machine_facts(&xml_output.text, set).unwrap_or(None);
+    // MAME that ended with an error and gave no machine data has not answered
+    // (a missing library, a crash): it must not read as "your MAME does not
+    // know this game". Silent, or only an error message, with the verify
+    // report recognising nothing either.
+    if !xml_output.status.success()
+        && (xml_output.text.trim().is_empty()
+            || (facts.is_none() && matches!(verify.state, VerifyState::Unrecognised)))
+    {
         return (
             failed_with(
                 ArcadeBlockReason::MameCouldNotRun,
                 &format!(
-                    "MAME started but ended with an error ({}) without saying anything, so it could not check this set",
+                    "MAME started but ended with an error ({}) and gave no answer, so it could not check this set",
                     xml_output.status
                 ),
             ),
             trace,
         );
     }
-    let facts = parse_machine_facts(&xml_output.text, set).unwrap_or(None);
     let artwork = artwork_located(set, set_dir, executable);
     let verdict = evaluate_arcade_set(set, facts.as_ref(), &verify, artwork);
     let (verdict, bios_evidence) =

@@ -667,6 +667,15 @@ fn arcade_unready_summary(plan: &LaunchPlan, details: &[String]) -> Option<GameR
             IdentitySummary::NeedsReview,
             ReadinessAction::ReviewProblem,
         )
+    } else if has(K::MameSetFolderNotUsable) {
+        // Nothing to set up: the folder's name or place is the problem.
+        (
+            ReadinessPresentationState::Blocked,
+            "MAME can't be given this game's folder",
+            "The folder's name or place has a character MAME cannot accept (for example a semicolon). Rename or move the folder, then check again. Your files are unchanged.",
+            IdentitySummary::StrongLocal,
+            ReadinessAction::RecheckReadiness,
+        )
     } else if has(K::MameCouldNotRun) {
         // MAME would not start: waiting will not help, setting it up will.
         (

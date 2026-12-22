@@ -19,10 +19,7 @@ impl ArcadeFixture {
         std::fs::create_dir_all(&set).unwrap();
         std::fs::write(set.join("gam.rom"), vec![7_u8; 64]).unwrap();
         let mame = directory.path().join("mame");
-        crate::launch_readiness_page::script_for_tests::write_executable(
-            &mame,
-            format!("#!/bin/sh\n{mame_body}\n"),
-        );
+        crate::arcade_mame_probe::tests::write_script(&mame, &format!("#!/bin/sh\n{mame_body}\n"));
         let report = selected_evidence_page::gather_selected_evidence_fast(&set, None).unwrap();
         let mut readiness = EmulatorReadinessState::default();
         readiness.emulator_setup_overrides.set_executable_for_test(
@@ -123,5 +120,22 @@ fn a_set_without_a_catalogue_record_keeps_its_mame_route_when_mame_gives_no_answ
             .as_ref()
             .is_some_and(|kinds| kinds.contains(&LaunchBlockerKind::MameCouldNotRun)),
         "the MAME route was lost or not explained: {blockers:?} in {input:?}"
+    );
+}
+
+/// A MAME that ends with an error (a missing library, exit 127) is "couldn't
+/// start MAME", never "your MAME does not know this game".
+#[test]
+fn a_mame_that_ends_with_an_error_is_reported_as_one_that_could_not_start() {
+    let fixture =
+        ArcadeFixture::new("echo 'error while loading shared libraries: libSDL2.so' >&2\nexit 127");
+    let input = fixture.input_when_answered();
+    let blockers = mame_blockers(&input);
+    assert!(
+        blockers.as_ref().is_some_and(|kinds| {
+            kinds.contains(&LaunchBlockerKind::MameCouldNotRun)
+                && !kinds.contains(&LaunchBlockerKind::MameSetUnknown)
+        }),
+        "{blockers:?}"
     );
 }

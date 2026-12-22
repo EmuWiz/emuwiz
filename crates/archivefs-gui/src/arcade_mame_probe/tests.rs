@@ -4,7 +4,7 @@ use super::*;
 /// it, a process another test starts at that moment would hold a copy of the
 /// writable descriptor until it execs, and running the script meanwhile fails
 /// with "Text file busy" (ETXTBSY, issue #479).
-pub(super) fn write_script(path: &Path, body: &str) {
+pub(crate) fn write_script(path: &Path, body: &str) {
     let mut writer = std::process::Command::new("/bin/sh")
         .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
         .arg(path)
@@ -17,7 +17,7 @@ pub(super) fn write_script(path: &Path, body: &str) {
 
 /// A stand-in for MAME (never the real program): answers `-listxml` with the
 /// given machine body and `-verifyroms` with the given text.
-pub(super) fn fake(
+pub(crate) fn fake(
     dir: &Path,
     name: &str,
     machine_inner: &str,
@@ -34,14 +34,14 @@ pub(super) fn fake(
     path
 }
 
-fn set_dir(root: &Path) -> PathBuf {
+pub(crate) fn set_dir(root: &Path) -> PathBuf {
     let dir = root.join("arcade").join("gam");
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 /// Waits (bounded) for the background probe to finish.
-pub(super) fn settle(executable: &Path, dir: &Path, extras: &[PathBuf]) -> Arc<ArcadeSetProbe> {
+pub(crate) fn settle(executable: &Path, dir: &Path, extras: &[PathBuf]) -> Arc<ArcadeSetProbe> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(Lookup::Done(probe)) = lookup_with(executable, dir, extras, &[]) {
@@ -263,6 +263,16 @@ fn timeouts_and_spawn_failures_are_not_cached_as_answers() {
     );
 }
 
+/// Makes the failure of `exe` on `dir` look old and repeated, as after a
+/// minute of failing checks: its back-off is then at its longest.
+fn age_failure(exe: &Path, dir: &Path) {
+    let id: Id = (exe.to_path_buf(), dir.to_path_buf(), Vec::new());
+    let mut state = manager().state.lock().unwrap();
+    let failure = state.failed.get_mut(&id).expect("the failure is tracked");
+    failure.at = Instant::now() - Duration::from_secs(6);
+    failure.attempts = 8;
+}
+
 /// A look that must be answered by `executable` itself within a couple of
 /// seconds, not after the back-off that follows a failure.
 fn answered_soon(executable: &Path, dir: &Path) -> Arc<ArcadeSetProbe> {
@@ -293,6 +303,7 @@ fn a_program_that_could_not_run_is_tried_again_at_once_when_it_is_replaced() {
         Some(ArcadeBlockReason::MameCouldNotRun)
     );
     // The same path now holds a working MAME (installed, or a launcher fixed).
+    age_failure(&exe, &dir);
     fake(root.path(), "mame", "", "", GOOD);
     answered_soon(&exe, &dir);
 }
@@ -312,8 +323,30 @@ fn a_program_that_ran_and_said_nothing_is_tried_again_at_once_when_it_is_updated
         "{:?}",
         probe.verdict.block_reason
     );
+    age_failure(&exe, &dir);
     fake(root.path(), "mame", "", "", GOOD);
     answered_soon(&exe, &dir);
+}
+
+#[test]
+fn a_replaced_program_is_not_asked_again_inside_the_minimum_gap() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let exe = root.path().join("mame");
+    settle(&exe, &dir, &[]);
+    // A launcher that rewrites itself: changed, but only just failed.
+    fake(root.path(), "mame", "", "", GOOD);
+    for _ in 0..20 {
+        match lookup_with(&exe, &dir, &[], &[]) {
+            Some(Lookup::Done(probe)) => assert_ne!(
+                probe.verdict.readiness,
+                ArcadeReadiness::Ready,
+                "asked again inside the minimum gap"
+            ),
+            _ => panic!("the failure should still be held"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

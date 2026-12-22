@@ -439,6 +439,9 @@ pub enum LaunchBlockerKind {
     /// MAME itself could not be started to ask it about the set (missing,
     /// not executable, broken). The cure is Emulator Setup, not waiting.
     MameCouldNotRun,
+    /// The set's folder name or place cannot be given to MAME (for example a
+    /// ';' in the path). The cure is renaming or moving the folder.
+    MameSetFolderNotUsable,
     /// The selected set's dependency resolver reports a blocking state.
     MameDependencyBlocked,
     /// Set/dependency evidence was not trustworthy enough to launch.

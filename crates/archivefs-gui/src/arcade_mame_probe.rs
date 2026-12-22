@@ -47,6 +47,8 @@ const MAX_CONCURRENT: usize = 2;
 const REVALIDATE_EVERY: Duration = Duration::from_secs(2);
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// The least time between two asks of a program, even a changed one.
+const CHANGED_PROGRAM_MIN_GAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub(crate) struct ArcadeSetProbe {
@@ -473,11 +475,13 @@ fn lookup_inner(
             }
             state.done.remove(&id);
         }
-        if state
-            .failed
-            .get(&id)
-            .is_some_and(|failure| failure.emulator != emulator_stamps(executable))
-        {
+        // A program that changed since it failed is tried at once, but never
+        // faster than the minimum gap: a launcher that rewrites itself on
+        // every run would otherwise be asked again on every look.
+        if state.failed.get(&id).is_some_and(|failure| {
+            failure.at.elapsed() >= CHANGED_PROGRAM_MIN_GAP
+                && failure.emulator != emulator_stamps(executable)
+        }) {
             state.failed.remove(&id);
         }
         if let Some(failure) = state.failed.get(&id) {
@@ -854,6 +858,9 @@ pub(crate) fn invalidate_path(set_dir: &Path) {
         }
         state.done.retain(|id, _| id.1 != set_dir);
         state.failed.retain(|id, _| id.1 != set_dir);
+        // Asking again replaces a dropped answer: a start that relied on the
+        // old one is no longer refused for ever.
+        state.dropped.retain(|id| id.1 != set_dir);
     }
 }
 
@@ -900,7 +907,7 @@ pub(crate) fn still_holds(executable: &Path, set_dir: &Path) -> Result<(), Strin
             state.dropped.contains(&id),
         )
     });
-    let changed = "The game's folder changed since EmuWiz checked it with MAME. Press Play again and it will be checked again.";
+    let changed = "The game's files or MAME changed since EmuWiz checked it with MAME. Press Play again and it will be checked again.";
     let Some((known, dep_names)) = held else {
         // No answer is held. A folder that was never probed (judged another
         // way) is not this check's to refuse; one whose answer was dropped is.
@@ -944,6 +951,7 @@ pub(crate) fn blocker_for(probe: &ArcadeSetProbe) -> LaunchBlocker {
         // refusal, so it must not read as one.
         Some(ArcadeBlockReason::CheckFailed) => LaunchBlockerKind::MameCheckDidNotFinish,
         Some(ArcadeBlockReason::MameCouldNotRun) => LaunchBlockerKind::MameCouldNotRun,
+        Some(ArcadeBlockReason::SetFolderNotUsable) => LaunchBlockerKind::MameSetFolderNotUsable,
         _ => LaunchBlockerKind::MameSetVerdictUnavailable,
     };
     let mut detail = verdict.blockers.join("; ");
@@ -1057,6 +1065,7 @@ pub(crate) fn apply_verdict(
                         | LaunchBlockerKind::MameSetVerdictUnavailable
                         | LaunchBlockerKind::MameCheckDidNotFinish
                         | LaunchBlockerKind::MameCouldNotRun
+                        | LaunchBlockerKind::MameSetFolderNotUsable
                 )
             });
             candidate.blockers.insert(0, blocker);
@@ -1075,4 +1084,4 @@ pub(crate) fn apply_verdict(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -2057,15 +2057,9 @@ impl StandaloneLaunchState {
         thread::spawn(move || {
             let result = crate::storage_gate::before_launch(&storage)
                 .and_then(|()| prepare())
-                // On this worker, right before MAME starts: the answer the
-                // window held must still describe the folder as it is now.
-                .and_then(|request| {
-                    crate::arcade_mame_probe::still_holds(
-                        &request.expected_executable,
-                        &request.selected_content,
-                    )?;
-                    Ok(request)
-                })
+                // The panel has just checked the set for itself, so the held
+                // answer is not consulted here (`StandaloneLaunchState::start`
+                // does that for an ordinary Play).
                 .and_then(|request| StandaloneLaunchRequest::Mame(request).execute());
             let _ = sender.send(result);
         });
@@ -2374,6 +2368,16 @@ impl StandaloneLaunchState {
             // wrap it in quotes and escape them.
             let result = still_as_checked(promise.as_ref())
                 .and_then(|()| crate::storage_gate::before_launch(&storage))
+                // On this worker, right before MAME starts: the answer the
+                // window held must still describe the set, the parent and
+                // BIOS sets and the MAME program as they are now.
+                .and_then(|()| match &request {
+                    StandaloneLaunchRequest::Mame(mame) => crate::arcade_mame_probe::still_holds(
+                        &mame.expected_executable,
+                        &mame.selected_content,
+                    ),
+                    _ => Ok(()),
+                })
                 .and_then(|()| request.execute());
             let _ = sender.send(result);
         });
@@ -8858,6 +8862,8 @@ fn detail_label(ui: &mut egui::Ui, label: &str, value: &str) {
 
 #[cfg(test)]
 mod melonds_tests;
+#[cfg(test)]
+mod mame_start_tests;
 #[cfg(test)]
 mod retroarch_cheat_sets_tests;
 #[cfg(test)]
