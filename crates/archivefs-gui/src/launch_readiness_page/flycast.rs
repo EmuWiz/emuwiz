@@ -228,9 +228,10 @@ pub(crate) fn direct_offer_for(
 /// planner's generic "profile is not eligible" text.
 ///
 /// Runs after `chosen_copy::explain`: a Flycast stopped by the player's
-/// chosen copy (gone, a Flatpak Play can't start, or not ready) keeps that sentence and
-/// its fix, and is never made the automatic route in place of one that
-/// starts the game (RetroArch keeps playing what it plays today).
+/// chosen copy (gone, a Flatpak Play can't start, or not ready) keeps that
+/// sentence and its fix, and is still Dreamcast's automatic route: Play
+/// never switches to RetroArch by itself (owner 2026-12-22). The game's
+/// card offers "Play once using RetroArch" (nothing saved) instead.
 pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, String)]) {
     use crate::emulator_setup::chosen_copy::stopped_by_chosen_copy;
     for candidate in &mut plan.candidates {
@@ -267,10 +268,6 @@ pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, Strin
             .candidates
             .iter()
             .any(|c| c.preference == CandidatePreference::Remembered)
-        || plan
-            .candidates
-            .iter()
-            .any(|c| flycast(c) && stopped_by_chosen_copy(c))
     {
         return;
     }

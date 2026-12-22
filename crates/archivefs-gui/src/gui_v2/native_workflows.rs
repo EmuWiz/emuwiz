@@ -164,6 +164,11 @@ pub(super) struct NativeWorkflows {
     /// Stage B: the next Play is plain, without the cheats ("Play without
     /// cheats"). Consumed by that Play.
     plain_next: bool,
+    /// The game whose "Play once using …" set the in-memory one-time
+    /// emulator choice. It is dropped as soon as that Play has started, was
+    /// refused or stopped waiting, so the next Play asks again; nothing of
+    /// it is ever saved.
+    play_once_for: Option<i64>,
     /// A Play that waited on its card was refused: its game, and the pass.
     card_play_refused: Option<(i64, u64)>,
     /// Scan history read straight from the library database on a background
@@ -753,6 +758,7 @@ impl NativeWorkflows {
             play_check_failed: None,
             copies_changed: None,
             plain_next: false,
+            play_once_for: None,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
@@ -1854,12 +1860,16 @@ impl NativeWorkflows {
             self.app.emulator_readiness.emulator_setup_focus =
                 Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
         }
+        // "Play once using …" on a held game: the other route for this one
+        // launch, as the Launch page's "Use once" does (kept in memory,
+        // never saved), then the ordinary Play with all its checks.
+        let play_once = action == ReadinessAction::PlayOnceInstead && self.start_play_once(game_id);
         if action == ReadinessAction::Play && !self.play_offered(game_id) {
             // Nothing is queued: the Launch page shows the checks, and Play
             // is pressed again once they pass.
             self.pending_play = None;
             self.play_asked = None;
-        } else if action == ReadinessAction::Play {
+        } else if action == ReadinessAction::Play || play_once {
             // Play launches. The Launch page is only the fallback for a plan
             // that needs an emulator choice, is blocked, or changed since.
             self.pending_play = Some((game_id, context.cumulative_pass_nr()));
@@ -1867,7 +1877,11 @@ impl NativeWorkflows {
             self.play_asked = Some((game_id, std::time::Instant::now()));
             self.play_check_failed = None;
             self.source_refused = false;
-            match self.try_play(game_id) {
+            let outcome = self.try_play(game_id);
+            if outcome != PlayOutcome::Waiting {
+                self.end_play_once();
+            }
+            match outcome {
                 PlayOutcome::Started => {
                     self.pending_play = None;
                     return None;
@@ -1892,6 +1906,9 @@ impl NativeWorkflows {
                 }
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
             }
+            if self.pending_play.is_none() {
+                self.end_play_once();
+            }
         }
         if action == ReadinessAction::SetUpArcadeVerification {
             self.app.sources_ui.arcade_setup_requested = true;
@@ -1900,6 +1917,37 @@ impl NativeWorkflows {
             crate::mame_folders::request_focus(context);
         }
         route_for_action(action, game_id)
+    }
+
+    /// Sets the in-memory one-time choice of the route "Play once using …"
+    /// names, worked out from the plan on screen (`play_once_choice`).
+    /// Writes nothing: no default, no installation choice, no remembered
+    /// profile. `false` (nothing set) when no other route can start it.
+    fn start_play_once(&mut self, game_id: i64) -> bool {
+        if self.selected_game != Some(game_id) {
+            return false;
+        }
+        let shown = self.shown_launch_input();
+        let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &*shown.input else {
+            return false;
+        };
+        let Some(once) = launch_readiness_summary::play_once_choice(plan) else {
+            return false;
+        };
+        self.app
+            .emulator_readiness
+            .launch_choices
+            .handle(launch_readiness_page::launch_choice::LaunchChoiceAction::UseOnce(once));
+        self.play_once_for = Some(game_id);
+        true
+    }
+
+    /// Drops the one-time choice "Play once using …" set, once its Play has
+    /// started, was refused or stopped waiting: the next Play asks again.
+    fn end_play_once(&mut self) {
+        if self.play_once_for.take().is_some() {
+            self.app.emulator_readiness.launch_choices.once = None;
+        }
     }
 
     /// Mounts or unpacks the disc in the selected game's ZIP and starts it.
@@ -2070,9 +2118,13 @@ impl NativeWorkflows {
         let pass = context.cumulative_pass_nr();
         if !pending_play_is_live(self.pending_play, game_id, pass) {
             self.pending_play = None;
+            self.end_play_once();
             return None;
         }
         let outcome = self.try_play(game_id);
+        if outcome != PlayOutcome::Waiting {
+            self.end_play_once();
+        }
         match outcome {
             PlayOutcome::Started | PlayOutcome::Blocked => self.pending_play = None,
             PlayOutcome::Waiting => {
@@ -7878,6 +7930,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
         ReadinessAction::Play
         | ReadinessAction::PlayWithoutCheats
+        | ReadinessAction::PlayOnceInstead
         | ReadinessAction::ChooseEmulator
         | ReadinessAction::TryAnyway
         | ReadinessAction::SetUpEmulatorOnLaunchPage => Some(Route::Task {

@@ -4,6 +4,11 @@
 //! emulator's own entry. Other emulators wait for the player's choice only
 //! when the chosen emulator would have been the game's automatic route with
 //! a working copy; a game another emulator already plays keeps playing.
+//!
+//! Owner rule (2026-12-22): never switch away from the chosen emulator by
+//! itself. A held game's card explains why and offers Fix <emulator>,
+//! "Play once using <other route>" (nothing saved) and Choose another
+//! emulator (the Launch page's own choice controls).
 
 use std::path::{Path, PathBuf};
 
@@ -287,6 +292,7 @@ const NOT_USED_MIDDLE: &str = " isn't used for these games yet; ";
 #[must_use]
 pub(crate) fn is_chosen_copy_text(detail: &str) -> bool {
     is_refusal(detail)
+        || detail == MGBA_APPIMAGE_NOT_STARTABLE
         || (detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE))
         || (detail.starts_with("EmuWiz could not ")
             && detail.contains(", so it will not guess which "))
@@ -331,6 +337,45 @@ pub(crate) fn plays_instead_sentence(route: &str, display_name: &str, detail: &s
     }
     let reason = detail.trim().trim_end_matches('.');
     format!("{route} plays this game; your chosen {display_name} isn't ready: {reason}.")
+}
+
+/// Owner rule (2026-12-22): an installation choice alone, for an emulator
+/// that is never this game's automatic route (the mGBA AppImage on GB, GBC
+/// and GBA games RetroArch plays, opt-in Mesen on NES), holds nothing: those
+/// games keep playing, and the card says "EmuWiz doesn't use your chosen
+/// mGBA for it yet" ([`plays_instead_sentence`]). Set this to `true` to hold
+/// every game a chosen emulator is offered for instead.
+pub(crate) const INSTALLATION_CHOICE_ALONE_HOLDS: bool = false;
+
+/// The chosen mGBA is an AppImage, which Play can't start yet (Play's mGBA
+/// pairs only a program named `mgba` on `PATH` with its settings folder).
+/// Nothing in Emulator Setup makes that copy usable, so no Fix is offered.
+pub(crate) const MGBA_APPIMAGE_NOT_STARTABLE: &str = "EmuWiz can't start this mGBA AppImage yet; install mGBA so it's on your PATH, or play with another emulator.";
+
+/// The held game's card: "Your chosen Flycast can't start this game:
+/// <reason>." `detail` is the chosen copy's text on that emulator's entry.
+#[must_use]
+pub(crate) fn held_sentence(display_name: &str, detail: &str) -> String {
+    let reason = detail.trim().trim_end_matches('.');
+    format!("Your chosen {display_name} can't start this game: {reason}.")
+}
+
+/// For a chosen copy nothing can make usable (an mGBA AppImage, or a
+/// chosen Flatpak EmuWiz can't start yet with no other copy installed): the
+/// plain line shown instead of a Fix button that would lead nowhere.
+#[must_use]
+pub(crate) fn unfixable_line(detail: &str) -> Option<String> {
+    if detail == MGBA_APPIMAGE_NOT_STARTABLE {
+        return Some(MGBA_APPIMAGE_NOT_STARTABLE.to_owned());
+    }
+    let (_, other) = flatpak_not_startable(detail)?;
+    if other.is_some() {
+        return None;
+    }
+    let name = refusal_entry(detail)?.display_name;
+    Some(format!(
+        "EmuWiz can't start the Flatpak of {name} yet; install {name} another way, or play with another emulator."
+    ))
 }
 
 /// Whether such a refusal is about a drive or folder that isn't available
@@ -406,6 +451,14 @@ pub(crate) fn unusable(
                     }
                     None => sentence(entry.display_name, &problem, chosen.as_deref()),
                 },
+                ChosenCopyProblem::NotReady
+                    if entry.adapter_id == "mgba"
+                        && chosen.as_deref().is_some_and(|chosen| {
+                            chosen.to_ascii_lowercase().ends_with(".appimage")
+                        }) =>
+                {
+                    MGBA_APPIMAGE_NOT_STARTABLE.to_owned()
+                }
                 _ => sentence(entry.display_name, &problem, chosen.as_deref()),
             };
             Some(Unusable {
@@ -464,7 +517,8 @@ pub(crate) fn add_missing_entries(profiles: &mut Vec<StandaloneProfileInput>, fo
 /// chosen copy been usable: the plan is built again from the same inputs
 /// with one usable settings folder of it (a remembered folder of it stays
 /// remembered), and that emulator gets the `SoleEligible` or `Remembered`
-/// preference. Never for an opt-in emulator (Mesen, Amiberry for a floppy,
+/// preference (Flycast on Dreamcast by `flycast::prefer_standalone`, as Play
+/// does). Never for an opt-in emulator (Mesen, Amiberry for a floppy,
 /// and the others `planning::opt_in_standalone` names), and never for a
 /// system the builder doesn't offer it for. Pure: builds a plan in memory.
 #[must_use]
@@ -506,13 +560,16 @@ pub(crate) fn would_lead(
             }
         })
         .collect();
-    let plan = archivefs_core::launch::build_launch_plan(
+    let mut plan = archivefs_core::launch::build_launch_plan(
         identity,
         content,
         &usable,
         retroarch,
         &remembered,
     );
+    // Dreamcast: an installed standalone Flycast is the automatic route
+    // (Play's own promotion, run here on the hypothetical plan too).
+    crate::launch_readiness_page::flycast::prefer_standalone(&mut plan, &[]);
     plan.candidates.iter().any(|candidate| {
         matches!(&candidate.target, LaunchTarget::Standalone { adapter_id: found, .. } if *found == adapter_id)
             && matches!(
@@ -538,10 +595,10 @@ pub(crate) fn would_lead(
 /// own entry shows both reasons. Unsure means not held.
 pub(crate) fn explain(plan: &mut LaunchPlan, found: &[Unusable], leads: impl Fn(&str) -> bool) {
     explain_candidates(&mut plan.candidates, found);
-    if let Some(entry) = found
-        .iter()
-        .find(|entry| leads(entry.adapter_id) && only_the_chosen_copy_stops(plan, entry.adapter_id))
-    {
+    if let Some(entry) = found.iter().find(|entry| {
+        (INSTALLATION_CHOICE_ALONE_HOLDS || leads(entry.adapter_id))
+            && only_the_chosen_copy_stops(plan, entry.adapter_id)
+    }) {
         archivefs_core::launch::launch_choice::hold_for_new_choice(plan, &entry.sentence);
         return;
     }
@@ -1191,6 +1248,17 @@ mod tests {
                 "Your chosen mGBA (an AppImage) isn't used for these games yet; RetroArch plays them."
             );
             assert!(!is_refusal(&said), "{said}");
+            // Not the chosen emulator for these games: nothing held, and
+            // the card says so in the one shared line.
+            assert_eq!(held_choice(&plan), None);
+            assert_eq!(
+                crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&plan)
+                    .map(|aside| aside.line),
+                Some(
+                    "RetroArch plays this game; EmuWiz doesn't use your chosen mGBA for it yet."
+                        .to_owned()
+                )
+            );
         }
     }
 
@@ -1491,12 +1559,27 @@ mod tests {
         (plan, today, found)
     }
 
+    use crate::gui_v2::launch_readiness_summary::{
+        ReadinessAction, held_choice, play_once_choice, selected_candidate,
+    };
+
+    fn is_flycast(target: Option<&LaunchTarget>) -> bool {
+        matches!(
+            target,
+            Some(LaunchTarget::Standalone {
+                adapter_id: "flycast",
+                ..
+            })
+        )
+    }
+
     /// (a) The chosen Flycast has gone (or is a Flatpak Play can't start)
     /// and no Flycast settings folder exists: the Dreamcast game RetroArch
-    /// starts today still starts in RetroArch, and Flycast's own entry says
-    /// why, never promoted over RetroArch.
+    /// would start is held, never started in RetroArch by itself (owner
+    /// 2026-12-22). Flycast is still the route Play names, and the card
+    /// offers Fix, "Play once using RetroArch" and Choose another emulator.
     #[test]
-    fn a_gone_or_flatpak_flycast_never_takes_a_dreamcast_game_from_retroarch() {
+    fn a_gone_or_flatpak_flycast_holds_the_dreamcast_game_and_offers_three_ways() {
         for problem in [
             ChosenCopyProblem::Gone,
             ChosenCopyProblem::FlatpakNotStartable,
@@ -1504,32 +1587,63 @@ mod tests {
             let (plan, today, found) =
                 dreamcast_after_both_steps(&[], Some(problem.clone()), None, &[]);
             assert!(is_retroarch(automatic(&today)), "{problem:?}: {today:?}");
-            assert!(!held(&plan), "{problem:?}: {plan:?}");
-            assert!(is_retroarch(automatic(&plan)), "{problem:?}: {plan:?}");
-            assert_eq!(automatic(&plan), automatic(&today), "{problem:?}");
-            let flycast = plan
-                .candidates
-                .iter()
-                .find(|candidate| {
-                    matches!(
-                        candidate.target,
-                        LaunchTarget::Standalone {
-                            adapter_id: "flycast",
-                            ..
-                        }
-                    )
-                })
-                .expect("Flycast's entry names the reason");
-            assert!(stopped_by_chosen_copy(flycast), "{flycast:?}");
-            assert_ne!(flycast.preference, CandidatePreference::SoleEligible);
+            assert!(held(&plan), "{problem:?}: {plan:?}");
+            assert_eq!(automatic(&plan), None, "{problem:?}: {plan:?}");
+            // What Play (and everything reading the route) uses is Flycast,
+            // never the stand-in.
+            assert!(
+                is_flycast(selected_candidate(&plan).map(|c| &c.target)),
+                "{problem:?}: {plan:?}"
+            );
             assert_eq!(detail_of(&plan, "flycast"), Some(found[0].sentence.clone()));
+            let card = held_choice(&plan).expect("the game's card is held");
+            assert_eq!(
+                card.line,
+                held_sentence("Flycast", &found[0].sentence),
+                "{problem:?}"
+            );
+            assert!(
+                card.line
+                    .starts_with("Your chosen Flycast can't start this game: ")
+            );
+            assert_eq!(
+                card.play_once.as_ref().map(|(label, _)| label.as_str()),
+                Some("Play once using RetroArch"),
+                "{problem:?}"
+            );
+            match problem {
+                // A gone copy: its own fixes.
+                ChosenCopyProblem::Gone => {
+                    let labels: Vec<&str> =
+                        card.fixes.iter().map(|(_, label)| label.as_str()).collect();
+                    assert_eq!(labels, ["Choose another", "Look again"]);
+                    assert_eq!(card.unfixable, None);
+                }
+                // A Flatpak EmuWiz can't start, with no other copy: nothing
+                // to fix in EmuWiz, so a plain line and no Fix button.
+                _ => {
+                    assert!(card.fixes.is_empty(), "{:?}", card.fixes);
+                    assert_eq!(
+                        card.unfixable.as_deref(),
+                        Some(
+                            "EmuWiz can't start the Flatpak of Flycast yet; install Flycast another way, or play with another emulator."
+                        )
+                    );
+                }
+            }
+            // Nothing shows the old "RetroArch plays this game" aside.
+            assert_eq!(
+                crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&plan),
+                None
+            );
         }
     }
 
     /// (b) The chosen Flycast has gone but its settings folder exists, and
     /// one other copy is installed: Flycast's own "not set up" reason does
     /// not replace the chosen copy's sentence, so "Use Flycast at …
-    /// instead" is still offered, and RetroArch keeps the game.
+    /// instead" is still the Fix, and the game is held, not given to
+    /// RetroArch.
     #[test]
     fn a_gone_flycast_with_a_settings_folder_keeps_its_sentence_and_fix() {
         const FOLDER: &str = "flycast:/home/player/.config/flycast";
@@ -1545,7 +1659,7 @@ mod tests {
             FOLDER.to_owned(),
             archivefs_core::patch_manager::FLYCAST_NOT_SET_UP.to_owned(),
         )];
-        let (plan, today, found) = dreamcast_after_both_steps(
+        let (plan, _, found) = dreamcast_after_both_steps(
             &[folder],
             Some(ChosenCopyProblem::Gone),
             Some(other.clone()),
@@ -1554,23 +1668,25 @@ mod tests {
         let said = detail_of(&plan, "flycast").unwrap_or_default();
         assert_eq!(said, found[0].sentence);
         assert!(is_refusal(&said), "{said}");
-        assert_eq!(
-            use_other_copy(&said),
-            Some((
-                "Flycast",
-                format!("Use Flycast at {} instead", other.display())
-            ))
+        let label = format!("Use Flycast at {} instead", other.display());
+        assert_eq!(use_other_copy(&said), Some(("Flycast", label.clone())));
+        assert!(held(&plan), "{plan:?}");
+        assert_eq!(automatic(&plan), None, "{plan:?}");
+        let card = held_choice(&plan).expect("held");
+        assert!(
+            card.fixes
+                .contains(&(ReadinessAction::UseOtherCopy("Flycast"), label)),
+            "{:?}",
+            card.fixes
         );
-        assert!(!held(&plan), "{plan:?}");
-        assert!(is_retroarch(automatic(&plan)), "{plan:?}");
-        assert_eq!(automatic(&plan), automatic(&today));
+        assert!(card.play_once.is_some());
     }
 
     /// The owner's case: a chosen Flycast AppImage that is there but has no
-    /// settings folder Play may use. RetroArch keeps the Dreamcast game, and
-    /// the game's own card says so before Play, with the fix.
+    /// settings folder Play may use, and a RetroArch Flycast core. The game
+    /// is held with the reason; RetroArch never starts it by itself.
     #[test]
-    fn a_chosen_flycast_not_ready_is_named_on_the_game_card_while_retroarch_plays() {
+    fn owner_dreamcast_chosen_flycast_not_ready_is_held_with_three_ways() {
         const FOLDER: &str = "flycast:/home/player/.config/flycast";
         let folder = StandaloneProfileInput {
             adapter_id: "flycast",
@@ -1583,45 +1699,344 @@ mod tests {
             FOLDER.to_owned(),
             archivefs_core::patch_manager::FLYCAST_NOT_SET_UP.to_owned(),
         )];
-        let (plan, today, _) = dreamcast_after_both_steps(
+        let (plan, today, found) = dreamcast_after_both_steps(
             &[folder],
             Some(ChosenCopyProblem::NotReady),
             None,
             &reasons,
         );
-        assert!(!held(&plan), "{plan:?}");
-        assert!(is_retroarch(automatic(&plan)), "{plan:?}");
-        assert_eq!(automatic(&plan), automatic(&today));
-        let aside = crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&plan)
-            .expect("the game's card names the chosen Flycast");
-        assert_eq!(
-            aside.line,
-            "RetroArch plays this game; EmuWiz doesn't use your chosen Flycast for it yet."
-        );
+        assert!(is_retroarch(automatic(&today)), "{today:?}");
+        assert!(held(&plan), "{plan:?}");
+        assert_eq!(automatic(&plan), None, "{plan:?}");
+        let card = held_choice(&plan).expect("held");
+        assert_eq!(card.line, held_sentence("Flycast", &found[0].sentence));
         assert!(
-            aside.fixes.iter().any(|(fix, _)| *fix
-                == crate::gui_v2::launch_readiness_summary::ReadinessAction::SetUpEmulator),
+            card.line.contains("isn't ready to play yet"),
+            "{}",
+            card.line
+        );
+        // Fix: Emulator Setup, where another copy can be chosen.
+        assert!(
+            card.fixes
+                .iter()
+                .any(|(fix, _)| *fix == ReadinessAction::SetUpEmulator),
             "{:?}",
-            aside.fixes
+            card.fixes
         );
-        // A gone copy says its own reason, with Choose another and Look again.
-        let (gone, _, found) =
-            dreamcast_after_both_steps(&[], Some(ChosenCopyProblem::Gone), None, &[]);
-        let aside = crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&gone)
-            .expect("the game's card names the chosen Flycast");
+        assert_eq!(card.unfixable, None);
         assert_eq!(
-            aside.line,
-            format!(
-                "RetroArch plays this game; your chosen Flycast isn't ready: {}.",
-                found[0].sentence.trim_end_matches('.')
-            )
+            card.play_once.as_ref().map(|(label, _)| label.as_str()),
+            Some("Play once using RetroArch")
         );
-        let labels: Vec<&str> = aside
-            .fixes
-            .iter()
-            .map(|(_, label)| label.as_str())
-            .collect();
-        assert_eq!(labels, ["Choose another", "Look again"]);
+        assert_eq!(
+            crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&plan),
+            None
+        );
+    }
+
+    /// "Play once using RetroArch" is a one-time choice held in memory only:
+    /// it starts RetroArch for that launch, writes nothing (no default, no
+    /// installation choice, no remembered profile), and once that launch has
+    /// started the next plan is held again, so the next Play asks again.
+    #[test]
+    fn play_once_saves_nothing_and_the_next_play_asks_again() {
+        use crate::launch_readiness_page::launch_choice::{LaunchChoiceAction, LaunchChoiceState};
+        use archivefs_core::emulator_install_choice::{self as choices, Choice};
+        let chosen = Choice::Path {
+            path: PathBuf::from("/apps/Flycast/flycast.AppImage"),
+        };
+        choices::set_in_memory_for_test("Flycast", Some(chosen.clone()));
+        let installation_choices = choices::all();
+        let mut state = LaunchChoiceState::default();
+        let saved_before = state.preferences.clone();
+
+        let (plan, _, _) =
+            dreamcast_after_both_steps(&[], Some(ChosenCopyProblem::Gone), None, &[]);
+        let once = play_once_choice(&plan).expect("RetroArch can start it once");
+        assert!(once.option_id.starts_with("retroarch/"), "{once:?}");
+        state.handle(LaunchChoiceAction::UseOnce(once.clone()));
+        // Nothing saved: no file, no default, no installation choice.
+        assert_eq!(state.path(), None);
+        assert_eq!(state.save_error, None);
+        assert_eq!(state.preferences, saved_before);
+        assert_eq!(choices::all(), installation_choices);
+        assert_eq!(choices::get("Flycast"), Some(chosen.clone()));
+
+        // This launch: RetroArch, by the one-time choice.
+        let mut this_launch = plan.clone();
+        assert!(matches!(
+            archivefs_core::launch::launch_choice::apply(&mut this_launch, state.inputs()),
+            archivefs_core::launch::launch_choice::LaunchChoiceOutcome::Applied {
+                source: archivefs_core::launch::launch_choice::LaunchChoiceSource::Once,
+                ..
+            }
+        ));
+        assert!(is_retroarch(automatic(&this_launch)), "{this_launch:?}");
+
+        // The launch started: the one-time choice is used up.
+        state.observe_launches(true);
+        state.observe_launches(false);
+        assert_eq!(state.once, None);
+        assert_eq!(state.preferences, saved_before);
+        assert_eq!(choices::get("Flycast"), Some(chosen));
+
+        // The next Play: held again, with the same card.
+        let (mut next, _, _) =
+            dreamcast_after_both_steps(&[], Some(ChosenCopyProblem::Gone), None, &[]);
+        assert_eq!(
+            archivefs_core::launch::launch_choice::apply(&mut next, state.inputs()),
+            archivefs_core::launch::launch_choice::LaunchChoiceOutcome::NoChoice
+        );
+        assert!(held(&next), "{next:?}");
+        assert_eq!(automatic(&next), None);
+        assert_eq!(held_choice(&next), held_choice(&plan));
+        choices::set_in_memory_for_test("Flycast", None);
+    }
+
+    /// A held game with no other route that can start it offers no "Play
+    /// once": the button is left out, never one that leads nowhere.
+    #[test]
+    fn no_play_once_without_a_startable_route() {
+        let environment = retroarch(&[]);
+        let (plan, _) = plan_with_choice(
+            "PSX",
+            "/g/game.chd",
+            &[],
+            &environment,
+            (
+                "DuckStation",
+                ChosenCopyProblem::Gone,
+                Some("/apps/DuckStation.AppImage"),
+            ),
+        );
+        let card = held_choice(&plan).expect("held");
+        assert_eq!(card.play_once, None, "{plan:?}");
+        assert_eq!(play_once_choice(&plan), None);
+    }
+
+    /// The owner's mGBA AppImage where mGBA would be the game's route (no
+    /// RetroArch core for it): held, and since nothing in EmuWiz can make
+    /// that AppImage usable yet, no Fix button but the plain line.
+    #[test]
+    fn a_chosen_mgba_appimage_that_would_lead_is_held_with_the_plain_line() {
+        const APPIMAGE: &str = "/home/player/Applications/mGBA/mGBA.AppImage";
+        let folder = StandaloneProfileInput {
+            adapter_id: "mgba",
+            profile_id: "mgba:/home/player/.config/mgba".into(),
+            profile_path: None,
+            eligible: false,
+            firmware: FirmwareReadiness::NotRequired,
+        };
+        let (plan, _) = plan_with_choice(
+            "Game Boy Advance",
+            "/g/a.gba",
+            &[folder],
+            &retroarch(&[]),
+            ("mGBA", ChosenCopyProblem::NotReady, Some(APPIMAGE)),
+        );
+        assert_eq!(automatic(&plan), None, "{plan:?}");
+        let card = held_choice(&plan).expect("held");
+        assert!(card.fixes.is_empty(), "{:?}", card.fixes);
+        assert_eq!(card.play_once, None);
+        assert_eq!(card.unfixable.as_deref(), Some(MGBA_APPIMAGE_NOT_STARTABLE));
+        assert_eq!(
+            card.line,
+            held_sentence("mGBA", MGBA_APPIMAGE_NOT_STARTABLE)
+        );
+    }
+
+    /// Fixtures for the table below: one game per emulator, on a system it
+    /// is offered for, with a RetroArch core that can stand in.
+    const STAND_INS: &[(&str, &str, &str, &str, &str)] = &[
+        ("pcsx2", "PS2", "/g/a.iso", "pcsx2", "Sony - PlayStation 2"),
+        (
+            "duckstation",
+            "PSX",
+            "/g/game.chd",
+            "pcsx_rearmed",
+            "Sony - PlayStation",
+        ),
+        (
+            "ppsspp",
+            "PSP",
+            "/g/a.iso",
+            "ppsspp",
+            "Sony - PlayStation Portable",
+        ),
+        (
+            "melonds",
+            "Nintendo DS",
+            "/g/a.nds",
+            "melonds",
+            "Nintendo - Nintendo DS",
+        ),
+        (
+            "desmume",
+            "Nintendo DS",
+            "/g/a.nds",
+            "melonds",
+            "Nintendo - Nintendo DS",
+        ),
+        (
+            "azahar",
+            "Nintendo 3DS",
+            "/g/a.3ds",
+            "citra",
+            "Nintendo - Nintendo 3DS",
+        ),
+        (
+            "amiberry",
+            "Amiga",
+            "/g/game.lha",
+            "puae",
+            "Commodore - Amiga",
+        ),
+        ("fsuae", "Amiga", "/g/disk.adf", "puae", "Commodore - Amiga"),
+        (
+            "flycast",
+            "Dreamcast",
+            "/g/game.gdi",
+            "flycast",
+            "Sega - Dreamcast",
+        ),
+        ("hatari", "Atari ST", "/g/a.st", "hatari", "Atari - ST"),
+        (
+            "mesen",
+            "NES",
+            "/g/a.nes",
+            "fceumm",
+            "Nintendo - Nintendo Entertainment System",
+        ),
+        (
+            "mgba",
+            "Game Boy Advance",
+            "/g/a.gba",
+            "mgba",
+            "Nintendo - Game Boy Advance",
+        ),
+        ("openmsx", "MSX", "/g/a.rom", "bluemsx", "Microsoft - MSX"),
+        (
+            "rmg",
+            "N64",
+            "/g/a.z64",
+            "mupen64plus_next",
+            "Nintendo - Nintendo 64",
+        ),
+        (
+            "sameboy",
+            "Game Boy",
+            "/g/a.gb",
+            "gambatte",
+            "Nintendo - Game Boy",
+        ),
+        (
+            "snes9x",
+            "SNES",
+            "/g/a.sfc",
+            "snes9x",
+            "Nintendo - Super Nintendo Entertainment System",
+        ),
+        ("stella", "Atari 2600", "/g/a.a26", "stella", "Atari - 2600"),
+        (
+            "vice",
+            "Commodore 64",
+            "/g/a.d64",
+            "vice_x64",
+            "Commodore - 64",
+        ),
+    ];
+
+    /// The owner's rule for every emulator in [`CHOOSABLE`] where a
+    /// RetroArch core can stand in: chosen and gone, where that emulator is
+    /// the game's automatic route, holds the game with the three ways on
+    /// (Fix, Play once using RetroArch, Choose another emulator); repaired,
+    /// it starts; where it is not the automatic route (opt-in or never
+    /// offered first), the game plays exactly as with no choice.
+    #[test]
+    fn every_chosen_emulator_is_held_never_replaced_and_starts_once_repaired() {
+        let mut held_for = Vec::new();
+        for entry in CHOOSABLE {
+            for &(adapter, platform, file, core, database) in STAND_INS {
+                if adapter != entry.adapter_id || !offered_for(entry.choice_id, platform) {
+                    continue;
+                }
+                let environment = retroarch(&[(core, database)]);
+                let (identity, content) = game(platform, file);
+                let (plan, found) = plan_with_choice(
+                    platform,
+                    file,
+                    &[],
+                    &environment,
+                    (entry.choice_id, ChosenCopyProblem::Gone, Some("/apps/gone")),
+                );
+                let mut with_entry = Vec::new();
+                add_missing_entries(&mut with_entry, &found);
+                let leads = !found.is_empty()
+                    && would_lead(&identity, &content, &with_entry, &environment, &[], adapter);
+                let mut today = plan_today(platform, file, &[], &environment);
+                crate::launch_readiness_page::flycast::prefer_standalone(&mut today, &[]);
+                // A later check that also stops it holds nothing (see
+                // `explain`); the table's fixtures have none.
+                if leads && only_the_chosen_copy_stops(&plan, adapter) {
+                    held_for.push(adapter);
+                    assert!(held(&plan), "{adapter} {platform}: {plan:?}");
+                    assert!(
+                        !is_retroarch(automatic(&plan)),
+                        "{adapter} {platform}: {plan:?}"
+                    );
+                    let card = held_choice(&plan).expect("held card");
+                    assert!(
+                        !card.fixes.is_empty() || card.unfixable.is_some(),
+                        "{adapter}: {card:?}"
+                    );
+                    assert!(
+                        card.line.starts_with(&format!(
+                            "Your chosen {} can't start this game",
+                            entry.display_name
+                        )),
+                        "{}",
+                        card.line
+                    );
+                    // The RetroArch core stands in only when it can start
+                    // the game: then "Play once" is offered, never otherwise.
+                    assert_eq!(
+                        card.play_once.is_some(),
+                        plan.candidates.iter().any(|candidate| {
+                            matches!(candidate.target, LaunchTarget::RetroArchCore { .. })
+                                && candidate.readiness != LaunchReadiness::Blocked
+                                && candidate.blockers.is_empty()
+                        }),
+                        "{adapter}: {card:?}"
+                    );
+                    // Repaired: a usable copy, and it is the route again.
+                    let repaired_profiles = [StandaloneProfileInput {
+                        adapter_id: adapter,
+                        profile_id: format!("{adapter}:repaired"),
+                        profile_path: None,
+                        eligible: true,
+                        firmware: FirmwareReadiness::NotRequired,
+                    }];
+                    let mut repaired = plan_today(platform, file, &repaired_profiles, &environment);
+                    crate::launch_readiness_page::flycast::prefer_standalone(&mut repaired, &[]);
+                    assert!(
+                        matches!(
+                            automatic(&repaired),
+                            Some(LaunchTarget::Standalone { adapter_id, .. }) if *adapter_id == adapter
+                        ),
+                        "{adapter} {platform}: {repaired:?}"
+                    );
+                    assert_eq!(held_choice(&repaired), None);
+                } else if !leads {
+                    // Never the automatic route: nothing changes.
+                    assert!(!held(&plan), "{adapter} {platform}: {plan:?}");
+                    assert_eq!(automatic(&plan), automatic(&today), "{adapter} {platform}");
+                }
+            }
+        }
+        // The rule is not vacuous: the owner's Dreamcast case and DuckStation
+        // on a CHD are held.
+        assert!(held_for.contains(&"flycast"), "{held_for:?}");
+        assert!(held_for.contains(&"duckstation"), "{held_for:?}");
     }
 
     /// Once the chosen Flycast is ready (a usable settings folder, nothing
@@ -1664,6 +2079,8 @@ mod tests {
             crate::gui_v2::launch_readiness_summary::chosen_copy_aside(&plan),
             None
         );
+        assert_eq!(held_choice(&plan), None);
+        assert!(!held(&plan));
     }
 
     /// What later steps leave alone is only this module's own text: an

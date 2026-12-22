@@ -80,6 +80,11 @@ pub(crate) enum ReadinessAction {
     /// under) can't be started yet: choose its one other installed copy
     /// instead, through Emulator Setup's own choice, then check again.
     UseOtherCopy(&'static str),
+    /// A held game ([`HeldChoice`]): start the other startable route for
+    /// this one launch ([`play_once_choice`]). Nothing is saved: no
+    /// default, no installation choice, no remembered profile; the next
+    /// Play asks again.
+    PlayOnceInstead,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,6 +168,168 @@ pub(crate) struct GameReadinessSummary {
     /// its own emulator: said on the game's card before Play, with that
     /// refusal's own fixes ([`chosen_copy_aside`]).
     pub(crate) chosen_copy_aside: Option<ChosenCopyAside>,
+    /// The player's chosen emulator can't start this game and Play does not
+    /// switch to another by itself (owner 2026-12-22): why, and Fix,
+    /// "Play once using …" and Choose another emulator ([`held_choice`]).
+    pub(crate) held_choice: Option<HeldChoice>,
+}
+
+/// "Your chosen Flycast can't start this game: <reason>.", with three ways
+/// on: Fix (the chosen copy's own fixes, or Emulator Setup; none where
+/// nothing can make it usable, with `unfixable` said instead), "Play once
+/// using <route>" (only when that route is startable; saves nothing) and
+/// Choose another emulator (the Launch page's own choice controls).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HeldChoice {
+    pub(crate) line: String,
+    pub(crate) fixes: Vec<(ReadinessAction, String)>,
+    /// Said in place of a Fix button that would lead nowhere.
+    pub(crate) unfixable: Option<String>,
+    /// "Play once using RetroArch": the label, and the launch option it
+    /// starts this once ([`play_once_route`]).
+    pub(crate) play_once: Option<(String, String)>,
+}
+
+/// The player's name for a route.
+fn route_display_name(candidate: &LaunchCandidate) -> String {
+    match &candidate.target {
+        LaunchTarget::RetroArchCore { .. } => "RetroArch".to_owned(),
+        LaunchTarget::Standalone { adapter_id, .. } => {
+            crate::emulator_setup::chosen_copy::display_name_of(adapter_id)
+                .map_or_else(|| human_emulator_name(adapter_id), str::to_owned)
+        }
+    }
+}
+
+/// Whether the plan waits for the player because a choice can't be used
+/// (`launch_choice::hold_for_new_choice`).
+fn is_held(plan: &LaunchPlan) -> bool {
+    plan.candidates.iter().any(|candidate| {
+        candidate
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable)
+    })
+}
+
+/// The other route "Play once" starts for a held game: one that is not
+/// blocked, carries no blocker at all (so no missing core or core tie), is
+/// not the held emulator, and that the shared launch-choice gate lets the
+/// player choose. `None` when there is none: the button is left out.
+#[must_use]
+pub(crate) fn play_once_route(plan: &LaunchPlan) -> Option<&LaunchCandidate> {
+    use crate::emulator_setup::chosen_copy::stopped_by_chosen_copy;
+    plan.candidates.iter().find(|candidate| {
+        candidate.readiness != LaunchReadiness::Blocked
+            && candidate.blockers.is_empty()
+            && !stopped_by_chosen_copy(candidate)
+            && archivefs_core::launch::launch_choice::is_choosable(plan, candidate)
+    })
+}
+
+/// The one-time choice "Play once using …" makes: kept in memory for the
+/// next launch of this game only, never saved (no default, no installation
+/// choice, no remembered profile).
+#[must_use]
+pub(crate) fn play_once_choice(
+    plan: &LaunchPlan,
+) -> Option<archivefs_core::launch::launch_choice::LaunchOnceChoice> {
+    let candidate = play_once_route(plan)?;
+    Some(archivefs_core::launch::launch_choice::LaunchOnceChoice {
+        platform_id: plan.platform_id.clone()?,
+        game_key: plan.game_key.clone()?,
+        option_id: archivefs_core::launch::launch_choice::launch_option_id(&candidate.target),
+    })
+}
+
+/// The [`HeldChoice`] for a plan where the player's chosen emulator can't
+/// start the game: the plan is held for the player's choice, or the route
+/// Play would use is that emulator, stopped by its chosen copy. `None` when
+/// the game plays or nothing was chosen.
+#[must_use]
+pub(crate) fn held_choice(plan: &LaunchPlan) -> Option<HeldChoice> {
+    use crate::emulator_setup::chosen_copy;
+    let held = is_held(plan);
+    let selected = selected_candidate(plan);
+    // Nothing else could start it either: the chosen copy alone is what
+    // stands between the player and the game.
+    let nothing_starts = plan
+        .candidates
+        .iter()
+        .all(|candidate| candidate.readiness == LaunchReadiness::Blocked);
+    let stopped = plan.candidates.iter().find(|candidate| {
+        chosen_copy::stopped_by_chosen_copy(candidate)
+            && (held
+                || selected.is_some_and(|selected| std::ptr::eq(selected, *candidate))
+                || (nothing_starts
+                    && candidate
+                        .blockers
+                        .iter()
+                        .all(|blocker| blocker.kind == LaunchBlockerKind::ProfileIneligible)))
+    });
+    let play_once = play_once_route(plan)
+        .zip(play_once_choice(plan))
+        .map(|(route, once)| {
+            (
+                format!("Play once using {}", route_display_name(route)),
+                once.option_id,
+            )
+        });
+    let Some(stopped) = stopped else {
+        // Held by a saved emulator choice that can't be used: its own words.
+        let warning = plan.candidates.iter().find_map(|candidate| {
+            candidate
+                .warnings
+                .iter()
+                .find(|warning| warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable)
+        })?;
+        return Some(HeldChoice {
+            line: warning.detail.clone(),
+            fixes: Vec::new(),
+            unfixable: None,
+            play_once,
+        });
+    };
+    let LaunchTarget::Standalone { adapter_id, .. } = &stopped.target else {
+        return None;
+    };
+    let display_name = chosen_copy::display_name_of(adapter_id)?;
+    let detail = stopped
+        .blockers
+        .iter()
+        .find(|blocker| {
+            blocker.kind == LaunchBlockerKind::ProfileIneligible
+                && chosen_copy::is_chosen_copy_text(&blocker.detail)
+        })
+        .map(|blocker| blocker.detail.as_str())
+        .unwrap_or_default();
+    let unfixable = chosen_copy::unfixable_line(detail);
+    let fixes = if unfixable.is_some() {
+        Vec::new()
+    } else {
+        let mut fixes: Vec<(ReadinessAction, String)> = diagnosis::findings_for(stopped)
+            .iter()
+            .find(|finding| finding.cause == Cause::EmulatorSetupIncomplete)
+            .map(Finding::fixes)
+            .unwrap_or_default();
+        if fixes.is_empty() {
+            fixes.push((
+                ReadinessAction::SetUpEmulator,
+                format!("Fix {display_name}"),
+            ));
+        }
+        fixes
+    };
+    Some(HeldChoice {
+        line: if detail.is_empty() {
+            format!("Your chosen {display_name} can't start this game.")
+        } else {
+            chosen_copy::held_sentence(display_name, detail)
+        },
+        fixes,
+        unfixable,
+        play_once,
+    })
 }
 
 /// "RetroArch plays this game; your chosen Flycast isn't ready: <reason>.",
@@ -347,6 +514,27 @@ pub(crate) fn project(
         )
     {
         summary.chosen_copy_aside = chosen_copy_aside(plan);
+    }
+    if let LaunchReadinessInput::Plan { plan, .. } = input
+        && !matches!(
+            summary.status,
+            ReadinessPresentationState::Ready | ReadinessPresentationState::ReadyWithWarnings
+        )
+        && let Some(held) = held_choice(plan)
+    {
+        // Never switched away from by itself: the card says which emulator
+        // the player chose and why it can't start this game. (A held saved
+        // emulator default keeps its own headline and words.)
+        if !held.fixes.is_empty() || held.unfixable.is_some() {
+            summary.status = ReadinessPresentationState::NeedsEmulator;
+            summary.headline = HELD_HEADLINE.into();
+            summary.explanation = HELD_EXPLANATION.into();
+            // The held card below says why, with the fixes; nothing else
+            // offers a way that leads nowhere.
+            summary.findings.clear();
+        }
+        summary.primary_action = Some(ReadinessAction::ChooseEmulator);
+        summary.held_choice = Some(held);
     }
     if freshness == ReadinessFreshness::Stale {
         summary.status = ReadinessPresentationState::Stale;
@@ -1321,8 +1509,14 @@ fn base(
         cheat_notes: Vec::new(),
         other_emulator_choosable: false,
         chosen_copy_aside: None,
+        held_choice: None,
     }
 }
+
+/// The headline of a game held for the player's chosen emulator.
+pub(crate) const HELD_HEADLINE: &str = "Your chosen emulator can't start this game";
+/// What a held game's card says before its reason and its three ways on.
+pub(crate) const HELD_EXPLANATION: &str = "EmuWiz never switches to another emulator by itself. Fix it, play once with another emulator (nothing is saved), or choose another emulator.";
 
 fn with_details(mut summary: GameReadinessSummary, details: Vec<String>) -> GameReadinessSummary {
     summary.details = details;
@@ -1342,11 +1536,17 @@ pub(crate) fn selected_candidate(plan: &LaunchPlan) -> Option<&LaunchCandidate> 
     match preferred.as_slice() {
         [candidate] => Some(candidate),
         _ => {
+            // A held option waits for the player's choice: it is never what
+            // Play uses, so nothing reads it as the route.
             let ready = plan
                 .candidates
                 .iter()
                 .filter(|candidate| {
-                    candidate.readiness != LaunchReadiness::Blocked && candidate.blockers.is_empty()
+                    candidate.readiness != LaunchReadiness::Blocked
+                        && candidate.blockers.is_empty()
+                        && !candidate.warnings.iter().any(|warning| {
+                            warning.kind == LaunchWarningKind::PreferredLaunchChoiceUnavailable
+                        })
                 })
                 .collect::<Vec<_>>();
             (ready.len() == 1).then(|| ready[0])
@@ -1568,8 +1768,27 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::PlayFromZip => "Play from ZIP",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
         ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",
+        ReadinessAction::PlayOnceInstead => "Play once",
     }
 }
+
+/// The main button's words: on a held game's card, Choose emulator is
+/// "Choose another emulator".
+fn primary_label(summary: &GameReadinessSummary, primary: ReadinessAction) -> &'static str {
+    if summary.held_choice.is_some()
+        && summary.headline == HELD_HEADLINE
+        && primary == ReadinessAction::ChooseEmulator
+    {
+        CHOOSE_ANOTHER_EMULATOR
+    } else {
+        action_label(primary)
+    }
+}
+
+/// The held card's button to the Launch page's per-emulator choice
+/// controls (which may save the player's explicit choice).
+pub(crate) const CHOOSE_ANOTHER_EMULATOR: &str = "Choose another emulator";
+const PLAY_ONCE_HINT: &str = "Starts this game once with that emulator. Your chosen emulator stays your choice; nothing is saved.";
 
 const NOT_CHANGED: &str =
     "Your game was not changed. Checking launch readiness does not change your game files.";
@@ -1634,7 +1853,7 @@ pub(crate) fn show(
         };
         ui.allocate_ui_with_layout(egui::vec2(available, 0.0), button_layout, |ui| {
             if let Some(primary) = summary.primary_action {
-                let label = egui::RichText::new(action_label(primary)).strong();
+                let label = egui::RichText::new(primary_label(summary, primary)).strong();
                 let response = if brief {
                     crate::ui::neon::primary_fill(ui, egui::vec2(slot, 64.0), label)
                 } else {
@@ -1767,6 +1986,29 @@ pub(crate) fn show(
                 }
             });
         }
+        // A held game: why, and Fix / Play once / Choose another emulator.
+        if let Some(held) = &summary.held_choice {
+            ui.colored_label(crate::ui::theme::warning(ui), &held.line);
+            if let Some(line) = &held.unfixable {
+                ui.label(line);
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (fix, label) in &held.fixes {
+                    if ui.small_button(label.as_str()).clicked() {
+                        action = Some(*fix);
+                    }
+                }
+                if let Some((label, _)) = &held.play_once
+                    && ui
+                        .small_button(label.as_str())
+                        .on_hover_text(PLAY_ONCE_HINT)
+                        .clicked()
+                {
+                    action = Some(ReadinessAction::PlayOnceInstead);
+                }
+                // "Choose another emulator" is the card's main button.
+            });
+        }
         for note in &summary.cheat_notes {
             note.show(ui);
         }
@@ -1825,6 +2067,9 @@ fn short_words(summary: &GameReadinessSummary) -> Option<&'static str> {
     // One thing to do only; several findings are listed as they are.
     if summary.findings.len() > 1 {
         return None;
+    }
+    if summary.headline == HELD_HEADLINE {
+        return Some(HELD_EXPLANATION);
     }
     match (summary.status, summary.primary_action) {
         (ReadinessPresentationState::Ready, Some(ReadinessAction::Play)) => Some(""),
@@ -3812,6 +4057,103 @@ pub(crate) mod tests {
             let (_, action) = click_card_button(&summary, "Play");
             assert_eq!(action, None, "Play stays inert");
         }
+    }
+
+    /// Owner 2026-12-22: a game whose chosen emulator can't start it is
+    /// held, never handed to another emulator by itself. Its card says why
+    /// and offers Fix (the chosen copy's own fixes), "Play once using …"
+    /// (the other startable route, nothing saved) and Choose another
+    /// emulator; Play stays inert.
+    #[test]
+    fn a_held_chosen_emulator_card_offers_fix_play_once_and_choose_another() {
+        use crate::emulator_setup::chosen_copy;
+        let sentence = chosen_copy::sentence(
+            "DuckStation",
+            &archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone,
+            Some("/apps/DuckStation.AppImage"),
+        );
+        let mut chosen = candidate(
+            LaunchReadiness::Blocked,
+            FirmwareReadiness::NotRequired,
+            vec![LaunchBlocker::new(
+                LaunchBlockerKind::ProfileIneligible,
+                sentence.clone(),
+            )],
+            vec![],
+            CandidatePreference::Undetermined,
+            Some("/game.chd"),
+        );
+        chosen.target = LaunchTarget::Standalone {
+            adapter_id: "duckstation",
+            profile_id: "duckstation:chosen-copy-unusable".into(),
+            profile_path: None,
+        };
+        let mut stand_in = candidate(
+            LaunchReadiness::ReadyWithWarnings,
+            FirmwareReadiness::NotRequired,
+            vec![],
+            vec![LaunchWarning::new(
+                LaunchWarningKind::PreferredLaunchChoiceUnavailable,
+                sentence.clone(),
+            )],
+            CandidatePreference::Undetermined,
+            Some("/game.chd"),
+        );
+        stand_in.target = LaunchTarget::Standalone {
+            adapter_id: "pcsx2",
+            profile_id: "pcsx2:stand-in".into(),
+            profile_path: None,
+        };
+        let input = plan(vec![chosen, stand_in]);
+        let summary = project(&input, ReadinessFreshness::Current);
+        assert_eq!(summary.headline, HELD_HEADLINE);
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::ChooseEmulator)
+        );
+        let held = summary.held_choice.clone().expect("held card");
+        assert_eq!(
+            held.line,
+            chosen_copy::held_sentence("DuckStation", &sentence)
+        );
+        assert_eq!(
+            held.play_once.as_ref().map(|(label, _)| label.as_str()),
+            Some("Play once using PCSX2")
+        );
+        // Only the held card speaks: no finding repeats a fix.
+        assert!(summary.findings.is_empty(), "{:?}", summary.findings);
+        let (labels, action) = click_card_button(&summary, "Play once using PCSX2");
+        assert_eq!(action, Some(ReadinessAction::PlayOnceInstead), "{labels:?}");
+        let (labels, action) = click_card_button(&summary, CHOOSE_ANOTHER_EMULATOR);
+        assert_eq!(action, Some(ReadinessAction::ChooseEmulator), "{labels:?}");
+        let (labels, action) = click_card_button(&summary, "Choose another");
+        assert_eq!(action, Some(ReadinessAction::SetUpEmulator), "{labels:?}");
+        let (labels, action) = click_card_button(&summary, "Look again");
+        assert_eq!(
+            action,
+            Some(ReadinessAction::RecheckReadiness),
+            "{labels:?}"
+        );
+        let (_, action) = click_card_button(&summary, "Play");
+        assert_eq!(action, None, "Play stays inert");
+        // Nothing reads the stand-in as Play's route.
+        let LaunchReadinessInput::Plan { plan, .. } = &input else {
+            unreachable!()
+        };
+        assert!(selected_candidate(plan).is_none());
+        // The one-time choice names the stand-in, for this game only.
+        let once = play_once_choice(plan).expect("one-time choice");
+        assert_eq!(once.option_id, "standalone/pcsx2/pcsx2:stand-in");
+        assert_eq!(once.game_key, "SLUS-00000");
+        // A Play once that could not start falls back to the Launch page,
+        // as Play does.
+        assert_eq!(
+            crate::gui_v2::native_workflows::route_for_action(ReadinessAction::PlayOnceInstead, 7),
+            Some(crate::gui_v2::routes::Route::Task {
+                section: crate::gui_v2::routes::Section::Launch,
+                game: 7,
+            })
+        );
     }
 
     #[test]
