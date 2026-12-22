@@ -427,6 +427,7 @@ impl Activity {
             .count()
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> usize {
         self.queued() + self.running()
     }
