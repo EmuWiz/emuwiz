@@ -3694,21 +3694,7 @@ fn rename_undo_never_leaves_a_first_save_under_the_new_name() {
     assert!(why.contains("RetroArch has Quest (USA).nes open"), "{why}");
     assert!(renamed.exists() && !lib.game.exists(), "nothing undone");
 
-    // Progress made under the new name since: kept, naming the save.
-    std::fs::write(nes.join("Quest (USA).srm"), b"first save").unwrap();
-    let why = undo(&lib, &id).unwrap_err();
-    assert!(
-        why.contains("Quest (USA).srm") && why.contains("made since"),
-        "{why}"
-    );
-    assert!(renamed.exists());
-    assert_eq!(
-        std::fs::read(nes.join("Quest (USA).srm")).unwrap(),
-        b"first save"
-    );
-
     // RetroArch open with another game: undone, with the notice.
-    std::fs::remove_file(nes.join("Quest (USA).srm")).unwrap();
     set(RetroArchSaveLocations {
         retroarch_running: true,
         retroarch_open: vec![lib.temp.path().join("Other.nes")],
@@ -3721,4 +3707,179 @@ fn rename_undo_never_leaves_a_first_save_under_the_new_name() {
         "{said}"
     );
     assert!(lib.game.exists() && !renamed.exists());
+}
+
+/// Owner 2026-12-22: Undo brings saved progress made since under the new
+/// name back with the game when RetroArch is closed and the save is
+/// certainly the game's: every part of it (.srm, .rtc, a state and its
+/// picture), all or none; never over an older save, never when another game
+/// could own it; then the game keeps its new name, both files are kept, and
+/// the rename stays in History.
+#[test]
+fn rename_undo_brings_a_newer_save_back_with_the_game() {
+    let undo = |lib: &Lib, id: &str| {
+        super::game_rename::undo_rename_by_id(&lib.journal(), id, &no_cancel())
+    };
+    let renamed = |lib: &Lib| {
+        let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+            .unwrap()
+            .transaction
+            .transaction_id
+    };
+    let parts = ["srm", "rtc", "state1", "state1.png"];
+
+    // Played since, closed: all of it comes back with the game.
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let nes = lib.root.join("nes");
+    let id = renamed(&lib);
+    for part in parts {
+        std::fs::write(nes.join(format!("Quest (USA).{part}")), part.as_bytes()).unwrap();
+    }
+    let said = undo(&lib, &id).unwrap();
+    assert!(said.starts_with("Undone"), "{said}");
+    assert!(lib.game.exists() && !nes.join("Quest (USA).nes").exists());
+    for part in parts {
+        assert_eq!(
+            std::fs::read(nes.join(format!("Quest.{part}"))).unwrap(),
+            part.as_bytes(),
+            "{part}"
+        );
+        assert!(!nes.join(format!("Quest (USA).{part}")).exists(), "{part}");
+    }
+
+    // An older save already at the old name: nothing moves, nothing is
+    // overwritten, the game keeps its new name and stays in History.
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let nes = lib.root.join("nes");
+    let id = renamed(&lib);
+    std::fs::write(nes.join("Quest (USA).srm"), b"newer").unwrap();
+    std::fs::write(nes.join("Quest (USA).rtc"), b"newer clock").unwrap();
+    std::fs::write(nes.join("Quest.srm"), b"older").unwrap();
+    let why = undo(&lib, &id).unwrap_err();
+    assert!(
+        why.contains("never overwritten") && why.contains("History"),
+        "{why}"
+    );
+    assert!(!why.starts_with("Undone"), "{why}");
+    assert!(nes.join("Quest (USA).nes").exists() && !lib.game.exists());
+    assert_eq!(std::fs::read(nes.join("Quest.srm")).unwrap(), b"older");
+    assert_eq!(
+        std::fs::read(nes.join("Quest (USA).srm")).unwrap(),
+        b"newer"
+    );
+    assert_eq!(
+        std::fs::read(nes.join("Quest (USA).rtc")).unwrap(),
+        b"newer clock"
+    );
+    // Dealt with (the older one moved away): the same Undo now finishes.
+    std::fs::rename(nes.join("Quest.srm"), lib.temp.path().join("older.srm")).unwrap();
+    undo(&lib, &id).unwrap();
+    assert!(lib.game.exists());
+    assert_eq!(std::fs::read(nes.join("Quest.srm")).unwrap(), b"newer");
+    assert_eq!(
+        std::fs::read(nes.join("Quest.rtc")).unwrap(),
+        b"newer clock"
+    );
+
+    // Another library game could own saves by the old name: not certain.
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let id = renamed(&lib);
+    let nes = lib.root.join("nes");
+    std::fs::write(nes.join("Quest (USA).srm"), b"newer").unwrap();
+    let elsewhere = nes.join("other");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let twin = elsewhere.join("Quest.nes");
+    std::fs::write(&twin, b"another game").unwrap();
+    let mut db = crate::Database::open_or_create(lib.temp.path().join("library.sqlite3")).unwrap();
+    let folder_id = db.list_source_folders().unwrap()[0].id;
+    let archive = crate::Archive::from_path_in_root(&twin, &lib.root).unwrap();
+    db.upsert_archive(folder_id, &lib.root, &archive).unwrap();
+    let why = undo(&lib, &id).unwrap_err();
+    assert!(why.contains("not certainly this game's"), "{why}");
+    assert!(nes.join("Quest (USA).nes").exists());
+    assert_eq!(
+        std::fs::read(nes.join("Quest (USA).srm")).unwrap(),
+        b"newer"
+    );
+}
+
+/// ORACLE point 1: EmuWiz stops dead before each journal write of an Undo
+/// that carries a newer save; after Recover and Undo again the game and its
+/// save are always together under the old name, the save unchanged.
+#[test]
+fn a_carrying_undo_stopped_at_any_write_ends_with_game_and_save_together() {
+    use crate::dat::rename_apply::seal::{no_stop_at_journal_write, stop_dead_at_journal_write};
+    let mut stops = 0;
+    for write in 1..=20 {
+        let lib = Lib::new("Quest.nes", Some("nes"));
+        let nes = lib.root.join("nes");
+        let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+        let id = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+            .unwrap()
+            .transaction
+            .transaction_id;
+        std::fs::write(nes.join("Quest (USA).srm"), b"newer").unwrap();
+        stop_dead_at_journal_write(write);
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+        }))
+        .is_err();
+        no_stop_at_journal_write();
+        if !stopped {
+            break;
+        }
+        stops += 1;
+        let (journals, _) = crate::dat::rename_apply::find_recovery_transactions(&lib.journal());
+        for mut found in journals {
+            crate::dat::rename_apply::reconcile_recovery(&mut found, &lib.journal()).unwrap();
+        }
+        // Wherever it stopped, Undo again finishes it: both under the old
+        // name, nothing lost.
+        let again = super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+        assert!(again.is_ok(), "write {write}: {again:?}");
+        assert!(
+            lib.game.exists() && !nes.join("Quest (USA).nes").exists(),
+            "write {write}"
+        );
+        assert_eq!(
+            std::fs::read(nes.join("Quest.srm")).unwrap(),
+            b"newer",
+            "write {write}"
+        );
+        assert!(!nes.join("Quest (USA).srm").exists(), "write {write}");
+    }
+    assert!(stops >= 2, "the carrying Undo writes its journal: {stops}");
+}
+
+/// ORACLE point 4: whether RetroArch is running is read when the Undo runs,
+/// not taken from an earlier look: running then, the newer save is not moved
+/// and the game keeps its new name, both files kept.
+#[test]
+fn a_newer_save_is_never_carried_while_retroarch_runs() {
+    use super::game_rename::TEST_LIVE_LOCATIONS;
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let nes = lib.root.join("nes");
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let id = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+        .unwrap()
+        .transaction
+        .transaction_id;
+    std::fs::write(nes.join("Quest (USA).srm"), b"newer").unwrap();
+    TEST_LIVE_LOCATIONS.with(|l| {
+        *l.borrow_mut() = RetroArchSaveLocations {
+            retroarch_running: true,
+            ..Default::default()
+        }
+    });
+    let why = super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    TEST_LIVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+    let why = why.unwrap_err();
+    assert!(why.contains("RetroArch is running"), "{why}");
+    assert!(nes.join("Quest (USA).nes").exists());
+    assert_eq!(
+        std::fs::read(nes.join("Quest (USA).srm")).unwrap(),
+        b"newer"
+    );
+    assert!(!nes.join("Quest.srm").exists());
 }

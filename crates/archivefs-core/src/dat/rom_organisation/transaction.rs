@@ -1242,10 +1242,13 @@ pub fn rollback_organisation_transaction(
     }
     // O8: never while RetroArch may write saves this Undo takes back; a game
     // it has loaded, or with progress made since, stays as it is.
-    let first_save = super::game_rename::first_save_on_undo(
+    let mut first_save = super::game_rename::first_save_on_undo(
         transaction,
         &super::game_rename::live_save_locations(),
     )?;
+    if !first_save.carry.is_empty() {
+        carry_newer_saves_into_journal(transaction, journal_dir, &mut first_save)?;
+    }
     let applied = transaction
         .entries
         .iter()
@@ -1346,6 +1349,62 @@ pub fn rollback_organisation_transaction(
         kept_for_retroarch: first_save.reasons,
         kept_paths: first_save.keep,
         retroarch_notice: first_save.notice,
+    })
+}
+
+/// Adds the newer saves an Undo carries back to this transaction's own
+/// journal (sealed, before any file moves), so the rollback and any Recover
+/// treat each game and its saves as one. RetroArch is checked again now: if
+/// it is running, or the journal cannot take them (a compact or Advanced
+/// Protection journal), the games concerned are kept instead, with why.
+fn carry_newer_saves_into_journal(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    first_save: &mut super::game_rename::UndoFirstSave,
+) -> Result<(), String> {
+    let carry = std::mem::take(&mut first_save.carry);
+    // Read afresh: whether RetroArch is running now, not at the preview.
+    let refusal = if super::game_rename::live_save_locations().retroarch_running {
+        Some(
+            "RetroArch started, so saves made since cannot be moved safely. Close RetroArch, then press Undo again.",
+        )
+    } else if crate::dat::rename_apply::exact_resume::has_envelope(transaction)
+        || crate::dat::rename_apply::compact_recovery::journal_is_compact(
+            journal_dir,
+            &transaction.transaction_id,
+        )
+    {
+        Some(
+            "this kind of History entry cannot take the saves made since, so they are kept where they are.",
+        )
+    } else {
+        None
+    };
+    if let Some(why) = refusal {
+        for save in &carry {
+            let game = save
+                .unknown
+                .get(crate::database::organisation_paths::SAVE_KEY)
+                .and_then(|value| value.get("game"))
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            if let Some(entry) = transaction
+                .entries
+                .iter()
+                .find(|entry| entry.source_path.to_string_lossy() == game)
+                && first_save.keep.insert(entry.destination_path.clone())
+            {
+                first_save.reasons.push(format!(
+                    "{} keeps its new name or place: {why} Nothing is overwritten, and this stays in History.",
+                    entry.destination_path.display()
+                ));
+            }
+        }
+        return Ok(());
+    }
+    transaction.entries.extend(carry);
+    crate::dat::rename_apply::write_journal(journal_dir, transaction).map_err(|error| {
+        format!("the saves made since could not be recorded ({error}). Nothing was undone.")
     })
 }
 

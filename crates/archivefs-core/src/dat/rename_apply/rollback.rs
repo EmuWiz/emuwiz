@@ -259,6 +259,11 @@ pub fn rollback_disc_sets(
 /// its RetroArch saves is one group with them.
 pub(crate) fn undo_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {
     if is_game_with_saves(transaction) {
+        // Each game with its own saves (and its disc set): all or none for
+        // that game, never one game's saves held by another's.
+        if let Some(groups) = per_game_groups(transaction) {
+            return groups;
+        }
         let lead = transaction
             .entries
             .iter()
@@ -268,6 +273,43 @@ pub(crate) fn undo_groups(transaction: &RenameTransaction) -> Vec<Option<String>
         return vec![Some(lead); transaction.entries.len()];
     }
     set_groups(transaction)
+}
+
+/// Every save grouped with the game its entry names, every game with its
+/// disc set (or alone); `None` when a save names no game of this
+/// transaction (the whole transaction is then one group, as before).
+fn per_game_groups(transaction: &RenameTransaction) -> Option<Vec<Option<String>>> {
+    let sets = set_groups(transaction);
+    let game_group = |entry: &super::model::TransactionEntry, set: &Option<String>| {
+        set.clone()
+            .unwrap_or_else(|| entry.source_path.to_string_lossy().into_owned())
+    };
+    let group_of_game = |game: &str| {
+        transaction
+            .entries
+            .iter()
+            .zip(&sets)
+            .find(|(entry, _)| !is_save(entry) && entry.source_path.to_string_lossy() == game)
+            .map(|(entry, set)| game_group(entry, set))
+    };
+    transaction
+        .entries
+        .iter()
+        .zip(&sets)
+        .map(|(entry, set)| {
+            if is_save(entry) {
+                entry
+                    .unknown
+                    .get(crate::database::organisation_paths::SAVE_KEY)?
+                    .get("game")?
+                    .as_str()
+                    .and_then(group_of_game)
+                    .map(Some)
+            } else {
+                Some(Some(game_group(entry, set)))
+            }
+        })
+        .collect()
 }
 
 fn set_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {

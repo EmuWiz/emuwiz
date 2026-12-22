@@ -341,6 +341,8 @@ mod runtime;
 mod storage;
 #[cfg(target_os = "linux")]
 pub(super) use storage::integration::checkpoint as enrolled_checkpoint;
+/// Whether a journal is kept in the compact form (read-only check).
+pub(crate) use storage::is_enrolled as journal_is_compact;
 #[cfg(target_os = "linux")]
 pub(super) use storage::{discovery_path, is_enrolled, read_with_history as enrolled_history_read};
 
