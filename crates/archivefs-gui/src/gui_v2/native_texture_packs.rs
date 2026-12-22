@@ -184,19 +184,15 @@ impl NativeWorkflows {
                         );
                     });
                 }
-                let Some(profile) =
-                    workflow
-                        .selected_dolphin_profile_id
-                        .as_deref()
-                        .and_then(|id| {
-                            discovery
-                                .profiles
-                                .iter()
-                                .find(|profile| profile.eligible && profile.profile_id == id)
-                        })
-                else {
-                    return None;
-                };
+                let profile = workflow
+                    .selected_dolphin_profile_id
+                    .as_deref()
+                    .and_then(|id| {
+                        discovery
+                            .profiles
+                            .iter()
+                            .find(|profile| profile.eligible && profile.profile_id == id)
+                    })?;
                 crate::dolphin_texture_mod_page::show_dolphin_texture_mod_panel(
                     ui,
                     &mut self.app.dolphin_texture_mod,
