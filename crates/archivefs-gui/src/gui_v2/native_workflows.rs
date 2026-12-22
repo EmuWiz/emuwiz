@@ -3459,7 +3459,11 @@ impl NativeWorkflows {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&row.display_name);
                         ui.label(row.kind_label);
-                        ui.label(dat_health_label(row.health_state));
+                        ui.label(if row.readable_but_unused() {
+                            crate::dat_sources_page::not_used_yet_label(row.health_state)
+                        } else {
+                            dat_health_label(row.health_state)
+                        });
                     });
                     ui.label(format!(
                         "Ecosystem / platform: {}",

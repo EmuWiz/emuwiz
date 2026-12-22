@@ -81,6 +81,7 @@ use archivefs_core::dat::sources::audit_run::{
     DatAuditRequest, run_combined_dat_audit_with_targets, run_dat_audit_with_targets,
 };
 use archivefs_core::dat::sources::audit_targets::RemoteCount;
+use archivefs_core::dat::sources::recognition::CatalogueUse;
 use archivefs_core::dat::sources::{
     DatFileOutcome, DatHealthState, DatSourceEntry, DatSourceHealth, DatSourceKind,
     DatSourceRegistry, DatSourcesRevision, DatValidationReport, UnresolvedDatSetting,
@@ -139,6 +140,7 @@ mod no_intro_check;
 mod pack_autodetect;
 mod pack_check;
 mod platform_corrections_panel;
+mod put_back;
 mod save_result;
 mod tosec_job;
 mod tosec_packs;
@@ -272,6 +274,11 @@ pub(crate) struct DatSourceRowView {
     pub(crate) current_file_missing_or_invalid: bool,
     pub(crate) mame_replacement_checking: bool,
     pub(crate) mame_replacement_candidate: Option<MameReplacementCandidate>,
+    /// Whether the library's games are checked against it, and why not.
+    pub(crate) catalogue_use: CatalogueUse,
+    /// `catalogue_use` is what it will be after Save: the list, its file, its
+    /// system or its switch has an unsaved change.
+    pub(crate) use_unsaved: bool,
 }
 
 impl Default for DatSourceRowView {
@@ -306,6 +313,8 @@ impl Default for DatSourceRowView {
             current_file_missing_or_invalid: false,
             mame_replacement_checking: false,
             mame_replacement_candidate: None,
+            catalogue_use: CatalogueUse::default(),
+            use_unsaved: false,
         }
     }
 }
@@ -332,7 +341,9 @@ impl MameReplacementCandidate {
     }
 
     pub(crate) fn validation_result(&self) -> &str {
-        self.validation_error.as_deref().unwrap_or("Valid MAME DAT")
+        self.validation_error
+            .as_deref()
+            .unwrap_or("Readable MAME DAT, not used yet")
     }
 }
 
@@ -543,6 +554,18 @@ fn sha256_and_prefix(path: &Path) -> std::io::Result<(String, Vec<u8>)> {
 }
 
 impl DatSourceRowView {
+    /// Its last check passed, but no system's games are checked against it.
+    pub(crate) fn readable_but_unused(&self) -> bool {
+        matches!(
+            self.health_state,
+            DatHealthState::Valid | DatHealthState::ValidWithWarnings
+        ) && !self.health_stale
+            && matches!(
+                self.catalogue_use,
+                CatalogueUse::NoSystem | CatalogueUse::Refused { .. } | CatalogueUse::NoChecksums
+            )
+    }
+
     /// The line describing an incomplete catalogue load, or `None` when the
     /// load was complete.
     ///
@@ -900,6 +923,10 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) dirty: bool,
     pub(crate) config_path: PathBuf,
     pub(crate) save_state: DatSaveState,
+    /// The catalogue imported by hand last in this session.
+    pub(crate) last_import: Option<String>,
+    /// What the last saved change took out of use and can be put back.
+    pub(crate) put_back: Vec<String>,
     /// Outcome of the last explicit platform assignment (`Ok` = saved).
     pub(crate) platform_assignment: Option<Result<String, String>>,
     /// Which system each catalogue's header names, from its last check.
@@ -1170,6 +1197,25 @@ fn source_requires_dat_identity_stale_mark(
             (Some(before), Some(after)) if before != after
         )
         || before.health.arcade_catalogue_revisions != after.health.arcade_catalogue_revisions
+}
+
+/// The switched-on catalogues and the system each is for: what decides which
+/// lists identification consults.
+fn catalogues_in_use(registry: &DatSourceRegistry) -> Vec<(&str, &Path, Option<&str>)> {
+    let mut lists: Vec<_> = registry
+        .entries()
+        .iter()
+        .filter(|entry| entry.enabled)
+        .map(|entry| {
+            (
+                entry.id.as_str(),
+                entry.path.as_path(),
+                entry.platform.as_deref(),
+            )
+        })
+        .collect();
+    lists.sort_unstable();
+    lists
 }
 
 /// Whether a completed managed-DAT-update job result should stale-mark that
@@ -2437,6 +2483,9 @@ pub(crate) enum DatSourcesPageAction {
         id: String,
         platform: String,
     },
+    /// Undoes the last saved change that stopped catalogues being used as
+    /// they were (see `put_back.rs`), saved at once and alone.
+    PutBackCatalogues,
     /// Sets exactly the previewed recognised systems (see
     /// [`archivefs_core::dat::sources::recognition::apply_safe_matches`]).
     ApplyRecognisedSystems {
@@ -3574,6 +3623,10 @@ pub(crate) struct DatSourcesPageState {
     /// check runs: when the check passes it is saved, so it is usable at
     /// once with no Save or Validate step.
     import_autosave: Option<String>,
+    /// The catalogue imported by hand last, so the page can say which system
+    /// it was given, or ask for one.
+    last_import: Option<String>,
+    put_back: Vec<put_back::PutBack>,
     /// The last background-check count this page has taken up.
     seen_check_generation: u64,
     /// The exact file `saved` was read from or written as. Every save is
@@ -3625,11 +3678,19 @@ pub(crate) struct DatSourcesPageState {
     /// A TOSEC pack import/staging running on its own worker thread.
     tosec_job: Option<tosec_job::RunningTosecJob>,
     /// The once-per-session look at Downloads for a freshly downloaded pack.
-    pack_detect: Option<Receiver<(Vec<archivefs_core::dat::pack_detect::DetectedPack>, usize)>>,
+    pack_detect: Option<
+        Receiver<(
+            Vec<archivefs_core::dat::pack_detect::DetectedPack>,
+            pack_autodetect::Reconciled,
+        )>,
+    >,
     pack_detect_started: bool,
     /// The library change the left-off catalogues were last reconciled for.
     pack_reconcile_seen: u64,
-    pack_reconcile: Option<Receiver<usize>>,
+    pack_reconcile: Option<Receiver<pack_autodetect::Reconciled>>,
+    /// The running check is of a pack just imported into a saved list: its
+    /// results are saved when it ends.
+    pack_checks_autosave: bool,
     pack_detect_pending: Vec<archivefs_core::dat::pack_detect::DetectedPack>,
     mame_replacement_candidate: Option<MameReplacementCandidate>,
     /// Decides whether a symlinked ROM may be followed while hashing, exactly
@@ -3966,6 +4027,8 @@ impl DatSourcesPageState {
             last_validate_all_summary: None,
             catalogue_check: None,
             import_autosave: None,
+            last_import: None,
+            put_back: Vec::new(),
             seen_check_generation: 0,
             audit: None,
             audit_error: None,
@@ -3979,6 +4042,7 @@ impl DatSourcesPageState {
             pack_detect_started: false,
             pack_reconcile_seen: 0,
             pack_reconcile: None,
+            pack_checks_autosave: false,
             pack_detect_pending: Vec::new(),
             mame_replacement_candidate: None,
             trusted,
@@ -4818,6 +4882,7 @@ impl DatSourcesPageState {
                 self.finish_arcade_setup();
             }
             self.finish_import_autosave();
+            self.finish_pack_checks();
         }
         changed
     }
@@ -4919,6 +4984,7 @@ impl DatSourcesPageState {
             DatSourcesPageAction::AssignPlatformNow { id, platform } => {
                 self.platform_assignment = Some(self.assign_platform_now(&id, &platform));
             }
+            DatSourcesPageAction::PutBackCatalogues => self.put_back_catalogues(),
             DatSourcesPageAction::Remove { id } => {
                 self.action_error = None;
                 // A job in flight for exactly this source must not be allowed
@@ -5744,7 +5810,9 @@ impl DatSourcesPageState {
         saved_entry.health = health.clone();
         match self.save_checked(&next_saved) {
             Ok(()) => {
-                self.saved = next_saved;
+                let before = self.saved.clone();
+                self.take_saved(next_saved);
+                self.remember_way_back(&before);
                 if let Some(draft_entry) = self.draft.get_mut(id) {
                     draft_entry.path = candidate.path;
                     draft_entry.health = health;
@@ -5864,18 +5932,7 @@ impl DatSourcesPageState {
                 self.no_intro_delta = None;
                 self.start_no_intro_check();
                 self.no_intro_inspection = None;
-                let old_pack_ids: Vec<String> = self
-                    .draft
-                    .entries()
-                    .iter()
-                    .filter(|entry| {
-                        entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
-                    })
-                    .map(|entry| entry.id.clone())
-                    .collect();
-                for id in old_pack_ids {
-                    let _ = self.draft.remove(&id);
-                }
+                let (replaced, left_off_before) = self.take_no_intro_pack_entries();
                 let mut name_counts = std::collections::BTreeMap::<String, usize>::new();
                 for source in &report.import.accepted {
                     *name_counts.entry(source.system_name.clone()).or_default() += 1;
@@ -5916,6 +5973,11 @@ impl DatSourcesPageState {
                     );
                     let mut entry = entry;
                     entry.enabled = wanted;
+                    archivefs_core::identity_source::no_intro::carry_over_pack_choices(
+                        &mut entry,
+                        &replaced,
+                        &left_off_before,
+                    );
                     let id = entry.id.clone();
                     if let Err(error) = self.draft.add(entry) {
                         self.no_intro_action_error = Some(error.to_string());
@@ -5925,18 +5987,42 @@ impl DatSourcesPageState {
                         left_off.push(id);
                     }
                 }
+                let signalled = self.identity_enrichment_generation;
                 self.save();
                 self.remember_left_off_pack_catalogues(&left_off);
                 // A new catalogue set: let identification look again at games
                 // that were in no catalogue (see finish_tosec_activation).
-                self.identity_enrichment_generation += 1;
-                // New catalogues are checked straight away so their systems
-                // are offered without a separate step. Reads DAT files only;
-                // Apply still waits for the person.
+                self.signal_identification_since(signalled);
+                // New catalogues are checked straight away, the checks are
+                // saved, and the systems that are certain are then set by
+                // the reconcile (see `finish_pack_checks`). Reads DAT files
+                // only.
+                let clean = !self.is_dirty();
                 self.start_validate_matching(true);
+                self.pack_checks_autosave = clean && self.job.is_some();
             }
             Err(error) => self.no_intro_action_error = Some(error),
         }
+    }
+
+    /// Takes every No-Intro pack catalogue out of the list, for the ones that
+    /// replace them. Returns them with the ids EmuWiz had left off by itself.
+    fn take_no_intro_pack_entries(
+        &mut self,
+    ) -> (Vec<DatSourceEntry>, std::collections::BTreeSet<String>) {
+        let replaced: Vec<DatSourceEntry> = self
+            .draft
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
+            })
+            .cloned()
+            .collect();
+        for entry in &replaced {
+            let _ = self.draft.remove(&entry.id);
+        }
+        (replaced, pack_autodetect::left_off_pack_ids())
     }
 
     fn rollback_no_intro_pack(&mut self) {
@@ -5948,22 +6034,16 @@ impl DatSourcesPageState {
                 return;
             }
         };
-        match rollback_no_intro_pack_at(&root) {
+        let result = rollback_no_intro_pack_at(&root).map_err(|error| error.to_string());
+        self.finish_no_intro_rollback(result);
+    }
+
+    fn finish_no_intro_rollback(&mut self, result: Result<NoIntroPackActivationReport, String>) {
+        match result {
             Ok(report) => {
                 self.no_intro_import_status = Some(report.import.status);
                 self.start_no_intro_check();
-                let old_pack_ids: Vec<String> = self
-                    .draft
-                    .entries()
-                    .iter()
-                    .filter(|entry| {
-                        entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
-                    })
-                    .map(|entry| entry.id.clone())
-                    .collect();
-                for id in old_pack_ids {
-                    let _ = self.draft.remove(&id);
-                }
+                let (replaced, left_off_before) = self.take_no_intro_pack_entries();
                 let mut name_counts = std::collections::BTreeMap::<String, usize>::new();
                 for source in &report.import.accepted {
                     *name_counts.entry(source.system_name.clone()).or_default() += 1;
@@ -5993,6 +6073,12 @@ impl DatSourcesPageState {
                             DatSourceKind::File,
                         )
                     };
+                    let mut entry = entry;
+                    archivefs_core::identity_source::no_intro::carry_over_pack_choices(
+                        &mut entry,
+                        &replaced,
+                        &left_off_before,
+                    );
                     if let Err(error) = self.draft.add(entry) {
                         self.no_intro_action_error = Some(error.to_string());
                         break;
@@ -6000,7 +6086,7 @@ impl DatSourcesPageState {
                 }
                 self.save();
             }
-            Err(error) => self.no_intro_action_error = Some(error.to_string()),
+            Err(error) => self.no_intro_action_error = Some(error),
         }
     }
 
@@ -7125,7 +7211,7 @@ impl DatSourcesPageState {
             let name = entry.display_name.clone();
             self.save_checked(&next)
                 .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
-            self.saved = next;
+            self.take_saved(next);
             if let Some(draft) = self.draft.get_mut(id) {
                 draft.set_platform_by_person(None);
             }
@@ -7140,7 +7226,7 @@ impl DatSourcesPageState {
         let name = entry.display_name.clone();
         self.save_checked(&next)
             .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
-        self.saved = next;
+        self.take_saved(next);
         if let Some(draft) = self.draft.get_mut(id) {
             draft.set_platform_by_person(Some(platform.to_string()));
         }
@@ -7156,8 +7242,14 @@ impl DatSourcesPageState {
             );
             return;
         }
-        let stale_sources = self
-            .draft
+        self.save_registry(self.draft.clone(), &[]);
+    }
+
+    /// Saves `next` as the catalogue list, marks the results of the lists it
+    /// changes for another look, and says whether it was saved. `same_file`
+    /// names lists returning with exactly the file their results came from.
+    fn save_registry(&mut self, next: DatSourceRegistry, same_file: &[String]) -> bool {
+        let stale_sources = next
             .entries()
             .iter()
             .filter_map(|after| {
@@ -7165,15 +7257,21 @@ impl DatSourcesPageState {
                     .saved
                     .get(&after.id)
                     .map(|before| source_requires_dat_identity_stale_mark(before, after))
-                    .unwrap_or(true);
+                    .unwrap_or_else(|| !same_file.contains(&after.id));
                 should_stale.then_some(after.id.clone())
             })
             .collect::<Vec<_>>();
-        let draft = self.draft.clone();
-        match self.save_checked(&draft) {
+        let signalled = self.identity_enrichment_generation;
+        match self.save_checked(&next) {
             Ok(()) => {
-                self.saved = self.draft.clone();
+                let before = self.saved.clone();
+                self.take_saved(next);
+                self.remember_way_back(&before);
                 self.save_state = DatSaveState::Saved;
+                if !stale_sources.is_empty() {
+                    // The same list with new contents.
+                    self.signal_identification_since(signalled);
+                }
                 if let Some(database_path) = self.database_path.clone()
                     && !stale_sources.is_empty()
                 {
@@ -7192,8 +7290,32 @@ impl DatSourcesPageState {
                         ));
                     }
                 }
+                true
             }
-            Err(error) => self.save_state = DatSaveState::Failed(error),
+            Err(error) => {
+                self.save_state = DatSaveState::Failed(error);
+                false
+            }
+        }
+    }
+
+    /// The catalogue list now on disk. When other lists are in use than
+    /// before (one imported, replaced, removed, switched on or off, or given
+    /// or losing its system), identification looks again now, not only after
+    /// the next start.
+    fn take_saved(&mut self, registry: DatSourceRegistry) {
+        let changed = catalogues_in_use(&self.saved) != catalogues_in_use(&registry);
+        self.saved = registry;
+        if changed {
+            self.identity_enrichment_generation += 1;
+        }
+    }
+
+    /// Asks identification to look again, once, whether or not the save made
+    /// since `before` already did.
+    fn signal_identification_since(&mut self, before: u64) {
+        if self.identity_enrichment_generation == before {
+            self.identity_enrichment_generation += 1;
         }
     }
 
@@ -7225,7 +7347,7 @@ impl DatSourcesPageState {
         match load_dat_sources_config_with_revision(&self.config_path) {
             Ok((config, revision)) => {
                 let (registry, problems) = DatSourceRegistry::from_config(&config);
-                self.saved = registry.clone();
+                self.take_saved(registry.clone());
                 self.saved_revision = Some(revision);
                 self.draft = registry;
                 self.load_problems = problems;
@@ -7294,9 +7416,10 @@ impl DatSourcesPageState {
                 draft.platform_recognised_from = saved.platform_recognised_from.clone();
                 draft.recognition_receipt = saved.recognition_receipt.clone();
                 draft.platform_chosen_by_person = saved.platform_chosen_by_person;
+                draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }
-        self.saved = applied.registry;
+        self.take_saved(applied.registry);
         let count = applied.applied.len();
         Ok(format!(
             "Set the system for {count} catalogue{}. Nothing else was changed, and no game was read or checked.",
@@ -7351,9 +7474,10 @@ impl DatSourcesPageState {
                 draft.platform_recognised_from = saved.platform_recognised_from.clone();
                 draft.recognition_receipt = saved.recognition_receipt.clone();
                 draft.platform_chosen_by_person = saved.platform_chosen_by_person;
+                draft.automatic_system_declined = saved.automatic_system_declined;
             }
         }
-        self.saved = undone.registry;
+        self.take_saved(undone.registry);
         let count = undone.cleared.len();
         let mut message = format!(
             "Undone: {count} catalogue{} no longer {} a system set.",
@@ -7412,6 +7536,7 @@ impl DatSourcesPageState {
         });
         if passed && self.draft.get(&id).is_some() {
             self.save();
+            self.last_import = Some(id);
         }
     }
 
@@ -8025,11 +8150,20 @@ impl DatSourcesPageState {
         &self,
         romm_summary: Option<crate::romm_source::VerifyRommSummary>,
     ) -> DatSourcesPageView {
+        let recognition = self.recognition_view();
+        let mut uses: std::collections::HashMap<&str, CatalogueUse> = recognition
+            .rows
+            .iter()
+            .map(|row| (row.source_id.as_str(), row.catalogue_use()))
+            .collect();
         let rows: Vec<DatSourceRowView> = self
             .draft
             .sorted_all()
             .into_iter()
-            .map(|entry| self.row_view(entry))
+            .map(|entry| DatSourceRowView {
+                catalogue_use: uses.remove(entry.id.as_str()).unwrap_or_default(),
+                ..self.row_view(entry)
+            })
             .collect();
 
         let managed_rows = self.managed_rows_view();
@@ -8096,7 +8230,9 @@ impl DatSourcesPageState {
             config_path: self.config_path.clone(),
             save_state: self.save_state.clone(),
             platform_assignment: self.platform_assignment.clone(),
-            recognition: self.recognition_view(),
+            recognition,
+            last_import: self.last_import.clone(),
+            put_back: self.put_back_lines(),
             save_results: self.save_results.values().cloned().collect(),
             load_error: self.load_error.clone(),
             action_error: self.action_error.clone(),
@@ -9057,6 +9193,12 @@ impl DatSourcesPageState {
                 .as_ref()
                 .filter(|candidate| candidate.source_id == entry.id)
                 .cloned(),
+            // Filled in by the page view, from the recognition it shows.
+            catalogue_use: CatalogueUse::default(),
+            use_unsaved: saved.is_none_or(|saved| {
+                (saved.enabled, &saved.path, &saved.platform)
+                    != (entry.enabled, &entry.path, &entry.platform)
+            }),
         }
     }
 
@@ -10058,7 +10200,7 @@ pub(crate) fn show_dat_sources_page(
         action = Some(verify_action);
     }
     ui.add_space(theme::SPACE_MD);
-    if let Some(import_action) = show_toolbar(ui, view) {
+    if let Some(import_action) = show_toolbar(ui, view, ui_state) {
         action = Some(import_action);
     }
 
@@ -13221,7 +13363,11 @@ fn managed_dat_status_presentation(status: &ManagedDatStatusView) -> (&str, widg
     }
 }
 
-fn show_toolbar(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourcesPageAction> {
+fn show_toolbar(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
     let mut action = None;
     let busy = view.background_busy;
     widgets::full_width_card(ui, |ui| {
@@ -13294,6 +13440,47 @@ fn show_toolbar(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSourc
                 ui.add_space(6.0);
                 widgets::banner(ui, "Save failed", message, widgets::StatusTone::Blocked);
             }
+        }
+
+        if let Some(row) = view
+            .last_import
+            .as_deref()
+            .and_then(|id| view.rows.iter().find(|row| row.id == id))
+        {
+            ui.add_space(6.0);
+            ui.push_id("last_import", |ui| {
+                if row.catalogue_use == CatalogueUse::InUse && !row.use_unsaved {
+                    ui.label(format!(
+                        "\u{201c}{}\u{201d} is now used for {}.",
+                        row.display_name,
+                        row.platform_display.as_deref().unwrap_or("its system"),
+                    ));
+                    return;
+                }
+                ui.label(format!(
+                    "\u{201c}{}\u{201d} was imported.",
+                    row.display_name
+                ));
+                if let Some(Err(error)) = &view.platform_assignment {
+                    ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+                }
+                // Saved in the same press: nothing else is waiting for Save.
+                if let Some(chosen) = show_platform_control(ui, row, ui_state) {
+                    action = Some(match chosen {
+                        DatSourcesPageAction::SetPlatform {
+                            id,
+                            platform: Some(platform),
+                        } if !view.dirty && row.platform_id.is_none() => {
+                            DatSourcesPageAction::AssignPlatformNow { id, platform }
+                        }
+                        other => other,
+                    });
+                }
+            });
+        }
+
+        if let Some(chosen) = put_back::show_put_back(ui, view) {
+            action = Some(chosen);
         }
 
         widgets::technical_details(ui, "dat_sources_config_path", |ui| {
@@ -13698,7 +13885,7 @@ fn show_mame_replacement_candidate(
         widgets::banner(
             ui,
             if candidate.is_valid() {
-                "Valid MAME DAT"
+                "Readable MAME DAT, not used yet"
             } else {
                 "Cannot use this DAT"
             },
@@ -13734,7 +13921,24 @@ fn show_mame_replacement_candidate(
     });
 }
 
+/// For a readable catalogue no system uses: "Valid" would read as finished,
+/// and no game is checked against it.
+pub(crate) fn not_used_yet_label(state: DatHealthState) -> &'static str {
+    if state == DatHealthState::ValidWithWarnings {
+        "Readable with warnings, not used yet"
+    } else {
+        "Readable, not used yet"
+    }
+}
+
+/// For a list the game check cannot use whatever system it is given.
+const NO_CHECKSUMS: &str =
+    "EmuWiz can\u{2019}t check games against it: it has no MD5 or SHA-1 checksums for game files.";
+
 fn health_label(row: &DatSourceRowView) -> String {
+    if row.readable_but_unused() {
+        return not_used_yet_label(row.health_state).to_string();
+    }
     if row.health_stale {
         format!("{} (out of date)", row.health_state.label())
     } else {
@@ -13987,14 +14191,24 @@ fn show_platform_control(
             }
             None => {
                 ui.label(
-                    egui::RichText::new("any (the catalogue's own header decides)")
-                        .color(theme::muted(ui)),
+                    egui::RichText::new(if row.kind_label == DatSourceKind::Folder.label() {
+                        "not set"
+                    } else {
+                        "not set, so no games are checked against it yet"
+                    })
+                    .color(theme::muted(ui)),
                 );
             }
         }
         if widgets::action_button(
             ui,
-            if is_open { "Cancel" } else { "Change…" },
+            if is_open {
+                "Cancel"
+            } else if row.platform_display.is_some() {
+                "Change…"
+            } else {
+                "Choose its system…"
+            },
             widgets::ActionStyle::Quiet,
             true,
         )
@@ -14012,6 +14226,20 @@ fn show_platform_control(
             });
         }
     });
+
+    if let CatalogueUse::Refused { says } = &row.catalogue_use {
+        ui.colored_label(
+            widgets::StatusTone::Warning.color(ui),
+            format!(
+                "EmuWiz can\u{2019}t use it for {}. The catalogue says: {says}.",
+                row.platform_display.as_deref().unwrap_or("this system"),
+            ),
+        );
+    }
+
+    if row.catalogue_use == CatalogueUse::NoChecksums {
+        ui.colored_label(widgets::StatusTone::Warning.color(ui), NO_CHECKSUMS);
+    }
 
     if !is_open || action.is_some() {
         return action;

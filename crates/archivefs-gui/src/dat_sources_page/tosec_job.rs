@@ -441,9 +441,10 @@ impl DatSourcesPageState {
         }
         match tosec::undo_pack_update(&self.config_path, &journal_path, unix_now()) {
             Ok(undo) => {
+                let signalled = self.identity_enrichment_generation;
                 self.tosec_packs = next.into();
                 self.reload_setup();
-                self.identity_enrichment_generation += 1;
+                self.signal_identification_since(signalled);
                 self.update_all.pack_undo_available =
                     tosec::latest_pack_update_journal(&self.config_path).is_some();
                 self.update_all.pack_notice = Some(format!(
