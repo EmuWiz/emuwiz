@@ -1477,6 +1477,37 @@ impl App {
             self.saves_states.xbox.job = None;
         }
     }
+    /// "Copy this save to this computer": one copy at a time.
+    fn start_save_local_copy(&mut self, original: std::path::PathBuf, folder: std::path::PathBuf) {
+        let copy = &mut self.saves_states.snapshots.local_copy;
+        if copy.job.is_some() {
+            return;
+        }
+        let id = self.activity.queue(
+            "Copying a save to this computer",
+            Route::Section(Section::Saves),
+            false,
+        );
+        copy.job = Some(id);
+        copy.original = Some(original.clone());
+        copy.result = None;
+        let records = self
+            .saves_states
+            .snapshots
+            .root
+            .as_deref()
+            .map(archivefs_core::save_storage_guard::working_copy_root_beside);
+        if !self.send(
+            id,
+            Command::SaveLocalCopy {
+                original,
+                folder,
+                records,
+            },
+        ) {
+            self.saves_states.snapshots.local_copy.job = None;
+        }
+    }
     /// Looks again at Xbox drives that were open, keeping the list shown.
     /// Every such re-check reuses one Activity entry.
     fn start_xbox_recheck(&mut self) {
@@ -2987,6 +3018,12 @@ impl App {
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
+                                Payload::SaveLocalCopy { original, result } => {
+                                    let (message, ok) = save_snapshots::local_copy_received(
+                                        self, id, original, result,
+                                    );
                                     self.settle_save_step(id, message, ok);
                                 }
                                 Payload::SaveTracking(result) => {

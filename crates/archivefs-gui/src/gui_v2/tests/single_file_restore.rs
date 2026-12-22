@@ -231,6 +231,7 @@ fn prepare(world: &World, app: &mut App, observer: &dyn QuiescenceProvider) {
             snapshot: Box::new(snapshot),
             target: Box::new(target),
             records: world.dirs().record_root,
+            working_copy: None,
         },
         observer,
     );
@@ -481,6 +482,7 @@ fn nw2_b03_failed_single_file_restore_is_recorded_as_failed_in_activity() {
                 result: Err(
                     "The restore could not be reversed safely. Do not start the emulator.".into(),
                 ),
+                working_copy_of: None,
             },
         ))),
     );
@@ -602,7 +604,7 @@ fn nw2_b03_restore_or_undo_opened_during_the_write_is_recorded_as_needing_attent
     let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
         panic!("preview expected")
     };
-    let Outcome::Applied { target, result } = sfr::run_with(
+    let Outcome::Applied { target, result, .. } = sfr::run_with(
         Job::Apply {
             preview,
             dirs: world.dirs(),
@@ -634,6 +636,7 @@ fn nw2_b03_restore_or_undo_opened_during_the_write_is_recorded_as_needing_attent
             Outcome::Applied {
                 target: target.clone(),
                 result: Ok((receipt.clone(), true)),
+                working_copy_of: None,
             }
         };
         nw2_deliver(
@@ -898,4 +901,240 @@ fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
     );
     assert!(!check.target.exists(), "the copy is taken away");
     assert_eq!(std::fs::read(&original).unwrap(), b"disc one progress");
+}
+
+#[test]
+fn a_save_on_a_drive_emuwiz_cannot_watch_explains_before_any_preview_and_offers_a_copy() {
+    // Owner 2026-12-22: on a network or special drive the write is refused
+    // whatever the person does, so the page says so before a preview, never
+    // asks them to close the emulator, and offers the local copy instead.
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    app.saves_states
+        .snapshots
+        .report
+        .as_mut()
+        .unwrap()
+        .records
+        .get_mut(&world.save)
+        .unwrap()
+        .unwatchable = Some(archivefs_core::save_storage_guard::UnwatchableSave {
+        filesystem: "NFS".into(),
+        cannot_copy: None,
+    });
+    let strings = shown(&context, &mut app);
+    for expected in [
+        "EmuWiz can't change saves in this folder.",
+        "Copy the save to a drive in this computer first",
+        "Copy this save to this computer",
+        "Advanced details",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    assert!(
+        !strings
+            .iter()
+            .any(|line| line.to_lowercase().contains("close it")),
+        "{strings:?}"
+    );
+    // The button itself is shown (not just the help sentence naming it).
+    let output = game_page(&context, &mut app);
+    assert!(
+        !super::text_bounds(&output, "Preview restore…").is_empty(),
+        "{strings:?}"
+    );
+    // The disabled Preview restore starts nothing.
+    click(&context, &mut app, "Preview restore…");
+    assert!(app.saves_states.single_file.job.is_none());
+    assert!(matches!(app.saves_states.single_file.flow, Flow::Idle));
+    assert!(!has(&shown(&context, &mut app), "Review this restore"));
+}
+
+#[test]
+fn a_finished_local_copy_is_shown_with_where_it_is_and_that_the_game_uses_the_original() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    let copy = archivefs_core::save_storage_guard::LocalCopy {
+        path: world.dir.path().join("copies/Synthetic.srm"),
+        sha256: "ab".repeat(32),
+        bytes: 14,
+    };
+    app.saves_states.snapshots.local_copy.job = Some(7);
+    let (message, ok) =
+        save_snapshots::local_copy_received(&mut app, 7, world.save.clone(), Ok(copy.clone()));
+    assert!(ok);
+    assert!(message.contains(&copy.path.display().to_string()));
+    assert!(message.contains("but the game still uses the original save at"));
+    assert!(message.contains("copy the working copy over the original"));
+    assert!(app.saves_states.snapshots.local_copy.job.is_none());
+    let (message, ok) = save_snapshots::local_copy_received(
+        &mut app,
+        8,
+        world.save.clone(),
+        Err(archivefs_core::save_storage_guard::CopyStopped::OriginalChanged),
+    );
+    assert!(!ok);
+    assert!(message.starts_with("No copy was made"));
+}
+
+#[test]
+fn a_backup_goes_into_the_working_copy_and_back_and_the_original_is_never_touched() {
+    // Owner 2026-12-22: the verified copy on this computer is genuinely
+    // usable: a backup can be restored into it (and undone) under the normal
+    // rules, the page tells the copy and the original apart, and nothing is
+    // ever written to the save the game uses.
+    use archivefs_core::save_storage_guard::{
+        LocalCopy, record_working_copy, working_copy_root_beside,
+    };
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    std::fs::write(&world.save, b"CHECKPOINT-TWO-LATER").unwrap();
+    let local = world.dir.path().join("this-computer");
+    std::fs::create_dir(&local).unwrap();
+    let copy_path = local.join("Synthetic.srm");
+    std::fs::write(&copy_path, b"CHECKPOINT-TWO-LATER").unwrap();
+    let record = record_working_copy(
+        &working_copy_root_beside(&world.root()),
+        &world.save,
+        &LocalCopy {
+            path: copy_path.clone(),
+            sha256: String::new(),
+            bytes: 20,
+        },
+    )
+    .unwrap();
+    let mut app = world.app(&context);
+    let strings = shown(&context, &mut app);
+    for expected in [
+        "Working copy on this computer",
+        "but the game still uses the original save at",
+        "copy the working copy over the original",
+        "Restore into the working copy",
+        "Open the copy in Save Editor",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+
+    // Preview into the copy names the copy and the untouched original.
+    let snapshot = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save].entries
+        [0]
+    .snapshot
+    .clone();
+    let on_copy = save_snapshots::copy_target(&target, &record);
+    let outcome = sfr::run_with(
+        Job::Prepare {
+            snapshot: Box::new(snapshot.clone()),
+            target: Box::new(on_copy.clone()),
+            records: world.dirs().record_root,
+            working_copy: Some(Box::new(record.clone())),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    let Flow::Confirm(preview) = app.saves_states.single_file.flow.clone() else {
+        panic!(
+            "preview expected: {:?}",
+            app.saves_states.single_file.feedback
+        )
+    };
+    let strings = shown(&context, &mut app);
+    for expected in ["Working copy:", "which is not changed", "Confirm restore"] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    let outcome = sfr::run_with(
+        Job::Apply {
+            preview,
+            dirs: world.dirs(),
+        },
+        &CLOSED,
+    );
+    let (message, ok) = sfr::receive(&mut app, 0, outcome);
+    assert!(ok, "{message}");
+    assert!(
+        message.starts_with("Working copy restored and verified"),
+        "{message}"
+    );
+    assert!(message.contains("was not changed"), "{message}");
+    assert_eq!(std::fs::read(&copy_path).unwrap(), b"CHECKPOINT-ONE");
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
+
+    // Its Undo is offered on the copy, and puts the copy back.
+    world.reload_history(&mut app);
+    let entry = app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+        .working_copies[0]
+        .clone();
+    assert!(
+        app.saves_states.snapshots.report.as_ref().unwrap().records[&world.save]
+            .undoable
+            .is_none(),
+        "the original has no restore to undo"
+    );
+    let receipt = entry.undoable.expect("undo of the restore into the copy");
+    let outcome = sfr::run_with(
+        Job::Undo {
+            receipt,
+            target: Box::new(on_copy),
+        },
+        &CLOSED,
+    );
+    sfr::receive(&mut app, 0, outcome);
+    assert_eq!(std::fs::read(&copy_path).unwrap(), b"CHECKPOINT-TWO-LATER");
+    assert_eq!(std::fs::read(&world.save).unwrap(), b"CHECKPOINT-TWO-LATER");
+
+    // A backup never goes into a file that is not that save's working copy.
+    let stranger = archivefs_core::save_storage_guard::WorkingCopy {
+        original: world.dir.path().join("saves/Other.srm"),
+        ..record.clone()
+    };
+    let outcome = sfr::run_with(
+        Job::Prepare {
+            snapshot: Box::new(snapshot),
+            target: Box::new(save_snapshots::copy_target(&target, &record)),
+            records: world.dirs().record_root,
+            working_copy: Some(Box::new(stranger)),
+        },
+        &CLOSED,
+    );
+    assert!(matches!(outcome, Outcome::Prepared(Err(_))));
+}
+
+#[test]
+fn a_save_emuwiz_cannot_copy_yet_says_so_instead_of_offering_nothing() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    app.saves_states
+        .snapshots
+        .report
+        .as_mut()
+        .unwrap()
+        .records
+        .get_mut(&world.save)
+        .unwrap()
+        .unwatchable = Some(archivefs_core::save_storage_guard::UnwatchableSave {
+        filesystem: "NFS".into(),
+        cannot_copy: Some(archivefs_core::save_storage_guard::CANNOT_COPY_YET),
+    });
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(
+            &strings,
+            "EmuWiz can't make a working copy of this save yet"
+        ),
+        "{strings:?}"
+    );
+    assert!(
+        !has(&strings, "Copy this save to this computer"),
+        "{strings:?}"
+    );
+    assert!(
+        !has(&strings, "Copy the save to a drive in this computer first"),
+        "a save that cannot be copied is not told to copy it: {strings:?}"
+    );
 }

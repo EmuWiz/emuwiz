@@ -12,6 +12,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use archivefs_core::confirmed_folders::{self as folders, Applied, Candidate, Rule, RuleState};
+use archivefs_core::unsystemed_folders::{
+    self, ChoiceBatch, ConfirmEffect, Unsystemed, UnsystemedFolder,
+};
 use eframe::egui;
 
 use super::activity::CancelPolicy;
@@ -47,6 +50,26 @@ pub(super) struct State {
     /// The games a folder's confirmation leaves alone, read when the person
     /// presses Review: the folder, then what was found.
     pub review: Option<(PathBuf, folders::ReviewSamples)>,
+    /// Folders with games that have no system yet (or only a guess).
+    pub unsystemed: Unsystemed,
+    /// The system picked in each "Which system is this?" list: folder, and
+    /// the kind of file for a mixed folder.
+    pub picked: std::collections::HashMap<(PathBuf, Option<String>), String>,
+    /// Folders the person said "Not now" to, until the page is opened again.
+    pub postponed: BTreeSet<PathBuf>,
+    /// Systems the person chose for games, one entry per moment they were
+    /// chosen. Read from the library, so Undo is there on every visit and
+    /// after a restart.
+    pub choices: Vec<ChoiceBatch>,
+    /// What confirming a folder as a system would change, once counted.
+    pub effects: std::collections::HashMap<(PathBuf, String), ConfirmEffect>,
+    /// Counts already asked for (so a count is never asked twice).
+    pub effects_asked: std::collections::HashSet<(PathBuf, String)>,
+    /// A count failed: say so and let the person ask again, never retry on
+    /// its own.
+    pub effect_failed: bool,
+    /// Every saved choice is listed, not only the newest.
+    pub show_all_choices: bool,
 }
 
 /// What the background job does.
@@ -57,6 +80,13 @@ pub(super) enum FolderAction {
     Undo(Vec<PathBuf>),
     /// Read, for one folder, the games confirming would leave alone.
     Review(PathBuf, String),
+    /// Set one system for these games only (one kind of file in a mixed
+    /// folder): the person's choice for each game, never identification.
+    ChooseKind(Vec<PathBuf>, String),
+    /// Take back one batch of choices: the games chosen together, and when.
+    UndoChoice(Vec<i64>, String),
+    /// Count what confirming this folder as this system would change.
+    Effect(PathBuf, String),
 }
 
 /// What it found or did.
@@ -70,6 +100,9 @@ pub(super) struct FolderSystems {
     /// What was asked stopped part-way (the error): never shown as a finished
     /// activity, although the page is read again to show what was done.
     pub stopped_part_way: Option<String>,
+    pub unsystemed: Unsystemed,
+    pub choices: Vec<ChoiceBatch>,
+    pub effect: Option<(PathBuf, String, ConfirmEffect)>,
 }
 
 /// Runs `action` against the library at `database_path`.
@@ -79,9 +112,11 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
     // A profile that has not scanned yet has no library, which is a normal
     // starting state: show what is confirmed and no games, not an error. A
     // library that may have existed keeps the real error below.
-    if matches!(action, FolderAction::Load | FolderAction::Review(..))
-        && archivefs_core::library_absence(database_path)
-            == archivefs_core::LibraryAbsence::NeverCreated
+    if matches!(
+        action,
+        FolderAction::Load | FolderAction::Review(..) | FolderAction::Effect(..)
+    ) && archivefs_core::library_absence(database_path)
+        == archivefs_core::LibraryAbsence::NeverCreated
     {
         let rules = folders::load(&store)
             .map_err(|e| e.to_string())?
@@ -99,6 +134,27 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             reasons: Vec::new(),
             review: None,
             stopped_part_way: None,
+            unsystemed: Unsystemed::default(),
+            choices: Vec::new(),
+            effect: None,
+        });
+    }
+    if let FolderAction::Effect(folder, platform) = action {
+        // Only the count is asked for: no re-read of the whole page.
+        let database = archivefs_core::Database::open_read_only(database_path)
+            .map_err(|error| error.to_string())?;
+        let effect = unsystemed_folders::confirm_effect(&database, &store, folder, platform)
+            .map_err(|error| error.to_string())?;
+        return Ok(FolderSystems {
+            rules: Vec::new(),
+            candidates: Vec::new(),
+            note: None,
+            reasons: Vec::new(),
+            review: None,
+            stopped_part_way: None,
+            unsystemed: Unsystemed::default(),
+            choices: Vec::new(),
+            effect: Some((folder.clone(), platform.clone(), effect)),
         });
     }
     let note = match action {
@@ -136,7 +192,41 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             }
             Some(note)
         }
-        FolderAction::Review(..) => None,
+        FolderAction::Review(..) | FolderAction::Effect(..) => None,
+        FolderAction::ChooseKind(paths, platform) => {
+            let mut database = archivefs_core::Database::open_or_create(database_path)
+                .map_err(|error| error.to_string())?;
+            let done = unsystemed_folders::choose_system(&mut database, paths, platform)
+                .map_err(|error| error.to_string())?;
+            Some(kind_chosen_text(
+                done.set,
+                done.skipped,
+                archivefs_core::platform::display_name_for(platform),
+            ))
+        }
+        FolderAction::UndoChoice(ids, assigned_at) => {
+            let mut database = archivefs_core::Database::open_or_create(database_path)
+                .map_err(|error| error.to_string())?;
+            let taken = unsystemed_folders::undo_choice(
+                &mut database,
+                &archivefs_core::manual_platform_choices::store_path(database_path),
+                ids,
+                assigned_at,
+            )
+            .map_err(|error| error.to_string())?;
+            let mut text = format!(
+                "Your choice was taken back for {} game{}. Your game files were not changed.",
+                taken.taken,
+                plural(taken.taken)
+            );
+            if taken.unchecked > 0 || taken.record_kept {
+                text.push_str(&format!(
+                    " {} of them could not be checked for a saved copy of the choice (their drive is not connected, or the copy could not be cleared), so a choice also made in a game's own panel may come back at the next scan.",
+                    if taken.record_kept { taken.taken } else { taken.unchecked }
+                ));
+            }
+            Some(text)
+        }
         FolderAction::Undo(chosen) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
@@ -160,7 +250,10 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
     // Reading the folders' systems never writes. A library that still waits
     // for its upgrade (or was only just made) is read as it is, instead of
     // failing the whole activity; only Confirm and Undo above need to write.
-    let database = if matches!(action, FolderAction::Load | FolderAction::Review(..)) {
+    let database = if matches!(
+        action,
+        FolderAction::Load | FolderAction::Review(..) | FolderAction::Effect(..)
+    ) {
         archivefs_core::Database::open_read_only(database_path)
     } else {
         archivefs_core::Database::open_or_create(database_path)
@@ -196,6 +289,12 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         }
         _ => None,
     };
+    let unsystemed = unsystemed_folders::unsystemed_folders(
+        &database,
+        &store,
+        &archivefs_core::source_availability::SourceProber::live(),
+    )
+    .map_err(|e| e.to_string())?;
     Ok(FolderSystems {
         rules,
         candidates,
@@ -203,7 +302,27 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         reasons,
         review,
         stopped_part_way,
+        unsystemed,
+        choices: unsystemed_folders::choice_batches(&database).map_err(|e| e.to_string())?,
+        effect: None,
     })
+}
+
+/// What a per-kind choice did, in plain words.
+fn kind_chosen_text(games: usize, skipped: usize, system: &str) -> String {
+    let left = if skipped > 0 {
+        format!(
+            " {skipped} game{} {} left alone: since the list was drawn, each was identified, chosen for by you, or is no longer there.",
+            plural(skipped),
+            if skipped == 1 { "was" } else { "were" },
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{games} game{} set to {system}. This is your choice, not identification, and it never changes your game files. Undo takes it back.{left}",
+        plural(games)
+    )
 }
 
 /// Folders whose unreachable reason is worked out per page read.
@@ -301,6 +420,7 @@ impl App {
     pub(super) fn open_folder_systems(&mut self, wanted: Option<(PathBuf, String)>) {
         self.folder_systems.wanted = wanted;
         self.folder_systems.loaded = false;
+        self.folder_systems.postponed.clear();
         self.go(Route::FolderSystems);
     }
 
@@ -313,6 +433,9 @@ impl App {
             FolderAction::Confirm(_) => "Confirming folder systems",
             FolderAction::Undo(_) => "Removing a folder confirmation",
             FolderAction::Review(..) => "Reading why some games stay as they are",
+            FolderAction::ChooseKind(..) => "Setting a system for some games",
+            FolderAction::UndoChoice(..) => "Taking back a system choice",
+            FolderAction::Effect(..) => "Counting what this would change",
         };
         let job =
             self.activity
@@ -335,6 +458,24 @@ impl App {
         // (ticks, the folder to tick) waits for that read.
         let outdated = std::mem::take(&mut state.library_changed_during_read);
         state.loaded = !outdated;
+        if let Ok(found) = &result
+            && let Some((folder, platform, effect)) = &found.effect
+        {
+            // A count only: the rest of the page is as it was.
+            // A count taken while the library changed is outdated: it is not
+            // kept, and the page is read again, so Confirm never rests on it.
+            if outdated {
+                state
+                    .effects_asked
+                    .remove(&(folder.clone(), platform.clone()));
+            } else {
+                state
+                    .effects
+                    .insert((folder.clone(), platform.clone()), effect.clone());
+            }
+            state.effect_failed = false;
+            return;
+        }
         match result {
             Ok(found) => {
                 if !state.error_from_action {
@@ -344,6 +485,11 @@ impl App {
                 state.rules = found.rules;
                 state.candidates = found.candidates;
                 state.reasons = found.reasons.into_iter().collect();
+                state.unsystemed = found.unsystemed;
+                state.choices = found.choices;
+                state.effects.clear();
+                state.effects_asked.clear();
+                state.effect_failed = false;
                 if found.review.is_some() {
                     state.review = found.review;
                 }
@@ -395,6 +541,8 @@ impl App {
                 }
             }
             Err(error) => {
+                // A failed count is asked again only when the person says so.
+                state.effect_failed = true;
                 state.error_from_action = !state.last_was_load;
                 state.error = Some(error.trim_start_matches("database error: ").to_string())
             }
@@ -459,7 +607,7 @@ impl App {
                     .cloned()
                     .collect();
                 page_kit::section_title(ui, "Folders to confirm");
-                if offered.is_empty() && state.loaded {
+                if offered.is_empty() && state.loaded && state.unsystemed.folders.is_empty() {
                     // A dead end otherwise: say what it means and what is next.
                     if super::home_blue::front::wizzy_strip(
                         ui,
@@ -708,6 +856,9 @@ impl App {
                     });
                 }
                 ui.add_space(10.0);
+                if let Some(next) = unsystemed_section(ui, state, busy) {
+                    action = Some(next);
+                }
                 page_kit::section_title(ui, "Folders you confirmed");
                 if state.rules.is_empty() {
                     ui.label("None yet.");
@@ -918,6 +1069,317 @@ fn review_samples_ui(ui: &mut egui::Ui, samples: &folders::ReviewSamples) {
     }
 }
 
+/// Folders listed at once; the rest are counted. Postponed folders do not
+/// use up places.
+const SHOWN_FOLDERS: usize = 60;
+/// Choices listed at once.
+const SHOWN_CHOICES: usize = 30;
+
+/// The systems the person chose for games, one line per moment they were
+/// chosen, each with an Undo that stays until it is used (read from the
+/// library, so it is there after a restart too).
+fn choices_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<FolderAction> {
+    if state.choices.is_empty() {
+        return None;
+    }
+    let mut action = None;
+    let mut want_all = false;
+    page_kit::section_title(ui, "Systems you chose for games");
+    ui.label("These are your own choices, not identification. Undo takes back only the games chosen together at that time; your game files are never changed.");
+    ui.weak("A choice made here is kept in the library: it is lost if the library is rebuilt, or if a file is renamed or moved outside EmuWiz.");
+    let shown = if state.show_all_choices {
+        state.choices.len()
+    } else {
+        SHOWN_CHOICES
+    };
+    for batch in state.choices.iter().take(shown) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{} game{} in {} set to {} ({}).",
+                batch.archive_ids.len(),
+                plural(batch.archive_ids.len()),
+                folder_name(&batch.folder),
+                archivefs_core::platform::display_name_for(&batch.platform),
+                friendly_chosen_time(&batch.assigned_at)
+            ))
+            .on_hover_text(batch.folder.display().to_string());
+            if ui.add_enabled(!busy, egui::Button::new("Undo")).clicked() {
+                action = Some(FolderAction::UndoChoice(
+                    batch.archive_ids.clone(),
+                    batch.assigned_at.clone(),
+                ));
+            }
+        });
+    }
+    if state.choices.len() > shown {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!(
+                "and {} older choice{}",
+                state.choices.len() - shown,
+                plural(state.choices.len() - shown)
+            ));
+            if ui.small_button("Show all").clicked() {
+                want_all = true;
+            }
+        });
+    }
+    if want_all {
+        state.show_all_choices = true;
+    }
+    ui.add_space(8.0);
+    action
+}
+
+/// `2026-12-22T04:57:07Z` as `2026-12-22 04:57 UTC`.
+fn friendly_chosen_time(saved: &str) -> String {
+    match saved.split_once('T') {
+        Some((date, time)) if time.len() >= 5 => format!("{date} {} UTC", &time[..5]),
+        _ => saved.to_string(),
+    }
+}
+
+/// Games that have no system yet: each folder asks "Which system is this?".
+/// Nothing is applied until the person presses the button for it; "Not now"
+/// only hides the folder until the page is opened again.
+fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<FolderAction> {
+    let mut action = choices_section(ui, state, busy);
+    let State {
+        unsystemed,
+        picked,
+        postponed,
+        effects,
+        effects_asked,
+        effect_failed,
+        ..
+    } = state;
+    let visible: Vec<&UnsystemedFolder> = unsystemed
+        .folders
+        .iter()
+        .filter(|folder| !postponed.contains(&folder.folder))
+        .collect();
+    let postponed_count = unsystemed.folders.len() - visible.len();
+    if visible.is_empty() && postponed_count == 0 {
+        return action;
+    }
+    let hidden_by_limit = visible.len().saturating_sub(SHOWN_FOLDERS);
+    let visible = &visible[..visible.len().min(SHOWN_FOLDERS)];
+    page_kit::section_title(ui, "Games with no system yet");
+    ui.label(UNSYSTEMED_INTRO);
+    if postponed_count > 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!(
+                "{postponed_count} folder{} postponed.",
+                plural(postponed_count)
+            ));
+            if ui.small_button("Show again").clicked() {
+                postponed.clear();
+            }
+        });
+    }
+    let mut postpone: Option<PathBuf> = None;
+    page_kit::card_grid(
+        ui,
+        "detect-unsystemed",
+        420.0,
+        visible.len(),
+        |ui, index| {
+            let folder = visible[index];
+            ui.label(
+                egui::RichText::new(folder_name(&folder.folder))
+                    .size(page_kit::H3)
+                    .strong(),
+            )
+            .on_hover_text(folder.folder.display().to_string());
+            ui.label(unsystemed_summary(folder));
+            if folder
+                .reach
+                .is_some_and(|reach| reach != folders::Reach::Reachable)
+            {
+                page_kit::status_chip(ui, "Not reachable now", Chip::Attention);
+            }
+            if folder.mixed() {
+                ui.label(MIXED_TEXT);
+                for kind in &folder.kinds {
+                    let key = (folder.folder.clone(), kind.extension.clone());
+                    let label = kind_label(kind.extension.as_deref(), kind.games);
+                    ui.horizontal_wrapped(|ui| {
+                    ui.label(&label);
+                    system_list(ui, &key, &kind.systems, None, picked);
+                    let chosen = picked.get(&key).cloned();
+                    if ui
+                        .add_enabled(
+                            !busy && chosen.is_some() && folder.reach.is_none_or(|reach| reach == folders::Reach::Reachable),
+                            egui::Button::new("Set for these games"),
+                        )
+                        .on_hover_text("Your choice for these games only. Nothing else in the folder changes.")
+                        .clicked()
+                        && let Some(system) = chosen
+                    {
+                        action = Some(FolderAction::ChooseKind(kind.paths.clone(), system));
+                    }
+                });
+                }
+            } else {
+                let key = (folder.folder.clone(), None);
+                ui.horizontal_wrapped(|ui| {
+                    system_list(
+                        ui,
+                        &key,
+                        &folder.together,
+                        folder.suggested.as_deref(),
+                        picked,
+                    );
+                });
+                let chosen = picked.get(&key).cloned();
+                let mut ready = false;
+                if let Some(system) = &chosen {
+                    let effect_key = (folder.folder.clone(), system.clone());
+                    match effects.get(&effect_key) {
+                        Some(effect) => {
+                            ui.label(effect_text(effect));
+                            ready = true;
+                        }
+                        None if *effect_failed => {
+                            ui.weak("This could not be counted just now.");
+                            if ui.small_button("Count again").clicked() {
+                                effects_asked.remove(&effect_key);
+                                *effect_failed = false;
+                            }
+                        }
+                        None => {
+                            ui.weak("Counting what this would change…");
+                            if !busy && effects_asked.insert(effect_key.clone()) {
+                                action = Some(FolderAction::Effect(effect_key.0, effect_key.1));
+                            }
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !busy
+                            && ready
+                            && folder
+                                .reach
+                                .is_none_or(|reach| reach == folders::Reach::Reachable),
+                        egui::Button::new("Confirm this folder"),
+                    )
+                    .on_hover_text(CONFIRM_HELP)
+                    .clicked()
+                    && let Some(system) = chosen
+                {
+                    action = Some(FolderAction::Confirm(vec![(folder.folder.clone(), system)]));
+                }
+            }
+            if ui.button("Not now").clicked() {
+                postpone = Some(folder.folder.clone());
+            }
+        },
+    );
+    if let Some(folder) = postpone {
+        postponed.insert(folder);
+    }
+    if hidden_by_limit > 0 {
+        ui.weak(format!(
+            "{hidden_by_limit} more folder{} are not listed here. Sort these first; the list refreshes.",
+            plural(hidden_by_limit)
+        ));
+    }
+    ui.add_space(8.0);
+    action
+}
+
+/// What pressing "Confirm this folder" would change, in plain words.
+fn effect_text(effect: &ConfirmEffect) -> String {
+    if effect.changed() == 0 {
+        return "This would change no games.".to_string();
+    }
+    let mut text = format!(
+        "This sets the system for {} game{}: {} here and {} in folders below it.",
+        effect.changed(),
+        plural(effect.changed()),
+        effect.here,
+        effect.in_subfolders
+    );
+    if effect.guessed > 0 {
+        text.push_str(&format!(
+            " {} of them now have a guessed system, which this replaces.",
+            effect.guessed
+        ));
+    }
+    if effect.kept > 0 {
+        text.push_str(&format!(
+            " {} stay as they are (identified another way, or chosen by you).",
+            effect.kept
+        ));
+    }
+    text
+}
+
+const UNSYSTEMED_INTRO: &str = "EmuWiz could not tell which system these games are for from where they are kept. Tell it once and EmuWiz uses that system for them. Nothing changes until you press a button, and what you choose can be undone afterwards.";
+
+const MIXED_TEXT: &str = "This folder holds several kinds of games that no single system shares, so choose for each kind.";
+
+/// What is in the folder, in a sentence.
+fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
+    let kinds: Vec<String> = folder
+        .kinds
+        .iter()
+        .map(|kind| kind_label(kind.extension.as_deref(), kind.games))
+        .collect();
+    let guessed = if folder.guessed > 0 {
+        format!(" {} only have a guess from their path.", folder.guessed)
+    } else {
+        String::new()
+    };
+    format!(
+        "{} game{} with no system yet ({}).{guessed}",
+        folder.games,
+        plural(folder.games),
+        kinds.join(", ")
+    )
+}
+
+fn kind_label(extension: Option<&str>, games: usize) -> String {
+    match extension {
+        Some(extension) => format!("{games} {extension}"),
+        None => format!("{games} inside archives"),
+    }
+}
+
+/// The "Which system is this?" list: systems that use the files, the
+/// suggested one first.
+fn system_list(
+    ui: &mut egui::Ui,
+    key: &(PathBuf, Option<String>),
+    systems: &[&'static str],
+    suggested: Option<&str>,
+    picked: &mut std::collections::HashMap<(PathBuf, Option<String>), String>,
+) {
+    let current = picked.get(key).cloned();
+    let shown = match &current {
+        Some(id) => archivefs_core::platform::display_name_for(id).to_string(),
+        None => "Which system is this?".to_string(),
+    };
+    egui::ComboBox::from_id_salt(("unsystemed", &key.0, &key.1))
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            let mut ordered: Vec<&str> = systems.to_vec();
+            if let Some(first) = suggested.filter(|first| ordered.contains(first)) {
+                ordered.retain(|id| *id != first);
+                ordered.insert(0, first);
+            }
+            for id in ordered {
+                let name = archivefs_core::platform::display_name_for(id).to_string();
+                if ui
+                    .selectable_label(current.as_deref() == Some(id), name)
+                    .clicked()
+                {
+                    picked.insert(key.clone(), id.to_string());
+                }
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,6 +1401,68 @@ mod tests {
         std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
         let error = run(&database, &FolderAction::Load).expect_err("must warn");
         assert!(error.contains("does not exist"), "{error}");
+    }
+
+    /// A library with two disks in one folder and no system for either.
+    fn library_with_disks() -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("games");
+        std::fs::create_dir_all(root.join("Disks")).unwrap();
+        let database = dir.path().join("library.sqlite3");
+        let mut db = archivefs_core::Database::open_or_create(&database).unwrap();
+        db.register_source_folders(std::slice::from_ref(&root))
+            .unwrap();
+        let folder = db.list_source_folders().unwrap()[0].id;
+        let mut paths = Vec::new();
+        for name in ["Disk Dash.d64", "Amiga Ants.adf"] {
+            let path = root.join("Disks").join(name);
+            std::fs::write(&path, name.as_bytes()).unwrap();
+            let archive = archivefs_core::Archive::from_path_in_root(&path, &root).unwrap();
+            db.upsert_archive(folder, &root, &archive).unwrap();
+            paths.push(path);
+        }
+        (dir, database, paths)
+    }
+
+    #[test]
+    fn a_folder_with_no_system_is_asked_about_and_one_kind_can_be_set_and_taken_back() {
+        let (_dir, database, paths) = library_with_disks();
+        let found = run(&database, &FolderAction::Load).unwrap();
+        assert_eq!(
+            found.unsystemed.folders.len(),
+            1,
+            "the Disks folder gets a row"
+        );
+        let row = &found.unsystemed.folders[0];
+        assert_eq!(row.games, 2);
+        assert!(row.mixed(), "a .d64 and an .adf share no single system");
+        let d64 = row
+            .kinds
+            .iter()
+            .find(|kind| kind.extension.as_deref() == Some(".d64"))
+            .unwrap();
+        let system = d64.systems[0].to_string();
+
+        // Choosing for one kind sets only those games.
+        let chosen = FolderAction::ChooseKind(d64.paths.clone(), system);
+        let done = run(&database, &chosen).unwrap();
+        assert!(done.note.unwrap().contains("1 game set to"));
+        assert_eq!(
+            done.unsystemed.folders[0].games, 1,
+            "only the .adf still waits"
+        );
+        assert_eq!(done.choices.len(), 1, "the choice is listed, so Undo stays");
+        assert_eq!(done.choices[0].archive_ids.len(), 1);
+
+        // Undo puts it back, and nothing was written to a game file.
+        let batch = &done.choices[0];
+        let undo = FolderAction::UndoChoice(batch.archive_ids.clone(), batch.assigned_at.clone());
+        let undone = run(&database, &undo).unwrap();
+        assert_eq!(undone.unsystemed.folders[0].games, 2);
+        assert!(undone.choices.is_empty());
+        for path in paths {
+            assert!(path.exists());
+        }
     }
 
     fn candidate(games: usize, left_out: usize, conflicts: usize, mixed: usize) -> Candidate {

@@ -96,6 +96,9 @@ pub(super) struct Preview {
     pub(super) identical: bool,
     /// A save state's compatibility at preview time; `None` for other saves.
     pub(super) state: Option<StateCompatibility>,
+    /// Restoring into a working copy: the original save the game uses,
+    /// which this restore does not touch.
+    pub(super) working_copy_of: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -177,6 +180,9 @@ pub(super) enum Job {
         target: Box<SnapshotTarget>,
         /// Where save-state records are kept (see [`Dirs::record_root`]).
         records: PathBuf,
+        /// Restoring into EmuWiz's working copy of the snapshot's save
+        /// (`target` is then at the copy). `None` for the save itself.
+        working_copy: Option<Box<archivefs_core::save_storage_guard::WorkingCopy>>,
     },
     Apply {
         preview: Box<Preview>,
@@ -200,6 +206,8 @@ pub(super) enum Outcome {
     Applied {
         target: Box<SnapshotTarget>,
         result: Result<(Box<SaveRestoreReceipt>, bool), String>,
+        /// The restore went into a working copy of this original save.
+        working_copy_of: Option<PathBuf>,
     },
     Undone {
         receipt: Box<SaveRestoreReceipt>,
@@ -235,12 +243,20 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
             snapshot,
             target,
             records,
-        } => Outcome::Prepared(prepare(*snapshot, *target, &records, observer)),
+            working_copy,
+        } => Outcome::Prepared(prepare(
+            *snapshot,
+            *target,
+            &records,
+            working_copy.as_deref(),
+            observer,
+        )),
         Job::Apply { preview, dirs } => {
             let target = Box::new(preview.target.clone());
             Outcome::Applied {
                 target,
                 result: apply(&preview, &dirs, observer),
+                working_copy_of: preview.working_copy_of.clone(),
             }
         }
         Job::Undo { receipt, target } => {
@@ -267,9 +283,10 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
 }
 
 fn prepare(
-    snapshot: SaveSnapshot,
+    mut snapshot: SaveSnapshot,
     target: SnapshotTarget,
     records: &Path,
+    working_copy: Option<&archivefs_core::save_storage_guard::WorkingCopy>,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Box<Preview>, String> {
     if !restorable(&target) {
@@ -278,6 +295,19 @@ fn prepare(
     verify_snapshot(&snapshot).map_err(|error| {
         format!("This snapshot no longer matches its checksums, so it will not be used. ({error})")
     })?;
+    if let Some(copy) = working_copy {
+        // A backup of the save goes into EmuWiz's own working copy of that
+        // same save, and only there: never the original, never another file.
+        if copy.original != snapshot.manifest.original_save_path
+            || copy.copy != target.location.path
+        {
+            return Err(
+                "This backup is not of the save this working copy was made from, so it will not be used."
+                    .into(),
+            );
+        }
+        snapshot.manifest.original_save_path = copy.copy.clone();
+    }
     let manifest = &snapshot.manifest;
     if manifest.original_save_path != target.location.path
         || manifest.game_identity != super::save_snapshots::recorded_identity(&target)
@@ -323,6 +353,7 @@ fn prepare(
         snapshot,
         target,
         preflight,
+        working_copy_of: working_copy.map(|copy| copy.original.clone()),
     }))
 }
 
@@ -361,7 +392,10 @@ fn apply(
         ),
     }
     .map(|done| (Box::new(done.result.receipt), done.opened_during_restore))
-    .map_err(|error| format!("The save was not restored. {}", explain(&error)))
+    .map_err(|error| {
+        refused_on_unwatchable(&error, &preview.target.location.path)
+            .unwrap_or_else(|| format!("The save was not restored. {}", explain(&error)))
+    })
 }
 
 fn undo(
@@ -371,7 +405,10 @@ fn undo(
 ) -> Result<bool, String> {
     undo_single_file_guarded(receipt, target.emulator, observer)
         .map(|done| done.opened_during_undo)
-        .map_err(|error| format!("Undo did not change the save. {}", explain(&error)))
+        .map_err(|error| {
+            refused_on_unwatchable(&error, &target.location.path)
+                .unwrap_or_else(|| format!("Undo did not change the save. {}", explain(&error)))
+        })
 }
 
 fn undo_keeping_newer(
@@ -386,7 +423,24 @@ fn undo_keeping_newer(
     };
     undo_single_file_keeping_newer_guarded(receipt, target.emulator, observer, &keep)
         .map(|done| (done.opened_during_undo, done.newer_progress_kept))
-        .map_err(|error| format!("Undo did not change the save. {}", explain(&error)))
+        .map_err(|error| {
+            refused_on_unwatchable(&error, &target.location.path)
+                .unwrap_or_else(|| format!("Undo did not change the save. {}", explain(&error)))
+        })
+}
+
+/// The shared sentence when the writer could not tell whether anything is
+/// using the save because of the drive it is on (never "close the emulator").
+pub(super) fn refused_on_unwatchable(
+    error: &archivefs_core::save_snapshots::SaveRestoreError,
+    save: &Path,
+) -> Option<String> {
+    use archivefs_core::save_snapshots::{SaveRestoreError, SaveRestoreRefusal};
+    (matches!(
+        error,
+        SaveRestoreError::Refused(SaveRestoreRefusal::EmulatorStateUnknown)
+    ) && archivefs_core::save_storage_guard::on_unwatchable_storage(save))
+    .then(archivefs_core::save_storage_guard::refused_here)
 }
 
 fn explain(error: &archivefs_core::save_snapshots::SaveRestoreError) -> String {
@@ -496,12 +550,25 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             state.feedback = None;
             (error, false)
         }
-        Outcome::Applied { target, result } => match result {
+        Outcome::Applied {
+            target,
+            result,
+            working_copy_of,
+        } => match result {
             Ok((receipt, opened)) => {
-                let message = if opened {
-                    "The save was restored, but a program may have opened it during the restore. Close the emulator and check the save; Undo is available.".to_string()
-                } else {
-                    "Save restored and verified. Your previous save was backed up; Undo is available.".to_string()
+                let message = match (&working_copy_of, opened) {
+                    (Some(original), false) => format!(
+                        "Working copy restored and verified: {}. Its previous contents were backed up; Undo is available. The save the game uses ({}) was not changed.",
+                        target.location.path.display(),
+                        original.display()
+                    ),
+                    (Some(original), true) => format!(
+                        "The working copy at {} was restored, but a program may have opened it during the restore. Check the copy; Undo is available. The save the game uses ({}) was not changed.",
+                        target.location.path.display(),
+                        original.display()
+                    ),
+                    (None, true) => "The save was restored, but a program may have opened it during the restore. Close the emulator and check the save; Undo is available.".to_string(),
+                    (None, false) => "Save restored and verified. Your previous save was backed up; Undo is available.".to_string(),
                 };
                 state.feedback = Some((target.location.path.clone(), !opened, message.clone()));
                 state.flow = Flow::Done {
@@ -620,6 +687,16 @@ pub(super) fn job_failed(app: &mut super::App, error: &str) {
 
 /// Start a Prepare job for the chosen snapshot.
 pub(super) fn begin_preview(app: &mut super::App, snapshot: SaveSnapshot, target: SnapshotTarget) {
+    begin_preview_into(app, snapshot, target, None);
+}
+
+/// [`begin_preview`], or into a working copy of the save (`target` at the copy).
+pub(super) fn begin_preview_into(
+    app: &mut super::App,
+    snapshot: SaveSnapshot,
+    target: SnapshotTarget,
+    working_copy: Option<Box<archivefs_core::save_storage_guard::WorkingCopy>>,
+) {
     // Without EmuWiz's data folder no record is found: a state is Unknown.
     let records = app
         .saves_states
@@ -635,6 +712,7 @@ pub(super) fn begin_preview(app: &mut super::App, snapshot: SaveSnapshot, target
             snapshot: Box::new(snapshot),
             target: Box::new(target),
             records,
+            working_copy,
         },
     );
 }
@@ -663,7 +741,21 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
             let mut cancel = false;
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.strong("Review this restore");
-                ui.label(format!("Save file: {}", preview.target.location.path.display()));
+                match &preview.working_copy_of {
+                    Some(original) => {
+                        ui.strong(format!(
+                            "Working copy: {}",
+                            preview.target.location.path.display()
+                        ));
+                        ui.label(format!(
+                            "This changes only your working copy. The game still uses the original save at {}, which is not changed.",
+                            original.display()
+                        ));
+                    }
+                    None => {
+                        ui.label(format!("Save file: {}", preview.target.location.path.display()));
+                    }
+                }
                 ui.label(format!(
                     "Snapshot taken {} · {} bytes · checksum verified.",
                     format_unix_seconds(preview.snapshot.manifest.snapshot_unix_seconds),

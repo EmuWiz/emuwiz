@@ -194,6 +194,7 @@ pub mod save_migration_planner;
 pub mod save_migration_readiness;
 /// Local immutable emulator-save snapshots and conservative restore previews.
 pub mod save_snapshots;
+pub mod save_storage_guard;
 pub mod self_update;
 /// What Mr Wizzy suggests next from the person's own library state.
 pub mod situation;
@@ -874,6 +875,7 @@ pub mod retroarch_playlist_relink;
 pub mod rom_folder_media;
 /// Bounded import of user-supplied local ROM-hack metadata.
 pub mod rom_hack_catalogue;
+pub mod unsystemed_folders;
 
 /// Shared, fail-closed activation planning for enabled mod stacks and previews.
 pub mod mod_activation;

@@ -875,7 +875,7 @@ pub fn review_samples(
 /// is what happens. `rules` are the rules in force once the folder is
 /// confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fate {
+pub(crate) enum Fate {
     /// A nearer confirmed folder owns the game.
     NotCovered,
     /// A folder further in is named for the game's own system: left alone.
@@ -891,7 +891,7 @@ enum Fate {
     Kept,
 }
 
-fn fate(game: &FolderGame, rules: &[Rule], folder: &Path, platform: &str) -> Fate {
+pub(crate) fn fate(game: &FolderGame, rules: &[Rule], folder: &Path, platform: &str) -> Fate {
     if nearest(rules, &game.path).is_none_or(|nearest| nearest.folder != folder) {
         return Fate::NotCovered;
     }

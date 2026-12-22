@@ -2837,3 +2837,61 @@ fn a_pokemon_save_with_the_clock_after_it_keeps_the_clock() {
         assert!(SaveDocument::open(file).is_err(), "{id}");
     }
 }
+
+#[test]
+fn a_working_copy_is_replaced_and_undone_and_the_original_is_never_touched() {
+    // Owner 2026-12-22: a save on a drive EmuWiz cannot watch is copied to
+    // this computer; the Save Editor then works on the copy under the normal
+    // rules, and the save the game uses stays exactly as it was.
+    let scene = scene();
+    let closed = Says(EmulatorQuiescence::Closed);
+    let found = commit::find(&scene.roots);
+    let original_bytes = fs::read(&scene.save).unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let copy_path = local.path().join("Some Game.srm");
+    fs::write(&copy_path, &original_bytes).unwrap();
+    let copy = crate::save_storage_guard::WorkingCopy {
+        original: scene.save.clone(),
+        copy: copy_path.clone(),
+        sha256: String::new(),
+        bytes: original_bytes.len() as u64,
+        made_unix_seconds: 1,
+    };
+    let mut opened = commit::read(&copy_path).unwrap();
+    opened.document = open(opened.document.original().to_vec()).unwrap();
+    opened.document.set("file.0.rupees", &number(321)).unwrap();
+    // Without the record the copy is not a save EmuWiz can replace.
+    assert!(matches!(
+        commit::prepare(&opened, &found, &scene.dirs, &closed),
+        Err(commit::CommitError::NotARetroArchSave)
+    ));
+    // A record for another file is never used for this one.
+    let elsewhere = crate::save_storage_guard::WorkingCopy {
+        copy: local.path().join("other.srm"),
+        ..copy.clone()
+    };
+    assert!(matches!(
+        commit::prepare_for(&opened, &found, Some(&elsewhere), &scene.dirs, &closed),
+        Err(commit::CommitError::NotARetroArchSave)
+    ));
+    let prepared = commit::prepare_for(&opened, &found, Some(&copy), &scene.dirs, &closed).unwrap();
+    assert!(prepared.refusals().is_empty());
+    let applied = commit::apply(&prepared, &scene.dirs, 1000, &closed).unwrap();
+    drop(prepared);
+    assert_eq!(fs::read(&copy_path).unwrap(), opened.document.working());
+    assert_eq!(
+        fs::read(&scene.save).unwrap(),
+        original_bytes,
+        "original untouched"
+    );
+    let receipt = commit::undoable(&copy_path, &scene.dirs).unwrap();
+    assert_eq!(receipt.transaction_id, applied.receipt.transaction_id);
+    assert!(commit::undoable(&scene.save, &scene.dirs).is_none());
+    commit::undo(&receipt, &closed).unwrap();
+    assert_eq!(fs::read(&copy_path).unwrap(), original_bytes);
+    assert_eq!(
+        fs::read(&scene.save).unwrap(),
+        original_bytes,
+        "original untouched"
+    );
+}

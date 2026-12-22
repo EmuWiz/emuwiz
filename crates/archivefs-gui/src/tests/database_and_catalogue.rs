@@ -1417,11 +1417,8 @@ fn sources_page_scan_preserves_the_exact_skipped_files_total() {
 
 #[test]
 fn sources_page_scan_status_text_is_unchanged_by_the_last_scan_summary_fix() {
-    // Same wording assertion as
-    // `source_action_success_messages_are_specific_per_variant`'s own
-    // Scanned coverage - this fix only changes what happens to the
-    // summary afterward, never the feedback text shown for the action
-    // itself.
+    // The feedback text shown for the action itself: games found, and how
+    // many files were left out (2 unsupported + 1 ambiguous here).
     let summary = skipped_files_summary(Vec::new(), 2, 1);
     let (app, _) = drive_sources_scan_through_to_ready(summary);
 
@@ -1429,7 +1426,7 @@ fn sources_page_scan_status_text_is_unchanged_by_the_last_scan_summary_fix() {
     assert!(feedback.succeeded);
     assert_eq!(
         feedback.message,
-        "Scan complete: 0 source(s) scanned, 0 archive(s) found, 0 missing."
+        "Scan complete: 0 game(s) found in 0 folder(s), 0 missing. 3 file(s) left out (not a game, or no clear system)."
     );
 }
 
