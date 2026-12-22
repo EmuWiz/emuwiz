@@ -6428,8 +6428,8 @@ mod lifecycle_setup_journey_tests {
     use super::{
         LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction, lifecycle_after_forget,
         lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_forget_action,
-        lifecycle_forget_offered, lifecycle_setup_installations, lifecycle_setup_view,
-        lifecycle_use_button,
+        lifecycle_forget_clears_program, lifecycle_forget_offered, lifecycle_program_after_choice,
+        lifecycle_setup_installations, lifecycle_setup_view, lifecycle_use_button,
     };
     use crate::emulator_install_choice::Choice;
     use archivefs_core::emulator_inventory::{InstallationType, VersionConfidence, VersionSource};
@@ -6549,8 +6549,20 @@ mod lifecycle_setup_journey_tests {
         projections: &[EmulatorLifecycleProjection],
         choices: &BTreeMap<String, Choice>,
     ) -> String {
+        render_with(
+            projections,
+            choices,
+            crate::tests::app_for_operation_tests(),
+        )
+    }
+
+    /// [`render`] with the given app (its in-memory program settings).
+    fn render_with(
+        projections: &[EmulatorLifecycleProjection],
+        choices: &BTreeMap<String, Choice>,
+        mut app: crate::ArchiveFsApp,
+    ) -> String {
         let context = egui::Context::default();
-        let mut app = crate::tests::app_for_operation_tests();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -6866,6 +6878,124 @@ mod lifecycle_setup_journey_tests {
         );
     }
 
+    /// Before Forget the card says it also clears the program set in EmuWiz,
+    /// only while such a setting exists; choosing a program copy again sets
+    /// it again (the decision "Use this installation" and Browse act on,
+    /// applied to in-memory settings; nothing is pressed or written).
+    #[test]
+    fn forget_names_the_program_setting_and_choosing_again_restores_it() {
+        use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
+        let (emulator_id, app_id) = ASSESSED[0];
+        let projections = [native_and_flatpak(emulator_id, app_id)];
+        let native = choices(
+            emulator_id,
+            Choice::Path {
+                path: native_path(emulator_id),
+            },
+        );
+        let line = format!("This also clears the program set for {emulator_id} in EmuWiz.");
+        let mut overrides = EmulatorPathOverrides::default();
+        assert_eq!(
+            lifecycle_forget_clears_program(emulator_id, &overrides),
+            None
+        );
+
+        // Choosing the program copy sets the program setting.
+        let (emulator, path) = lifecycle_program_after_choice(
+            emulator_id,
+            &ExactBinding::NativeExecutable {
+                path: native_path(emulator_id),
+            },
+        )
+        .expect("PCSX2 keeps a program setting");
+        assert_eq!(emulator, OverridableEmulator::Pcsx2);
+        assert_eq!(path.as_deref(), Some(native_path(emulator_id).as_path()));
+        overrides.set_executable_in_memory(emulator, path);
+        assert_eq!(
+            overrides.executable(emulator),
+            Some(native_path(emulator_id).as_path())
+        );
+        assert_eq!(
+            lifecycle_forget_clears_program(emulator_id, &overrides),
+            Some(line.clone())
+        );
+        // A Flatpak copy leaves no program set.
+        assert_eq!(
+            lifecycle_program_after_choice(
+                emulator_id,
+                &ExactBinding::FlatpakApp {
+                    app_id: app_id.into(),
+                },
+            ),
+            Some((OverridableEmulator::Pcsx2, None))
+        );
+        // No program setting kept (melonDS), or left alone (xemu): no line.
+        assert_eq!(
+            lifecycle_program_after_choice(
+                "melonDS",
+                &ExactBinding::NativeExecutable {
+                    path: native_path("melonDS")
+                }
+            ),
+            None
+        );
+        let mut xemu = EmulatorPathOverrides::default();
+        xemu.set_executable_in_memory(
+            OverridableEmulator::Xemu,
+            Some(PathBuf::from("/opt/emuwiz-journey-fixture/xemu")),
+        );
+        assert_eq!(lifecycle_forget_clears_program("xemu", &xemu), None);
+
+        // On the card: only with the setting, and only beside Forget.
+        let text = render(&projections, &native);
+        assert!(!text.contains(&line), "{text}");
+        let mut app = crate::tests::app_for_operation_tests();
+        app.emulator_readiness.emulator_setup_overrides = overrides.clone();
+        let text = render_with(&projections, &native, app);
+        assert_eq!(text.matches(line.as_str()).count(), 1, "{text}");
+        let mut app = crate::tests::app_for_operation_tests();
+        app.emulator_readiness.emulator_setup_overrides = overrides;
+        let text = render_with(&projections, &BTreeMap::new(), app);
+        assert!(!text.contains(&line), "{text}");
+    }
+
+    /// mGBA chosen as a Flatpak that is there: its card says Play uses
+    /// RetroArch for these games; not before anything is chosen, not for a
+    /// gone choice, and not for PCSX2.
+    #[test]
+    fn a_chosen_mgba_card_says_play_uses_retroarch() {
+        const SAID: &str =
+            "Play uses RetroArch for these games; your chosen mGBA isn't used for them yet.";
+        let projections = [native_and_flatpak("mGBA", "io.mgba.mGBA")];
+        let flatpak = choices(
+            "mGBA",
+            Choice::Flatpak {
+                app_id: "io.mgba.mGBA".into(),
+            },
+        );
+        let text = render(&projections, &flatpak);
+        assert_eq!(text.matches(SAID).count(), 1, "{text}");
+        let text = render(&projections, &BTreeMap::new());
+        assert!(!text.contains(SAID), "{text}");
+        let gone = choices(
+            "mGBA",
+            Choice::Path {
+                path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
+            },
+        );
+        let text = render(&projections, &gone);
+        assert!(!text.contains(SAID), "{text}");
+        let (emulator_id, app_id) = ASSESSED[0];
+        let pcsx2 = choices(
+            emulator_id,
+            Choice::Flatpak {
+                app_id: app_id.into(),
+            },
+        );
+        let text = render(&[native_and_flatpak(emulator_id, app_id)], &pcsx2);
+        assert!(!text.contains("isn't used for them yet"), "{text}");
+    }
+
     #[test]
     fn only_a_not_launchable_yet_copy_cannot_be_chosen() {
         for kind in [
@@ -7047,13 +7177,59 @@ fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String>
     if let Err(reason) = crate::emulator_install_choice::forget(emulator_id) {
         return Some(reason);
     }
-    if let Some(emulator) = overridable_emulator(emulator_id)
-        && emulator != crate::emulator_setup_overrides::OverridableEmulator::Xemu
-        && emulator.supports_executable_override()
-    {
+    if let Some(emulator) = lifecycle_program_setting_emulator(emulator_id) {
         app.emulator_readiness.choose_program(emulator, None);
     }
     None
+}
+
+/// The emulator whose own EmuWiz program setting "Forget this choice" also
+/// clears: one that keeps such a setting, xemu left out (on hold).
+fn lifecycle_program_setting_emulator(
+    emulator_id: &str,
+) -> Option<crate::emulator_setup_overrides::OverridableEmulator> {
+    overridable_emulator(emulator_id).filter(|emulator| {
+        *emulator != crate::emulator_setup_overrides::OverridableEmulator::Xemu
+            && emulator.supports_executable_override()
+    })
+}
+
+/// Said before "Forget this choice" is pressed, when a program is set for
+/// that emulator in EmuWiz: Forget clears it too.
+fn lifecycle_forget_clears_program(
+    emulator_id: &str,
+    overrides: &crate::emulator_setup_overrides::EmulatorPathOverrides,
+) -> Option<String> {
+    let emulator = lifecycle_program_setting_emulator(emulator_id)?;
+    overrides
+        .executable(emulator)
+        .is_some()
+        .then(|| format!("This also clears the program set for {emulator_id} in EmuWiz."))
+}
+
+/// What "Use this installation" (and Browse) sets as the emulator's own
+/// program setting: the chosen program, or none for a Flatpak. `None` when
+/// the emulator keeps no program setting (RetroArch has its own picker).
+fn lifecycle_program_after_choice(
+    emulator_id: &str,
+    binding: &archivefs_core::emulator_lifecycle::ExactBinding,
+) -> Option<(
+    crate::emulator_setup_overrides::OverridableEmulator,
+    Option<PathBuf>,
+)> {
+    let emulator = overridable_emulator(emulator_id)?;
+    Some((
+        emulator,
+        lifecycle_executable_path(binding).map(std::path::Path::to_path_buf),
+    ))
+}
+
+/// Whether a program's folder is on `PATH` (reads the environment only).
+fn lifecycle_on_path(path: &std::path::Path) -> bool {
+    let (Some(folder), Some(search)) = (path.parent(), std::env::var_os("PATH")) else {
+        return false;
+    };
+    std::env::split_paths(&search).any(|dir| dir == folder)
 }
 
 /// The "Use this installation" button for one installation: `None` for the
@@ -7092,6 +7268,19 @@ fn lifecycle_setup_installations(
                     "Your selected installation can no longer be found.",
                 );
             }
+            // A chosen copy that is there but that Play doesn't use for this
+            // emulator's systems (mGBA: RetroArch plays them).
+            if projection.selected.is_some()
+                && !projection.stale_selected
+                && let Some(choice) = choices.get(&projection.emulator_id.to_ascii_lowercase())
+                && let Some(line) = crate::emulator_setup::chosen_copy::chosen_not_used_in_setup(
+                    &projection.emulator_id,
+                    choice,
+                    lifecycle_on_path,
+                )
+            {
+                ui.colored_label(egui::Color32::from_rgb(235, 178, 76), line);
+            }
             // Change, forget or reset: "Use this installation" below switches
             // copies; this resets to automatic. Shown whenever a choice is
             // saved, including one whose copy has gone.
@@ -7101,6 +7290,12 @@ fn lifecycle_setup_installations(
                     .find(|original| original.emulator_id == projection.emulator_id)
                 {
                     ui.label(lifecycle_after_forget(original, choices));
+                }
+                if let Some(line) = lifecycle_forget_clears_program(
+                    &projection.emulator_id,
+                    &app.emulator_readiness.emulator_setup_overrides,
+                ) {
+                    ui.label(line);
                 }
                 let clicked = ui
                     .button(LIFECYCLE_FORGET_BUTTON)
@@ -7414,7 +7609,7 @@ fn choose_binding(
                 .retroarch_installation_picker
                 .start(Some(path), context);
         }
-    } else if let Some(emulator) = overridable_emulator(emulator_id) {
+    } else if let Some((emulator, path)) = lifecycle_program_after_choice(emulator_id, binding) {
         app.emulator_readiness.choose_program(emulator, path);
     }
 }

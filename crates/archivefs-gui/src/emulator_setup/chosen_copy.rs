@@ -604,9 +604,84 @@ pub(crate) fn not_used_sentence(display_name: &str, what: &str, route: &str) -> 
     )
 }
 
+/// Emulator Setup's line for a chosen copy that is there but that Play
+/// doesn't use for that emulator's systems: "Play uses RetroArch for these
+/// games; your chosen mGBA isn't used for them yet." The per-game card says
+/// the same with [`not_used_sentence`].
+#[must_use]
+pub(crate) fn setup_not_used_sentence(display_name: &str) -> String {
+    format!(
+        "Play uses RetroArch for these games; your chosen {display_name} isn't used for them yet."
+    )
+}
+
+/// For Emulator Setup: the [`setup_not_used_sentence`] when `choice` (a copy
+/// that is there) is one Play doesn't start for `emulator_id`'s systems.
+/// Only mGBA today. Play's mGBA pairs a program only with the settings
+/// folder of its own kind (`patch_manager::mgba_local`): `~/.config/mgba`
+/// goes with a program named `mgba` found on `PATH`, and a chosen program
+/// anywhere else (an AppImage, say) has no folder Play may use, while a
+/// chosen Flatpak can't be started yet. `on_path` says whether a program's
+/// folder is on `PATH`. Pure: reads nothing.
+#[must_use]
+pub(crate) fn chosen_not_used_in_setup(
+    emulator_id: &str,
+    choice: &archivefs_core::emulator_install_choice::Choice,
+    on_path: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    use archivefs_core::emulator_install_choice::Choice;
+    let entry = CHOOSABLE
+        .iter()
+        .find(|entry| entry.choice_id == emulator_id && entry.adapter_id == "mgba")?;
+    let used = match choice {
+        Choice::Flatpak { .. } => false,
+        Choice::Path { path } => {
+            path.file_name().is_some_and(|name| name == "mgba") && on_path(path)
+        }
+    };
+    (!used).then(|| setup_not_used_sentence(entry.display_name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mGBA chosen as an AppImage, a Flatpak, or a program off `PATH`:
+    /// Emulator Setup says Play uses RetroArch for these games. The `mgba`
+    /// on `PATH` (which Play pairs with `~/.config/mgba`) gets no line, and
+    /// no other emulator does.
+    #[test]
+    fn a_chosen_mgba_play_does_not_use_is_named_in_emulator_setup() {
+        use archivefs_core::emulator_install_choice::Choice;
+        const SAID: &str =
+            "Play uses RetroArch for these games; your chosen mGBA isn't used for them yet.";
+        let on_path = |path: &Path| path.parent() == Some(Path::new("/usr/bin"));
+        let appimage = Choice::Path {
+            path: PathBuf::from("/home/player/Applications/mGBA/mGBA.AppImage"),
+        };
+        let flatpak = Choice::Flatpak {
+            app_id: "io.mgba.mGBA".into(),
+        };
+        let off_path = Choice::Path {
+            path: PathBuf::from("/opt/mgba/bin/mgba"),
+        };
+        let qt = Choice::Path {
+            path: PathBuf::from("/usr/bin/mgba-qt"),
+        };
+        let native = Choice::Path {
+            path: PathBuf::from("/usr/bin/mgba"),
+        };
+        for choice in [&appimage, &flatpak, &off_path, &qt] {
+            assert_eq!(
+                chosen_not_used_in_setup("mGBA", choice, on_path).as_deref(),
+                Some(SAID),
+                "{choice:?}"
+            );
+        }
+        assert_eq!(chosen_not_used_in_setup("mGBA", &native, on_path), None);
+        assert_eq!(chosen_not_used_in_setup("PCSX2", &appimage, on_path), None);
+        assert_eq!(chosen_not_used_in_setup("Mesen", &appimage, on_path), None);
+    }
 
     fn input(adapter_id: &'static str, eligible: bool) -> StandaloneProfileInput {
         StandaloneProfileInput {
