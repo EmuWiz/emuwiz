@@ -77,9 +77,24 @@ fn unchangeable(drive: &Path) -> Option<String> {
         return Some("This drive file also has another name (a hard link). Replacing it would leave the other name on the old drive, so EmuWiz does not replace it.".into());
     }
     if crate::memory_card_inventory::restore_guard::card_storage_unprotectable(drive) {
-        return Some("This drive is on a network or FUSE filesystem, where EmuWiz cannot prove that no program writes to it. EmuWiz only replaces drives on a local disk.".into());
+        return Some("This drive is on a network, FUSE or overlay filesystem, where EmuWiz cannot prove that no program writes to it. EmuWiz only replaces drives on a local disk.".into());
     }
     None
+}
+
+/// Replacing a drive needs the kernel's lease on it: only that shows a
+/// program opening the drive during the exchange. The real reason, if not.
+fn needs_kernel_lease(held: &DriveClosed<'_>, drive: &Path) -> Result<(), String> {
+    if held.kernel_backed() {
+        return Ok(());
+    }
+    Err(match unchangeable(drive) {
+        Some(why) => why,
+        None => format!(
+            "The system did not grant EmuWiz a lease on {} (the file belongs to another user account, or file leases are switched off), so EmuWiz cannot prove that xemu will not open the drive while it is being replaced. Nothing was changed.",
+            drive.display()
+        ),
+    })
 }
 
 /// The number of snapshots xemu saved inside a qcow2 drive (its own "save
@@ -439,6 +454,7 @@ pub fn restore_drive(
         return Err(why);
     }
     let held = DriveClosed::prove(observer, drive)?;
+    needs_kernel_lease(&held, drive)?;
     let result = held.guard(|| {
         restore_held(
             snapshot,
@@ -638,6 +654,7 @@ pub fn undo_drive_restore(
         return Err(why);
     }
     let held = DriveClosed::prove(observer, &drive)?;
+    needs_kernel_lease(&held, &drive)?;
     let restored = receipt.post_restore_actual_sha256.clone();
     let earlier = receipt
         .pre_restore_target_sha256

@@ -633,7 +633,7 @@ fn a_drive_backup_only_goes_back_onto_the_same_unchanged_drive() {
 #[test]
 fn a_program_opening_the_drive_for_writing_stops_the_step_and_is_not_held_up() {
     use std::time::{Duration, Instant};
-    let temp = tempdir().unwrap();
+    let temp = leasable_tempdir();
     let drive = temp.path().join("xbox_hdd.qcow2");
     std::fs::write(&drive, b"drive").unwrap();
     let closed = Sees(EmulatorQuiescence::Closed);
@@ -680,6 +680,36 @@ fn a_program_opening_the_drive_for_writing_stops_the_step_and_is_not_held_up() {
 
 // ------------------------------------------------- review #1183 (B1 to B6)
 
+/// A temporary folder where the kernel grants file leases, as on a
+/// player's disk: the usual temporary folder, or else /dev/shm (tmpfs).
+/// Some build containers keep /tmp on overlayfs, where EmuWiz rightly
+/// never trusts a lease. Panics, never skips, when neither works.
+fn leasable_tempdir() -> tempfile::TempDir {
+    use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+    let grants = |dir: &tempfile::TempDir| {
+        let probe = dir.path().join("probe");
+        std::fs::write(&probe, b"probe").unwrap();
+        let held = matches!(
+            CardWriteLease::acquire(&probe, None),
+            CardLeaseAttempt::Held(_)
+        );
+        std::fs::remove_file(&probe).unwrap();
+        held
+    };
+    let usual = tempdir().unwrap();
+    if grants(&usual) {
+        return usual;
+    }
+    let shm = tempfile::tempdir_in("/dev/shm").expect("no lease-capable temporary folder");
+    assert!(
+        grants(&shm),
+        "the kernel grants no file lease in {} or {}; these tests need one",
+        usual.path().display(),
+        shm.path().display()
+    );
+    shm
+}
+
 /// One restore set up on a fresh qcow2 drive: backed up, then played on.
 struct Journey {
     temp: tempfile::TempDir,
@@ -697,7 +727,7 @@ struct Journey {
 
 impl Journey {
     fn new() -> Self {
-        let temp = tempdir().unwrap();
+        let temp = leasable_tempdir();
         let drive = temp.path().join("xemu").join("xbox_hdd.qcow2");
         std::fs::create_dir(drive.parent().unwrap()).unwrap();
         let (disk, data) = console_drive();
@@ -1072,4 +1102,21 @@ fn the_restore_preview_counts_xemus_own_snapshots() {
     let elsewhere = j.temp.path().join("snap.qcow2");
     std::fs::write(&elsewhere, &bytes).unwrap();
     assert_eq!(emulator_snapshot_count(&elsewhere), Some(2));
+}
+
+/// Where the system grants no lease on the drive, a restore (and an Undo)
+/// is refused with the real reason, and nothing changes. Reading and
+/// backing up still work on the process scan alone.
+#[test]
+fn without_a_kernel_lease_a_drive_is_never_replaced() {
+    use crate::memory_card_inventory::restore_guard::LEASES_DISABLED;
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    LEASES_DISABLED.with(|off| off.set(true));
+    let preview = j.preview(&closed);
+    let refused = preview.as_ref().map(|p| j.restore(p, &closed));
+    LEASES_DISABLED.with(|off| off.set(false));
+    let why = refused.unwrap().unwrap_err();
+    assert!(why.contains("did not grant EmuWiz a lease"), "{why}");
+    assert_eq!(first_save_bytes(&j.drive), j.played, "nothing changed");
 }

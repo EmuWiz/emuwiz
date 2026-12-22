@@ -49,6 +49,8 @@ mod exchange;
 mod ownership;
 mod proc_scan;
 mod recovery_evidence;
+#[cfg(test)]
+pub(crate) use card_lease::LEASES_DISABLED;
 pub use card_lease::{
     CardLeaseAttempt, CardWriteLease, card_storage_unprotectable, observe_card_now,
 };
