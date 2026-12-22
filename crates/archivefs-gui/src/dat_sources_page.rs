@@ -140,6 +140,7 @@ mod no_intro_check;
 mod pack_autodetect;
 mod pack_check;
 mod platform_corrections_panel;
+mod put_back;
 mod save_result;
 mod tosec_job;
 mod tosec_packs;
@@ -920,6 +921,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) save_state: DatSaveState,
     /// The catalogue imported by hand last in this session.
     pub(crate) last_import: Option<String>,
+    /// What the last saved change took out of use and can be put back.
+    pub(crate) put_back: Vec<String>,
     /// Outcome of the last explicit platform assignment (`Ok` = saved).
     pub(crate) platform_assignment: Option<Result<String, String>>,
     /// Which system each catalogue's header names, from its last check.
@@ -2476,6 +2479,9 @@ pub(crate) enum DatSourcesPageAction {
         id: String,
         platform: String,
     },
+    /// Undoes the last saved change that stopped catalogues being used as
+    /// they were (see `put_back.rs`), saved at once and alone.
+    PutBackCatalogues,
     /// Sets exactly the previewed recognised systems (see
     /// [`archivefs_core::dat::sources::recognition::apply_safe_matches`]).
     ApplyRecognisedSystems {
@@ -3616,6 +3622,7 @@ pub(crate) struct DatSourcesPageState {
     /// The catalogue imported by hand last, so the page can say which system
     /// it was given, or ask for one.
     last_import: Option<String>,
+    put_back: Vec<put_back::PutBack>,
     /// The last background-check count this page has taken up.
     seen_check_generation: u64,
     /// The exact file `saved` was read from or written as. Every save is
@@ -4017,6 +4024,7 @@ impl DatSourcesPageState {
             catalogue_check: None,
             import_autosave: None,
             last_import: None,
+            put_back: Vec::new(),
             seen_check_generation: 0,
             audit: None,
             audit_error: None,
@@ -4972,6 +4980,7 @@ impl DatSourcesPageState {
             DatSourcesPageAction::AssignPlatformNow { id, platform } => {
                 self.platform_assignment = Some(self.assign_platform_now(&id, &platform));
             }
+            DatSourcesPageAction::PutBackCatalogues => self.put_back_catalogues(),
             DatSourcesPageAction::Remove { id } => {
                 self.action_error = None;
                 // A job in flight for exactly this source must not be allowed
@@ -5797,7 +5806,9 @@ impl DatSourcesPageState {
         saved_entry.health = health.clone();
         match self.save_checked(&next_saved) {
             Ok(()) => {
+                let before = self.saved.clone();
                 self.take_saved(next_saved);
+                self.remember_way_back(&before);
                 if let Some(draft_entry) = self.draft.get_mut(id) {
                     draft_entry.path = candidate.path;
                     draft_entry.health = health;
@@ -7222,8 +7233,13 @@ impl DatSourcesPageState {
             );
             return;
         }
-        let stale_sources = self
-            .draft
+        self.save_registry(self.draft.clone());
+    }
+
+    /// Saves `next` as the catalogue list, marks the results of the lists it
+    /// changes for another look, and says whether it was saved.
+    fn save_registry(&mut self, next: DatSourceRegistry) -> bool {
+        let stale_sources = next
             .entries()
             .iter()
             .filter_map(|after| {
@@ -7235,11 +7251,12 @@ impl DatSourcesPageState {
                 should_stale.then_some(after.id.clone())
             })
             .collect::<Vec<_>>();
-        let draft = self.draft.clone();
         let signalled = self.identity_enrichment_generation;
-        match self.save_checked(&draft) {
+        match self.save_checked(&next) {
             Ok(()) => {
-                self.take_saved(draft);
+                let before = self.saved.clone();
+                self.take_saved(next);
+                self.remember_way_back(&before);
                 self.save_state = DatSaveState::Saved;
                 if !stale_sources.is_empty() {
                     // The same list with new contents.
@@ -7263,8 +7280,12 @@ impl DatSourcesPageState {
                         ));
                     }
                 }
+                true
             }
-            Err(error) => self.save_state = DatSaveState::Failed(error),
+            Err(error) => {
+                self.save_state = DatSaveState::Failed(error);
+                false
+            }
         }
     }
 
@@ -8201,6 +8222,7 @@ impl DatSourcesPageState {
             platform_assignment: self.platform_assignment.clone(),
             recognition,
             last_import: self.last_import.clone(),
+            put_back: self.put_back_lines(),
             save_results: self.save_results.values().cloned().collect(),
             load_error: self.load_error.clone(),
             action_error: self.action_error.clone(),
@@ -13441,6 +13463,10 @@ fn show_toolbar(
                     });
                 }
             });
+        }
+
+        if let Some(chosen) = put_back::show_put_back(ui, view) {
+            action = Some(chosen);
         }
 
         widgets::technical_details(ui, "dat_sources_config_path", |ui| {

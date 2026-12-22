@@ -455,6 +455,19 @@ fn successful_mame_repoint_preserves_id_and_unrelated_sources_across_reload() {
     assert_eq!(persisted.path, replacement);
     assert_eq!(persisted.health.state(), DatHealthState::Valid);
     assert_eq!(reloaded.saved.get("unrelated"), Some(&unrelated_before));
+
+    // The earlier file can be put back, and then the replacement again.
+    assert!(page.view().put_back[0].contains("now uses another file"));
+    page.apply(DatSourcesPageAction::PutBackCatalogues);
+    let back = page.saved.get("fixture-mame").unwrap();
+    assert_eq!(back.path, fixture.root.join("missing-mame.dat"));
+    assert_eq!(page.saved.get("unrelated"), Some(&unrelated_before));
+    assert!(page.draft.get("unrelated").unwrap().enabled);
+    page.apply(DatSourcesPageAction::PutBackCatalogues);
+    assert_eq!(
+        page.saved.get("fixture-mame").unwrap().path,
+        fixture.root.join("replacement.xml")
+    );
 }
 
 #[test]
@@ -1220,6 +1233,61 @@ fn every_saved_change_of_lists_asks_identification_to_look_again_once() {
     page.apply(DatSourcesPageAction::Remove { id: id.clone() });
     page.apply(DatSourcesPageAction::Save);
     assert_eq!(signals(&page), 1, "removed");
+}
+
+#[test]
+fn a_cleared_or_removed_list_can_be_put_back_on_the_page() {
+    let fixture = Fixture::new();
+    let dat = fixture.write("no-intro.dat", LOGIQX);
+    let other = fixture.write("other.dat", LOGIQX);
+    let mut page = fixture.page();
+    let id = "no-intro".to_string();
+    page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat });
+    run_to_completion(&mut page);
+    let set = |platform: Option<&str>| DatSourcesPageAction::SetPlatform {
+        id: id.clone(),
+        platform: platform.map(str::to_string),
+    };
+    page.apply(set(Some("Game Boy")));
+    page.apply(DatSourcesPageAction::Save);
+    assert!(page.view().put_back.is_empty(), "nothing was taken away");
+    let as_it_was = page.saved.get(&id).unwrap().clone();
+
+    for (change, says) in [
+        (set(None), "is no longer used for"),
+        (
+            DatSourcesPageAction::Remove { id: id.clone() },
+            "was removed.",
+        ),
+    ] {
+        page.apply(change);
+        assert!(page.view().put_back.is_empty(), "not saved yet");
+        page.apply(DatSourcesPageAction::Save);
+        let output = render(&page.view(), &mut DatSourcesPageUi::default());
+        assert!(rendered_text_contains(&output, says), "{says}");
+        assert!(rendered_text_contains(&output, "Put it back"));
+
+        // An unsaved edit made meanwhile is kept, and is not saved with it.
+        page.apply(DatSourcesPageAction::AddFile {
+            path: other.clone(),
+        });
+        let signalled = page.identity_enrichment_generation();
+        page.apply(DatSourcesPageAction::PutBackCatalogues);
+        assert_eq!(page.identity_enrichment_generation(), signalled + 1);
+        assert_eq!(page.saved.get(&id), Some(&as_it_was));
+        assert_eq!(page.draft.get(&id), Some(&as_it_was));
+        assert!(page.saved.get("other").is_none());
+        assert!(page.draft.get("other").is_some());
+        assert!(page.view().put_back.is_empty(), "nothing left to put back");
+        page.apply(DatSourcesPageAction::Remove { id: "other".into() });
+    }
+
+    // Changed again since: the earlier state is no longer offered.
+    page.apply(set(None));
+    page.apply(DatSourcesPageAction::Save);
+    page.apply(set(Some("NES")));
+    page.apply(DatSourcesPageAction::Save);
+    assert!(page.view().put_back.is_empty());
 }
 
 #[test]
