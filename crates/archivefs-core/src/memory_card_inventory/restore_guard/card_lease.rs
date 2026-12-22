@@ -89,6 +89,80 @@ fn wait_for_own_release(key: (u64, u64), deadline: std::time::Instant) -> bool {
     true
 }
 
+/// Attempts every file gets, 10 ms apart: about 100 ms.
+const ATTEMPTS: u32 = 10;
+const BETWEEN_ATTEMPTS: std::time::Duration = std::time::Duration::from_millis(10);
+/// What one file may be asked about beyond [`ATTEMPTS`]: about 500 ms in all.
+const EXTRA_FOR_A_FILE: std::time::Duration = std::time::Duration::from_millis(400);
+/// What all files of one job may take together beyond their [`ATTEMPTS`].
+const EXTRA_FOR_A_JOB: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a file that looks open elsewhere is asked about again.
+///
+/// Any process that forks holds a copy of every descriptor of its parent
+/// until it executes, so a program EmuWiz itself starts at the wrong moment
+/// makes a save look open in another program. On a busy computer that can
+/// last longer than 100 ms.
+///
+/// Every file gets the same first attempts (about 100 ms). Only the time
+/// beyond them is limited here, so a job over many files is never more
+/// impatient than one that asks briefly.
+#[derive(Debug)]
+pub struct LeasePatience {
+    /// What is left of the extra time, shared by all files asked with this.
+    extra: std::sync::Mutex<std::time::Duration>,
+}
+
+impl LeasePatience {
+    pub(super) fn with_extra(extra: std::time::Duration) -> Self {
+        Self {
+            extra: std::sync::Mutex::new(extra),
+        }
+    }
+
+    /// For one file: about 500 ms.
+    pub fn one_file() -> Self {
+        Self::with_extra(EXTRA_FOR_A_FILE)
+    }
+
+    /// For one job that asks about many files: about 500 ms for each, and
+    /// two seconds of extra time for all of them together. After that each
+    /// file still gets the first 100 ms.
+    pub fn whole_job() -> Self {
+        Self::with_extra(EXTRA_FOR_A_JOB)
+    }
+
+    /// About 100 ms for each file. For callers on the window's own thread,
+    /// which must not stand still any longer.
+    pub fn brief() -> Self {
+        Self::with_extra(std::time::Duration::ZERO)
+    }
+
+    #[cfg(test)]
+    pub(super) fn extra_left(&self) -> std::time::Duration {
+        *self.extra.lock().unwrap()
+    }
+
+    /// Waits a moment before a file is asked about again, at the cost of the
+    /// extra time. `spent` is what this file has had of it. False, without
+    /// waiting, when the file or the job has had it all.
+    fn wait(&self, spent: &mut std::time::Duration) -> bool {
+        {
+            let extra = self.extra.lock().unwrap_or_else(|p| p.into_inner());
+            if *spent >= EXTRA_FOR_A_FILE || extra.is_zero() {
+                return false;
+            }
+        }
+        let started = std::time::Instant::now();
+        std::thread::sleep(BETWEEN_ATTEMPTS);
+        let took = started.elapsed();
+        *spent += took;
+        let mut extra = self.extra.lock().unwrap_or_else(|p| p.into_inner());
+        *extra = extra.saturating_sub(took);
+        true
+    }
+}
+
 pub enum CardLeaseAttempt {
     /// Nobody else had the inode open at all when the lease was granted, and
     /// no open for writing has happened since (check `intact`).
@@ -119,6 +193,9 @@ pub(super) fn lease_trusted_filesystem(magic: i64) -> bool {
 thread_local! {
     /// Tests: behave as on a system without lease support.
     pub(crate) static LEASES_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: another longest wait than [`IN_PROCESS_WAIT`].
+    pub(super) static OWN_WAIT: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(IN_PROCESS_WAIT) };
 }
 
 impl CardWriteLease {
@@ -126,18 +203,37 @@ impl CardWriteLease {
     /// `expected`, the opened inode must be that file.
     ///
     /// A refusal because another descriptor is open is retried briefly
-    /// (about 100 ms in all): any process that forks holds a copy of every
-    /// descriptor of its parent until it executes, so a program starting a
-    /// child at the wrong moment would otherwise make the card look in use.
+    /// (about 500 ms in all, see [`LeasePatience`]): any process that forks
+    /// holds a copy of every descriptor of its parent until it executes, so
+    /// a program starting a child at the wrong moment would otherwise make
+    /// the card look in use.
     /// Each attempt starts again from scratch, so a lease is only ever
     /// granted when the kernel shows no other descriptor at that moment; a
     /// program that keeps the card open is still reported (`Writers`). A
     /// lease held by another thread of this process is waited for (at most
-    /// `IN_PROCESS_WAIT`), see `HELD_HERE`.
+    /// `IN_PROCESS_WAIT` for one file), see `HELD_HERE`; that wait is counted
+    /// apart from the retries and is not repeated with them.
+    ///
+    /// One file, on a worker thread. A job over many files shares one
+    /// patience, and the window's own thread uses [`LeasePatience::brief`]:
+    /// both through [`Self::acquire_within`].
     pub fn acquire(path: &Path, expected: Option<FileIdentity>) -> CardLeaseAttempt {
-        const ATTEMPTS: u32 = 10;
-        let deadline = std::time::Instant::now() + IN_PROCESS_WAIT;
+        Self::acquire_within(path, expected, &LeasePatience::one_file())
+    }
+
+    /// [`Self::acquire`], asking again only as long as `patience` allows.
+    pub fn acquire_within(
+        path: &Path,
+        expected: Option<FileIdentity>,
+        patience: &LeasePatience,
+    ) -> CardLeaseAttempt {
+        #[cfg(not(test))]
+        let own_wait = IN_PROCESS_WAIT;
+        #[cfg(test)]
+        let own_wait = OWN_WAIT.get();
+        let deadline = std::time::Instant::now() + own_wait;
         let mut attempts = 0;
+        let mut spent = std::time::Duration::ZERO;
         loop {
             match Self::acquire_once(path, expected) {
                 CardLeaseAttempt::Writers => {
@@ -147,10 +243,11 @@ impl CardWriteLease {
                         continue;
                     }
                     attempts += 1;
-                    if attempts >= ATTEMPTS {
+                    if attempts < ATTEMPTS {
+                        std::thread::sleep(BETWEEN_ATTEMPTS);
+                    } else if !patience.wait(&mut spent) {
                         return CardLeaseAttempt::Writers;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 outcome => return outcome,
             }
@@ -304,7 +401,18 @@ pub fn observe_card_now(
     binding: &DirectorySaveBinding,
     card: &Path,
 ) -> EmulatorQuiescence {
-    match CardWriteLease::acquire(card, None) {
+    observe_card_now_within(quiescence, binding, card, &LeasePatience::one_file())
+}
+
+/// [`observe_card_now`] for one of many files: `patience` is shared by the
+/// whole job.
+pub fn observe_card_now_within(
+    quiescence: &dyn QuiescenceProvider,
+    binding: &DirectorySaveBinding,
+    card: &Path,
+    patience: &LeasePatience,
+) -> EmulatorQuiescence {
+    match CardWriteLease::acquire_within(card, None, patience) {
         CardLeaseAttempt::Held(lease) => {
             let state = quiescence.observe_under_card_lease(binding, &lease);
             // Broken while observing: a program opened the card for writing,

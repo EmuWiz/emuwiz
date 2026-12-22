@@ -20,6 +20,7 @@ use crate::ui::{
 use archivefs_core::save_library::pre_cheat::is_pre_cheat;
 use archivefs_core::{
     game_identity::IdentityStatus,
+    memory_card_inventory::restore_guard::LeasePatience,
     persistent_state_inventory::{
         PersistentStateRecord, PersistentStateType, SAVE_STATE_VERSION_WARNING, StateEmulator,
     },
@@ -28,7 +29,7 @@ use archivefs_core::{
         SaveSnapshot, SaveSnapshotError, SaveSnapshotRequest,
         history::{
             SnapshotFreshness, SnapshotHistoryEntry, SnapshotIntegrity, history_for_location,
-            nearest_existing_directory, snapshot_closure_supported, snapshot_emulator_use,
+            nearest_existing_directory, snapshot_closure_supported, snapshot_emulator_use_within,
         },
         tree_restore::safety::{FilesystemSpace, QuiescenceProvider, RestoreSpaceProvider},
     },
@@ -318,13 +319,18 @@ pub(super) fn load_history(
     receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
 ) -> SnapshotReport {
     let listing = archivefs_core::save_snapshots::history::list_snapshots_and_checked_copies(root);
+    let patience = LeasePatience::whole_job();
     let records = targets
         .iter()
         .map(|target| {
             // The same observation the writers make (`observe_card_now`), so
             // "cannot change here" is said exactly when they would refuse.
-            let emulator_use =
-                snapshot_emulator_use(target.emulator, &target.location.path, observer);
+            let emulator_use = snapshot_emulator_use_within(
+                target.emulator,
+                &target.location.path,
+                observer,
+                &patience,
+            );
             let working_copies = archivefs_core::save_storage_guard::working_copies_of(
                 &archivefs_core::save_storage_guard::working_copy_root_beside(root),
                 &target.location.path,
@@ -408,10 +414,11 @@ pub(super) fn untied_storage(
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
+    let patience = LeasePatience::whole_job();
     saves
         .iter()
         .map(|(emulator, path)| {
-            let emulator_use = snapshot_emulator_use(*emulator, path, observer);
+            let emulator_use = snapshot_emulator_use_within(*emulator, path, observer, &patience);
             (
                 path.clone(),
                 archivefs_core::save_storage_guard::unwatchable_given(
