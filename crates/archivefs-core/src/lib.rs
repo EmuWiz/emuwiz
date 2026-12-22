@@ -215,6 +215,8 @@ pub mod uef_tape;
 pub mod verified_game_fixture;
 pub mod vmu_live;
 pub mod whdload_options;
+/// Mr Wizzy's "Which emulator?" wording.
+pub mod wizzy_emulator;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
 #[cfg(any(test, feature = "test-support"))]
