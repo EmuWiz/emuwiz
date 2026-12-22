@@ -1323,7 +1323,7 @@ fn a_removal_that_was_cut_off_is_listed_and_finished_only_when_asked() {
     let linked = linked_of(&check_without_layering(&f, &row)).clone();
     assert_eq!(linked.removals, vec![(left.clone(), 1234)]);
     assert!(left.exists());
-    let (title, body) = finish_removal_question("Game One", &left, 1234);
+    let (title, body) = super::super::kept_disk::finish_removal_question("Game One", &left, 1234);
     assert!(title.contains("Game One"));
     assert!(body.contains("cannot be undone") && body.contains("did not finish"));
 

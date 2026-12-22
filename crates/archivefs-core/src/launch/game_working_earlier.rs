@@ -513,7 +513,9 @@ fn move_aside(
                 .into(),
         );
     }
-    match kept_copies::folder_in_use(folder, observer) {
+    // One job: the check and the leases below share what may be waited.
+    let patience = LeasePatience::whole_job();
+    match kept_copies::folder_in_use(folder, observer, &patience) {
         EmulatorQuiescence::Closed => {}
         EmulatorQuiescence::Running => return Err(RUNNING.into()),
         EmulatorQuiescence::CardInUse => return Err(IN_USE.into()),
@@ -521,7 +523,6 @@ fn move_aside(
     }
     let listing = files_of(folder)?;
     // Held from before the files are read until after the folder has moved.
-    let patience = LeasePatience::whole_job();
     let mut leases = Vec::with_capacity(listing.count);
     for file in &listing.files {
         match CardWriteLease::acquire_within(&folder.join(&file.path), None, &patience) {
@@ -799,11 +800,12 @@ pub fn remove_earlier(
         return Err(reason);
     }
     let current = root.join(&earlier.record.key);
+    let patience = LeasePatience::whole_job();
     for folder in [earlier.copy.as_path(), current.as_path()] {
         if !folder.exists() {
             continue;
         }
-        match kept_copies::folder_in_use(folder, observer) {
+        match kept_copies::folder_in_use(folder, observer, &patience) {
             EmulatorQuiescence::Closed => {}
             EmulatorQuiescence::Running => return Err(RUNNING.into()),
             EmulatorQuiescence::CardInUse => return Err(IN_USE.into()),
@@ -838,11 +840,75 @@ pub fn remove_earlier(
     ) {
         return Err(super::dosbox_overlay::put_back(&removing, entry, &error));
     }
-    std::fs::remove_dir_all(&removing)
-        .map_err(|error| format!("{} could not be deleted: {error}", removing.display()))?;
+    super::dosbox_overlay::delete_removed(&removing)?;
     Ok(Removed {
         bytes: earlier.record.total_bytes,
     })
+}
+
+/// Whether [`new_entry`] gives a folder this name.
+fn is_entry_name(name: &str) -> bool {
+    let Some((time, reason)) = name.split_once('-') else {
+        return false;
+    };
+    !time.is_empty()
+        && time.bytes().all(|b| b.is_ascii_digit())
+        && [Reason::Reset, Reason::StartAgain, Reason::ReplacedByEarlier]
+            .into_iter()
+            .filter_map(|known| reason.strip_prefix(known.word()))
+            .any(|rest| {
+                rest.is_empty()
+                    || rest.strip_prefix('-').is_some_and(|attempt| {
+                        !attempt.is_empty() && attempt.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+}
+
+/// Removals the player confirmed for the game at the library row `row` (or
+/// for the kept folder named `key`) that did not end, with the space what is
+/// left uses. Nothing is deleted before the player asks for it.
+#[must_use]
+pub fn unfinished_removals(root: &Path, row: &Path, key: Option<&str>) -> Vec<(PathBuf, u64)> {
+    let Ok(all) = earlier_root(root) else {
+        return Vec::new();
+    };
+    folders_in(&all)
+        .iter()
+        .filter_map(|folder| Some((folder, folder.file_name()?.to_str()?)))
+        .filter(|(_, name)| is_key(name))
+        .flat_map(|(folder, name)| {
+            let this_disk = Some(name) == key;
+            super::dosbox_overlay::unfinished_removals_in(folder, is_entry_name)
+                .into_iter()
+                .filter(move |left| {
+                    this_disk
+                        || read_record(left)
+                            .is_some_and(|record| record.row.as_deref() == Some(row))
+                })
+        })
+        .map(|left| {
+            let bytes = super::dosbox_overlay::bytes_in(&left);
+            (left, bytes)
+        })
+        .collect()
+}
+
+/// Deletes what is left of exactly this one of [`unfinished_removals`], after
+/// the player confirmed it.
+pub fn finish_removal(root: &Path, removing: &Path) -> Result<Removed, String> {
+    let all = earlier_root(root)?;
+    let key_folder = removing
+        .parent()
+        .filter(|parent| parent.parent() == Some(all.as_path()))
+        .filter(|parent| {
+            parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_key)
+        })
+        .ok_or("that is not an unfinished removal of EmuWiz")?;
+    super::dosbox_overlay::finish_removal_in(key_folder, removing, is_entry_name)
+        .map(|(_, bytes)| Removed { bytes })
 }
 
 #[cfg(test)]

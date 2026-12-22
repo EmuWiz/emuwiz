@@ -1411,7 +1411,7 @@ fn a_kept_disk_is_in_use_while_any_emulator_that_played_it_runs_even_with_the_di
         asked: Default::default(),
     };
     assert_eq!(
-        folder_in_use(&kept.folder, &scan),
+        folder_in_use(&kept.folder, &scan, &LeasePatience::whole_job()),
         EmulatorQuiescence::Running
     );
     // An emulator that never played this folder is not asked about; all
@@ -1421,7 +1421,7 @@ fn a_kept_disk_is_in_use_while_any_emulator_that_played_it_runs_even_with_the_di
         asked: Default::default(),
     };
     assert_eq!(
-        folder_in_use(&kept.folder, &quiet),
+        folder_in_use(&kept.folder, &quiet, &LeasePatience::whole_job()),
         EmulatorQuiescence::Closed
     );
     assert_eq!(
@@ -1447,7 +1447,11 @@ fn a_kept_disk_is_in_use_while_any_emulator_that_played_it_runs_even_with_the_di
         }
     }
     assert_eq!(
-        folder_in_use(&kept.folder, &CannotTellAmiberry),
+        folder_in_use(
+            &kept.folder,
+            &CannotTellAmiberry,
+            &LeasePatience::whole_job()
+        ),
         EmulatorQuiescence::Unknown
     );
 }
