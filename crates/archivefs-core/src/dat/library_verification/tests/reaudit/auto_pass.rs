@@ -286,9 +286,16 @@ fn a_pass_after_a_count_does_not_plan_again() {
     let inputs = inputs_for(&registry, &f);
     let mut configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
     let (note, outdated) = (f.dir.path().join("note"), f.dir.path().join("outdated"));
+    let looked_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    crate::dat::reaudit::show_progress_in(looked_at.clone());
     let (_, planned) =
         collection_counts_since_change(&f.db, inputs, &never, &note, &outdated).unwrap();
     let planned = planned.expect("nothing changed during the count");
+    let games = 7;
+    assert!(
+        looked_at.load(Ordering::Relaxed) >= games,
+        "a count shows that it gets on, game by game"
+    );
     let mut plans = AutoPassPlans::from_count(&f.db, &configured, planned.clone(), &never);
     assert!(plans.as_ref().is_some_and(|plans| plans.games() > 0));
 

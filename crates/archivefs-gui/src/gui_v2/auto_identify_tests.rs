@@ -850,6 +850,55 @@ fn the_first_pass_waits_for_the_first_count() {
     }
 }
 
+/// A count on storage that does not answer never ends, not even when it is
+/// paused. The first pass waits as long as the count gets on, however long that
+/// takes, and starts by itself once it has stood still.
+#[test]
+fn a_first_count_that_is_stuck_does_not_hold_the_first_pass_back() {
+    for paused in [false, true] {
+        let begun = Instant::now();
+        let mut state = State::default();
+        state.tick(begun, ready());
+        let (_never_sent, held) = mpsc::channel::<()>();
+        state.start_counts(move |_| {
+            let _ = held.recv();
+            Err("the storage answered after all".into())
+        });
+        let mut now = begun + FIRST_DELAY;
+        for _ in 0..5 {
+            assert!(!state.tick(now, ready()), "it gets on: worth waiting for");
+            state.counts_progress.fetch_add(1, Ordering::Relaxed);
+            now += COUNT_STANDS_STILL;
+        }
+        assert!(!state.tick(now, ready()));
+        if paused {
+            state.stop_for_session();
+            assert!(!state.tick(now, ready()));
+            state.resume(now);
+        }
+        let almost = now + COUNT_STANDS_STILL - Duration::from_millis(1);
+        assert!(!state.tick(almost, ready()));
+        assert!(state.wake_after(almost).is_some(), "looked at by itself");
+        assert!(state.tick(now + COUNT_STANDS_STILL, ready()));
+        assert!(state.counts_receiver.is_some(), "still stuck");
+    }
+}
+
+/// A count that ends after the pass began hands nothing over: the pass may
+/// have read those games already.
+#[test]
+fn a_late_plan_of_a_count_is_not_kept() {
+    let mut kept = KeptPlans::default();
+    let count_began = kept.generation;
+    kept.offer(Some(PlannedGames::default()), count_began);
+    assert!(kept.counted.is_some(), "in time for the first pass");
+    let (_, pass) = kept.take();
+    kept.offer(Some(PlannedGames::default()), count_began);
+    assert!(kept.counted.is_none(), "too late");
+    kept.put_back(Some(AutoPassPlans::default()), pass);
+    assert!(kept.is_kept(), "the pass itself still keeps its own");
+}
+
 #[test]
 fn the_person_can_identify_beside_a_running_game_until_it_ends() {
     let now = Instant::now();

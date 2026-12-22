@@ -15,11 +15,11 @@ use archivefs_core::dat::auto_identify::{
 };
 use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
 use archivefs_core::dat::configured_catalogues::same_catalogues;
-use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress};
+use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress, show_progress_in};
 use archivefs_core::dat::workflow_status::{GameCounts, HoldReason, LastCount, Work, WorkKind};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +30,9 @@ mod tests;
 
 /// After the library loads, before the first pass: let the interface settle.
 pub(super) const FIRST_DELAY: Duration = Duration::from_secs(20);
+/// A first count that has looked at nothing new for this long (its storage does
+/// not answer, say) does not hold the first pass back any more.
+pub(super) const COUNT_STANDS_STILL: Duration = Duration::from_secs(120);
 /// How often the window looks again by itself while a pass runs or waits.
 pub(super) const WHILE_RUNNING: Duration = Duration::from_millis(500);
 /// Between passes while games are left for later.
@@ -175,6 +178,12 @@ pub(super) struct State {
     counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
     /// Raised by Pause: the count under way gives up.
     counts_cancel: Option<Arc<AtomicBool>>,
+    /// Goes up with everything the count looks at.
+    counts_progress: Arc<AtomicU64>,
+    /// The last progress of the count that was seen, and when it was new.
+    counts_moved: Option<(u64, Instant)>,
+    /// The count has not moved for [`COUNT_STANDS_STILL`].
+    counts_stand_still: bool,
     /// An extras list the person asked to use (source id, system), and the
     /// last answer about one. Never set by the program itself.
     pub(super) extras_request: Option<(String, String)>,
@@ -219,6 +228,9 @@ impl Default for State {
             counts_error: None,
             counts_receiver: None,
             counts_cancel: None,
+            counts_progress: Arc::default(),
+            counts_moved: None,
+            counts_stand_still: false,
             extras_request: None,
             extras_answer: None,
             extras_applied: Vec::new(),
@@ -281,6 +293,7 @@ impl State {
             ..frame
         };
         self.others_busy.store(frame.others_busy, Ordering::Relaxed);
+        self.watch_the_count(now);
         if frame.ready && !self.seen_first_load {
             self.seen_first_load = true;
             self.ask(now + FIRST_DELAY);
@@ -312,9 +325,31 @@ impl State {
 
     /// The first count of a run looks at every game, and so does planning a
     /// pass: the pass waits those minutes and uses what the count planned.
-    /// A count does not plan for the games `include_remote` adds.
+    /// A count does not plan for the games `include_remote` adds. One that
+    /// failed or was given up is waited for no longer, nor is one that stands
+    /// still; its plan is not used if it does arrive after the pass began.
     fn waits_for_first_count(&self) -> bool {
-        self.counts.is_none() && self.counts_receiver.is_some() && !self.include_remote
+        self.counts.is_none()
+            && self.counts_receiver.is_some()
+            && !self.include_remote
+            && !self.counts_stand_still
+    }
+
+    fn watch_the_count(&mut self, now: Instant) {
+        if self.counts_receiver.is_none() {
+            return;
+        }
+        let progress = self.counts_progress.load(Ordering::Relaxed);
+        match self.counts_moved {
+            Some((seen, since)) if seen == progress => {
+                self.counts_stand_still =
+                    now.saturating_duration_since(since) >= COUNT_STANDS_STILL;
+            }
+            _ => {
+                self.counts_moved = Some((progress, now));
+                self.counts_stand_still = false;
+            }
+        }
     }
 
     /// The next pass plans afresh.
@@ -495,8 +530,13 @@ impl State {
         self.counts_cancel = Some(cancel.clone());
         self.counts_receiver = Some(receiver);
         self.counts_stale = false;
+        let progress = Arc::new(AtomicU64::new(0));
+        self.counts_progress = progress.clone();
+        self.counts_moved = None;
+        self.counts_stand_still = false;
         crate::gui_v2::backend::spawn_worker(move || {
             crate::gui_v2::backend::name_this_worker(c"count-games");
+            show_progress_in(progress);
             lower_this_thread_priority();
             let _ = sender.send(work(&cancel));
         });

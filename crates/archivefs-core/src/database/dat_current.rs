@@ -573,6 +573,7 @@ impl Database {
             .next()
             .map_err(|error| db_error("failed to read saved DAT evidence status", error))?
         {
+            crate::dat::reaudit::note_progress();
             if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(ArchiveFsError::Database(
                     crate::dat::reaudit::PLANNING_STOPPED.into(),

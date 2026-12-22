@@ -562,9 +562,30 @@ pub struct FirstMatchScope<'a> {
 /// What a planning call that was asked to stop answers. Nothing was saved.
 pub const PLANNING_STOPPED: &str = "stopped while getting ready; nothing was changed";
 
+thread_local! {
+    static PROGRESS: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicU64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// From now on `counter` goes up with every game and catalogue this thread
+/// looks at while it plans or counts. One that stands still for long means the
+/// thread waits for storage that does not answer, where no stop reaches it.
+pub fn show_progress_in(counter: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    PROGRESS.with_borrow_mut(|progress| *progress = Some(counter));
+}
+
+pub(crate) fn note_progress() {
+    PROGRESS.with_borrow(|progress| {
+        if let Some(counter) = progress {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+}
+
 /// Fails once `stop` is raised: planning a large library reads for minutes,
 /// and a person's Pause must not wait for it.
 pub(super) fn unless_stopped(stop: Option<&std::sync::atomic::AtomicBool>) -> Result<(), String> {
+    note_progress();
     match stop {
         Some(stop) if stop.load(std::sync::atomic::Ordering::Relaxed) => {
             Err(PLANNING_STOPPED.into())

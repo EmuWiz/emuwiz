@@ -203,7 +203,7 @@ pub struct AutoPassPlans {
 
 /// The games without a result that a count of the collection planned for, on
 /// local storage and local archive mounts, and the catalogues it used.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PlannedGames {
     first: FirstMatchPlan,
     catalogues: HashMap<String, ConfiguredCatalogue>,
