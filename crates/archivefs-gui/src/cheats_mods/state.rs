@@ -10,6 +10,8 @@ pub(crate) struct CheatRoutingState {
     /// Filled after a filesystem transaction completes. `None` before any
     /// install, and for results that predate this check.
     pub(crate) loadability: Option<archivefs_core::patch_manager::CheatLoadabilityReport>,
+    /// What Play starts this game in, as last planned.
+    pub(crate) plays: super::play_pick::PlayPick,
 }
 
 impl Default for CheatRoutingState {
@@ -20,6 +22,7 @@ impl Default for CheatRoutingState {
             },
             selected_emulator: None,
             loadability: None,
+            plays: Default::default(),
         }
     }
 }
@@ -33,6 +36,7 @@ impl CheatRoutingState {
             decision,
             selected_emulator,
             loadability: None,
+            plays: Default::default(),
         }
     }
 }
@@ -95,6 +99,9 @@ pub(crate) struct CheatWorkflowState {
     /// silently picked.
     pub(crate) selected_profile_id: Option<String>,
     pub(crate) selected_pcsx2_profile_id: Option<String>,
+    /// Which PCSX2 Play uses, found on a worker: the picker's default, and
+    /// when it is not one copy the picker is replaced by Emulator Setup.
+    pub(crate) pcsx2_play_copy: crate::emulator_setup::play_copy::PlayCopyLookup<()>,
     /// The PCSX2 profile identity bound to this archive's inventory.
     pub(crate) pcsx2_inventory_profile_id: Option<String>,
     pub(crate) pcsx2_inventory: CheatStepResource<Pcsx2PnachInventory>,

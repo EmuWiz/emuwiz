@@ -1024,6 +1024,7 @@ fn cheats_and_mods_adds_to_the_players_own_retroarch_cheats() {
             Ok("Beetle PSX HW".into())
         },
         idle: |_| Ok(()),
+        plays: |_| Ok(()),
     });
     let ctx = egui::Context::default();
     app.start_generated_cheat_preview(ctx.clone());

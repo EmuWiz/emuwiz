@@ -118,22 +118,122 @@ fn texture_undo(interfere: bool) {
     assert_eq!(std::fs::read(source.join("new.png")).unwrap(), b"texture");
 }
 
+/// Waits (bounded) for the worker's answer, polling as frames would.
+fn answer_at(
+    state: &mut PpssppTextureModPageState,
+    at: Instant,
+    probes: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Option<PlayCopy<PpssppProfile>> {
+    let started = Instant::now();
+    loop {
+        let counter = probes.clone();
+        let answer = state.play_copy(at, move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            PlayCopy::ChooseOne { copies: 2 }
+        });
+        if answer.is_some() || started.elapsed() > Duration::from_secs(10) {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
-fn profile_discovery_is_reused_within_the_ttl_and_refreshed_after_it() {
+fn which_ppsspp_play_uses_is_found_on_a_worker_and_reused_within_the_ttl() {
+    use std::sync::atomic::Ordering;
     let mut state = PpssppTextureModPageState::default();
     let start = Instant::now();
-    let probes = std::cell::Cell::new(0);
-    let probe = |state: &mut PpssppTextureModPageState, at: Instant| {
-        state.eligible_profile(at, || {
-            probes.set(probes.get() + 1);
-            None
-        })
+    let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The first frame never waits: it starts the worker and shows nothing yet.
+    let counter = probes.clone();
+    assert!(
+        state
+            .play_copy(start, move || {
+                std::thread::sleep(Duration::from_millis(50));
+                counter.fetch_add(1, Ordering::SeqCst);
+                PlayCopy::ChooseOne { copies: 2 }
+            })
+            .is_none()
+    );
+    let answer = answer_at(&mut state, start, &probes);
+    assert_eq!(answer, Some(PlayCopy::ChooseOne { copies: 2 }));
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    // Inside the TTL: the answer is reused, nothing is probed again.
+    let again = answer_at(&mut state, start + Duration::from_secs(1), &probes);
+    assert_eq!(again, Some(PlayCopy::ChooseOne { copies: 2 }));
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        1,
+        "a frame inside the TTL must not re-probe"
+    );
+    // After it: a fresh probe starts on a worker.
+    let later = start + PROFILE_DISCOVERY_TTL + Duration::from_secs(1);
+    let waited = Instant::now();
+    while probes.load(Ordering::SeqCst) < 2 && waited.elapsed() < Duration::from_secs(10) {
+        let _ = answer_at(&mut state, later, &probes);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        2,
+        "the TTL expiring forces a fresh probe"
+    );
+}
+
+fn ppsspp_profile_at(folder: &str) -> PpssppProfile {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let portable = temp.path().join("portable");
+    std::fs::create_dir_all(portable.join("memstick/PSP")).unwrap();
+    std::fs::create_dir_all(portable.join("PSP")).unwrap();
+    let roots = archivefs_core::patch_manager::PpssppProfileDiscoveryRoots {
+        xdg_config_home: home.join(".config"),
+        xdg_data_home: home.join(".local/share"),
+        home,
+        explicit_configuration_roots: vec![portable.clone()],
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: Vec::new(),
+        known_version_outputs: std::collections::BTreeMap::new(),
+        appimage_directory: None,
+        path_override: Some(Vec::new()),
     };
-    assert!(probe(&mut state, start).is_none());
-    assert!(probe(&mut state, start + Duration::from_secs(1)).is_none());
-    assert_eq!(probes.get(), 1, "a frame inside the TTL must not re-probe");
-    probe(&mut state, start + PROFILE_DISCOVERY_TTL);
-    assert_eq!(probes.get(), 2, "the TTL expiring forces a fresh probe");
+    let mut profile = archivefs_core::emulator_install_choice::without_choice(|| {
+        archivefs_core::patch_manager::discover_ppsspp_profiles(&roots)
+            .profiles
+            .into_iter()
+            .next()
+    })
+    .expect("the explicit PPSSPP settings folder is listed");
+    profile.configuration_path = PathBuf::from(folder);
+    profile
+}
+
+#[test]
+fn an_install_refuses_when_play_s_ppsspp_changed_since_the_plan() {
+    let copy_at = |folder: &str| crate::emulator_setup::play_copy::SameCopy {
+        folder: PathBuf::from(folder),
+        program: PathBuf::from("/usr/bin/ppsspp"),
+        launch: archivefs_core::launch::installation::LaunchInstallation::Native,
+        data: None,
+    };
+    let exact_at = |folder: &str| PlayCopy::Exact(ppsspp_profile_at(folder), copy_at(folder));
+    let planned = &copy_at("/native/ppsspp");
+    assert_eq!(
+        install_target_unchanged(planned, &exact_at("/native/ppsspp")),
+        Ok(())
+    );
+    let refused = Err(
+        "The PPSSPP Play uses changed since this page was opened. Nothing was changed. Look again."
+            .to_string(),
+    );
+    assert_eq!(
+        install_target_unchanged(planned, &exact_at("/flatpak/ppsspp")),
+        refused
+    );
+    assert_eq!(
+        install_target_unchanged(planned, &PlayCopy::ChooseOne { copies: 2 }),
+        refused
+    );
 }
 
 #[test]

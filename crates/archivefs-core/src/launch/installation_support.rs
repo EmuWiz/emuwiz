@@ -24,7 +24,8 @@ use crate::patch_manager::{
     discover_pcsx2_profiles, discover_ppsspp_profiles, discover_rpcs3_profiles,
     resolve_dolphin_native_launch_binding, resolve_duckstation_native_launch_binding,
     resolve_melonds_native_launch_binding, resolve_pcsx2_native_launch_binding,
-    resolve_ppsspp_native_launch_binding, resolve_rpcs3_native_launch_binding,
+    resolve_ppsspp_native_launch_binding, resolve_rpcs3_each_copy,
+    resolve_rpcs3_native_launch_binding,
 };
 
 /// Whether an installation can be launched by EmuWiz.
@@ -367,9 +368,16 @@ fn assess_every_copy(roots: &AssessmentRoots) -> LaunchAssessment {
             );
             continue;
         }
-        match resolve_rpcs3_native_launch_binding(&profile) {
-            Ok(binding) => out.add_resolved(RPCS3.id, binding.executable, binding.installation),
-            Err(error) => out.add_blocker(RPCS3.id, error.detail),
+        // Each copy on its own: two native copies are a question for Play,
+        // never a reason to offer neither in Setup.
+        let copies = resolve_rpcs3_each_copy(&profile);
+        if copies.is_empty()
+            && let Err(error) = resolve_rpcs3_native_launch_binding(&profile)
+        {
+            out.add_blocker(RPCS3.id, error.detail);
+        }
+        for binding in copies {
+            out.add_resolved(RPCS3.id, binding.executable, binding.installation);
         }
     }
     out

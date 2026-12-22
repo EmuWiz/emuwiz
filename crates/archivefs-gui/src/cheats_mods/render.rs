@@ -1,3 +1,4 @@
+use crate::emulator_setup::play_copy::{PlayCopy, SameCopy};
 use crate::*;
 
 pub(crate) fn dolphin_gamehacking_request_key(
@@ -2637,6 +2638,28 @@ pub(crate) fn show_pcsx2_workflow(
     clipboard: &mut dyn ClipboardBackend,
 ) -> Option<CheatWorkflowAction> {
     let mut action = None;
+    // Which PCSX2 Play uses: the picker's default, or (when Play has no
+    // one copy) no picker at all. Writes stay refused unless the picked
+    // profile is Play's copy.
+    let play = match profiles {
+        Pcsx2ProfilesState::Ready(discovery) => {
+            let play = pcsx2_play_copy_for_picker(ui, workflow);
+            if let Some(copy) = play.as_ref().and_then(PlayCopy::same_copy) {
+                default_pcsx2_profile_to_play_copy(workflow, discovery, copy);
+            }
+            play
+        }
+        _ => None,
+    };
+    let unanswered = play.filter(|play| play.same_copy().is_none());
+    if unanswered.is_some() && workflow.selected_pcsx2_profile_id.is_some() {
+        // No one copy Play uses: no profile stays picked for cheats.
+        workflow.selected_pcsx2_profile_id = None;
+        workflow.pcsx2_inventory_profile_id = None;
+        workflow.pcsx2_inventory = CheatStepResource::NotLoaded;
+        workflow.pcsx2_activation = CheatActivationReadiness::Unknown;
+        workflow.pcsx2_activation_receiver = None;
+    }
     let cheats_directory = workflow
         .selected_pcsx2_profile_id
         .as_deref()
@@ -2704,56 +2727,62 @@ pub(crate) fn show_pcsx2_workflow(
                 workflow.pcsx2_activation = CheatActivationReadiness::Unknown;
                 workflow.pcsx2_activation_receiver = None;
             }
-            if discovery.profiles.is_empty() {
-                widgets::banner(
-                    ui,
-                    "No PCSX2 profile found",
-                    "No documented PCSX2 configuration directory was discovered. Missing cheat directories are not created.",
-                    widgets::StatusTone::Pending,
-                );
-            } else if eligible.len() > 1 && workflow.selected_pcsx2_profile_id.is_none() {
-                ui.label(format!(
-                    "{} eligible profiles were found. Choose one explicitly.",
-                    eligible.len()
-                ));
-            }
-            for profile in &discovery.profiles {
-                ui.push_id(("pcsx2-profile", &profile.profile_id), |ui| {
-                    show_pcsx2_profile_card(ui, workflow, profile, clipboard);
-                    ui.add_space(6.0);
-                });
-            }
-            for warning in &discovery.warnings {
-                widgets::banner(
-                    ui,
-                    "Discovery limit",
-                    &warning.detail,
-                    widgets::StatusTone::Warning,
-                );
-            }
-            if workflow.selected_pcsx2_profile_id.is_some() {
-                match &cheats_directory {
-                    Some(cheats_directory) => {
-                        widgets::banner(
-                            ui,
-                            "PCSX2 setup selected",
-                            "EmuWiz found the folder PCSX2 uses for cheats.",
-                            widgets::StatusTone::Success,
-                        );
-                        widgets::technical_details(ui, "pcsx2_cheats_directory", |ui| {
-                            ui.label(format!(
-                                "Cheats will be installed to: {}",
-                                cheats_directory.display()
-                            ));
-                        });
-                    }
-                    None => {
-                        widgets::banner(
-                            ui,
-                            "PCSX2 cheats directory could not be confidently identified",
-                            "EmuWiz will not guess a cheats directory for this profile. Choose a different profile, or resolve the profile's blockers above, before installing.",
-                            widgets::StatusTone::Blocked,
-                        );
+            if let Some(answer) = &unanswered {
+                if crate::emulator_setup::play_copy::show_unanswered(ui, "PCSX2", answer) {
+                    action = Some(CheatWorkflowAction::OpenEmulatorSetup);
+                }
+            } else {
+                if discovery.profiles.is_empty() {
+                    widgets::banner(
+                        ui,
+                        "No PCSX2 profile found",
+                        "No documented PCSX2 configuration directory was discovered. Missing cheat directories are not created.",
+                        widgets::StatusTone::Pending,
+                    );
+                } else if eligible.len() > 1 && workflow.selected_pcsx2_profile_id.is_none() {
+                    ui.label(format!(
+                        "{} eligible profiles were found. Choose one explicitly.",
+                        eligible.len()
+                    ));
+                }
+                for profile in &discovery.profiles {
+                    ui.push_id(("pcsx2-profile", &profile.profile_id), |ui| {
+                        show_pcsx2_profile_card(ui, workflow, profile, clipboard);
+                        ui.add_space(6.0);
+                    });
+                }
+                for warning in &discovery.warnings {
+                    widgets::banner(
+                        ui,
+                        "Discovery limit",
+                        &warning.detail,
+                        widgets::StatusTone::Warning,
+                    );
+                }
+                if workflow.selected_pcsx2_profile_id.is_some() {
+                    match &cheats_directory {
+                        Some(cheats_directory) => {
+                            widgets::banner(
+                                ui,
+                                "PCSX2 setup selected",
+                                "EmuWiz found the folder PCSX2 uses for cheats.",
+                                widgets::StatusTone::Success,
+                            );
+                            widgets::technical_details(ui, "pcsx2_cheats_directory", |ui| {
+                                ui.label(format!(
+                                    "Cheats will be installed to: {}",
+                                    cheats_directory.display()
+                                ));
+                            });
+                        }
+                        None => {
+                            widgets::banner(
+                                ui,
+                                "PCSX2 cheats directory could not be confidently identified",
+                                "EmuWiz will not guess a cheats directory for this profile. Choose a different profile, or resolve the profile's blockers above, before installing.",
+                                widgets::StatusTone::Blocked,
+                            );
+                        }
                     }
                 }
             }
@@ -7848,6 +7877,8 @@ pub(crate) fn retroarch_target(
         core_file: core
             .as_deref()
             .and_then(|core| discovery.core_file(selected, core)),
+        settings_folder: discovery.settings_folder(selected),
+        plays: workflow.routing.plays.clone(),
         configuration: discovery
             .profiles
             .iter()
@@ -9031,6 +9062,48 @@ pub(crate) fn eligible_profile_ids(discovery: &RetroArchCheatSetupDiscovery) -> 
         .collect()
 }
 
+/// Which PCSX2 Play uses, asked on a worker (never on the window thread).
+/// `None` until the first answer, and in tests unless one sets the hook.
+fn pcsx2_play_copy_for_picker(
+    ui: &egui::Ui,
+    workflow: &mut CheatWorkflowState,
+) -> Option<PlayCopy<()>> {
+    let find = pcsx2_cheat_play_copy_finder()?;
+    let answer = workflow
+        .pcsx2_play_copy
+        .answer(std::time::Instant::now(), move || find().without_profile());
+    if workflow.pcsx2_play_copy.is_running() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    answer
+}
+
+/// The PCSX2 Play uses is the cheat picker's default: picked when no
+/// profile is picked yet. A profile the player picked is kept (writes into
+/// it are still refused unless it is Play's copy).
+pub(crate) fn default_pcsx2_profile_to_play_copy(
+    workflow: &mut CheatWorkflowState,
+    discovery: &Pcsx2ProfileDiscovery,
+    copy: &SameCopy,
+) {
+    if workflow.selected_pcsx2_profile_id.is_some() {
+        return;
+    }
+    let Some(profile) = discovery
+        .profiles
+        .iter()
+        .find(|profile| profile.eligible && profile.configuration_path == copy.folder)
+    else {
+        return;
+    };
+    workflow.selected_pcsx2_profile_id = Some(profile.profile_id.clone());
+    workflow.pcsx2_inventory_profile_id = None;
+    workflow.pcsx2_inventory = CheatStepResource::NotLoaded;
+    workflow.pcsx2_activation = CheatActivationReadiness::Unknown;
+    workflow.pcsx2_activation_receiver = None;
+}
+
 pub(crate) fn eligible_pcsx2_profile_ids(discovery: &Pcsx2ProfileDiscovery) -> Vec<&str> {
     discovery
         .profiles
@@ -9166,12 +9239,17 @@ pub(crate) fn show_cheat_workflow_step1(
         let unbound = matches!(workflow.transaction, CheatTransactionState::Idle)
             && workflow.preview_request.is_none()
             && workflow.existing_library_profile_id.is_none();
-        if eligible.len() == 1
+        // The only one, or the one Play starts this game in.
+        let automatic = match eligible.as_slice() {
+            [only] => Some(only.to_string()),
+            _ => workflow.routing.plays.profile_id(discovery),
+        };
+        if let Some(automatic) = automatic
             && workflow.selected_profile_id.is_none()
             && change_state == 0
             && unbound
         {
-            workflow.selected_profile_id = Some(eligible[0].to_string());
+            workflow.selected_profile_id = Some(automatic);
             clear_cheat_candidate_state(workflow);
         }
     }
@@ -9269,8 +9347,8 @@ pub(crate) fn show_cheat_workflow_step1(
                 );
             } else if eligible.len() > 1 && workflow.selected_profile_id.is_none() {
                 ui.label(format!(
-                    "{} eligible profiles were found. EmuWiz never silently picks \
-                     between them — choose one explicitly.",
+                    "{} eligible profiles were found, and Play has not settled on one for \
+                     this game — choose one explicitly.",
                     eligible.len()
                 ));
             }
@@ -9296,6 +9374,11 @@ pub(crate) fn show_cheat_workflow_step1(
                                 // stage computed from it - must be recomputed
                                 // rather than carried across.
                                 clear_cheat_candidate_state(workflow);
+                            }
+                            if workflow.routing.plays.profile_id(discovery).as_ref()
+                                == Some(&profile.profile_id)
+                            {
+                                ui.label("Play uses this one");
                             }
                         } else {
                             ui.add_enabled(

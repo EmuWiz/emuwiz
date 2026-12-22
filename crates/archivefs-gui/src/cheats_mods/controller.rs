@@ -553,7 +553,11 @@ impl ArchiveFsApp {
         // consume the cheat - never by platform alone.
         let selected_emulator = self.cheat_emulator_selections.get(&archive_path).cloned();
         let route_decision = archivefs_core::patch_manager::route_cheat_install(
-            &self.cheat_route_request(platform.as_deref(), selected_emulator.clone()),
+            &self.cheat_route_request(
+                &archive_path,
+                platform.as_deref(),
+                selected_emulator.clone(),
+            ),
         );
         let adapter = cheat_adapter_for_decision(&route_decision);
         let persisted_identity = self
@@ -666,6 +670,7 @@ impl ArchiveFsApp {
             adf_trainer: Default::default(),
             selected_profile_id,
             selected_pcsx2_profile_id,
+            pcsx2_play_copy: Default::default(),
             pcsx2_inventory_profile_id: None,
             pcsx2_inventory: CheatStepResource::NotLoaded,
             pcsx2_activation: CheatActivationReadiness::Unknown,
@@ -2651,6 +2656,28 @@ impl ArchiveFsApp {
             self.start_duckstation_apply(context);
             return;
         }
+        // PCSX2 cheats were planned for the profile picked on this page;
+        // they are written only when that is the PCSX2 Play uses.
+        let pcsx2_check = self
+            .cheat_workflow
+            .as_ref()
+            .filter(|workflow| workflow.adapter == CheatEmulatorAdapter::Pcsx2)
+            .map(|workflow| {
+                let folder = match &self.emulator_readiness.pcsx2_profiles {
+                    Pcsx2ProfilesState::Ready(discovery) => workflow
+                        .selected_pcsx2_profile_id
+                        .as_deref()
+                        .and_then(|id| {
+                            discovery
+                                .profiles
+                                .iter()
+                                .find(|profile| profile.profile_id == id)
+                        })
+                        .map(|profile| profile.configuration_path.clone()),
+                    _ => None,
+                };
+                (folder, pcsx2_cheat_play_copy_finder())
+            });
         let Some(workflow) = self.cheat_workflow.as_mut() else {
             return;
         };
@@ -2757,6 +2784,21 @@ impl ArchiveFsApp {
             format!("Shared apply '{operation_id}' started."),
         ));
         thread::spawn(move || {
+            if let Some((folder, Some(find))) = pcsx2_check {
+                let checked = match folder {
+                    Some(folder) => crate::emulator_setup::play_copy::writes_into_play_copy(
+                        "PCSX2",
+                        &folder,
+                        &find(),
+                    ),
+                    None => Err(crate::emulator_setup::play_copy::changed_sentence("PCSX2")),
+                };
+                if let Err(refusal) = checked {
+                    let _ = sender.send(Err(refusal));
+                    context.request_repaint();
+                    return;
+                }
+            }
             if let Some((path, platform, expected_digest)) = loose_identity {
                 let current = archivefs_core::game_identity::inspect_library_game_identity(
                     &path,
@@ -5994,6 +6036,7 @@ impl ArchiveFsApp {
                 .map(|workflow| {
                     cheat_adapter_for_decision(&archivefs_core::patch_manager::route_cheat_install(
                         &self.cheat_route_request(
+                            &workflow.archive_path,
                             live_platform.as_deref(),
                             self.cheat_emulator_selections
                                 .get(&workflow.archive_path)
@@ -6564,4 +6607,41 @@ mod shared_apply_warning_tests {
         assert!(detail.starts_with("Legacy PNACH migration 'warned-op'"));
         assert_shows_warning(&detail);
     }
+}
+
+/// Which PCSX2 Play uses, asked on the cheat apply worker.
+pub(crate) type Pcsx2CheatPlayCopy = std::sync::Arc<
+    dyn Fn() -> crate::emulator_setup::play_copy::PlayCopy<
+            archivefs_core::patch_manager::Pcsx2Profile,
+        > + Send
+        + Sync,
+>;
+
+/// What the PCSX2 cheat worker asks right before writing: Play's own
+/// lookup.
+#[cfg(not(test))]
+pub(crate) fn pcsx2_cheat_play_copy_finder() -> Option<Pcsx2CheatPlayCopy> {
+    Some(std::sync::Arc::new(
+        crate::emulator_setup::play_copy::pcsx2_play_copy_now,
+    ))
+}
+
+/// Tests have no real PCSX2 to find (and no config isolation): unless a
+/// test sets [`set_pcsx2_cheat_play_copy_for_test`], the picked profile is
+/// taken as Play's.
+#[cfg(test)]
+pub(crate) fn pcsx2_cheat_play_copy_finder() -> Option<Pcsx2CheatPlayCopy> {
+    PCSX2_CHEAT_PLAY_COPY.with(|hook| hook.borrow().clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    static PCSX2_CHEAT_PLAY_COPY: std::cell::RefCell<Option<Pcsx2CheatPlayCopy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes this thread's PCSX2 cheat applies ask `find` which PCSX2 Play uses.
+#[cfg(test)]
+pub(crate) fn set_pcsx2_cheat_play_copy_for_test(find: Option<Pcsx2CheatPlayCopy>) {
+    PCSX2_CHEAT_PLAY_COPY.with(|hook| *hook.borrow_mut() = find);
 }

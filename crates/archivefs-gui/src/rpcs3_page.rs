@@ -30,10 +30,11 @@ use std::sync::mpsc::Receiver;
 
 use archivefs_core::patch_manager::{
     Rpcs3FirmwareStatus, Rpcs3GameInspection, Rpcs3GameRequest, Rpcs3InstallationType,
-    Rpcs3ProfileDiscoveryRoots, discover_rpcs3_profiles, inspect_rpcs3_game,
+    inspect_rpcs3_game,
 };
 use eframe::egui;
 
+use crate::emulator_setup::play_copy::{self, PlayCopy};
 use crate::ui::components as widgets;
 
 // ---------------------------------------------------------------------
@@ -52,6 +53,11 @@ pub(crate) struct Rpcs3FoundProfile {
 pub(crate) enum Rpcs3StatusOutcome {
     /// No eligible RPCS3 profile was found in any documented location.
     NotFound,
+    /// Not exactly one copy is the one Play starts (several and none
+    /// chosen, the chosen one cannot be used, or the saved choices could
+    /// not be read): nothing is shown for a copy Play would not use. Never
+    /// `Exact` or `NotFound`.
+    NotDecided(PlayCopy<()>),
     Found {
         profile: Rpcs3FoundProfile,
         inspection: Box<Rpcs3GameInspection>,
@@ -66,16 +72,13 @@ pub(crate) enum Rpcs3StatusOutcome {
 /// explicit action, the same convention every other gather in this crate
 /// uses.
 pub(crate) fn gather_rpcs3_status(verified_title_id: Option<String>) -> Rpcs3StatusOutcome {
-    let Ok(roots) = Rpcs3ProfileDiscoveryRoots::from_environment() else {
-        return Rpcs3StatusOutcome::NotFound;
-    };
-    let discovery = discover_rpcs3_profiles(&roots);
-    let Some(profile) = discovery
-        .profiles
-        .into_iter()
-        .find(|profile| profile.eligible)
-    else {
-        return Rpcs3StatusOutcome::NotFound;
+    // Play's own roots (Setup's chosen executable, managed AppImages) and
+    // the saved choice: the one settings folder Play starts, or why not.
+    let overrides = crate::emulator_setup_overrides::EmulatorPathOverrides::load();
+    let profile = match play_copy::rpcs3_play_copy_now(&overrides) {
+        PlayCopy::Exact(profile, _) => profile,
+        PlayCopy::NotFound => return Rpcs3StatusOutcome::NotFound,
+        other => return Rpcs3StatusOutcome::NotDecided(other.without_profile()),
     };
     let request = Rpcs3GameRequest {
         verified_ps3_title_id: verified_title_id,
@@ -119,6 +122,8 @@ pub(crate) enum Rpcs3Action {
     /// Load (or reload) RPCS3 status. The only action this panel ever
     /// asks for - there is no mutating action in this vocabulary.
     Load,
+    /// Go to Emulator Setup to choose which RPCS3 Play uses.
+    OpenEmulatorSetup,
 }
 
 // ---------------------------------------------------------------------
@@ -184,24 +189,30 @@ pub(crate) fn show_rpcs3_panel(
             if widgets::action_button(ui, "Refresh", widgets::ActionStyle::Quiet, true).clicked() {
                 action = Some(Rpcs3Action::Load);
             }
-            show_outcome(ui, advanced_mode, verified_title_id, outcome);
+            if show_outcome(ui, advanced_mode, verified_title_id, outcome) {
+                action = Some(Rpcs3Action::OpenEmulatorSetup);
+            }
         }
     }
 
     action
 }
 
+/// Returns whether "Open Emulator Setup" was pressed.
 fn show_outcome(
     ui: &mut egui::Ui,
     advanced_mode: bool,
     verified_title_id: Option<&str>,
     outcome: &Rpcs3StatusOutcome,
-) {
+) -> bool {
     let Rpcs3StatusOutcome::Found {
         profile,
         inspection,
     } = outcome
     else {
+        if let Rpcs3StatusOutcome::NotDecided(answer) = outcome {
+            return play_copy::show_unanswered(ui, "RPCS3", answer);
+        }
         widgets::empty_state(
             ui,
             "RPCS3 not found",
@@ -209,7 +220,7 @@ fn show_outcome(
              configured custom path).",
             None,
         );
-        return;
+        return false;
     };
 
     widgets::card(ui, |ui| {
@@ -322,6 +333,7 @@ fn show_outcome(
             },
         );
     });
+    false
 }
 
 #[cfg(test)]
@@ -406,6 +418,43 @@ mod tests {
         };
         let output = run_panel(false, None, &state);
         assert!(rendered_text_contains(&output, "RPCS3 not found"));
+    }
+
+    #[test]
+    fn several_copies_an_unusable_choice_and_unreadable_choices_each_say_their_own_thing() {
+        let cases = [
+            (
+                PlayCopy::ChooseOne { copies: 2 },
+                "Choose which RPCS3 Play uses",
+                "More than one RPCS3 is set up. Choose the one Play uses in Emulator Setup.",
+            ),
+            (
+                PlayCopy::ChosenUnusable {
+                    reason: "it can't be found".into(),
+                },
+                "The RPCS3 you chose can't be used",
+                "The RPCS3 you chose can't be used: it can't be found. Open Emulator Setup to choose again.",
+            ),
+            (
+                PlayCopy::ChoicesUnreadable {
+                    kept_copy: PathBuf::from("/kept/emulator_install_choice.json.unreadable"),
+                },
+                "Your saved emulator choices could not be read",
+                "so it will not guess which RPCS3 to use. Open Emulator Setup.",
+            ),
+        ];
+        for (answer, title, sentence) in cases {
+            let state = Rpcs3State::Ready {
+                generation: 1,
+                outcome: Rpcs3StatusOutcome::NotDecided(answer),
+            };
+            let output = run_panel(false, None, &state);
+            assert!(rendered_text_contains(&output, title), "{title}");
+            assert!(rendered_text_contains(&output, sentence), "{sentence}");
+            assert!(rendered_text_contains(&output, "Open Emulator Setup"));
+            assert!(!rendered_text_contains(&output, "RPCS3 not found"));
+            assert!(!rendered_text_contains(&output, "Emulator detected"));
+        }
     }
 
     #[test]

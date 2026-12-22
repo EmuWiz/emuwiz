@@ -3010,6 +3010,89 @@ fn cheats_and_mods_apply_then_undo_restores_the_original_through_the_screens_own
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+/// Two copies of PCSX2, and the cheat was planned for the profile picked on
+/// the Cheats page. The screen's own Apply writes nothing while Play uses
+/// the other copy, or while no single copy is chosen; once the picked one
+/// is Play's, the cheat lands there and the other copy is untouched.
+/// (Before, the picked profile was written whatever Play used.)
+#[test]
+fn pcsx2_cheats_go_only_into_the_copy_play_uses() {
+    use crate::cheats_mods::Pcsx2CheatPlayCopy;
+    use crate::emulator_setup::play_copy::{PlayCopy, SameCopy, changed_sentence};
+    use archivefs_core::launch::installation::LaunchInstallation;
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("native/PCSX2");
+    let other = root.path().join("flatpak/PCSX2");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::create_dir_all(other.join("cheats")).unwrap();
+    let destination = directory.join("cheats/SLUS-20312_A1B2C3D4.pnach");
+    let copy_at = |folder: &Path, launch: LaunchInstallation| -> Pcsx2CheatPlayCopy {
+        let folder = folder.to_path_buf();
+        std::sync::Arc::new(move || {
+            let mut profile = pcsx2_profile_fixture();
+            profile.configuration_path = folder.clone();
+            PlayCopy::Exact(
+                profile,
+                SameCopy {
+                    folder: folder.clone(),
+                    program: folder.join("pcsx2-qt"),
+                    launch: launch.clone(),
+                    data: None,
+                },
+            )
+        })
+    };
+    let refused_with = |find: Pcsx2CheatPlayCopy| -> String {
+        crate::cheats_mods::set_pcsx2_cheat_play_copy_for_test(Some(find));
+        let mut app = pcsx2_workflow_reviewed_for_apply(&directory);
+        app.start_cheat_apply(egui::Context::default());
+        let workflow = app.cheat_workflow.as_mut().unwrap();
+        let state = std::mem::replace(&mut workflow.transaction, CheatTransactionState::Idle);
+        let CheatTransactionState::Applying { receiver, .. } = state else {
+            panic!("the screen's Apply did not start");
+        };
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the apply worker answers")
+            .expect_err("nothing may be written")
+    };
+    let elsewhere = refused_with(copy_at(
+        &other,
+        LaunchInstallation::Flatpak {
+            app_id: "net.pcsx2.PCSX2".into(),
+        },
+    ));
+    assert!(
+        elsewhere.contains(&other.display().to_string()),
+        "{elsewhere}"
+    );
+    assert!(elsewhere.contains("nothing was changed"), "{elsewhere}");
+    let none_chosen: Pcsx2CheatPlayCopy = std::sync::Arc::new(|| PlayCopy::ChooseOne { copies: 2 });
+    let undecided = refused_with(none_chosen);
+    assert!(
+        undecided.contains("Choose the one Play uses"),
+        "{undecided}"
+    );
+    assert_ne!(undecided, changed_sentence("PCSX2"));
+    assert!(!destination.exists());
+
+    crate::cheats_mods::set_pcsx2_cheat_play_copy_for_test(Some(copy_at(
+        &directory,
+        LaunchInstallation::Native,
+    )));
+    let mut app = pcsx2_workflow_reviewed_for_apply(&directory);
+    app.start_cheat_apply(egui::Context::default());
+    let _ = finish_the_screens_apply(&mut app);
+    crate::cheats_mods::set_pcsx2_cheat_play_copy_for_test(None);
+    assert!(destination.is_file());
+    assert!(
+        std::fs::read_dir(other.join("cheats"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
 /// Acceptance: the History & Logs page's own route. The page offers
 /// "Preview rollback" on a record's row and opens Undo for the folder that
 /// record names; its Confirm then runs the Undo. Here the install added a
