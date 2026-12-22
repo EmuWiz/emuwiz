@@ -58,9 +58,7 @@ pub fn select(
     choice: Option<&Choice>,
 ) -> Result<PlayInstallation, String> {
     if launchable.is_empty() {
-        return Err(
-            "EmuWiz can't find a PCSX2 it can start. Set one up in Emulator Setup.".into(),
-        );
+        return Err("EmuWiz can't find a PCSX2 it can start. Set one up in Emulator Setup.".into());
     }
     if let Some(choice) = choice {
         // A saved choice is the only copy Play starts: never fall back to another.
