@@ -6064,6 +6064,16 @@ mod tests {
     }
 
     /// Renders one Blue Mods & Patches frame for `game` through the real page.
+    /// The cheat game's app with RetroArch's look already answered (nothing
+    /// found): the Cheats page starts the game's readiness, which would
+    /// otherwise start a scan of this machine's own RetroArch in a test.
+    fn cheat_app_without_scan(path: &str, platform: &str) -> crate::ArchiveFsApp {
+        let mut app = crate::tests::app_with_cheat_game(path, platform);
+        app.emulator_readiness.retroarch_profiles =
+            RetroArchProfilesState::Error("not looked at in this test".into());
+        app
+    }
+
     fn blue_frame(
         ctx: &egui::Context,
         workflows: &mut NativeWorkflows,
@@ -6109,7 +6119,7 @@ mod tests {
         for (changed, expected) in changes {
             let ctx = egui::Context::default();
             let mut workflows = NativeWorkflows::new(ctx.clone());
-            workflows.app = crate::tests::app_with_cheat_game(path, "PSX");
+            workflows.app = cheat_app_without_scan(path, "PSX");
             workflows
                 .app
                 .cheat_emulator_selections
@@ -6222,7 +6232,7 @@ mod tests {
         let path = "/roms/ff7.chd";
         let ctx = egui::Context::default();
         let mut workflows = NativeWorkflows::new(ctx.clone());
-        workflows.app = crate::tests::app_with_cheat_game(path, "PSX");
+        workflows.app = cheat_app_without_scan(path, "PSX");
         workflows.app.cheat_emulator_selections.insert(
             PathBuf::from(path),
             archivefs_core::patch_manager::CheatRouteTarget::retroarch(Some("pcsx_rearmed")),
@@ -6271,7 +6281,7 @@ mod tests {
         let path = "/roms/psp.iso";
         let ctx = egui::Context::default();
         let mut workflows = NativeWorkflows::new(ctx.clone());
-        workflows.app = crate::tests::app_with_cheat_game(path, "PSP");
+        workflows.app = cheat_app_without_scan(path, "PSP");
         let fake = FakeDiscovery::default();
         fake.install(&mut workflows.app, std::time::Duration::from_secs(3600));
         let game = blue_cheat_game(path, "PSP");
@@ -6379,7 +6389,7 @@ mod tests {
         let path = "/roms/sf2.zip";
         let ctx = egui::Context::default();
         let mut workflows = NativeWorkflows::new(ctx.clone());
-        workflows.app = crate::tests::app_with_cheat_game(path, "Arcade");
+        workflows.app = cheat_app_without_scan(path, "Arcade");
         workflows
             .app
             .cheat_emulator_selections
