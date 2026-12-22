@@ -21,7 +21,14 @@ pub const TIMEOUT: Duration = Duration::from_secs(45);
 /// How long to wait to reach the model at all. A model that is switched off
 /// refuses at once; this only bounds a computer that does not answer.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Shown when nothing is listening at the saved address.
+/// Shown when nothing is listening at the saved address (the connection is
+/// refused at once): the person, or a streaming set-up, switched it off.
+pub const SWITCHED_OFF: &str =
+    "Your local AI is switched off. Mr Wizzy's ordinary help still works without it.";
+/// Shown when the saved address gives no answer at all in time.
+pub const NO_REPLY: &str =
+    "Your local AI did not answer in time. Mr Wizzy's ordinary help still works without it.";
+/// Shown for any other way the request could not even start.
 pub const NOT_RUNNING: &str =
     "The AI helper is not running right now. Mr Wizzy's built-in answers still work.";
 /// Shown when the model is reached but does not answer in time.
@@ -170,11 +177,79 @@ impl Ask for OpenAiChat {
 fn failure_message(error: &ureq::Error) -> String {
     match error {
         ureq::Error::Timeout(which)
-            if !matches!(which, ureq::Timeout::Connect | ureq::Timeout::Resolve) =>
+            if matches!(which, ureq::Timeout::Connect | ureq::Timeout::Resolve) =>
         {
-            BUSY.into()
+            NO_REPLY.into()
+        }
+        ureq::Error::Timeout(_) => BUSY.into(),
+        ureq::Error::ConnectionFailed(_) => SWITCHED_OFF.into(),
+        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+            SWITCHED_OFF.into()
         }
         _ => NOT_RUNNING.into(),
+    }
+}
+
+/// What the person is told when the AI answered with an error status. A 400 or
+/// 404 usually means the saved model name is not one the server has.
+fn status_message(status: u16) -> String {
+    if matches!(status, 400 | 404) {
+        format!(
+            "The AI service answered with an error ({status}). The model name saved in AI settings may not exist there."
+        )
+    } else {
+        format!("The AI service answered with an error ({status}).")
+    }
+}
+
+/// Whether the saved address answers at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Up,
+    /// Nothing is listening: the connection is refused.
+    Off,
+    /// The address did not answer in time.
+    NoAnswer,
+}
+
+/// The saved address without any login, path or query: safe to show under
+/// Details. Never includes a key.
+#[must_use]
+pub fn display_address(base_url: &str) -> String {
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return String::new();
+    };
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+        _ => String::new(),
+    }
+}
+
+/// A quiet look at whether anything listens at a local address: one connection
+/// attempt, no request, bounded by `wait`. Call it off the window thread. An
+/// address that is not local is never contacted and reads as `Off`.
+#[must_use]
+pub fn probe(base_url: &str, wait: Duration) -> Reach {
+    use std::net::ToSocketAddrs;
+    if !is_local_address(base_url) {
+        return Reach::Off;
+    }
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return Reach::Off;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Reach::Off;
+    };
+    let Ok(mut addresses) = (host.trim_matches(['[', ']']), port).to_socket_addrs() else {
+        return Reach::Off;
+    };
+    let Some(address) = addresses.next() else {
+        return Reach::Off;
+    };
+    match std::net::TcpStream::connect_timeout(&address, wait) {
+        Ok(_) => Reach::Up,
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Reach::NoAnswer,
+        Err(_) => Reach::Off,
     }
 }
 
@@ -220,10 +295,7 @@ impl OpenAiChat {
             .send(body.to_string())
             .map_err(|error| failure_message(&error))?;
         if !(200..300).contains(&response.status().as_u16()) {
-            return Err(format!(
-                "The AI service answered with an error ({}).",
-                response.status().as_u16()
-            ));
+            return Err(status_message(response.status().as_u16()));
         }
         let mut bytes = Vec::new();
         response
@@ -304,8 +376,58 @@ mod tests {
         };
         let started = std::time::Instant::now();
         let result = provider(port).chat("s", "p", Duration::from_secs(2), Duration::from_secs(5));
-        assert_eq!(result, Err(NOT_RUNNING.to_string()));
+        assert_eq!(result, Err(SWITCHED_OFF.to_string()));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn an_error_answer_names_the_status_and_hints_at_the_model() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let result = provider(port).chat("s", "p", Duration::from_secs(2), Duration::from_secs(5));
+        let message = result.unwrap_err();
+        assert!(message.contains("(404)"), "{message}");
+        assert!(message.contains("model"), "{message}");
+        server.join().unwrap();
+        assert!(!status_message(500).contains("model"));
+    }
+
+    #[test]
+    fn the_quiet_look_follows_the_ai_off_and_back_on() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/v1");
+        assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Up);
+        drop(listener);
+        assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Off);
+        let _back = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Up);
+    }
+
+    #[test]
+    fn the_quiet_look_never_contacts_a_public_address() {
+        assert_eq!(
+            probe("https://api.example.com/v1", Duration::from_millis(200)),
+            Reach::Off
+        );
+    }
+
+    #[test]
+    fn the_address_shown_under_details_has_no_login_or_path() {
+        assert_eq!(
+            display_address("http://me:x@192.168.1.5:8080/v1?k=1"),
+            "http://192.168.1.5:8080"
+        );
+        assert_eq!(display_address("not a url"), "");
     }
 
     #[test]
