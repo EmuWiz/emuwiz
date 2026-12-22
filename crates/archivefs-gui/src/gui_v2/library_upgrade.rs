@@ -289,7 +289,10 @@ mod tests {
     fn a_load_waits_for_the_upgrade_and_happens_once_after_it() {
         let context = egui::Context::default();
         let mut app = fixture(&context);
-        app.backend = super::super::backend::Backend::disconnected();
+        // Connected, so the load is really held back rather than unable to start.
+        let (requests, _seen) = std::sync::mpsc::channel();
+        let (_answers, events) = std::sync::mpsc::channel();
+        app.backend = super::super::backend::Backend::with_channels(requests, events);
         app.load_job = None;
         let (done, running) = std::sync::mpsc::channel();
         app.library_upgrade.running = Some(running);

@@ -426,7 +426,11 @@ fn the_database_part_of_the_setup_check_follows_on_the_queue() {
 fn a_catalogue_verdict_saved_after_the_load_reads_the_library_again() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    app.backend = super::backend::Backend::disconnected();
+    // Connected, so a load can really start (a disconnected backend never
+    // starts one, and the test would pass without checking anything).
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (_answers, events) = std::sync::mpsc::channel();
+    app.backend = super::backend::Backend::with_channels(requests, events);
     app.load_job = None;
     app.catalogue_verdicts_seen = 0;
     crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(0));
@@ -561,7 +565,11 @@ fn only_the_lists_own_failure_ends_its_wait() {
 fn verdicts_the_load_already_had_do_not_read_the_library_again() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    app.backend = super::backend::Backend::disconnected();
+    // Connected, so a load can really start (a disconnected backend never
+    // starts one, and the test would pass without checking anything).
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (_answers, events) = std::sync::mpsc::channel();
+    app.backend = super::backend::Backend::with_channels(requests, events);
     app.catalogue_verdicts_seen = 0;
     crate::dat_catalogue_picker::set_startup_verdicts_generation_for_test(Some(1));
     let mut library = (*app.library).clone();
@@ -580,7 +588,11 @@ fn verdicts_the_load_already_had_do_not_read_the_library_again() {
 fn a_later_verdict_waits_until_the_open_review_is_closed() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    app.backend = super::backend::Backend::disconnected();
+    // Connected, so a load can really start (a disconnected backend never
+    // starts one, and the test would pass without checking anything).
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (_answers, events) = std::sync::mpsc::channel();
+    app.backend = super::backend::Backend::with_channels(requests, events);
     app.load_job = None;
     app.catalogue_verdicts_seen = 0;
     app.duplicate_report = Some(Default::default());
