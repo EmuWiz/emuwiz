@@ -886,3 +886,105 @@ fn the_read_slot_is_released_when_its_thread_ends() {
     assert!(link_game_sha1_in_background(records, &run, &BUSY));
     wait_until_free(&BUSY);
 }
+
+/// Follow-up to B: a drive without file locks (some network drives) still
+/// records a run, with the thread lock only; any other lock error stays an
+/// error.
+#[test]
+fn a_drive_without_file_locks_still_records_and_other_lock_errors_fail() {
+    use std::io::{Error, ErrorKind};
+    assert!(lock_or_carry_on(Ok(())).unwrap());
+    for unsupported in [
+        Error::from(ErrorKind::Unsupported),
+        Error::from_raw_os_error(libc::ENOLCK),
+        Error::from_raw_os_error(libc::EOPNOTSUPP),
+        Error::from_raw_os_error(libc::ENOSYS),
+    ] {
+        assert!(!lock_or_carry_on(Err(unsupported)).unwrap());
+    }
+    for real in [
+        Error::from(ErrorKind::PermissionDenied),
+        Error::from_raw_os_error(libc::EIO),
+    ] {
+        assert!(lock_or_carry_on(Err(real)).is_err());
+    }
+}
+
+/// Review of B (M5): a read thread that panics still frees the read slot,
+/// so the next game's SHA-1 is read and linked.
+#[test]
+fn a_panicking_read_frees_the_slot_for_the_next_game() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let origin = installed(dir.path());
+    let panicking = dir.path().join(PANIC_IN_READ);
+    fs::write(&panicking, b"panics").unwrap();
+    let key = sha256_hex_of(b"panics");
+    record_last_launch(&records, &key, &origin, now_s()).unwrap();
+    let run = zelda_run(dir.path(), &panicking, &key);
+    assert!(link_game_sha1_in_background(records.clone(), &run, &BUSY));
+    wait_until_free(&BUSY);
+    assert_eq!(last_launch(&records, &key).unwrap().game_sha1, None);
+
+    let rom = dir.path().join("Zelda.gb");
+    fs::write(&rom, b"zelda").unwrap();
+    let next_key = sha256_hex_of(b"zelda");
+    record_last_launch(&records, &next_key, &origin, now_s()).unwrap();
+    let next = zelda_run(dir.path(), &rom, &next_key);
+    assert!(link_game_sha1_in_background(records.clone(), &next, &BUSY));
+    wait_until_free(&BUSY);
+    assert_eq!(
+        last_launch(&records, &next_key).unwrap().game_sha1,
+        Some(sha1_hex_of(b"zelda"))
+    );
+}
+
+/// Review of B (M5): the recorder writes a run's records before the game is
+/// read (a read that never returns still leaves them), and starts no read
+/// when nothing could be recorded.
+#[test]
+fn the_recorder_writes_records_before_reading_and_reads_nothing_after_a_failure() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("records");
+    let folder = dir.path().join("states");
+    fs::create_dir_all(&folder).unwrap();
+
+    // Nothing recorded (the run names no core): no read is started.
+    let rom = dir.path().join("Zelda.gb");
+    fs::write(&rom, b"zelda").unwrap();
+    let key = sha256_hex_of(b"zelda");
+    let mut broken = zelda_run(dir.path(), &rom, &key);
+    broken.arguments.clear();
+    assert!(record_then_link(&records, &broken, &folder, now_s(), &BUSY).is_err());
+    assert!(!BUSY.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(last_launch(&records, &key).is_none());
+
+    // The game's read never returns: the records are there all the same.
+    let hung = dir.path().join("Hung.gb");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&hung)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hung_key = h('f');
+    let run = zelda_run(dir.path(), &hung, &hung_key);
+    fs::write(folder.join("Hung.state1"), b"state").unwrap();
+    assert_eq!(
+        record_then_link(&records, &run, &folder, now_s(), &BUSY).unwrap(),
+        (1, true)
+    );
+    assert!(last_launch(&records, &hung_key).is_some());
+    assert!(
+        record_for_sha(
+            &records,
+            &state_sha256(&folder.join("Hung.state1")).unwrap()
+        )
+        .is_some()
+    );
+    drop(fs::OpenOptions::new().write(true).open(&hung).unwrap());
+    wait_until_free(&BUSY);
+}
