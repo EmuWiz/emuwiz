@@ -231,9 +231,83 @@ pub fn assess_from_environment_with_confirmed(confirmed_ppsspp: &[PathBuf]) -> L
                 .ppsspp
                 .explicit_executables
                 .extend(confirmed_ppsspp.iter().cloned());
-            assess(&roots)
+            let mut assessment = assess(&roots);
+            add_chosen_programs(
+                &mut assessment.appimages,
+                crate::emulator_install_choice::chosen_program,
+            );
+            assessment
         })
         .unwrap_or_default()
+}
+
+/// The emulators a program can be chosen for in Emulator Setup, by the id
+/// Emulator Setup lists them under.
+const CHOSEN_PROGRAM_EMULATORS: &[&str] = &[
+    "Amiberry",
+    "Atari800",
+    "Azahar",
+    "Caprice32",
+    "Cemu",
+    "DeSmuME",
+    "Dolphin",
+    "DuckStation",
+    "FS-UAE",
+    "Flycast",
+    "Hatari",
+    "MAME",
+    "melonDS",
+    "Mesen",
+    "mGBA",
+    "openMSX",
+    "PCSX2",
+    "PPSSPP",
+    "RMG",
+    "RPCS3",
+    "SameBoy",
+    "shadPS4",
+    "Snes9x",
+    "Stella",
+    "VICE",
+    "Vita3K",
+    "xemu",
+    "Xenia",
+];
+
+/// A program chosen in Emulator Setup that no known place holds (Browse to
+/// an unusual folder) is still one of that emulator's copies: Play starts
+/// it, so Emulator Setup lists it as the chosen copy instead of calling the
+/// choice "no longer found". Only an existing file is added; a chosen
+/// program that has really gone stays gone.
+pub fn add_chosen_programs(
+    appimages: &mut Vec<KnownAppImage>,
+    chosen: impl Fn(&str) -> Option<PathBuf>,
+) {
+    for &emulator_id in CHOSEN_PROGRAM_EMULATORS {
+        let Some(path) = chosen(emulator_id) else {
+            continue;
+        };
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            continue;
+        }
+        if appimages
+            .iter()
+            .any(|known| known.emulator_id.eq_ignore_ascii_case(emulator_id) && known.path == path)
+        {
+            continue;
+        }
+        let portable_marker = path.parent().and_then(|folder| {
+            ["portable.ini", "portable.txt"]
+                .into_iter()
+                .map(|name| folder.join(name))
+                .find(|marker| marker.is_file())
+        });
+        appimages.push(KnownAppImage {
+            emulator_id,
+            path,
+            portable_marker,
+        });
+    }
 }
 
 /// Every AppImage, portable folder program and loose program the launch
@@ -589,6 +663,52 @@ mod tests {
                 kind: InstallationKind::AppImage
             }
         );
+    }
+
+    /// A program chosen in an unusual folder is listed as that emulator's
+    /// copy (so Emulator Setup shows it chosen, not "no longer found"); a
+    /// chosen program that has gone is not; one already known is listed once.
+    #[test]
+    fn a_chosen_program_in_an_unusual_folder_is_one_of_the_copies() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let unusual = folder.path().join("my emulators");
+        std::fs::create_dir_all(&unusual).unwrap();
+        let flycast = unusual.join("flycast-x86_64.AppImage");
+        std::fs::write(&flycast, b"x").unwrap();
+        let pcsx2 = unusual.join("pcsx2-v2.AppImage");
+        std::fs::write(&pcsx2, b"x").unwrap();
+        std::fs::write(unusual.join("portable.ini"), b"").unwrap();
+        let gone = unusual.join("RMG");
+        let known = folder.path().join("Stella");
+        std::fs::write(&known, b"x").unwrap();
+        let mut appimages = vec![KnownAppImage {
+            emulator_id: "Stella",
+            path: known.clone(),
+            portable_marker: None,
+        }];
+        add_chosen_programs(&mut appimages, |emulator| match emulator {
+            "Flycast" => Some(flycast.clone()),
+            "PCSX2" => Some(pcsx2.clone()),
+            "RMG" => Some(gone.clone()),
+            "Stella" => Some(known.clone()),
+            _ => None,
+        });
+        let listed = |id: &str| {
+            appimages
+                .iter()
+                .filter(|app| app.emulator_id == id)
+                .map(|app| app.path.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed("Flycast"), vec![flycast.clone()]);
+        assert_eq!(listed("PCSX2"), vec![pcsx2.clone()]);
+        assert!(listed("RMG").is_empty(), "{appimages:?}");
+        assert_eq!(listed("Stella"), vec![known]);
+        let marker = appimages
+            .iter()
+            .find(|app| app.emulator_id == "PCSX2")
+            .and_then(|app| app.portable_marker.clone());
+        assert_eq!(marker, Some(unusual.join("portable.ini")));
     }
 
     mod real_machine;
