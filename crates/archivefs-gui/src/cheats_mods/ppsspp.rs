@@ -167,20 +167,60 @@ impl State {
         })
     }
 }
-/// Which PPSSPP Play uses, asked on the install worker.
+/// Which PPSSPP Play uses, asked on the install worker. Only the answer's
+/// copy matters, so the profile is dropped.
+pub(crate) type PpssppCheatPlayCopy =
+    Arc<dyn Fn() -> crate::emulator_setup::play_copy::PlayCopy<()> + Send + Sync>;
+
+/// What the PPSSPP cheat worker asks right before writing: Play's own
+/// lookup.
 #[cfg(not(test))]
-fn ppsspp_play_copy_for_cheats()
--> Option<crate::emulator_setup::play_copy::PlayCopy<pm::PpssppProfile>> {
-    Some(crate::emulator_setup::play_copy::ppsspp_play_copy_now(
-        &crate::emulator_setup_overrides::EmulatorPathOverrides::load(),
-    ))
+pub(crate) fn ppsspp_cheat_play_copy_finder() -> Option<PpssppCheatPlayCopy> {
+    Some(Arc::new(|| {
+        crate::emulator_setup::play_copy::ppsspp_play_copy_now(
+            &crate::emulator_setup_overrides::EmulatorPathOverrides::load(),
+        )
+        .without_profile()
+    }))
 }
 
-/// Tests have no config isolation, so Play's own lookup is never asked.
+/// Tests have no config isolation, so Play's own lookup is never asked:
+/// unless a test sets [`set_ppsspp_cheat_play_copy_for_test`], the
+/// explicitly chosen profile is taken as Play's.
 #[cfg(test)]
-fn ppsspp_play_copy_for_cheats()
--> Option<crate::emulator_setup::play_copy::PlayCopy<pm::PpssppProfile>> {
-    None
+pub(crate) fn ppsspp_cheat_play_copy_finder() -> Option<PpssppCheatPlayCopy> {
+    PPSSPP_CHEAT_PLAY_COPY.with(|hook| hook.borrow().clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    static PPSSPP_CHEAT_PLAY_COPY: std::cell::RefCell<Option<PpssppCheatPlayCopy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes this thread's PPSSPP cheat installs ask `find` which PPSSPP Play
+/// uses.
+#[cfg(test)]
+pub(crate) fn set_ppsspp_cheat_play_copy_for_test(find: Option<PpssppCheatPlayCopy>) {
+    PPSSPP_CHEAT_PLAY_COPY.with(|hook| *hook.borrow_mut() = find);
+}
+
+/// Right before writing: the cheats go only into the PPSSPP Play uses.
+/// The installer binds only the default XDG profile
+/// (`<XDG_CONFIG_HOME>/ppsspp`, refusing Flatpak and custom layouts), so
+/// that is the folder written; `Ok` only when it is Play's copy.
+fn writes_into_ppsspp_play_copy(
+    env: &install::Environment,
+    find: Option<&PpssppCheatPlayCopy>,
+) -> Checked<()> {
+    match find {
+        Some(find) => crate::emulator_setup::play_copy::writes_into_play_copy(
+            "PPSSPP",
+            &env.roots.xdg_config_home.join("ppsspp"),
+            &find(),
+        ),
+        None => Ok(()),
+    }
 }
 
 fn history_roots() -> Checked<(PathBuf, PathBuf)> {
@@ -391,16 +431,10 @@ pub(crate) fn show(
         {
             state.confirmed = false;
             let env = environment.clone().unwrap();
+            // Asked here (tests set it per thread), called on the worker.
+            let find = ppsspp_cheat_play_copy_finder();
             state.start(ui.ctx(), true, move || {
-                // Right before writing: the cheats go only into the PPSSPP
-                // Play uses.
-                if let Some(now) = ppsspp_play_copy_for_cheats() {
-                    crate::emulator_setup::play_copy::writes_into_play_copy(
-                        "PPSSPP",
-                        &env.roots.xdg_config_home.join("ppsspp"),
-                        &now,
-                    )?;
-                }
+                writes_into_ppsspp_play_copy(&env, find.as_ref())?;
                 let (history_root, backup_root) = history_roots()?;
                 let result = install::apply(
                     &env,
