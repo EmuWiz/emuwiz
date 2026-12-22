@@ -17,9 +17,12 @@ fn shown(context: &egui::Context, app: &mut App) -> String {
     text(&frame(context, app, [1280.0, 900.0])).join("\n")
 }
 
+/// The one system whose list EmuWiz may download itself today.
+const DOWNLOADED: &str = "Sharp X68000";
+
 #[test]
 fn a_missing_catalogue_offers_the_download_where_the_provider_allows_it() {
-    let (context, mut app) = page("SNES", true);
+    let (context, mut app) = page(DOWNLOADED, true);
     let review = review_for(&app.library.games[0], &app.library.identity_context, None);
     assert!(matches!(
         review.state,
@@ -28,13 +31,13 @@ fn a_missing_catalogue_offers_the_download_where_the_provider_allows_it() {
         }
     ));
     let strings = shown(&context, &mut app);
-    assert!(strings.contains(&get_label("SNES")), "{strings}");
-    assert!(strings.contains(&import_label("SNES")), "{strings}");
+    assert!(strings.contains(&get_label(DOWNLOADED)), "{strings}");
+    assert!(strings.contains(&import_label(DOWNLOADED)), "{strings}");
 }
 
 #[test]
-fn a_redump_system_is_never_downloaded_only_imported() {
-    for platform in ["PSX", "GameCube", "Xbox"] {
+fn a_system_without_an_allowed_download_offers_the_import() {
+    for platform in ["PSX", "GameCube", "Xbox", "SNES"] {
         assert_eq!(downloadable(platform), None, "{platform}");
         let (context, mut app) = page(platform, true);
         let strings = shown(&context, &mut app);
@@ -53,7 +56,7 @@ fn a_game_never_compared_can_be_checked_from_the_same_page() {
 
 #[test]
 fn a_download_that_fails_says_why_and_leaves_the_button() {
-    let (context, mut app) = page("SNES", true);
+    let (context, mut app) = page(DOWNLOADED, true);
     app.start_get_catalogue(1, || Err("offline".into()));
     let start = std::time::Instant::now();
     while app.review.get_catalogue.fetching.is_some() {
@@ -63,6 +66,6 @@ fn a_download_that_fails_says_why_and_leaves_the_button() {
     }
     let strings = shown(&context, &mut app);
     assert!(strings.contains("offline"), "{strings}");
-    assert!(strings.contains(&get_label("SNES")), "{strings}");
+    assert!(strings.contains(&get_label(DOWNLOADED)), "{strings}");
     assert!(app.game_dat_check.target.is_none(), "nothing was checked");
 }
