@@ -869,6 +869,9 @@ struct CatalogueCheck {
     numbers: Arc<(AtomicUsize, AtomicUsize)>,
     cancel: Arc<AtomicBool>,
     attempt: u8,
+    /// Another check was asked for while this one ran; whether this one had
+    /// been cancelled by then.
+    again: Option<bool>,
 }
 
 impl CatalogueCheck {
@@ -4197,7 +4200,12 @@ impl DatSourcesPageState {
     }
 
     fn try_catalogue_check(&mut self, attempt: u8) {
-        if self.catalogue_check.is_some() || self.load_error.is_some() {
+        if let Some(check) = self.catalogue_check.as_mut() {
+            // It may have read the list before the newest came to it.
+            check.again = Some(check.cancel.load(Ordering::Relaxed));
+            return;
+        }
+        if self.load_error.is_some() {
             return;
         }
         let path = self.config_path.clone();
@@ -4212,6 +4220,7 @@ impl DatSourcesPageState {
             numbers: numbers.clone(),
             cancel: cancel.clone(),
             attempt,
+            again: None,
         });
         std::thread::spawn(move || {
             let checked = archivefs_core::dat::sources::auto_validate::check_catalogues(
@@ -4256,6 +4265,8 @@ impl DatSourcesPageState {
             return false;
         }
         let (attempt, stopped) = (check.attempt, check.cancel.load(Ordering::Relaxed));
+        // A cancel after the last request is meant for that one too.
+        let again = check.again.is_some_and(|earlier| earlier || !stopped);
         self.catalogue_check = None;
         let (checked, reconciled) = answer.unwrap_or_default();
         if checked.not_saved && !stopped && attempt < 3 {
@@ -4270,12 +4281,15 @@ impl DatSourcesPageState {
                 self.signal_identification_since(signalled);
             }
         }
+        if again {
+            self.try_catalogue_check(1);
+        }
         true
     }
 
     /// Where the choices for automatic catalogues are kept. Page tests never
     /// read the person's: theirs count only when a test wrote them.
-    fn automatic_catalogues_path(&self) -> Option<PathBuf> {
+    pub(super) fn automatic_catalogues_path(&self) -> Option<PathBuf> {
         if cfg!(test) {
             let path = self.config_path.with_file_name("auto_catalogues.json");
             return path.exists().then_some(path);
@@ -4713,7 +4727,19 @@ impl DatSourcesPageState {
             return false;
         }
         self.seen_check_generation = now;
+        let read = |list: &DatSourceRegistry| {
+            let entries = list.entries().iter();
+            entries
+                .filter(|entry| entry.health.current_header().is_some())
+                .count()
+        };
+        let (before, signalled) = (read(&self.saved), self.identity_enrichment_generation);
         self.reload_setup();
+        // What a catalogue says about itself makes its system certain: the
+        // reconcile that follows this sets it.
+        if read(&self.saved) != before {
+            self.signal_identification_since(signalled);
+        }
         true
     }
 

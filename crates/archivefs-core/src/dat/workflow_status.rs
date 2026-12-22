@@ -917,11 +917,14 @@ pub struct PackUsed {
 
 impl PackUsed {
     pub fn sentence(&self) -> String {
-        let mut said = counted(
-            self.added,
-            "catalogue of the pack is now in use.",
-            "catalogues of the pack are now in use.",
-        );
+        let mut said = match self.added {
+            0 => "No catalogue of the pack was added.".to_string(),
+            n => counted(
+                n,
+                "catalogue of the pack was added and is being read now.",
+                "catalogues of the pack were added and are being read now.",
+            ),
+        };
         let mut add = |n: usize, one: &str, many: &str| {
             if n > 0 {
                 said.push(' ');
@@ -1236,7 +1239,7 @@ mod tests {
         };
         assert_eq!(
             used.sentence(),
-            "2,789 catalogues of the pack are now in use. 54 took the place of the same or older \
+            "2,789 catalogues of the pack were added and are being read now. 54 took the place of the same or older \
              ones in your list. 15 were in your list already. 80 were not added: EmuWiz does not \
              recognise them as TOSEC catalogues yet."
         );

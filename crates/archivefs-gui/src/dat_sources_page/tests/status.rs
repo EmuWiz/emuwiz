@@ -456,7 +456,7 @@ fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back(
 
     let said = page.status_said().unwrap();
     for part in [
-        "58 catalogues of the pack are now in use.",
+        "58 catalogues of the pack were added and are being read now.",
         "55 took the place of the same or older ones",
         "1 was not added: EmuWiz does not recognise it",
     ] {
@@ -627,6 +627,72 @@ fn a_pack_taken_into_use_verifies_a_game_without_a_restart() {
     .unwrap();
     let first = report.first_match.expect("a game was checked");
     assert_eq!(first.verified, 1, "verified without a restart: {first:?}");
+}
+
+/// EmuWiz was closed while it read a new pack: the next start reads the rest,
+/// and that also gives them their systems.
+#[test]
+fn what_the_next_start_reads_gets_its_system_too() {
+    let fixture = Fixture::new();
+    let mut registry = DatSourceRegistry::default();
+    let file = fixture.write("a.dat", super::TOSEC_AMIGA_FLOPPY);
+    let entry = DatSourceEntry::new("a".into(), "a".into(), file, DatSourceKind::File);
+    registry.add(entry).unwrap();
+    assert!(fixture.page().save_registry(registry, &[]));
+    fixture.write("config/auto_catalogues.json", "{\"enabled\": true}");
+
+    // The page is there before the check at the start is done.
+    let mut page = fixture.page();
+    let told = page.identity_enrichment_generation();
+    let checked = crate::dat_catalogue_picker::check_unchecked_catalogues_in(
+        &fixture.config_path,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
+    );
+    assert_eq!(checked.unwrap().now_ready, 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.saved.entries()[0].platform.is_none() {
+        assert!(std::time::Instant::now() < deadline, "no system was set");
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(page.saved.entries()[0].platform.as_deref(), Some("Amiga"));
+    assert!(page.identity_enrichment_generation() > told);
+}
+
+/// A download's check is still open when a pack is taken into use: the pack's
+/// catalogues are read after it, not forgotten.
+#[test]
+fn a_check_asked_for_during_another_one_follows_it() {
+    let fixture = Fixture::new();
+    let mut registry = DatSourceRegistry::default();
+    let add = |registry: &mut DatSourceRegistry, id: &str| {
+        let file = fixture.write(&format!("{id}.dat"), super::TOSEC_AMIGA_FLOPPY);
+        let entry = DatSourceEntry::new(id.into(), id.into(), file, DatSourceKind::File);
+        registry.add(entry).unwrap();
+    };
+    add(&mut registry, "download");
+    let mut page = fixture.page();
+    assert!(page.save_registry(registry, &[]));
+    page.start_catalogue_check();
+    // It saves what it read before the pack comes to the list.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let listed = || fixture.page().saved.clone();
+    while listed().entries()[0].health.current_header().is_none() {
+        assert!(std::time::Instant::now() < deadline, "nothing was saved");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    page.reload_setup();
+    let mut registry = page.saved.clone();
+    add(&mut registry, "pack");
+    assert!(page.save_registry(registry, &[]));
+    page.start_catalogue_check();
+    wait_catalogue_check(&mut page);
+    let pack = page.saved.get("pack").unwrap();
+    assert!(
+        pack.health.current_header().is_some(),
+        "read after the other"
+    );
 }
 
 /// Stopping the check loses nothing: it says what is still to be read, and

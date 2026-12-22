@@ -88,17 +88,18 @@ impl DatSourcesPageState {
                 }
             };
         }
-        if cfg!(test)
-            || self.identity_enrichment_generation == self.pack_reconcile_seen
+        if self.identity_enrichment_generation == self.pack_reconcile_seen
             // It sets the systems itself, once it knows them.
             || self.catalogue_check.is_some()
+            // The look at the start sets them too; not both at once.
+            || self.pack_detect.is_some()
             || self.is_busy()
             || self.is_dirty()
         {
             return false;
         }
         self.pack_reconcile_seen = self.identity_enrichment_generation;
-        let Ok(state_path) = auto_catalogues::default_state_path() else {
+        let Some(state_path) = self.automatic_catalogues_path() else {
             return false;
         };
         let database_path = self.database_path.clone();
