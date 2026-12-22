@@ -85,25 +85,27 @@ pub(crate) fn show_rpcs3_ordinary_mod_panel(
     widgets::card(ui, |ui| {
         ui.label("Choose a mod folder or ZIP. EmuWiz reads the package without changing it.");
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Inspect RPCS3 mod folder",
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            .clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
             {
                 inspect_selected(state, path);
             }
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Inspect RPCS3 mod ZIP",
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_file()
+            .clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked)
             {
                 inspect_selected(state, path);
             }

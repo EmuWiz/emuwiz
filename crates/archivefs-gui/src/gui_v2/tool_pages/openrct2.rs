@@ -241,8 +241,8 @@ pub(in crate::gui_v2) fn show(
     );
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Choose RollerCoaster Tycoon 2 folder…").clicked()
-            && let Some(path) = rfd::FileDialog::new().pick_folder()
+        let pick_clicked = ui.button("Choose RollerCoaster Tycoon 2 folder…").clicked();
+        if let Some(path) = crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
         {
             state.choose(path);
         }

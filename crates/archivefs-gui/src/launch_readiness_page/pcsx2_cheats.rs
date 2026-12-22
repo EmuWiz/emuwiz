@@ -303,8 +303,8 @@ impl State {
                     ui.label("Choose a PNACH for this exact game and installation. A preview changes nothing. Existing production cheats and settings are never installed over.");
                     ui.label("The explicit launch below uses only this file's validated patch lines. Ordinary Play remains a normal PCSX2 launch.");
                     ui.small(format!("Installation profile: {}", request.profile_id));
-                    if ui.add_enabled(!self.is_active(), egui::Button::new("Choose PNACH file for this installation")).clicked()
-                        && let Some(path) = rfd::FileDialog::new().add_filter("PCSX2 PNACH", &["pnach"]).pick_file() {
+                    let pick_clicked = ui.add_enabled(!self.is_active(), egui::Button::new("Choose PNACH file for this installation")).clicked();
+if let Some(path) = crate::ui::picker::Dialog::new().of(format!("{request:?}")).add_filter("PCSX2 PNACH", &["pnach"]).pick_file_if(ui.ctx(), pick_clicked) {
                         self.choose(request.clone(), path);
                     }
                     if let Some((_, path)) = self.choice.as_ref().filter(|(selected, _)| selected == request) {

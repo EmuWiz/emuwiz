@@ -86,25 +86,27 @@ pub fn show_cemu_graphic_pack_panel(
     widgets::card(ui, |ui| {
         ui.label("Choose a Cemu graphic-pack folder or ZIP. EmuWiz reads it without changing the package.");
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Inspect graphic-pack folder",
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            .clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
             {
                 inspect_selected(state, path);
             }
-            if widgets::action_button(
+            let pick_clicked = widgets::action_button(
                 ui,
                 "Inspect graphic-pack ZIP",
                 widgets::ActionStyle::Secondary,
                 true,
             )
-            .clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_file()
+            .clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked)
             {
                 inspect_selected(state, path);
             }
