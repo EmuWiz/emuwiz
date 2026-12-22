@@ -6997,7 +6997,8 @@ fn deferred_tosec_groups_cannot_be_enabled_even_through_a_direct_page_action() {
             classification_confident: true,
             content_sha256: None,
         }],
-    }];
+    }]
+    .into();
 
     page.apply(DatSourcesPageAction::SetTosecSelection {
         pack_id: "deferred-pack".to_string(),
@@ -7039,7 +7040,8 @@ fn tosec_group_rendering_never_draws_more_than_two_hundred_rows() {
         away_dats: Default::default(),
         news: Vec::new(),
         dats,
-    }];
+    }]
+    .into();
 
     let output = render(&page.view(), &mut DatSourcesPageUi::default());
     assert!(rendered_text_contains(

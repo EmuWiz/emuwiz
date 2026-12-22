@@ -641,10 +641,12 @@ pub(crate) fn discover_duckstation_executables(
 fn discover_executables(roots: &DuckStationProfileDiscoveryRoots) -> Vec<DuckStationExecutable> {
     // The installation chosen in Emulator Setup wins over every other one
     // found, so the launch never has two candidates to choose between.
-    crate::emulator_install_choice::prefer_chosen(
+    crate::emulator_install_choice::prefer_chosen_installation(
         "DuckStation",
         discover_executables_all(roots),
-        |executable| &executable.path,
+        |executable| {
+            crate::emulator_install_choice::found_by_launch(&executable.path, &executable.launch)
+        },
     )
 }
 
@@ -2366,6 +2368,81 @@ mod tests {
         }
     }
 
+    /// The owner's machine: DuckStation saved as the Flatpak in Emulator
+    /// Setup, with a native copy also installed. Only the Flatpak profile
+    /// may bind; a saved program that is gone lets neither copy start.
+    #[test]
+    fn a_saved_flatpak_choice_binds_only_the_flatpak_profile() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        let temp = TempDir::new().unwrap();
+        let mut roots = roots(&temp);
+        // Native copy and its settings folder.
+        make_native_executable(&roots.home.join(".local/bin/duckstation-qt"));
+        write_global(&expected_duckstation_native_root(&roots), "[Main]\n");
+        // User Flatpak: deployed app, `flatpak` program on PATH, settings.
+        let bin = temp.path().join("bin");
+        make_native_executable(&bin.join("flatpak"));
+        roots.path_override = Some(vec![bin]);
+        let metadata = roots
+            .xdg_data_home
+            .join("flatpak/app")
+            .join(FLATPAK_APP_ID)
+            .join("current/active/metadata");
+        fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        fs::write(&metadata, b"[Application]\n").unwrap();
+        write_global(
+            &roots
+                .home
+                .join(".var/app")
+                .join(FLATPAK_APP_ID)
+                .join("config/duckstation"),
+            "[Main]\n",
+        );
+        let bindings = |roots: &DuckStationProfileDiscoveryRoots| {
+            let profiles = discover_duckstation_profiles(roots).profiles;
+            let bind = |kind: DuckStationInstallationType| {
+                let profile = profiles
+                    .iter()
+                    .find(|profile| profile.installation_type == kind && profile.eligible)
+                    .expect("profile discovered");
+                resolve_duckstation_native_launch_binding(profile, roots)
+            };
+            (
+                bind(DuckStationInstallationType::FlatpakUser),
+                bind(DuckStationInstallationType::Native),
+            )
+        };
+
+        set_in_memory_for_test(
+            "DuckStation",
+            Some(Choice::Flatpak {
+                app_id: FLATPAK_APP_ID.into(),
+            }),
+        );
+        let (flatpak_chosen, native_when_flatpak_chosen) = bindings(&roots);
+        set_in_memory_for_test(
+            "DuckStation",
+            Some(Choice::Path {
+                path: temp.path().join("gone/duckstation-qt"),
+            }),
+        );
+        let (flatpak_when_gone, native_when_gone) = bindings(&roots);
+        set_in_memory_for_test("DuckStation", None);
+
+        let binding = flatpak_chosen.expect("the saved Flatpak binds");
+        assert_eq!(
+            binding.user_directory_mode,
+            DuckStationUserDirectoryMode::FlatpakSandbox
+        );
+        assert!(
+            native_when_flatpak_chosen.is_err(),
+            "the native copy must not bind: {native_when_flatpak_chosen:?}"
+        );
+        assert!(flatpak_when_gone.is_err(), "{flatpak_when_gone:?}");
+        assert!(native_when_gone.is_err(), "{native_when_gone:?}");
+    }
+
     // --- 1: valid native binding --------------------------------------------------------------
 
     #[test]
@@ -3026,6 +3103,7 @@ mod chosen_installation_tests {
         let fallback = paths(&roots);
         choose(None);
         assert_eq!(chosen, vec![programs[1].clone()]);
-        assert_eq!(fallback, before);
+        // A chosen copy that has gone never lets another copy start.
+        assert!(fallback.is_empty(), "{fallback:?}");
     }
 }

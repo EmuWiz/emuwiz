@@ -587,28 +587,8 @@ fn install_one_entry(
     let observed_source_hash = install_hash;
 
     // --- 2. Reconstruct and revalidate the destination fresh, via destination_safety. ---
-    let Some(platform_hint) = record.source_platform.as_deref() else {
-        // Unreachable for a genuinely eligible entry (the staging preview
-        // never reaches install_new/already_installed/replace_different
-        // without a resolvable platform), but this module never assumes
-        // that invariant holds without checking.
-        return reject(
-            result,
-            CheatInstallOutcome::FailedUnsafePath,
-            "source_platform_unresolved",
-            "no platform hint available to reconstruct the destination",
-        );
-    };
-    let Some(canonical_platform) = canonical_platform_for_alias(platform_hint) else {
-        return reject(
-            result,
-            CheatInstallOutcome::FailedUnsafePath,
-            "source_platform_unresolved",
-            "platform hint does not resolve to a known canonical platform",
-        );
-    };
     let canonical_platform: &str = match options.destination_folder.as_deref() {
-        None => canonical_platform,
+        // The caller named the folder itself, so no platform decides it.
         Some(folder) if is_plain_folder_name(folder) => folder,
         Some(_) => {
             return reject(
@@ -617,6 +597,29 @@ fn install_one_entry(
                 "destination_folder_unsafe",
                 "the destination folder is not one plain folder name",
             );
+        }
+        None => {
+            let Some(platform_hint) = record.source_platform.as_deref() else {
+                // Unreachable for a genuinely eligible entry (the staging preview
+                // never reaches install_new/already_installed/replace_different
+                // without a resolvable platform), but this module never assumes
+                // that invariant holds without checking.
+                return reject(
+                    result,
+                    CheatInstallOutcome::FailedUnsafePath,
+                    "source_platform_unresolved",
+                    "no platform hint available to reconstruct the destination",
+                );
+            };
+            let Some(canonical_platform) = canonical_platform_for_alias(platform_hint) else {
+                return reject(
+                    result,
+                    CheatInstallOutcome::FailedUnsafePath,
+                    "source_platform_unresolved",
+                    "platform hint does not resolve to a known canonical platform",
+                );
+            };
+            canonical_platform
         }
     };
     // Night Watch D7-02: the written name is derived by the same helper
