@@ -1407,12 +1407,12 @@ fn a_tied_save_on_a_network_drive_still_gets_exactly_one_notice() {
         .unwrap();
     record.unwatchable = Some(reason);
     let strings = shown(&context, &mut app);
-    assert_eq!(count(&strings, &sentence), 1, "{strings:?}");
+    assert_eq!(count(&strings, sentence), 1, "{strings:?}");
     assert!(!has(&strings, NOT_SURE_WHOSE), "{strings:?}");
     // With an untied save beside it: one notice each, the untied one marked.
     untied_battery_save(&world, &mut app, true);
     let strings = shown(&context, &mut app);
-    assert_eq!(count(&strings, &sentence), 2, "{strings:?}");
+    assert_eq!(count(&strings, sentence), 2, "{strings:?}");
     assert_eq!(count(&strings, NOT_SURE_WHOSE), 1, "{strings:?}");
 }
 
