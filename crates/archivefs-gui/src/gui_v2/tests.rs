@@ -6593,22 +6593,24 @@ fn browse_first_guidance_is_home_only_and_hubs_show_no_unrelated_tip() {
 
 #[test]
 fn problems_page_guidance_follows_the_loaded_summary() {
+    // The explanation is kept for the "?" helper, not drawn above the page.
+    let about = |context: &egui::Context| {
+        super::guidance::about_this_page(context)
+            .map(|tip| tip.message)
+            .unwrap_or_default()
+    };
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Problems);
-    let checking = text(&frame(&context, &mut app, [1280.0, 2400.0]));
-    assert!(
-        checking
-            .iter()
-            .any(|v| v.contains("EmuWiz is checking what it already knows"))
-    );
+    frame(&context, &mut app, [1280.0, 2400.0]);
+    assert!(about(&context).contains("EmuWiz is checking what it already knows"));
     app.library = Arc::new(Library::new(vec![archive(1, "Missing Game", Some("PS2"))]));
     app.problem_summary = Some(Arc::new(ProblemSummary::from_library(&app.library, None)));
-    let loaded = text(&frame(&context, &mut app, [1280.0, 2400.0]));
-    assert!(loaded.iter().any(|v| v.contains("finding(s) to look at")));
+    frame(&context, &mut app, [1280.0, 2400.0]);
+    assert!(about(&context).contains("finding(s) to look at"));
     // Deterministic for an unchanged context.
-    let again = text(&frame(&context, &mut app, [1280.0, 2400.0]));
-    assert!(again.iter().any(|v| v.contains("finding(s) to look at")));
+    frame(&context, &mut app, [1280.0, 2400.0]);
+    assert!(about(&context).contains("finding(s) to look at"));
 }
 
 pub(super) fn lifecycle_fixture(
