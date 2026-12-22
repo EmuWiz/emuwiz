@@ -672,8 +672,14 @@ fn automatic_route(plan: &LaunchPlan) -> Option<&LaunchCandidate> {
 /// own entry shows both reasons. Unsure means not held.
 pub(crate) fn explain(plan: &mut LaunchPlan, found: &[Unusable], leads: impl Fn(&str) -> bool) {
     explain_candidates(&mut plan.candidates, found);
+    // Nothing makes a chosen mGBA AppImage usable yet, so it never holds a
+    // game another route already starts by itself (the owner's RetroArch
+    // for GB and GBA); where nothing else starts it, it holds as before. A
+    // saved launch choice naming mGBA is kept by `launch_choice::apply`.
+    let another_route_starts = automatic_route(plan).is_some();
     if let Some(entry) = found.iter().find(|entry| {
         (INSTALLATION_CHOICE_ALONE_HOLDS || leads(entry.adapter_id))
+            && !(another_route_starts && entry.sentence == MGBA_APPIMAGE_NOT_STARTABLE)
             && only_the_chosen_copy_stops(plan, entry.adapter_id)
     }) {
         archivefs_core::launch::launch_choice::hold_for_new_choice(plan, &entry.sentence);
@@ -2398,7 +2404,8 @@ mod tests {
                 );
                 if name == "duckstation chd" {
                     // Beetle PSX may not read a CHD: Fix, never Play once.
-                    assert!(card.play_once.is_none(), "{name}: {card:?}");
+                    // `card` offers every unblocked route (`held_choice`
+                    // gates nothing); the real gate is checked below.
                     assert!(!card.fixes.is_empty(), "{name}: {card:?}");
                 }
                 // Repaired: a usable copy, and it is the route again, or
@@ -2450,6 +2457,25 @@ mod tests {
                         panic!("{name} {platform}: held with no Play once that builds a request")
                     });
                     assert!(is_stand_in(&route), "{name}: {route:?}");
+                }
+                if name == "duckstation chd" {
+                    // Through the real gate the held card offers no Play
+                    // once, and keeps its Fix.
+                    use crate::launch_readiness_page::{LaunchReadinessInput, launchable_once};
+                    let LaunchReadinessInput::Plan {
+                        plan: gate_plan, ..
+                    } = &input
+                    else {
+                        panic!("{name}: a plan input");
+                    };
+                    let gated = crate::gui_v2::launch_readiness_summary::held_choice_gated(
+                        gate_plan,
+                        &|candidate| launchable_once(&input, candidate),
+                    )
+                    .expect("held card");
+                    assert!(gated.play_once.is_none(), "{name}: {gated:?}");
+                    assert!(!gated.fixes.is_empty(), "{name}: {gated:?}");
+                    assert!(way_out(&input).is_none(), "{name}");
                 }
             } else {
                 // Never the automatic route, or a later check stops it too
@@ -2528,7 +2554,7 @@ mod tests {
             file,
             &desmume,
             &environment,
-            ("melonds", ChosenCopyProblem::Gone, Some("/apps/gone")),
+            ("melonDS", ChosenCopyProblem::Gone, Some("/apps/gone")),
         );
         assert!(held(&plan), "{plan:?}");
         let stand_in = plan
