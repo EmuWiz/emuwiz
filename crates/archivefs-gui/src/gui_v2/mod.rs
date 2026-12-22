@@ -1220,10 +1220,6 @@ impl App {
             && std::mem::take(&mut self.library_reload_wanted)
     }
 
-    /// Whether a rename, Undo or organisation is applying changes to the
-    /// library right now. A load reads the whole library for a minute or more
-    /// and, in the library's journal mode, would keep that operation from
-    /// saving, so none starts until it has finished.
     /// Whether a review a fresh library would throw away is open: missing
     /// games, duplicate results or a duplicate-move preview.
     fn reviewing_library_results(&self) -> bool {
@@ -1233,6 +1229,10 @@ impl App {
             || self.duplicate_review.view.is_some()
     }
 
+    /// Whether a rename, Undo or organisation is applying changes to the
+    /// library right now. A load reads the whole library for a minute or more
+    /// and, in the library's journal mode, would keep that operation from
+    /// saving, so none starts until it has finished.
     fn catalogue_being_changed(&self) -> bool {
         self.rename_rule.writing()
             || self.canonical_organisation_job.as_ref().is_some_and(|job| {
