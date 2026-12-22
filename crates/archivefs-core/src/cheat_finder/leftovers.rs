@@ -145,6 +145,9 @@ pub struct StillHere {
     pub reason: String,
     /// Kept only because some process could not be checked.
     pub uncheckable: bool,
+    /// A running session (or a process seen using it) holds it: it is not
+    /// something to remove.
+    pub active: bool,
 }
 
 /// What a sweep did: how many folders are really gone, and which are still
@@ -185,6 +188,7 @@ fn sweep_among(
                     path: found.folder.clone(),
                     reason,
                     uncheckable: false,
+                    active: false,
                 });
             }
             Err(reason) => out.still_here.push(StillHere {
@@ -192,6 +196,7 @@ fn sweep_among(
                 path: found.folder.clone(),
                 reason,
                 uncheckable: false,
+                active: false,
             }),
         }
     }
@@ -203,6 +208,7 @@ fn sweep_among(
                 path,
                 reason: kept.reason.clone(),
                 uncheckable: kept.uncheckable,
+                active: kept.status == Status::Active,
             });
         }
     }

@@ -305,6 +305,12 @@ pub trait StandaloneEmulator {
         None
     }
 
+    /// Lines the player must see with a started session (the page shows
+    /// them; the command line prints them).
+    fn start_notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// A line added to every failed start: what the player can put right.
     fn failure_note(&self) -> Option<String> {
         None

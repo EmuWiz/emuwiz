@@ -748,6 +748,9 @@ pub(super) struct FinderPage {
     /// W2: `Ok` when the finder said values can be changed, `Err(why)`
     /// when it said they cannot; `None` before the start reply.
     pub writing: Option<Result<(), String>>,
+    /// What the start has to say to the player (a leftover folder, a missing
+    /// licence): shown on the session page, not only in Advanced details.
+    pub start_notes: Vec<String>,
     pub set_value: String,
     /// The finder's last workshop reply, and whether it was a refusal or a
     /// stop (shown as a warning).
@@ -865,6 +868,7 @@ impl FinderPage {
             game_state: GameState::Unknown,
             toggling: false,
             writing: None,
+            start_notes: Vec::new(),
             set_value: String::new(),
             workshop_line: None,
             writing_stopped: false,
@@ -1702,6 +1706,14 @@ impl FinderPage {
             LaneEvent::Started { reply, .. } => {
                 self.waiting = false;
                 self.details = Some(reply.text.clone());
+                self.start_notes = reply.json["notes"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|n| n.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 self.writing = Some(match &reply.json["writing"] {
                     w if w["available"] == true => Ok(()),
                     w => Err(w["reason"]

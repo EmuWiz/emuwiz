@@ -1047,6 +1047,9 @@ fn game_controls(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Ac
 
 fn setup(ui: &mut egui::Ui, page: &FinderPage, click: &mut impl FnMut(Action)) {
     ui.strong("Set up the search.");
+    for note in &page.start_notes {
+        ui.colored_label(egui::Color32::YELLOW, note);
+    }
     game_controls(ui, page, click);
     for step in SETUP_STEPS {
         ui.label(step);

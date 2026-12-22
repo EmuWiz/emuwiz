@@ -545,6 +545,10 @@ impl StandaloneEmulator for Rpcs3Emulator {
         ))
     }
 
+    fn start_notes(&self) -> Vec<String> {
+        self.notes.clone()
+    }
+
     /// Said with every start that failed: what the player can fix.
     fn failure_note(&self) -> Option<String> {
         self.no_licence.then(|| NO_LICENCE.to_string())

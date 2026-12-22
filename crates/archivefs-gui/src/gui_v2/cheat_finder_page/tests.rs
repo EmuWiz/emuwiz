@@ -2148,3 +2148,31 @@ fn the_retroarch_game_focus_hint_is_not_shown_for_an_xbox_session() {
         "a RetroArch session shows the hint, an xemu session does not ({with_hint} vs {without_hint})"
     );
 }
+
+#[test]
+fn what_the_start_has_to_say_is_kept_for_the_session_page() {
+    let mut page = spectrum_page();
+    page.act(Action::Start);
+    page.started_as(3);
+    let mut reply = ok("started");
+    reply.json = json!({"event": "started", "notes": ["A folder from an earlier PS3 session is still here: /x."]});
+    page.on_event(LaneEvent::Started {
+        session: 3,
+        reply,
+        owned: Vec::new(),
+    });
+    assert_eq!(
+        page.start_notes,
+        ["A folder from an earlier PS3 session is still here: /x."]
+    );
+    // A start without notes shows none.
+    let mut second = spectrum_page();
+    second.act(Action::Start);
+    second.started_as(4);
+    second.on_event(LaneEvent::Started {
+        session: 4,
+        reply: ok("started"),
+        owned: Vec::new(),
+    });
+    assert!(second.start_notes.is_empty());
+}

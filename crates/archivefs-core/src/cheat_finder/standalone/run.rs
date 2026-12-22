@@ -175,6 +175,13 @@ where
             args.store_root,
         );
         started.text = format!("{}\n{}", started.text, workshop.availability_line());
+        let start_notes = session.emulator().start_notes();
+        if !start_notes.is_empty() {
+            started.text = format!("{}\n{}", started.text, start_notes.join("\n"));
+            if let Some(map) = started.json.as_object_mut() {
+                map.insert("notes".into(), json!(start_notes));
+            }
+        }
         if let Some(map) = started.json.as_object_mut() {
             map.insert("writing".into(), workshop.availability());
             map.insert(

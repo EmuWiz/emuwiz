@@ -146,10 +146,21 @@ pub fn leftover_words(still_here: &[super::super::leftovers::StillHere]) -> Opti
             } else {
                 h.reason.clone()
             };
+            // Advice only where there is something the player can do.
+            let advice = if h.active {
+                String::new()
+            } else if h.uncheckable {
+                " Run `emuwiz-cli cheat-finder leftovers`; it shows how to check and remove it."
+                    .to_string()
+            } else {
+                format!(
+                    " To remove it yourself once nothing uses it: `emuwiz-cli cheat-finder leftovers`, then `leftovers --remove {} --token <token>` (the listing shows the token).",
+                    h.name
+                )
+            };
             format!(
-                "A folder from an earlier PS3 session is still here, because {why}: {}. It holds a copy of this game's licence and save. To look at it or remove it yourself: emuwiz-cli cheat-finder leftovers (it lists the folder; then leftovers --remove {} --token <token>).",
-                h.path.display(),
-                h.name
+                "A folder from an earlier PS3 session is still here, because {why}: {}. It may hold a copy of a game's licence and saves.{advice}",
+                h.path.display()
             )
         })
         .collect();
@@ -408,8 +419,8 @@ pub fn start_for_player(
     super::super::standalone::note_start(Some("Clearing an earlier session…"));
     let cleared = clear_own_leftovers(&parent);
     super::super::standalone::note_start(None);
-    if let Some(note) = cleared {
-        emulator.add_note(note);
+    if let Some(note) = &cleared {
+        emulator.add_note(note.clone());
     }
     let has_saves = emulator.save_choices().contains(&SaveChoice::PlayersCopies);
     let waits = Waits {
@@ -434,6 +445,13 @@ pub fn start_for_player(
             blind: options.blind,
         },
     )
+    .map_err(|mut failure| {
+        // What the clean-up found is told with a failed start too.
+        if let Some(note) = &cleared {
+            failure.reason = format!("{} {note}", failure.reason);
+        }
+        failure
+    })
 }
 
 #[cfg(test)]
@@ -530,6 +548,54 @@ mod tests {
 #[cfg(test)]
 mod leftover_tests {
     use super::*;
+    use crate::cheat_finder::leftovers::StillHere;
+
+    fn here(uncheckable: bool, active: bool, reason: &str) -> StillHere {
+        StillHere {
+            name: "session-0123456789abcdef".into(),
+            path: "/p/session-0123456789abcdef".into(),
+            reason: reason.into(),
+            uncheckable,
+            active,
+        }
+    }
+
+    #[test]
+    fn the_advice_fits_what_the_player_can_really_do() {
+        // A running session: nothing to remove, no advice.
+        let running = leftover_words(&[here(
+            false,
+            true,
+            "in use: a running Cheat Finder session holds it",
+        )])
+        .unwrap();
+        assert!(
+            !running.contains("--remove") && !running.contains("emuwiz-cli"),
+            "{running}"
+        );
+        // A process that cannot be inspected: no token command, the listing explains.
+        let unchecked =
+            leftover_words(&[here(true, false, "process 1 (x) cannot be checked")]).unwrap();
+        assert!(
+            unchecked.contains(
+                "Run `emuwiz-cli cheat-finder leftovers`; it shows how to check and remove it."
+            ) && !unchecked.contains("--token"),
+            "{unchecked}"
+        );
+        // Otherwise the removal command is named, and the wording is not certain.
+        let other = leftover_words(&[here(false, false, "changed 5 s ago")]).unwrap();
+        assert!(
+            other.contains("--remove session-0123456789abcdef --token"),
+            "{other}"
+        );
+        for text in [&running, &unchecked, &other] {
+            assert!(
+                text.contains("may hold a copy of a game's licence and saves"),
+                "{text}"
+            );
+            assert!(!text.contains("holds a copy of this game's"), "{text}");
+        }
+    }
 
     #[test]
     fn nothing_to_clear_says_nothing() {
