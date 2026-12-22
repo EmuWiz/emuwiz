@@ -366,6 +366,27 @@ pub enum Pcsx2BiosFinding {
     Pcsx2PicksAnother,
 }
 
+/// A path as a person reads it: `a/b/../c` shown as `a/c`. Display only; the
+/// real path is never rewritten, because `..` after a link means something else.
+fn tidy(path: &Path) -> String {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir
+                if parts.last().is_some_and(|last| last != "/" && last != "..") =>
+            {
+                parts.pop();
+            }
+            other => parts.push(other.as_os_str().to_os_string()),
+        }
+    }
+    let mut shown = PathBuf::new();
+    for part in parts {
+        shown.push(part);
+    }
+    shown.display().to_string()
+}
+
 impl Pcsx2BiosSelection {
     pub fn finding(&self) -> Pcsx2BiosFinding {
         match &self.outcome {
@@ -384,7 +405,7 @@ impl Pcsx2BiosSelection {
     /// Plain words: which file PCSX2 is set to, where EmuWiz looked, what was
     /// found, and what the player can do. Never changes any setting.
     pub fn explain(&self) -> String {
-        let folder = self.folder.display();
+        let folder = tidy(&self.folder);
         let set_to = match &self.configured_name {
             Some(name) => {
                 format!("PCSX2 is set to use the BIOS file \"{name}\" in the folder {folder}.")
@@ -396,7 +417,7 @@ impl Pcsx2BiosSelection {
         let found = match &self.outcome {
             Pcsx2BiosVerificationOutcome::Verified(v) if self.fallback => format!(
                 "That file is not there, so PCSX2 will use the only BIOS-sized file in the folder, {}, which matches the catalogue.",
-                v.path.display()
+                tidy(&v.path)
             ),
             Pcsx2BiosVerificationOutcome::Verified(v) => {
                 format!(
@@ -406,7 +427,7 @@ impl Pcsx2BiosSelection {
             }
             Pcsx2BiosVerificationOutcome::Unknown { path } => format!(
                 "The file {} is there but is not in the catalogue, so it is not verified.",
-                path.display()
+                tidy(path)
             ),
             Pcsx2BiosVerificationOutcome::Missing if self.configured_name.is_some() => {
                 format!(
@@ -420,7 +441,10 @@ impl Pcsx2BiosSelection {
                 format!("The folder or file could not be read: {detail}.")
             }
             Pcsx2BiosVerificationOutcome::Unsafe { path, detail } => {
-                format!("{} was not used: {detail}.", path.display())
+                format!(
+                    "{} was not used: {detail}. EmuWiz only trusts a plain file, not a link.",
+                    tidy(path)
+                )
             }
             Pcsx2BiosVerificationOutcome::Ambiguous { detail } if self.fallback => format!(
                 "That file is not in the folder, so PCSX2 would choose one itself: {detail}. EmuWiz cannot say which, so it is not treated as ready. {fix_choose}"

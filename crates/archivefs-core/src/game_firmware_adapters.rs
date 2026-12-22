@@ -158,7 +158,7 @@ fn pcsx2_with_words(
         Pcsx2BiosVerificationOutcome::Verified(v) if v.record.system==FirmwareSystem::PlayStation2 =>(FirmwareReadiness::Verified,vec![known_hash(v.path.clone(),&v.record,v.size_bytes,&v.crc32,&v.md5,&v.sha1)]),
         Pcsx2BiosVerificationOutcome::Unknown{path}=>(FirmwareReadiness::PresentUnverified,vec![item(Some(path.clone()),FirmwareEvidenceStatus::Unknown,FirmwareEvidenceStrength::FilenameOrPresenceOnly,"Selected BIOS was read, but no loaded authoritative record matched. This does not prove corruption or a hash mismatch.".into())]),
         Pcsx2BiosVerificationOutcome::Missing=>(FirmwareReadiness::Missing,vec![note("No selected PS2 BIOS was found by the existing PCSX2 resolver.")]),
-        other=>(FirmwareReadiness::Unknown,vec![note(format!("PCSX2 BIOS inspection is unresolved: {other:?}"))]),
+        other=>(FirmwareReadiness::Unknown,if selection.is_some(){Vec::new()}else{vec![note(format!("PCSX2 BIOS inspection is unresolved: {other:?}"))]}),
     };
     if let Some(selection) = selection
         && !matches!(result, Pcsx2BiosVerificationOutcome::Verified(_) if !selection.fallback)
