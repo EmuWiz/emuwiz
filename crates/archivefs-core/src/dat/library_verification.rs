@@ -215,7 +215,7 @@ fn digest(path: &Path) -> Result<String, String> {
     }
     Ok(hex(&hasher.finalize()))
 }
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+pub(crate) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     a.is_file()
         && b.is_file()

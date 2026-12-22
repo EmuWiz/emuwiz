@@ -590,6 +590,7 @@ pub(crate) fn prepare_boot_with_trainer(
     }
     let cancel = AtomicBool::new(false);
     let mut slaves = Vec::new();
+    let mut files = Vec::new();
     for member in members {
         if matches!(member.kind, LhaEntryKind::Directory) {
             let relative = format!("Game/{}", member.path.trim_end_matches('/'));
@@ -600,15 +601,16 @@ pub(crate) fn prepare_boot_with_trainer(
             }
             continue;
         }
-        let bytes = archive
-            .read_member(member.path, MAX_FILE, &cancel)
-            .map_err(|e| fail(e.to_string()))?;
-        if member.path.to_ascii_lowercase().ends_with(".slave") {
-            let parsed = parse_whdload_slave(&bytes).map_err(|e| fail(e.to_string()))?;
-            slaves.push((member.path.to_owned(), parsed, digest(&bytes)));
-        }
-        write_new(&root, &format!("Game/{}", member.path), &bytes)?;
+        files.push(member.path);
     }
+    archive.read_members(&files, MAX_FILE, &cancel, &mut |path, read| {
+        let bytes = read.map_err(|e| fail(e.to_string()))?;
+        if path.to_ascii_lowercase().ends_with(".slave") {
+            let parsed = parse_whdload_slave(&bytes).map_err(|e| fail(e.to_string()))?;
+            slaves.push((path.to_owned(), parsed, digest(&bytes)));
+        }
+        write_new(&root, &format!("Game/{path}"), &bytes)
+    })?;
     let [(path, slave, slave_hash)] = slaves.as_slice() else {
         return Err(fail("exactly one valid slave is required"));
     };
