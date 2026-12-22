@@ -1460,6 +1460,7 @@ pub fn install_appimage_at(
         });
     }
     let directory = prepare_install_directory(root, spec)?;
+    adopt_interrupted_install(&directory, spec);
     let destination = directory.join(spec.installed_binary);
     if let Ok(metadata) = fs::symlink_metadata(&destination) {
         if metadata.file_type().is_symlink() || !metadata.is_file() {

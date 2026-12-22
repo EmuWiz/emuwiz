@@ -3501,7 +3501,6 @@ impl eframe::App for App {
         // read and its slot emptied.
         self.poll_finder_and_report();
         self.poll_library_repair();
-        self.tick_emulator_maintenance(ui.ctx());
         let mut reload_library = false;
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {

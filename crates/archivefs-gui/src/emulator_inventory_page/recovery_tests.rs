@@ -332,7 +332,8 @@ fn unknown_process_visibility_is_labelled_differently_from_a_running_emulator() 
         eligibility_label(UpdateExecutionEligibility::RunningBlocked)
     );
     assert!(
-        eligibility_label(UpdateExecutionEligibility::QuiescenceUnknown).contains("cannot verify")
+        eligibility_label(UpdateExecutionEligibility::QuiescenceUnknown)
+            .contains("can't tell whether")
     );
     use archivefs_core::emulator_inventory::BuildChannel;
     use archivefs_core::emulator_update::UpdateMetadataSource;
