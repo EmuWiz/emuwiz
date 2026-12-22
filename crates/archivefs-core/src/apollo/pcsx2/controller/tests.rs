@@ -480,3 +480,161 @@ fn the_version_comes_from_the_installation_play_starts_not_a_stale_log() {
     // No better source: the log is the fallback.
     assert_eq!(installation_version(&unnamed, &[]), Some((1, 7, 5000)));
 }
+
+fn pad_lines_only(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.contains("SDL-"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_combination_with_a_controller_input_counts_as_the_players_own() {
+    assert_eq!(
+        kind_of("Keyboard/Shift & SDL-0/FaceSouth"),
+        BindingKind::Controller
+    );
+    assert_eq!(kind_of("Keyboard/A & Keyboard/B"), BindingKind::Keyboard);
+    let t = "[Pad1]\nType = DualShock2\nCross = Keyboard/Shift & SDL-0/FaceSouth\n";
+    let changes = plan(t, 1, Mode::ReplaceKeyboard).unwrap();
+    assert!(changes.iter().all(|c| c.key != "Cross"));
+}
+
+#[test]
+fn the_first_mapping_refuses_a_number_another_player_uses() {
+    let t = "[Pad1]\nType = None\n\n[Pad2]\nType = DualShock2\nCross = SDL-0/FaceSouth\n";
+    let e = plan(t, 0, Mode::FillMissing).unwrap_err();
+    assert!(e.contains("player 2"), "{e}");
+    assert!(plan(t, 1, Mode::FillMissing).is_ok());
+}
+
+#[test]
+fn apply_refuses_a_first_mapping_if_player_two_took_the_number_after_the_preview() {
+    let before = "[Pad1]\nType = None\n\n[Pad2]\nType = None\n";
+    let f = fx(before);
+    let changes = plan(before, 0, Mode::FillMissing).unwrap();
+    let taken = "[Pad1]\nType = None\n\n[Pad2]\nType = DualShock2\nCross = SDL-0/FaceSouth\n";
+    fs::write(&f.ini, taken).unwrap();
+    assert!(apply(&f.stores, &f.ini, &changes, CLOSED).is_err());
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), taken);
+}
+
+#[test]
+fn pcsx2_starting_between_the_two_checks_stops_the_write() {
+    let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let r = apply(&f.stores, &f.ini, &changes, &|| {
+        calls.set(calls.get() + 1);
+        if calls.get() >= 2 {
+            RunState::Running
+        } else {
+            RunState::Stopped
+        }
+    });
+    assert!(r.unwrap_err().contains("running"));
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+    assert!(!can_undo(&f.stores, &f.ini));
+}
+
+#[test]
+fn the_file_is_read_again_after_the_second_check() {
+    let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    let saved_by_pcsx2 = format!("{original}[Extra]\nSaved = 1\n");
+    let calls = std::cell::Cell::new(0);
+    let ini = f.ini.clone();
+    let r = apply(&f.stores, &f.ini, &changes, &|| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            // PCSX2 started, saved and closed again between the two checks.
+            fs::write(&ini, &saved_by_pcsx2).unwrap();
+        }
+        RunState::Stopped
+    });
+    assert!(r.unwrap_err().contains("changed"));
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), saved_by_pcsx2);
+    assert!(!can_undo(&f.stores, &f.ini));
+}
+
+#[test]
+fn the_rest_of_the_file_is_untouched_byte_for_byte_comments_included() {
+    let original = format!(
+        "; EmuWiz test file\n# a comment\n{}\n; trailing comment\n",
+        keyboard_pad().replace("Cross = Keyboard/K\n", "")
+    );
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert_eq!(pad_lines_only(&after), pad_lines_only(&original));
+    assert!(after.starts_with("; EmuWiz test file\n# a comment\n"));
+    assert!(after.ends_with("; trailing comment\n"));
+}
+
+#[test]
+fn a_file_with_mixed_line_endings_stays_as_it_was() {
+    let original =
+        "[UI]\r\nSettingsVersion = 1\r\n\r\n[Pad1]\nType = None\n\r\n[Pad2]\r\nType = None\r\n";
+    let f = fx(original);
+    let changes = plan(original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+#[test]
+fn the_journal_never_holds_the_settings_file_and_only_the_latest_backup_is_kept() {
+    let secret_line = "[Achievements]\nToken = not-a-real-value-for-this-test\n";
+    let original = format!(
+        "{}{secret_line}",
+        keyboard_pad().replace("Cross = Keyboard/K\n", "")
+    );
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let journal = fs::read_to_string(journal_path(&f.stores)).unwrap();
+    assert!(!journal.contains("not-a-real-value-for-this-test"));
+    assert!(!journal.contains("[Achievements]"));
+    // A second Apply on the same file keeps one backup, readable only by the player.
+    let now = fs::read_to_string(&f.ini).unwrap();
+    let more = plan_second_pad(&now, 1).unwrap();
+    apply(&f.stores, &f.ini, &more, CLOSED).unwrap();
+    let backups: Vec<_> = fs::read_dir(&f.stores.backups).unwrap().collect();
+    assert_eq!(backups.len(), 1);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = backups[0]
+        .as_ref()
+        .unwrap()
+        .metadata()
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0);
+    let dir_mode = fs::metadata(&f.stores.backups)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(dir_mode & 0o077, 0);
+    undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert_eq!(fs::read_dir(&f.stores.backups).unwrap().count(), 0);
+}
+
+#[test]
+fn undo_still_reaches_a_change_made_to_an_earlier_copy() {
+    let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
+    let earlier = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&earlier.stores, &earlier.ini, &changes, CLOSED).unwrap();
+    let other_ini = earlier.dir.path().join("other/PCSX2.ini");
+    assert_eq!(undoable_files(&earlier.stores), vec![earlier.ini.clone()]);
+    assert_ne!(other_ini, earlier.ini);
+    assert!(
+        undo(&earlier.stores, &earlier.ini, CLOSED)
+            .unwrap()
+            .is_some()
+    );
+    assert!(undoable_files(&earlier.stores).is_empty());
+}

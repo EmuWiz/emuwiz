@@ -125,15 +125,31 @@ pub enum BindingKind {
 }
 
 fn kind_of(binding: &str) -> BindingKind {
-    let first = binding.split('&').next().unwrap_or("").trim();
-    if first.starts_with("Keyboard/") || first.starts_with("Pointer-") || first.starts_with("Mouse")
-    {
-        BindingKind::Keyboard
-    } else if first.starts_with("SDL-")
-        || first.starts_with("XInput-")
-        || first.starts_with("DInput-")
-    {
+    // A combination (`Keyboard/Shift & SDL-0/FaceSouth`) that includes a
+    // controller input is the player's own controller setup.
+    let kinds: Vec<BindingKind> = binding
+        .split('&')
+        .map(|part| {
+            let part = part.trim();
+            if part.starts_with("Keyboard/")
+                || part.starts_with("Pointer-")
+                || part.starts_with("Mouse")
+            {
+                BindingKind::Keyboard
+            } else if part.starts_with("SDL-")
+                || part.starts_with("XInput-")
+                || part.starts_with("DInput-")
+            {
+                BindingKind::Controller
+            } else {
+                BindingKind::Other
+            }
+        })
+        .collect();
+    if kinds.contains(&BindingKind::Controller) {
         BindingKind::Controller
+    } else if kinds.contains(&BindingKind::Keyboard) {
+        BindingKind::Keyboard
     } else {
         BindingKind::Other
     }
@@ -291,6 +307,13 @@ pub struct Change {
 /// merged into what `global` already has.
 pub fn plan(global: &str, device: u32, mode: Mode) -> Result<Vec<Change>, String> {
     let ini = IniText::parse(global);
+    let users = other_pads_using(&ini, device);
+    if !users.is_empty() {
+        return Err(format!(
+            "Controller number {device} is already used for {}. Using it for player 1 as well would let that one controller move both players. Choose another number.",
+            users.join(" and ")
+        ));
+    }
     let mut out = Vec::new();
     match ini.get(PAD, TYPE)?.as_deref() {
         None | Some("") | Some("None") => out.push(Change {
@@ -550,8 +573,9 @@ struct Record {
     backup: PathBuf,
     changes: Vec<Change>,
     section_created: bool,
-    /// The file exactly as Apply left it.
-    written: String,
+    /// SHA-256 of the file exactly as Apply left it. The file itself is never
+    /// stored here: it can hold the player's RetroAchievements login.
+    written_sha256: String,
     at_unix: u64,
 }
 
@@ -559,6 +583,14 @@ struct Record {
 struct Journal {
     version: u32,
     entries: Vec<Record>,
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn journal_path(stores: &Pcsx2Stores) -> PathBuf {
@@ -590,6 +622,22 @@ fn save_journal(path: &Path, j: &Journal) -> Result<(), String> {
         path,
         &serde_json::to_string_pretty(j).map_err(|e| e.to_string())?,
     )
+}
+
+/// Settings files EmuWiz has changed and not yet undone, newest first. After
+/// the player picks another PCSX2 in Emulator Setup, the earlier copy's change
+/// is still listed here so Undo can reach it.
+pub fn undoable_files(stores: &Pcsx2Stores) -> Vec<PathBuf> {
+    let Ok(j) = load_journal(&journal_path(stores)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for e in j.entries.iter().rev() {
+        if !out.contains(&e.ini_path) {
+            out.push(e.ini_path.clone());
+        }
+    }
+    out
 }
 
 pub fn can_undo(stores: &Pcsx2Stores, ini_path: &Path) -> bool {
@@ -640,6 +688,13 @@ pub fn apply(
                         c.label
                     ));
                 }
+                if let Some((device, _)) = split_sdl(&c.after)
+                    && !other_pads_using(&ini, device).is_empty()
+                {
+                    return Err(format!(
+                        "Controller number {device} is now used for another player. Preview again."
+                    ));
+                }
                 ini.set(PAD, &c.key, &c.after)?;
             }
             ChangeKind::AddLine => {
@@ -661,29 +716,54 @@ pub fn apply(
         }
     }
     let text = ini.text();
-    fs::create_dir_all(&stores.backups).map_err(|e| e.to_string())?;
+    private_dir(&stores.backups)?;
     let backup = new_backup(&stores.backups, "PCSX2.ini.pad", &original)?;
     let jpath = journal_path(stores);
     let mut journal = load_journal(&jpath)?;
+    let journal_before = journal.entries.clone();
+    // Undo only ever takes back the latest Apply on a file, so only that
+    // Apply's backup is kept (each backup is a whole settings file).
+    let older: Vec<PathBuf> = journal
+        .entries
+        .iter()
+        .filter(|e| e.ini_path == ini_path)
+        .map(|e| e.backup.clone())
+        .collect();
+    journal.entries.retain(|e| e.ini_path != ini_path);
     journal.entries.push(Record {
         ini_path: ini_path.to_path_buf(),
         backup: backup.clone(),
         changes: changes.to_vec(),
         section_created: !section_existed,
-        written: text.clone(),
+        written_sha256: sha256_hex(&text),
         at_unix: now(),
     });
     let excess = journal.entries.len().saturating_sub(MAX_JOURNAL_ENTRIES);
     journal.entries.drain(..excess);
     save_journal(&jpath, &journal)?;
-    // Ask again just before the write.
-    if let Err(e) = require_closed(run_state()) {
-        let _ = rollback_journal(&jpath);
+    // Ask again just before the write, then read the file again: PCSX2 may
+    // have started and saved in between.
+    let recheck = require_closed(run_state()).and_then(|()| {
+        if current_text(ini_path)?.as_deref() == Some(original.as_str()) {
+            Ok(())
+        } else {
+            Err("PCSX2's settings changed while EmuWiz was preparing. Preview again.".into())
+        }
+    });
+    if let Err(e) = recheck {
+        let _ = restore_journal(&jpath, journal_before);
+        let _ = fs::remove_file(&backup);
         return Err(e);
     }
     if let Err(e) = write_atomic(ini_path, &text) {
-        let _ = rollback_journal(&jpath);
+        let _ = restore_journal(&jpath, journal_before);
+        let _ = fs::remove_file(&backup);
         return Err(e);
+    }
+    for old in older {
+        if old != backup && old.starts_with(&stores.backups) {
+            let _ = fs::remove_file(old);
+        }
     }
     Ok(ApplyReport {
         written: changes.len(),
@@ -691,10 +771,17 @@ pub fn apply(
     })
 }
 
-fn rollback_journal(jpath: &Path) -> Result<(), String> {
+fn restore_journal(jpath: &Path, entries: Vec<Record>) -> Result<(), String> {
     let mut j = load_journal(jpath)?;
-    j.entries.pop();
+    j.entries = entries;
     save_journal(jpath, &j)
+}
+
+/// A folder only the player can open (backups hold whole settings files).
+fn private_dir(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path).map_err(|e| e.to_string())?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
 }
 
 // ----------------------------------------------------------------- undo
@@ -734,7 +821,7 @@ pub fn undo(
         restored_exactly: false,
     };
     require_closed(run_state())?;
-    if current == record.written {
+    if sha256_hex(&current) == record.written_sha256 {
         write_atomic(ini_path, &read_text(&record.backup)?)?;
         report.restored = record.changes.iter().map(|c| c.label.clone()).collect();
         report.restored_exactly = true;
@@ -769,6 +856,10 @@ pub fn undo(
     }
     journal.entries.remove(index);
     save_journal(&jpath, &journal)?;
+    // The backup is a whole settings file: it is not kept once Undo is done.
+    if record.backup.starts_with(&stores.backups) {
+        let _ = fs::remove_file(&record.backup);
+    }
     Ok(Some(report))
 }
 

@@ -27,6 +27,11 @@ const MAX_DEVICE: u32 = 7;
 struct View {
     label: String,
     ini: PathBuf,
+    /// The chosen copy's settings folder when this was read.
+    dir: PathBuf,
+    loaded: std::time::Instant,
+    /// Files EmuWiz changed on a PCSX2 copy that is no longer the chosen one.
+    other_undo: Vec<PathBuf>,
     /// The chosen copy's program when it is a plain program (not a Flatpak).
     program: Option<PathBuf>,
     text: Option<String>,
@@ -102,6 +107,12 @@ fn load() -> Result<View, String> {
         pads: controller::listed_pads(),
         can_undo: controller::can_undo(&stores()?, &ini),
         label: found.label(),
+        dir: found.config_dir.clone(),
+        loaded: std::time::Instant::now(),
+        other_undo: controller::undoable_files(&stores()?)
+            .into_iter()
+            .filter(|p| *p != ini)
+            .collect(),
         program: (found.installation_type != Pcsx2InstallationType::FlatpakUser
             && found.installation_type != Pcsx2InstallationType::FlatpakSystem)
             .then(|| found.executable.clone()),
@@ -201,6 +212,17 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64)
     if state.view.is_none() && !state.loading && state.rx.is_none() {
         state.loading = true;
         spawn(state, ui.ctx(), || Message::Loaded(load()));
+    }
+    // Read again now and then: the player may have chosen another PCSX2 in
+    // Emulator Setup and come back to this same game.
+    if let Some(Ok(view)) = &state.view {
+        const REREAD: std::time::Duration = std::time::Duration::from_secs(5);
+        if state.rx.is_none() && !state.working && view.loaded.elapsed() >= REREAD {
+            state.loading = true;
+            spawn(state, ui.ctx(), || Message::Loaded(load()));
+        } else {
+            ui.ctx().request_repaint_after(REREAD);
+        }
     }
     ui.add_space(crate::ui::theme::SPACE_SM);
     egui::CollapsingHeader::new("Controller")
@@ -303,10 +325,26 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         {
             state.working = true;
             let ini = view.ini.clone();
+            let dir = view.dir.clone();
             let program = view.program.clone();
             spawn(state, ui.ctx(), move || {
-                Message::Done(run_undo(&ini, program.as_deref()))
+                Message::Done(same_copy(&dir).and_then(|()| run_undo(&ini, program.as_deref())))
             });
+        }
+    }
+    for earlier in &view.other_undo {
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                !state.working,
+                egui::Button::new("Undo on the PCSX2 you used before"),
+            )
+            .on_hover_text(earlier.display().to_string())
+            .clicked()
+        {
+            state.working = true;
+            let ini = earlier.clone();
+            spawn(state, ui.ctx(), move || Message::Done(run_undo(&ini, None)));
         }
     }
     ui.add(
@@ -403,7 +441,11 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "Buttons you have already set are kept. Deadzone, sensitivity and rumble strength are not touched. PCSX2 must be closed.",
+                        if mode == Mode::ReplaceKeyboard {
+                            "Keyboard buttons shown above are replaced; buttons already on a controller are kept. Deadzone, sensitivity and rumble strength are not touched. PCSX2 must be closed."
+                        } else {
+                            "Buttons you have already set are kept. Deadzone, sensitivity and rumble strength are not touched. PCSX2 must be closed."
+                        },
                     )
                     .small()
                     .weak(),
@@ -417,19 +459,34 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                 state.working = true;
                 let ini = view.ini.clone();
                 let program = view.program.clone();
+                let dir = view.dir.clone();
                 spawn(state, ui.ctx(), move || {
-                    Message::Done(run_apply(&ini, program.as_deref(), &changes))
+                    Message::Done(run_apply(&ini, &dir, program.as_deref(), &changes))
                 });
             }
         }
     }
 }
 
+/// The PCSX2 Play starts must still be the copy the panel showed: the player
+/// may have chosen another one in Emulator Setup since. Looked up again on the
+/// worker, right before anything is written.
+fn same_copy(shown: &std::path::Path) -> Result<(), String> {
+    let now = ps2_style::installation()?;
+    if now.config_dir == shown {
+        Ok(())
+    } else {
+        Err("You chose a different PCSX2 in Emulator Setup. EmuWiz has reloaded this page; check it and try again.".into())
+    }
+}
+
 fn run_apply(
     ini: &std::path::Path,
+    dir: &std::path::Path,
     program: Option<&std::path::Path>,
     changes: &[Change],
 ) -> Result<String, String> {
+    same_copy(dir)?;
     let report = controller::apply(&stores()?, ini, changes, &|| pcsx2_run_state(program))?;
     Ok(format!(
         "Done: {} setting(s) added. A backup is kept, and you can Undo.",
@@ -573,8 +630,9 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                         state.working = true;
                         let ini = view.ini.clone();
                         let program = view.program.clone();
+                        let dir = view.dir.clone();
                         spawn(state, ui.ctx(), move || {
-                            Message::Done(run_apply(&ini, program.as_deref(), &changes))
+                            Message::Done(run_apply(&ini, &dir, program.as_deref(), &changes))
                         });
                     }
                 }
