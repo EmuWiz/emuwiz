@@ -698,6 +698,29 @@ impl Drop for Backend {
     }
 }
 
+/// Commands that read for a long time and need nothing the other commands
+/// change, so browsing, searching and the game list do not wait behind them.
+/// The environment check (emulator, firmware and folder probes, about 30 s on
+/// a big library) is one: the saved game list is shown at once and the check
+/// finishes behind it.
+fn runs_beside_the_queue(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::EnvironmentCheck
+            | Command::ZipLooseScan { .. }
+            | Command::LooseChecksums { .. }
+            | Command::SaveLocalCopy { .. }
+            | Command::CreateSaveSnapshot {
+                off_queue: true,
+                ..
+            }
+    ) || matches!(
+        command,
+        Command::CardRestore(job)
+            if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
+    )
+}
+
 impl Backend {
     pub fn start(context: eframe::egui::Context) -> Self {
         let (wake, tokens) = mpsc::channel::<()>();
@@ -724,20 +747,7 @@ impl Backend {
                 context.request_repaint();
                 // It can read for a long time and needs nothing the other commands
                 // change, so browsing and searching do not wait behind it.
-                if matches!(
-                    command,
-                    Command::ZipLooseScan { .. }
-                        | Command::LooseChecksums { .. }
-                        | Command::SaveLocalCopy { .. }
-                        | Command::CreateSaveSnapshot {
-                            off_queue: true,
-                            ..
-                        }
-                ) || matches!(
-                    &command,
-                    Command::CardRestore(job)
-                        if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
-                ) {
+                if runs_beside_the_queue(&command) {
                     let (sent, repaint) = (answers.clone(), context.clone());
                     let started = std::thread::Builder::new().spawn_worker_thread(move || {
                         let outcome =
@@ -2061,6 +2071,8 @@ pub(super) fn replace_settings_file(path: &Path, bytes: &[u8]) -> Result<(), Str
 
 #[cfg(test)]
 mod duplicate_undo_tests;
+#[cfg(test)]
+mod queue_tests;
 
 /// History from the sealed folder and every legacy folder. Read only: records
 /// are found, classified and shown; nothing is rewritten, sealed, moved or
