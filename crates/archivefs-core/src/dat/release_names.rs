@@ -40,7 +40,8 @@ pub fn compatible_release_names(a: &str, b: &str) -> bool {
 }
 
 /// `numbered` is exactly `plain` with a release number in front, as some
-/// lists of the same catalogue publish it (`2921 - Game (USA)`).
+/// lists of the same catalogue publish it (`2921 - Game (USA)`). No-Intro uses
+/// four forms, and only those count: `2921`, `x476`, `z002` and `xB14`.
 fn numbered_form_of(numbered: &str, plain: &str) -> bool {
     let Some(prefix) = numbered
         .strip_suffix(plain)
@@ -48,11 +49,11 @@ fn numbered_form_of(numbered: &str, plain: &str) -> bool {
     else {
         return false;
     };
-    let digits = prefix.strip_prefix('x').unwrap_or(prefix);
-    !plain.is_empty()
-        && prefix.len() == 4
-        && digits.len() >= 3
-        && digits.bytes().all(|b| b.is_ascii_digit())
+    let digits = prefix
+        .strip_prefix("xB")
+        .or_else(|| prefix.strip_prefix(['x', 'z']))
+        .unwrap_or(prefix);
+    !plain.is_empty() && prefix.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A European-only video standard against a release only for 60 Hz regions.
@@ -424,6 +425,14 @@ mod tests {
                 "Driv3r (Europe) (Beta 1) [b]",
                 "x476 - Driv3r (Europe) (Beta 1) [b]",
             ),
+            (
+                "Zoids Saga II (Japan) (Rev 1) (Proto)",
+                "z001 - Zoids Saga II (Japan) (Rev 1) (Proto)",
+            ),
+            (
+                "[BIOS] Nintendo Game Boy Advance Boot ROM (World) (Beta)",
+                "xB01 - [BIOS] Nintendo Game Boy Advance Boot ROM (World) (Beta)",
+            ),
             ("Radar (USA)", "Radar (1987)(Froggo)[aka Cruise Missile]"),
             (
                 "Addams Family, The (Europe) (En,Fr,De)",
@@ -551,6 +560,18 @@ mod tests {
             ("(USA)", "(Japan)"),
             ("2921 - Game (USA)", "Other (USA)"),
             ("1942 - Game", "Game 2"),
+            ("z002 - Game (USA)", "Game (USA) (Rev 1)"),
+            ("xB14 - Game (USA)", "Game (Europe)"),
+            // Not a release number of No-Intro.
+            ("zB14 - Game (USA)", "Game (USA)"),
+            ("y002 - Game (USA)", "Game (USA)"),
+            ("xC14 - Game (USA)", "Game (USA)"),
+            ("z02 - Game (USA)", "Game (USA)"),
+            ("z0021 - Game (USA)", "Game (USA)"),
+            ("Z002 - Game (USA)", "Game (USA)"),
+            ("z002 Game (USA)", "Game (USA)"),
+            ("The z002 - Game (USA)", "Game (USA)"),
+            ("Zoids - Legacy (USA)", "Legacy (USA)"),
         ] {
             assert!(!same(a, b) && !same(b, a), "{a} / {b}");
         }
