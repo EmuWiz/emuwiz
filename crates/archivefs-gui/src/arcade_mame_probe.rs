@@ -890,17 +890,33 @@ pub(crate) fn invalidate_path(set_dir: &Path) {
 /// (its process group is killed within ~10 ms of the flag) so none is left
 /// behind. A cancelled check leaves no trace in the caches.
 pub(crate) fn cancel_all() {
-    if let Ok(state) = manager().state.lock() {
-        for flight in state.inflight.values() {
-            flight.cancel.store(true, Ordering::Relaxed);
-        }
-    }
+    cancel_where(|_| true);
+}
+
+/// Stops the running checks `chosen` names, and waits (up to 300 ms) for those
+/// to be gone. [`cancel_all`] chooses every one; a test chooses its own so it
+/// does not stop another test's check running beside it.
+fn cancel_where(chosen: impl Fn(&Id) -> bool) {
+    let named: Vec<Id> = manager().state.lock().map_or_else(
+        |_| Vec::new(),
+        |state| {
+            state
+                .inflight
+                .iter()
+                .filter(|(id, _)| chosen(id))
+                .map(|(id, flight)| {
+                    flight.cancel.store(true, Ordering::Relaxed);
+                    id.clone()
+                })
+                .collect()
+        },
+    );
     let deadline = Instant::now() + Duration::from_millis(300);
     while Instant::now() < deadline
         && manager()
             .state
             .lock()
-            .is_ok_and(|state| !state.inflight.is_empty())
+            .is_ok_and(|state| named.iter().any(|id| state.inflight.contains_key(id)))
     {
         std::thread::sleep(Duration::from_millis(10));
     }

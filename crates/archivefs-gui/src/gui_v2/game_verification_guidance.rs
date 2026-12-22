@@ -606,6 +606,29 @@ impl super::App {
             // population preview and explicit audit confirmation.
             self.go_verification(guidance.action.route(game));
         }
+        if let Some(route) = self.show_why_unchecked(ui, game) {
+            self.go_verification(route);
+        }
+    }
+
+    /// Why this game has no verified result, in the collection counting pass's
+    /// own terms (one sentence), with the existing button that fixes it. Shown
+    /// only once that pass has answered; nothing is read here, and the button
+    /// only opens the page that owns the fix.
+    fn show_why_unchecked(
+        &self,
+        ui: &mut eframe::egui::Ui,
+        game: &Game,
+    ) -> Option<super::routes::Route> {
+        let check = self
+            .auto_identify
+            .counts
+            .as_ref()?
+            .by_game
+            .get(&game.archive.id)?;
+        ui.add(eframe::egui::Label::new(check.sentence()).wrap());
+        let (label, route) = why_unchecked_button(check.fix()?, game)?;
+        ui.button(label).clicked().then_some(route)
     }
 
     /// Opens a verification route for a game. Check Games without a system
@@ -619,6 +642,26 @@ impl super::App {
         }
         self.go(route);
     }
+}
+
+/// The existing page for each fix. `None` for the one-game check: the card above
+/// already points to its one button, so it is not repeated.
+fn why_unchecked_button(
+    fix: archivefs_core::dat::game_check::CheckFix,
+    game: &Game,
+) -> Option<(&'static str, super::routes::Route)> {
+    use super::routes::{Route, Section};
+    use archivefs_core::dat::game_check::CheckFix;
+    Some(match fix {
+        CheckFix::CheckNow => return None,
+        CheckFix::ChooseMatch => ("Choose the match", Route::ReviewIdentity(game.archive.id)),
+        // This game's own review page holds "Choose system": the player does
+        // not have to find the game again on a general page.
+        CheckFix::SetSystem => ("Choose the system", Route::ReviewIdentity(game.archive.id)),
+        CheckFix::SeeEvidence => ("See why", Route::ReviewIdentity(game.archive.id)),
+        CheckFix::AddCatalogue => ("Add a catalogue", Route::Section(Section::Dat)),
+        CheckFix::ReconnectStorage => ("Open game folders", Route::LibraryFolders),
+    })
 }
 
 /// The card states the result and its evidence. Its own button is kept for

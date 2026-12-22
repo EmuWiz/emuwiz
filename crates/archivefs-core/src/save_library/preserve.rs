@@ -265,7 +265,10 @@ impl Drop for Unfinished {
 
 /// Copies `source` (file or folder) to the new path `target`, then proves
 /// the copy and the original agree.
-fn copy_verified(source: &Path, target: &Path) -> Result<(bool, Vec<BackedUpFile>), CardError> {
+pub(crate) fn copy_verified(
+    source: &Path,
+    target: &Path,
+) -> Result<(bool, Vec<BackedUpFile>), CardError> {
     let (folder, files) = fingerprint(source)?;
     if fs::symlink_metadata(target).is_ok() {
         return Err(CardError::DestinationExists(target.to_path_buf()));

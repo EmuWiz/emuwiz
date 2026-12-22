@@ -28,6 +28,9 @@ pub struct Snes9xCht {
     pub usable: usize,
     /// One plain-English line per cheat that cannot be used, and why.
     pub unusable: Vec<String>,
+    /// The file was not valid UTF-8 (names in an old encoding); unreadable
+    /// characters were replaced so the cheats could still be read.
+    pub names_approximate: bool,
 }
 
 /// Size of one record in Snes9x's older binary cheat file.
@@ -47,8 +50,12 @@ pub fn looks_like_classic_binary(bytes: &[u8]) -> bool {
 /// caller can try another reader); a file that is that format but holds no
 /// usable cheat still returns `Some` with the reasons.
 pub fn parse_snes9x_cht(bytes: &[u8]) -> Option<Snes9xCht> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return None;
+    }
+    let names_approximate = std::str::from_utf8(bytes).is_err();
+    let decoded = String::from_utf8_lossy(bytes);
+    let text: &str = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
     // The text form always opens with a bare `cheat` line followed by
     // `name:`/`code:`. RetroArch files use `cheats = N` and `cheatN_...`, so
     // the two never overlap.
@@ -117,6 +124,7 @@ pub fn parse_snes9x_cht(bytes: &[u8]) -> Option<Snes9xCht> {
         retroarch_text,
         usable,
         unusable,
+        names_approximate,
     })
 }
 
@@ -193,6 +201,17 @@ mod tests {
         assert_eq!(read.unusable.len(), 1);
         assert!(read.unusable[0].contains("Only with item"));
         assert!(read.unusable[0].contains("conditional"));
+    }
+
+    #[test]
+    fn names_in_an_old_encoding_are_read_and_flagged_not_dropped() {
+        // "Vidas infinitas \xe9" is Latin-1, not valid UTF-8.
+        let bytes = b"cheat\n  name: Vidas \xe9\n  code: 7e0dbe=63\n  enable\n";
+        let read = parse_snes9x_cht(bytes).unwrap();
+        assert_eq!(read.usable, 1);
+        assert!(read.names_approximate);
+        assert!(read.retroarch_text.contains("cheat0_code = \"7E0DBE63\""));
+        assert!(!parse_snes9x_cht(FILE.as_bytes()).unwrap().names_approximate);
     }
 
     #[test]

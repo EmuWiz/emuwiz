@@ -732,6 +732,9 @@ fn resolve_segment(segment: &str) -> Option<&'static str> {
     {
         return Some(platform);
     }
+    if crate::dat::catalogue_recognition::is_extended_msx(segment.trim()) {
+        return None;
+    }
     if let Some(platform) = platform_for_alias(segment) {
         return Some(platform.id);
     }

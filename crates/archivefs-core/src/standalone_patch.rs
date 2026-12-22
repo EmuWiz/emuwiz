@@ -1214,6 +1214,7 @@ fn xdelta_process_error(error: ProcessError) -> StandalonePatchError {
         ProcessError::Io { detail } | ProcessError::Sink { detail } => {
             StandalonePatchError::Io(detail)
         }
+        ProcessError::Cancelled => StandalonePatchError::Unsupported("xdelta3 was stopped".into()),
         ProcessError::CleanupFailure { detail } => {
             StandalonePatchError::UnsafeOutput(format!("xdelta3 cleanup failed: {detail}"))
         }

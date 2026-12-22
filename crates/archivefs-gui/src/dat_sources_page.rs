@@ -1178,6 +1178,8 @@ pub(crate) struct TosecManagedPreviewView {
     pub(crate) revision_comparison: TosecRevisionComparison,
     /// Ticked catalogues left out because they are not usable DATs, with why.
     pub(crate) unusable: String,
+    /// Ticked catalogues recognised only by the release they came with.
+    pub(crate) by_release: Vec<PathBuf>,
 }
 
 impl TosecManagedLifecycleView {
@@ -2731,6 +2733,11 @@ pub(crate) enum DatSourcesPageAction {
         key: TosecSelectionKey,
         enabled: bool,
     },
+    /// Turn one catalogue off, not the rest of its group.
+    LeaveOutTosecCatalogue {
+        pack_id: String,
+        relative_path: PathBuf,
+    },
     /// Enable or disable every group whose label matches `filter`, across the
     /// whole pack. The filter is the same text the list is narrowed by, so a
     /// rendering limit can never become an action limit. Selection only: it
@@ -3754,6 +3761,10 @@ pub(crate) struct DatSourcesPageState {
     seen_check_generation: u64,
     /// Changes workers made to the saved list, not taken up yet.
     list_changes: Vec<archivefs_core::dat::sources::ListChange>,
+    /// The worker that makes them is not done.
+    more_list_changes: bool,
+    /// Some were taken up, and identification has not been told.
+    list_changed: bool,
     /// The exact file `saved` was read from or written as. Every save is
     /// refused unless the file still holds it, so an edit made elsewhere is
     /// never silently overwritten. `None` when the file could not be read.
@@ -4162,6 +4173,8 @@ impl DatSourcesPageState {
             put_back: Vec::new(),
             seen_check_generation: 0,
             list_changes: Vec::new(),
+            more_list_changes: false,
+            list_changed: false,
             audit: None,
             audit_error: None,
             remote_offer: None,
@@ -4826,6 +4839,7 @@ impl DatSourcesPageState {
         changed |= self.recovery_cleanup.take_finished();
         if let Some(change) = self.auto_card.poll() {
             self.hand_over_change(change);
+            self.list_changes_over();
             changed = true;
         }
         changed |= self.take_up_background_check();
@@ -5393,6 +5407,10 @@ impl DatSourcesPageState {
                 key,
                 enabled,
             } => self.set_tosec_selection(&pack_id, key, enabled),
+            DatSourcesPageAction::LeaveOutTosecCatalogue {
+                pack_id,
+                relative_path,
+            } => self.leave_out_tosec_catalogue(&pack_id, &relative_path),
             DatSourcesPageAction::SetTosecSelectionMatching {
                 pack_id,
                 filter,
@@ -6888,6 +6906,22 @@ impl DatSourcesPageState {
         }
     }
 
+    fn leave_out_tosec_catalogue(&mut self, pack_id: &str, relative_path: &Path) {
+        self.tosec_action_error = None;
+        let mut next = self.tosec_packs.to_vec();
+        let Some(pack) = next.iter_mut().find(|pack| pack.pack_id == pack_id) else {
+            return;
+        };
+        pack.leave_out(relative_path);
+        match save_tosec_packs(&self.tosec_packs_path, &next) {
+            Ok(()) => {
+                self.tosec_packs = next.into();
+                self.ticks_changed = true;
+            }
+            Err(error) => self.tosec_action_error = Some(error.to_string()),
+        }
+    }
+
     /// Bulk selection over every group of the pack whose label matches
     /// `filter`. One validated write; groups TOSEC support defers are never
     /// enabled. Changes the pending selection only.
@@ -7071,6 +7105,7 @@ impl DatSourcesPageState {
                     differs_from_active: preview.differs_from_active,
                     revision_comparison: preview.revision_comparison,
                     unusable: candidate.unusable_text(),
+                    by_release: candidate.by_release.clone(),
                 });
                 self.tosec_managed_staged = Some(candidate);
                 self.ticks_changed = false;
@@ -7655,7 +7690,7 @@ impl DatSourcesPageState {
                 let (registry, problems) = DatSourceRegistry::from_config(&config);
                 self.take_saved(registry.clone());
                 self.saved_revision = Some(revision);
-                self.list_changes.clear();
+                self.list_changes_read();
                 self.draft = registry;
                 self.load_problems = problems;
                 self.load_error = None;
@@ -13239,6 +13274,9 @@ fn show_tosec_release_packs_section(
             if !preview.unusable.is_empty() {
                 ui.label(&preview.unusable);
             }
+            if let Some(chosen) = show_recognised_by_release(ui, preview, view.background_busy) {
+                action = Some(chosen);
+            }
             ui.label(format!(
                 "Ready to use: {} · {} catalogue(s) · {} selected group(s) · {} bytes",
                 preview
@@ -13811,41 +13849,8 @@ fn show_toolbar(
             }
         }
 
-        if let Some(row) = view
-            .last_import
-            .as_deref()
-            .and_then(|id| view.rows.iter().find(|row| row.id == id))
-        {
-            ui.add_space(6.0);
-            ui.push_id("last_import", |ui| {
-                if row.catalogue_use == CatalogueUse::InUse && !row.use_unsaved {
-                    ui.label(format!(
-                        "\u{201c}{}\u{201d} is now used for {}.",
-                        row.display_name,
-                        row.platform_display.as_deref().unwrap_or("its system"),
-                    ));
-                    return;
-                }
-                ui.label(format!(
-                    "\u{201c}{}\u{201d} was imported.",
-                    row.display_name
-                ));
-                if let Some(Err(error)) = &view.platform_assignment {
-                    ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
-                }
-                // Saved in the same press: nothing else is waiting for Save.
-                if let Some(chosen) = show_platform_control(ui, row, ui_state) {
-                    action = Some(match chosen {
-                        DatSourcesPageAction::SetPlatform {
-                            id,
-                            platform: Some(platform),
-                        } if !view.dirty && row.platform_id.is_none() => {
-                            DatSourcesPageAction::AssignPlatformNow { id, platform }
-                        }
-                        other => other,
-                    });
-                }
-            });
+        if let Some(chosen) = show_last_import(ui, view, ui_state) {
+            action = Some(chosen);
         }
 
         if let Some(chosen) = put_back::show_put_back(ui, view) {
@@ -13859,6 +13864,87 @@ fn show_toolbar(
             ));
         });
     });
+    action
+}
+
+/// What became of the catalogue just imported: in use for its system, or the
+/// question which system it is for, on the page where it was imported.
+fn show_last_import(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let row = view
+        .last_import
+        .as_deref()
+        .and_then(|id| view.rows.iter().find(|row| row.id == id))?;
+    ui.add_space(6.0);
+    ui.push_id("last_import", |ui| {
+        if row.catalogue_use == CatalogueUse::InUse && !row.use_unsaved {
+            ui.label(format!(
+                "\u{201c}{}\u{201d} is now used for {}.",
+                row.display_name,
+                row.platform_display.as_deref().unwrap_or("its system"),
+            ));
+            return None;
+        }
+        ui.label(format!(
+            "\u{201c}{}\u{201d} was imported.",
+            row.display_name
+        ));
+        if let Some(Err(error)) = &view.platform_assignment {
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+        }
+        // Saved in the same press: nothing else is waiting for Save.
+        show_platform_control(ui, row, ui_state).map(|chosen| match chosen {
+            DatSourcesPageAction::SetPlatform {
+                id,
+                platform: Some(platform),
+            } if !view.dirty && row.platform_id.is_none() => {
+                DatSourcesPageAction::AssignPlatformNow { id, platform }
+            }
+            other => other,
+        })
+    })
+    .inner
+}
+
+/// The catalogues whose own header does not name TOSEC, each of which the
+/// person can leave out.
+fn show_recognised_by_release(
+    ui: &mut egui::Ui,
+    preview: &TosecManagedPreviewView,
+    busy: bool,
+) -> Option<DatSourcesPageAction> {
+    if preview.by_release.is_empty() {
+        return None;
+    }
+    let mut action = None;
+    ui.label(format!(
+        "{} catalogue(s) were recognised by the release they came with: they don't say themselves that they are from TOSEC. If you don't trust one, leave it out.",
+        preview.by_release.len()
+    ));
+    egui::CollapsingHeader::new("Recognised by the release they came with")
+        .id_salt("tosec-recognised-by-release")
+        .default_open(cfg!(test))
+        .show(ui, |ui| {
+            for path in &preview.by_release {
+                ui.push_id(path, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Leave out"))
+                            .clicked()
+                        {
+                            action = Some(DatSourcesPageAction::LeaveOutTosecCatalogue {
+                                pack_id: preview.release_identifier.clone(),
+                                relative_path: path.clone(),
+                            });
+                        }
+                        ui.label(path.file_stem().unwrap_or_default().to_string_lossy());
+                    });
+                });
+            }
+        });
     action
 }
 
