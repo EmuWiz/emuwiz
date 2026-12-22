@@ -119,7 +119,7 @@ fn a_set_without_a_catalogue_record_keeps_its_mame_route_when_mame_gives_no_answ
         blockers
             .as_ref()
             .is_some_and(|kinds| kinds.contains(&LaunchBlockerKind::MameCouldNotRun)),
-        "the MAME route was lost or not explained: {blockers:?} in {input:?}"
+        "the MAME route was lost or not explained: {blockers:?}"
     );
 }
 
