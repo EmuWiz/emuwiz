@@ -252,6 +252,38 @@ pub fn provenance(source: &CustomDatSource) -> Option<&'static str> {
     }
 }
 
+/// The digest of the list at `path`, when EmuWiz itself downloaded it from
+/// libretro's TOSEC folder: it is in the store below `custom_root` that belongs
+/// to one of the fixed addresses, with the record of that download, and still
+/// has the bytes recorded. Nothing the list says about itself counts.
+pub(crate) fn tosec_download(
+    path: &std::path::Path,
+    custom_root: &std::path::Path,
+) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    let digest = path.file_name()?.to_str()?;
+    let lists = systems()
+        .iter()
+        .filter(|system| system.folder == LibretroFolder::Tosec);
+    for system in lists {
+        let source = source_for(system).ok()?;
+        let Ok(lifecycle) = CustomDatLifecycle::new(&source, custom_root) else {
+            continue;
+        };
+        let store = lifecycle.store();
+        if store.object_path(digest).canonicalize().ok().as_ref() != Some(&path) {
+            continue;
+        }
+        return store
+            .list_snapshots()
+            .ok()?
+            .into_iter()
+            .find(|snapshot| snapshot.sha256 == digest && snapshot.source == source.reference)
+            .map(|snapshot| snapshot.sha256);
+    }
+    None
+}
+
 /// What the person sees before anything is fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Preview {

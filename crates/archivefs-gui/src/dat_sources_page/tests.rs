@@ -4095,6 +4095,7 @@ fn minimal_outcome() -> DatAuditOutcome {
         catalogue_author: None,
         catalogue_homepage: None,
         catalogue_ecosystem: None,
+        downloaded_disks: None,
         catalogue_variant: None,
         unreadable_catalogues: Vec::new(),
         report: AuditReport {

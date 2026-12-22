@@ -15,9 +15,11 @@
 //! observe safely. Nested `disk (...)`, `sample (...)`, `biosset (...)`,
 //! `device_ref (...)`, `part (...)`, `dataarea (...)`, and `diskarea (...)`
 //! blocks remain intentionally unparsed: the current single-block state
-//! machine cannot represent them without restructuring. Consequently every
-//! emitted game keeps `unsupported_structure = true` and set classification remains
-//! fail-closed for all ClrMamePro inputs.
+//! machine cannot represent them without restructuring. A game holding any of
+//! them, or anything else that was not understood, keeps
+//! `unsupported_structure = true`, and set classification stays fail-closed for
+//! it. Only a game of which every field was read, with each file in one
+//! `rom ( ... )` line, is known to list nothing more than those files.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -96,6 +98,9 @@ pub(super) fn parse_clrmamepro_with_sink(
     let mut current_rom_loadflag: Option<String> = None;
     let mut current_rom_fidelity = CurrentRomFidelity::default();
     let mut current_roms: Vec<DatRomEntry> = Vec::new();
+    // Something in the current game was not understood, so it may list more
+    // than what was read.
+    let mut unread = false;
 
     loop {
         raw_line.clear();
@@ -177,6 +182,8 @@ pub(super) fn parse_clrmamepro_with_sink(
                 && trimmed_line.len() > "game ()".len()
                 && inner.is_some();
 
+            // The game before was never closed.
+            unread |= in_game || in_rom;
             emit_rom_flush(
                 &mut current_rom_name,
                 &mut current_rom_size,
@@ -197,6 +204,7 @@ pub(super) fn parse_clrmamepro_with_sink(
                 &mut current_game_desc,
                 &mut current_game_clone_of,
                 &mut current_game_fidelity,
+                &mut unread,
                 &mut current_roms,
                 &mut games,
                 &limits,
@@ -206,9 +214,11 @@ pub(super) fn parse_clrmamepro_with_sink(
             current_game_desc = None;
             current_game_clone_of = None;
             current_roms = Vec::new();
+            unread = false;
 
             if let Some(inner) = inner {
-                apply_kvs(inner, &mut |k, v| match k {
+                let mut known = true;
+                let whole = apply_kvs(inner, &mut |k, v| match k {
                     "name" => {
                         if v.len() <= limits.max_identifier_length {
                             current_game_name = Some(v.to_string());
@@ -222,8 +232,9 @@ pub(super) fn parse_clrmamepro_with_sink(
                     "sampleof" => current_game_fidelity.sample_of = Some(v.to_string()),
                     "isbios" => current_game_fidelity.is_bios = Some(v.to_string()),
                     "runnable" => current_game_fidelity.runnable = Some(v.to_string()),
-                    _ => {}
+                    _ => known &= GAME_NOTES.contains(&k),
                 });
+                unread |= !(whole && known);
             }
 
             if is_closed {
@@ -232,6 +243,7 @@ pub(super) fn parse_clrmamepro_with_sink(
                     &mut current_game_desc,
                     &mut current_game_clone_of,
                     &mut current_game_fidelity,
+                    &mut unread,
                     &mut current_roms,
                     &mut games,
                     &limits,
@@ -269,6 +281,7 @@ pub(super) fn parse_clrmamepro_with_sink(
                     &mut current_game_desc,
                     &mut current_game_clone_of,
                     &mut current_game_fidelity,
+                    &mut unread,
                     &mut current_roms,
                     &mut games,
                     &limits,
@@ -319,9 +332,13 @@ pub(super) fn parse_clrmamepro_with_sink(
             current_rom_merge = None;
             current_rom_date = None;
 
+            let mut read = is_closed && in_game;
             if let Some(inner) = inner {
-                apply_kvs(inner, &mut |k, v| {
-                    apply_rom_kv(
+                let mut seen: Vec<String> = Vec::new();
+                let whole = apply_kvs(inner, &mut |k, v| {
+                    read &= !seen.iter().any(|key| key == k);
+                    seen.push(k.to_string());
+                    read &= apply_rom_kv(
                         k,
                         v,
                         &mut current_rom_name,
@@ -337,7 +354,11 @@ pub(super) fn parse_clrmamepro_with_sink(
                         &mut current_rom_fidelity,
                     );
                 });
+                read &= whole;
             }
+            // A file over several lines ends its game too early (its own `)`),
+            // and one without a name is dropped.
+            unread |= !read || current_rom_name.is_none();
 
             if is_closed {
                 // Need to signal we have a ROM to emit before the flush call.
@@ -381,6 +402,7 @@ pub(super) fn parse_clrmamepro_with_sink(
         } else if in_game {
             if let Some(inner) = trimmed_line.strip_suffix(')') {
                 // This `)` might be inline with game attributes
+                unread = true;
                 apply_kvs(inner, &mut |k, v| {
                     if k == "name" {
                         current_game_name = Some(v.to_string());
@@ -400,7 +422,8 @@ pub(super) fn parse_clrmamepro_with_sink(
                 });
                 in_game = false;
             } else {
-                apply_kvs(trimmed_line, &mut |k, v| {
+                let mut known = true;
+                let whole = apply_kvs(trimmed_line, &mut |k, v| {
                     if k == "name" {
                         current_game_name = Some(v.to_string());
                     } else if k == "description" {
@@ -415,8 +438,11 @@ pub(super) fn parse_clrmamepro_with_sink(
                         current_game_fidelity.is_bios = Some(v.to_string());
                     } else if k == "runnable" {
                         current_game_fidelity.runnable = Some(v.to_string());
+                    } else {
+                        known &= GAME_NOTES.contains(&k);
                     }
                 });
+                unread |= !(whole && known);
             }
         }
     }
@@ -448,6 +474,7 @@ pub(super) fn parse_clrmamepro_with_sink(
         &mut current_game_desc,
         &mut current_game_clone_of,
         &mut current_game_fidelity,
+        &mut unread,
         &mut current_roms,
         &mut games,
         &limits,
@@ -534,7 +561,9 @@ fn extract_inner<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// Iterate over key-value pairs in a ClrMamePro attribute string.
 /// Keys are alphabetic identifiers; values are either quoted strings or unquoted tokens.
-fn apply_kvs(line: &str, cb: &mut dyn FnMut(&str, &str)) {
+/// Returns whether the whole line was such pairs; false when part of it was skipped.
+fn apply_kvs(line: &str, cb: &mut dyn FnMut(&str, &str)) -> bool {
+    let mut whole = true;
     let mut pos = 0;
     let bytes = line.as_bytes();
 
@@ -561,6 +590,7 @@ fn apply_kvs(line: &str, cb: &mut dyn FnMut(&str, &str)) {
         }
         if key_start == pos {
             // Non-alphabetic at start — skip this token
+            whole = false;
             while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
                 pos += 1;
             }
@@ -573,6 +603,7 @@ fn apply_kvs(line: &str, cb: &mut dyn FnMut(&str, &str)) {
             pos += 1;
         }
         if pos >= bytes.len() {
+            whole = false; // a key without a value
             break;
         }
 
@@ -586,6 +617,8 @@ fn apply_kvs(line: &str, cb: &mut dyn FnMut(&str, &str)) {
             let value = &line[val_start..pos];
             if pos < bytes.len() {
                 pos += 1; // skip closing quote
+            } else {
+                whole = false;
             }
             value
         } else {
@@ -593,13 +626,36 @@ fn apply_kvs(line: &str, cb: &mut dyn FnMut(&str, &str)) {
             while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b')' {
                 pos += 1;
             }
-            &line[val_start..pos]
+            let value = &line[val_start..pos];
+            // Empty, or the start of a nested block.
+            whole &= !value.is_empty() && !value.contains('(');
+            value
         };
 
         cb(key, value);
     }
+    whole
 }
 
+/// What a game line can say about a game without listing a file of it. Read
+/// and left out: nothing here changes which files make the game whole.
+const GAME_NOTES: [&str; 13] = [
+    "category",
+    "comment",
+    "developer",
+    "language",
+    "manufacturer",
+    "publisher",
+    "region",
+    "releaseday",
+    "releasemonth",
+    "releaseyear",
+    "serial",
+    "version",
+    "year",
+];
+
+/// Takes one field of a file; false when it was not understood.
 #[allow(clippy::too_many_arguments)]
 fn apply_rom_kv(
     key: &str,
@@ -615,37 +671,43 @@ fn apply_rom_kv(
     date: &mut Option<String>,
     loadflag: &mut Option<String>,
     fidelity: &mut CurrentRomFidelity,
-) {
+) -> bool {
     match key {
         "name" => {
-            if !value.is_empty() {
-                *name = Some(value.to_string());
+            if value.is_empty() {
+                return false;
             }
+            *name = Some(value.to_string());
         }
         "size" => {
-            if let Ok(n) = value.parse::<u64>() {
-                *size = Some(n);
-            }
+            let Ok(n) = value.parse::<u64>() else {
+                return false;
+            };
+            *size = Some(n);
         }
         "crc" => {
-            if let Some(n) = normalise_crc32(value) {
-                *crc = Some(n);
-            }
+            let Some(n) = normalise_crc32(value) else {
+                return false;
+            };
+            *crc = Some(n);
         }
         "md5" => {
-            if let Some(n) = normalise_md5(value) {
-                *md5 = Some(n);
-            }
+            let Some(n) = normalise_md5(value) else {
+                return false;
+            };
+            *md5 = Some(n);
         }
         "sha1" => {
-            if let Some(n) = normalise_sha1(value) {
-                *sha1 = Some(n);
-            }
+            let Some(n) = normalise_sha1(value) else {
+                return false;
+            };
+            *sha1 = Some(n);
         }
         "sha256" => {
-            if let Some(n) = normalise_sha256(value) {
-                *sha256 = Some(n);
-            }
+            let Some(n) = normalise_sha256(value) else {
+                return false;
+            };
+            *sha256 = Some(n);
         }
         "status" => {
             *status = Some(value.to_string());
@@ -665,8 +727,11 @@ fn apply_rom_kv(
         "optional" => fidelity.optional = Some(value.to_string()),
         "bios" => fidelity.bios = Some(value.to_string()),
         "region" => fidelity.region = Some(value.to_string()),
-        _ => {}
+        "serial" => {}
+        // `flags`, for one, can say that a dump is bad.
+        _ => return false,
     }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -711,16 +776,19 @@ fn emit_rom_flush(
     *in_rom = false;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_game(
     name: &mut Option<String>,
     desc: &mut Option<String>,
     clone_of: &mut Option<String>,
     fidelity: &mut CurrentGameFidelity,
+    unread: &mut bool,
     roms: &mut Vec<DatRomEntry>,
     games: &mut super::EntrySink<'_>,
     limits: &DatLimits,
 ) -> Result<(), ParseError> {
     let fidelity = std::mem::take(fidelity);
+    let unread = std::mem::take(unread);
     if let Some(game_name) = name.take() {
         if games.len() >= limits.max_entries {
             return Err(ParseError::EntryLimitExceeded {
@@ -740,9 +808,7 @@ fn emit_game(
             rom_of: fidelity.rom_of,
             sample_of: fidelity.sample_of,
             is_bios: fidelity.is_bios,
-            // ClrMamePro has no device concept at all. Every ClrMamePro game
-            // already carries `unsupported_structure = true`, so no dependency
-            // resolution reaches a confident verdict through one regardless.
+            // Not read: a game that states it is refused as unread below.
             is_device: None,
             runnable: fidelity.runnable,
             // ClrMamePro has no safely equivalent software-list `supported`
@@ -762,15 +828,10 @@ fn emit_game(
             original_metadata: DatOriginalMetadata::default(),
             mame_input: None,
             content_classification: DatContentClassification::unknown(),
-            // Fail-closed for set completeness (see `DatGameEntry::unsupported_structure`):
-            // this parser does not currently detect ClrMamePro `disk (...)`,
-            // `sample (...)`, `part (...)`, `dataarea (...)`, or device/
-            // dependency-style blocks at all, so it cannot honestly claim
-            // `false` for any entry - only Logiqx currently proves coverage.
-            // Every set originating here is therefore refused into
-            // NeedsReview by `dat::set` until this parser can prove complete
-            // set-structure observation.
-            unsupported_structure: true,
+            // Fail-closed for set completeness (see
+            // `DatGameEntry::unsupported_structure`): any nested block or
+            // field this parser did not read, and the game may list more.
+            unsupported_structure: unread,
         })?;
     }
     Ok(())
@@ -967,29 +1028,76 @@ mod tests {
         assert_eq!(roms[1].loadflag, None);
     }
 
-    #[test]
-    fn every_game_entry_is_fail_closed_as_unsupported_structure() {
-        // Stage 1 rule: this parser cannot prove full set-structure coverage
-        // for any entry (no disk/sample/part/dataarea/device detection at
-        // all), so every entry it produces claims unsupported_structure
-        // unconditionally - even a perfectly ordinary single-ROM game - so
-        // `dat::set` refuses every ClrMamePro-sourced set into NeedsReview
-        // rather than risking a false Complete on unproven coverage.
-        let content = concat!(
-            "clrmamepro (\n",
-            "\tname Test\n",
-            ")\n",
-            "game (\n",
-            "\tname \"Test Game\"\n",
-            "\trom ( name test.bin size 1024 crc DEADBEEF )\n",
-            ")\n"
-        );
+    fn first_game_is_unread(game: &str) -> bool {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.dat");
-        std::fs::write(&path, content).unwrap();
-        let limits = DatLimits::default();
-        let result = parse_clrmamepro(&path, limits).unwrap();
-        assert!(result.dat.games[0].unsupported_structure);
+        std::fs::write(
+            &path,
+            format!("clrmamepro (\n\tname Test\n)\n{game}\ngame (\n\tname Last\n)\n"),
+        )
+        .unwrap();
+        let parsed = parse_clrmamepro(&path, DatLimits::default()).unwrap();
+        parsed.dat.games[0].unsupported_structure
+    }
+
+    #[test]
+    fn a_game_read_completely_is_known_to_list_only_its_files() {
+        let rom = "rom ( name \"a (b).bin\" size 4 crc DEADBEEF )";
+        for game in [
+            format!("game (\n\tname A\n\t{rom}\n)"),
+            format!(
+                "game (\n\tname \"A (1990)\"\n\tpublisher \"M (UK)\"\n\treleaseyear 1990\n\t{rom}\n\trom ( name c.bin size 4 crc 00000001 serial \"X-1\" )\n)"
+            ),
+        ] {
+            assert!(!first_game_is_unread(&game), "{game}");
+        }
+    }
+
+    #[test]
+    fn a_game_with_anything_not_understood_may_list_more() {
+        let rom = "rom ( name a.bin size 4 crc DEADBEEF )";
+        for game in [
+            format!("game (\n\tname A\n\t{rom}\n\tdisk ( name a sha1 00 )\n)"),
+            format!("game (\n\tname A\n\tdisk (\n\t\tname a\n\t)\n\t{rom}\n)"),
+            format!("game (\n\tname A\n\tsample knock\n\t{rom}\n)"),
+            format!("game (\n\tname A\n\tsomething new\n\t{rom}\n)"),
+            format!("game (\n\tname A\n\tpublisher\n\t{rom}\n)"),
+            format!("game (\n\tname A\n\tpublisher \"M\n\t{rom}\n)"),
+            // Its files on one line with it.
+            format!("game ( name A {rom} )"),
+            // A file over several lines, and one after it.
+            format!("game (\n\tname A\n\trom (\n\t\tname b.bin\n\t\tsize 4\n\t)\n\t{rom}\n)"),
+            // Files that say something unknown, twice, wrong or no name.
+            "game (\n\tname A\n\trom ( name a.bin size 4 crc DEADBEEF flags baddump )\n)".into(),
+            "game (\n\tname A\n\trom ( name a.bin size 4 crc DEADBEEF name b.bin )\n)".into(),
+            "game (\n\tname A\n\trom ( name a.bin size 4 crc DEAD )\n)".into(),
+            "game (\n\tname A\n\trom ( name a.bin size many crc DEADBEEF )\n)".into(),
+            format!("game (\n\tname A\n\trom ( size 4 crc 00000001 )\n\t{rom}\n)"),
+            // Never closed.
+            format!("game (\n\tname A\n\t{rom}"),
+        ] {
+            assert!(first_game_is_unread(&game), "{game}");
+        }
+    }
+
+    #[test]
+    fn what_was_not_read_in_one_game_says_nothing_about_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.dat");
+        std::fs::write(
+            &path,
+            "game (\n\tname A\n\tsample knock\n)\ngame (\n\tname B\n\trom ( name b.bin size 4 crc 00000001 )\n)\n",
+        )
+        .unwrap();
+        let games = parse_clrmamepro(&path, DatLimits::default())
+            .unwrap()
+            .dat
+            .games;
+        let unread: Vec<bool> = games
+            .iter()
+            .map(|game| game.unsupported_structure)
+            .collect();
+        assert_eq!(unread, [true, false]);
     }
 
     /// DAT-o-MATIC offers every No-Intro catalogue in ClrMamePro form with
@@ -1261,14 +1369,14 @@ mod tests {
         assert_eq!(rom.region.as_deref(), Some("maincpu"));
         assert_eq!(detailed.roms[1].offset, None);
         assert_eq!(detailed.roms[1].optional, None);
-        assert!(detailed.unsupported_structure);
+        assert!(!detailed.unsupported_structure);
 
         let ordinary = &result.dat.games[1];
         assert_eq!(ordinary.rom_of, None);
         assert_eq!(ordinary.sample_of, None);
         assert_eq!(ordinary.is_bios, None);
         assert_eq!(ordinary.runnable, None);
-        assert!(ordinary.unsupported_structure);
+        assert!(!ordinary.unsupported_structure);
     }
 
     #[test]

@@ -110,6 +110,7 @@ impl Library {
             catalogue_author: None,
             catalogue_homepage: None,
             catalogue_ecosystem: Some(crate::dat::model::DatEcosystem::NoIntro),
+            downloaded_disks: None,
             catalogue_variant: None,
             unreadable_catalogues: Vec::new(),
             report: AuditReport {

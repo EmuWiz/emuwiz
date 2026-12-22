@@ -23308,6 +23308,7 @@ echo "$out"
             catalogue_author: None,
             catalogue_homepage: None,
             catalogue_ecosystem: None,
+            downloaded_disks: None,
             catalogue_variant: None,
             unreadable_catalogues: Vec::new(),
             report: AuditReport {
@@ -23390,6 +23391,7 @@ echo "$out"
             catalogue_author: None,
             catalogue_homepage: None,
             catalogue_ecosystem: Some(DatEcosystem::MAMEArcade),
+            downloaded_disks: None,
             catalogue_variant: None,
             unreadable_catalogues: Vec::new(),
             report: AuditReport {
@@ -23531,6 +23533,7 @@ echo "$out"
             catalogue_author: Some("No-Intro".to_string()),
             catalogue_homepage: None,
             catalogue_ecosystem: Some(crate::dat::model::DatEcosystem::NoIntro),
+            downloaded_disks: None,
             catalogue_variant: Some(crate::identity_source::no_intro::NoIntroVariant::Unknown),
             unreadable_catalogues: Vec::new(),
             report: AuditReport {

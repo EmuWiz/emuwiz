@@ -137,6 +137,8 @@ pub struct VerificationPreview {
     scope: VerificationScope,
     database_path: PathBuf,
     request: DatAuditRequest,
+    /// The disks of a TOSEC list EmuWiz downloaded itself.
+    downloaded_disks: Option<super::dim_contents::DownloadedDisks>,
     fingerprints: BTreeMap<PathBuf, std::fs::Metadata>,
     // Frozen physical audit population, including descriptor companions that
     // are not Library rows. Only scope.eligible may receive saved identities.
@@ -567,6 +569,8 @@ fn preview_verification(
         },
         database_path,
         request: resolved.to_dat_audit_request(PathBuf::from("/"), limits, None),
+        downloaded_disks: (resolved.tosec_download.as_ref() == Some(&sha256))
+            .then(|| super::dim_contents::DownloadedDisks::of(&parsed.games)),
         fingerprints: BTreeMap::new(),
         targets: CatalogueAuditTargets::default(),
         _snapshot: snapshot,
@@ -1148,6 +1152,7 @@ impl VerificationPreview {
         let mut outcome =
             run_dat_audit_with_targets(&self.request, trusted, cancel, progress, cache, &targets)
                 .map_err(|e| e.to_string())?;
+        outcome.downloaded_disks = self.downloaded_disks.clone();
         // A same-system catalogue may cover only TAP, for example. Decoded ZIP
         // members in other representations cannot authorize a negative identity.
         let incomplete_coverage: BTreeSet<_> = outcome

@@ -964,6 +964,10 @@ pub struct ResolvedCatalogue {
     /// applied from recognition, or one with no record of who set it, never
     /// does.
     pub platform_origin: crate::dat::sources::PlatformProvenance,
+    /// The digest EmuWiz recorded when it downloaded this very list from
+    /// libretro's TOSEC folder; `None` for every other list, whatever it
+    /// calls itself.
+    pub tosec_download: Option<String>,
 }
 
 impl ResolvedCatalogue {
@@ -1297,6 +1301,10 @@ pub fn resolve_catalogue(
                 provenance: local_provenance(entry),
                 assigned_platform: entry.platform.clone(),
                 platform_origin: entry.platform_provenance(),
+                tosec_download: crate::dat::libretro_source::tosec_download(
+                    &entry.path,
+                    &inputs.managed_root.join("custom"),
+                ),
             })
         }
         CatalogueRef::ManagedCurrent {
@@ -1348,6 +1356,7 @@ pub fn resolve_catalogue(
                 },
                 assigned_platform: None,
                 platform_origin: crate::dat::sources::PlatformProvenance::NotSet,
+                tosec_download: None,
             })
         }
     }

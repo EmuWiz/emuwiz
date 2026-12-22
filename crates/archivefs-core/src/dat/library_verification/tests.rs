@@ -2121,6 +2121,190 @@ fn an_x68000_game_counts_only_with_every_disk() {
     assert!(facts.contains("not in this catalogue: b.hdm"), "{facts}");
 }
 
+// ---- The same disks against libretro's copy of the TOSEC list: ClrMamePro
+// text whose game names leave out what tells disks and dumps apart.
+
+/// `(game, file, disk)` rows as that list writes them.
+fn libretro_list(rows: &[(&str, &str, &[u8])]) -> String {
+    let header = crate::dat::dim_contents::header();
+    let games: String = rows
+        .iter()
+        .map(|(game, file, disk)| {
+            let dim = [&header[..], disk].concat();
+            format!(
+                "game (\n\tname \"{game}\"\n\tpublisher \"Maker\"\n\treleaseyear 1990\n\trom ( name \"{file}\" size {} crc {:08X} sha1 {} )\n)\n",
+                dim.len(),
+                crc_of(&dim),
+                sha1_hex(&dim).to_uppercase()
+            )
+        })
+        .collect();
+    format!(
+        "clrmamepro (\n\tname \"Sharp - X68000\"\n\tdescription \"Sharp - X68000\"\n\tversion \"2026.11.14\"\n)\n\n{games}"
+    )
+}
+
+struct Download(String);
+impl crate::identity_source::managed_snapshot::ManagedSourceTransport for Download {
+    fn metadata(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+    ) -> Result<crate::identity_source::managed_snapshot::SourceResponseMetadata, String> {
+        Ok(
+            crate::identity_source::managed_snapshot::SourceResponseMetadata {
+                status: 200,
+                ..Default::default()
+            },
+        )
+    }
+    fn fetch(
+        &self,
+        _url: &str,
+        _headers: &[(String, String)],
+        _maximum_size: u64,
+        destination: &mut dyn Write,
+    ) -> Result<crate::identity_source::managed_snapshot::SourceResponseMetadata, String> {
+        destination
+            .write_all(self.0.as_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok(
+            crate::identity_source::managed_snapshot::SourceResponseMetadata {
+                status: 200,
+                content_length: Some(self.0.len() as u64),
+                ..Default::default()
+            },
+        )
+    }
+}
+
+impl Fixture {
+    /// `list` as a file of the person's own.
+    fn own_list(list: &str) -> Self {
+        let f = Self::new();
+        std::fs::write(&f.dat, list).unwrap();
+        f
+    }
+    /// `list` the way EmuWiz downloads and records libretro's X68000 list.
+    fn downloaded_list(list: &str) -> Self {
+        use crate::dat::libretro_source::{ALLOWED_HOST, download_with, source_for, systems};
+        let mut f = Self::new();
+        let system = systems()
+            .iter()
+            .find(|system| system.file == "Sharp - X68000.dat")
+            .unwrap();
+        let source = source_for(system).unwrap();
+        let root = f.dir.path().join("custom");
+        let resolver = crate::identity_source::net_policy::StaticResolver::new()
+            .with(ALLOWED_HOST, &["185.199.108.133".parse().unwrap()]);
+        let candidate = download_with(&source, &root, &resolver, &Download(list.into())).unwrap();
+        let store = crate::dat::custom_sources::CustomDatLifecycle::new(&source, &root).unwrap();
+        store.activate(&candidate).unwrap();
+        f.dat = store.active_dat_path().unwrap().unwrap();
+        f
+    }
+}
+
+const SHORT: &str = "Game (Disk 1) (Disk A)";
+const FILE_1: &str = "Game (1990)(Maker)(Disk 1 of 2)(Disk A).dim";
+const FILE_1_AGAIN: &str = "Game (1990)(Maker)(Disk 1 of 2)(Disk A)[a].dim";
+const FILE_2: &str = "Game (1990)(Maker)(Disk 2 of 2)(Disk B).dim";
+
+#[test]
+fn a_one_disk_x68000_game_is_verified_by_libretros_list() {
+    let disk = raw_disk(3);
+    let list = libretro_list(&[("Game", "Game (1990)(Maker).dim", &disk)]);
+    for f in [Fixture::own_list(&list), Fixture::downloaded_list(&list)] {
+        let t = f.check_disks(&[("Game.hdm", &disk)]);
+        assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+        assert_eq!(f.saved_state(1).unwrap().0, "verified_single_match");
+    }
+    for f in [Fixture::own_list(&list), Fixture::downloaded_list(&list)] {
+        let t = f.check_disks(&[("Game.hdm", &raw_disk(4))]);
+        assert_eq!(t.verified, 0);
+    }
+}
+
+#[test]
+fn an_x68000_game_counts_only_with_every_disk_of_the_downloaded_list() {
+    let (one, again, two) = (raw_disk(3), raw_disk(5), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        (SHORT, FILE_1_AGAIN, &again),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    // Either dump of the first disk, named alike in the list, goes with it.
+    for first in [&one, &again] {
+        let f = Fixture::downloaded_list(&list);
+        let t = f.check_disks(&[("a.hdm", first), ("b.hdm", &two)]);
+        assert_eq!((t.verified, t.saved), (1, 1), "{:?}", t.unchecked);
+    }
+
+    let f = Fixture::downloaded_list(&list);
+    let t = f.check_disks(&[("a.hdm", &one)]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(
+        facts.contains("disk 1 of 2 match, disk 2 not found"),
+        "{facts}"
+    );
+
+    let f = Fixture::downloaded_list(&list);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &raw_disk(9))]);
+    assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
+    let (_, facts) = f.saved_state(1).unwrap();
+    assert!(facts.contains("not in this catalogue: b.hdm"), "{facts}");
+}
+
+#[test]
+fn a_list_emuwiz_did_not_download_is_not_judged_as_tosecs() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    let f = Fixture::own_list(&list);
+    let t = f.check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+    assert_eq!((t.verified, t.saved), (0, 0));
+
+    // Nor one put where the download was, with other contents, or without
+    // the record of the download.
+    let f = Fixture::downloaded_list(&list);
+    let digest = f.dat.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(f.resolved().tosec_download, Some(digest.clone()));
+    let record = f.dat.parent().unwrap().with_file_name("snapshots");
+    let record = record.join(format!("{digest}.json"));
+    let saved = std::fs::read(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    assert_eq!(f.resolved().tosec_download, None);
+    std::fs::write(&record, saved).unwrap();
+    assert_eq!(f.resolved().tosec_download, Some(digest));
+    let mut other = Fixture::downloaded_list(&list);
+    let copy = other.dir.path().join("copy.dat");
+    std::fs::copy(&other.dat, &copy).unwrap();
+    other.dat = copy;
+    assert_eq!(other.resolved().tosec_download, None);
+}
+
+#[test]
+fn an_entry_of_the_downloaded_list_with_more_than_its_disk_is_not_whole() {
+    let disk = raw_disk(3);
+    let list = libretro_list(&[("Game", "Game (1990)(Maker).dim", &disk)]);
+    for more in [
+        "\trom ( name \"other.dim\" size 4 crc 00000001 )\n)\n",
+        "\tdisk ( name \"other\" sha1 00 )\n)\n",
+    ] {
+        let list = format!("{}{more}", list.strip_suffix(")\n").unwrap());
+        let t = Fixture::downloaded_list(&list).check_disks(&[("Game.hdm", &disk)]);
+        assert_eq!(
+            (t.verified, t.ambiguous),
+            (0, 1),
+            "{more}: {:?}",
+            t.unchecked
+        );
+    }
+}
+
 #[test]
 fn an_x68000_disk_behind_an_unknown_header_is_only_likely() {
     let disk = raw_disk(3);

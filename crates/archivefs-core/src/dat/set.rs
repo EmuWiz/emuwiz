@@ -61,13 +61,12 @@
 //!   only for a set that actually declares a required disk - it never
 //!   downgrades an unrelated ROM-only set just because some other directory
 //!   in the same scan had a traversal error.
-//! - **ClrMamePro is fail-closed unconditionally.** That parser does not
-//!   currently detect *any* of the structure above - no disk/sample/part/
-//!   dataarea/device detection at all - so it cannot honestly claim `false`
-//!   for `unsupported_structure` on any entry. Every ClrMamePro-sourced game
-//!   sets it `true` at parse time, and therefore every set built from it is
-//!   [`NeedsReviewReason::UnsupportedSetStructure`] until that parser can
-//!   prove complete set-structure observation, never `Complete`.
+//! - **ClrMamePro is fail-closed for whatever it did not read.** That parser
+//!   represents none of the structure above, so a game with any of it, or
+//!   with anything else it did not understand, is `unsupported_structure` and
+//!   its sets are [`NeedsReviewReason::UnsupportedSetStructure`], never
+//!   `Complete`. Only a game of which every field was read is judged by its
+//!   files.
 //! - **A duplicate `game_name` is never resolved by first match.** If the
 //!   touched name is not unique in `games`, every candidate is left
 //!   [`NeedsReviewReason::DuplicateGameName`] - picking the first match would
@@ -3826,12 +3825,10 @@ mod tests {
     // -- Codex hostile-review fixes -----------------------------------------
 
     #[test]
-    fn a_clrmamepro_sourced_set_can_never_become_complete() {
-        // ClrMamePro's parser sets `unsupported_structure: true`
-        // unconditionally (see the ClrMamePro parser module doc) - this
-        // simulates that output directly: a perfectly ordinary, single-ROM,
-        // fully-verified game, with only the flag set exactly as that
-        // parser would produce it.
+    fn a_set_the_parser_did_not_read_completely_can_never_become_complete() {
+        // A parser sets `unsupported_structure` for a game it did not read
+        // completely (see the ClrMamePro parser module doc): an ordinary,
+        // single-ROM, fully-verified game with only that flag set.
         let mut cmp_game = game("Ordinary Game", vec![rom("game.bin", None)]);
         cmp_game.unsupported_structure = true;
         let games = vec![cmp_game];
@@ -3844,7 +3841,7 @@ mod tests {
         assert_eq!(
             resolutions[0].state,
             SetState::NeedsReview(NeedsReviewReason::UnsupportedSetStructure),
-            "a ClrMamePro-sourced set must never reach Complete, however ordinary it looks"
+            "it may list more files than were read, however ordinary it looks"
         );
     }
 

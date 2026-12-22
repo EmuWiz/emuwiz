@@ -320,6 +320,10 @@ pub struct DatAuditOutcome {
     /// text heuristic. `None` for a combined multi-source audit.
     #[serde(default)]
     pub catalogue_ecosystem: Option<DatEcosystem>,
+    /// Set by the library check for a TOSEC list that EmuWiz itself
+    /// downloaded, going by its own record of that download.
+    #[serde(skip)]
+    pub downloaded_disks: Option<crate::dat::dim_contents::DownloadedDisks>,
     /// A No-Intro representation stated by the DAT header and classified by
     /// the existing importer. `None` means this is not a No-Intro catalogue;
     /// `Some(Unknown)` is an inspected No-Intro catalogue whose header did
@@ -1074,6 +1078,7 @@ pub fn run_dat_audit_with_targets(
         catalogue_author,
         catalogue_homepage,
         catalogue_ecosystem,
+        downloaded_disks: None,
         catalogue_variant,
         content: DatAuditContentOutcome {
             selection: content_selection,
@@ -1866,6 +1871,7 @@ pub fn run_combined_dat_audit_with_targets(
         catalogue_author: None,
         catalogue_homepage: None,
         catalogue_ecosystem: None,
+        downloaded_disks: None,
         catalogue_variant: None,
         content: DatAuditContentOutcome {
             selection: ContentSelectionPolicy::AllEntries,
