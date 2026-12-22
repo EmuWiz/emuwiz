@@ -56,11 +56,14 @@ fn user_flatpak_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/flatpak"))
 }
 
-/// The permission files of the install that will actually run the app: the
-/// user installation when the app is installed there, else the system one.
-/// Later files override earlier ones, as Flatpak applies them.
+/// The permission files that apply to the app, in the order Flatpak applies
+/// them (later overrides earlier): the manifest, then the overrides of the
+/// installation it is installed in, then the user's own overrides (they apply
+/// to a system install too). Only the install that will actually run is read:
+/// the user installation when the app is installed there, else the system one.
 fn permission_files(app_id: &str) -> Vec<PathBuf> {
-    if let Some(user) = user_flatpak_dir()
+    let user = user_flatpak_dir();
+    if let Some(user) = &user
         && user.join("app").join(app_id).exists()
     {
         return vec![
@@ -71,13 +74,18 @@ fn permission_files(app_id: &str) -> Vec<PathBuf> {
             user.join("overrides").join(app_id),
         ];
     }
-    vec![
+    let mut files = vec![
         PathBuf::from("/var/lib/flatpak/app")
             .join(app_id)
             .join("current/active/metadata"),
         PathBuf::from("/var/lib/flatpak/overrides/global"),
         PathBuf::from("/var/lib/flatpak/overrides").join(app_id),
-    ]
+    ];
+    if let Some(user) = user {
+        files.push(user.join("overrides/global"));
+        files.push(user.join("overrides").join(app_id));
+    }
+    files
 }
 
 /// Folders Flatpak never shows an app from the host, whatever the permissions

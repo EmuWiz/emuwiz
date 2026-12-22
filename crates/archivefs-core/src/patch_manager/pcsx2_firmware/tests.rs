@@ -1286,3 +1286,89 @@ fn a_backslash_matters_only_when_a_grant_is_needed() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_link_in_the_apps_own_folder_that_points_outside_is_still_made_visible() {
+    let root = fixture_root("grants-own-link");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let outside = root.join("usb-drive");
+    write_bios(&outside, "real.bin", BIOS_BYTES);
+    let own_bios = profile_root.join("bios");
+    fs::create_dir_all(&own_bios).unwrap();
+    symlink(outside.join("real.bin"), own_bios.join("a.bin")).unwrap();
+    write_ini(&profile_root, "[Filenames]\nBIOS = a.bin\n");
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    assert_eq!(
+        grants,
+        vec![fs::canonicalize(outside.join("real.bin")).unwrap()],
+        "the file inside the app's folder needs nothing; the real file outside does"
+    );
+    // Read-write access to the drive already there: nothing is added.
+    let writable = |_: &std::path::Path| FlatpakAccess::ReadWrite;
+    assert!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &writable)
+            .unwrap()
+            .is_empty()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_uncertain_bios_is_not_refused_when_the_sandbox_already_sees_the_folder_read_only() {
+    let root = fixture_root("grants-uncertain");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let folder = root.join("shared-bios");
+    write_bios(&folder, "one.bin", &big_bios(1));
+    write_bios(&folder, "two.bin", &big_bios(2));
+    write_ini(
+        &profile_root,
+        &format!("[Folders]\nBios = {}\n", folder.display()),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![
+        record_for("one", &big_bios(1)),
+        record_for("two", &big_bios(2)),
+    ];
+    let selection = selected(&profile, &evidence);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Ambiguous { .. }
+    ));
+    let read_only = |_: &std::path::Path| FlatpakAccess::ReadOnly;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &read_only),
+        Ok(Vec::new())
+    );
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &none),
+        Err(selection.summary())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn access_added_by_the_user_and_removed_by_the_user_follow_flatpaks_order() {
+    let entries = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    let home = Some(std::path::Path::new("/home/u"));
+    let path = std::path::Path::new("/mnt/usbdrive/bios/a.bin");
+    // System manifest, system overrides, then the user's overrides.
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/usbdrive", "!/mnt/usbdrive"]), path, home),
+        FlatpakAccess::None,
+        "the user removed what the system gave"
+    );
+    assert_eq!(
+        access_from_entries(&entries(&["/mnt/other", "/mnt/usbdrive:ro"]), path, home),
+        FlatpakAccess::ReadOnly,
+        "the user added it"
+    );
+}

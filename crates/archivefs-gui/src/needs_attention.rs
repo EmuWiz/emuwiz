@@ -227,7 +227,7 @@ impl ArchiveFsApp {
                 _ => None,
             };
             snapshot.merge(launch_attention(
-                &self.build_launch_readiness_input(live),
+                &self.build_shown_launch_readiness_input(live),
                 self.archive_context.focused.as_deref(),
             ));
             if let Some(page) = &self.rom_organisation_page {

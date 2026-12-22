@@ -698,91 +698,96 @@ pub fn pcsx2_bios_read_grants(
     selection: &Pcsx2BiosSelection,
     app_id: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
+    pcsx2_bios_read_grants_with(profile, selection, &|path| {
+        app_id.map_or(FlatpakAccess::None, |id| flatpak_existing_access(id, path))
+    })
+}
+
+/// [`pcsx2_bios_read_grants`] with the sandbox's existing access given by
+/// `access` (what Flatpak's own permission files say).
+pub fn pcsx2_bios_read_grants_with(
+    profile: &Pcsx2Profile,
+    selection: &Pcsx2BiosSelection,
+    access: &dyn Fn(&Path) -> FlatpakAccess,
+) -> Result<Vec<PathBuf>, String> {
     let own = flatpak_own_folder(&profile.configuration_path)
         .map(|own| fs::canonicalize(&own).unwrap_or(own));
-    let covered = |path: &Path| {
-        own.as_ref().is_some_and(|own| path.starts_with(own))
-            || app_id
-                .is_some_and(|id| flatpak_existing_access(id, path) == FlatpakAccess::ReadWrite)
+    let inside_own = |path: &Path| own.as_ref().is_some_and(|own| path.starts_with(own));
+    let gate = PathGate::new();
+    let did_not_answer = |what: &Path| {
+        format!(
+            "the BIOS {} could not be located for the sandbox (the storage did not answer or the link is broken)",
+            tidy(what)
+        )
     };
-    // Is a grant needed at all? Not when the BIOS folder is the app's own or
-    // the sandbox already has full access to it.
-    let real_folder_now =
-        fs::canonicalize(&selection.folder).unwrap_or_else(|_| selection.folder.clone());
-    if covered(&real_folder_now) {
+
+    // Not a BIOS EmuWiz called ready: nothing to hand over, but Play must not
+    // start into a sandbox that cannot see the folder at all. Seeing it in any
+    // way (the app's own folder, or read-only or read-write access it already
+    // has) counts: a start that worked before is not refused.
+    let Pcsx2BiosVerificationOutcome::Verified(verified) = &selection.outcome else {
+        let folder = selection.folder.clone();
+        let Some(real_folder) = gate.ask(&selection.folder, move || fs::canonicalize(&folder).ok())
+        else {
+            return Err(did_not_answer(&selection.folder));
+        };
+        let real_folder = real_folder.unwrap_or_else(|| selection.folder.clone());
+        return if inside_own(&real_folder) || access(&real_folder) != FlatpakAccess::None {
+            Ok(Vec::new())
+        } else {
+            Err(selection.summary())
+        };
+    };
+
+    // A BIOS that is ready: look at the path PCSX2 opens AND at the real file
+    // it leads to, whatever folder they are in (a link in the app's own folder
+    // may point to another drive).
+    let named = verified.path.clone();
+    let name = named.file_name().map(std::ffi::OsString::from);
+    let look = named.clone();
+    let found = gate.ask(&selection.folder, move || {
+        let real_folder = fs::canonicalize(look.parent()?).ok()?;
+        let real_file = fs::canonicalize(&look).ok()?;
+        Some((real_folder, real_file))
+    });
+    let Some((real_folder, real_file)) = found.flatten() else {
+        return Err(did_not_answer(&named));
+    };
+    let by_name = match name {
+        Some(name) => real_folder.join(name),
+        None => real_file.clone(),
+    };
+    let needs = |path: &Path| !inside_own(path) && access(path) != FlatpakAccess::ReadWrite;
+    let wanted: Vec<PathBuf> = [by_name.clone(), real_file]
+        .into_iter()
+        .filter(|path| needs(path))
+        .fold(Vec::new(), |mut all, path| {
+            if !all.contains(&path) {
+                all.push(path);
+            }
+            all
+        });
+    if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    // A grant is needed, so what PCSX2 will load must be a BIOS EmuWiz called
-    // ready: otherwise Play must not start into a sandbox with no BIOS folder.
-    let Pcsx2BiosVerificationOutcome::Verified(verified) = &selection.outcome else {
-        return Err(selection.summary());
-    };
-    let named = verified.path.clone();
-    if named.to_string_lossy().contains('\\') {
+    // Only now that a grant is needed: what a grant cannot carry.
+    if wanted.iter().any(|p| p.to_string_lossy().contains('\\')) {
         return Err(format!(
             "the BIOS path {} contains a backslash, which a sandbox grant cannot carry",
             tidy(&named)
         ));
     }
-    let name = named.file_name().map(std::ffi::OsString::from);
-    let look = named.clone();
-    let answered = PathGate::new().ask(&selection.folder, move || {
-        let real_folder = fs::canonicalize(look.parent()?).ok()?;
-        let real_file = fs::canonicalize(&look).ok()?;
-        Some((real_folder, real_file))
-    });
-    let Some((real_folder, real_file)) = answered.flatten() else {
-        return Err(format!(
-            "the BIOS {} could not be located for the sandbox (the storage did not answer or the link is broken)",
-            tidy(&named)
-        ));
-    };
-    // The folder as PCSX2's settings name it, with `..` folded away, must be
-    // the real folder: a link in the folder's own path would not exist inside
-    // the sandbox, so PCSX2 could not open the file by the name its settings give.
-    if lexical_normal(&selection.folder) != real_folder {
+    // The folder as PCSX2's settings name it (`..` folded) must be the real
+    // folder: a link in the folder's own path would not exist inside the
+    // sandbox. Only matters when the named path itself needs a grant.
+    if wanted.contains(&by_name) && lexical_normal(&selection.folder) != real_folder {
         return Err(format!(
             "PCSX2's BIOS folder {} is reached through a link to {}; give PCSX2 the real folder in its settings so the sandbox can open it",
             tidy(&selection.folder),
             real_folder.display()
         ));
     }
-    let by_name = match name {
-        Some(name) => real_folder.join(name),
-        None => real_file.clone(),
-    };
-    let mut grants: Vec<PathBuf> = Vec::new();
-    for path in [by_name, real_file] {
-        if !covered(&path) && !grants.contains(&path) {
-            grants.push(path);
-        }
-    }
-    Ok(grants)
-}
-
-/// One line for the details when the BIOS folder is outside PCSX2's own
-/// folder and the sandbox has no write access to it: PCSX2 can read the BIOS
-/// but cannot save its console settings (the `.nvm` and `.mec` files) there.
-/// Reads files: call it where the selection is made (a worker), never while a
-/// page is drawn.
-pub fn pcsx2_bios_read_only_note(
-    profile: &Pcsx2Profile,
-    selection: &Pcsx2BiosSelection,
-) -> Option<String> {
-    let app_id = flatpak_app_id_of(&profile.configuration_path)?;
-    let own = flatpak_own_folder(&profile.configuration_path)?;
-    let folder = fs::canonicalize(&selection.folder).unwrap_or_else(|_| selection.folder.clone());
-    let own = fs::canonicalize(&own).unwrap_or(own);
-    if folder.starts_with(&own)
-        || flatpak_existing_access(&app_id, &folder) == FlatpakAccess::ReadWrite
-    {
-        return None;
-    }
-    Some(
-        "PCSX2 reads this BIOS folder but cannot write to it, so it cannot save console settings \
-         (language, clock) there; EmuWiz never changes your BIOS folder."
-            .to_string(),
-    )
+    Ok(wanted)
 }
 
 /// `a/b/../c` as `a/c` without touching the disk (a link in the path is not followed).
@@ -798,6 +803,36 @@ fn lexical_normal(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// One line for the details when the BIOS folder is outside PCSX2's own
+/// folder and the sandbox has no write access to it: PCSX2 can read the BIOS
+/// but cannot save its console settings (the `.nvm` and `.mec` files) there.
+/// Reads files: call it where the selection is made (a worker), never while a
+/// page is drawn.
+pub fn pcsx2_bios_read_only_note(
+    profile: &Pcsx2Profile,
+    selection: &Pcsx2BiosSelection,
+) -> Option<String> {
+    let app_id = flatpak_app_id_of(&profile.configuration_path)?;
+    let own = flatpak_own_folder(&profile.configuration_path)?;
+    // The folder's real place is looked up through the gate: a share that does
+    // not answer gives no note, never a wait.
+    let looked = selection.folder.clone();
+    let folder = PathGate::new().ask(&selection.folder, move || {
+        fs::canonicalize(&looked).unwrap_or(looked)
+    })?;
+    let own = fs::canonicalize(&own).unwrap_or(own);
+    if folder.starts_with(&own)
+        || flatpak_existing_access(&app_id, &folder) == FlatpakAccess::ReadWrite
+    {
+        return None;
+    }
+    Some(
+        "PCSX2 reads this BIOS folder but cannot write to it, so it cannot save console settings \
+         (language, clock) there; EmuWiz never changes your BIOS folder."
+            .to_string(),
+    )
 }
 
 /// The files [`pcsx2_profile_bios_verification`] reads its answer from: the
