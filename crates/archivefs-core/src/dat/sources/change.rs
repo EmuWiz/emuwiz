@@ -15,6 +15,8 @@ pub struct ListChange {
     pub after: DatSourcesRevision,
     pub added: Vec<DatSourceEntry>,
     pub taken_out: Option<TakenOut>,
+    /// Entries whose system EmuWiz filled in by itself, as saved.
+    pub recognised: Vec<DatSourceEntry>,
 }
 
 /// Entries taken off the list, as [`DatSourceRegistry::remove_recorded`]
@@ -37,6 +39,18 @@ impl DatSourceRegistry {
         for entry in &change.added {
             if self.get(&entry.id).is_none() {
                 self.entries.push(entry.clone());
+            }
+        }
+        for saved in &change.recognised {
+            // A system chosen here meanwhile stays.
+            if let Some(entry) = self.get_mut(&saved.id)
+                && entry.platform.is_none()
+            {
+                entry.platform = saved.platform.clone();
+                entry.platform_recognised_from = saved.platform_recognised_from.clone();
+                entry.recognition_receipt = saved.recognition_receipt.clone();
+                entry.platform_chosen_by_person = saved.platform_chosen_by_person;
+                entry.automatic_system_declined = saved.automatic_system_declined;
             }
         }
     }

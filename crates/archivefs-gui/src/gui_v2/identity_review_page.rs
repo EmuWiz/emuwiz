@@ -16,6 +16,7 @@ use eframe::egui;
 use std::path::Path;
 
 mod contextual_actions;
+pub(super) mod get_catalogue;
 pub(super) mod selected_evidence;
 
 /// Heights for the Choose system window's two scrolling parts: the system
@@ -116,6 +117,8 @@ pub(super) struct ReviewUi {
     /// The system choices History lists (its page state is taken while it draws).
     pub history_choices: super::history_system_choices::State,
     pub removed_catalogues: super::history_removed_catalogues::State,
+    /// "Get the catalogue and check this game", and what it last said.
+    pub get_catalogue: get_catalogue::State,
     /// Set when a setup page was opened from a review, so it can offer a way back.
     pub dat_context: Option<(i64, String)>,
 }
@@ -405,6 +408,7 @@ impl App {
                             &mut route,
                             &mut choose_system,
                         );
+                        self.show_catalogue_step(ui, game, &review);
                     });
                 }
                 ui.add_space(8.0);
@@ -788,8 +792,8 @@ pub(super) fn setup_verification_route(platform: Option<&str>) -> Route {
 
 fn verification_guidance(review: &Review) -> String {
     let mut guidance: String = match &review.state {
-        ReviewState::NoData { reference_source_exists:true } => "Install compatible identification data, then select it in Check Games. Preview the library population and confirm verification; installation alone does not check or verify any game.".into(),
-        ReviewState::NotCompared => "No completed content check is recorded for this game. If a trusted catalogue is already set up for this system, use Check this game on Game Details: you see a preview first and nothing is checked until you confirm. If not, set one up first. The game remains Not checked until that check completes.".into(),
+        ReviewState::NoData { reference_source_exists:true } => "EmuWiz recognises games by comparing them with a catalogue: a list of known good copies. There is none for this system yet.".into(),
+        ReviewState::NotCompared => "No completed content check is recorded for this game yet. Checking reads only this game's file and never changes it.".into(),
         ReviewState::NoMatch(super::identity_review::NoMatchReason::NoUsableEvidence) => "No usable content-verification result is recorded. This does not prove that the file is bad. A check may still be required, or its format/evidence may be unsupported or unavailable; Preview explains what can be checked. Catalogue installation is not a Verified match.".into(),
         _ => return review.explanation(),
     };
