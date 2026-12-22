@@ -5304,6 +5304,15 @@ impl PlatformProvenanceClass {
     }
 }
 
+/// [`PlatformProvenanceClass::vouches_for_disc_identity`] for a recorded
+/// source. A folder the person confirmed ("Detect Systems") is their own
+/// choice too, so it vouches like a choice for the single game.
+#[must_use]
+pub fn platform_source_vouches_for_disc_identity(source: &str) -> bool {
+    source == CONFIRMED_FOLDER_SOURCE
+        || PlatformProvenanceClass::of(source).vouches_for_disc_identity()
+}
+
 /// A system an exact catalogue match disagrees with, left unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PlatformCorrectionReview {
@@ -12780,9 +12789,9 @@ fn persist_one_folder(
                 identity_platform,
                 IdentityPlatform::PlayStation2 | IdentityPlatform::Wii
             ) || (identity_platform == IdentityPlatform::Xbox
-                && assignment.as_ref().is_some_and(|(_, source)| {
-                    PlatformProvenanceClass::of(source).vouches_for_disc_identity()
-                }))
+                && assignment
+                    .as_ref()
+                    .is_some_and(|(_, source)| platform_source_vouches_for_disc_identity(source)))
             {
                 // A game reached through a library link is read through it
                 // (read-only; see `TrustedRoots::with_library_links`).

@@ -1415,6 +1415,8 @@ impl App {
         self.saves_states.matched_library = Some(Arc::as_ptr(&self.library) as usize);
         // Xbox drives are read again with the saves.
         self.saves_states.xbox.drives = None;
+        // A failed title-ID read is tried again (its drive may be back).
+        self.saves_states.xbox.forget_failed_title_reads();
         self.saves_states.error = None;
         // Finding the save locations, reading the person's remembered game
         // choices and matching states by file name all happen in the worker

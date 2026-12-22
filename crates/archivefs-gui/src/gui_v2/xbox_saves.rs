@@ -53,6 +53,101 @@ pub(super) struct State {
     /// keyed by the exact file they were read from. Kept for this session;
     /// the next library scan records them.
     pub(super) title_ids: BTreeMap<TitleKey, Result<String, String>>,
+    /// The title-ID read under way, on its own thread (never the shared
+    /// worker, so a disc that stops answering holds nothing else up).
+    title_read: Option<TitleRead>,
+}
+
+/// A title-ID read on its own thread.
+struct TitleRead {
+    key: TitleKey,
+    started: std::time::Instant,
+    answer: std::sync::mpsc::Receiver<Result<String, String>>,
+}
+
+/// After this long a read that has not answered is shown as not answering,
+/// with Try again; its thread is left to end by itself.
+const TITLE_READ_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What the page shows for a title-ID read.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TitleReadState {
+    Done(Result<String, String>),
+    Reading,
+    NotAnswering,
+}
+
+impl State {
+    /// Starts reading `key`'s title ID with `read` on a thread of its own,
+    /// unless a read is already under way.
+    pub(super) fn start_title_read(
+        &mut self,
+        key: TitleKey,
+        context: Option<egui::Context>,
+        read: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        if self.title_read.is_some() {
+            return;
+        }
+        let (sender, answer) = std::sync::mpsc::channel();
+        super::backend::spawn_worker(move || {
+            let _ = sender.send(read());
+            if let Some(context) = context {
+                context.request_repaint();
+            }
+        });
+        self.title_read = Some(TitleRead {
+            key,
+            started: std::time::Instant::now(),
+            answer,
+        });
+    }
+
+    /// What is known about `key`'s title ID now. Never waits.
+    pub(super) fn title_read_state(&mut self, key: TitleKey) -> Option<TitleReadState> {
+        if let Some(read) = &self.title_read {
+            match read.answer.try_recv() {
+                Ok(result) => {
+                    let done = read.key;
+                    self.title_read = None;
+                    self.title_ids.insert(done, result);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let done = read.key;
+                    self.title_read = None;
+                    self.title_ids.insert(
+                        done,
+                        Err("the read stopped unexpectedly; nothing was changed".into()),
+                    );
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) if read.key == key => {
+                    return Some(if read.started.elapsed() >= TITLE_READ_PATIENCE {
+                        TitleReadState::NotAnswering
+                    } else {
+                        TitleReadState::Reading
+                    });
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.title_ids.get(&key).cloned().map(TitleReadState::Done)
+    }
+
+    /// Try again: forget this game's failed or unanswered read.
+    pub(super) fn retry_title_read(&mut self, key: TitleKey) {
+        if self.title_read.as_ref().is_some_and(|read| read.key == key) {
+            self.title_read = None;
+        }
+        if self.title_ids.get(&key).is_some_and(Result::is_err) {
+            self.title_ids.remove(&key);
+        }
+    }
+
+    /// Looking for saves again forgets every failed read, so a disc that is
+    /// back (a drive plugged in again) is read again.
+    pub(super) fn forget_failed_title_reads(&mut self) {
+        self.title_ids.retain(|_, result| result.is_ok());
+    }
 }
 
 /// The exact library file a title ID was read from: (archive id, size,
@@ -93,29 +188,73 @@ pub(super) fn title_route(archive: &archivefs_core::PersistedArchive) -> TitleRo
     {
         return TitleRoute::Recorded(id.to_string());
     }
-    let trusted = archive.platform_source.as_deref().is_some_and(|source| {
-        archivefs_core::PlatformProvenanceClass::of(source).vouches_for_disc_identity()
-    });
-    if !trusted {
-        return TitleRoute::Guessed;
-    }
     let direct = archive.archive_kind == "direct_game_image"
         && archive
             .absolute_path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| ["iso", "xiso", "xbe"].contains(&e.to_ascii_lowercase().as_str()));
-    if direct {
+    // Said first: confirming the system would not help a packed game.
+    if !direct {
+        return TitleRoute::Packed;
+    }
+    let trusted = archive
+        .platform_source
+        .as_deref()
+        .is_some_and(archivefs_core::platform_source_vouches_for_disc_identity);
+    if trusted {
         TitleRoute::Read
     } else {
-        TitleRoute::Packed
+        TitleRoute::Guessed
     }
 }
 
 /// Said when the system was guessed from a name.
-pub(super) const TITLE_GUESSED: &str = "EmuWiz worked out this game's system from its folder or file name, and a name cannot say which saves on the drive are its. Choose system on the game's page and confirm Xbox (or choose Xbox for its folder in Sources), then EmuWiz reads the game's title ID from the disc. Saves are never matched by name alone.";
+pub(super) const TITLE_GUESSED: &str = "EmuWiz worked out this game's system from its folder or file name, and a name cannot say which saves on the drive are its. Confirm that it is an Original Xbox game, for this game or for every game in its folder; EmuWiz then reads the game's title ID from the disc. Saves are never matched by name alone.";
+
+/// The two ways to confirm a guessed Xbox system, right where the player
+/// reads why their saves cannot be shown: for this game (the existing
+/// Choose system review) or for every game in its Xbox folder (the existing
+/// Detect Systems preview, ticked for this folder). Both are the person's
+/// choice, shown before anything changes, with Undo.
+fn confirm_xbox_buttons(ui: &mut egui::Ui, app: &mut super::App, game: &super::library::Game) {
+    let system = game
+        .archive
+        .platform
+        .as_deref()
+        .and_then(archivefs_core::canonical_platform_for_alias)
+        .unwrap_or("Xbox");
+    let folder =
+        archivefs_core::confirmed_folders::suggested_folder(&game.archive.absolute_path, system);
+    let mut open_folder = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Confirm Xbox for this game…")
+            .on_hover_text("Opens Choose system for this game. You see what changes before anything is saved, and you can undo it.")
+            .clicked()
+        {
+            app.go(super::Route::ReviewIdentity(game.archive.id));
+        }
+        if let Some(folder) = folder {
+            let name = folder.file_name().map_or_else(
+                || folder.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            if ui
+                .button(format!("Use Xbox for every game in \"{name}\"…"))
+                .on_hover_text("Shows what confirming this folder would do before anything changes. Your choice, not identification; you can undo it. No file is moved, renamed or changed.")
+                .clicked()
+            {
+                open_folder = Some((folder, system.to_string()));
+            }
+        }
+    });
+    if let Some(wanted) = open_folder {
+        app.open_folder_systems(Some(wanted));
+    }
+}
 /// Said when the game is inside a compressed file.
-pub(super) const TITLE_PACKED: &str = "This game is inside a compressed file. EmuWiz does not read through a whole compressed disc just to find its title ID, so it cannot tell which saves on the drive are this game's. A disc image that is not compressed (.iso) can be matched.";
+pub(super) const TITLE_PACKED: &str = "This game is not stored as a plain disc image (for example, it is in a .zip or .7z file). EmuWiz does not read through it just to find its title ID, so it cannot tell which saves on the drive are this game's. A plain disc image (.iso) can be matched.";
 
 #[derive(Clone, Default)]
 pub(super) struct DriveHistory {
@@ -132,12 +271,6 @@ pub(super) struct DriveHistory {
 
 pub(super) enum Job {
     Read,
-    /// Read one game's Xbox title ID from its disc image.
-    TitleId {
-        key: TitleKey,
-        path: PathBuf,
-        platform: Option<String>,
-    },
     Export {
         drive: PathBuf,
         title_id: String,
@@ -169,7 +302,6 @@ pub(super) enum Job {
 
 pub(super) enum Outcome {
     Read(Vec<DriveSaves>, BTreeMap<PathBuf, DriveHistory>),
-    TitleId(TitleKey, Result<String, String>),
     Exported(Result<PathBuf, String>),
     BackedUp(Result<(), String>),
     Previewed(Result<(Box<SaveSnapshot>, Box<DriveRestorePreview>), String>),
@@ -237,11 +369,6 @@ pub(super) fn run(job: Job) -> Outcome {
             let history = history_of(&drives, &eeproms);
             Outcome::Read(drives, history)
         }
-        Job::TitleId {
-            key,
-            path,
-            platform,
-        } => Outcome::TitleId(key, read_title_id(&path, platform.as_deref())),
         Job::Backup {
             drive,
             profile,
@@ -347,6 +474,10 @@ pub(super) fn read_title_id(
     platform: Option<&str>,
 ) -> Result<String, String> {
     use archivefs_core::game_identity::IdentityKind;
+    // Counted against the storage's reader budget; storage that is not
+    // answering is not read.
+    let _permit = crate::storage_gate::permit_waiting(path, 0)
+        .map_err(|refused| refused.sentence().trim_end_matches('.').to_lowercase())?;
     let report = archivefs_core::game_identity::inspect_library_game_identity(path, platform);
     if let Some(id) = report.verified_xbox_title_id() {
         return Ok(id.to_string());
@@ -414,16 +545,6 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             state.drives = Some(drives);
             state.history = history;
             ("Xbox drives checked. No files were changed.".into(), true)
-        }
-        Outcome::TitleId(key, result) => {
-            let ok = result.is_ok();
-            state.title_ids.insert(key, result);
-            let message = if ok {
-                "Read this game's Xbox title ID from the disc. No files were changed."
-            } else {
-                "Could not read this game's Xbox title ID. No files were changed."
-            };
-            (message.into(), ok)
         }
         Outcome::BackedUp(result) => {
             state.drives = None;
@@ -578,6 +699,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
         TitleRoute::Recorded(id) => Some(id),
         TitleRoute::Guessed => {
             ui.label(TITLE_GUESSED);
+            confirm_xbox_buttons(ui, app, game);
             None
         }
         TitleRoute::Packed => {
@@ -586,29 +708,40 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
         }
         TitleRoute::Read => {
             let key = title_key(&game.archive);
-            match app.saves_states.xbox.title_ids.get(&key).cloned() {
-                Some(Ok(id)) => Some(id),
-                Some(Err(why)) => {
+            let state = &mut app.saves_states.xbox;
+            let mut retry = false;
+            let id = match state.title_read_state(key) {
+                Some(TitleReadState::Done(Ok(id))) => Some(id),
+                Some(TitleReadState::Done(Err(why))) => {
                     ui.label(format!(
-                        "EmuWiz could not read this game's Xbox title ID from the disc ({why}), so it cannot tell which saves on the drive are its. Saves are never matched by name alone."
+                        "EmuWiz could not read this game's Xbox title ID from the disc ({why}), so it cannot tell which saves on the drive are its. Nothing was changed. Saves are never matched by name alone."
                     ));
+                    retry = ui.button("Try again").clicked();
                     None
                 }
-                None => {
-                    if app.saves_states.xbox.job.is_none() {
-                        app.start_xbox_saves(
-                            "Reading the game's Xbox title ID",
-                            Job::TitleId {
-                                key,
-                                path: game.archive.absolute_path.clone(),
-                                platform: game.archive.platform.clone(),
-                            },
-                        );
-                    }
+                Some(TitleReadState::NotAnswering) => {
+                    ui.label("The disc is not answering, so EmuWiz cannot read this game's title ID now. Nothing was changed. Check that its drive is connected, then try again.");
+                    retry = ui.button("Try again").clicked();
+                    None
+                }
+                Some(TitleReadState::Reading) => {
                     ui.weak("Reading this game's title ID from the disc…");
                     None
                 }
+                None => {
+                    let path = game.archive.absolute_path.clone();
+                    let platform = game.archive.platform.clone();
+                    state.start_title_read(key, Some(ui.ctx().clone()), move || {
+                        read_title_id(&path, platform.as_deref())
+                    });
+                    ui.weak("Reading this game's title ID from the disc…");
+                    None
+                }
+            };
+            if retry {
+                state.retry_title_read(key);
             }
+            id
         }
     };
     let Some(title_id) = title_id else {
@@ -1008,6 +1141,90 @@ mod tests {
         }
     }
 
+    fn settle_read(state: &mut State, key: TitleKey) -> TitleReadState {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match state.title_read_state(key) {
+                Some(TitleReadState::Reading) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Some(answer) => return answer,
+                None => panic!("no read for {key:?}"),
+            }
+        }
+    }
+
+    /// A disc that never answers holds nothing else up: the read has its
+    /// own thread, the page's shared job slot stays free, another drive job
+    /// still finishes, and after the patience the page offers Try again.
+    #[test]
+    fn a_title_read_that_never_returns_holds_nothing_up() {
+        let mut state = State::default();
+        let key = (7, Some(1), Some(1));
+        let (_never, hang) = std::sync::mpsc::channel::<()>();
+        state.start_title_read(key, None, move || {
+            let _ = hang.recv();
+            Err("released".into())
+        });
+        assert_eq!(state.title_read_state(key), Some(TitleReadState::Reading));
+        assert!(state.job.is_none(), "the shared job slot stays free");
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(matches!(run(Job::Read), Outcome::Read(..)));
+        });
+        assert_eq!(
+            finished.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true),
+            "another drive job finishes while the read hangs"
+        );
+
+        state.title_read.as_mut().unwrap().started -= TITLE_READ_PATIENCE;
+        assert_eq!(
+            state.title_read_state(key),
+            Some(TitleReadState::NotAnswering)
+        );
+        state.retry_title_read(key);
+        assert_eq!(state.title_read_state(key), None, "Try again starts afresh");
+        state.start_title_read(key, None, || Ok("4D530058".into()));
+        assert_eq!(
+            settle_read(&mut state, key),
+            TitleReadState::Done(Ok("4D530058".into()))
+        );
+    }
+
+    /// A read that failed while the drive was away is read again once the
+    /// player looks for saves again, and the title ID is then shown.
+    #[test]
+    fn a_failed_title_read_is_tried_again_after_looking_again() {
+        let mut state = State::default();
+        let key = (7, Some(1), Some(1));
+        state.start_title_read(key, None, || Err("the drive is not connected".into()));
+        assert!(matches!(
+            settle_read(&mut state, key),
+            TitleReadState::Done(Err(_))
+        ));
+        // The failure is remembered until the player looks again.
+        assert!(matches!(
+            state.title_read_state(key),
+            Some(TitleReadState::Done(Err(_)))
+        ));
+        let other = (8, Some(1), Some(1));
+        state.title_ids.insert(other, Ok("4D530064".into()));
+        state.forget_failed_title_reads();
+        assert_eq!(state.title_read_state(key), None);
+        assert_eq!(
+            state.title_read_state(other),
+            Some(TitleReadState::Done(Ok("4D530064".into()))),
+            "a title ID that was read is kept"
+        );
+        state.start_title_read(key, None, || Ok("4D530058".into()));
+        assert_eq!(
+            settle_read(&mut state, key),
+            TitleReadState::Done(Ok("4D530058".into()))
+        );
+    }
+
     /// A game's saves are matched only by a title ID EmuWiz can vouch for:
     /// a guessed system never reads one, a game inside a compressed file is
     /// never read through, and a confirmed loose disc is read on the worker.
@@ -1034,8 +1251,34 @@ mod tests {
             title_route(&xbox_row("Game.iso", "direct_game_image", manual)),
             TitleRoute::Read
         );
-        assert!(TITLE_GUESSED.contains("Choose system") && TITLE_GUESSED.contains("name alone"));
-        assert!(TITLE_PACKED.contains("compressed") && TITLE_PACKED.contains(".iso"));
+        assert!(
+            TITLE_GUESSED.contains("Confirm")
+                && TITLE_GUESSED.contains("folder")
+                && TITLE_GUESSED.contains("name alone")
+        );
+        // The folder button confirms the game's own Xbox folder.
+        assert_eq!(
+            archivefs_core::confirmed_folders::suggested_folder(
+                std::path::Path::new("/fixture/games/xbox/Some Game (USA)/Some Game (USA).iso"),
+                "Xbox"
+            ),
+            Some(PathBuf::from("/fixture/games/xbox"))
+        );
+        // A folder the person confirmed vouches like a choice for one game;
+        // a folder-name guess never does.
+        assert!(archivefs_core::platform_source_vouches_for_disc_identity(
+            "confirmed_folder"
+        ));
+        assert!(!archivefs_core::platform_source_vouches_for_disc_identity(
+            "heuristic-path-detector"
+        ));
+        assert!(TITLE_PACKED.contains("plain disc image") && TITLE_PACKED.contains(".iso"));
+        // A packed game is told at once that it cannot be read, not first
+        // asked to confirm its system.
+        assert_eq!(
+            title_route(&xbox_row("Game.zip", "zip", "heuristic-path-detector")),
+            TitleRoute::Packed
+        );
     }
 
     /// Every result the player reads says what happened to the drive and,
