@@ -9,6 +9,7 @@ pub mod assistant_goals;
 pub mod banked;
 pub mod cheat_export;
 pub mod cheat_store;
+pub mod code_export;
 pub mod core_ram;
 pub mod disc_key;
 pub mod finder;

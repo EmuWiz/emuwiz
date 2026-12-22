@@ -390,7 +390,7 @@ pub fn run_probe_child(arguments: &[String]) -> ! {
     unsafe { libc::_exit(code) }
 }
 
-/// Dispatch used by the GUI: if the process was started in probe mode, run it.
+/// Dispatch used by the GUI and the command-line tool: if the process was started in probe mode, run it.
 /// Must be the very first thing `main` does, before any thread or file.
 pub fn dispatch_if_probe_child() {
     let mut arguments = std::env::args().skip(1);

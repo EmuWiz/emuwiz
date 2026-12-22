@@ -807,7 +807,7 @@ pub(super) const CHT_NOTE: &str = "Make RetroArch's own cheat file for this game
      An existing cheat file is never replaced: new cheats are added to it only after you have \
      seen and confirmed the update, with a backup, and everything in it is kept. RetroArch must \
      be closed: it rewrites the file itself when it closes and remembers a cheat you turned on, \
-     so it is on next time too. Undo is in History & Undo, until RetroArch has rewritten the file.";
+     so it is on next time too. Undo is in History & Undo, also after you have played.";
 
 impl FinderPage {
     /// W7: the scratch state section is drawn only for a search session

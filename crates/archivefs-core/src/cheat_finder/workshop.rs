@@ -858,7 +858,7 @@ impl Workshop {
             trying: BTreeMap::new(),
             trying_places: BTreeMap::new(),
             library_roots: cheat_store::protected_library_folders,
-            retroarch: native_export::discover_target,
+            retroarch: native_export::discover_checked_target,
             retroarch_idle: super::running_guard::retroarch_idle,
             running_core,
             picked: BTreeSet::new(),
@@ -3461,18 +3461,18 @@ impl Workshop {
         match written {
             Ok((copy, journal)) => {
                 // Measured in W8: RetroArch rewrites the file when it
-                // closes and saves a cheat that was turned on as on; the
-                // rollback then refuses the changed file.
+                // closes and saves a cheat that was turned on as on. History
+                // then takes out only our cheats; the CLI rollback refuses.
                 let undo = journal.as_ref().map_or_else(
                     || "The install record could not be named, so it cannot be undone here.".into(),
                     |j| {
                         format!(
                             "RetroArch rewrites the file when it closes and remembers a cheat \
                              you turned on, so it stays on next time until you turn it off. \
-                             Undo it in History & Undo (RetroArch cheat files); that works only \
-                             until RetroArch has rewritten the file (after that it refuses and \
-                             changes nothing). The same from a terminal: emuwiz-cli \
-                             retroarch-cheat-rollback \"{}\" --cheat-destination-root \"{}\" --yes",
+                             Undo it in History & Undo (RetroArch cheat files), also after you \
+                             have played. From a terminal it works only until RetroArch has \
+                             rewritten the file (after that it refuses and changes nothing): \
+                             emuwiz-cli retroarch-cheat-rollback \"{}\" --cheat-destination-root \"{}\" --yes",
                             j.display(),
                             plan.cheat_root.display()
                         )
@@ -3811,6 +3811,90 @@ mod tests {
             freeze_consent: false,
             reverifying: BTreeSet::new(),
         }
+    }
+
+    /// A session nothing is asked of.
+    mod quiet {
+        use std::time::Duration;
+
+        use archivefs_memscan::MemoryBackend;
+
+        use crate::cheat_finder::retroarch_stdin::session::Held;
+        use crate::cheat_finder::state_op::{SlotFile, StateFailure};
+        use crate::cheat_finder::work_session::WorkSession;
+        use crate::cheat_finder::write::{
+            ActiveEntry, Order, Refusal, SessionState, Value, WriteRequest,
+        };
+        use crate::cheat_finder::write_op::WriteOutcome;
+
+        pub struct Quiet;
+        impl WorkSession for Quiet {
+            fn memory(&mut self) -> &mut dyn MemoryBackend {
+                unreachable!()
+            }
+            fn running_identity(&self) -> Option<String> {
+                None
+            }
+            fn write_binding(&mut self, _: &str, _: &str) -> Result<(), String> {
+                Err("not in this test".into())
+            }
+            fn write_once(
+                &mut self,
+                _: &WriteRequest,
+                _: SessionState,
+                _: Option<Order>,
+                _: &[ActiveEntry],
+                _: bool,
+                _: Duration,
+            ) -> WriteOutcome {
+                unreachable!()
+            }
+            fn needs_first_write(&self) -> bool {
+                unreachable!()
+            }
+            fn hold(&mut self, _: u32, _: Value) -> Result<(), Refusal> {
+                unreachable!()
+            }
+            fn release(&mut self, _: u32) -> Option<Held> {
+                unreachable!()
+            }
+            fn release_all(&mut self) -> usize {
+                unreachable!()
+            }
+            fn freeze_tick(&mut self, _: Duration, _: Option<Order>) -> Vec<(Held, WriteOutcome)> {
+                unreachable!()
+            }
+            fn save_state(&mut self, _: Duration) -> Result<SlotFile, StateFailure> {
+                unreachable!()
+            }
+            fn load_state(
+                &mut self,
+                _: &[(u32, u8)],
+                _: bool,
+                _: Duration,
+            ) -> Result<(), StateFailure> {
+                unreachable!()
+            }
+            fn close_writes(&mut self, _: &str) {}
+        }
+    }
+
+    /// A real session asks the core which folder it reads.
+    #[test]
+    fn a_session_exports_only_to_a_core_that_was_asked() {
+        let w = Workshop::start(
+            &mut quiet::Quiet,
+            "spectrum-48k-fuse",
+            "session-0123456789abcdef".into(),
+            PathBuf::new(),
+            Err("none".into()),
+            Err("none".into()),
+        );
+        assert!(std::ptr::fn_addr_eq(
+            w.retroarch,
+            native_export::discover_checked_target
+                as fn(&'static native_export::ExportRule) -> Result<RetroArchTarget, String>,
+        ));
     }
 
     #[test]
@@ -5222,6 +5306,8 @@ mod tests {
             rule: native_export::rule_for(native_export::GAME_BOY_PROFILE).unwrap(),
             cheat_root: root.clone(),
             core_file: Some(core),
+            cores: Vec::new(),
+            applies_on_load: None,
         });
         let mut w = Workshop {
             profile_id: native_export::GAME_BOY_PROFILE,
