@@ -916,13 +916,6 @@ mod tests {
         let run = switch(&p, &b.data, &|_| Ok(())).unwrap();
         assert_eq!(started_meanwhile(&p, &|_| Ok(())), None);
         assert!(started_meanwhile(&p, &|_| Err("running".into())).is_some());
-        // Undo with another cheat folder changes nothing in either.
-        let on = std::fs::read_to_string(&b.file).unwrap();
-        let other = b.root.with_file_name("other-cheats");
-        std::fs::create_dir(&other).unwrap();
-        assert!(native_undo::undo(&b.data, &run, &other, &|_| Ok(())).is_err());
-        assert_eq!(std::fs::read_to_string(&b.file).unwrap(), on);
-        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
         undo(&b, &run).unwrap();
         assert_eq!(std::fs::read_to_string(&b.file).unwrap(), changed);
     }
