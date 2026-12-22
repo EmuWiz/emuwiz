@@ -3811,6 +3811,9 @@ pub(crate) struct DatSourcesPageState {
     /// Each catalogue as it was before the suggested systems were set for all
     /// at once, and the system it got.
     suggested_before: Vec<(DatSourceEntry, String)>,
+    /// Whether EmuWiz was told not to set a system by itself, for each
+    /// catalogue the person chose one for. Undo puts it back.
+    declined_before_choice: BTreeMap<String, bool>,
     save_results: BTreeMap<(DatSaveOperation, String), DatSaveResult>,
     /// Sources validated this session whose next step, an Audit, has not run
     /// yet. Only used to point at that step; nothing runs automatically.
@@ -4200,6 +4203,7 @@ impl DatSourcesPageState {
             load_problems,
             save_state: DatSaveState::Idle,
             platform_assignment: None,
+            declined_before_choice: BTreeMap::new(),
             save_results: BTreeMap::new(),
             validated_awaiting_audit: Default::default(),
             action_error: None,
@@ -5331,6 +5335,7 @@ impl DatSourcesPageState {
                 }
             }
             DatSourcesPageAction::SetPlatform { id, platform } => {
+                self.note_before_choice(&id);
                 if let Some(entry) = self.draft.get_mut(&id) {
                     // A system set by hand is the person's own choice.
                     entry.set_platform_by_person(platform.filter(|value| !value.trim().is_empty()));
@@ -7591,6 +7596,17 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Remembers, before a system is chosen for a catalogue without one,
+    /// whether EmuWiz may still set it by itself.
+    fn note_before_choice(&mut self, id: &str) {
+        if let Some(entry) = self.draft.get(id)
+            && entry.platform.is_none()
+        {
+            self.declined_before_choice
+                .insert(id.to_string(), entry.automatic_system_declined);
+        }
+    }
+
     /// Saves only `id`'s system assignment, through the same registry writer
     /// as Save. Refuses an unknown system, a catalogue not yet saved, or one
     /// already assigned to another system unless `replaces`; on any failure
@@ -7618,19 +7634,38 @@ impl DatSourcesPageState {
             );
         };
         if clearing {
+            let declined = self.declined_before_choice.get(id).copied();
+            let take_back = |entry: &mut DatSourceEntry| {
+                entry.set_platform_by_person(None);
+                // Undo is no "no" to a system that proves itself later.
+                if let Some(declined) = declined {
+                    entry.automatic_system_declined = declined;
+                }
+            };
             if !entry.platform_chosen_by_person {
+                // Chosen beside other changes, and not saved yet.
+                if entry.platform.is_none()
+                    && let Some(draft) = self.draft.get_mut(id)
+                    && draft.platform_chosen_by_person
+                {
+                    take_back(draft);
+                    let name = draft.display_name.clone();
+                    self.declined_before_choice.remove(id);
+                    return Ok(format!("{name} is without a system again."));
+                }
                 return Err(
                     "Nothing to undo: you did not choose a system for this catalogue.".into(),
                 );
             }
-            entry.set_platform_by_person(None);
+            take_back(entry);
             let name = entry.display_name.clone();
             self.save_checked(&next)
                 .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
             self.take_saved(next);
             if let Some(draft) = self.draft.get_mut(id) {
-                draft.set_platform_by_person(None);
+                take_back(draft);
             }
+            self.declined_before_choice.remove(id);
             return Ok(format!("Saved: {name} is no longer used for a system."));
         }
         if !replaces
@@ -7640,11 +7675,16 @@ impl DatSourcesPageState {
         {
             return Err("Not saved: this catalogue is already assigned to another system.".into());
         }
+        let was_without = entry.platform.is_none();
+        let declined = entry.automatic_system_declined;
         entry.set_platform_by_person(Some(platform.to_string()));
         let name = entry.display_name.clone();
         self.save_checked(&next)
             .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
         self.take_saved(next);
+        if was_without {
+            self.declined_before_choice.insert(id.to_string(), declined);
+        }
         if let Some(draft) = self.draft.get_mut(id) {
             draft.set_platform_by_person(Some(platform.to_string()));
         }
@@ -7680,7 +7720,9 @@ impl DatSourcesPageState {
         self.take_saved(next);
         let set = before.len();
         self.suggested_before = before;
-        Ok(format!("Saved: {set} catalogues are now used for the systems they name."))
+        Ok(format!(
+            "Saved: {set} catalogues are now used for the systems they name."
+        ))
     }
 
     /// Those of the last [`Self::use_suggested_systems`] that are still as it
@@ -7718,7 +7760,10 @@ impl DatSourcesPageState {
         // Other changes that wait for Save stay.
         restore(&mut self.draft);
         self.suggested_before.clear();
-        Ok(format!("Saved: {} catalogues are without a system again.", back.len()))
+        Ok(format!(
+            "Saved: {} catalogues are without a system again.",
+            back.len()
+        ))
     }
 
     fn save(&mut self) {
@@ -10513,8 +10558,8 @@ pub(crate) struct DatSourcesPageUi {
     jumped_at: Option<f64>,
     pub(crate) local_source_status: LocalDatStatusFilter,
     /// The catalogues the status asks a system for, by id, with the systems
-    /// their headers name.
-    pub(crate) needs_system: BTreeMap<String, Vec<String>>,
+    /// their headers name. `None` before they are counted.
+    pub(crate) needs_system: Option<BTreeMap<String, Vec<String>>>,
     /// The catalogue a system was last chosen for in that list.
     pub(crate) system_chosen_for: Option<String>,
     /// Which source's detail disclosure is open.
@@ -10578,14 +10623,26 @@ pub(crate) struct DatSourcesPageUi {
 impl DatSourcesPageUi {
     /// Whether the list of installed catalogues shows `row` now.
     fn lists(&self, row: &DatSourceRowView) -> bool {
+        // "Hide unassigned" and "Show relevant DATs" would hide exactly those
+        // that need a system.
+        let needs_system = self.local_source_status == LocalDatStatusFilter::NeedsSystem;
         local_dat_row_listed(
             row,
-            self.show_all_local_dat_sources,
+            self.show_all_local_dat_sources || needs_system,
             self.show_unassigned_local_dat_sources,
             &self.local_source_query,
             self.local_source_status,
-        ) && (self.local_source_status != LocalDatStatusFilter::NeedsSystem
-            || self.needs_system.contains_key(&row.id))
+        ) && (!needs_system || self.needs_a_system(row))
+    }
+
+    /// Whether the status asks a system for `row` and none is chosen yet.
+    fn needs_a_system(&self, row: &DatSourceRowView) -> bool {
+        row.platform_display.is_none() && self.systems_for(&row.id).is_some()
+    }
+
+    /// The systems the status offers for a catalogue it asks one for.
+    fn systems_for(&self, id: &str) -> Option<&Vec<String>> {
+        self.needs_system.as_ref()?.get(id)
     }
 
     /// Shows the catalogues the status asks a system for, and only those.
@@ -11126,7 +11183,7 @@ pub(crate) fn show_dat_sources_page(
                         });
                     if needs_system
                         && action.is_none()
-                        && let Some(systems) = ui_state.needs_system.get(&row.id)
+                        && let Some(systems) = ui_state.systems_for(&row.id)
                         && let Some(platform) = show_named_systems(ui, &row.id, systems)
                     {
                         let chosen = DatSourcesPageAction::SetPlatform {
@@ -14174,13 +14231,28 @@ fn show_needs_system_line(
     view: &DatSourcesPageView,
     ui_state: &mut DatSourcesPageUi,
 ) -> Option<DatSourcesPageAction> {
-    let shown = view.rows.iter().filter(|row| ui_state.lists(row)).count();
+    let count = |listed: &dyn Fn(&DatSourceRowView) -> bool| {
+        view.rows.iter().filter(|row| listed(row)).count()
+    };
+    let shown = count(&|row| ui_state.lists(row));
+    let all = count(&|row| ui_state.needs_a_system(row));
     ui.horizontal_wrapped(|ui| {
-        ui.strong(match shown {
-            0 if !ui_state.local_source_query.trim().is_empty() => {
-                "None of the catalogues that need a system matches this search.".to_string()
+        ui.strong(match all {
+            0 if ui_state.needs_system.is_none() => {
+                "EmuWiz is still counting which catalogues need a system.".to_string()
             }
-            0 => "No catalogue needs a system any more.".to_string(),
+            0 if ui_state
+                .needs_system
+                .as_ref()
+                .is_some_and(BTreeMap::is_empty) =>
+            {
+                "No catalogue needs a system any more.".to_string()
+            }
+            // The rest were given one here; the count follows.
+            0 => "No other catalogue needs a system.".to_string(),
+            _ if shown < all => {
+                format!("Showing {shown} of the {all} catalogues that need a system.")
+            }
             1 => "Showing the 1 catalogue that needs a system.".to_string(),
             n => format!("Showing the {n} catalogues that need a system."),
         });
@@ -14212,9 +14284,18 @@ fn show_needs_system_line(
         return None;
     };
     let undo = ui.horizontal_wrapped(|ui| {
+        let same_name = view
+            .rows
+            .iter()
+            .any(|other| other.id != row.id && other.display_name == row.display_name);
         ui.label(format!(
-            "\u{201c}{}\u{201d} {} for {}.",
+            "\u{201c}{}\u{201d}{} {} for {}.",
             row.display_name,
+            if same_name {
+                format!(" (id {})", row.id)
+            } else {
+                String::new()
+            },
             if row.use_unsaved {
                 "is used after Save"
             } else {
@@ -14226,15 +14307,11 @@ fn show_needs_system_line(
     });
     undo.inner.then(|| {
         ui_state.system_chosen_for = None;
-        let id = row.id.clone();
-        if view.dirty {
-            DatSourcesPageAction::SetPlatform { id, platform: None }
-        } else {
-            // No system: the choice is taken back, saved at once as well.
-            DatSourcesPageAction::AssignPlatformNow {
-                id,
-                platform: String::new(),
-            }
+        // No system: only this choice is taken back, saved at once if it was
+        // saved. Other changes stay as they are.
+        DatSourcesPageAction::AssignPlatformNow {
+            id: row.id.clone(),
+            platform: String::new(),
         }
     })
 }

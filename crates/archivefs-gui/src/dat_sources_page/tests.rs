@@ -1306,6 +1306,46 @@ fn every_saved_change_of_lists_asks_identification_to_look_again_once() {
     assert_eq!(signals(&page), 1, "removed");
 }
 
+/// Which of two catalogues with one name was chosen, is said; and before the
+/// count nothing claims that none needs a system.
+#[test]
+fn a_system_chosen_for_one_of_two_catalogues_with_the_same_name_says_which() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    for name in ["one.dat", "two.dat"] {
+        let path = fixture.write(name, LOGIQX);
+        page.apply(DatSourcesPageAction::AddFile { path });
+    }
+    let ids: Vec<_> = page.view().rows.iter().map(|row| row.id.clone()).collect();
+    for id in &ids {
+        page.draft.get_mut(id).unwrap().display_name = "Same".into();
+    }
+    let mut ui = DatSourcesPageUi {
+        local_source_status: LocalDatStatusFilter::NeedsSystem,
+        ..DatSourcesPageUi::default()
+    };
+    let output = render(&page.view(), &mut ui);
+    assert!(rendered_text_contains(&output, "still counting"));
+    assert!(!rendered_text_contains(
+        &output,
+        "No catalogue needs a system"
+    ));
+
+    let asked = ids.iter().map(|id| (id.clone(), vec!["Game Boy".into()]));
+    ui.needs_system = Some(asked.collect());
+    page.apply(DatSourcesPageAction::SetPlatform {
+        id: ids[1].clone(),
+        platform: Some("Game Boy".into()),
+    });
+    ui.system_chosen_for = Some(ids[1].clone());
+    let output = render(&page.view(), &mut ui);
+    let said = format!("\u{201c}Same\u{201d} (id {}) is used after Save", ids[1]);
+    assert!(rendered_text_contains(&output, &said));
+    let row = |id: &str| format!("Same · DAT file · id {id} · no system set yet");
+    assert!(rendered_text_contains(&output, &row(&ids[0])));
+    assert!(!rendered_text_contains(&output, &row(&ids[1])));
+}
+
 #[test]
 fn a_cleared_or_removed_list_can_be_put_back_on_the_page() {
     let fixture = Fixture::new();
