@@ -121,6 +121,8 @@ struct State {
     done: HashMap<Id, Entry>,
     failed: HashMap<Id, Failure>,
     inflight: HashMap<Id, Inflight>,
+    /// Answers being re-validated on a worker (never on the window thread).
+    revalidating: std::collections::HashSet<Id>,
     running: usize,
 }
 
@@ -411,6 +413,43 @@ fn lookup_inner(
         if let Some(entry) = state.done.get_mut(&id) {
             if entry.validated.elapsed() < REVALIDATE_EVERY {
                 return Some(Lookup::Done(entry.probe.clone()));
+            }
+            if blocking.is_none() {
+                // The window thread never lists or stats the set folder: the
+                // answer already held is returned now, and a worker checks
+                // that it is still current (a changed folder drops it, so the
+                // next lookup asks MAME again).
+                let held = entry.probe.clone();
+                let known = entry.fingerprint.clone();
+                let dep_names = entry.dep_names.clone();
+                if state.revalidating.insert(id.clone()) {
+                    let held = held.clone();
+                    let (executable, set_dir, extras) = (
+                        executable.to_path_buf(),
+                        set_dir.to_path_buf(),
+                        extras.to_vec(),
+                    );
+                    let id = id.clone();
+                    std::thread::spawn(move || {
+                        let now = fingerprint(&executable, &set_dir, &extras, &dep_names);
+                        let bios_current = held
+                            .bios_evidence
+                            .as_ref()
+                            .is_none_or(|evidence| evidence.is_current());
+                        if let Ok(mut state) = manager().state.lock() {
+                            state.revalidating.remove(&id);
+                            if now == known && bios_current {
+                                if let Some(entry) = state.done.get_mut(&id) {
+                                    entry.validated = Instant::now();
+                                }
+                            } else {
+                                state.done.remove(&id);
+                            }
+                        }
+                        wake_ui();
+                    });
+                }
+                return Some(Lookup::Done(held));
             }
             let now = fingerprint(executable, set_dir, extras, &entry.dep_names);
             // Throttled to REVALIDATE_EVERY; re-lists and re-hashes only the

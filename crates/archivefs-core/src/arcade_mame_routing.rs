@@ -425,6 +425,10 @@ pub enum ArcadeBlockReason {
     /// MAME itself could not be started (missing, not executable, broken).
     /// Not a verdict on the game either, with a different cure: set MAME up.
     MameCouldNotRun,
+    /// The set's folder cannot be given to MAME as it is (its name or its
+    /// collection folder's path). MAME was never asked; asking again would
+    /// not help until the folder is renamed or moved.
+    SetFolderNotUsable,
 }
 
 impl ArcadeBlockReason {
@@ -1741,6 +1745,7 @@ fn probe_arcade_set_traced(
         bios_evidence: None,
     };
     let failed = |detail: &str| failed_with(ArcadeBlockReason::CheckFailed, detail);
+    let unusable = |detail: &str| failed_with(ArcadeBlockReason::SetFolderNotUsable, detail);
     // A run that never started MAME is told apart from one that ran out of
     // time or was stopped: the cure is different.
     let no_answer = |run: &Result<RunOutput, RunFailure>, detail: &str| {
@@ -1758,19 +1763,23 @@ fn probe_arcade_set_traced(
     };
     if !is_probe_safe_set_name(set) {
         return (
-            failed("the set folder name is not a plain MAME set name"),
+            unusable(
+                "the set folder name is not a plain MAME set name, so MAME cannot be asked about it",
+            ),
             trace,
         );
     }
     let Some(parent) = set_dir.parent() else {
         return (
-            failed("the set folder has no parent collection folder"),
+            unusable(
+                "the set folder has no parent collection folder, so MAME cannot be asked about it",
+            ),
             trace,
         );
     };
     if parent.to_string_lossy().contains(';') || !parent.is_absolute() {
         return (
-            failed(
+            unusable(
                 "the collection folder path contains ';' or is not absolute, so it cannot be a MAME ROM path",
             ),
             trace,
@@ -1816,6 +1825,20 @@ fn probe_arcade_set_traced(
             trace,
         );
     };
+    // MAME that ended with an error and said nothing at all has not answered:
+    // it must not read as "your MAME does not know this game".
+    if !xml_output.status.success() && xml_output.text.trim().is_empty() {
+        return (
+            failed_with(
+                ArcadeBlockReason::MameCouldNotRun,
+                &format!(
+                    "MAME started but ended with an error ({}) without saying anything, so it could not check this set",
+                    xml_output.status
+                ),
+            ),
+            trace,
+        );
+    }
     let facts = parse_machine_facts(&xml_output.text, set).unwrap_or(None);
     let artwork = artwork_located(set, set_dir, executable);
     let verdict = evaluate_arcade_set(set, facts.as_ref(), &verify, artwork);

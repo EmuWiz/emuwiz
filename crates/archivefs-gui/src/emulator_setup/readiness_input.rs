@@ -1480,7 +1480,11 @@ impl ReadinessSources<'_> {
             .readiness
             .emulator_setup_overrides
             .executable(crate::emulator_setup_overrides::OverridableEmulator::Mame)
-            && !mame_set_resolutions.is_empty()
+            // A set MAME gave no answer for (took too long, could not start)
+            // keeps its MAME candidate: the verdict then marks it with the
+            // real reason, and a remembered choice of MAME is not dropped for
+            // another emulator.
+            && (!mame_set_resolutions.is_empty() || arcade_probe.is_some())
         {
             standalone_profiles.push(archivefs_core::launch::StandaloneProfileInput {
                 adapter_id: "mame",

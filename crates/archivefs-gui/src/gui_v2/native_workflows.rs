@@ -1778,6 +1778,9 @@ impl NativeWorkflows {
         }
         // Only a Play pressed on a game whose MAME check gave no answer waits
         // on its card for the new answer; every other Play is as before.
+        // Decided before anything is cleared: clearing the failed answer turns
+        // the card into "Checking" with Play off, and Play must not read that.
+        let play_was_offered = action == ReadinessAction::Play && self.play_offered(game_id);
         self.rechecking_arcade =
             action == ReadinessAction::Play && self.arcade_check_unfinished(game_id);
         if self.rechecking_arcade {
@@ -1789,7 +1792,7 @@ impl NativeWorkflows {
             }
             self.launch_input_memo.forget();
         }
-        if action == ReadinessAction::Play && !self.play_offered(game_id) {
+        if action == ReadinessAction::Play && !play_was_offered {
             // Nothing is queued: the Launch page shows the checks, and Play
             // is pressed again once they pass.
             self.pending_play = None;
@@ -1875,8 +1878,6 @@ impl NativeWorkflows {
         route
     }
 
-    /// Whether the checks for exactly this game, the one selected, have passed,
-    /// so that Play may be pressed. Another game's answer never counts.
     /// MAME gave no answer for the selected arcade game (so Play asks again).
     fn arcade_check_unfinished(&self, game_id: i64) -> bool {
         self.selected_game == Some(game_id)
@@ -1896,6 +1897,8 @@ impl NativeWorkflows {
         self.pending_play.is_some() && self.waiting_for_arcade_check
     }
 
+    /// Whether the checks for exactly this game, the one selected, have passed,
+    /// so that Play may be pressed. Another game's answer never counts.
     pub(super) fn play_offered(&self, game_id: i64) -> bool {
         #[cfg(test)]
         if self.offer_play_for_test == Some(game_id) {

@@ -1388,3 +1388,39 @@ fn an_empty_bios_value_never_overrides_a_possible_higher_layer() {
     let s = read_bios_settings(global_us, Some(home.path())).unwrap();
     assert_eq!(effective_bios_check(&aof, &neo, &s), Ok(()));
 }
+
+#[test]
+fn mame_that_ends_with_an_error_and_says_nothing_has_not_answered_and_is_not_an_unknown_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("silent-mame");
+    write_script(&exe, "#!/bin/sh\nexit 3\n");
+    let set_dir = dir.path().join("arcade").join("blk");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (probe, _) =
+        probe_arcade_set_traced(&exe, "blk", &set_dir, &[], Duration::from_secs(10), &cancel);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::MameCouldNotRun),
+        "{probe:#?}"
+    );
+    assert!(probe.verdict.blockers[0].contains("without saying anything"));
+}
+
+#[test]
+fn a_set_folder_that_cannot_be_given_to_mame_says_so_not_that_mame_took_too_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = fake_mame(dir.path());
+    // A collection folder whose path holds ';' cannot be a MAME ROM path.
+    let set_dir = dir.path().join("a;b").join("blk");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (probe, _) =
+        probe_arcade_set_traced(&exe, "blk", &set_dir, &[], Duration::from_secs(10), &cancel);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::SetFolderNotUsable),
+        "{probe:#?}"
+    );
+    assert!(!probe.verdict.block_reason.unwrap().is_no_answer());
+}

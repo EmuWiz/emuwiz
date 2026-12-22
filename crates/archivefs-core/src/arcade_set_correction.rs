@@ -170,7 +170,12 @@ pub fn correct_arcade_set(request: &CorrectionRequest<'_>, first: ArcadeProbe) -
             )];
             return simple(probe, ArcadeSetCondition::NeedsOtherMame);
         }
-        Some(ArcadeBlockReason::CheckFailed | ArcadeBlockReason::MameCouldNotRun) | None => {
+        Some(
+            ArcadeBlockReason::CheckFailed
+            | ArcadeBlockReason::MameCouldNotRun
+            | ArcadeBlockReason::SetFolderNotUsable,
+        )
+        | None => {
             return simple(first, ArcadeSetCondition::NotChecked);
         }
         Some(ArcadeBlockReason::NotAGame | ArcadeBlockReason::ArtworkMissing) => {
