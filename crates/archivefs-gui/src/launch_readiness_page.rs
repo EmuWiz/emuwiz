@@ -3246,7 +3246,9 @@ pub(crate) struct RetroArchLaunchState {
 /// (review of #780: never a new thread per run). Runs are recorded one at a
 /// time, in order; at most [`MAX_WAITING_RUNS`] wait, and a run that does not
 /// fit is left unrecorded (its states are then simply Unknown, as when
-/// nothing was recorded). The worker ends with the program.
+/// nothing was recorded). The worker ends with the program. It never reads
+/// the game: the SHA-1 added afterwards is read by at most one other thread
+/// at a time, and a run that finds that thread busy reads nothing.
 #[cfg(not(test))]
 fn record_states_of(
     run: archivefs_core::save_library::state_origin::RetroArchRun,
@@ -3256,6 +3258,9 @@ fn record_states_of(
     use archivefs_core::save_library::state_origin::{self, RetroArchRun};
     use std::sync::{OnceLock, mpsc};
     const MAX_WAITING_RUNS: usize = 8;
+    /// At most one game read for a SHA-1 at a time, outside this worker.
+    static GAME_SHA1_READ: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     static WORKER: OnceLock<Option<mpsc::SyncSender<(RetroArchRun, ProfileRef)>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
         let (send, receive) = mpsc::sync_channel::<(RetroArchRun, ProfileRef)>(MAX_WAITING_RUNS);
@@ -3267,8 +3272,14 @@ fn record_states_of(
                         state_origin::default_record_root(),
                         state_origin::retroarch_state_folder(profile),
                     ) {
-                        let _ =
-                            state_origin::record_retroarch_run(&root, &run, &folder, unix_now());
+                        // Recorded first, without reading the game; its
+                        // SHA-1 is read afterwards in a thread of its own,
+                        // so a slow or hung game drive never holds this one.
+                        if state_origin::record_retroarch_run(&root, &run, &folder, unix_now())
+                            .is_ok()
+                        {
+                            state_origin::link_game_sha1_in_background(root, &run, &GAME_SHA1_READ);
+                        }
                     }
                 }
             })

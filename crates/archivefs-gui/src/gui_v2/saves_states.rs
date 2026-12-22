@@ -119,7 +119,7 @@ fn tab_empty_text(filter: Filter, total: usize, sha1_only: bool) -> (&'static st
     );
     if sha1_only && matches!(filter, Filter::All | Filter::SaveStates) {
         text.push_str(
-            " Play this game once with this version of EmuWiz to list its earlier save states here.",
+            " Playing this game once with this version of EmuWiz may list its earlier save states here.",
         );
     }
     ("None tied to this game", text)
@@ -1617,10 +1617,25 @@ fn written_while_emuwiz_ran(record: &PersistentStateRecord, game: &Game) -> bool
     }
 }
 
-/// The game is known only by a SHA-1 of its own bytes, so its earlier
-/// states appear once Play has read that SHA-1 with the game's key.
+/// The game is known only by a SHA-1 of its own bytes, and is a loose
+/// cartridge file small enough for Play to read that SHA-1 with the game's
+/// key afterwards (`archivefs_core::save_library::state_origin::game_sha1_of`): only then can one Play
+/// list its earlier states. A ZIP, a disc or a larger file never gets one.
 fn known_only_by_sha1(game: &Game) -> bool {
-    own_content_sha256(game).next().is_none()
+    use archivefs_core::game_identity::{
+        IdentityPlatform, MAX_LOOSE_ROM_BYTES, supported_loose_rom_format,
+    };
+    use archivefs_core::zip_cartridge_select::is_loose_cartridge_platform;
+    let platform = IdentityPlatform::from_catalogue(Some(&game.platform));
+    let loose_cartridge = game.archive.archive_kind == "direct_game_image"
+        && is_loose_cartridge_platform(platform)
+        && supported_loose_rom_format(&game.archive.absolute_path, platform).is_some()
+        && game
+            .archive
+            .size_bytes
+            .is_some_and(|size| size <= MAX_LOOSE_ROM_BYTES);
+    loose_cartridge
+        && own_content_sha256(game).next().is_none()
         && game
             .verified_content
             .as_ref()
@@ -2094,7 +2109,7 @@ mod tests {
         assert!(text.contains("found 1 save state in total"), "{text}");
         assert!(text.contains("Some may belong to other games"), "{text}");
         assert!(!text.contains("did not find any") && !text.contains("until you confirm"));
-        assert!(!text.contains("Play this game once"), "{text}");
+        assert!(!text.contains("Playing this game once"), "{text}");
         let (_, text) = tab_empty_text(Filter::SaveStates, 37, false);
         assert!(text.contains("found 37 save states in total"), "{text}");
         let (title, text) = tab_empty_text(Filter::SaveStates, 0, false);
@@ -2106,8 +2121,7 @@ mod tests {
     /// on the tabs that list states only, and never when nothing was found.
     #[test]
     fn an_empty_tab_tells_a_sha1_only_game_to_play_once() {
-        let hint =
-            "Play this game once with this version of EmuWiz to list its earlier save states here.";
+        let hint = "Playing this game once with this version of EmuWiz may list its earlier save states here.";
         let (_, text) = tab_empty_text(Filter::SaveStates, 2, true);
         assert!(text.ends_with(hint), "{text}");
         let (_, text) = tab_empty_text(Filter::All, 2, true);
@@ -2150,6 +2164,7 @@ mod tests {
         };
         let sha1_game = |own: &str, report_sha256: Option<&str>| {
             let mut game = gb_game(3, "Zelda", "/roms/Zelda.gb", report_sha256);
+            game.archive.archive_kind = "direct_game_image".into();
             game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
                 sha1: Some(own.into()),
                 sha256: None,
@@ -2182,12 +2197,79 @@ mod tests {
             associate(&state(format!("{RUN_GAME_SHA1}not-a-sha1")), &game),
             None
         );
+        // Two library games with this one SHA-1 are the same bytes: the
+        // state is listed under each as the same game's contents (never
+        // Confirmed), and under a game with another SHA-1 under none.
+        let copy = sha1_game(sha1, None);
+        let other = sha1_game(&"8".repeat(40), None);
+        let library = vec![game.clone(), copy.clone(), other.clone()];
+        for (each, expected) in [
+            (&game, Some(GameAssociation::SameGameContents)),
+            (&copy, Some(GameAssociation::SameGameContents)),
+            (&other, None),
+        ] {
+            assert_eq!(
+                game_association(&played, each, &library, &Default::default()),
+                expected
+            );
+        }
         let contradicted = sha1_game(sha1, Some(&"1".repeat(64)));
         assert!(!known_only_by_sha1(&contradicted));
         assert_eq!(
             associate(&played, &contradicted),
             None,
             "the game's own SHA-256 decides when it has one"
+        );
+    }
+
+    /// Review of B (F2): the "play once" hint only where one Play can read
+    /// the SHA-1: a loose cartridge file of a loose-ROM system, up to 64 MiB.
+    /// A ZIP, a disc image or a larger file is never told to play once.
+    #[test]
+    fn the_play_once_hint_is_only_for_loose_cartridge_files_play_can_read() {
+        let sha1_only = |path: &str, kind: &str, platform: &str, size: u64| {
+            let mut archive = super::super::tests::archive(9, "Zelda", Some(platform));
+            archive.absolute_path = path.into();
+            archive.archive_kind = kind.into();
+            archive.size_bytes = Some(size);
+            let mut game = Game::from_archive(archive);
+            game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+                sha1: Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into()),
+                sha256: None,
+                ..Default::default()
+            }));
+            known_only_by_sha1(&game)
+        };
+        let max = archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES;
+        assert!(sha1_only(
+            "/roms/Zelda.gb",
+            "direct_game_image",
+            "GB",
+            1 << 20
+        ));
+        assert!(sha1_only("/roms/Zelda.gb", "direct_game_image", "GB", max));
+        assert!(!sha1_only("/roms/Zelda.zip", "zip", "GB", 1 << 20), "ZIP");
+        assert!(
+            !sha1_only(
+                "/roms/Game.iso",
+                "direct_game_image",
+                "PlayStation 2",
+                1 << 20
+            ),
+            "disc"
+        );
+        assert!(
+            !sha1_only(
+                "/roms/Game.cue",
+                "direct_game_image",
+                "PlayStation",
+                1 << 10
+            ),
+            "disc"
+        );
+        assert!(
+            !sha1_only("/roms/Big.z64", "direct_game_image", "N64", max + 1),
+            "over 64 MiB"
         );
     }
 
