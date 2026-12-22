@@ -44,7 +44,7 @@ impl Bench {
             profile_cheat_root: cheats.clone(),
             retroarch_core: Some("Core".into()),
             retroarch_core_required: true,
-            platform: None,
+            platform: Some("NES".into()),
             content_basename: Some("Game".into()),
             playlist_name: None,
             catalogue_name: "Game".into(),
@@ -66,7 +66,7 @@ impl Bench {
         .unwrap();
         let report = build_cheat_install_preview(&CheatInstallPreviewRequest {
             selected_archive: self.root.join("Game.zip"),
-            platform: None,
+            platform: Some("NES".into()),
             verified_identity: "game".into(),
             destination,
             profile_cheat_root: cheats,
