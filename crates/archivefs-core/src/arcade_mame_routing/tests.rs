@@ -583,13 +583,15 @@ fn a_spawn_failure_keeps_the_raw_os_error_and_the_same_verdict() {
         Duration::from_secs(5),
         &AtomicBool::new(false),
     );
+    // MAME could not be started: its own reason (set MAME up), and the raw
+    // OS error is still kept below.
     assert_eq!(
         probe.verdict.block_reason,
-        Some(ArcadeBlockReason::CheckFailed)
+        Some(ArcadeBlockReason::MameCouldNotRun)
     );
     assert_eq!(
         probe.verdict.blockers,
-        vec!["MAME's ROM check did not finish (timed out or cancelled)".to_string()]
+        vec!["MAME could not be started, so it could not check this set".to_string()]
     );
     match &trace.verify_run {
         Some(Err(RunFailure::Spawn(error))) => {
@@ -668,7 +670,7 @@ fn parent_folder_with_a_semicolon_is_refused() {
     );
     assert_eq!(
         probe.verdict.block_reason,
-        Some(ArcadeBlockReason::CheckFailed)
+        Some(ArcadeBlockReason::SetFolderNotUsable)
     );
     assert!(probe.verdict.blockers[0].contains("';'"));
 }
@@ -739,7 +741,7 @@ fn probe_is_bounded_and_cancellable() {
     );
     assert_eq!(
         unsafe_name.verdict.block_reason,
-        Some(ArcadeBlockReason::CheckFailed)
+        Some(ArcadeBlockReason::SetFolderNotUsable)
     );
 }
 
@@ -1385,4 +1387,82 @@ fn an_empty_bios_value_never_overrides_a_possible_higher_layer() {
     std::fs::remove_file(mame.join("neogeo.ini")).unwrap();
     let s = read_bios_settings(global_us, Some(home.path())).unwrap();
     assert_eq!(effective_bios_check(&aof, &neo, &s), Ok(()));
+}
+
+#[test]
+fn mame_that_ends_with_an_error_and_says_nothing_has_not_answered_and_is_not_an_unknown_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("silent-mame");
+    write_script(&exe, "#!/bin/sh\nexit 3\n");
+    let set_dir = dir.path().join("arcade").join("blk");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (probe, _) =
+        probe_arcade_set_traced(&exe, "blk", &set_dir, &[], Duration::from_secs(10), &cancel);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::MameCouldNotRun),
+        "{probe:#?}"
+    );
+    assert!(probe.verdict.blockers[0].contains("gave no answer"));
+}
+
+#[test]
+fn mame_that_ends_with_an_error_message_and_no_machine_data_has_not_answered_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("broken-mame");
+    write_script(
+        &exe,
+        "#!/bin/sh\necho 'error while loading shared libraries: libSDL2.so: cannot open shared object file' >&2\nexit 127\n",
+    );
+    let set_dir = dir.path().join("arcade").join("blk");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (probe, _) =
+        probe_arcade_set_traced(&exe, "blk", &set_dir, &[], Duration::from_secs(10), &cancel);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::MameCouldNotRun),
+        "{probe:#?}"
+    );
+}
+
+#[test]
+fn an_unknown_game_with_an_error_exit_stays_an_unknown_game_for_every_mame_wording() {
+    for line in [
+        "No matching systems found for 'blk'",
+        "No matching machines found for 'blk'",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("mame");
+        write_script(&exe, &format!("#!/bin/sh\necho \"{line}\"\nexit 1\n"));
+        let set_dir = dir.path().join("arcade").join("blk");
+        std::fs::create_dir_all(&set_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (probe, _) =
+            probe_arcade_set_traced(&exe, "blk", &set_dir, &[], Duration::from_secs(10), &cancel);
+        assert_eq!(
+            probe.verdict.block_reason,
+            Some(ArcadeBlockReason::UnknownSet),
+            "{line}: {probe:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_set_folder_that_cannot_be_given_to_mame_says_so_not_that_mame_took_too_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = fake_mame(dir.path());
+    // A collection folder whose path holds ';' cannot be a MAME ROM path.
+    let set_dir = dir.path().join("a;b").join("blk");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (probe, _) =
+        probe_arcade_set_traced(&exe, "blk", &set_dir, &[], Duration::from_secs(10), &cancel);
+    assert_eq!(
+        probe.verdict.block_reason,
+        Some(ArcadeBlockReason::SetFolderNotUsable),
+        "{probe:#?}"
+    );
+    assert!(!probe.verdict.block_reason.unwrap().is_no_answer());
 }

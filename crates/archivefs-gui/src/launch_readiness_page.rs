@@ -1935,6 +1935,26 @@ enum StandaloneLaunchStage {
     Failed(String),
 }
 
+/// The longest a start waits for the held-answer check (it reads the set, its
+/// parent and BIOS sets and the program, which may be on a drive that hangs).
+const HELD_ANSWER_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs `work` on a helper thread and waits at most `limit` for its result.
+/// A hung `work` is left behind on its own thread; the caller gets `None`.
+fn within<T: Send + 'static>(
+    limit: std::time::Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        // A background worker like the one that starts the launch: anything on
+        // this path that asks the storage gate gets a bounded answer, never the
+        // window thread's "not known yet".
+        let _ = sender.send(crate::storage_gate::waiting(work));
+    });
+    receiver.recv_timeout(limit).ok()
+}
+
 /// On a launch's own worker: the file readiness knew is still that file.
 fn still_as_checked(promise: Option<&media_checks::Promise>) -> Result<(), String> {
     match promise {
@@ -2083,6 +2103,9 @@ impl StandaloneLaunchState {
         thread::spawn(move || {
             let result = crate::storage_gate::before_launch(&storage)
                 .and_then(|()| prepare())
+                // The panel has just checked the set for itself, so the held
+                // answer is not consulted here (`StandaloneLaunchState::start`
+                // does that for an ordinary Play).
                 .and_then(|request| StandaloneLaunchRequest::Mame(request).execute());
             let _ = sender.send(result);
         });
@@ -2093,6 +2116,8 @@ impl StandaloneLaunchState {
         ));
     }
 
+    /// (Only the Playing Library panel starts this, and it checks the set for
+    /// itself just before, so no held answer is consulted here either.)
     /// As [`Self::start_mame_revalidated`], but starts MAME through the core's
     /// per-launch cheat runtime with the user's explicit selection. The core
     /// re-reads and re-validates the native cheat file; any refusal stops the
@@ -2391,6 +2416,24 @@ impl StandaloneLaunchState {
             // wrap it in quotes and escape them.
             let result = still_as_checked(promise.as_ref())
                 .and_then(|()| crate::storage_gate::before_launch(&storage))
+                // On this worker, right before MAME starts: the answer the
+                // window held must still describe the set, the parent and
+                // BIOS sets and the MAME program as they are now.
+                .and_then(|()| match &request {
+                    StandaloneLaunchRequest::Mame(mame) => {
+                        let (executable, set) =
+                            (mame.expected_executable.clone(), mame.selected_content.clone());
+                        // A drive that stopped answering must not hold every
+                        // launch: the check gets a limited time.
+                        within(HELD_ANSWER_CHECK_LIMIT, move || {
+                            crate::arcade_mame_probe::still_holds(&executable, &set)
+                        })
+                        .unwrap_or_else(|| {
+                            Err("The drive with this game's files isn't answering. Nothing was started.".into())
+                        })
+                    }
+                    _ => Ok(()),
+                })
                 .and_then(|()| request.execute());
             let _ = sender.send(result);
         });
@@ -6698,8 +6741,12 @@ fn mame_launch_request(
                 {
                     return Err(crate::arcade_mame_probe::blocker_for(&probe));
                 }
+                // No resolution means MAME gave no answer: never launched.
+                let Some(resolution) = probe.resolution.clone() else {
+                    return Err(crate::arcade_mame_probe::blocker_for(&probe));
+                };
                 (
-                    probe.resolution.clone(),
+                    resolution,
                     probe.extra_rompaths.clone(),
                     probe.bios_evidence.clone(),
                 )
@@ -8930,6 +8977,8 @@ fn detail_label(ui: &mut egui::Ui, label: &str, value: &str) {
     });
 }
 
+#[cfg(test)]
+mod mame_start_tests;
 #[cfg(test)]
 mod melonds_tests;
 #[cfg(test)]

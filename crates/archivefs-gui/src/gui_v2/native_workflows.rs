@@ -197,6 +197,10 @@ pub(super) struct NativeWorkflows {
     reload_when_open: Option<PathBuf>,
     /// The last answer to Play was that its storage check is still running.
     waiting_for_source: bool,
+    /// A pressed Play is waiting for MAME's answer (shown on the card).
+    waiting_for_arcade_check: bool,
+    /// The pressed Play is the one that asks MAME again.
+    rechecking_arcade: bool,
     /// The last Play was refused because its storage is not delivering the
     /// file: the card says so, and the Launch page is not opened for it.
     source_refused: bool,
@@ -851,6 +855,8 @@ impl NativeWorkflows {
             source_check: Default::default(),
             reload_when_open: None,
             waiting_for_source: false,
+            waiting_for_arcade_check: false,
+            rechecking_arcade: false,
             source_refused: false,
             launch_input_memo: Default::default(),
             context: context.clone(),
@@ -1970,6 +1976,18 @@ impl NativeWorkflows {
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
         }
+        if action == ReadinessAction::CancelCheck {
+            // Stop waiting: nothing launches. MAME's check may still finish in
+            // the background, as it does when a game is only selected.
+            self.pending_play = None;
+            self.pending_on_card = false;
+            self.waiting_for_arcade_check = false;
+            self.rechecking_arcade = false;
+            self.play_asked = None;
+            // A "Play once using …" that was waiting leaves nothing behind.
+            self.end_play_once();
+            return None;
+        }
         if let ReadinessAction::UseOtherCopy(emulator_id) = action {
             // Saved only now, when the player pressed it, through Emulator
             // Setup's own choice, and only the very copy the button named;
@@ -2002,16 +2020,33 @@ impl NativeWorkflows {
             self.app.emulator_readiness.emulator_setup_focus =
                 Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
         }
-        // "Play once using …" on a held game: the other route for this one
-        // launch, as the Launch page's "Use once" does (kept in memory,
-        // never saved), then the ordinary Play with all its checks.
         // An ordinary Play never inherits an earlier "Play once": that
-        // one-time choice is dropped before it runs.
+        // one-time choice is dropped before it runs (and before the card is
+        // asked whether Play is offered).
         if action == ReadinessAction::Play {
             self.end_play_once();
         }
+        // Only a Play pressed on a game whose MAME check gave no answer waits
+        // on its card for the new answer; every other Play is as before.
+        // Decided before anything is cleared: clearing the failed answer turns
+        // the card into "Checking" with Play off, and Play must not read that.
+        let play_was_offered = action == ReadinessAction::Play && self.play_offered(game_id);
+        self.rechecking_arcade =
+            action == ReadinessAction::Play && self.arcade_check_unfinished(game_id);
+        if self.rechecking_arcade {
+            // No answer from MAME yet: ask again now (never trusting the
+            // failed answer). The launch builder still refuses without an
+            // accepted answer.
+            if let Some(path) = self.selected.clone() {
+                crate::arcade_mame_probe::invalidate_path(&path);
+            }
+            self.launch_input_memo.forget();
+        }
+        // "Play once using …" on a held game: the other route for this one
+        // launch, as the Launch page's "Use once" does (kept in memory,
+        // never saved), then the ordinary Play with all its checks.
         let play_once = action == ReadinessAction::PlayOnceInstead && self.start_play_once(game_id);
-        if action == ReadinessAction::Play && !self.play_offered(game_id) {
+        if action == ReadinessAction::Play && !play_was_offered {
             // Nothing is queued: the Launch page shows the checks, and Play
             // is pressed again once they pass.
             self.pending_play = None;
@@ -2037,6 +2072,7 @@ impl NativeWorkflows {
                 // is unfinished: wait where it was pressed.
                 PlayOutcome::Waiting
                     if self.play_waits_for_source()
+                        || self.play_waits_for_arcade_check()
                         || self.play_waits_for_bios()
                         || self.play_waits_for_save()
                         || self.play_waits_for_disc_saves() =>
@@ -2139,6 +2175,25 @@ impl NativeWorkflows {
         route
     }
 
+    /// MAME gave no answer for the selected arcade game (so Play asks again).
+    fn arcade_check_unfinished(&self, game_id: i64) -> bool {
+        self.selected_game == Some(game_id)
+            && self
+                .selected
+                .as_deref()
+                .and_then(|path| self.summary_of(game_id, path, None))
+                .is_some_and(|summary| {
+                    summary.findings.first().is_some_and(|finding| {
+                        finding.cause == launch_readiness_summary::Cause::ArcadeCheckDidNotFinish
+                    })
+                })
+    }
+
+    /// A pressed Play is waiting for MAME's answer.
+    pub(super) fn play_waits_for_arcade_check(&self) -> bool {
+        self.pending_play.is_some() && self.waiting_for_arcade_check
+    }
+
     /// Whether the checks for exactly this game, the one selected, have passed,
     /// so that Play may be pressed. Another game's answer never counts.
     pub(super) fn play_offered(&self, game_id: i64) -> bool {
@@ -2179,6 +2234,7 @@ impl NativeWorkflows {
         }
         let (input, firmware) = self.play_input(asked);
         self.waiting_for_bios = false;
+        self.waiting_for_arcade_check = false;
         match firmware {
             LaunchAnswer::Current => {}
             LaunchAnswer::Pending => {
@@ -2239,6 +2295,8 @@ impl NativeWorkflows {
                 PlayOutcome::Started
             }
             GamerPlayAction::BlockedTyped(blocker) if still_checking(blocker.kind) => {
+                // MAME's own answer is what is awaited: the card shows it.
+                self.waiting_for_arcade_check = self.rechecking_arcade;
                 PlayOutcome::Waiting
             }
             // The whole-file check this press asked for has not answered yet.
@@ -2395,7 +2453,9 @@ impl NativeWorkflows {
         summary: &launch_readiness_summary::GameReadinessSummary,
     ) -> launch_readiness_summary::CompactReadiness {
         let view = launch_readiness_summary::compact(summary, self.selected_checksum_pending());
-        if self.selected_checksum_running() {
+        if self.pending_on_card && self.play_waits_for_arcade_check() {
+            launch_readiness_summary::compact_while_play_checks(view)
+        } else if self.selected_checksum_running() {
             launch_readiness_summary::compact_while_reading_whole_file(view)
         } else {
             view
@@ -5867,6 +5927,8 @@ impl NativeWorkflows {
         std::mem::discriminant(hasheous).hash(&mut hasher);
         // Emulator scans, firmware evidence, emulator choices and settings.
         environment.hash(&mut hasher);
+        // A MAME answer that was dropped (the set changed): ask MAME again.
+        crate::arcade_mame_probe::answers_dropped().hash(&mut hasher);
         // The library: generation, and which loaded snapshots are in use.
         self.app.database_generation.0.hash(&mut hasher);
         self.app
@@ -6142,6 +6204,9 @@ mod source_presentation_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "native_workflows/arcade_cancel_tests.rs"]
+mod arcade_cancel_tests;
 #[cfg(test)]
 #[path = "native_workflows/launch_input_memo_tests.rs"]
 mod launch_input_memo_tests;
@@ -8237,6 +8302,7 @@ pub(super) enum PlayOutcome {
 pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<Route> {
     match action {
         ReadinessAction::RecheckReadiness
+        | ReadinessAction::CancelCheck
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip
         | ReadinessAction::UseOtherCopy(_) => None,

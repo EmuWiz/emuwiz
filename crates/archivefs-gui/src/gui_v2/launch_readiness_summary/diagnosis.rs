@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Cause {
     InspectionIncomplete,
+    /// MAME gave no answer about an arcade game (too slow, stopped): says
+    /// nothing against the game, and Play may ask again.
+    ArcadeCheckDidNotFinish,
     GameFileUnavailable,
     /// An arcade set that MAME cannot use because files of it are missing.
     ArcadeSetIncomplete,
@@ -54,6 +57,9 @@ fn classify(kind: LaunchBlockerKind) -> Cause {
     use LaunchBlockerKind::*;
     match kind {
         InspectionIncomplete => Cause::InspectionIncomplete,
+        MameCheckDidNotFinish => Cause::ArcadeCheckDidNotFinish,
+        MameCouldNotRun => Cause::EmulatorSetupIncomplete,
+        MameSetFolderNotUsable => Cause::GameFileUnavailable,
         ContentNotResolved => Cause::GameFileUnavailable,
         MediaTopologyBlocked => Cause::DiscSetProblem,
         MediaTopologyReviewRequired => Cause::DiscSetNeedsReview,
@@ -114,6 +120,11 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
             "Rescan to finish checking this game",
             "The last scan could not finish reading this game's file, so what EmuWiz saved about it may be out of date. Nothing about the game or its file was changed.",
             Some(ReadinessAction::CheckGamesFolder),
+        ),
+        Cause::ArcadeCheckDidNotFinish => (
+            "MAME took too long to check this game",
+            "The computer may be busy. MAME did not give an answer, so nothing is known against this game, and your files are unchanged. Try again.",
+            Some(ReadinessAction::RecheckReadiness),
         ),
         Cause::ArcadeSetIncomplete => (
             "This arcade set is incomplete",
@@ -208,6 +219,30 @@ const ARCADE_NOT_VERIFIED: Wording = Wording {
     title: "This arcade game is not verified yet",
     why: "The game's files are there, but it has not been checked against your MAME catalogue. Verifying only reads the files and never changes them.",
     fix: Some(ReadinessAction::SetUpArcadeVerification),
+};
+
+/// MAME gave no answer: too slow, stopped, or could not be run. Not a verdict.
+const ARCADE_CHECK_DID_NOT_FINISH: Wording = Wording {
+    cause: Cause::ArcadeCheckDidNotFinish,
+    title: "MAME took too long to check this game",
+    why: "The computer may be busy. MAME did not give an answer, so nothing is known against this game, and your files are unchanged. Try again.",
+    fix: Some(ReadinessAction::RecheckReadiness),
+};
+
+/// MAME itself could not be started to ask it about the game.
+const ARCADE_MAME_COULD_NOT_RUN: Wording = Wording {
+    cause: Cause::EmulatorSetupIncomplete,
+    title: "EmuWiz couldn't start MAME",
+    why: "EmuWiz tried to ask MAME about this game, and MAME would not start. Check the MAME that EmuWiz is set to use. Your files are unchanged.",
+    fix: Some(ReadinessAction::SetUpEmulator),
+};
+
+/// The set's folder cannot be handed to MAME as it is named or placed.
+const ARCADE_FOLDER_NOT_USABLE: Wording = Wording {
+    cause: Cause::GameFileUnavailable,
+    title: "MAME can't be given this game's folder",
+    why: "The folder's name or place has a character MAME cannot accept (for example a semicolon). Rename or move the folder, then check again. Your files are unchanged.",
+    fix: Some(ReadinessAction::RecheckReadiness),
 };
 
 const ARCADE_NEEDS_REVIEW: Wording = Wording {
@@ -344,6 +379,9 @@ fn specific(kind: LaunchBlockerKind, adapter: Option<&str>) -> Option<Wording> {
     use LaunchBlockerKind::*;
     Some(match kind {
         ContentNotResolved if adapter == Some("mame") => ARCADE_CATALOGUE_NEEDED,
+        MameCheckDidNotFinish => ARCADE_CHECK_DID_NOT_FINISH,
+        MameCouldNotRun => ARCADE_MAME_COULD_NOT_RUN,
+        MameSetFolderNotUsable => ARCADE_FOLDER_NOT_USABLE,
         MameSetVerdictUnavailable | MameSetIdentityAmbiguous => ARCADE_NOT_VERIFIED,
         MameSetIdentityUnavailable => ARCADE_NEEDS_REVIEW,
         MameSetIncomplete => ARCADE_SET_INCOMPLETE,

@@ -63,6 +63,8 @@ pub(crate) enum ReadinessAction {
     ReviewProblem,
     ChooseEmulator,
     RecheckReadiness,
+    /// Stop waiting for the check a pressed Play started; nothing launches.
+    CancelCheck,
     ReviewDiscSet,
     /// An arcade game needs its MAME catalogue set up (choose, check, assign
     /// Arcade, verify): opens the Identify Games flow for Arcade.
@@ -1016,6 +1018,34 @@ fn arcade_unready_summary(plan: &LaunchPlan, details: &[String]) -> Option<GameR
             IdentitySummary::NeedsReview,
             ReadinessAction::ReviewProblem,
         )
+    } else if has(K::MameSetFolderNotUsable) {
+        // Nothing to set up: the folder's name or place is the problem.
+        (
+            ReadinessPresentationState::Blocked,
+            "MAME can't be given this game's folder",
+            "The folder's name or place has a character MAME cannot accept (for example a semicolon). Rename or move the folder, then check again. Your files are unchanged.",
+            IdentitySummary::StrongLocal,
+            ReadinessAction::RecheckReadiness,
+        )
+    } else if has(K::MameCouldNotRun) {
+        // MAME would not start: waiting will not help, setting it up will.
+        (
+            ReadinessPresentationState::NeedsEmulator,
+            "EmuWiz couldn't start MAME",
+            "EmuWiz tried to ask MAME about this game, and MAME would not start. Check the MAME that EmuWiz is set to use. Your files are unchanged.",
+            IdentitySummary::StrongLocal,
+            ReadinessAction::SetUpEmulator,
+        )
+    } else if has(K::MameCheckDidNotFinish) {
+        // MAME gave no answer (too slow, stopped, or could not run): that is
+        // not a verdict on the game, so the one action is to ask again.
+        (
+            ReadinessPresentationState::Blocked,
+            "MAME took too long to check this game",
+            "The computer may be busy. MAME did not give an answer, so nothing is known against this game, and your files are unchanged. Try again.",
+            IdentitySummary::StrongLocal,
+            ReadinessAction::RecheckReadiness,
+        )
     } else if has(K::MameSetVerdictUnavailable) || has(K::MameSetIdentityAmbiguous) {
         (
             ReadinessPresentationState::NeedsIdentityReview,
@@ -1857,6 +1887,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::ReviewProblem => "Review problem",
         ReadinessAction::ChooseEmulator => "Choose emulator",
         ReadinessAction::RecheckReadiness => "Check again",
+        ReadinessAction::CancelCheck => "Cancel",
         ReadinessAction::ReviewDiscSet => "Review multi-disc set",
         ReadinessAction::SetUpArcadeVerification => "Set up arcade verification",
         ReadinessAction::AddArcadeFolder => "Add a ROM or BIOS folder",
@@ -2325,6 +2356,26 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             more_findings: 0,
             held_actions: Vec::new(),
         },
+        // MAME gave no answer: Play stays on. Pressing it asks MAME again,
+        // with progress and Cancel, and starts only on a real acceptance.
+        State::Blocked
+            if summary.findings.first().is_some_and(|finding| {
+                finding.cause == diagnosis::Cause::ArcadeCheckDidNotFinish
+            }) =>
+        {
+            CompactReadiness {
+                badge: status_label(State::Blocked),
+                tone: State::Blocked,
+                spinner: false,
+                reason,
+                headline: summary.headline.clone(),
+                play_enabled: true,
+                fix,
+                pending: true,
+                more_findings,
+                held_actions: Vec::new(),
+            }
+        }
         status => {
             let ready = summary.primary_action == Some(ReadinessAction::Play);
             // A launchable-with-warning game states the warning itself (for
@@ -2373,6 +2424,21 @@ pub(crate) fn compact_while_reading_whole_file(view: CompactReadiness) -> Compac
         reason: PLAY_WAITS_FOR_CHECKS.into(),
         play_enabled: false,
         fix: None,
+        ..view
+    }
+}
+
+/// The card of a game whose pressed Play is waiting for MAME's answer: a
+/// spinner, what is happening, and Cancel. Play is off until it answers.
+pub(crate) fn compact_while_play_checks(view: CompactReadiness) -> CompactReadiness {
+    CompactReadiness {
+        badge: status_label(ReadinessPresentationState::Checking),
+        tone: ReadinessPresentationState::Checking,
+        spinner: true,
+        reason: "Checking this game with MAME. The game starts when MAME accepts it.".into(),
+        play_enabled: false,
+        fix: Some(ReadinessAction::CancelCheck),
+        pending: true,
         ..view
     }
 }
@@ -2994,6 +3060,37 @@ pub(crate) mod tests {
             unverified.primary_action,
             Some(ReadinessAction::SetUpArcadeVerification)
         );
+        // MAME gave no answer: the player is told to try again, never sent to
+        // catalogue setup, and the game is not described as refused.
+        let no_answer = project(
+            &arcade_plan(LaunchBlockerKind::MameCheckDidNotFinish),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(no_answer.headline, "MAME took too long to check this game");
+        assert_eq!(
+            no_answer.primary_action,
+            Some(ReadinessAction::RecheckReadiness)
+        );
+        // Play stays on while MAME has given no answer; while the pressed Play
+        // waits, Play is off and Cancel is offered. Nothing here launches.
+        let card = compact(&no_answer, false);
+        assert!(card.play_enabled && card.pending);
+        assert_eq!(card.fix, Some(ReadinessAction::RecheckReadiness));
+        let waiting = compact_while_play_checks(card);
+        assert!(!waiting.play_enabled && waiting.spinner);
+        assert_eq!(waiting.fix, Some(ReadinessAction::CancelCheck));
+        // A real refusal keeps Play off, and could-not-run is not Play-able.
+        let refused = project(
+            &arcade_plan(LaunchBlockerKind::MameSetUnknown),
+            ReadinessFreshness::Current,
+        );
+        assert!(!compact(&refused, false).play_enabled);
+        let no_mame = project(
+            &arcade_plan(LaunchBlockerKind::MameCouldNotRun),
+            ReadinessFreshness::Current,
+        );
+        assert_eq!(no_mame.headline, "EmuWiz couldn't start MAME");
+        assert_eq!(no_mame.primary_action, Some(ReadinessAction::SetUpEmulator));
         let incomplete = project(
             &arcade_plan(LaunchBlockerKind::MameSetIncomplete),
             ReadinessFreshness::Current,

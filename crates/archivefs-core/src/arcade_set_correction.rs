@@ -170,7 +170,12 @@ pub fn correct_arcade_set(request: &CorrectionRequest<'_>, first: ArcadeProbe) -
             )];
             return simple(probe, ArcadeSetCondition::NeedsOtherMame);
         }
-        Some(ArcadeBlockReason::CheckFailed) | None => {
+        Some(
+            ArcadeBlockReason::CheckFailed
+            | ArcadeBlockReason::MameCouldNotRun
+            | ArcadeBlockReason::SetFolderNotUsable,
+        )
+        | None => {
             return simple(first, ArcadeSetCondition::NotChecked);
         }
         Some(ArcadeBlockReason::NotAGame | ArcadeBlockReason::ArtworkMissing) => {
@@ -229,7 +234,11 @@ pub fn correct_arcade_set(request: &CorrectionRequest<'_>, first: ArcadeProbe) -
             request.cancel,
         );
         let playable = again.verdict.readiness != ArcadeReadiness::Blocked;
-        if again.verdict.block_reason != Some(ArcadeBlockReason::CheckFailed) {
+        if !again
+            .verdict
+            .block_reason
+            .is_some_and(ArcadeBlockReason::is_no_answer)
+        {
             probe = again;
         }
         if playable {

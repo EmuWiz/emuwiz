@@ -432,6 +432,16 @@ pub enum LaunchBlockerKind {
     MameSetIncomplete,
     /// The installed MAME has no machine of this name.
     MameSetUnknown,
+    /// MAME was asked and gave no answer: the check ran out of time, was
+    /// cancelled or could not be run. This says nothing about the game, so
+    /// it is never worded as MAME refusing it, and it is never saved.
+    MameCheckDidNotFinish,
+    /// MAME itself could not be started to ask it about the set (missing,
+    /// not executable, broken). The cure is Emulator Setup, not waiting.
+    MameCouldNotRun,
+    /// The set's folder name or place cannot be given to MAME (for example a
+    /// ';' in the path). The cure is renaming or moving the folder.
+    MameSetFolderNotUsable,
     /// The selected set's dependency resolver reports a blocking state.
     MameDependencyBlocked,
     /// Set/dependency evidence was not trustworthy enough to launch.

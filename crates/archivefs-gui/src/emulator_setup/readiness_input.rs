@@ -385,7 +385,10 @@ impl ReadinessSources<'_> {
                     game_key: probe.set.clone(),
                 },
             );
-            mame_set_resolutions = vec![probe.resolution.clone()];
+            // A check with no answer leaves the catalogue's own state as it is.
+            if let Some(resolution) = &probe.resolution {
+                mame_set_resolutions = vec![resolution.clone()];
+            }
         }
 
         // A loose ADF has no header identity; its only launch identity is a
@@ -1483,7 +1486,11 @@ impl ReadinessSources<'_> {
             .readiness
             .emulator_setup_overrides
             .executable(crate::emulator_setup_overrides::OverridableEmulator::Mame)
-            && !mame_set_resolutions.is_empty()
+            // A set MAME gave no answer for (took too long, could not start)
+            // keeps its MAME candidate: the verdict then marks it with the
+            // real reason, and a remembered choice of MAME is not dropped for
+            // another emulator.
+            && (!mame_set_resolutions.is_empty() || arcade_probe.is_some())
         {
             standalone_profiles.push(archivefs_core::launch::StandaloneProfileInput {
                 adapter_id: "mame",
@@ -3532,3 +3539,7 @@ mod xemu_profile_input_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "readiness_input_arcade_tests.rs"]
+mod arcade_check_tests;
