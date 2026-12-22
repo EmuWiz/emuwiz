@@ -396,6 +396,48 @@ fn description_only_games_are_skipped_and_mixed_games_install_only_coded_cheats(
     );
 }
 
+/// `--replace-different` adds to a cheat file that is there and never replaces
+/// it; asking twice adds nothing twice.
+#[test]
+fn cheats_already_in_a_file_are_kept_and_new_ones_added_once() {
+    let env = Env::new();
+    library(&env, &["Alpha Quest (USA)"]);
+    let m = manifest_with_codes(
+        &env,
+        &[("Alpha Quest (USA)", &[("Coded one", Some("7E0000:FF"))])],
+    );
+    let dest = env.root.join("dest");
+    let file = dest.join("SNES/Alpha Quest (USA).cht");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let own = "cheats = 1\n\ncheat0_desc = \"Mine\"\ncheat0_code = \"7E1234:01\"\n\
+               cheat0_enable = true\n";
+    fs::write(&file, own).unwrap();
+    // Without the option the file is not touched.
+    install_json(&env, &m, &dest);
+    assert_eq!(fs::read_to_string(&file).unwrap(), own);
+    let mut written = Vec::new();
+    for added in [1, 0] {
+        let out = env
+            .cli()
+            .arg("retroarch-cheat-install")
+            .arg(&m)
+            .arg("--cheat-destination-root")
+            .arg(&dest)
+            .args(["--yes", "--replace-different", "--json"])
+            .output()
+            .unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let file_report = &run["added_to_existing"][0];
+        assert_eq!(file_report["refused"], serde_json::Value::Null, "{run}");
+        assert_eq!(file_report["added"].as_array().unwrap().len(), added);
+        written.push(fs::read_to_string(&file).unwrap());
+    }
+    assert_eq!(written[0], written[1]);
+    assert!(written[0].starts_with("cheats = 2\n"), "{}", written[0]);
+    assert!(written[0].contains(&own["cheats = 1\n".len()..].trim_end().to_string()));
+    assert!(written[0].contains("cheat1_code = \"7E0000:FF\""));
+}
+
 /// Review of Part 2: a relative `--cheat-destination-root` previews relative
 /// paths while the safety assessment works on absolute ones. The same
 /// destination must not be refused as "differs from the preview".

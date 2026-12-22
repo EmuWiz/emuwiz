@@ -528,7 +528,7 @@ pub fn build_retroarch_cheat_setup_plan(
         warnings.push(RetroArchCheatSetupMessage {
             code: "replacement_not_allowed".to_string(),
             detail: format!(
-                "{different_existing_files} different existing cheat file(s) will be left untouched; use --replace-different to permit verified backup and replacement"
+                "{different_existing_files} different existing cheat file(s) will be left untouched; use --replace-different to add these cheats to them (your own are kept, and each file is backed up first)"
             ),
         });
     }

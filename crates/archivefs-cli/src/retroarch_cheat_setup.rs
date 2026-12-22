@@ -2,6 +2,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use archivefs_core::cheat_finder::{cht_add, running_guard};
 use archivefs_core::default_database_path;
 use archivefs_core::emulator_environment::retroarch::{
     DiscoveryEnvironment, ProfileKind, ProfileScope,
@@ -188,7 +189,8 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     let installer_options = CheatInstallOptions {
         destination_root: plan.destination_root.clone(),
-        allow_replace_different: options.replace_different,
+        // A cheat file that is there is never replaced; see `added` below.
+        allow_replace_different: false,
         dry_run: false,
         confirmed: true,
         journal_directory,
@@ -202,11 +204,22 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         destination_folder: None,
     };
     let outcome = execute_cheat_install_run(&plan.installer_entries, &installer_options);
+    let added = if options.replace_different {
+        cht_add::add_to_existing(
+            &plan.installer_entries,
+            &plan.destination_root,
+            &data_directory,
+            &running_guard::retroarch_idle,
+        )
+    } else {
+        Vec::new()
+    };
+    let handled = added.iter().filter(|file| file.refused.is_none()).count();
     let failed = matches!(
         outcome.run.status,
         CheatInstallRunStatus::Failed | CheatInstallRunStatus::PartialFailure
     ) || outcome.journal_error.is_some()
-        || outcome.run.summary.writes_succeeded < writes;
+        || outcome.run.summary.writes_succeeded + handled < writes;
     let mut errors = Vec::new();
     if let Some(error) = &outcome.journal_error {
         errors.push(RetroArchCheatSetupError::new(
@@ -257,9 +270,12 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut result = result;
     result.next_steps = next_steps;
     if options.json {
+        let mut result = serde_json::to_value(&result)?;
+        result["added_to_existing"] = serde_json::to_value(&added)?;
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
         print_install_result(&outcome);
+        print!("{}", format_additions(&added));
         if failed {
             println!(
                 "  setup outcome: failed - at least one previewed write was safely refused or did not complete"
@@ -589,7 +605,7 @@ fn print_zero_write_cause(plan: &RetroArchCheatSetupPlan) {
         println!("  Cause: every matched cheat file is already installed with identical content.");
     } else if summary.replacement_blocked > 0 {
         println!(
-            "  Cause: different existing files were protected because --replace-different was not supplied."
+            "  Cause: different existing files were left alone because --replace-different, which adds these cheats to them, was not supplied."
         );
     } else if summary.conflicts > 0 {
         println!("  Cause: destination conflicts or unsafe paths prevented installation.");
@@ -621,6 +637,33 @@ fn print_install_result(outcome: &CheatInstallRunOutcome) {
         }
         println!("  install record error: {error}");
     }
+}
+
+/// What happened to the cheat files that were there already.
+pub(crate) fn format_additions(added: &[cht_add::FileAddition]) -> String {
+    let mut text = String::new();
+    for file in added {
+        text.push_str(&format!("\n{}\n", file.destination.display()));
+        if let Some(why) = &file.refused {
+            text.push_str(&format!("  not changed: {why}\n"));
+            continue;
+        }
+        text.push_str(&format!(
+            "  added: {} | already there: {} | kept: {}\n",
+            file.added.len(),
+            file.already_there.len(),
+            file.kept
+        ));
+        for name in &file.name_taken {
+            text.push_str(&format!(
+                "  left out: \"{name}\" (your file has a different cheat of that name)\n"
+            ));
+        }
+        if let Some(run) = &file.run_id {
+            text.push_str(&format!("  undo: in EmuWiz's History, run {run}\n"));
+        }
+    }
+    text
 }
 
 fn print_post_install(journal_path: Option<&Path>, destination_root: &Path) {
@@ -834,7 +877,7 @@ fn planned_action_label(
     match action {
         RetroArchCheatSetupPlannedAction::InstallNew => "install_new",
         RetroArchCheatSetupPlannedAction::AlreadyInstalled => "already_installed",
-        RetroArchCheatSetupPlannedAction::ReplaceDifferent => "replace_different",
+        RetroArchCheatSetupPlannedAction::ReplaceDifferent => "add to the file already there",
         RetroArchCheatSetupPlannedAction::Skipped => "skipped",
     }
 }

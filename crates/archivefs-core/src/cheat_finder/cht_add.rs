@@ -14,15 +14,18 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
+use serde::Serialize;
+
 use super::native_export::{
     CATALOGUE_SOURCE, FileChange, StagedCht, append, fold, read_certain, read_cht, same_entries,
     sha_hex, write_staged,
 };
 use super::native_undo::{history_options, read_known, same_cheat};
 use crate::patch_manager::{
-    CheatInstallOutcome, ChtDocument, ChtEntry, ChtInstallEntry, DestinationState, PreviewAdapter,
+    CheatAvailabilityEntry, CheatCatalogueFormat, CheatGameRecord, CheatInstallOutcome,
+    CheatStagingAction, ChtDocument, ChtEntry, ChtInstallEntry, DestinationState, PreviewAdapter,
     SharedApplyOutcome, assess_destination, discover_cheat_history, discover_shared_apply_history,
-    render_cht_file,
+    render_cht_file, render_installable_cheat_document,
 };
 
 /// Where one game's cheat file is, below RetroArch's cheat folder.
@@ -67,6 +70,16 @@ fn entry_text(entry: &ChtInstallEntry, i: usize) -> String {
 
 fn code(entry: &ChtEntry) -> String {
     super::code_export::same_code(entry.code.as_deref().unwrap_or_default())
+}
+
+/// A cheat read from a file, to go into another as it is.
+fn to_add(entry: &ChtEntry) -> ChtInstallEntry {
+    ChtInstallEntry {
+        description: entry.effective_description(),
+        code: entry.code.clone().unwrap_or_default(),
+        enabled: entry.enabled_by_default,
+        extra_fields: entry.extra_fields.clone(),
+    }
 }
 
 /// `entry` is in `all` already, whatever its name or state.
@@ -204,6 +217,103 @@ pub fn apply(
     Ok(run_id)
 }
 
+/// What happened to one cheat file that was there already.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileAddition {
+    pub destination: PathBuf,
+    pub added: Vec<String>,
+    pub already_there: Vec<String>,
+    /// Left out: the file has a different cheat of that name.
+    pub name_taken: Vec<String>,
+    /// The cheats that were in the file, all kept.
+    pub kept: usize,
+    /// The run its Undo needs; `None` when nothing had to be written.
+    pub run_id: Option<String>,
+    /// Why this file was left exactly as it was.
+    pub refused: Option<String>,
+}
+
+/// For a catalogue install: every matched game whose cheat file is there with
+/// other content gets the catalogue's cheats added to it. Each file is its own
+/// change with its own backup and Undo; one that is refused stops no other.
+pub fn add_to_existing(
+    entries: &[CheatAvailabilityEntry],
+    cheat_root: &Path,
+    data_dir: &Path,
+    idle: &dyn Fn(&Path) -> Result<(), String>,
+) -> Vec<FileAddition> {
+    let root = std::path::absolute(cheat_root).unwrap_or_else(|_| cheat_root.to_path_buf());
+    let mut out: Vec<FileAddition> = Vec::new();
+    for entry in entries {
+        let staging = &entry.staging_plan;
+        if staging.planned_action != CheatStagingAction::ReplaceDifferent {
+            continue;
+        }
+        let Some(path) = staging.proposed_destination_path.as_ref() else {
+            continue;
+        };
+        let destination = std::path::absolute(&path.display).unwrap_or_default();
+        let mut done = FileAddition {
+            destination: destination.clone(),
+            added: Vec::new(),
+            already_there: Vec::new(),
+            name_taken: Vec::new(),
+            kept: 0,
+            run_id: None,
+            refused: None,
+        };
+        let work = || -> Result<(AddPlan, Option<String>), String> {
+            let place = (!path.lossy)
+                .then(|| destination.strip_prefix(&root).ok())
+                .flatten()
+                .and_then(|below| place_of(&root, below))
+                .ok_or("its place in RetroArch's cheat folder is not certain")?;
+            let source = catalogue_cheats(&entry.game, staging.source_file_hash.as_deref())?;
+            let ready = plan(&source, &place)?;
+            let run = if ready.added.is_empty() {
+                None
+            } else {
+                Some(apply(&ready, "cheat catalogue", data_dir, idle)?)
+            };
+            Ok((ready, run))
+        };
+        match work() {
+            Ok((ready, run)) => {
+                done.added = ready.added;
+                done.already_there = ready.there;
+                done.name_taken = ready.clash;
+                done.kept = ready.kept;
+                done.run_id = run;
+            }
+            Err(why) => done.refused = Some(why),
+        }
+        out.push(done);
+    }
+    out
+}
+
+/// The catalogue's cheats for one game, only while it is what was previewed.
+fn catalogue_cheats(
+    game: &CheatGameRecord,
+    previewed: Option<&str>,
+) -> Result<Vec<ChtInstallEntry>, String> {
+    let bytes = match game.format {
+        CheatCatalogueFormat::RetroarchChtDirectory => {
+            read_cht(Path::new(&game.source_file_path.display)).map_err(|e| e.to_string())?
+        }
+        CheatCatalogueFormat::JsonManifest => {
+            render_installable_cheat_document(game).ok_or("it lists no cheat with a code")?
+        }
+    };
+    if Some(sha_hex(&bytes).as_str()) != previewed {
+        return Err("the catalogue changed since it was looked at".into());
+    }
+    let read = read_certain(&bytes).map_err(|why| format!("the catalogue's file: {why}"))?;
+    Ok((read.entries.iter().filter(|e| e.is_selectable()))
+        .map(to_add)
+        .collect())
+}
+
 /// Cheats an earlier EmuWiz replaced that are not in the file now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LostCheats {
@@ -256,12 +366,7 @@ pub fn lost_cheats(data_dir: &Path) -> (Vec<LostCheats>, Vec<String>) {
         };
         let cheats: Vec<_> = (before.entries.iter())
             .filter(|e| e.is_selectable() && !is_there(e, &now))
-            .map(|e| ChtInstallEntry {
-                description: e.effective_description(),
-                code: e.code.clone().unwrap_or_default(),
-                enabled: e.enabled_by_default,
-                extra_fields: e.extra_fields.clone(),
-            })
+            .map(to_add)
             .collect();
         if !cheats.is_empty() {
             found.push(LostCheats {

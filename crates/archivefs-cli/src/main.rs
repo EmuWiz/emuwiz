@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 
 use archivefs_core::catalogue_health::{FORGET_PLAN_STALE, MissingClassification};
+use archivefs_core::cheat_finder::{cht_add, running_guard};
 use archivefs_core::diagnostics::environment::{
     FreeSpacePolicy, assess_storage, mount_table, storage_resources,
 };
@@ -1179,8 +1180,9 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("could not determine the EmuWiz data directory")?
                 .to_path_buf();
             let options = CheatInstallOptions {
-                destination_root,
-                allow_replace_different,
+                destination_root: destination_root.clone(),
+                // A cheat file that is there is never replaced: see below.
+                allow_replace_different: false,
                 dry_run,
                 confirmed,
                 journal_directory: data_directory.join(CHEAT_INSTALL_RUNS_DIRECTORY_NAME),
@@ -1193,11 +1195,30 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
             let outcome: CheatInstallRunOutcome =
                 execute_cheat_install_run(&report.entries, &options);
+            let added = if allow_replace_different && confirmed && !dry_run {
+                cht_add::add_to_existing(
+                    &report.entries,
+                    &destination_root,
+                    &data_directory,
+                    &running_guard::retroarch_idle,
+                )
+            } else {
+                Vec::new()
+            };
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&outcome.run)?);
+                let mut run = serde_json::to_value(&outcome.run)?;
+                run["added_to_existing"] = serde_json::to_value(&added)?;
+                println!("{}", serde_json::to_string_pretty(&run)?);
             } else {
                 print!("{}", format_cheat_install_run(&outcome));
+                print!("{}", retroarch_cheat_setup::format_additions(&added));
+                if allow_replace_different && outcome.run.dry_run {
+                    println!(
+                        "\nFiles listed as skipped_replace_not_allowed would get these cheats added; \
+                         the cheats already in them are kept."
+                    );
+                }
             }
             if let Some(path) = &outcome.journal_path {
                 log::info!("retroarch-cheat-install: wrote journal {}", path.display());
@@ -1211,7 +1232,11 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                     outcome.run.status,
                     CheatInstallRunStatus::Failed | CheatInstallRunStatus::PartialFailure
                 );
-            if real_run_failed || (outcome.journal_error.is_some() && !outcome.run.dry_run) {
+            let addition_refused = added.iter().any(|file| file.refused.is_some());
+            if real_run_failed
+                || addition_refused
+                || (outcome.journal_error.is_some() && !outcome.run.dry_run)
+            {
                 return Err("retroarch-cheat-install: one or more eligible entries did not complete successfully"
                     .into());
             }

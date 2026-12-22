@@ -23,7 +23,7 @@ emuwiz-cli retroarch-cheat-setup --source <source-id> [options]
 | `--profile <profile-id>` | Select one exact stable ID shown by setup. Display-name matching is not accepted. |
 | `--dry-run` | Show the complete preview without prompting or writing. |
 | `--yes` | Approve installation without the final confirmation prompt. |
-| `--replace-different` | Permit replacement of a different existing cheat file, after a verified backup. |
+| `--replace-different` | Add the cheats to a different cheat file already there. Your own cheats are kept and the file is backed up first. |
 | `--json` | Emit only the versioned setup result on stdout. Without `--yes`, this is a successful no-write preview. |
 | `--database <path>` | Read an explicit current-schema EmuWiz library database. |
 | `--config <path>` | Restrict eligibility to a discovered profile using this exact RetroArch config path. It does not invent an installation around an arbitrary config. |
@@ -193,8 +193,8 @@ Review rollback, then add `--yes` only when its assessments are expected.
   layout corresponds to it.
 - **Weak matches:** add stronger local identity/platform evidence; `--yes`
   cannot promote weak evidence.
-- **Replacement blocked:** inspect the existing file, then add
-  `--replace-different` only when backup and replacement are intended.
+- **Different file already there:** add `--replace-different` to add these
+  cheats to it. Your own cheats are kept.
 - **Flatpak paths:** user config normally lives below
   `~/.var/app/org.libretro.RetroArch/config/retroarch/`; native and Flatpak
   remain distinct profiles.
