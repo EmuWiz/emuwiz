@@ -629,6 +629,8 @@ pub mod saturn_patch_readiness;
 /// Read-only comparison proof for a future deterministic Saturn data-track
 /// rebuild. This module contains no builder or apply operation.
 pub mod saturn_rebuild_proof;
+/// One Saturn disc inside a ZIP, unpacked privately for the patch workflow.
+pub mod saturn_zip_disc;
 
 /// Pure, read-only Sega CD/Mega-CD boot-signature evidence
 /// (`SEGADISCSYSTEM` only - see the module documentation for scope limits).

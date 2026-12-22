@@ -7,8 +7,11 @@ use std::sync::{Arc, Mutex};
 use archivefs_core::saturn_disc_manifest::{
     SaturnDiscManifest, SaturnTrackType, inspect_saturn_disc,
 };
-use archivefs_core::saturn_patch_apply::{SaturnPatchBinding, review_saturn_patch};
+use archivefs_core::saturn_patch_apply::{
+    SaturnPatchBinding, review_saturn_patch, review_saturn_zip_patch,
+};
 use archivefs_core::saturn_patch_readiness::SaturnPatchTarget;
+use archivefs_core::saturn_zip_disc::UnpackedSaturnZip;
 use archivefs_core::standalone_patch::{StandalonePatchFormat, inspect_standalone_patch};
 use eframe::egui;
 
@@ -66,28 +69,69 @@ fn require_own_folder(folder: &Path, manifest: &SaturnDiscManifest) -> Result<()
     Ok(())
 }
 
-fn native_disc_number(manifest: &SaturnDiscManifest) -> Option<u32> {
-    manifest
+/// This disc's number and how many discs the game has, from its own header.
+fn native_disc_number(manifest: &SaturnDiscManifest) -> Option<(u32, u32)> {
+    let (disc, of) = manifest
         .system_id
         .as_ref()?
         .fact
         .device_info
         .strip_prefix("CD-")?
-        .split_once('/')?
-        .0
-        .parse()
-        .ok()
+        .split_once('/')?;
+    Some((disc.trim().parse().ok()?, of.trim().parse().ok()?))
 }
 
-/// Read-only review. `declared_disc` is the disc number the person says the
-/// patch was made for; it is never inferred from a filename.
-pub(super) fn review(cue: &Path, patch: &Path, declared_disc: u32) -> Result<Reviewed, String> {
+fn is_zip(source: &Path) -> bool {
+    source
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+}
+
+/// The library folder that receives the copy, and the path Core's undo
+/// record names for this disc: the ZIP itself, or the CUE's own folder.
+fn places(source: &Path) -> Option<(&Path, &Path)> {
+    let bound = if is_zip(source) {
+        source
+    } else {
+        source.parent()?
+    };
+    Some((bound.parent()?, bound))
+}
+
+/// Review of a patch for a disc kept as a CUE set or inside a ZIP. The disc is
+/// only read; a ZIP is unpacked into a private working folder that lives as
+/// long as the review. `declared_disc` is the disc number the person says the
+/// patch was made for; it may be left out only when the game has one disc, and
+/// is never inferred from a filename.
+pub(super) fn review(
+    source: &Path,
+    patch: &Path,
+    declared_disc: Option<u32>,
+) -> Result<Reviewed, String> {
+    let unpacked = if is_zip(source) {
+        Some(UnpackedSaturnZip::unpack(source).map_err(|error| {
+            format!("This game's ZIP could not be used: {error}. Nothing was changed.")
+        })?)
+    } else {
+        None
+    };
+    let cue = unpacked.as_ref().map_or(source, UnpackedSaturnZip::cue);
     let manifest =
         inspect_saturn_disc(cue).map_err(|error| format!("Disc check failed: {error}"))?;
     let folder = cue.parent().ok_or("The CUE file has no folder.")?;
     require_own_folder(folder, &manifest)?;
-    let native = native_disc_number(&manifest)
+    let (native, discs) = native_disc_number(&manifest)
         .ok_or("This disc's own header does not say which disc number it is, so a patch cannot be matched to it.")?;
+    let declared_disc = match declared_disc {
+        Some(disc) => disc,
+        None if (native, discs) == (1, 1) => native,
+        None => {
+            return Err(format!(
+                "This game has {discs} discs and this is disc {native}. Enter the number of the \
+                 disc the patch was made for, then check again. Nothing was changed."
+            ));
+        }
+    };
     if declared_disc != native {
         return Err(format!(
             "This is disc {native} by its own header, but you said the patch is for disc \
@@ -112,7 +156,10 @@ pub(super) fn review(cue: &Path, patch: &Path, declared_disc: u32) -> Result<Rev
         .find(|component| component.path == track.source_file)
         .ok_or("The data track's file is missing from the disc check.")?;
     let inspection = inspect_standalone_patch(patch).map_err(|error| error.to_string())?;
-    let destination = sibling_destination(folder)?;
+    let destination = match &unpacked {
+        Some(zip) => sibling_destination(&zip.zip().with_extension(""))?,
+        None => sibling_destination(folder)?,
+    };
     let binding = SaturnPatchBinding {
         target: SaturnPatchTarget::ComponentBin {
             component: component.path.clone(),
@@ -124,8 +171,11 @@ pub(super) fn review(cue: &Path, patch: &Path, declared_disc: u32) -> Result<Rev
         patch_disc_ordinal: declared_disc,
         manifest: manifest.clone(),
     };
-    let plan = review_saturn_patch(patch, &destination, &binding)
-        .map_err(|error| format!("This patch cannot be applied to this disc: {error}"))?;
+    let plan = match &unpacked {
+        Some(zip) => review_saturn_zip_patch(patch, &destination, &binding, zip),
+        None => review_saturn_patch(patch, &destination, &binding),
+    }
+    .map_err(|error| format!("This patch cannot be applied to this disc: {error}"))?;
     let copy_mib = plan.max_total_bytes() >> 20;
     let mut lines = vec![
         format!(
@@ -171,10 +221,26 @@ pub(super) fn review(cue: &Path, patch: &Path, declared_disc: u32) -> Result<Rev
         }
         _ => "This patch format carries no checksum of the file it was made for. EmuWiz cannot prove it was made for this exact disc: your confirmation below is the only check, and the result is not a verified game.".to_string(),
     });
+    let work = unpacked.as_ref().map(|zip| zip.work_folder().to_owned());
+    let prepare: super::Prepare = match unpacked {
+        None => Arc::new(move || plan.prepare()),
+        // Used once: the working folder is removed as soon as the copy is
+        // built, or when the review is dropped.
+        Some(zip) => {
+            let held = Mutex::new(Some((plan, zip)));
+            Arc::new(move || {
+                let (plan, _zip) = held.lock().unwrap().take().ok_or_else(|| {
+                    std::io::Error::other("this check was already used; check the patch again")
+                })?;
+                plan.prepare()
+            })
+        }
+    };
     Ok(Reviewed {
         lines,
         destination,
-        prepare: Arc::new(move || plan.prepare()),
+        work,
+        prepare,
     })
 }
 
@@ -184,9 +250,16 @@ struct Inputs {
     disc: String,
 }
 
+/// Whether this stored form can be patched: a CUE set or a ZIP holding one.
+pub(in crate::gui_v2) fn applies(source: &Path) -> bool {
+    is_zip(source)
+        || source
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"))
+}
+
 pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
-    let Some(folder) = cue.parent() else { return };
-    let Some(parent) = folder.parent() else {
+    let Some((parent, bound)) = places(cue) else {
         return;
     };
     let shared = shared_for(ui, "saturn", cue);
@@ -199,9 +272,8 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
     ui.separator();
     ui.strong("Apply a patch to a new copy");
     ui.label(
-        "For IPS, BPS, UPS and PPF3 patches that change this disc's data track file. EmuWiz \
-         copies the whole disc folder to a new folder beside it and patches only the copy. \
-         This disc is never changed. SSP packages are not supported.",
+        "Choose a translation or fix for this game (an IPS, BPS, UPS or PPF file). EmuWiz makes \
+         a patched copy in a new folder beside the game. Your original is never changed.",
     );
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
@@ -218,7 +290,7 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.label("The patch was made for disc number");
+        ui.label("Disc number the patch was made for (only for games with several discs)");
         changed |= ui
             .add(egui::TextEdit::singleline(&mut inputs.disc).desired_width(40.0))
             .changed();
@@ -226,17 +298,19 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
     if changed {
         shared.lock().unwrap().clear_review();
     }
-    let disc = inputs.disc.trim().parse::<u32>().ok().filter(|n| *n > 0);
+    let typed = inputs.disc.trim();
+    let disc = typed.parse::<u32>().ok().filter(|n| *n > 0);
     let patch = inputs.patch.trim();
     let busy = shared.lock().unwrap().busy;
     if ui
         .add_enabled(
-            !busy && !patch.is_empty() && disc.is_some(),
-            egui::Button::new("Preview patch"),
+            !busy && !patch.is_empty() && (typed.is_empty() || disc.is_some()),
+            egui::Button::new("Check this patch"),
         )
-        .on_disabled_hover_text("Choose the patch and say which disc number it was made for.")
+        .on_disabled_hover_text(
+            "Choose a patch file first. The disc number can be left empty or must be a number.",
+        )
         .clicked()
-        && let Some(disc) = disc
     {
         let (cue, patch) = (cue.to_owned(), PathBuf::from(patch));
         start_review(&shared, ui.ctx(), move || review(&cue, &patch, disc));
@@ -246,6 +320,6 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, cue: &Path) {
         &shared,
         "I confirm this patch was made for this exact disc and I want the new folder shown above",
         parent,
-        folder,
+        bound,
     );
 }

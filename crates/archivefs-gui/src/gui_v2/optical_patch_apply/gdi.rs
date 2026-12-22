@@ -77,6 +77,7 @@ pub(super) fn review(
     Ok(Reviewed {
         lines,
         destination,
+        work: None,
         prepare: Arc::new(move || plan.prepare()),
     })
 }

@@ -17,8 +17,39 @@ use eframe::egui;
 mod gdi;
 mod saturn;
 
-pub(super) use gdi::show as show_gdi;
-pub(super) use saturn::show as show_saturn;
+pub(super) use gdi::{applies as gdi_applies, show as show_gdi};
+pub(super) use saturn::{applies as saturn_applies, show as show_saturn};
+
+/// The person asked to go to a patched copy that is in place. The page that
+/// shows this workflow answers with `take_open_request`: only the app can
+/// look in the library or search the game folders.
+#[derive(Clone)]
+struct OpenRequest(PathBuf);
+
+fn open_request_id() -> egui::Id {
+    egui::Id::new("optical_patch_apply_open_request")
+}
+
+/// The patched copy's folder the person asked to open, once.
+pub(super) fn take_open_request(ctx: &egui::Context) -> Option<PathBuf> {
+    ctx.data_mut(|data| data.remove_temp::<OpenRequest>(open_request_id()))
+        .map(|request| request.0)
+}
+
+fn open_copy_button(ui: &mut egui::Ui, folder: &Path) {
+    if ui
+        .button("Open the patched copy")
+        .on_hover_text(
+            "Opens its game page so you can play it. If it is not in your library yet, EmuWiz \
+             searches your game folders first.",
+        )
+        .clicked()
+    {
+        let request = OpenRequest(folder.to_owned());
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(open_request_id(), request));
+    }
+}
 
 const JOURNAL_PREFIX: &str = ".emuwiz-patch-tree-";
 const MAX_JOURNALS: usize = 256;
@@ -31,6 +62,9 @@ type Prepare = Arc<dyn Fn() -> std::io::Result<PreparedTreePatch> + Send + Sync>
 struct Reviewed {
     lines: Vec<String>,
     destination: PathBuf,
+    /// A private working folder this review holds (a disc unpacked from a
+    /// ZIP), so it is not listed as an abandoned copy.
+    work: Option<PathBuf>,
     prepare: Prepare,
 }
 
@@ -422,10 +456,8 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                 crate::ui::theme::success(ui),
                 format!("Patched copy created: {}", applied.destination.display()),
             );
-            ui.label(
-                "The original disc was not changed. Scan the library to see the copy; Undo is \
-                 under Patched copies below.",
-            );
+            ui.label("The original disc was not changed. Undo is under Patched copies below.");
+            open_copy_button(ui, &applied.destination);
             if let Some(note) = &applied.note {
                 ui.label(note);
             }
@@ -453,7 +485,8 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                     ui.label(record.destination.display().to_string());
                     let offer = match &record.state {
                         Ok(TreePatchState::Published) => {
-                            ui.label("Published and verified unchanged.");
+                            ui.label("In your game folder, and unchanged since it was made.");
+                            open_copy_button(ui, &record.destination);
                             Some((Action::Undo, "Undo (move out of the library, keep it)"))
                         }
                         Ok(TreePatchState::Staged) => {
@@ -523,13 +556,22 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                     ),
                 );
             }
-            if !history.unfinished.is_empty() {
+            let held = state
+                .reviewed
+                .as_ref()
+                .and_then(|reviewed| reviewed.work.as_ref());
+            let unfinished: Vec<_> = history
+                .unfinished
+                .iter()
+                .filter(|folder| Some(*folder) != held)
+                .collect();
+            if !unfinished.is_empty() {
                 ui.label(
                     "Unfinished copies in this folder (a patch that failed or was interrupted, \
                      for this or another disc). EmuWiz does not use them and never deletes \
                      them; each is safe to remove yourself once no patch is running:",
                 );
-                for folder in &history.unfinished {
+                for folder in unfinished {
                     ui.weak(folder.display().to_string());
                 }
             }

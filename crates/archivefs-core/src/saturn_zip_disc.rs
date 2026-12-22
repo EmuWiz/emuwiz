@@ -1,0 +1,148 @@
+//! A Saturn disc kept inside one ZIP, unpacked into a private working folder
+//! beside it so the reviewed CUE patch workflow can read it.
+//!
+//! The ZIP is only read. The working folder belongs to this value and is
+//! removed with it; it is never published. Its name uses the patch staging
+//! prefix, so a folder left behind by a crash is listed as an unfinished copy.
+use crate::dat::archive::limits::ArchiveLimits;
+use crate::dat::archive::zip::extract_zip_members_to;
+use crate::dat::archive::zip_preflight::preflight_zip;
+use crate::optical_patch_tree::{Content, file_content, refuse, require_free_space};
+use crate::safe_read::TrustedRoots;
+use crate::saturn_patch_apply::{MAX_COMPONENT_BYTES, MAX_SOURCE_BYTES};
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+#[derive(Debug)]
+pub struct UnpackedSaturnZip {
+    zip: PathBuf,
+    content: Content,
+    cue: PathBuf,
+    work: tempfile::TempDir,
+}
+
+impl UnpackedSaturnZip {
+    /// Unpacks `zip`, which must hold exactly one CUE sheet. Every member is
+    /// checked against the ZIP's own size and CRC-32 while it is written.
+    pub fn unpack(zip: &Path) -> io::Result<Self> {
+        let parent = zip
+            .parent()
+            .ok_or_else(|| refuse("the ZIP has no folder"))?;
+        let content = file_content(zip, MAX_SOURCE_BYTES)?;
+        let limits = ArchiveLimits {
+            max_member_logical_bytes: MAX_COMPONENT_BYTES,
+            max_archive_logical_bytes: MAX_SOURCE_BYTES,
+            // Silent audio tracks reach Deflate's own ceiling of about 1032:1;
+            // the size bounds above are what limit this ZIP.
+            max_compression_ratio: 1100,
+            ..ArchiveLimits::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let listed = preflight_zip(&mut File::open(zip)?, content.size, &limits, &cancel)
+            .map_err(|error| refuse(format!("this ZIP cannot be read: {error:?}")))?;
+        let unpacked = listed.entries.iter().fold(0u64, |total, entry| {
+            total.saturating_add(entry.logical_size)
+        });
+        // The working folder and the patched copy exist at the same time.
+        require_free_space(parent, unpacked.saturating_mul(2))?;
+        let work = tempfile::Builder::new()
+            .prefix(".emuwiz-patch-tree-")
+            .tempdir_in(parent)?;
+        let members = extract_zip_members_to(
+            zip,
+            &TrustedRoots::from_paths([parent.to_owned()]),
+            &limits,
+            &cancel,
+            work.path(),
+        )
+        .map_err(|error| refuse(format!("this ZIP cannot be unpacked: {error}")))?;
+        let mut cues = members.iter().map(|m| &m.relative_path).filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("cue"))
+        });
+        let (Some(cue), None) = (cues.next(), cues.next()) else {
+            return Err(refuse("this ZIP must hold exactly one CUE sheet"));
+        };
+        let cue = work.path().join(cue);
+        let unpacked = Self {
+            zip: zip.to_owned(),
+            content,
+            cue,
+            work,
+        };
+        unpacked.require_unchanged()?;
+        Ok(unpacked)
+    }
+
+    pub fn zip(&self) -> &Path {
+        &self.zip
+    }
+    pub fn cue(&self) -> &Path {
+        &self.cue
+    }
+    /// The private working folder, removed when this value is dropped.
+    pub fn work_folder(&self) -> &Path {
+        self.work.path()
+    }
+
+    /// The ZIP still holds the bytes that were unpacked.
+    pub(crate) fn require_unchanged(&self) -> io::Result<()> {
+        if fs::symlink_metadata(&self.zip)?.len() != self.content.size
+            || file_content(&self.zip, MAX_SOURCE_BYTES)? != self.content
+        {
+            return Err(refuse("the ZIP changed while it was being read"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn zip(path: &Path, members: &[(&str, &[u8])]) {
+        let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
+        for (name, bytes) in members {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn a_zip_is_unpacked_beside_itself_and_its_working_folder_goes_away() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Game.zip");
+        zip(&path, &[("game.cue", b"cue"), ("game.bin", b"data")]);
+        let before = fs::read(&path).unwrap();
+        let unpacked = UnpackedSaturnZip::unpack(&path).unwrap();
+        let work = unpacked.work_folder().to_owned();
+        assert_eq!(work.parent(), Some(temp.path()));
+        assert_eq!(fs::read(unpacked.cue()).unwrap(), b"cue");
+        assert_eq!(fs::read(work.join("game.bin")).unwrap(), b"data");
+        drop(unpacked);
+        assert!(!work.exists());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_damaged_zip_or_one_without_a_single_cue_leaves_nothing_behind() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Game.zip");
+        zip(&path, &[("a.cue", b"1"), ("b.cue", b"2")]);
+        assert!(UnpackedSaturnZip::unpack(&path).is_err());
+        zip(&path, &[("game.bin", b"data")]);
+        assert!(UnpackedSaturnZip::unpack(&path).is_err());
+        zip(&path, &[("game.cue", b"cue"), ("game.bin", &[7; 4096])]);
+        let whole = fs::read(&path).unwrap();
+        fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        assert!(UnpackedSaturnZip::unpack(&path).is_err());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+}

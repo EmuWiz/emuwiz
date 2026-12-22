@@ -10,6 +10,7 @@ use crate::saturn_disc_manifest::{
     SaturnTrackType, inspect_saturn_disc,
 };
 use crate::saturn_patch_readiness::SaturnPatchTarget;
+use crate::saturn_zip_disc::UnpackedSaturnZip;
 use crate::standalone_patch::{
     HeaderAdjustment, PatchInspectionState, StandalonePatchApplyPlan, StandalonePatchFormat,
     build_standalone_patch_apply_plan_within, inspect_standalone_patch,
@@ -55,6 +56,32 @@ pub fn review_saturn_patch(
     patch: &Path,
     destination: &Path,
     binding: &SaturnPatchBinding,
+) -> io::Result<SaturnPatchPlan> {
+    review(patch, destination, binding, None)
+}
+/// As `review_saturn_patch`, for a disc unpacked from a ZIP. The receipt binds
+/// the ZIP itself, not the private working folder, so Undo and publishing
+/// again keep working after that folder is gone. `unpacked` must outlive
+/// `SaturnPatchPlan::prepare`, which reads the working folder.
+pub fn review_saturn_zip_patch(
+    patch: &Path,
+    destination: &Path,
+    binding: &SaturnPatchBinding,
+    unpacked: &UnpackedSaturnZip,
+) -> io::Result<SaturnPatchPlan> {
+    if binding.manifest.source_descriptor != unpacked.cue() {
+        return Err(refuse("reviewed disc is not the one unpacked from the ZIP"));
+    }
+    let plan = review(patch, destination, binding, Some(unpacked.zip()))?;
+    // The ZIP bound above is still the one the working folder came from.
+    unpacked.require_unchanged()?;
+    Ok(plan)
+}
+fn review(
+    patch: &Path,
+    destination: &Path,
+    binding: &SaturnPatchBinding,
+    zip: Option<&Path>,
 ) -> io::Result<SaturnPatchPlan> {
     if binding.disc_ordinal == 0 || binding.disc_ordinal != binding.patch_disc_ordinal {
         return Err(refuse("wrong reviewed disc ordinal"));
@@ -109,13 +136,17 @@ pub fn review_saturn_patch(
     if patch_content.sha256 != binding.patch_sha256 {
         return Err(refuse("reviewed patch identity mismatch"));
     }
-    let allowance = original
-        .size()?
+    let bound = zip.unwrap_or(&source);
+    let bound_size = match zip {
+        Some(zip) => original.size()?.max(fs::symlink_metadata(zip)?.len()),
+        None => original.size()?,
+    };
+    let allowance = bound_size
         .checked_add(patch_content.size)
         .ok_or_else(|| refuse("input size overflow"))?
         .max(1);
     let tree = TreePatchPlan::review_with_max_total_bytes(
-        &[source.clone(), patch.to_owned()],
+        &[bound.to_owned(), patch.to_owned()],
         destination,
         allowance,
     )?;
