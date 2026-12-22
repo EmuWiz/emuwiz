@@ -410,9 +410,33 @@ fn a_refusal_for_a_save_emuwiz_cannot_copy_does_not_say_to_copy_it() {
         assert!(said.starts_with("Nothing was changed."), "{said}");
         assert!(!said.contains("Copy the save"), "{said}");
         assert!(!said.contains(COPY_FROM_SAVES_PAGE), "{said}");
+        // The Save Editor names no button that may not exist for its save.
+        assert_eq!(
+            closure_unknown_words_naming_no_button(&file, "other"),
+            refused_here()
+        );
     } else {
         // A trusted drive: the writer's own words.
         assert_eq!(closure_unknown_words(&file, "other"), "other");
         assert_eq!(closure_unknown_words(&folder, "other"), "other");
     }
+}
+
+#[test]
+fn every_copy_result_says_what_two_matching_reads_do_not_prove() {
+    let copy = LocalCopy {
+        path: PathBuf::from("/here/Game.srm"),
+        sha256: String::new(),
+        bytes: 1,
+    };
+    let original = Path::new("/drive/Game.srm");
+    for said in [copy.summary(original), copy.untied_summary(original)] {
+        assert!(said.contains(COPY_WHILE_UNSURE), "{said}");
+    }
+    let untied = copy.untied_summary(original);
+    assert!(!untied.contains("still uses the original"), "{untied}");
+    assert!(
+        untied.contains("The original file at /drive/Game.srm was not changed"),
+        "{untied}"
+    );
 }

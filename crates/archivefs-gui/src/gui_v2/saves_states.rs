@@ -690,7 +690,8 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             &app.saves_states.name_matches,
         );
         let key = super::save_snapshots::pre_cheat_key(game);
-        super::save_snapshots::ensure_history(app, game.archive.id, targets, key, untied);
+        super::save_snapshots::ensure_history(app, game.archive.id, targets, key);
+        super::save_snapshots::ensure_untied(app, game.archive.id, untied);
         snapshot_overview(ui, &app.saves_states.snapshots);
         super::save_snapshots::show_pre_cheat_backups(ui, app);
         super::save_compatibility::show(app, ui, game);
@@ -926,7 +927,11 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
 /// A state listed by its file name: says so, and lets the person correct it.
 fn filename_match_note(ui: &mut egui::Ui, app: &mut super::App, record: &PersistentStateRecord) {
     ui.colored_label(theme::warning(ui), MATCHED_BY_FILENAME).on_hover_text(
-        "From the state's file name only (or the game you chose for it). Not verified: its restore is Try restore, with your current state backed up first and Undo.",
+        if record.state_type == PersistentStateType::SaveState {
+            "From the state's file name only (or the game you chose for it). Not verified: its restore is Try restore, with your current state backed up first and Undo."
+        } else {
+            "From the save's file name only (or the game you chose for it). Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save."
+        },
     );
     choose_game_for_state(ui, app, record);
 }

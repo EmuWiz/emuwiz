@@ -134,16 +134,26 @@ pub(super) struct SnapshotReport {
     /// after the app restarts.
     pub(super) pre_cheat_undo:
         BTreeMap<PathBuf, Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
-    /// Battery saves listed under the game only by their file name, keyed by
-    /// path: why each cannot be changed where it is (`None` on an ordinary
-    /// drive). No snapshot is listed or made for them here.
-    pub(super) untied:
+}
+
+/// The drive check of the battery saves listed under the game only by their
+/// file name. Its own job, off the shared queue: a drive that never answers
+/// holds up nothing else on the page.
+#[derive(Default)]
+pub(super) struct UntiedState {
+    pub(super) job: Option<u64>,
+    /// (game, inventory generation) the check is for.
+    pub(super) for_key: Option<(i64, u64)>,
+    /// Keyed by path: why each cannot be changed where it is (`None` on an
+    /// ordinary drive). A save missing here has no answer (yet).
+    pub(super) checked:
         BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>>,
 }
 
 #[derive(Default)]
 pub(super) struct SnapshotPanelState {
     pub(super) local_copy: LocalCopyState,
+    pub(super) untied: UntiedState,
     /// EmuWiz's managed snapshot root. `None` in tests unless a fixture sets it.
     pub(super) root: Option<PathBuf>,
     pub(super) root_resolved: bool,
@@ -371,9 +381,13 @@ pub(super) fn load_history(
         warnings: listing.warnings,
         pre_cheat: Vec::new(),
         pre_cheat_undo: BTreeMap::new(),
-        untied: BTreeMap::new(),
     }
 }
+
+/// Tests: lets a drive check stuck on a save named `hang-forever.srm` end.
+#[cfg(test)]
+pub(super) static RELEASE_HUNG_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Worker: for each save listed only by its file name, the same storage
 /// check the writers make (never on the window's thread).
@@ -381,6 +395,19 @@ pub(super) fn untied_storage(
     saves: &[(StateEmulator, PathBuf)],
     observer: &dyn QuiescenceProvider,
 ) -> BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>> {
+    // Tests: a drive that does not answer (bounded, so a failed test ends).
+    #[cfg(test)]
+    if saves.iter().any(|(_, path)| {
+        path.file_name()
+            .is_some_and(|name| name == "hang-forever.srm")
+    }) {
+        for _ in 0..3000 {
+            if RELEASE_HUNG_CHECK.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     saves
         .iter()
         .map(|(emulator, path)| {
@@ -680,7 +707,6 @@ pub(super) fn ensure_history(
     game_id: i64,
     targets: Vec<SnapshotTarget>,
     game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
-    untied: Vec<(StateEmulator, PathBuf)>,
 ) {
     let generation = app.saves_states.generation;
     let panel = &mut app.saves_states.snapshots;
@@ -694,11 +720,43 @@ pub(super) fn ensure_history(
         return;
     };
     panel.loaded_for = Some((game_id, generation));
-    if targets.is_empty() && game_content.is_none() && untied.is_empty() {
+    if targets.is_empty() && game_content.is_none() {
         panel.report = Some(SnapshotReport::default());
         return;
     }
-    app.start_snapshot_history(root, targets, game_content, untied);
+    app.start_snapshot_history(root, targets, game_content);
+}
+
+/// Starts the drive check of `game_id`'s untied battery saves when it is
+/// missing or belongs to another game or inventory generation.
+pub(super) fn ensure_untied(app: &mut App, game_id: i64, saves: Vec<(StateEmulator, PathBuf)>) {
+    let key = (game_id, app.saves_states.generation);
+    let untied = &mut app.saves_states.snapshots.untied;
+    if untied.for_key == Some(key) {
+        return;
+    }
+    untied.for_key = Some(key);
+    untied.checked.clear();
+    untied.job = None;
+    if !saves.is_empty() {
+        app.start_untied_check(saves, key);
+    }
+}
+
+/// The finished check, if it is still for the page shown.
+pub(super) fn untied_received(
+    app: &mut App,
+    id: u64,
+    key: (i64, u64),
+    checked: BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>>,
+) {
+    let untied = &mut app.saves_states.snapshots.untied;
+    if untied.job == Some(id) {
+        untied.job = None;
+    }
+    if untied.for_key == Some(key) {
+        untied.checked = checked;
+    }
 }
 
 /// The Snapshots section shown under one record on a game page.
@@ -875,7 +933,14 @@ pub(super) fn show(
                 .map(archivefs_core::save_snapshots::checked_copy_root_beside)
                 .as_deref(),
         );
-        unwatchable_notice(ui, app, reason, &target.location.path, false);
+        unwatchable_notice(
+            ui,
+            app,
+            reason,
+            &target.location.path,
+            // A save listed only by its file name is never treated as certain.
+            target.owner_unproven,
+        );
     } else if !create_allowed && !busy {
         tip(
             ui,
@@ -1048,30 +1113,37 @@ pub(super) fn unwatchable_notice(
 /// panel. On a network or special drive, the shared notice and the copy to
 /// this computer, claiming no owner; elsewhere, how backups can start.
 pub(super) fn show_untied(ui: &mut egui::Ui, app: &mut App, record: &PersistentStateRecord) {
-    use archivefs_core::save_storage_guard::BACKUPS_START_WHEN_TRACKED;
+    use archivefs_core::save_storage_guard::{
+        BACKUPS_START_WHEN_TRACKED, BACKUPS_START_WHEN_TRACKED_SOME_KEPT,
+    };
     ui.add_space(theme::SPACE_XS);
     ui.label(egui::RichText::new(section_title(record.state_type)).strong());
     let panel = &app.saves_states.snapshots;
-    let busy = panel.history_job.is_some();
-    match panel
-        .report
-        .as_ref()
-        .and_then(|report| report.untied.get(&record.path))
-        .cloned()
-    {
+    let checking = panel.untied.job.is_some();
+    // Backups taken before Play with cheats may be listed for it already.
+    let some_kept = panel.report.as_ref().is_some_and(|report| {
+        report
+            .pre_cheat
+            .iter()
+            .any(|(snapshot, _)| snapshot.manifest.original_save_path == record.path)
+    });
+    match panel.untied.checked.get(&record.path).cloned() {
         Some(Some(reason)) => unwatchable_notice(ui, app, &reason, &record.path, true),
+        // An ordinary drive: how backups can start.
         Some(None) => {
-            ui.weak(BACKUPS_START_WHEN_TRACKED);
+            ui.weak(if some_kept {
+                BACKUPS_START_WHEN_TRACKED_SOME_KEPT
+            } else {
+                BACKUPS_START_WHEN_TRACKED
+            });
         }
-        None if busy => {
-            ui.weak("Checking this save…");
+        // No answer: nothing is said about the drive or its backups.
+        None if checking => {
+            ui.weak("Checking this save\u{2026}");
         }
-        None => {
-            ui.weak(BACKUPS_START_WHEN_TRACKED);
-        }
+        None => {}
     }
 }
-
 /// A finished copy: kept for the page, and the line for Activity.
 pub(super) fn local_copy_received(
     app: &mut super::App,

@@ -1318,13 +1318,9 @@ fn untied_battery_save(world: &World, app: &mut App, unwatchable: bool) -> std::
         filesystem: "NFS".into(),
         cannot_copy: None,
     });
-    app.saves_states
-        .snapshots
-        .report
-        .as_mut()
-        .unwrap()
-        .untied
-        .insert(save.clone(), reason);
+    let untied = &mut app.saves_states.snapshots.untied;
+    untied.for_key = Some((1, app.saves_states.generation));
+    untied.checked.insert(save.clone(), reason);
     save
 }
 
@@ -1459,6 +1455,141 @@ fn a_copy_of_an_untied_save_is_made_on_the_worker_and_never_remembered_as_the_ga
     assert!(has(&strings, "Open folder"), "{strings:?}");
     assert!(
         !has(&strings, "Working copy on this computer"),
+        "{strings:?}"
+    );
+}
+
+/// Reviewer A B1: a save STATE listed only by its file name is never treated
+/// as certain on such a drive: it is said EmuWiz isn't sure, and its copy is
+/// not remembered as the game's working copy.
+#[test]
+fn a_state_matched_by_name_on_a_network_drive_is_never_treated_as_certain() {
+    use archivefs_core::save_storage_guard::NOT_SURE_WHOSE;
+    let context = egui::Context::default();
+    let world = World::new();
+    let state = world.dir.path().join("saves/Synthetic.state1");
+    std::fs::write(&state, b"STATE-BYTES").unwrap();
+    let mut record = state_record(PersistentStateType::SaveState, StateEmulator::RetroArch);
+    record.path = state.clone();
+    record.game_identity.clear();
+    let mut app = world.app(&context);
+    app.saves_states.inventory = Some(saves_inventory(vec![record]));
+    app.saves_states.name_matches.insert(
+        state.clone(),
+        archivefs_core::save_library::state_names::FilenameMatch::Unique(1),
+    );
+    app.saves_states
+        .snapshots
+        .report
+        .as_mut()
+        .unwrap()
+        .records
+        .insert(
+            state.clone(),
+            save_snapshots::RecordSnapshots {
+                emulator_use: Some(archivefs_core::save_snapshots::EmulatorUseStatus::Unknown),
+                unwatchable: Some(archivefs_core::save_storage_guard::UnwatchableSave {
+                    filesystem: "NFS".into(),
+                    cannot_copy: None,
+                }),
+                ..Default::default()
+            },
+        );
+    let strings = shown(&context, &mut app);
+    assert_eq!(count(&strings, NOT_SURE_WHOSE), 1, "{strings:?}");
+    assert!(
+        has(&strings, "Copy this save to this computer"),
+        "{strings:?}"
+    );
+    // The copy it offers is the untied kind: the worker records no working
+    // copy for it (a_copy_of_an_untied_save_is_made_on_the_worker_...).
+    let target = save_snapshots::filename_target(
+        &app.saves_states.inventory.as_ref().unwrap().records[0],
+        &world.game(),
+    );
+    assert!(target.owner_unproven);
+}
+
+/// Reviewer A: the untied check never answering holds up nothing else: the
+/// page still lists the tied save's backups, and says nothing about the
+/// untied save's drive or backups until an answer comes.
+#[test]
+fn an_untied_check_that_never_answers_holds_up_nothing_and_claims_nothing() {
+    use archivefs_core::save_storage_guard::{BACKUPS_START_WHEN_TRACKED, NOT_SURE_WHOSE};
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    let save = untied_battery_save(&world, &mut app, false);
+    let untied = &mut app.saves_states.snapshots.untied;
+    untied.checked.clear();
+    untied.job = Some(9_999);
+    let strings = shown(&context, &mut app);
+    assert!(has(&strings, "Checking this save"), "{strings:?}");
+    assert!(
+        !has(&strings, &BACKUPS_START_WHEN_TRACKED[..60]),
+        "{strings:?}"
+    );
+    assert!(!has(&strings, NOT_SURE_WHOSE), "{strings:?}");
+    assert!(
+        has(&strings, "Create snapshot"),
+        "the tied save is unaffected: {strings:?}"
+    );
+    // On the real worker: a check stuck on its drive does not hold up the
+    // history job sent after it.
+    let hung = world.dir.path().join("saves/hang-forever.srm");
+    std::fs::write(&hung, b"x").unwrap();
+    app.saves_states.snapshots.untied.job = None;
+    app.start_untied_check(vec![(StateEmulator::RetroArch, hung)], (1, 0));
+    let stuck = app.saves_states.snapshots.untied.job;
+    app.saves_states.snapshots.report = None;
+    app.start_snapshot_history(world.root(), vec![target], None);
+    for _ in 0..500 {
+        app.poll(&context);
+        if app.saves_states.snapshots.report.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let report = app.saves_states.snapshots.report.as_ref();
+    let still_waiting = app.saves_states.snapshots.untied.job == stuck;
+    save_snapshots::RELEASE_HUNG_CHECK.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        report.is_some_and(|report| report.records.contains_key(&world.save)),
+        "the history came back while the drive check hung"
+    );
+    assert!(still_waiting, "the hung check had not answered");
+    let _ = save;
+}
+
+/// Reviewer A: when backups taken before Play with cheats are listed for an
+/// untied save, the page does not say it keeps none.
+#[test]
+fn an_untied_save_with_backups_kept_before_cheats_is_not_said_to_have_none() {
+    use archivefs_core::save_storage_guard::{
+        BACKUPS_START_WHEN_TRACKED, BACKUPS_START_WHEN_TRACKED_SOME_KEPT,
+    };
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    let save = untied_battery_save(&world, &mut app, false);
+    let report = app.saves_states.snapshots.report.as_mut().unwrap();
+    let mut kept = report.records[&world.save].entries[0].snapshot.clone();
+    kept.manifest.original_save_path = save.clone();
+    report.pre_cheat.push((
+        kept,
+        archivefs_core::save_library::pre_cheat::BackupMatch::ByFileName,
+    ));
+    let strings = shown(&context, &mut app);
+    assert!(
+        has(&strings, &BACKUPS_START_WHEN_TRACKED_SOME_KEPT[..80]),
+        "{strings:?}"
+    );
+    assert!(
+        !has(&strings, &BACKUPS_START_WHEN_TRACKED[..80]),
         "{strings:?}"
     );
 }

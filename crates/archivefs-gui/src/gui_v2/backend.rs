@@ -357,13 +357,16 @@ pub(super) enum Command {
         /// What the catalogue records about this game, for its backups taken
         /// before cheats (no game file is read).
         game_content: Option<archivefs_core::save_library::pre_cheat::CataloguedGame>,
-        /// Battery saves listed only by their file name: their drive is
-        /// checked, nothing else.
-        untied: Vec<(
+        generation: u64,
+    },
+    /// The drive check of battery saves listed only by their file name. Runs
+    /// on its own thread: a drive that never answers holds up nothing else.
+    UntiedSaveCheck {
+        saves: Vec<(
             archivefs_core::persistent_state_inventory::StateEmulator,
             std::path::PathBuf,
         )>,
-        generation: u64,
+        key: (i64, u64),
     },
     CreateSaveSnapshot {
         root: std::path::PathBuf,
@@ -534,6 +537,13 @@ pub(super) enum Payload {
             archivefs_core::save_storage_guard::LocalCopy,
             archivefs_core::save_storage_guard::CopyStopped,
         >,
+    },
+    UntiedSaveCheck {
+        checked: std::collections::BTreeMap<
+            std::path::PathBuf,
+            Option<archivefs_core::save_storage_guard::UnwatchableSave>,
+        >,
+        key: (i64, u64),
     },
 }
 
@@ -735,6 +745,7 @@ impl Backend {
                     Command::ZipLooseScan { .. }
                         | Command::LooseChecksums { .. }
                         | Command::SaveLocalCopy { .. }
+                        | Command::UntiedSaveCheck { .. }
                         | Command::CreateSaveSnapshot {
                             off_queue: true,
                             ..
@@ -1489,7 +1500,6 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             root,
             targets,
             game_content,
-            untied,
             generation,
         } => {
             let restore_roots =
@@ -1502,10 +1512,6 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 &targets,
                 &archivefs_core::save_snapshots::history::default_closure_observer(),
                 receipt_roots,
-            );
-            report.untied = super::save_snapshots::untied_storage(
-                &untied,
-                &archivefs_core::save_snapshots::history::default_closure_observer(),
             );
             if let Some(content) = &game_content {
                 report.pre_cheat =
@@ -1531,6 +1537,13 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             Ok(Payload::SaveLocalCopy { result, original })
         }
+        Command::UntiedSaveCheck { saves, key } => Ok(Payload::UntiedSaveCheck {
+            checked: super::save_snapshots::untied_storage(
+                &saves,
+                &archivefs_core::save_snapshots::history::default_closure_observer(),
+            ),
+            key,
+        }),
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),
