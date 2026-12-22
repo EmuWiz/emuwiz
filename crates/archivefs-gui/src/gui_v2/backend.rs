@@ -826,6 +826,24 @@ impl Backend {
     }
 }
 
+/// Once per run, at the first library load: removes the unfinished safety
+/// copies an earlier EmuWiz left when it was closed during one (only its own
+/// temporary name, nothing in use; see
+/// `archivefs_core::remove_unfinished_library_backups`). On its own thread, so
+/// neither the load nor closing waits for it.
+fn clear_unfinished_safety_copies(path: &std::path::Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let started = std::time::SystemTime::now();
+    ONCE.call_once(|| {
+        let path = path.to_path_buf();
+        let _ = std::thread::Builder::new()
+            .name("unfinished-copies".into())
+            .spawn_worker_thread(move || {
+                archivefs_core::remove_unfinished_library_backups(&path, started);
+            });
+    });
+}
+
 fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload, String> {
     match command {
         Command::NativeRomm(work) => {
@@ -1030,6 +1048,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 None
             };
             let path = default_database_path().map_err(|error| error.to_string())?;
+            clear_unfinished_safety_copies(&path);
             let sources = archivefs_core::load_source_folder_configs_default()
                 .map(|sources| sources.iter().filter(|source| source.enabled).count())
                 .unwrap_or_default();
