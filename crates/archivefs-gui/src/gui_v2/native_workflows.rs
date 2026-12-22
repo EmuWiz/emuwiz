@@ -7371,8 +7371,9 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
-    /// Before Forget, the card says only what is certain: EmuWiz goes back to
-    /// picking automatically. It never counts copies (which copy Play then
+    /// Before Forget, the card says only what is certain: forgetting the
+    /// choice lets EmuWiz pick automatically again (while it is saved, Play
+    /// starts only the chosen copy). It never counts copies (which copy Play then
     /// starts is the finders' answer: mGBA or Azahar off `PATH`, opt-in
     /// Mesen, two copies of one kind), so whatever is installed, chosen or
     /// gone, the line is the same.
@@ -7399,7 +7400,10 @@ mod lifecycle_setup_journey_tests {
         for (projection, chosen) in [(&both, &native), (&one, &gone), (&none, &gone)] {
             let text = render(std::slice::from_ref(projection), chosen);
             assert!(text.contains(LIFECYCLE_AFTER_FORGET), "{text}");
-            assert!(!text.contains("If you forget this choice"), "{text}");
+            assert!(
+                LIFECYCLE_AFTER_FORGET.starts_with("If you forget this choice"),
+                "{text}"
+            );
             assert!(!text.contains("Play will then use"), "{text}");
             assert!(!text.contains("Play will ask you"), "{text}");
         }
