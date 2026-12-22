@@ -6471,7 +6471,7 @@ mod tests {
 #[cfg(test)]
 mod lifecycle_setup_journey_tests {
     use super::{
-        LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction, lifecycle_after_forget,
+        LIFECYCLE_AFTER_FORGET, LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction,
         lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_forget_action,
         lifecycle_forget_clears_program, lifecycle_forget_offered, lifecycle_program_after_choice,
         lifecycle_setup_installations, lifecycle_setup_view, lifecycle_use_button,
@@ -6860,10 +6860,13 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
-    /// Before Forget, the card says what Play will then do, worked out with
-    /// the choice removed in memory: one copy left, two copies, none.
+    /// Before Forget, the card says only what is certain: EmuWiz goes back to
+    /// picking automatically. It never counts copies (which copy Play then
+    /// starts is the finders' answer: mGBA or Azahar off `PATH`, opt-in
+    /// Mesen, two copies of one kind), so whatever is installed, chosen or
+    /// gone, the line is the same.
     #[test]
-    fn forget_says_what_play_will_do_afterwards() {
+    fn forget_says_emuwiz_goes_back_to_picking_automatically() {
         let (emulator_id, app_id) = ASSESSED[0];
         let native = choices(
             emulator_id,
@@ -6877,50 +6880,18 @@ mod lifecycle_setup_journey_tests {
                 path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
             },
         );
-        // Two copies: Play will ask.
         let both = native_and_flatpak(emulator_id, app_id);
-        assert_eq!(
-            lifecycle_after_forget(&both, &native),
-            "If you forget this choice, Play will ask you, because there are 2 copies."
-        );
-        // One copy left (the chosen one gone): Play uses it.
         let mut one = native_and_flatpak(emulator_id, app_id);
         one.installations.truncate(1);
-        assert_eq!(
-            lifecycle_after_forget(&one, &gone),
-            format!(
-                "If you forget this choice, Play will then use {}.",
-                native_path(emulator_id).display()
-            )
-        );
-        // A gone choice and nothing installed: nothing to start.
         let mut none = native_and_flatpak(emulator_id, app_id);
         none.installations.clear();
-        assert_eq!(
-            lifecycle_after_forget(&none, &gone),
-            "If you forget this choice, no copy Play can start will be left."
-        );
-        // A Flatpak Play can't start yet is not counted.
-        let mgba = native_and_flatpak("mGBA", "io.mgba.mGBA");
-        let chosen = choices(
-            "mGBA",
-            Choice::Flatpak {
-                app_id: "io.mgba.mGBA".into(),
-            },
-        );
-        assert_eq!(
-            lifecycle_after_forget(&mgba, &chosen),
-            format!(
-                "If you forget this choice, Play will then use {}.",
-                native_path("mGBA").display()
-            )
-        );
-        // The card shows the same line.
-        let text = render(&[both], &native);
-        assert!(
-            text.contains("Play will ask you, because there are 2 copies."),
-            "{text}"
-        );
+        for (projection, chosen) in [(&both, &native), (&one, &gone), (&none, &gone)] {
+            let text = render(std::slice::from_ref(projection), chosen);
+            assert!(text.contains(LIFECYCLE_AFTER_FORGET), "{text}");
+            assert!(!text.contains("If you forget this choice"), "{text}");
+            assert!(!text.contains("Play will then use"), "{text}");
+            assert!(!text.contains("Play will ask you"), "{text}");
+        }
     }
 
     /// Before Forget the card says it also clears the program set in EmuWiz,
@@ -7163,55 +7134,11 @@ fn lifecycle_forget_action(
         .then_some(LifecycleChoiceAction::Forget)
 }
 
-/// What Play will do once the choice is forgotten: the same view Emulator
-/// Setup shows, worked out with that one choice removed from an in-memory
-/// copy of the choices (nothing is written).
-fn lifecycle_after_forget(
-    projection: &archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection,
-    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
-) -> String {
-    let mut without = choices.clone();
-    without.remove(&projection.emulator_id.to_ascii_lowercase());
-    let view = lifecycle_setup_view(std::slice::from_ref(projection), &without);
-    let usable: Vec<&archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation> = view
-        .iter()
-        .flat_map(|projection| &projection.installations)
-        .filter(|installation| lifecycle_choice_is_launchable(&installation.launch_support))
-        .filter(|installation| {
-            !matches!(
-                &installation.exact_binding,
-                archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id }
-                    if archivefs_core::emulator_install_choice::flatpak_start(
-                        &projection.emulator_id,
-                        app_id,
-                    ) == Some(archivefs_core::emulator_install_choice::FlatpakStart::NotYet)
-            )
-        })
-        .collect();
-    match usable.as_slice() {
-        [] => "If you forget this choice, no copy Play can start will be left.".to_owned(),
-        [one] => format!(
-            "If you forget this choice, Play will then use {}.",
-            lifecycle_copy_name(&one.exact_binding)
-        ),
-        many => format!(
-            "If you forget this choice, Play will ask you, because there are {} copies.",
-            many.len()
-        ),
-    }
-}
-
-/// One copy as the player recognises it: its program, or its Flatpak.
-fn lifecycle_copy_name(binding: &archivefs_core::emulator_lifecycle::ExactBinding) -> String {
-    match binding {
-        archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id } => {
-            format!("the Flatpak {app_id}")
-        }
-        _ => lifecycle_executable_path(binding)
-            .map(|path| path.display().to_string())
-            .unwrap_or_default(),
-    }
-}
+/// What Play will do once the choice is forgotten. Which copy Play then
+/// starts is the finders' answer (what is on `PATH`, opt-in emulators,
+/// several copies of one kind), which is not known here, so the card says
+/// only what is certain: EmuWiz picks automatically again.
+const LIFECYCLE_AFTER_FORGET: &str = "EmuWiz goes back to picking automatically.";
 
 /// "Forget this choice": the saved choice goes (only the choices file is
 /// written), and for an emulator that keeps its own program setting that
@@ -7330,12 +7257,7 @@ fn lifecycle_setup_installations(
             // copies; this resets to automatic. Shown whenever a choice is
             // saved, including one whose copy has gone.
             if lifecycle_forget_offered(choices, &projection.emulator_id) {
-                if let Some(original) = projections
-                    .iter()
-                    .find(|original| original.emulator_id == projection.emulator_id)
-                {
-                    ui.label(lifecycle_after_forget(original, choices));
-                }
+                ui.label(LIFECYCLE_AFTER_FORGET);
                 if let Some(line) = lifecycle_forget_clears_program(
                     &projection.emulator_id,
                     &app.emulator_readiness.emulator_setup_overrides,

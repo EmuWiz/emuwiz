@@ -276,6 +276,36 @@ pub(crate) fn flatpak_not_startable(detail: &str) -> Option<(&'static str, Optio
     ))
 }
 
+/// The end of the profile id of the entry [`add_missing_entries`] adds.
+const UNUSABLE_ENTRY: &str = ":chosen-copy-unusable";
+const NOT_USED_START: &str = "Your chosen ";
+const NOT_USED_MIDDLE: &str = " isn't used for these games yet; ";
+
+/// Whether a blocker's text is one this module set for a chosen copy: a
+/// refusal, the "choices can't be read" sentence, or "isn't used for these
+/// games yet".
+#[must_use]
+pub(crate) fn is_chosen_copy_text(detail: &str) -> bool {
+    is_refusal(detail)
+        || (detail.starts_with(NOT_USED_START) && detail.contains(NOT_USED_MIDDLE))
+        || (detail.starts_with("EmuWiz could not ")
+            && detail.contains(", so it will not guess which "))
+}
+
+/// Whether `candidate` is stopped by its emulator's chosen copy: it is the
+/// entry [`add_missing_entries`] added, or [`explain`] gave one of its "not
+/// eligible" blockers the chosen copy's sentence. Steps that run after
+/// [`explain`] leave such a candidate's text alone and never make it the
+/// automatic route in place of one that starts the game.
+#[must_use]
+pub(crate) fn stopped_by_chosen_copy(candidate: &LaunchCandidate) -> bool {
+    matches!(&candidate.target, LaunchTarget::Standalone { profile_id, .. } if profile_id.ends_with(UNUSABLE_ENTRY))
+        || candidate.blockers.iter().any(|blocker| {
+            blocker.kind == LaunchBlockerKind::ProfileIneligible
+                && is_chosen_copy_text(&blocker.detail)
+        })
+}
+
 /// Whether such a refusal is about a drive or folder that isn't available
 /// (the choice is kept), rather than a copy that has gone.
 #[must_use]
@@ -394,7 +424,7 @@ pub(crate) fn add_missing_entries(profiles: &mut Vec<StandaloneProfileInput>, fo
         if !profiles.iter().any(|p| p.adapter_id == entry.adapter_id) {
             profiles.push(StandaloneProfileInput {
                 adapter_id: entry.adapter_id,
-                profile_id: format!("{}:chosen-copy-unusable", entry.adapter_id),
+                profile_id: format!("{}{UNUSABLE_ENTRY}", entry.adapter_id),
                 profile_path: None,
                 eligible: false,
                 firmware: FirmwareReadiness::NotRequired,
@@ -599,9 +629,7 @@ fn say_not_used(plan: &mut LaunchPlan, found: &[Unusable]) {
 /// RetroArch plays them."
 #[must_use]
 pub(crate) fn not_used_sentence(display_name: &str, what: &str, route: &str) -> String {
-    format!(
-        "Your chosen {display_name} ({what}) isn't used for these games yet; {route} plays them."
-    )
+    format!("{NOT_USED_START}{display_name} ({what}){NOT_USED_MIDDLE}{route} plays them.")
 }
 
 /// Emulator Setup's line for a chosen copy that is there but that Play
@@ -1387,6 +1415,156 @@ mod tests {
         );
         assert_eq!(confirm_other_copy(Some(update.as_path()), None), None);
         assert_eq!(confirm_other_copy(None, Some(update)), None);
+    }
+
+    /// The Dreamcast steps in Play's real order: the chosen copy is
+    /// explained first, then `flycast::prefer_standalone` runs. A RetroArch
+    /// Flycast core is the game's route today.
+    fn dreamcast_after_both_steps(
+        profiles: &[StandaloneProfileInput],
+        problem: ChosenCopyProblem,
+        other: Option<PathBuf>,
+        reasons: &[(String, String)],
+    ) -> (LaunchPlan, LaunchPlan, Vec<Unusable>) {
+        const FILE: &str = "/g/game.gdi";
+        let environment = retroarch(&[("flycast", "Sega - Dreamcast")]);
+        let (identity, content) = game("Dreamcast", FILE);
+        let found = unusable(
+            profiles,
+            |id| (id == "Flycast").then(|| problem.clone()),
+            |id| (id == "Flycast").then(|| "/apps/Flycast/flycast.AppImage".to_owned()),
+            |id| other.clone().filter(|_| id == "Flycast"),
+        );
+        let mut with_entries = profiles.to_vec();
+        add_missing_entries(&mut with_entries, &found);
+        let mut plan = archivefs_core::launch::build_launch_plan(
+            &identity,
+            &content,
+            &with_entries,
+            &environment,
+            &[],
+        );
+        let leads: Vec<&'static str> = found
+            .iter()
+            .map(|entry| entry.adapter_id)
+            .filter(|&adapter| {
+                would_lead(
+                    &identity,
+                    &content,
+                    &with_entries,
+                    &environment,
+                    &[],
+                    adapter,
+                )
+            })
+            .collect();
+        explain(&mut plan, &found, |adapter| leads.contains(&adapter));
+        crate::launch_readiness_page::flycast::prefer_standalone(&mut plan, reasons);
+        let today = plan_today("Dreamcast", FILE, &[], &environment);
+        (plan, today, found)
+    }
+
+    /// (a) The chosen Flycast has gone (or is a Flatpak Play can't start)
+    /// and no Flycast settings folder exists: the Dreamcast game RetroArch
+    /// starts today still starts in RetroArch, and Flycast's own entry says
+    /// why, never promoted over RetroArch.
+    #[test]
+    fn a_gone_or_flatpak_flycast_never_takes_a_dreamcast_game_from_retroarch() {
+        for problem in [
+            ChosenCopyProblem::Gone,
+            ChosenCopyProblem::FlatpakNotStartable,
+        ] {
+            let (plan, today, found) = dreamcast_after_both_steps(&[], problem.clone(), None, &[]);
+            assert!(is_retroarch(automatic(&today)), "{problem:?}: {today:?}");
+            assert!(!held(&plan), "{problem:?}: {plan:?}");
+            assert!(is_retroarch(automatic(&plan)), "{problem:?}: {plan:?}");
+            assert_eq!(automatic(&plan), automatic(&today), "{problem:?}");
+            let flycast = plan
+                .candidates
+                .iter()
+                .find(|candidate| {
+                    matches!(
+                        candidate.target,
+                        LaunchTarget::Standalone {
+                            adapter_id: "flycast",
+                            ..
+                        }
+                    )
+                })
+                .expect("Flycast's entry names the reason");
+            assert!(stopped_by_chosen_copy(flycast), "{flycast:?}");
+            assert_ne!(flycast.preference, CandidatePreference::SoleEligible);
+            assert_eq!(detail_of(&plan, "flycast"), Some(found[0].sentence.clone()));
+        }
+    }
+
+    /// (b) The chosen Flycast has gone but its settings folder exists, and
+    /// one other copy is installed: Flycast's own "not set up" reason does
+    /// not replace the chosen copy's sentence, so "Use Flycast at …
+    /// instead" is still offered, and RetroArch keeps the game.
+    #[test]
+    fn a_gone_flycast_with_a_settings_folder_keeps_its_sentence_and_fix() {
+        const FOLDER: &str = "flycast:/home/player/.config/flycast";
+        let other = PathBuf::from("/apps/Flycast/flycast-x86_64-2.8.AppImage");
+        let folder = StandaloneProfileInput {
+            adapter_id: "flycast",
+            profile_id: FOLDER.into(),
+            profile_path: None,
+            eligible: false,
+            firmware: FirmwareReadiness::NotRequired,
+        };
+        let reasons = [(
+            FOLDER.to_owned(),
+            archivefs_core::patch_manager::FLYCAST_NOT_SET_UP.to_owned(),
+        )];
+        let (plan, today, found) = dreamcast_after_both_steps(
+            &[folder],
+            ChosenCopyProblem::Gone,
+            Some(other.clone()),
+            &reasons,
+        );
+        let said = detail_of(&plan, "flycast").unwrap_or_default();
+        assert_eq!(said, found[0].sentence);
+        assert!(is_refusal(&said), "{said}");
+        assert_eq!(
+            use_other_copy(&said),
+            Some((
+                "Flycast",
+                format!("Use Flycast at {} instead", other.display())
+            ))
+        );
+        assert!(!held(&plan), "{plan:?}");
+        assert!(is_retroarch(automatic(&plan)), "{plan:?}");
+        assert_eq!(automatic(&plan), automatic(&today));
+    }
+
+    /// What later steps leave alone is only this module's own text: an
+    /// installed Flycast's "not set up" reason is not one of them, so
+    /// `prefer_standalone` still puts it on an entry no chosen copy stops.
+    #[test]
+    fn only_chosen_copy_text_is_kept_from_later_steps() {
+        assert!(is_chosen_copy_text(&sentence(
+            "Flycast",
+            &ChosenCopyProblem::Gone,
+            None
+        )));
+        assert!(is_chosen_copy_text(&not_used_sentence(
+            "mGBA",
+            "an AppImage",
+            "RetroArch"
+        )));
+        assert!(is_chosen_copy_text(
+            &archivefs_core::emulator_install_choice::choices_unreadable_sentence(
+                "Flycast",
+                Path::new("/kept/choices.toml")
+            )
+        ));
+        assert!(!is_chosen_copy_text(
+            archivefs_core::patch_manager::FLYCAST_NOT_SET_UP
+        ));
+        assert!(!is_chosen_copy_text(
+            "the discovered profile is not eligible"
+        ));
     }
 
     /// Azahar follows the shared rule: its choice is explained like every

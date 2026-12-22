@@ -226,8 +226,17 @@ pub(crate) fn direct_offer_for(
 /// `reasons` maps a Flycast profile id to the adapter's own reason it cannot
 /// be used (not set up, executable missing/ambiguous); it replaces the
 /// planner's generic "profile is not eligible" text.
+///
+/// Runs after `chosen_copy::explain`: a Flycast stopped by the player's
+/// chosen copy (gone, a Flatpak Play can't start, or not ready) keeps that sentence and
+/// its fix, and is never made the automatic route in place of one that
+/// starts the game (RetroArch keeps playing what it plays today).
 pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, String)]) {
+    use crate::emulator_setup::chosen_copy::stopped_by_chosen_copy;
     for candidate in &mut plan.candidates {
+        if stopped_by_chosen_copy(candidate) {
+            continue;
+        }
         let LaunchTarget::Standalone {
             adapter_id: "flycast",
             profile_id,
@@ -244,14 +253,6 @@ pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, Strin
             }
         }
     }
-    if plan.platform_id.as_deref() != Some("Dreamcast")
-        || plan
-            .candidates
-            .iter()
-            .any(|c| c.preference == CandidatePreference::Remembered)
-    {
-        return;
-    }
     let flycast = |c: &LaunchCandidate| {
         matches!(
             c.target,
@@ -261,6 +262,18 @@ pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, Strin
             }
         )
     };
+    if plan.platform_id.as_deref() != Some("Dreamcast")
+        || plan
+            .candidates
+            .iter()
+            .any(|c| c.preference == CandidatePreference::Remembered)
+        || plan
+            .candidates
+            .iter()
+            .any(|c| flycast(c) && stopped_by_chosen_copy(c))
+    {
+        return;
+    }
     let Some(best) = plan
         .candidates
         .iter()
