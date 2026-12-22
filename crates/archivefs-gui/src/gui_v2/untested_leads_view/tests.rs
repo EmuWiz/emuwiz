@@ -104,8 +104,10 @@ fn without_an_installed_list_it_never_claims_the_game_has_codes() {
 
 #[test]
 fn open_in_cheats_is_handed_over_once() {
-    let mut leads = UntestedLeads::default();
-    leads.open_cheats = Some(7);
+    let mut leads = UntestedLeads {
+        open_cheats: Some(7),
+        ..Default::default()
+    };
     assert_eq!(leads.take_open_cheats(), Some(7));
     assert_eq!(leads.take_open_cheats(), None);
 }
