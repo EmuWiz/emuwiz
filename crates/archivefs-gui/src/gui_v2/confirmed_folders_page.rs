@@ -380,22 +380,71 @@ impl App {
                         if away_count == 1 { "it is" } else { "they are" },
                     ));
                 }
-                let accept_all = ready > 1
-                    && ui
-                        .add_enabled_ui(!busy, |ui| {
-                            page_kit::primary_button(ui, &format!("Confirm all {ready} with no conflicts"))
+                // Bulk: tick the folders wanted (a folder with games that stay as
+                // they are can be ticked too), see the totals, then agree.
+                if ready > 0 {
+                    let (mut games, mut kept, mut folders_ticked) = (0usize, 0usize, 0usize);
+                    for c in offered.iter().filter(|c| offerable(c)) {
+                        if state.ticked.contains(&(c.folder.clone(), c.platform.clone())) {
+                            folders_ticked += 1;
+                            games += c.games;
+                            kept += c.conflicts + c.left_out;
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(format!("Tick all {ready}")))
+                            .clicked()
+                        {
+                            state.ticked = offered
+                                .iter()
+                                .filter(|c| offerable(c))
+                                .map(|c| (c.folder.clone(), c.platform.clone()))
+                                .collect();
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy && !state.ticked.is_empty(),
+                                egui::Button::new("Clear ticks"),
+                            )
+                            .clicked()
+                        {
+                            state.ticked.clear();
+                        }
+                    });
+                    if folders_ticked > 0 {
+                        ui.label(bulk_summary(folders_ticked, games, kept));
+                        if ui
+                            .add_enabled_ui(!busy, |ui| {
+                                page_kit::primary_button(
+                                    ui,
+                                    &format!(
+                                        "Confirm {folders_ticked} ticked folder{}",
+                                        plural(folders_ticked)
+                                    ),
+                                )
+                                .on_hover_text(CONFIRM_HELP)
                                 .clicked()
-                        })
-                        .inner;
-                if accept_all {
-                    action = Some(FolderAction::Confirm(
-                        offered
-                            .iter()
-                            .filter(|c| offerable(c))
-                            .map(|c| (c.folder.clone(), c.platform.clone()))
-                            .collect(),
-                    ));
-                    state.ticked.clear();
+                            })
+                            .inner
+                        {
+                            action = Some(FolderAction::Confirm(
+                                offered
+                                    .iter()
+                                    .filter(|c| {
+                                        offerable(c)
+                                            && state
+                                                .ticked
+                                                .contains(&(c.folder.clone(), c.platform.clone()))
+                                    })
+                                    .map(|c| (c.folder.clone(), c.platform.clone()))
+                                    .collect(),
+                            ));
+                            state.ticked.clear();
+                        }
+                    } else {
+                        ui.weak("Tick the folders you want, see the totals, then confirm them together.");
+                    }
                 }
                 ui.add_space(6.0);
                 let review_now = state.review.clone();
@@ -451,7 +500,7 @@ impl App {
                                 );
                         }
                         if state.ticked.contains(&key) {
-                            page_kit::status_chip(ui, "Chosen from Play", Chip::Neutral);
+                            page_kit::status_chip(ui, "Ticked", Chip::Neutral);
                         }
                     });
                     if !candidate.reachable()
@@ -460,6 +509,20 @@ impl App {
                         ui.label(reason);
                     }
                     ui.add_space(4.0);
+                    if offerable(candidate) {
+                        let mut on = state.ticked.contains(&key);
+                        if ui
+                            .add_enabled(!busy, egui::Checkbox::new(&mut on, "Tick for bulk confirm"))
+                            .on_hover_text(candidate_text(candidate))
+                            .changed()
+                        {
+                            if on {
+                                state.ticked.insert(key.clone());
+                            } else {
+                                state.ticked.remove(&key);
+                            }
+                        }
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if offerable(candidate)
                             && ui
@@ -573,6 +636,25 @@ impl App {
             self.start_folder_action(action);
         }
     }
+}
+
+/// What confirming the ticked folders together would do, before the person
+/// agrees: games confirmed and games left as they are, in total.
+pub(super) fn bulk_summary(folders: usize, games: usize, kept: usize) -> String {
+    let mut text = format!(
+        "{folders} folder{} ticked: {games} game{} will be confirmed as your choice (not a catalogue match).",
+        plural(folders),
+        plural(games)
+    );
+    if kept > 0 {
+        text.push_str(&format!(
+            " {kept} game{} stay as they are: their own content, a catalogue match or your choice for that game wins, or the system does not use that format.",
+            plural(kept)
+        ));
+    } else {
+        text.push_str(" No game stays out.");
+    }
+    text
 }
 
 /// The folder's own name for a card title; the full path is on hover.
@@ -715,6 +797,16 @@ mod tests {
             (PathBuf::from("/b"), "y".into()),
         ]);
         assert!(many.starts_with("2 folders"), "{many}");
+    }
+
+    #[test]
+    fn the_bulk_preview_gives_totals_for_confirmed_and_left_out_and_never_says_verified() {
+        let text = bulk_summary(2, 3900, 1);
+        assert!(text.contains("2 folders ticked"), "{text}");
+        assert!(text.contains("3900 games will be confirmed"), "{text}");
+        assert!(text.contains("1 game stay as they are"), "{text}");
+        assert!(!text.to_lowercase().contains("verified"), "{text}");
+        assert!(bulk_summary(1, 5, 0).contains("No game stays out"));
     }
 
     #[test]

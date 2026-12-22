@@ -189,6 +189,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         purpose: "Rename files to their verified catalogue names after a preview; Undo available.",
         safety: ToolSafety::AsksFirst,
     });
+    verification.tools.push(Tool {
+        route: Route::FolderSystems,
+        title: "Confirmed folders",
+        purpose: "Confirm once which system a whole folder of games is for, several folders at once, with Undo. Your choice, never shown as a catalogue match.",
+        safety: ToolSafety::AsksFirst,
+    });
     let mut health = group(
         "Health & recovery",
         &[
@@ -695,6 +701,7 @@ mod tests {
         // Browse & Play and Quick Rename are locations without a section.
         assert!(routes.contains(&format!("{:?}", Route::BrowsePlay)));
         assert!(routes.contains(&format!("{:?}", Route::RenameGames)));
+        assert!(routes.contains(&format!("{:?}", Route::FolderSystems)));
     }
 
     #[test]
