@@ -367,10 +367,19 @@ const FILLER: [&str; 24] = [
 ];
 
 fn keywords(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
+    let mut out: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
         .filter(|w| w.len() > 2 && !FILLER.contains(&w.as_str()))
-        .collect()
+        // "catalogue" and "catalogues" are the same word to a person.
+        .map(|w| match w.strip_suffix('s') {
+            Some(base) if base.len() > 3 && !base.ends_with('s') => base.to_string(),
+            _ => w,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The VERIFIED facts that best fit a question, as plain `text (source)`
@@ -758,6 +767,32 @@ mod tests {
         assert!(grounding(&none, "cheats safe", 0).is_empty());
         // Same question, same order.
         assert_eq!(lines, grounding(&none, "Are cheats safe to use?", 4));
+    }
+
+    #[test]
+    fn an_ordinary_question_still_finds_its_fact_with_two_words_needed() {
+        let none = ctx(None);
+        let has = |question: &str, id_text: &str| {
+            let lines = grounding(&none, question, 4);
+            let row = rows().iter().find(|r| r.id == id_text).unwrap();
+            lines.iter().any(|l| l.starts_with(&row.text))
+        };
+        // Plural or singular, the same fact.
+        assert!(has(
+            "How do I update all catalogues?",
+            "catalogues.update-all"
+        ));
+        assert!(has(
+            "Does recognising a system mean I have its catalogue?",
+            "catalogues.recognised-is-not-supported"
+        ));
+        assert!(has(
+            "How do I undo an installed cheat?",
+            "cheats.undo-install"
+        ));
+        // One meaningful word is not enough: no fact, so the model says it
+        // does not know instead of being handed something loosely related.
+        assert!(grounding(&none, "Where are my saves?", 4).is_empty());
     }
 
     #[test]
