@@ -277,4 +277,46 @@ mod tests {
         assert!(!projections[0].stale_selected);
         assert_ne!(projections[0].state, LifecycleState::Broken);
     }
+
+    /// CHRONOS's restart: xemu-kvm in Applications was chosen with "Use this
+    /// installation", which also wrote the older program setting naming the
+    /// same copy as an unknown external program. The real scan lists the
+    /// copy under its own binding, so it calls that selection stale ("Needs
+    /// attention"). Once the saved choice is applied the copy is selected
+    /// and the card must not still need attention.
+    #[test]
+    fn a_found_choice_does_not_keep_the_scans_needs_attention() {
+        use archivefs_core::emulator_lifecycle::{
+            LifecycleContext, inspect_all_emulator_lifecycles,
+        };
+        use archivefs_core::launch::installation_support::KnownAppImage;
+        let dir = tempfile::TempDir::new().unwrap();
+        let kvm = program(&dir.path().join("Applications/xemu-kvm"));
+        let mut context = LifecycleContext::default();
+        context.launch_assessment.appimages.push(KnownAppImage {
+            emulator_id: "xemu",
+            path: kvm.clone(),
+            portable_marker: None,
+        });
+        context.selected_bindings.insert(
+            "xemu".into(),
+            ExactBinding::UnknownExternal { path: kvm.clone() },
+        );
+        let mut projections: Vec<_> = inspect_all_emulator_lifecycles(&context)
+            .into_iter()
+            .filter(|projection| projection.emulator_id == "xemu")
+            .collect();
+        assert_eq!(projections.len(), 1);
+        assert_eq!(
+            projections[0].state,
+            LifecycleState::Broken,
+            "the scan alone calls the older setting stale"
+        );
+        let choices = choose(&kvm);
+        let pending = apply(&mut projections, &choices, &choices);
+        assert!(pending.is_empty());
+        assert!(!projections[0].stale_selected);
+        assert!(projections[0].selected.is_some());
+        assert_ne!(projections[0].state, LifecycleState::Broken);
+    }
 }
