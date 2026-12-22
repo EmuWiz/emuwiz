@@ -2508,7 +2508,7 @@ fn both_ways(make: impl Fn() -> Fixture, platform: &str, files: &[(&str, &[u8])]
     crate::dat::dim_contents::TEST_MANAGED_ROOT.set(None);
     Database::open_or_create(&page.db)
         .unwrap()
-        .persist_library_dat_identities_and_platforms_from_audit(&outcome.unwrap())
+        .persist_library_dat_identities_and_platforms_from_audit(&outcome.unwrap(), 1)
         .unwrap();
     [state(&checked), state(&page)]
 }
