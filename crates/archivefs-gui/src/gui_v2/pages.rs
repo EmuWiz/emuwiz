@@ -3364,10 +3364,6 @@ impl App {
     pub(super) fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
         let id = game.archive.id;
         let path = &game.archive.absolute_path;
-        let running = self
-            .native_workflows
-            .as_ref()
-            .and_then(|workflows| workflows.live_cheats(path));
         // The cheats switched on in the file Cheats & Mods wrote: how many,
         // before Play starts, with the way to play without them once.
         let installed = self
@@ -3404,6 +3400,10 @@ impl App {
                 }
             });
         }
+        let running = self
+            .native_workflows
+            .as_ref()
+            .and_then(|workflows| workflows.live_cheats(path));
         match self.game_cheats.show(ui, path, running) {
             Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
                 section: Section::Mods,

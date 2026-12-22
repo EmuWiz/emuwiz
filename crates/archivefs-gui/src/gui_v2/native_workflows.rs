@@ -2227,15 +2227,18 @@ impl NativeWorkflows {
             self.spawn_installed(context, content, false);
         }
         let entry = self.installed.as_mut()?;
-        if let InstalledSlot::Computing(receiver) = &entry.slot {
-            match receiver.try_recv() {
-                Ok(state) => entry.slot = InstalledSlot::Ready(state),
-                Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.installed = None;
-                    return None;
-                }
+        let polled = match &entry.slot {
+            InstalledSlot::Computing(receiver) => Some(receiver.try_recv()),
+            InstalledSlot::Ready(_) => None,
+        };
+        match polled {
+            Some(Ok(state)) => entry.slot = InstalledSlot::Ready(state),
+            Some(Err(TryRecvError::Empty)) => return None,
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.installed = None;
+                return None;
             }
+            None => {}
         }
         match &self.installed.as_ref()?.slot {
             InstalledSlot::Ready(state) => Some(state),
