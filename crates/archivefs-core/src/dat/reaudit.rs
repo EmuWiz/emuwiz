@@ -354,7 +354,17 @@ pub fn plan_reaudit(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
 ) -> Result<ReauditPlan, String> {
-    plan_reaudit_of(database_path, catalogues, false)
+    plan_reaudit_of(database_path, catalogues, false, None)
+}
+
+/// [`plan_reaudit`] that gives up (with [`PLANNING_STOPPED`]) once `stop` is
+/// raised.
+pub(super) fn plan_reaudit_unless_stopped(
+    database_path: &Path,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<ReauditPlan, String> {
+    plan_reaudit_of(database_path, catalogues, false, Some(stop))
 }
 
 /// [`plan_reaudit`] with the games on network and archive-mounted storage.
@@ -364,19 +374,22 @@ pub fn plan_reaudit_with_remote(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
 ) -> Result<ReauditPlan, String> {
-    plan_reaudit_of(database_path, catalogues, true)
+    plan_reaudit_of(database_path, catalogues, true, None)
 }
 
 fn plan_reaudit_of(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     include_remote: bool,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ReauditPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let rows = db
-        .saved_dat_evidence_status(catalogues)
-        .map_err(|e| e.to_string())?;
-    Ok(plan_from_rows(rows, catalogues, include_remote))
+        .saved_dat_evidence_status_unless_stopped(catalogues, stop)
+        .map_err(|e| e.to_string());
+    // Being asked to stop is the answer, whatever the reader made of it.
+    unless_stopped(stop)?;
+    plan_from_rows(rows?, catalogues, include_remote, stop)
 }
 
 /// [`plan_reaudit`] for one library game: its own saved rows only.
@@ -389,7 +402,7 @@ pub fn plan_reaudit_for_game(
     let rows = db
         .saved_dat_evidence_status_for(catalogues, archive_id)
         .map_err(|e| e.to_string())?;
-    Ok(plan_from_rows(rows, catalogues, true))
+    plan_from_rows(rows, catalogues, true, None)
 }
 
 /// [`plan_reaudit_for_game`] for several library games, read once.
@@ -406,20 +419,22 @@ pub fn plan_reaudit_for_games(
                 .map_err(|e| e.to_string())?,
         );
     }
-    Ok(plan_from_rows(rows, catalogues, true))
+    plan_from_rows(rows, catalogues, true, None)
 }
 
 fn plan_from_rows(
     rows: Vec<crate::database::SavedDatEvidenceRow>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     include_remote: bool,
-) -> ReauditPlan {
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<ReauditPlan, String> {
     let mut plan = ReauditPlan {
         saved_rows: rows.len(),
         ..Default::default()
     };
     let mut groups: BTreeMap<(String, String), Vec<ReauditItem>> = BTreeMap::new();
     for row in rows {
+        unless_stopped(stop)?;
         use SavedDatEvidenceStatus as S;
         let catalogue = catalogues.get(&row.dat_source_id);
         let block = match row.status {
@@ -493,7 +508,7 @@ fn plan_from_rows(
             pool: Vec::new(),
         })
         .collect();
-    plan
+    Ok(plan)
 }
 
 /// Why games with no saved DAT result are not matched for the first time now.
@@ -539,6 +554,22 @@ pub struct FirstMatchScope<'a> {
     /// Also plan games inside archive mounts (Ratarmount) that are backed by
     /// local archives. Real network storage and other FUSE mounts stay out.
     pub archive_mounts: bool,
+    /// Raised to give planning up (it then fails with [`PLANNING_STOPPED`]).
+    pub stop: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+/// What a planning call that was asked to stop answers. Nothing was saved.
+pub const PLANNING_STOPPED: &str = "stopped while getting ready; nothing was changed";
+
+/// Fails once `stop` is raised: planning a large library reads for minutes,
+/// and a person's Pause must not wait for it.
+pub(super) fn unless_stopped(stop: Option<&std::sync::atomic::AtomicBool>) -> Result<(), String> {
+    match stop {
+        Some(stop) if stop.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(PLANNING_STOPPED.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Games that wait for the same reason on the same system.
@@ -809,6 +840,7 @@ pub fn plan_first_matching_in(
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
     for archive in archives {
+        unless_stopped(scope.stop)?;
         let platform = archive
             .platform
             .as_deref()
@@ -842,6 +874,7 @@ pub fn plan_first_matching_in(
                 for_platform,
                 resolve,
                 &mut first.not_eligible,
+                scope.stop,
             )
         });
         let (source_id, catalogue_name, catalogue_sha, pool, kinds) = match catalogue {
@@ -996,6 +1029,9 @@ pub fn plan_first_matching_in(
             games,
         })
         .collect();
+    // A stop while the last system's catalogues were read left a reason that
+    // is not true of them: no such plan is ever returned.
+    unless_stopped(scope.stop)?;
     Ok(first)
 }
 
@@ -1048,6 +1084,7 @@ fn catalogues_for(
     for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
     resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
     not_eligible: &mut Vec<(String, String, String)>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Choice, FirstMatchWait> {
     let unbindable = || {
         FirstMatchWait::CatalogueUnusable(
@@ -1090,6 +1127,10 @@ fn catalogues_for(
     }
     let mut pool = Vec::new();
     for candidate in candidates {
+        // The caller stops at the next game; no other catalogue is read.
+        if let Err(why) = unless_stopped(stop) {
+            return Err(FirstMatchWait::CatalogueUnusable(why));
+        }
         let configured = catalogues
             .values()
             .find(|c| c.reference == candidate.reference);

@@ -1068,8 +1068,9 @@ fn show_setup_card(ui: &mut egui::Ui, state: &mut ExactDuplicateReviewPageState)
                 egui::TextEdit::singleline(&mut state.source_root_draft)
                     .id(egui::Id::new("exact_duplicate_source_root")),
             );
-            if ui.button("Browse…").clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            let pick_clicked = ui.button("Browse…").clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
             {
                 state.source_root_draft = path.display().to_string();
             }
@@ -1080,8 +1081,9 @@ fn show_setup_card(ui: &mut egui::Ui, state: &mut ExactDuplicateReviewPageState)
                 egui::TextEdit::singleline(&mut state.trusted_root_draft)
                     .id(egui::Id::new("exact_duplicate_trusted_root")),
             );
-            if ui.button("Browse…").clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            let pick_clicked = ui.button("Browse…").clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
             {
                 state.trusted_root_draft = path.display().to_string();
             }
@@ -1092,8 +1094,9 @@ fn show_setup_card(ui: &mut egui::Ui, state: &mut ExactDuplicateReviewPageState)
                 egui::TextEdit::singleline(&mut state.elected_library_draft)
                     .id(egui::Id::new("exact_duplicate_elected_root")),
             );
-            if ui.button("Browse…").clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
+            let pick_clicked = ui.button("Browse…").clicked();
+            if let Some(path) =
+                crate::ui::picker::Dialog::new().pick_folder_if(ui.ctx(), pick_clicked)
             {
                 state.elected_library_draft = path.display().to_string();
             }

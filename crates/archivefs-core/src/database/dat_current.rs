@@ -436,7 +436,16 @@ impl Database {
         &self,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
     ) -> Result<Vec<SavedDatEvidenceRow>> {
-        self.saved_dat_evidence_status_where(catalogues, None)
+        self.saved_dat_evidence_status_where(catalogues, None, None)
+    }
+
+    /// [`Self::saved_dat_evidence_status`] that fails once `stop` is raised.
+    pub(crate) fn saved_dat_evidence_status_unless_stopped(
+        &self,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<SavedDatEvidenceRow>> {
+        self.saved_dat_evidence_status_where(catalogues, None, stop)
     }
 
     /// [`Self::saved_dat_evidence_status`] for one library game only.
@@ -445,13 +454,14 @@ impl Database {
         catalogues: &HashMap<String, ConfiguredCatalogue>,
         archive_id: i64,
     ) -> Result<Vec<SavedDatEvidenceRow>> {
-        self.saved_dat_evidence_status_where(catalogues, Some(archive_id))
+        self.saved_dat_evidence_status_where(catalogues, Some(archive_id), None)
     }
 
     fn saved_dat_evidence_status_where(
         &self,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
         archive_id: Option<i64>,
+        stop: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<SavedDatEvidenceRow>> {
         // One game is an indexed lookup. `WHERE ?1 IS NULL OR d.archive_id = ?1`
         // cannot use the index, so every game used to scan the whole table.
@@ -481,6 +491,11 @@ impl Database {
             .next()
             .map_err(|error| db_error("failed to read saved DAT evidence status", error))?
         {
+            if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(ArchiveFsError::Database(
+                    crate::dat::reaudit::PLANNING_STOPPED.into(),
+                ));
+            }
             let read = |error| db_error("failed to read saved DAT evidence status", error);
             let archive_id: i64 = row.get(0).map_err(read)?;
             let dat_source_id: String = row.get(1).map_err(read)?;

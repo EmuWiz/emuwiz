@@ -370,8 +370,8 @@ impl State {
                             }
                         }
                     }); });
-                if ui.add_enabled(folder_controls, egui::Button::new("Choose subfolder…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().set_directory(&self.root).pick_folder() {
+                let pick_clicked = ui.add_enabled(folder_controls, egui::Button::new("Choose subfolder…")).clicked();
+if let Some(path) = crate::ui::picker::Dialog::new().set_directory(&self.root).pick_folder_if(ui.ctx(), pick_clicked) {
                     self.select_folder(&path);
                 }
                 if ui.add_enabled(folder_controls, egui::TextEdit::singleline(&mut self.root).desired_width(450.0)).changed() {

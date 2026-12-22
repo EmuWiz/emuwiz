@@ -280,7 +280,7 @@ fn blue_check_button_completes_read_only_journey_at_1024x600() {
         Some(&GameFirmwareState::Ready)
     );
     let out = frame(&mut s, &ctx, &f.request, vec![]);
-    assert!(text_rect(&out, "Firmware assessment: Ready").is_some());
+    assert!(text_rect(&out, "Firmware: found and verified").is_some());
     for label in ["Launch", "Apply", "Download BIOS", "Save settings"] {
         assert!(text_rect(&out, label).is_none());
     }

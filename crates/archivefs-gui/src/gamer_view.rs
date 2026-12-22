@@ -1763,17 +1763,17 @@ pub(crate) fn show_gamer_view(
                 {
                     action = Some(GamerViewAction::ScanForNewGames);
                 }
-                if widgets::action_button(
+                let pick_clicked = widgets::action_button(
                     ui,
                     "Add another game folder",
                     widgets::ActionStyle::Quiet,
                     !busy,
                 )
                 .on_hover_text("Choose another folder for EmuWiz to look through.")
-                .clicked()
-                    && let Some(folder) = rfd::FileDialog::new()
-                        .set_title("Choose another games folder")
-                        .pick_folder()
+                .clicked();
+                if let Some(folder) = crate::ui::picker::Dialog::new()
+                    .set_title("Choose another games folder")
+                    .pick_folder_if(ui.ctx(), pick_clicked)
                 {
                     action = Some(GamerViewAction::AddGamesFolder(folder));
                 }

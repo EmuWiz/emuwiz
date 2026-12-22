@@ -821,13 +821,11 @@ pub(super) fn show_chooser(
         return;
     }
     super::retroarch_cheat_sets::show(ui, state, request);
-    let picked = if ui.button("Choose a cheat file (.cht)…").clicked() {
-        rfd::FileDialog::new()
-            .add_filter("RetroArch cheat file", &["cht"])
-            .pick_file()
-    } else {
-        None
-    };
+    let pick_clicked = ui.button("Choose a cheat file (.cht)…").clicked();
+    let picked = crate::ui::picker::Dialog::new()
+        .of(format!("{request:?}"))
+        .add_filter("RetroArch cheat file", &["cht"])
+        .pick_file_if(ui.ctx(), pick_clicked);
     #[cfg(test)]
     let picked = picked.or_else(|| state.pending_cheat_file.take());
     if let Some(path) = picked {

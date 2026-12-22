@@ -227,10 +227,12 @@ pub(crate) fn show(
         return;
     }
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Choose supported PPSSPP AppImage").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
+        let pick_clicked = ui.button("Choose supported PPSSPP AppImage").clicked();
+        {
+            if let Some(path) = crate::ui::picker::Dialog::new()
+                .of(game)
                 .add_filter("AppImage", &["AppImage"])
-                .pick_file()
+                .pick_file_if(ui.ctx(), pick_clicked)
             {
                 state.invalidate();
                 state.executable = Some(path.clone());
@@ -283,14 +285,14 @@ pub(crate) fn show(
     if state.executable.is_some() && state.profiles.is_empty() {
         ui.label("No eligible default XDG profile was found. Configure this supported build in PPSSPP first; no settings are created here.");
     }
-    if ui.button("Choose local CWCheat INI").clicked() {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("CWCheat INI", &["ini"])
-            .pick_file()
-        {
-            state.invalidate();
-            state.source = Some(path);
-        }
+    let pick_clicked = ui.button("Choose local CWCheat INI").clicked();
+    if let Some(path) = crate::ui::picker::Dialog::new()
+        .of(game)
+        .add_filter("CWCheat INI", &["ini"])
+        .pick_file_if(ui.ctx(), pick_clicked)
+    {
+        state.invalidate();
+        state.source = Some(path);
     }
     if let Some(source) = &state.source {
         ui.label(format!("Source: {}", source.display()));

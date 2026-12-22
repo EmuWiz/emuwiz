@@ -67,7 +67,13 @@ fn yes() -> bool {
 #[serde(rename_all = "snake_case", tag = "outcome")]
 pub enum PrecedingSession {
     /// The emulator itself exited with status 0.
-    CleanExit { session_id: String },
+    CleanExit {
+        session_id: String,
+        /// What the emulator's own output said in that session about a save
+        /// it could not write. A closed window does not undo a failed write.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_write_failed: Option<String>,
+    },
     /// Its process was ended by a fatal signal (segmentation fault, abort,
     /// bus error...), as the kernel reported directly.
     #[serde(alias = "crashed")]
@@ -83,9 +89,28 @@ pub enum PrecedingSession {
         saves_compared_afterwards: bool,
     },
     /// It was stopped from outside (killed or terminated) rather than closed.
-    ForcedStop { session_id: String, signal: i32 },
+    ForcedStop {
+        session_id: String,
+        signal: i32,
+        /// The person closed it by force through EmuWiz, and it ended because
+        /// of that request. `signal` is then the one EmuWiz sent. Absent
+        /// (false) on older snapshots and for any other forced stop.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_emuwiz: bool,
+        /// What the emulator's own output said in that session about a save
+        /// it could not write, when it said so. Absent when nothing proves
+        /// a failed write.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_write_failed: Option<String>,
+    },
     /// It exited by itself with an error status.
-    ErrorExit { session_id: String, code: i32 },
+    ErrorExit {
+        session_id: String,
+        code: i32,
+        /// As for [`Self::CleanExit`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_write_failed: Option<String>,
+    },
     /// A session was running and EmuWiz did not see it end (EmuWiz was
     /// closed, the machine shut down), or only a launcher's exit was seen.
     ExitNotSeen { session_id: String, detail: String },
@@ -116,6 +141,11 @@ impl PrecedingSession {
 
     pub fn advisory(&self) -> Advisory {
         match self {
+            // A proved failed write is a known loss, not uncertainty.
+            Self::CleanExit {
+                save_write_failed: Some(_),
+                ..
+            } => Advisory::Warning,
             Self::CleanExit { .. } => Advisory::None,
             // Not knowing is not evidence of a problem: an exit that was not
             // observed is shown as plain uncertainty, exactly like "unknown".
@@ -130,7 +160,13 @@ impl PrecedingSession {
 
     /// The emulator's last exit was a normal one, as far as can be known.
     pub fn clean(&self) -> bool {
-        matches!(self, Self::CleanExit { .. })
+        matches!(
+            self,
+            Self::CleanExit {
+                save_write_failed: None,
+                ..
+            }
+        )
     }
 
     /// A prominent warning: only when an abnormal end was actually observed.
@@ -150,6 +186,12 @@ impl PrecedingSession {
     /// One sentence for a person. `None` only after a clean exit.
     pub fn sentence(&self) -> Option<String> {
         Some(match self {
+            Self::CleanExit {
+                save_write_failed: Some(failed),
+                ..
+            } => format!(
+                "The emulator closed normally in the session before this backup, but in that session it reported that a save could not be written ({failed}). This copy may not include your most recent progress"
+            ),
             Self::CleanExit { .. } => return None,
             // What was observed, and no more: the emulator's process did not
             // end normally. Why is not known, and nothing is claimed about
@@ -168,11 +210,32 @@ impl PrecedingSession {
                     ". EmuWiz was not running when that session ended, so the save was not compared then and may also have changed since"
                 }
             ),
+            // EmuWiz itself sent the request, so how it ended is known; what
+            // was lost is only what the emulator would have written on the
+            // way out. Saves written earlier in that session are on disk.
+            Self::ForcedStop {
+                by_emuwiz: true,
+                save_write_failed,
+                ..
+            } => match save_write_failed {
+                Some(failed) => format!(
+                    "You closed the emulator by force in the session before this backup, and in that session it reported that a save could not be written ({failed}). This copy may not include your most recent progress; saves the game wrote successfully earlier are not affected"
+                ),
+                None => FORCED_BY_EMUWIZ.to_string(),
+            },
             Self::ForcedStop { signal, .. } => format!(
                 "Abnormal termination detected: the emulator's process was stopped by signal {signal} in the session before this snapshot rather than closing by itself. Why is not known. This does not show that the save is damaged; if the emulator was saving at that moment the save may be incomplete"
             ),
-            Self::ErrorExit { code, .. } => format!(
-                "Abnormal exit detected: the emulator's process ended with status {code} in the session before this snapshot. Why is not known; some emulators do this on an ordinary close. If it was saving at that moment, the save may be incomplete"
+            Self::ErrorExit {
+                code,
+                save_write_failed,
+                ..
+            } => format!(
+                "Abnormal exit detected: the emulator's process ended with status {code} in the session before this snapshot. Why is not known; some emulators do this on an ordinary close. If it was saving at that moment, the save may be incomplete{}",
+                save_write_failed
+                    .as_ref()
+                    .map(|failed| format!(". In that session the emulator also reported that a save could not be written ({failed}), so this copy may not include your most recent progress"))
+                    .unwrap_or_default()
             ),
             Self::ExitNotSeen { detail, .. } => format!(
                 "Not known how the emulator last ended: {detail}. Nothing suggests a problem, and nothing rules one out"
@@ -183,6 +246,10 @@ impl PrecedingSession {
         })
     }
 }
+
+/// After a close the person forced through EmuWiz, with nothing proving a
+/// failed write: say what is known and no more.
+pub const FORCED_BY_EMUWIZ: &str = "You closed the emulator by force in the session before this backup. The last in-game save may not have been written, so this copy may not include your most recent progress; saves the game wrote earlier in that session are not affected";
 
 /// Signals that mean the program itself failed.
 const CRASH_SIGNALS: [i32; 6] = [
@@ -228,9 +295,10 @@ pub fn describe_integrity(integrity: Option<&GameIntegrity>) -> String {
 
 pub fn describe_preceding(preceding: Option<&PrecedingSession>) -> String {
     match preceding {
-        Some(PrecedingSession::CleanExit { .. }) => {
-            "The emulator closed normally in the session before this snapshot".to_string()
-        }
+        Some(PrecedingSession::CleanExit {
+            save_write_failed: None,
+            ..
+        }) => "The emulator closed normally in the session before this snapshot".to_string(),
         Some(other) => other.sentence().unwrap_or_default(),
         None => "How the emulator last ended was not recorded for this snapshot".to_string(),
     }

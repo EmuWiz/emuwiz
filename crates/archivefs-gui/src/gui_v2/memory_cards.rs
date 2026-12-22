@@ -475,11 +475,10 @@ pub(super) fn show(
         if page_kit::secondary_button(ui, "Look again").clicked() && idle {
             state.refresh(ui.ctx());
         }
-        if page_kit::secondary_button(ui, "Open a card file…").clicked()
-            && idle
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose a PS1 or PS2 memory card, or a Dreamcast VMU file")
-                .pick_file()
+        let pick_clicked = page_kit::secondary_button(ui, "Open a card file…").clicked() && idle;
+        if let Some(path) = crate::ui::picker::Dialog::new()
+            .set_title("Choose a PS1 or PS2 memory card, or a Dreamcast VMU file")
+            .pick_file_if(ui.ctx(), pick_clicked)
         {
             state.open(ui.ctx(), path);
         }
@@ -821,10 +820,12 @@ pub(super) fn show(
                                 .hint_text("Save file to add")
                                 .desired_width(360.0),
                         );
-                        if action_button(ui, "Choose…", ActionStyle::Quiet, idle).clicked()
-                            && let Some(file) = rfd::FileDialog::new()
-                                .set_title("Choose a save file")
-                                .pick_file()
+                        let pick_clicked =
+                            action_button(ui, "Choose…", ActionStyle::Quiet, idle).clicked();
+                        if let Some(file) = crate::ui::picker::Dialog::new()
+                            .of(&state.selected)
+                            .set_title("Choose a save file")
+                            .pick_file_if(ui.ctx(), pick_clicked)
                         {
                             state.import_file = file.display().to_string();
                         }
