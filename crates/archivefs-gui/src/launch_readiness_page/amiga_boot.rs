@@ -94,7 +94,26 @@ pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) 
 fn apply_amiberry(candidate: &mut LaunchCandidate, request: &WHDLoadLaunchInput) {
     use archivefs_core::launch::amiberry_whdload_helpers::{HelperCheck, check_amiberry_helpers};
     if let (Some(settings), Some(slave)) = (&request.profile.configuration, &request.slave) {
-        match check_amiberry_helpers(settings, &slave.parsed) {
+        // Read off the window's thread, and again every few seconds, so files
+        // Amiberry has just fetched are seen.
+        let parsed = slave.parsed.clone();
+        let found = crate::storage_gate::looked(
+            "whdload-helpers",
+            settings,
+            crate::storage_gate::also(&slave.sha256),
+            move |settings| check_amiberry_helpers(settings, &parsed),
+        );
+        let found = found.map_or_else(
+            || {
+                HelperCheck::NotChecked(
+                    "Not checked: EmuWiz is still looking whether Amiberry has the Amiga helper \
+                     program WHDLoad."
+                        .into(),
+                )
+            },
+            |found| (*found).clone(),
+        );
+        match found {
             HelperCheck::Present => {}
             HelperCheck::NotChecked(detail) => {
                 candidate
@@ -265,6 +284,7 @@ mod tests {
     /// Missing: no Play. Not checked: Play, but not "ready". There: ready.
     #[test]
     fn amiberry_is_only_ready_once_whdload_is_where_it_expects_it() {
+        let _worker = crate::storage_gate::as_worker();
         let root = tempfile::tempdir().unwrap();
         let boot = root.path().join("WHDBoot");
         std::fs::create_dir(&boot).unwrap();
