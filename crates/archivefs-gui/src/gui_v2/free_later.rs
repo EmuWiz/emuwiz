@@ -74,9 +74,9 @@ pub(super) fn hand_back_soon() {
     send(Work::HandBack);
 }
 
-/// How often this thread asked, for the tests of those who should.
 #[cfg(test)]
 thread_local! {
+    /// How often this thread asked, for the tests of those who should.
     pub(super) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
