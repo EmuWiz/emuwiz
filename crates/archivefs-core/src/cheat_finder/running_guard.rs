@@ -53,17 +53,20 @@ fn idle_in(proc_root: &Path, cheat_root: &Path) -> Result<(), String> {
 
 /// Whether a RetroArch started for one launch is still running, through
 /// the same process scan, for a step that must wait until it has closed
-/// (a cheat launch's settings write-back and clean-up). Only a RetroArch
-/// whose command line or open files name `workspace` (the launch's own
-/// folder, which holds its `--config`) counts: one the player opened
-/// separately never holds the launch back. `program`: the RetroArch the
-/// launch used, so a renamed AppImage is found too. Never on the window
-/// thread.
+/// (a cheat launch's settings write-back and clean-up). A RetroArch is left
+/// out only when it is proven not to be this launch's: another user's, one
+/// started before this launch (`launched_at`), or one whose command line
+/// and every open file could be read and none is inside `workspace` (the
+/// launch's own folder, which holds its `--config`). One that cannot be
+/// read still counts, so it is never taken for closed. `program`: the
+/// RetroArch the launch used, so a renamed AppImage is found too. Never on
+/// the window thread.
 pub fn launch_retroarch_running_now(
     workspace: &Path,
     program: Option<&Path>,
+    launched_at: Option<std::time::SystemTime>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
-    launch_retroarch_running_in(Path::new("/proc"), workspace, program)
+    launch_retroarch_running_in(Path::new("/proc"), workspace, program, launched_at)
 }
 
 /// [`launch_retroarch_running_now`] against a process list (tests use a
@@ -72,42 +75,123 @@ pub(crate) fn launch_retroarch_running_in(
     proc_root: &Path,
     workspace: &Path,
     program: Option<&Path>,
+    launched_at: Option<std::time::SystemTime>,
 ) -> crate::memory_card_inventory::restore_guard::RunningCheck {
     let root = proc_root.to_path_buf();
     ProcScanQuiescence::with_root(root.clone())
         .with_executables(program.map(Path::to_path_buf))
         .running_check("RetroArch", &|pid| {
-            !references_workspace(&root, pid, workspace)
+            not_this_launch(&root, pid, workspace, launched_at)
         })
 }
 
+/// What a process's command line and open files say about `workspace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceUse {
+    /// Its command line or an open file is inside it.
+    Names,
+    /// Everything could be read and nothing is inside it.
+    DefinitelyNot,
+    /// Something could not be read.
+    CannotTell,
+}
+
+/// Proven not to be the RetroArch this launch started.
+fn not_this_launch(
+    proc_root: &Path,
+    pid: u32,
+    workspace: &Path,
+    launched_at: Option<std::time::SystemTime>,
+) -> bool {
+    another_users(proc_root, pid)
+        || launched_at.is_some_and(|at| started_before(proc_root, pid, at) == Some(true))
+        || workspace_use(proc_root, pid, workspace) == WorkspaceUse::DefinitelyNot
+}
+
+/// Another user's process never runs on this person's launch folder.
+/// Unknown (unreadable) is not another user's.
+fn another_users(proc_root: &Path, pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    std::fs::metadata(proc_root.join(pid.to_string())).is_ok_and(|m| m.uid() != me)
+}
+
+/// A clock step or rounding never makes this launch's own RetroArch look
+/// older than the launch: only a start clearly before it counts.
+const STARTED_BEFORE_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether `pid` started clearly before `launched_at`; `None` when its start
+/// time cannot be read.
+fn started_before(proc_root: &Path, pid: u32, launched_at: std::time::SystemTime) -> Option<bool> {
+    let boot: u64 = std::fs::read_to_string(proc_root.join("stat"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    // The command name (field 2) can hold spaces and brackets: count from
+    // after its closing bracket, where field 3 starts.
+    let after = &stat[stat.rfind(')')? + 1..];
+    let ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    if per_second == 0 {
+        return None;
+    }
+    let started = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(boot)
+        + std::time::Duration::from_millis(ticks.checked_mul(1000)? / per_second);
+    Some(started + STARTED_BEFORE_MARGIN < launched_at)
+}
+
 /// Whether process `pid`'s command line, or a file it has open, is inside
-/// `workspace`. Anything unreadable does not name it.
-fn references_workspace(proc_root: &Path, pid: u32, workspace: &Path) -> bool {
+/// `workspace`; [`WorkspaceUse::CannotTell`] when the command line, the
+/// open-file list or any one open file cannot be read and nothing read
+/// names it.
+fn workspace_use(proc_root: &Path, pid: u32, workspace: &Path) -> WorkspaceUse {
     use std::os::unix::ffi::OsStrExt;
     let dir = proc_root.join(pid.to_string());
     let inside = |path: &Path| path.starts_with(workspace);
-    if let Ok(raw) = std::fs::read(dir.join("cmdline")) {
-        let named = raw.split(|b| *b == 0).any(|arg| {
-            let arg = std::ffi::OsStr::from_bytes(arg);
-            let arg = Path::new(arg);
-            // `--config=<path>` as well as a separate argument.
-            inside(arg)
-                || arg
-                    .to_str()
-                    .and_then(|a| a.split_once('='))
-                    .is_some_and(|(_, value)| inside(Path::new(value)))
-        });
-        if named {
-            return true;
+    let mut complete = true;
+    match std::fs::read(dir.join("cmdline")) {
+        // An empty command line (a process ending, or hidden) says nothing.
+        Ok(raw) if raw.is_empty() => complete = false,
+        Ok(raw) => {
+            let named = raw.split(|b| *b == 0).any(|arg| {
+                let arg = Path::new(std::ffi::OsStr::from_bytes(arg));
+                // `--config=<path>` as well as a separate argument.
+                inside(arg)
+                    || arg
+                        .to_str()
+                        .and_then(|a| a.split_once('='))
+                        .is_some_and(|(_, value)| inside(Path::new(value)))
+            });
+            if named {
+                return WorkspaceUse::Names;
+            }
         }
+        Err(_) => complete = false,
     }
-    std::fs::read_dir(dir.join("fd"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
-        .any(|target| inside(&target))
+    match std::fs::read_dir(dir.join("fd")) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry.and_then(|entry| std::fs::read_link(entry.path())) {
+                    Ok(target) if inside(&target) => return WorkspaceUse::Names,
+                    Ok(_) => {}
+                    Err(_) => complete = false,
+                }
+            }
+        }
+        Err(_) => complete = false,
+    }
+    if complete {
+        WorkspaceUse::DefinitelyNot
+    } else {
+        WorkspaceUse::CannotTell
+    }
 }
 
 /// A RetroArch started by a finder session: `--config` names that session's

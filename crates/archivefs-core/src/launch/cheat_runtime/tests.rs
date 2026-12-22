@@ -2137,7 +2137,7 @@ fn the_write_back_and_clean_up_wait_while_retroarch_still_runs() {
     session.wait_until_emulator_closed(move || {
         retroarch_closed_check(
             crate::cheat_finder::running_guard::launch_retroarch_running_in(
-                &scanned, &watched, None,
+                &scanned, &watched, None, None,
             ),
         )
     });
@@ -2197,7 +2197,8 @@ fn only_a_retroarch_using_this_launchs_folder_is_waited_for() {
     let td = tempfile::TempDir::new().unwrap();
     let workspace = td.path().join("approved").join("cheats-scope");
     fs::create_dir_all(&workspace).unwrap();
-    let state = |proc_root: &Path| launch_retroarch_running_in(proc_root, &workspace, None).state;
+    let state =
+        |proc_root: &Path| launch_retroarch_running_in(proc_root, &workspace, None, None).state;
 
     // A RetroArch the player opened separately, and another launch's.
     let separate = td.path().join("proc-separate");
@@ -2235,6 +2236,74 @@ fn only_a_retroarch_using_this_launchs_folder_is_waited_for() {
     fake_proc(&open, &[("900220", "retroarch", "/usr/bin/retroarch")]);
     symlink(workspace.join("r.cfg"), open.join("900220/fd/3")).unwrap();
     assert_eq!(state(&open), EmulatorQuiescence::Running);
+}
+
+/// A process's start in `/proc/<pid>/stat` (field 22, clock ticks after
+/// boot) and the boot time in `/proc/stat`, for the fake process list.
+fn fake_start(root: &Path, pid: &str, seconds_after_boot: u64, boot: u64) {
+    // SAFETY: sysconf has no preconditions.
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap();
+    // pid (comm) state, then fields 4..21 as zeros, then field 22.
+    let zeros = vec!["0"; 18].join(" ");
+    fs::write(
+        root.join(pid).join("stat"),
+        format!(
+            "{pid} (retro arch) S {zeros} {} 0 0\n",
+            seconds_after_boot * per_second
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("stat"), format!("cpu 0 0 0 0\nbtime {boot}\n")).unwrap();
+}
+
+/// A RetroArch that cannot be read is never taken for closed; only one
+/// proven not to be this launch's is left out (B1).
+#[test]
+fn a_retroarch_that_cannot_be_read_still_counts_unless_it_started_before_the_launch() {
+    use crate::cheat_finder::running_guard::launch_retroarch_running_in;
+    use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+    let td = tempfile::TempDir::new().unwrap();
+    let workspace = td.path().join("approved").join("cheats-scope");
+    fs::create_dir_all(&workspace).unwrap();
+    let boot = 1_700_000_000;
+    let launched = std::time::UNIX_EPOCH + std::time::Duration::from_secs(boot + 1000);
+
+    // Its command line cannot be read (an empty one says nothing either).
+    let hidden = td.path().join("proc-hidden");
+    fake_proc(&hidden, &[("900300", "retroarch", "/usr/bin/retroarch")]);
+    fs::write(hidden.join("900300/cmdline"), b"").unwrap();
+    fake_start(&hidden, "900300", 1000, boot);
+    let state = launch_retroarch_running_in(&hidden, &workspace, None, Some(launched)).state;
+    assert_ne!(state, EmulatorQuiescence::Closed, "unreadable command line");
+
+    // Its command line names nothing here, but its open files cannot be read.
+    let no_fds = td.path().join("proc-no-fds");
+    fake_proc(&no_fds, &[("900310", "retroarch", "/usr/bin/retroarch")]);
+    fs::remove_dir(no_fds.join("900310/fd")).unwrap();
+    fake_start(&no_fds, "900310", 1000, boot);
+    let state = launch_retroarch_running_in(&no_fds, &workspace, None, Some(launched)).state;
+    assert_ne!(state, EmulatorQuiescence::Closed, "unreadable open files");
+    // Without a launch time it is just as uncertain.
+    let state = launch_retroarch_running_in(&no_fds, &workspace, None, None).state;
+    assert_ne!(state, EmulatorQuiescence::Closed, "no launch time");
+
+    // The same RetroArch started well before this launch is not this one.
+    fake_start(&no_fds, "900310", 100, boot);
+    let state = launch_retroarch_running_in(&no_fds, &workspace, None, Some(launched)).state;
+    assert_eq!(
+        state,
+        EmulatorQuiescence::Closed,
+        "started before the launch"
+    );
+    // Its start time unreadable: it cannot be told, so it counts.
+    fs::remove_file(no_fds.join("900310/stat")).unwrap();
+    let state = launch_retroarch_running_in(&no_fds, &workspace, None, Some(launched)).state;
+    assert_ne!(state, EmulatorQuiescence::Closed, "start time unreadable");
+
+    // An older one whose command line cannot be read is not this one either.
+    fake_start(&hidden, "900300", 100, boot);
+    let state = launch_retroarch_running_in(&hidden, &workspace, None, Some(launched)).state;
+    assert_eq!(state, EmulatorQuiescence::Closed, "older and unreadable");
 }
 
 #[test]

@@ -1078,6 +1078,8 @@ pub fn launch_prepared_command(
     let program = Some(command.executable.clone())
         .filter(|program| program.file_name().is_none_or(|name| name != "flatpak"));
     let workspace = launch_root.clone();
+    // Before RetroArch starts: one already running then is not this launch's.
+    let launched_at = std::time::SystemTime::now();
     let mut session = execute_cheat_runtime(
         &runtime,
         &binding,
@@ -1163,6 +1165,7 @@ pub fn launch_prepared_command(
             crate::cheat_finder::running_guard::launch_retroarch_running_now(
                 &workspace,
                 program.as_deref(),
+                Some(launched_at),
             ),
         )
     });
