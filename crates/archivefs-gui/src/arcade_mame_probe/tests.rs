@@ -246,9 +246,10 @@ fn timeouts_and_spawn_failures_are_not_cached_as_answers() {
     let dir = set_dir(root.path());
     let missing = root.path().join("no-such-mame");
     let probe = settle(&missing, &dir, &[]);
+    // A program that cannot be started: no answer, and its own reason.
     assert_eq!(
         probe.verdict.block_reason,
-        Some(ArcadeBlockReason::CheckFailed)
+        Some(ArcadeBlockReason::MameCouldNotRun)
     );
     let state = manager().state.lock().unwrap();
     let id: Id = (missing.clone(), dir.clone(), Vec::new());
@@ -844,7 +845,8 @@ fn a_check_that_did_not_finish_is_not_saved_and_try_again_recovers() {
     fake(root.path(), "mame-later", "", "", GOOD);
     assert!(matches!(
         lookup_with(&exe, &dir, &[], &[]),
-        Some(Lookup::Done(ref p)) if p.verdict.block_reason == Some(ArcadeBlockReason::CheckFailed)
+        Some(Lookup::Done(ref p))
+            if p.verdict.block_reason.is_some_and(ArcadeBlockReason::is_no_answer)
     ));
     // ... and "Check again" (the explicit recheck) clears it at once.
     invalidate_path(&dir);

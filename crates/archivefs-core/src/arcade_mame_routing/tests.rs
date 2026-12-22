@@ -583,13 +583,15 @@ fn a_spawn_failure_keeps_the_raw_os_error_and_the_same_verdict() {
         Duration::from_secs(5),
         &AtomicBool::new(false),
     );
+    // MAME could not be started: its own reason (set MAME up), and the raw
+    // OS error is still kept below.
     assert_eq!(
         probe.verdict.block_reason,
-        Some(ArcadeBlockReason::CheckFailed)
+        Some(ArcadeBlockReason::MameCouldNotRun)
     );
     assert_eq!(
         probe.verdict.blockers,
-        vec!["MAME's ROM check did not finish (timed out or cancelled)".to_string()]
+        vec!["MAME could not be started, so it could not check this set".to_string()]
     );
     match &trace.verify_run {
         Some(Err(RunFailure::Spawn(error))) => {

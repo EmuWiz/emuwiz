@@ -1744,15 +1744,17 @@ fn probe_arcade_set_traced(
     // A run that never started MAME is told apart from one that ran out of
     // time or was stopped: the cure is different.
     let no_answer = |run: &Result<RunOutput, RunFailure>, detail: &str| {
-        let reason = if matches!(
+        if matches!(
             run,
             Err(RunFailure::Spawn(_) | RunFailure::PipeMissing | RunFailure::Wait(_))
         ) {
-            ArcadeBlockReason::MameCouldNotRun
+            failed_with(
+                ArcadeBlockReason::MameCouldNotRun,
+                "MAME could not be started, so it could not check this set",
+            )
         } else {
-            ArcadeBlockReason::CheckFailed
-        };
-        failed_with(reason, detail)
+            failed_with(ArcadeBlockReason::CheckFailed, detail)
+        }
     };
     if !is_probe_safe_set_name(set) {
         return (
