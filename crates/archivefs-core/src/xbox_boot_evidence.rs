@@ -138,7 +138,10 @@ pub fn observe_xbox_disc(bytes: &[u8]) -> XboxBootObservation {
 pub fn xbox_title_id_in_disc_image(file: &mut std::fs::File) -> Option<String> {
     use crate::xdvdfs_traversal::{find_path_in_disc_image, read_file_prefix_in_disc_image};
     let entry = find_path_in_disc_image(file, "default.xbe").ok()??;
-    if entry.is_directory || find_path_in_disc_image(file, "default.xex").ok()?.is_some() {
+    // A root that cannot be searched for `default.xex` (some directory
+    // layouts are refused by the lookup) does not hide the `default.xbe`
+    // already found: only a `default.xex` actually there rules it out.
+    if entry.is_directory || matches!(find_path_in_disc_image(file, "default.xex"), Ok(Some(_))) {
         return None;
     }
     let prefix =
