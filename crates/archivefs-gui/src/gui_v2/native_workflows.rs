@@ -6635,17 +6635,27 @@ fn lifecycle_setup_panel(
         ui.colored_label(
             egui::Color32::from_rgb(235, 120, 100),
             format!(
-                "EmuWiz could not read your saved installation choices, so each emulator uses the installation it finds. A copy of that file is kept at {}. Choices you make now last until EmuWiz closes.",
+                "EmuWiz could not read your saved installation choices, so Play will not guess which installation to use for an emulator that has more than one. A copy of that file is kept at {}. Choose again below, then Start fresh to save your choices.",
                 copy.display()
             ),
         );
+        let failed_id = egui::Id::new("emulator_choices_start_fresh_failed");
         if ui
             .button("Start fresh")
             .on_hover_text("Saves the choices you make from now on. The copy of the old file stays where it is.")
             .clicked()
-            && !crate::emulator_install_choice::start_fresh_choices()
         {
-            ui.label("EmuWiz could not keep a copy of the old file, so it will not save over it.");
+            let failed = crate::emulator_install_choice::start_fresh_choices().err();
+            ui.data_mut(|data| {
+                if let Some(reason) = failed {
+                    data.insert_temp(failed_id, reason);
+                } else {
+                    data.remove::<String>(failed_id);
+                }
+            });
+        }
+        if let Some(reason) = ui.data(|data| data.get_temp::<String>(failed_id)) {
+            ui.label(reason);
         }
     }
     // Your own choice shows at once, before the next setup check.

@@ -11,12 +11,13 @@ use archivefs_core::launch::{
 
 /// The emulators whose finders honour a saved Flatpak or program choice,
 /// with their display names.
-const CHOOSABLE: [(&str, &str); 5] = [
+const CHOOSABLE: [(&str, &str); 6] = [
     ("pcsx2", "PCSX2"),
     ("duckstation", "DuckStation"),
     ("ppsspp", "PPSSPP"),
     ("rpcs3", "RPCS3"),
     ("melonds", "melonDS"),
+    ("cemu", "Cemu"),
 ];
 
 /// One emulator whose chosen copy explains why Play has nothing to start.
@@ -40,6 +41,12 @@ pub(crate) fn sentence(display_name: &str, problem: &ChosenCopyProblem) -> Strin
             "The copy of {display_name} you chose is in {}, which isn't available. Connect that drive, or open Emulator Setup to choose another copy.",
             folder.display()
         ),
+        ChosenCopyProblem::ChoicesUnreadable { kept_copy } => {
+            archivefs_core::emulator_install_choice::choices_unreadable_sentence(
+                display_name,
+                kept_copy,
+            )
+        }
     }
 }
 

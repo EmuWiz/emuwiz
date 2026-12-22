@@ -113,10 +113,9 @@ impl<P> PlayCopy<P> {
             Self::ChosenUnusable { reason } => Some(format!(
                 "The {emulator} you chose can't be used: {reason}. Open Emulator Setup to choose again."
             )),
-            Self::ChoicesUnreadable { kept_copy } => Some(format!(
-                "EmuWiz could not read your saved emulator choices (a copy is kept at {}), so it will not guess which {emulator} to use. Open Emulator Setup.",
-                kept_copy.display()
-            )),
+            Self::ChoicesUnreadable { kept_copy } => Some(
+                emulator_install_choice::choices_unreadable_sentence(emulator, kept_copy),
+            ),
             Self::NotFound => Some(format!(
                 "No {emulator} that Play can start was found. Set one up in Emulator Setup."
             )),
@@ -323,6 +322,10 @@ fn chosen_reason(problem: Option<&ChosenCopyProblem>) -> String {
         Some(ChosenCopyProblem::NotReady) => {
             "it isn't ready to play yet (a copy that has never been opened has no settings folder)"
                 .into()
+        }
+        // `decide` answers unreadable choices before any reason is needed.
+        Some(ChosenCopyProblem::ChoicesUnreadable { .. }) => {
+            "your saved emulator choices could not be read".into()
         }
         None => "Play can't start it".into(),
     }
@@ -558,10 +561,9 @@ pub(crate) fn rpcs3_play_copy(
     }
 }
 
-/// Cemu: native programs only. Its finder keeps every program when the
-/// chosen one has gone (path-only choice), so [`decide`]'s own choice
-/// filter is what refuses a guess here: a saved choice no settings folder
-/// binds to is `ChosenUnusable`.
+/// Cemu: native programs only. Its finder keeps only the chosen program (none
+/// when it has gone); [`decide`]'s own choice filter repeats that rule, so a
+/// saved choice no settings folder binds to is `ChosenUnusable`.
 pub(crate) fn cemu_play_copy(
     roots: &CemuProfileDiscoveryRoots,
     saved: &SavedChoice,
