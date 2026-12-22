@@ -44,6 +44,9 @@ pub(super) struct State {
     /// at again ten seconds later while the page is shown, so "open"
     /// does not stay after xemu has closed.
     read_at: Option<std::time::Instant>,
+    /// The one Activity entry those quiet re-checks reuse, so they never
+    /// push real steps out of Activity's history.
+    pub(super) recheck_entry: Option<u64>,
     pub(super) feedback: Option<(bool, String)>,
     /// The save waiting for the person to choose where its copy goes:
     /// (drive, title ID, save ID).
@@ -674,7 +677,7 @@ const RESTORE_FAILED: &str = "The restore did not finish.";
 /// Undo's own result text (what is on the drive, what to do) follows.
 const UNDO_FAILED: &str = "Undo ran into a problem.";
 /// An Undo EmuWiz declined before touching anything; the reason follows.
-const UNDO_REFUSED: &str = "Undo was not done. The drive was not changed.";
+const UNDO_REFUSED: &str = "Undo was not done, and EmuWiz changed nothing on the drive.";
 
 /// What a finished restore says, `opened` when a program opened the drive
 /// while it was replaced.
@@ -772,8 +775,13 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
     ui.add_space(theme::SPACE_SM);
     ui.heading("Xbox saves");
     let busy = app.saves_states.xbox.job.is_some();
-    if !busy && app.saves_states.xbox.look_again_when_closed() {
-        app.saves_states.xbox.drives = None;
+    // The list stays on screen while it is read again (no blinking), and
+    // nothing is re-read under an open restore confirmation.
+    if !busy
+        && app.saves_states.xbox.confirm.is_none()
+        && app.saves_states.xbox.look_again_when_closed()
+    {
+        app.start_xbox_recheck();
     } else if app.saves_states.xbox.waiting_for_a_drive() {
         ui.ctx().request_repaint_after(BUSY_DRIVE_RECHECK);
     }
@@ -1565,7 +1573,7 @@ mod tests {
         assert!(!ok);
         assert_eq!(
             message,
-            "Undo was not done. The drive was not changed. The drive has changed since this restore."
+            "Undo was not done, and EmuWiz changed nothing on the drive. The drive has changed since this restore."
         );
         let (message, _) = undo_settled(
             &mut state,

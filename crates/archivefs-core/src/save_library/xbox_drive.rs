@@ -17,6 +17,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// The E: (data) partition of an Xbox hard drive, in bytes.
+///
+/// Note for any future writer: xboxdevwiki's Hard Drive table gives E: as
+/// 0x1_31F0_0000 bytes, larger than the size used here. Reading is unaffected
+/// (nothing beyond this size is read), but code that allocates clusters must
+/// stay below the smaller of the two until the real size is confirmed.
 pub const DATA_PARTITION_OFFSET: u64 = 0xABE8_0000;
 pub const DATA_PARTITION_SIZE: u64 = 0x1_312D_6000;
 
