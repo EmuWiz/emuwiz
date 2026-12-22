@@ -845,3 +845,190 @@ fn cemu_two_settings_folders_are_never_guessed_and_packs_go_only_to_the_one() {
         PlayCopy::ChosenUnusable { .. }
     ));
 }
+
+// ---------------------------------------------------------------------
+// Every page names the same chosen copy and settings folder
+// ---------------------------------------------------------------------
+
+/// Where a chosen copy is.
+#[derive(Clone, Copy, Debug)]
+enum Where {
+    OnPath,
+    AppImage,
+    UnusualFolder,
+}
+
+const WHERE: [Where; 3] = [Where::OnPath, Where::AppImage, Where::UnusualFolder];
+
+/// The copy and settings folder each page names for one chosen copy.
+#[derive(Debug, PartialEq)]
+struct Named {
+    /// Play: the binding its readiness marks eligible and starts.
+    play: Vec<(PathBuf, PathBuf)>,
+    /// Emulator Setup, Cheats and Mods: the play copy every writer uses.
+    setup: Option<(PathBuf, PathBuf)>,
+    /// Mr Wizzy and Saves: `installation_for_play`'s facts (Wizzy's
+    /// `emulator_text` renders exactly `facts.program` and
+    /// `facts.settings_folder`, #1225). `None` where the emulator is not
+    /// covered there yet.
+    facts: Option<(PathBuf, PathBuf)>,
+}
+
+fn chosen_program_at(root: &Path, place: Where, path_name: &str, appimage: &str) -> PathBuf {
+    match place {
+        Where::OnPath => program(root.join("bin").join(path_name)),
+        Where::AppImage => program(root.join("home/Applications").join(appimage)),
+        Where::UnusualFolder => program(root.join("somewhere/unusual").join(path_name)),
+    }
+}
+
+/// Chooses `exe` (in memory, on this thread) and asks each page.
+fn with_choice<R>(id: &str, exe: &Path, ask: impl FnOnce() -> R) -> R {
+    let choice = Choice::Path {
+        path: exe.to_path_buf(),
+    };
+    emulator_install_choice::set_in_memory_for_test(id, Some(choice));
+    let answer = ask();
+    emulator_install_choice::set_in_memory_for_test(id, None);
+    answer
+}
+
+fn pcsx2_named(root: &Path) -> Named {
+    let home = root.join("home");
+    let roots = Pcsx2ProfileDiscoveryRoots {
+        xdg_config_home: home.join(".config"),
+        xdg_data_home: home.join(".local/share"),
+        documents_home: home.join("Documents"),
+        home,
+        flatpak_system_root: root.join("system-flatpak"),
+        appimage_directory: None,
+        portable_configuration_roots: Vec::new(),
+        // Exactly what `from_environment` takes.
+        explicit_executables: emulator_install_choice::chosen_programs("PCSX2"),
+        path_override: Some(vec![root.join("bin")]),
+    };
+    let discovery = archivefs_core::patch_manager::discover_pcsx2_profiles(&roots).unwrap();
+    let play: Vec<(PathBuf, PathBuf)> = discovery
+        .profiles
+        .iter()
+        .filter_map(|profile| {
+            archivefs_core::patch_manager::resolve_pcsx2_native_launch_binding(profile, &roots)
+                .ok()
+                .map(|binding| (binding.executable, profile.configuration_path.clone()))
+        })
+        .collect();
+    let saved = chosen(Choice::Path {
+        path: emulator_install_choice::chosen_program("PCSX2").unwrap(),
+    });
+    let setup = pcsx2_play_copy(&roots, &saved)
+        .same_copy()
+        .map(|copy| (copy.program.clone(), copy.folder.clone()));
+    let facts = discovery.profiles.iter().find_map(|profile| {
+        match archivefs_core::launch::play_installation::pcsx2_installation_on_roots(
+            &profile.profile_id,
+            &roots,
+        ) {
+            archivefs_core::launch::play_installation::PlayInstallation::Exact(facts) => {
+                let facts = *facts;
+                Some((facts.program, facts.settings_folder))
+            }
+            _ => None,
+        }
+    });
+    Named { play, setup, facts }
+}
+
+fn melonds_named(root: &Path) -> Named {
+    let home = root.join("home");
+    let config = home.join(".config");
+    let roots = MelonDsProfileDiscoveryRoots {
+        xdg_data_home: home.join(".local/share"),
+        home,
+        xdg_config_home: config,
+        explicit_configuration_roots: Vec::new(),
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: emulator_install_choice::chosen_programs("melonDS"),
+        known_version_outputs: Default::default(),
+        appimage_directory: None,
+        path_override: Some(vec![root.join("bin")]),
+    };
+    let play: Vec<(PathBuf, PathBuf)> =
+        archivefs_core::patch_manager::discover_melonds_profiles(&roots)
+            .profiles
+            .iter()
+            .filter_map(|profile| {
+                archivefs_core::patch_manager::resolve_melonds_native_launch_binding(profile)
+                    .ok()
+                    .map(|binding| (binding.executable, profile.configuration_path.clone()))
+            })
+            .collect();
+    let saved = chosen(Choice::Path {
+        path: emulator_install_choice::chosen_program("melonDS").unwrap(),
+    });
+    let setup = melonds_play_copy(&roots, &saved)
+        .same_copy()
+        .map(|copy| (copy.program.clone(), copy.folder.clone()));
+    // `installation_for_play` does not cover melonDS yet (NotYetShared):
+    // Mr Wizzy and Saves name no melonDS copy.
+    Named {
+        play,
+        setup,
+        facts: None,
+    }
+}
+
+/// For each chosen copy (on PATH, an AppImage in `~/Applications`, a
+/// program in an unusual folder found only because it was chosen), Play,
+/// Emulator Setup, Cheats, Mods, Saves and Mr Wizzy name that copy and the
+/// emulator's ordinary settings folder.
+///
+/// Not in this table: DuckStation, PPSSPP, RPCS3 and Cemu use the same
+/// `play_copy` answers (their own tests above), and Cemu's and the
+/// program-only emulators' discovery reads the process `PATH`; the
+/// program-only emulators' Play binding is covered in core
+/// (`patch_manager::chosen_copy_binding_tests`) and they have no Cheats,
+/// Mods or Saves page that resolves a copy of its own. Flatpak copies are
+/// covered by the two-copies tests above; FLATPAK_NOT_STARTABLE ones
+/// (Amiberry floppy-only, Flycast, mGBA, RMG, Azahar) cannot be started.
+#[test]
+fn every_page_names_the_chosen_copy_and_its_settings_folder() {
+    type Ask = fn(&Path) -> Named;
+    let rows: [(&str, &str, &str, &str, Ask); 2] = [
+        (
+            "PCSX2",
+            "pcsx2-qt",
+            "pcsx2-v2.2.0-x64-Qt.AppImage",
+            "PCSX2",
+            pcsx2_named,
+        ),
+        (
+            "melonDS",
+            "melonDS",
+            "melonDS-x86_64.AppImage",
+            "melonDS",
+            melonds_named,
+        ),
+    ];
+    for (id, path_name, appimage, folder, ask) in rows {
+        for place in WHERE {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            fs::create_dir_all(root.join("bin")).unwrap();
+            let settings = root.join("home/.config").join(folder);
+            fs::create_dir_all(settings.join("inis")).unwrap();
+            fs::write(settings.join("melonDS.toml"), "").unwrap();
+            let exe = chosen_program_at(root, place, path_name, appimage);
+            let named = with_choice(id, &exe, || ask(root));
+            let copy = (exe.clone(), settings.clone());
+            assert_eq!(named.play, vec![copy.clone()], "{id} {place:?}: Play");
+            assert_eq!(
+                named.setup.as_ref(),
+                Some(&copy),
+                "{id} {place:?}: Emulator Setup, Cheats and Mods"
+            );
+            if let Some(facts) = &named.facts {
+                assert_eq!(facts, &copy, "{id} {place:?}: Saves and Mr Wizzy");
+            }
+        }
+    }
+}
