@@ -1239,11 +1239,10 @@ pub const RETROARCH_STILL_RUNNING: &str = "RetroArch is still running. Settings 
 
 /// Said once when it could not be told whether this launch's RetroArch has
 /// closed. EmuWiz keeps asking and finishes both steps once it has.
-pub const RETROARCH_CLOSED_UNKNOWN: &str = "EmuWiz cannot tell yet whether this launch's \
-     RetroArch has closed, so the settings you changed during play are not saved yet: EmuWiz \
-     never changes your settings while it may still be running. It keeps checking and saves \
-     them once it has closed. A RetroArch you opened yourself saves its own settings when you \
-     close it.";
+pub const RETROARCH_CLOSED_UNKNOWN: &str = "EmuWiz can't tell yet whether this launch's \
+     RetroArch has closed, so the settings you changed during play aren't saved yet: EmuWiz never \
+     changes them while RetroArch may still be running. It keeps checking and saves them once it \
+     has closed. A RetroArch you opened yourself saves its own settings.";
 
 /// A bank-1 launch's prepared state (see [`gb_bank1`]).
 struct GbBank1 {

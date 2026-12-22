@@ -277,6 +277,19 @@ impl CheatRuntimeReceipt {
         }
     }
 
+    /// A note that ends with a folder the player needs: the words are
+    /// bounded as any note's are, the folder is always kept whole.
+    fn note_with_folder(&mut self, words: &str, folder: &Path) {
+        if self.notes.len() < MAX_RECEIPT_ERRORS {
+            let words: String = words.chars().take(MAX_ERROR_CHARS).collect();
+            self.notes.push(format!(
+                "{words} Until then this launch's folder stays as it is, with anything the game \
+                 saved in it: {}",
+                folder.display()
+            ));
+        }
+    }
+
     /// The furthest stage reached.
     #[must_use]
     pub fn highest_stage(&self) -> CheatRuntimeStage {
@@ -1947,15 +1960,10 @@ impl<P: RuntimeProcess> CheatRuntimeSession<P> {
                         }
                         gate.next = Some(std::time::Instant::now() + gate.every);
                         self.receipt.cleanup = CleanupOutcome::DeferredEmulatorRunning;
-                        let folder = self.workspace.as_ref().map(|w| w.root.clone());
-                        self.receipt.note(match folder {
-                            Some(folder) => format!(
-                                "{words} Until then this launch's folder stays as it is, with \
-                                 anything the game saved in it: {}",
-                                folder.display()
-                            ),
-                            None => words,
-                        });
+                        match self.workspace.as_ref().map(|w| w.root.clone()) {
+                            Some(folder) => self.receipt.note_with_folder(&words, &folder),
+                            None => self.receipt.note(words),
+                        }
                     }
                     return false;
                 }

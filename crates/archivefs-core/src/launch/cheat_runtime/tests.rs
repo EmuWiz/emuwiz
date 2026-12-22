@@ -2306,6 +2306,31 @@ fn a_retroarch_that_cannot_be_read_still_counts_unless_it_started_before_the_lau
     assert_eq!(state, EmulatorQuiescence::Closed, "older and unreadable");
 }
 
+/// The "cannot tell yet" words fit a note whole, and a note that names
+/// the launch's folder keeps the folder however long the words are: it is
+/// what the player needs to find their files.
+#[test]
+fn the_cannot_tell_note_is_whole_and_always_names_the_folder() {
+    use crate::launch::cheat_runtime_retroarch::RETROARCH_CLOSED_UNKNOWN;
+    assert!(
+        RETROARCH_CLOSED_UNKNOWN.chars().count() <= super::MAX_ERROR_CHARS,
+        "{} characters",
+        RETROARCH_CLOSED_UNKNOWN.chars().count()
+    );
+    let folder = std::path::Path::new("/tmp/emuwiz-cheats/a-launch-folder-with-a-long-name");
+    let td = tempfile::TempDir::new().unwrap();
+    let env = Env {
+        base: td.path().join("w"),
+        roots: CheatRuntimeRoots {
+            approved_root: td.path().join("w").join("approved"),
+        },
+    };
+    fs::create_dir_all(&env.base).unwrap();
+    let mut receipt = CheatRuntimeReceipt::new(&build(&env, "long").plan);
+    receipt.note_with_folder(&"word ".repeat(200), folder);
+    assert!(receipt.notes[0].ends_with(&folder.display().to_string()));
+}
+
 /// It could not be told whether RetroArch closed: nothing is written or
 /// removed, the player is told once where the launch's files are, and
 /// EmuWiz keeps asking; once closed is proven both steps run (B2).
