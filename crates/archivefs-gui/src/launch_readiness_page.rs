@@ -6849,6 +6849,89 @@ fn block_mame_candidate(plan: &mut LaunchPlan, index: usize, blockers: Vec<Launc
         .count();
 }
 
+/// Whether choosing `candidate` once would give a real Launch request
+/// through the very gate the Launch buttons use: the check behind "Use
+/// once" on the Launch page and "Play once using …" on a held game's card.
+#[allow(clippy::too_many_arguments)]
+fn launchable_if_chosen(
+    plan: &LaunchPlan,
+    candidate: &LaunchCandidate,
+    retroarch: Option<&RetroArchLaunchContext>,
+    dolphin: Option<&DolphinLaunchContext>,
+    pcsx2: Option<&Pcsx2LaunchContext>,
+    duckstation: Option<&DuckStationLaunchContext>,
+    ppsspp: Option<&PpssppLaunchContext>,
+    rpcs3: Option<&Rpcs3LaunchContext>,
+    xemu: Option<&XemuLaunchContext>,
+    xenia: Option<&XeniaLaunchContext>,
+    melonds: Option<&MelonDsLaunchContext>,
+    amiga_whdload: Option<&AmigaWHDLoadLaunchContext>,
+) -> bool {
+    launch_choice::plan_if_chosen(plan, candidate).is_some_and(|chosen_plan| {
+        chosen_plan
+            .candidates
+            .iter()
+            .find(|chosen| chosen.target == candidate.target)
+            .is_some_and(|chosen| {
+                typed_launch_request(
+                    &chosen_plan,
+                    chosen,
+                    retroarch,
+                    dolphin,
+                    pcsx2,
+                    duckstation,
+                    ppsspp,
+                    rpcs3,
+                    xemu,
+                    xenia,
+                    melonds,
+                    amiga_whdload,
+                )
+                .is_some()
+                    || atari800_launchable(&chosen_plan, chosen)
+                    || caprice32_launchable(&chosen_plan, chosen)
+            })
+    })
+}
+
+/// [`launchable_if_chosen`] for a game's launch input: whether "Play once
+/// using …" on its held card can really start `candidate` once.
+#[must_use]
+pub(crate) fn launchable_once(input: &LaunchReadinessInput, candidate: &LaunchCandidate) -> bool {
+    let LaunchReadinessInput::Plan {
+        plan,
+        retroarch,
+        dolphin,
+        pcsx2,
+        duckstation,
+        ppsspp,
+        rpcs3,
+        xemu,
+        xenia,
+        melonds,
+        amiga_whdload,
+        ..
+    } = input
+    else {
+        return false;
+    };
+    archivefs_core::launch::launch_choice::is_choosable(plan, candidate)
+        && launchable_if_chosen(
+            plan,
+            candidate,
+            retroarch.as_ref(),
+            dolphin.as_ref(),
+            pcsx2.as_ref(),
+            duckstation.as_ref(),
+            ppsspp.as_ref(),
+            rpcs3.as_ref(),
+            xemu.as_ref(),
+            xenia.as_ref(),
+            melonds.as_ref(),
+            amiga_whdload.as_ref(),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn typed_launch_request(
     plan: &LaunchPlan,
@@ -7363,43 +7446,28 @@ fn show_candidate(
             .color(theme::muted(ui)),
         );
         // Offer a choice only where choosing would produce a real Launch
-        // request through the very gate the Launch buttons use.
-        if archivefs_core::launch::launch_choice::is_choosable(plan, candidate) {
-            let launchable_if_chosen =
-                launch_choice::plan_if_chosen(plan, candidate).is_some_and(|chosen_plan| {
-                    chosen_plan
-                        .candidates
-                        .iter()
-                        .find(|chosen| chosen.target == candidate.target)
-                        .is_some_and(|chosen| {
-                            typed_launch_request(
-                                &chosen_plan,
-                                chosen,
-                                retroarch,
-                                dolphin,
-                                pcsx2,
-                                duckstation,
-                                ppsspp,
-                                rpcs3,
-                                xemu,
-                                xenia,
-                                melonds,
-                                amiga_whdload,
-                            )
-                            .is_some()
-                                || atari800_launchable(&chosen_plan, chosen)
-                                || caprice32_launchable(&chosen_plan, chosen)
-                        })
-                });
-            if let Some(choice) = launch_choice::show_controls(
-                ui,
+        // request through the very gate the Launch buttons use. An emulator
+        // that can't be chosen for this game says why ("Can't be chosen for
+        // this game" and its reason), so no one picks it blind.
+        let launchable = archivefs_core::launch::launch_choice::is_choosable(plan, candidate)
+            && launchable_if_chosen(
                 plan,
                 candidate,
-                launch_choices,
-                launchable_if_chosen,
-            ) {
-                *choice_action = Some(choice);
-            }
+                retroarch,
+                dolphin,
+                pcsx2,
+                duckstation,
+                ppsspp,
+                rpcs3,
+                xemu,
+                xenia,
+                melonds,
+                amiga_whdload,
+            );
+        if let Some(choice) =
+            launch_choice::show_controls(ui, plan, candidate, launch_choices, launchable)
+        {
+            *choice_action = Some(choice);
         }
 
         show_launch_recipe(
