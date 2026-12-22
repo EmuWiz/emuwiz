@@ -48,7 +48,74 @@ pub(super) struct State {
     /// The drive backup the person asked to delete, waiting for their
     /// confirmation: (drive, backup).
     delete: Option<(PathBuf, SaveSnapshot)>,
+    /// Title IDs read from the disc on the worker for games whose library
+    /// record has none yet (a library scanned before EmuWiz recorded them),
+    /// keyed by the exact file they were read from. Kept for this session;
+    /// the next library scan records them.
+    pub(super) title_ids: BTreeMap<TitleKey, Result<String, String>>,
 }
+
+/// The exact library file a title ID was read from: (archive id, size,
+/// modified time). A changed file is read again.
+pub(super) type TitleKey = (i64, Option<u64>, Option<i64>);
+
+fn title_key(archive: &archivefs_core::PersistedArchive) -> TitleKey {
+    (
+        archive.id,
+        archive.size_bytes,
+        archive.modified_time_unix_seconds,
+    )
+}
+
+/// How this page can learn a game's Xbox title ID, the only key its saves
+/// are matched by.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TitleRoute {
+    /// The library recorded it at the last scan.
+    Recorded(String),
+    /// Not recorded yet, and the disc can be read directly: read it on the
+    /// worker (bounded: the disc's root folder and the start of
+    /// `default.xbe`).
+    Read,
+    /// The game's system was guessed from a name, which cannot vouch for an
+    /// Xbox identity (Xbox and Xbox 360 discs look alike).
+    Guessed,
+    /// The game is inside a compressed or packed file. EmuWiz does not read
+    /// through one for this.
+    Packed,
+}
+
+pub(super) fn title_route(archive: &archivefs_core::PersistedArchive) -> TitleRoute {
+    if let Some(id) = archive
+        .identity_report
+        .as_ref()
+        .and_then(|report| report.verified_xbox_title_id())
+    {
+        return TitleRoute::Recorded(id.to_string());
+    }
+    let trusted = archive.platform_source.as_deref().is_some_and(|source| {
+        archivefs_core::PlatformProvenanceClass::of(source).vouches_for_disc_identity()
+    });
+    if !trusted {
+        return TitleRoute::Guessed;
+    }
+    let direct = archive.archive_kind == "direct_game_image"
+        && archive
+            .absolute_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ["iso", "xiso", "xbe"].contains(&e.to_ascii_lowercase().as_str()));
+    if direct {
+        TitleRoute::Read
+    } else {
+        TitleRoute::Packed
+    }
+}
+
+/// Said when the system was guessed from a name.
+pub(super) const TITLE_GUESSED: &str = "EmuWiz worked out this game's system from its folder or file name, and a name cannot say which saves on the drive are its. Choose system on the game's page and confirm Xbox (or choose Xbox for its folder in Sources), then EmuWiz reads the game's title ID from the disc. Saves are never matched by name alone.";
+/// Said when the game is inside a compressed file.
+pub(super) const TITLE_PACKED: &str = "This game is inside a compressed file. EmuWiz does not read through a whole compressed disc just to find its title ID, so it cannot tell which saves on the drive are this game's. A disc image that is not compressed (.iso) can be matched.";
 
 #[derive(Clone, Default)]
 pub(super) struct DriveHistory {
@@ -65,6 +132,12 @@ pub(super) struct DriveHistory {
 
 pub(super) enum Job {
     Read,
+    /// Read one game's Xbox title ID from its disc image.
+    TitleId {
+        key: TitleKey,
+        path: PathBuf,
+        platform: Option<String>,
+    },
     Export {
         drive: PathBuf,
         title_id: String,
@@ -96,6 +169,7 @@ pub(super) enum Job {
 
 pub(super) enum Outcome {
     Read(Vec<DriveSaves>, BTreeMap<PathBuf, DriveHistory>),
+    TitleId(TitleKey, Result<String, String>),
     Exported(Result<PathBuf, String>),
     BackedUp(Result<(), String>),
     Previewed(Result<(Box<SaveSnapshot>, Box<DriveRestorePreview>), String>),
@@ -163,6 +237,11 @@ pub(super) fn run(job: Job) -> Outcome {
             let history = history_of(&drives, &eeproms);
             Outcome::Read(drives, history)
         }
+        Job::TitleId {
+            key,
+            path,
+            platform,
+        } => Outcome::TitleId(key, read_title_id(&path, platform.as_deref())),
         Job::Backup {
             drive,
             profile,
@@ -261,6 +340,33 @@ fn observer() -> impl archivefs_core::save_snapshots::tree_restore::safety::Quie
 
 /// Every xemu that could be started, each with the drive its own settings
 /// name, Play's first. Settings files are only read.
+/// The verified Xbox title ID of a disc image the library vouches is an
+/// Original Xbox game, or why it could not be read.
+pub(super) fn read_title_id(
+    path: &std::path::Path,
+    platform: Option<&str>,
+) -> Result<String, String> {
+    use archivefs_core::game_identity::IdentityKind;
+    let report = archivefs_core::game_identity::inspect_library_game_identity(path, platform);
+    if let Some(id) = report.verified_xbox_title_id() {
+        return Ok(id.to_string());
+    }
+    Err(report
+        .evidence
+        .iter()
+        .find(|item| item.kind == IdentityKind::XbeTitleId && !item.diagnostic.is_empty())
+        .or_else(|| {
+            report
+                .evidence
+                .iter()
+                .find(|item| !item.diagnostic.is_empty())
+        })
+        .map_or_else(
+            || "the disc did not show a title ID".to_string(),
+            |item| item.diagnostic.clone(),
+        ))
+}
+
 fn read_drives() -> (Vec<DriveSaves>, BTreeMap<PathBuf, PathBuf>) {
     #[cfg(test)]
     return (Vec::new(), BTreeMap::new());
@@ -308,6 +414,16 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             state.drives = Some(drives);
             state.history = history;
             ("Xbox drives checked. No files were changed.".into(), true)
+        }
+        Outcome::TitleId(key, result) => {
+            let ok = result.is_ok();
+            state.title_ids.insert(key, result);
+            let message = if ok {
+                "Read this game's Xbox title ID from the disc. No files were changed."
+            } else {
+                "Could not read this game's Xbox title ID. No files were changed."
+            };
+            (message.into(), ok)
         }
         Outcome::BackedUp(result) => {
             state.drives = None;
@@ -458,14 +574,44 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
             );
         }
     }
-    let title_id = game
-        .archive
-        .identity_report
-        .as_ref()
-        .and_then(|report| report.verified_xbox_title_id())
-        .map(str::to_string);
+    let title_id = match title_route(&game.archive) {
+        TitleRoute::Recorded(id) => Some(id),
+        TitleRoute::Guessed => {
+            ui.label(TITLE_GUESSED);
+            None
+        }
+        TitleRoute::Packed => {
+            ui.label(TITLE_PACKED);
+            None
+        }
+        TitleRoute::Read => {
+            let key = title_key(&game.archive);
+            match app.saves_states.xbox.title_ids.get(&key).cloned() {
+                Some(Ok(id)) => Some(id),
+                Some(Err(why)) => {
+                    ui.label(format!(
+                        "EmuWiz could not read this game's Xbox title ID from the disc ({why}), so it cannot tell which saves on the drive are its. Saves are never matched by name alone."
+                    ));
+                    None
+                }
+                None => {
+                    if app.saves_states.xbox.job.is_none() {
+                        app.start_xbox_saves(
+                            "Reading the game's Xbox title ID",
+                            Job::TitleId {
+                                key,
+                                path: game.archive.absolute_path.clone(),
+                                platform: game.archive.platform.clone(),
+                            },
+                        );
+                    }
+                    ui.weak("Reading this game's title ID from the disc…");
+                    None
+                }
+            }
+        }
+    };
     let Some(title_id) = title_id else {
-        ui.label("EmuWiz has not read this game's Xbox title ID, so it cannot tell which saves on the drive are its. Saves are never matched by name alone.");
         ui.weak(DRIVE_NOTE);
         return;
     };
@@ -841,6 +987,56 @@ fn undo_copies_bytes(drive: &std::path::Path, restores: &[SaveRestoreReceipt]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn xbox_row(file: &str, kind: &str, source: &str) -> archivefs_core::PersistedArchive {
+        archivefs_core::PersistedArchive {
+            id: 7,
+            source_folder_id: 1,
+            relative_path: file.into(),
+            absolute_path: format!("/fixture/{file}").into(),
+            archive_kind: kind.into(),
+            display_name: "Some Game".into(),
+            normalized_name: "some game".into(),
+            size_bytes: Some(1),
+            modified_time_unix_seconds: Some(1),
+            platform: Some("Xbox".into()),
+            platform_source: Some(source.into()),
+            last_known_health: "pending".into(),
+            last_seen_at: "fixture".into(),
+            last_verified_missing_at: None,
+            identity_report: None,
+        }
+    }
+
+    /// A game's saves are matched only by a title ID EmuWiz can vouch for:
+    /// a guessed system never reads one, a game inside a compressed file is
+    /// never read through, and a confirmed loose disc is read on the worker.
+    #[test]
+    fn the_title_id_is_read_only_from_a_vouched_loose_disc() {
+        let manual = archivefs_core::MANUAL_PLATFORM_SOURCE;
+        assert_eq!(
+            title_route(&xbox_row(
+                "Game.iso",
+                "direct_game_image",
+                "heuristic-path-detector"
+            )),
+            TitleRoute::Guessed
+        );
+        assert_eq!(
+            title_route(&xbox_row("Game.zip", "zip", manual)),
+            TitleRoute::Packed
+        );
+        assert_eq!(
+            title_route(&xbox_row("Game.7z", "direct_game_image", manual)),
+            TitleRoute::Packed
+        );
+        assert_eq!(
+            title_route(&xbox_row("Game.iso", "direct_game_image", manual)),
+            TitleRoute::Read
+        );
+        assert!(TITLE_GUESSED.contains("Choose system") && TITLE_GUESSED.contains("name alone"));
+        assert!(TITLE_PACKED.contains("compressed") && TITLE_PACKED.contains(".iso"));
+    }
 
     /// Every result the player reads says what happened to the drive and,
     /// when something needs doing, what to do.

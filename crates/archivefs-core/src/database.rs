@@ -5290,6 +5290,18 @@ impl PlatformProvenanceClass {
             _ => Self::Unknown,
         }
     }
+
+    /// Whether a system set this way is strong enough to read an Original
+    /// Xbox disc's XBE title ID as verified identity (the key its saves are
+    /// matched by): the file's own header, an exact catalogue match, or the
+    /// person's own choice for the game, its source or its folder. A system
+    /// guessed from a path or folder name never is: Xbox and Xbox 360 discs
+    /// share XDVDFS, so a guess must not vouch for an identity (see
+    /// `game_identity`).
+    #[must_use]
+    pub fn vouches_for_disc_identity(self) -> bool {
+        matches!(self, Self::Header | Self::Verified | Self::Person)
+    }
 }
 
 /// A system an exact catalogue match disagrees with, left unchanged.
@@ -12761,12 +12773,17 @@ fn persist_one_folder(
         }
 
         if archive.kind == ArchiveKind::DirectGameImage {
-            let effective_platform = database.current_platform_for_archive(outcome.archive_id)?;
+            let assignment = database.current_platform_assignment(outcome.archive_id)?;
+            let effective_platform = assignment.as_ref().map(|(platform, _)| platform.clone());
             let identity_platform = IdentityPlatform::from_catalogue(effective_platform.as_deref());
             if matches!(
                 identity_platform,
                 IdentityPlatform::PlayStation2 | IdentityPlatform::Wii
-            ) {
+            ) || (identity_platform == IdentityPlatform::Xbox
+                && assignment.as_ref().is_some_and(|(_, source)| {
+                    PlatformProvenanceClass::of(source).vouches_for_disc_identity()
+                }))
+            {
                 // A game reached through a library link is read through it
                 // (read-only; see `TrustedRoots::with_library_links`).
                 let trusted =
@@ -16942,6 +16959,70 @@ mod tests {
         assert_eq!(
             archive.platform_source.as_deref(),
             Some(MANUAL_PLATFORM_SOURCE)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An Original Xbox disc's title ID (the key its saves on xemu's drive
+    /// are matched by) is recorded by a scan only once its system is
+    /// vouched for: a system guessed from the folder name never is, because
+    /// Xbox and Xbox 360 discs look alike. Confirming Xbox and scanning again
+    /// records it, for a game that did not change since the last scan.
+    #[test]
+    fn a_scan_records_an_xbox_title_id_only_for_a_vouched_system() {
+        use crate::executable_signatures::XBE_CERTIFICATE_READ_BYTES;
+        let base = 0x10000_u32;
+        let certificate = 0x200_usize;
+        let mut xbe = vec![0_u8; certificate + XBE_CERTIFICATE_READ_BYTES];
+        xbe[0..4].copy_from_slice(b"XBEH");
+        xbe[0x104..0x108].copy_from_slice(&base.to_le_bytes());
+        xbe[0x118..0x11C].copy_from_slice(&(base + certificate as u32).to_le_bytes());
+        xbe[certificate + 8..certificate + 12].copy_from_slice(&0x4D53_0058_u32.to_le_bytes());
+        let disc = crate::xdvdfs_traversal::test_support::synthetic_single_root_file_image(
+            "DEFAULT.XBE",
+            &xbe,
+        );
+
+        let root = temp_dir("xbox-title-id-vouched");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "xbox/Some Game (USA).iso", &disc);
+        let config = config_for(&source, &mount);
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial-scan").unwrap();
+        let archive =
+            find_archive(&database.load_archives().unwrap(), "Some Game (USA).iso").clone();
+        assert_eq!(
+            archive.platform.as_deref(),
+            Some("Xbox"),
+            "the folder suggests Xbox"
+        );
+        assert!(
+            !PlatformProvenanceClass::of(archive.platform_source.as_deref().unwrap())
+                .vouches_for_disc_identity(),
+            "sanity: the system was guessed from the folder name"
+        );
+        assert_eq!(
+            archive
+                .identity_report
+                .as_ref()
+                .and_then(GameIdentityReport::verified_xbox_title_id),
+            None,
+            "a guessed system must not vouch for an Xbox identity"
+        );
+
+        database.set_manual_platform(archive.id, "Xbox").unwrap();
+        scan_and_persist(&mut database, &config, "rescan").unwrap();
+        let archive =
+            find_archive(&database.load_archives().unwrap(), "Some Game (USA).iso").clone();
+        assert_eq!(
+            archive
+                .identity_report
+                .as_ref()
+                .and_then(GameIdentityReport::verified_xbox_title_id),
+            Some("4D530058"),
+            "a confirmed Xbox disc has its title ID recorded"
         );
 
         let _ = fs::remove_dir_all(&root);
