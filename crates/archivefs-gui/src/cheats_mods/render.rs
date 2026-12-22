@@ -3405,6 +3405,18 @@ pub(crate) fn show_dolphin_workflow_details(
                 workflow.dolphin_inventory_profile_id = None;
                 workflow.dolphin_inventory = CheatStepResource::NotLoaded;
             }
+            // Cheats go only into the Dolphin Play starts; when none of
+            // these folders is it, Emulator Setup is the way forward.
+            if let Some(reason) = crate::cheats_mods::dolphin::not_play_copy_reason(discovery)
+                && crate::ui::components::empty_state(
+                    ui,
+                    "Cheats go only into the Dolphin Play uses",
+                    reason,
+                    Some(crate::emulator_setup::play_copy::OPEN_SETUP),
+                )
+            {
+                action = Some(CheatWorkflowAction::OpenEmulatorSetup);
+            }
             if discovery.profiles.is_empty() {
                 widgets::banner(
                     ui,
@@ -7877,6 +7889,8 @@ pub(crate) fn retroarch_target(
         core_file: core
             .as_deref()
             .and_then(|core| discovery.core_file(selected, core)),
+        settings_folder: discovery.settings_folder(selected),
+        plays: workflow.routing.plays.clone(),
         configuration: discovery
             .profiles
             .iter()
@@ -9237,12 +9251,17 @@ pub(crate) fn show_cheat_workflow_step1(
         let unbound = matches!(workflow.transaction, CheatTransactionState::Idle)
             && workflow.preview_request.is_none()
             && workflow.existing_library_profile_id.is_none();
-        if eligible.len() == 1
+        // The only one, or the one Play starts this game in.
+        let automatic = match eligible.as_slice() {
+            [only] => Some(only.to_string()),
+            _ => workflow.routing.plays.profile_id(discovery),
+        };
+        if let Some(automatic) = automatic
             && workflow.selected_profile_id.is_none()
             && change_state == 0
             && unbound
         {
-            workflow.selected_profile_id = Some(eligible[0].to_string());
+            workflow.selected_profile_id = Some(automatic);
             clear_cheat_candidate_state(workflow);
         }
     }
@@ -9340,8 +9359,8 @@ pub(crate) fn show_cheat_workflow_step1(
                 );
             } else if eligible.len() > 1 && workflow.selected_profile_id.is_none() {
                 ui.label(format!(
-                    "{} eligible profiles were found. EmuWiz never silently picks \
-                     between them — choose one explicitly.",
+                    "{} eligible profiles were found, and Play has not settled on one \
+                     for this game — choose one explicitly.",
                     eligible.len()
                 ));
             }
@@ -9367,6 +9386,11 @@ pub(crate) fn show_cheat_workflow_step1(
                                 // stage computed from it - must be recomputed
                                 // rather than carried across.
                                 clear_cheat_candidate_state(workflow);
+                            }
+                            if workflow.routing.plays.profile_id(discovery).as_ref()
+                                == Some(&profile.profile_id)
+                            {
+                                ui.label("Play uses this one");
                             }
                         } else {
                             ui.add_enabled(

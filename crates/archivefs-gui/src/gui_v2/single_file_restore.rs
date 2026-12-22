@@ -741,6 +741,17 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
             let mut cancel = false;
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.strong("Review this restore");
+                if preview.snapshot.manifest.made_while_unsure {
+                    crate::ui::components::status_badge(
+                        ui,
+                        archivefs_core::save_snapshots::CHECKED_COPY,
+                        crate::ui::components::StatusTone::Warning,
+                    );
+                    ui.label(
+                        egui::RichText::new(archivefs_core::save_snapshots::MADE_WHILE_UNSURE)
+                            .color(crate::ui::theme::warning(ui)),
+                    );
+                }
                 match &preview.working_copy_of {
                     Some(original) => {
                         ui.strong(format!(

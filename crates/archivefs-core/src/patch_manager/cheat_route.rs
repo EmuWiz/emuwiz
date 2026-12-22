@@ -335,6 +335,8 @@ pub struct CheatRouteRequest {
     /// `retroarch_installed == Some(true)` means RetroArch exists but no core
     /// for this platform was identified.
     pub retroarch_cores: Vec<String>,
+    /// The core Play starts this game in, when Play has settled on one.
+    pub play_core: Option<String>,
     /// Whether RetroArch was observed installed. `None` means not scanned.
     pub retroarch_installed: Option<bool>,
 }
@@ -461,7 +463,9 @@ fn resolve_retroarch_core(
             let mut cores = request.retroarch_cores.clone();
             cores.sort();
             cores.dedup();
-            if cores.len() == 1 {
+            if let Some(core) = request.play_core.as_ref().filter(|c| cores.contains(c)) {
+                CheatRouteTarget::retroarch(Some(core))
+            } else if cores.len() == 1 {
                 CheatRouteTarget::retroarch(Some(&cores[0]))
             } else {
                 CheatRouteTarget::retroarch(None)
@@ -595,7 +599,7 @@ pub fn route_cheat_install(request: &CheatRouteRequest) -> CheatRouteDecision {
         let target = if retroarch.len() == 1 {
             retroarch[0].clone()
         } else {
-            CheatRouteTarget::retroarch(None)
+            resolve_retroarch_core(CheatRouteTarget::retroarch(None), request)
         };
         return CheatRouteDecision::Routed(build_route(
             platform_id,

@@ -590,6 +590,9 @@ pub(crate) struct UserCheatImportPageState {
     pub(crate) onframe_install: OnFrameInstallSession,
     /// (profile ID, configuration path) the OnFrame session was bound under.
     onframe_profile_key: Option<(String, PathBuf)>,
+    /// "Open Emulator Setup" was pressed (a Dolphin install refused because
+    /// its folder is not the Dolphin Play uses); the host takes it.
+    open_emulator_setup: bool,
     action_replay_input: String,
     action_replay_target: CheatTargetPlatform,
     action_replay_result: Option<CheatCodeDecodeResult>,
@@ -1163,6 +1166,7 @@ impl UserCheatImportPageState {
         let configuration_path = context.configuration_path.clone();
         let profile_id = context.profile_id.clone();
         let session = &mut self.onframe_install;
+        let mut open_emulator_setup = false;
         widgets::card(ui, |ui| {
             ui.strong("Install a Dolphin OnFrame cheat");
             ui.label(
@@ -1309,6 +1313,13 @@ impl UserCheatImportPageState {
                         message,
                         widgets::StatusTone::Blocked,
                     );
+                    if session.needs_emulator_setup
+                        && ui
+                            .button(crate::emulator_setup::play_copy::OPEN_SETUP)
+                            .clicked()
+                    {
+                        open_emulator_setup = true;
+                    }
                 }
                 _ => {}
             }
@@ -1323,6 +1334,14 @@ impl UserCheatImportPageState {
                 }
             }
         });
+        if open_emulator_setup {
+            self.open_emulator_setup = true;
+        }
+    }
+
+    /// Whether "Open Emulator Setup" was pressed since the last call.
+    pub(crate) fn take_open_emulator_setup(&mut self) -> bool {
+        std::mem::take(&mut self.open_emulator_setup)
     }
 
     /// Dolphin's local-file entry point: unlike RetroArch/PCSX2, Dolphin
@@ -1713,7 +1732,17 @@ impl UserCheatImportPageState {
             return;
         };
         let path = candidate.provenance.original_path.clone();
-        if ui.button("Install this cheat file").clicked() {
+        // A second press while an install runs would replace its stage and
+        // hide that install's result and Undo.
+        let installing = matches!(
+            self.local_pcsx2_install,
+            LocalPcsx2InstallStage::Applying { .. }
+        );
+        if ui
+            .add_enabled(!installing, egui::Button::new("Install this cheat file"))
+            .on_disabled_hover_text("An install of a cheat file is still running.")
+            .clicked()
+        {
             self.start_local_pcsx2_install(path, &install_context.identity, profile.clone());
         }
     }
@@ -2332,6 +2361,18 @@ impl UserCheatImportPageState {
             self.local_dolphin_install = LocalDolphinInstallStage::Blocked {
                 source_path,
                 message: LOCAL_INSTALL_TARGET_CHANGED.to_string(),
+            };
+            return;
+        }
+        // Only into the folder the Dolphin Play starts uses (an AppImage's
+        // `User/` folder), asked again right before writing.
+        let find = crate::cheats_mods::dolphin::dolphin_cheat_play_copy_finder();
+        if let Err(message) =
+            crate::cheats_mods::dolphin::writes_into_play_copy(&configuration_path, find.as_ref())
+        {
+            self.local_dolphin_install = LocalDolphinInstallStage::Blocked {
+                source_path,
+                message,
             };
             return;
         }
@@ -3724,12 +3765,15 @@ mod tests {
             request,
             core_file: Some(root.join("snes9x_libretro.so")),
             configuration: None,
+            settings_folder: None,
+            plays: Default::default(),
         };
         let mut page = UserCheatImportPageState::default();
         page.local_install.test_place = Some(Place {
             data_dir: root.join("data"),
             own_name: |_| Ok("Snes9x".into()),
             idle: |_| Ok(()),
+            plays: |_| Ok(()),
         });
         let context = egui::Context::default();
         page.start_local_install(&context, local_file, game, destination.clone());
@@ -4321,6 +4365,25 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].0.contains("0 files") && lines[0].0.contains("0 cheats"));
         assert!(lines.iter().all(|(_, attention)| !attention));
+    }
+
+    /// The import route: Play uses another copy by the time of the yes.
+    #[test]
+    fn a_local_file_is_not_added_to_a_retroarch_play_does_not_use() {
+        let _serial = INSTALLING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_writes_isolated();
+        let (ctx, mut page, destination, root) = confirm_page();
+        let place = page.local_install.test_place.as_mut().unwrap();
+        place.plays = |_| Err("Play starts another copy".into());
+        assert!(page.request_local_install_confirm());
+        page_frame(&ctx, &mut page, Some(destination), Some(true));
+        page.local_install.settle();
+        assert_eq!(
+            page.local_install.said(),
+            Some(&Err("Play starts another copy".into()))
+        );
+        assert_eq!(written(&root), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Two PCSX2 copies (a native and a Flatpak settings folder) and a

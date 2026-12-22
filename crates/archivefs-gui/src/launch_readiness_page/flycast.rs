@@ -226,7 +226,15 @@ pub(crate) fn direct_offer_for(
 /// `reasons` maps a Flycast profile id to the adapter's own reason it cannot
 /// be used (not set up, executable missing/ambiguous); it replaces the
 /// planner's generic "profile is not eligible" text.
+///
+/// Runs after `chosen_copy::explain`: a Flycast stopped by the player's
+/// chosen copy (gone, a Flatpak Play can't start, or not ready) keeps that
+/// sentence and its fix, and is still Dreamcast's automatic route: Play
+/// never switches to RetroArch by itself (owner 2026-12-22). The game's
+/// card offers "Play once using RetroArch" (nothing saved) instead.
 pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, String)]) {
+    use crate::emulator_setup::chosen_copy::stopped_by_chosen_copy;
+    use archivefs_core::launch::{LaunchBlocker, LaunchBlockerKind};
     for candidate in &mut plan.candidates {
         let LaunchTarget::Standalone {
             adapter_id: "flycast",
@@ -236,21 +244,29 @@ pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, Strin
         else {
             continue;
         };
-        if let Some((_, reason)) = reasons.iter().find(|(id, _)| id == profile_id) {
+        let Some((_, reason)) = reasons.iter().find(|(id, _)| id == profile_id) else {
+            continue;
+        };
+        if stopped_by_chosen_copy(candidate) {
+            // The chosen copy's sentence and fixes stay first; Flycast's own
+            // reason is kept beside them, so the held card can say it too.
+            if !candidate
+                .blockers
+                .iter()
+                .any(|blocker| blocker.detail == *reason)
+            {
+                candidate.blockers.push(LaunchBlocker::new(
+                    LaunchBlockerKind::ProfileIneligible,
+                    reason.clone(),
+                ));
+            }
+        } else {
             for blocker in &mut candidate.blockers {
-                if blocker.kind == archivefs_core::launch::LaunchBlockerKind::ProfileIneligible {
+                if blocker.kind == LaunchBlockerKind::ProfileIneligible {
                     blocker.detail = reason.clone();
                 }
             }
         }
-    }
-    if plan.platform_id.as_deref() != Some("Dreamcast")
-        || plan
-            .candidates
-            .iter()
-            .any(|c| c.preference == CandidatePreference::Remembered)
-    {
-        return;
     }
     let flycast = |c: &LaunchCandidate| {
         matches!(
@@ -261,6 +277,14 @@ pub(crate) fn prefer_standalone(plan: &mut LaunchPlan, reasons: &[(String, Strin
             }
         )
     };
+    if plan.platform_id.as_deref() != Some("Dreamcast")
+        || plan
+            .candidates
+            .iter()
+            .any(|c| c.preference == CandidatePreference::Remembered)
+    {
+        return;
+    }
     let Some(best) = plan
         .candidates
         .iter()

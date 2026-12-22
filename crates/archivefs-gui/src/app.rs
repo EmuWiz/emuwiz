@@ -48,6 +48,9 @@ pub(crate) struct ArchiveFsApp {
         std::path::PathBuf,
         archivefs_core::patch_manager::CheatRouteTarget,
     >,
+    /// What Play starts the game on the cheats page in, for that exact file.
+    pub(crate) cheat_play_pick:
+        Option<(std::path::PathBuf, crate::cheats_mods::play_pick::PlayPick)>,
     /// Cached standalone-emulator discovery for per-frame cheat-route checks.
     pub(crate) standalone_emulator_discovery: crate::cheats_mods::StandaloneEmulatorDiscovery,
     /// Independent read-only review state for user-supplied .cht/.pnach files.
@@ -508,6 +511,7 @@ impl ArchiveFsApp {
             tape_inspector_filter: tape_analysis_page::LibraryTapeFilterState::default(),
             cheat_workflow: None,
             cheat_emulator_selections: std::collections::BTreeMap::new(),
+            cheat_play_pick: None,
             standalone_emulator_discovery: Default::default(),
             user_cheat_import_page: user_cheat_import_page::UserCheatImportPageState::default(),
             dolphin_texture_mod: dolphin_texture_mod_page::DolphinTextureModPageState::default(),

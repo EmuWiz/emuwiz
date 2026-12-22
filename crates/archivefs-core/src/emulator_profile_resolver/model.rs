@@ -158,6 +158,8 @@ pub enum UnusableReason {
     /// itself (for example an AppImage); it is usable only when the user
     /// selects it explicitly.
     ExecutableIdentityUnconfirmed,
+    /// Another copy of this emulator is chosen in Emulator Setup.
+    NotTheChosenCopy,
 }
 
 /// The kinds of fact the resolver weighs. Behaviour depends on these, never

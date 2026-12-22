@@ -552,9 +552,12 @@ impl ArchiveFsApp {
         // configured default, then a platform fallback that can actually
         // consume the cheat - never by platform alone.
         let selected_emulator = self.cheat_emulator_selections.get(&archive_path).cloned();
-        let route_decision = archivefs_core::patch_manager::route_cheat_install(
-            &self.cheat_route_request(platform.as_deref(), selected_emulator.clone()),
-        );
+        let route_decision =
+            archivefs_core::patch_manager::route_cheat_install(&self.cheat_route_request(
+                &archive_path,
+                platform.as_deref(),
+                selected_emulator.clone(),
+            ));
         let adapter = cheat_adapter_for_decision(&route_decision);
         let persisted_identity = self
             .database_state
@@ -2674,6 +2677,31 @@ impl ArchiveFsApp {
                 };
                 (folder, pcsx2_cheat_play_copy_finder())
             });
+        // Dolphin cheats (Gecko, GameHacking.org, BSFree) go only into the
+        // folder the Dolphin Play starts uses (an AppImage's `User/`).
+        let dolphin_check = self
+            .cheat_workflow
+            .as_ref()
+            .filter(|workflow| workflow.adapter == CheatEmulatorAdapter::Dolphin)
+            .map(|workflow| {
+                let folder = match &self.emulator_readiness.dolphin_profiles {
+                    DolphinProfilesState::Ready(discovery) => workflow
+                        .selected_dolphin_profile_id
+                        .as_deref()
+                        .and_then(|id| {
+                            discovery
+                                .profiles
+                                .iter()
+                                .find(|profile| profile.profile_id == id)
+                        })
+                        .map(|profile| profile.configuration_path.clone()),
+                    _ => None,
+                };
+                (
+                    folder,
+                    crate::cheats_mods::dolphin::dolphin_cheat_play_copy_finder(),
+                )
+            });
         let Some(workflow) = self.cheat_workflow.as_mut() else {
             return;
         };
@@ -2788,6 +2816,23 @@ impl ArchiveFsApp {
                         &find(),
                     ),
                     None => Err(crate::emulator_setup::play_copy::changed_sentence("PCSX2")),
+                };
+                if let Err(refusal) = checked {
+                    let _ = sender.send(Err(refusal));
+                    context.request_repaint();
+                    return;
+                }
+            }
+            if let Some((folder, find)) = dolphin_check
+                && find.is_some()
+            {
+                let checked = match folder {
+                    Some(folder) => {
+                        crate::cheats_mods::dolphin::writes_into_play_copy(&folder, find.as_ref())
+                    }
+                    None => Err(crate::emulator_setup::play_copy::changed_sentence(
+                        "Dolphin",
+                    )),
                 };
                 if let Err(refusal) = checked {
                     let _ = sender.send(Err(refusal));
@@ -6032,6 +6077,7 @@ impl ArchiveFsApp {
                 .map(|workflow| {
                     cheat_adapter_for_decision(&archivefs_core::patch_manager::route_cheat_install(
                         &self.cheat_route_request(
+                            &workflow.archive_path,
                             live_platform.as_deref(),
                             self.cheat_emulator_selections
                                 .get(&workflow.archive_path)
@@ -6063,7 +6109,7 @@ impl ArchiveFsApp {
         // A changed emulator or RetroArch core (for example after a rescan)
         // rebuilds the workflow so no preview built for the old target
         // survives and a fresh one can be generated.
-        self.refresh_cheat_workflow_after_target_change(context);
+        self.refresh_cheat_workflow_after_target_change(context, None);
     }
 
     /// Applies the profile chooser's highlighted candidate: selects it,

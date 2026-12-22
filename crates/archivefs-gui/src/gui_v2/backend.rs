@@ -362,6 +362,9 @@ pub(super) enum Command {
     CreateSaveSnapshot {
         root: std::path::PathBuf,
         target: super::save_snapshots::SnapshotTarget,
+        /// On a drive EmuWiz cannot watch: runs off the shared queue, so a
+        /// stalled read never holds up other work.
+        off_queue: bool,
     },
     CardRestore(Box<super::card_restore::Job>),
     SaveTracking(super::save_tracking::Job),
@@ -726,6 +729,14 @@ impl Backend {
                     Command::ZipLooseScan { .. }
                         | Command::LooseChecksums { .. }
                         | Command::SaveLocalCopy { .. }
+                        | Command::CreateSaveSnapshot {
+                            off_queue: true,
+                            ..
+                        }
+                ) || matches!(
+                    &command,
+                    Command::CardRestore(job)
+                        if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
                 ) {
                     let (sent, repaint) = (answers.clone(), context.clone());
                     let started = std::thread::Builder::new().spawn_worker_thread(move || {
@@ -1496,7 +1507,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::CardRestore(job) => Ok(Payload::CardRestore(Box::new(super::card_restore::run(
             *job,
         )))),
-        Command::CreateSaveSnapshot { root, target } => Ok(Payload::SaveSnapshotCreated {
+        Command::CreateSaveSnapshot { root, target, .. } => Ok(Payload::SaveSnapshotCreated {
             result: super::save_snapshots::create(
                 &root,
                 &target,

@@ -747,3 +747,60 @@ fn an_ordinary_snapshot_stays_listed_by_its_game_after_the_save_is_rewritten() {
     fs::write(&kept, b"tampered").unwrap();
     assert!(backups_for_catalogued_game(&w.root, &game(Some("ABC"), "game.gb")).is_empty());
 }
+
+/// A scan that cannot tell.
+struct CannotTell;
+impl QuiescenceProvider for CannotTell {
+    fn observe(
+        &self,
+        _: &crate::save_snapshots::tree_restore::safety::DirectorySaveBinding,
+    ) -> crate::save_snapshots::tree_restore::safety::EmulatorQuiescence {
+        crate::save_snapshots::tree_restore::safety::EmulatorQuiescence::Unknown
+    }
+    fn observe_missing_target(
+        &self,
+        _: &crate::save_snapshots::tree_restore::safety::DirectorySaveBinding,
+    ) -> crate::save_snapshots::tree_restore::safety::EmulatorQuiescence {
+        crate::save_snapshots::tree_restore::safety::EmulatorQuiescence::Unknown
+    }
+}
+
+/// While it lives: no kernel leases, and saves count as on a drive EmuWiz
+/// cannot watch.
+struct Unwatchable;
+impl Unwatchable {
+    fn new() -> Self {
+        crate::memory_card_inventory::restore_guard::LEASES_DISABLED.with(|off| off.set(true));
+        crate::save_storage_guard::PRETEND_UNWATCHABLE.with(|on| on.set(true));
+        Self
+    }
+}
+impl Drop for Unwatchable {
+    fn drop(&mut self) {
+        crate::memory_card_inventory::restore_guard::LEASES_DISABLED.with(|off| off.set(false));
+        crate::save_storage_guard::PRETEND_UNWATCHABLE.with(|on| on.set(false));
+    }
+}
+
+#[test]
+fn on_a_drive_emuwiz_cannot_watch_play_with_cheats_and_tracking_keep_no_checked_copy() {
+    // Owner 2026-12-22: never replace a known-good backup with an uncertain
+    // one. Only the person's Create snapshot keeps a checked copy.
+    let _drive = Unwatchable::new();
+    let w = world();
+    let at = sram(&w);
+    assert!(protect_now(&w, &at, &CannotTell).is_err());
+    assert!(
+        protect_before_tracking(
+            StateEmulator::RetroArch,
+            &at,
+            GAME,
+            &w.root,
+            &Guard::default(),
+            &CannotTell,
+        )
+        .is_err()
+    );
+    assert_eq!(snapshots(&w), 0);
+    assert!(!crate::save_snapshots::checked_copy_root_beside(&w.root).exists());
+}

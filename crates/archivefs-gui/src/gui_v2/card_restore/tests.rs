@@ -5,6 +5,7 @@
 use super::*;
 use crate::pcsx2_page::ps2_inventory_fixture;
 use archivefs_core::save_snapshots::create_snapshot;
+use archivefs_core::save_snapshots::history::list_snapshots;
 use archivefs_core::{
     memory_card_inventory::restore_guard::{
         Ps2RecoveryOutcome, Ps2RestorePhase, load_ps2_restore_journal,

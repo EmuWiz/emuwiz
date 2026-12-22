@@ -546,6 +546,7 @@ fn base_roots(fixture: &Fixture) -> DolphinLocalDiscoveryRoots {
         appimage_directory: None,
         dolphin_emu_userpath_override: None,
         path_override: Some(Vec::new()),
+        follow_choice: false,
     }
 }
 

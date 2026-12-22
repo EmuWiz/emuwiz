@@ -206,7 +206,11 @@ impl EmulatorPathOverrides {
         }
     }
 
-    fn set_executable_in_memory(&mut self, emulator: OverridableEmulator, value: Option<PathBuf>) {
+    pub(crate) fn set_executable_in_memory(
+        &mut self,
+        emulator: OverridableEmulator,
+        value: Option<PathBuf>,
+    ) {
         match emulator {
             OverridableEmulator::Mame => self.mame_executable = value,
             OverridableEmulator::ShadPs4 => self.shadps4_executable = value,

@@ -389,6 +389,10 @@ mod chosen_installation_tests {
         crate::emulator_install_choice::set_in_memory_for_test("VICE", None);
         assert_eq!(chosen.len(), 1);
         assert!(mentions(&chosen, &programs[1]));
-        assert_eq!(fallback, before);
+        // A chosen installation that has gone never lets another copy start.
+        assert!(
+            programs.iter().all(|program| !mentions(&fallback, program)),
+            "{fallback:?}"
+        );
     }
 }

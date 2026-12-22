@@ -663,6 +663,13 @@ fn amiberry_program(
     roots: &AmigaProfileDiscoveryRoots,
 ) -> Result<AmiberryProgram, AmiberryAdfRefusal> {
     if profile.installation_type == AmigaInstallationType::FlatpakUser {
+        // Another Amiberry chosen in Emulator Setup is never replaced by the
+        // Flatpak.
+        if !crate::emulator_install_choice::allows_flatpak("Amiberry", AMIBERRY_FLATPAK_APP_ID) {
+            return Err(AmiberryAdfRefusal::Profile(
+                "You chose another copy of Amiberry, so EmuWiz will not start its Flatpak.".into(),
+            ));
+        }
         return flatpak_program(roots);
     }
     Ok(AmiberryProgram {
@@ -683,6 +690,7 @@ pub fn amiberry_adf_program_present(
 ) -> bool {
     if profile.installation_type == AmigaInstallationType::FlatpakUser {
         flatpak_installed(roots)
+            && crate::emulator_install_choice::allows_flatpak("Amiberry", AMIBERRY_FLATPAK_APP_ID)
     } else {
         !profile.executable_candidates.is_empty()
     }

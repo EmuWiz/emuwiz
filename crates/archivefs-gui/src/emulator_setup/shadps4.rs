@@ -5,6 +5,7 @@ use crate::{
     ui::components as widgets,
 };
 use archivefs_core::{
+    emulator_install_choice::ChosenCopyProblem,
     emulator_inventory::InventoryEmulator,
     emulator_profile_resolver::{self as resolver, shadps4::ShadPs4Adapter, *},
     launch::{
@@ -40,6 +41,9 @@ pub(crate) struct Binding {
     pub mode: EmulatorSelectionMode,
     pub selection_file: Option<PathBuf>,
     pub override_file: Option<PathBuf>,
+    /// Play follows the copy chosen in Emulator Setup (always, outside
+    /// tests that must not read the saved choices).
+    pub follow_choice: bool,
 }
 impl Binding {
     fn adapter(&self) -> ShadPs4Adapter {
@@ -48,6 +52,7 @@ impl Binding {
             configured: self.configured.clone(),
             path: self.path.clone(),
             trusted_appimage: self.mode.identity().cloned(),
+            follow_choice: self.follow_choice,
         }
     }
 }
@@ -140,6 +145,25 @@ fn resolution_summary(resolution: &ResolutionOutcome) -> String {
     }
 }
 
+/// Play's refusal when the copy chosen in Emulator Setup has gone, its
+/// drive is not connected, or the choices cannot be read: the shared
+/// sentence, which offers Choose another and Look again. A chosen copy that
+/// is there keeps shadPS4's own, more exact refusal.
+fn chosen_copy_refusal(
+    problem: Option<ChosenCopyProblem>,
+    chosen: Option<String>,
+) -> Option<ShadPs4Refusal> {
+    let problem = problem.filter(|problem| *problem != ChosenCopyProblem::NotReady)?;
+    Some(ShadPs4Refusal {
+        kind: Kind::ExecutableMissing,
+        detail: crate::emulator_setup::chosen_copy::sentence(
+            "shadPS4",
+            &problem,
+            chosen.as_deref(),
+        ),
+    })
+}
+
 pub(crate) struct Inspection {
     pub resolution: ResolutionOutcome,
     pub binding: Binding,
@@ -153,6 +177,14 @@ pub(crate) fn gather(selection: &Selection, binding: Binding) -> Inspection {
         // Refuse package/mounted inputs independently of installation readiness.
         let game = inspect_shadps4_game(&selection.path)?;
         let Some(resolved) = resolution.resolved() else {
+            if binding.follow_choice
+                && let Some(refusal) = chosen_copy_refusal(
+                    archivefs_core::emulator_install_choice::chosen_copy_problem("shadPS4"),
+                    crate::emulator_setup::chosen_copy::chosen_copy_named("shadPS4"),
+                )
+            {
+                return Err(refusal);
+            }
             let candidates = adapter.discover();
             if matches!(
                 resolution,
@@ -340,6 +372,7 @@ fn environment_binding() -> Result<Binding, String> {
         mode,
         selection_file: Some(selection_file),
         override_file: Some(override_file),
+        follow_choice: true,
     })
 }
 impl Snapshot {
@@ -384,7 +417,13 @@ impl Snapshot {
             .as_ref()
             .and_then(|inspection| inspection.request.as_ref().err());
         let detail = refusal
-            .map(|error| format!("{:?}: {}", error.kind, error.detail))
+            .map(|error| {
+                if crate::emulator_setup::chosen_copy::is_refusal(&error.detail) {
+                    error.detail.clone()
+                } else {
+                    format!("{:?}: {}", error.kind, error.detail)
+                }
+            })
             .or_else(|| self.error.clone())
             .unwrap_or_else(|| {
                 "Checking shadPS4 installation/profile and PS4 input in the background…".into()

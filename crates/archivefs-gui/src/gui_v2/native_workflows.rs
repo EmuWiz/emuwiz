@@ -21,6 +21,8 @@ mod fresh_session_cheats_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "native_workflows/mesen_stop_tests.rs"]
 mod mesen_stop_tests;
+#[cfg(test)]
+mod play_once_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
 
@@ -166,9 +168,17 @@ pub(super) struct NativeWorkflows {
     disc_choice: Option<disc_save_choice::DiscChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
+    /// The game whose "Use … instead" saved nothing, because the copies
+    /// changed after the button was drawn.
+    copies_changed: Option<i64>,
     /// Stage B: the next Play is plain, without the cheats ("Play without
     /// cheats"). Consumed by that Play.
     plain_next: bool,
+    /// The game whose "Play once using …" set the in-memory one-time
+    /// emulator choice. It is dropped as soon as that Play has started, was
+    /// refused or stopped waiting, so the next Play asks again; nothing of
+    /// it is ever saved.
+    play_once_for: Option<i64>,
     /// A Play that waited on its card was refused: its game, and the pass.
     card_play_refused: Option<(i64, u64)>,
     /// Scan history read straight from the library database on a background
@@ -832,7 +842,9 @@ impl NativeWorkflows {
             disc_check: None,
             disc_choice: None,
             play_check_failed: None,
+            copies_changed: None,
             plain_next: false,
+            play_once_for: None,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
@@ -1242,6 +1254,14 @@ impl NativeWorkflows {
                     ui.spinner();
                     ui.label(CHECKING_BIOS);
                 });
+            }
+            if self.copies_changed == Some(game_id) {
+                crate::ui::components::banner(
+                    ui,
+                    crate::emulator_setup::chosen_copy::COPIES_CHANGED,
+                    "Nothing was saved. The card now shows the copies EmuWiz finds.",
+                    crate::ui::components::StatusTone::Warning,
+                );
             }
             if self.play_check_failed == Some(game_id) {
                 crate::ui::components::banner(
@@ -1950,6 +1970,27 @@ impl NativeWorkflows {
         if action == ReadinessAction::RecheckReadiness {
             self.recheck_readiness_in_place(context);
         }
+        if let ReadinessAction::UseOtherCopy(emulator_id) = action {
+            // Saved only now, when the player pressed it, through Emulator
+            // Setup's own choice, and only the very copy the button named;
+            // then the game is checked again.
+            let shown = shown_other_copy(&self.shown_launch_input().input, emulator_id);
+            let confirmed = crate::emulator_setup::chosen_copy::confirm_other_copy(
+                shown.as_deref(),
+                crate::emulator_setup::chosen_copy::other_copy(emulator_id),
+            );
+            self.copies_changed = None;
+            match confirmed {
+                Some(path) => choose_binding(
+                    &mut self.app,
+                    context.clone(),
+                    emulator_id,
+                    &archivefs_core::emulator_lifecycle::ExactBinding::NativeExecutable { path },
+                ),
+                None => self.copies_changed = Some(game_id),
+            }
+            self.recheck_readiness_in_place(context);
+        }
         if action == ReadinessAction::LookUpOnline {
             self.lookup_online_requested = true;
         }
@@ -1961,12 +2002,21 @@ impl NativeWorkflows {
             self.app.emulator_readiness.emulator_setup_focus =
                 Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
         }
+        // "Play once using …" on a held game: the other route for this one
+        // launch, as the Launch page's "Use once" does (kept in memory,
+        // never saved), then the ordinary Play with all its checks.
+        // An ordinary Play never inherits an earlier "Play once": that
+        // one-time choice is dropped before it runs.
+        if action == ReadinessAction::Play {
+            self.end_play_once();
+        }
+        let play_once = action == ReadinessAction::PlayOnceInstead && self.start_play_once(game_id);
         if action == ReadinessAction::Play && !self.play_offered(game_id) {
             // Nothing is queued: the Launch page shows the checks, and Play
             // is pressed again once they pass.
             self.pending_play = None;
             self.play_asked = None;
-        } else if action == ReadinessAction::Play {
+        } else if action == ReadinessAction::Play || play_once {
             // Play launches. The Launch page is only the fallback for a plan
             // that needs an emulator choice, is blocked, or changed since.
             self.pending_play = Some((game_id, context.cumulative_pass_nr()));
@@ -1974,7 +2024,11 @@ impl NativeWorkflows {
             self.play_asked = Some((game_id, std::time::Instant::now()));
             self.play_check_failed = None;
             self.source_refused = false;
-            match self.try_play(game_id) {
+            let outcome = self.try_play(game_id);
+            if outcome != PlayOutcome::Waiting {
+                self.end_play_once();
+            }
+            match outcome {
                 PlayOutcome::Started => {
                     self.pending_play = None;
                     return None;
@@ -1999,6 +2053,9 @@ impl NativeWorkflows {
                 }
                 PlayOutcome::Waiting | PlayOutcome::Blocked => {}
             }
+            if self.pending_play.is_none() {
+                self.end_play_once();
+            }
         }
         if action == ReadinessAction::SetUpArcadeVerification {
             self.app.sources_ui.arcade_setup_requested = true;
@@ -2007,6 +2064,42 @@ impl NativeWorkflows {
             crate::mame_folders::request_focus(context);
         }
         route_for_action(action, game_id)
+    }
+
+    /// Sets the in-memory one-time choice of the route "Play once using …"
+    /// names, worked out from the plan on screen (`play_once_choice`).
+    /// Writes nothing: no default, no installation choice, no remembered
+    /// profile. `false` (nothing set) when no other route can start it.
+    fn start_play_once(&mut self, game_id: i64) -> bool {
+        if self.selected_game != Some(game_id) {
+            return false;
+        }
+        let shown = self.shown_launch_input();
+        let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = &*shown.input else {
+            return false;
+        };
+        // Only a route that really builds a launch request once chosen
+        // (the Launch page's "Use once" gate): the first one that does.
+        let launchable = |route: &archivefs_core::launch::LaunchCandidate| {
+            launch_readiness_page::launchable_once(&shown.input, route)
+        };
+        let Some(once) = launch_readiness_summary::play_once_choice(plan, &launchable) else {
+            return false;
+        };
+        self.app
+            .emulator_readiness
+            .launch_choices
+            .handle(launch_readiness_page::launch_choice::LaunchChoiceAction::UseOnce(once));
+        self.play_once_for = Some(game_id);
+        true
+    }
+
+    /// Drops the one-time choice "Play once using …" set, once its Play has
+    /// started, was refused or stopped waiting: the next Play asks again.
+    fn end_play_once(&mut self) {
+        if self.play_once_for.take().is_some() {
+            self.app.emulator_readiness.launch_choices.once = None;
+        }
     }
 
     /// Mounts or unpacks the disc in the selected game's ZIP and starts it.
@@ -2177,9 +2270,13 @@ impl NativeWorkflows {
         let pass = context.cumulative_pass_nr();
         if !pending_play_is_live(self.pending_play, game_id, pass) {
             self.pending_play = None;
+            self.end_play_once();
             return None;
         }
         let outcome = self.try_play(game_id);
+        if outcome != PlayOutcome::Waiting {
+            self.end_play_once();
+        }
         match outcome {
             PlayOutcome::Started | PlayOutcome::Blocked => self.pending_play = None,
             PlayOutcome::Waiting => {
@@ -3822,11 +3919,22 @@ impl NativeWorkflows {
                 None,
             );
         }
+        // The game on this page is the game the readiness checks belong to
+        // (also when it was reached from the Cheats centre, not Game
+        // details), and Play's pick is read from the one launch input the
+        // window already remembers: no plan is built here every frame.
+        let shown = self.readiness_for_cheats(ui.ctx(), game);
+        self.app
+            .take_play_pick(&game.archive.absolute_path, Some(&*shown));
+        if let Some(why) = self.readiness_error() {
+            self.app
+                .note_play_check_failed(&game.archive.absolute_path, &why);
+        }
         self.app
             .open_catalogued_cheats_workspace(ui.ctx(), &game.archive);
         // Same stale-target refresh as Classic's reconcile step.
         self.app
-            .refresh_cheat_workflow_after_target_change(ui.ctx());
+            .refresh_cheat_workflow_after_target_change(ui.ctx(), Some(&*shown));
         if let Some(retained) = self
             .app
             .cheat_workflow
@@ -4048,6 +4156,12 @@ impl NativeWorkflows {
             local_dolphin.as_ref(),
             local_xenia.as_ref(),
         );
+        // A Dolphin install refused for another copy offers Emulator Setup.
+        let action = if self.app.user_cheat_import_page.take_open_emulator_setup() {
+            Some(crate::CheatWorkflowAction::OpenEmulatorSetup)
+        } else {
+            action
+        };
         let destination = action.and_then(|action| self.handle_cheat_action(&context, action));
         self.observe_cheat_activity(activity);
         destination
@@ -5410,6 +5524,30 @@ impl NativeWorkflows {
         observe_cheat_activity_state(activity, &mut self.cheat_job, state, error);
     }
 
+    /// Makes `game` the game the readiness checks belong to and starts them,
+    /// as Game details does, and returns the launch input to read Play's pick
+    /// from (remembered across frames, never built for each one). Without the
+    /// source answering, or before the evidence is in, that input says
+    /// nothing yet, and nothing is written for it.
+    fn readiness_for_cheats(
+        &mut self,
+        context: &egui::Context,
+        game: &crate::gui_v2::library::Game,
+    ) -> std::rc::Rc<launch_readiness_page::LaunchReadinessInput> {
+        let path = game.archive.absolute_path.as_path();
+        // The planner gets this game's own library row and identity, as every
+        // other page that reads the readiness does: never the previous game's.
+        self.note_catalogue_row(&game.archive);
+        self.note_verified_system(game, game.dat_exact.is_some());
+        self.catalogue_identity_report = game.archive.identity_report.clone();
+        self.selected_game = Some(game.archive.id);
+        self.select(path);
+        if self.source_check.borrow_mut().open(path, Some(context)) {
+            self.start_launch_readiness_with(context, false);
+        }
+        self.shown_launch_input().input
+    }
+
     fn select(&mut self, path: &Path) {
         self.app
             .launch_standalone
@@ -5665,6 +5803,13 @@ impl NativeWorkflows {
             self.context.request_repaint_after(recheck_in);
         }
         shown
+    }
+
+    /// "The copies changed; look again." for `game_id`, when its "Use …
+    /// instead" saved nothing because the copies changed.
+    pub(super) fn copies_changed_note(&self, game_id: i64) -> Option<&'static str> {
+        (self.copies_changed == Some(game_id))
+            .then_some(crate::emulator_setup::chosen_copy::COPIES_CHANGED)
     }
 
     /// How many launch inputs have been built, for drawing or for an action.
@@ -6115,6 +6260,16 @@ mod tests {
         })
     }
 
+    /// The cheat game's app with RetroArch's look already answered (nothing
+    /// found): the Cheats page starts the game's readiness, which would
+    /// otherwise start a scan of this machine's own RetroArch in a test.
+    fn cheat_app_without_scan(path: &str, platform: &str) -> crate::ArchiveFsApp {
+        let mut app = crate::tests::app_with_cheat_game(path, platform);
+        app.emulator_readiness.retroarch_profiles =
+            RetroArchProfilesState::Error("not looked at in this test".into());
+        app
+    }
+
     /// Renders one Blue Mods & Patches frame for `game` through the real page.
     fn blue_frame(
         ctx: &egui::Context,
@@ -6161,7 +6316,7 @@ mod tests {
         for (changed, expected) in changes {
             let ctx = egui::Context::default();
             let mut workflows = NativeWorkflows::new(ctx.clone());
-            workflows.app = crate::tests::app_with_cheat_game(path, "PSX");
+            workflows.app = cheat_app_without_scan(path, "PSX");
             workflows
                 .app
                 .cheat_emulator_selections
@@ -6274,7 +6429,7 @@ mod tests {
         let path = "/roms/ff7.chd";
         let ctx = egui::Context::default();
         let mut workflows = NativeWorkflows::new(ctx.clone());
-        workflows.app = crate::tests::app_with_cheat_game(path, "PSX");
+        workflows.app = cheat_app_without_scan(path, "PSX");
         workflows.app.cheat_emulator_selections.insert(
             PathBuf::from(path),
             archivefs_core::patch_manager::CheatRouteTarget::retroarch(Some("pcsx_rearmed")),
@@ -6323,7 +6478,7 @@ mod tests {
         let path = "/roms/psp.iso";
         let ctx = egui::Context::default();
         let mut workflows = NativeWorkflows::new(ctx.clone());
-        workflows.app = crate::tests::app_with_cheat_game(path, "PSP");
+        workflows.app = cheat_app_without_scan(path, "PSP");
         let fake = FakeDiscovery::default();
         fake.install(&mut workflows.app, std::time::Duration::from_secs(3600));
         let game = blue_cheat_game(path, "PSP");
@@ -6431,7 +6586,7 @@ mod tests {
         let path = "/roms/sf2.zip";
         let ctx = egui::Context::default();
         let mut workflows = NativeWorkflows::new(ctx.clone());
-        workflows.app = crate::tests::app_with_cheat_game(path, "Arcade");
+        workflows.app = cheat_app_without_scan(path, "Arcade");
         workflows
             .app
             .cheat_emulator_selections
@@ -6670,8 +6825,10 @@ mod tests {
 #[cfg(test)]
 mod lifecycle_setup_journey_tests {
     use super::{
-        lifecycle_choice_is_launchable, lifecycle_setup_installations, lifecycle_setup_view,
-        lifecycle_use_button,
+        LIFECYCLE_AFTER_FORGET, LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction,
+        lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_forget_action,
+        lifecycle_forget_clears_program, lifecycle_forget_offered, lifecycle_program_after_choice,
+        lifecycle_setup_installations, lifecycle_setup_view, lifecycle_use_button,
     };
     use crate::emulator_install_choice::Choice;
     use archivefs_core::emulator_inventory::{InstallationType, VersionConfidence, VersionSource};
@@ -6791,8 +6948,20 @@ mod lifecycle_setup_journey_tests {
         projections: &[EmulatorLifecycleProjection],
         choices: &BTreeMap<String, Choice>,
     ) -> String {
+        render_with(
+            projections,
+            choices,
+            crate::tests::app_for_operation_tests(),
+        )
+    }
+
+    /// [`render`] with the given app (its in-memory program settings).
+    fn render_with(
+        projections: &[EmulatorLifecycleProjection],
+        choices: &BTreeMap<String, Choice>,
+        mut app: crate::ArchiveFsApp,
+    ) -> String {
         let context = egui::Context::default();
-        let mut app = crate::tests::app_for_operation_tests();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -6806,6 +6975,65 @@ mod lifecycle_setup_journey_tests {
             });
         });
         crate::transaction_outcome::test_support::rendered_text(&output)
+    }
+
+    /// Before anything is chosen, Emulator Setup says beside each Flatpak
+    /// EmuWiz can't start yet what Play can do with it, from the same core
+    /// table Play's refusal reads; its button stays enabled. A Flatpak Play
+    /// starts, and every native copy, get no note.
+    #[test]
+    fn a_flatpak_emuwiz_cannot_start_yet_is_named_before_it_is_chosen() {
+        const NOT_YET: &str = "EmuWiz can't start this version yet";
+        const FLOPPY: &str =
+            "EmuWiz can start this version for floppy games, not yet for WHDLoad games";
+        for (emulator_id, app_id, start) in
+            archivefs_core::emulator_install_choice::FLATPAK_NOT_STARTABLE
+        {
+            let expected = match start {
+                archivefs_core::emulator_install_choice::FlatpakStart::NotYet => NOT_YET,
+                archivefs_core::emulator_install_choice::FlatpakStart::FloppyGamesOnly => FLOPPY,
+            };
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let unchosen = BTreeMap::new();
+            let view = lifecycle_setup_view(&projections, &unchosen);
+            let notes: Vec<_> = view[0]
+                .installations
+                .iter()
+                .map(|installation| {
+                    lifecycle_flatpak_note(emulator_id, &installation.exact_binding)
+                })
+                .collect();
+            assert_eq!(notes, vec![None, Some(expected)], "{emulator_id}");
+            // Both stay choosable: the player may still choose the Flatpak.
+            assert_eq!(
+                decisions(&view),
+                vec![(false, Some(true)), (false, Some(true))],
+                "{emulator_id}"
+            );
+            let text = render(&projections, &unchosen);
+            assert_eq!(text.matches(expected).count(), 1, "{emulator_id}\n{text}");
+            assert_eq!(text.matches(USE_BUTTON).count(), 2, "{emulator_id}\n{text}");
+        }
+        assert_eq!(
+            ["Flycast", "mGBA", "RMG"]
+                .iter()
+                .filter(|id| {
+                    archivefs_core::emulator_install_choice::FLATPAK_NOT_STARTABLE
+                        .iter()
+                        .any(|(listed, _, start)| {
+                            listed == *id
+                                && *start
+                                    == archivefs_core::emulator_install_choice::FlatpakStart::NotYet
+                        })
+                })
+                .count(),
+            3
+        );
+        for (emulator_id, app_id) in ASSESSED {
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let text = render(&projections, &BTreeMap::new());
+            assert!(!text.contains(NOT_YET), "{emulator_id}\n{text}");
+        }
     }
 
     #[test]
@@ -6886,6 +7114,258 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
+    /// "Forget this choice" is offered only when a choice is saved (a copy
+    /// that is there, or one that has gone); pressing it asks for Forget.
+    /// Nothing is pressed here, so no choice is written.
+    #[test]
+    fn forget_is_offered_only_when_a_choice_is_saved() {
+        for (emulator_id, app_id) in ASSESSED {
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let unchosen = BTreeMap::new();
+            let native = choices(
+                emulator_id,
+                Choice::Path {
+                    path: native_path(emulator_id),
+                },
+            );
+            let gone = choices(
+                emulator_id,
+                Choice::Path {
+                    path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
+                },
+            );
+            assert!(!lifecycle_forget_offered(&unchosen, emulator_id));
+            assert!(lifecycle_forget_offered(&native, emulator_id));
+            assert!(lifecycle_forget_offered(&gone, emulator_id));
+            assert_eq!(
+                lifecycle_forget_action(&native, emulator_id, true),
+                Some(LifecycleChoiceAction::Forget)
+            );
+            assert_eq!(lifecycle_forget_action(&native, emulator_id, false), None);
+            assert_eq!(lifecycle_forget_action(&unchosen, emulator_id, true), None);
+
+            let text = render(&projections, &unchosen);
+            assert!(
+                !text.contains(LIFECYCLE_FORGET_BUTTON),
+                "{emulator_id}\n{text}"
+            );
+            let text = render(&projections, &native);
+            assert_eq!(
+                text.matches(LIFECYCLE_FORGET_BUTTON).count(),
+                1,
+                "{emulator_id}\n{text}"
+            );
+            let text = render(&projections, &gone);
+            assert!(text.contains(GONE_NOTICE), "{emulator_id}\n{text}");
+            assert_eq!(
+                text.matches(LIFECYCLE_FORGET_BUTTON).count(),
+                1,
+                "{emulator_id}\n{text}"
+            );
+        }
+    }
+
+    /// Switching between two copies and resetting: native chosen leaves the
+    /// Flatpak choosable and the other way round; with the choice forgotten
+    /// (the in-memory choices without that key) nothing is selected and both
+    /// copies are choosable.
+    #[test]
+    fn switching_copies_and_forgetting_the_choice_leaves_both_choosable() {
+        for (emulator_id, app_id) in ASSESSED {
+            let projections = [native_and_flatpak(emulator_id, app_id)];
+            let native = choices(
+                emulator_id,
+                Choice::Path {
+                    path: native_path(emulator_id),
+                },
+            );
+            let flatpak = choices(
+                emulator_id,
+                Choice::Flatpak {
+                    app_id: app_id.into(),
+                },
+            );
+            assert_eq!(
+                decisions(&lifecycle_setup_view(&projections, &native)),
+                vec![(true, None), (false, Some(true))],
+                "{emulator_id}"
+            );
+            assert_eq!(
+                decisions(&lifecycle_setup_view(&projections, &flatpak)),
+                vec![(false, Some(true)), (true, None)],
+                "{emulator_id}"
+            );
+            let mut forgotten = native.clone();
+            forgotten.remove(&emulator_id.to_ascii_lowercase());
+            let view = lifecycle_setup_view(&projections, &forgotten);
+            assert!(view[0].selected.is_none(), "{emulator_id}");
+            assert!(!view[0].stale_selected, "{emulator_id}");
+            assert_eq!(
+                decisions(&view),
+                vec![(false, Some(true)), (false, Some(true))],
+                "{emulator_id}"
+            );
+            let text = render(&projections, &forgotten);
+            assert!(
+                !text.contains(LIFECYCLE_FORGET_BUTTON),
+                "{emulator_id}\n{text}"
+            );
+            assert_eq!(text.matches(USE_BUTTON).count(), 2, "{emulator_id}\n{text}");
+        }
+    }
+
+    /// Before Forget, the card says only what is certain: EmuWiz goes back to
+    /// picking automatically. It never counts copies (which copy Play then
+    /// starts is the finders' answer: mGBA or Azahar off `PATH`, opt-in
+    /// Mesen, two copies of one kind), so whatever is installed, chosen or
+    /// gone, the line is the same.
+    #[test]
+    fn forget_says_emuwiz_goes_back_to_picking_automatically() {
+        let (emulator_id, app_id) = ASSESSED[0];
+        let native = choices(
+            emulator_id,
+            Choice::Path {
+                path: native_path(emulator_id),
+            },
+        );
+        let gone = choices(
+            emulator_id,
+            Choice::Path {
+                path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
+            },
+        );
+        let both = native_and_flatpak(emulator_id, app_id);
+        let mut one = native_and_flatpak(emulator_id, app_id);
+        one.installations.truncate(1);
+        let mut none = native_and_flatpak(emulator_id, app_id);
+        none.installations.clear();
+        for (projection, chosen) in [(&both, &native), (&one, &gone), (&none, &gone)] {
+            let text = render(std::slice::from_ref(projection), chosen);
+            assert!(text.contains(LIFECYCLE_AFTER_FORGET), "{text}");
+            assert!(!text.contains("If you forget this choice"), "{text}");
+            assert!(!text.contains("Play will then use"), "{text}");
+            assert!(!text.contains("Play will ask you"), "{text}");
+        }
+    }
+
+    /// Before Forget the card says it also clears the program set in EmuWiz,
+    /// only while such a setting exists; choosing a program copy again sets
+    /// it again (the decision "Use this installation" and Browse act on,
+    /// applied to in-memory settings; nothing is pressed or written).
+    #[test]
+    fn forget_names_the_program_setting_and_choosing_again_restores_it() {
+        use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
+        let (emulator_id, app_id) = ASSESSED[0];
+        let projections = [native_and_flatpak(emulator_id, app_id)];
+        let native = choices(
+            emulator_id,
+            Choice::Path {
+                path: native_path(emulator_id),
+            },
+        );
+        let line = format!("This also clears the program set for {emulator_id} in EmuWiz.");
+        let mut overrides = EmulatorPathOverrides::default();
+        assert_eq!(
+            lifecycle_forget_clears_program(emulator_id, &overrides),
+            None
+        );
+
+        // Choosing the program copy sets the program setting.
+        let (emulator, path) = lifecycle_program_after_choice(
+            emulator_id,
+            &ExactBinding::NativeExecutable {
+                path: native_path(emulator_id),
+            },
+        )
+        .expect("PCSX2 keeps a program setting");
+        assert_eq!(emulator, OverridableEmulator::Pcsx2);
+        assert_eq!(path.as_deref(), Some(native_path(emulator_id).as_path()));
+        overrides.set_executable_in_memory(emulator, path);
+        assert_eq!(
+            overrides.executable(emulator),
+            Some(native_path(emulator_id).as_path())
+        );
+        assert_eq!(
+            lifecycle_forget_clears_program(emulator_id, &overrides),
+            Some(line.clone())
+        );
+        // A Flatpak copy leaves no program set.
+        assert_eq!(
+            lifecycle_program_after_choice(
+                emulator_id,
+                &ExactBinding::FlatpakApp {
+                    app_id: app_id.into(),
+                },
+            ),
+            Some((OverridableEmulator::Pcsx2, None))
+        );
+        // No program setting kept (melonDS), or left alone (xemu): no line.
+        assert_eq!(
+            lifecycle_program_after_choice(
+                "melonDS",
+                &ExactBinding::NativeExecutable {
+                    path: native_path("melonDS")
+                }
+            ),
+            None
+        );
+        let mut xemu = EmulatorPathOverrides::default();
+        xemu.set_executable_in_memory(
+            OverridableEmulator::Xemu,
+            Some(PathBuf::from("/opt/emuwiz-journey-fixture/xemu")),
+        );
+        assert_eq!(lifecycle_forget_clears_program("xemu", &xemu), None);
+
+        // On the card: only with the setting, and only beside Forget.
+        let text = render(&projections, &native);
+        assert!(!text.contains(&line), "{text}");
+        let mut app = crate::tests::app_for_operation_tests();
+        app.emulator_readiness.emulator_setup_overrides = overrides.clone();
+        let text = render_with(&projections, &native, app);
+        assert_eq!(text.matches(line.as_str()).count(), 1, "{text}");
+        let mut app = crate::tests::app_for_operation_tests();
+        app.emulator_readiness.emulator_setup_overrides = overrides;
+        let text = render_with(&projections, &BTreeMap::new(), app);
+        assert!(!text.contains(&line), "{text}");
+    }
+
+    /// mGBA chosen as a Flatpak that is there: its card says Play uses
+    /// RetroArch for these games; not before anything is chosen, not for a
+    /// gone choice, and not for PCSX2.
+    #[test]
+    fn a_chosen_mgba_card_says_play_uses_retroarch() {
+        const SAID: &str =
+            "Play uses RetroArch for these games; your chosen mGBA isn't used for them yet.";
+        let projections = [native_and_flatpak("mGBA", "io.mgba.mGBA")];
+        let flatpak = choices(
+            "mGBA",
+            Choice::Flatpak {
+                app_id: "io.mgba.mGBA".into(),
+            },
+        );
+        let text = render(&projections, &flatpak);
+        assert_eq!(text.matches(SAID).count(), 1, "{text}");
+        let text = render(&projections, &BTreeMap::new());
+        assert!(!text.contains(SAID), "{text}");
+        let gone = choices(
+            "mGBA",
+            Choice::Path {
+                path: PathBuf::from("/nonexistent/emuwiz-journey-fixture/removed"),
+            },
+        );
+        let text = render(&projections, &gone);
+        assert!(!text.contains(SAID), "{text}");
+        let (emulator_id, app_id) = ASSESSED[0];
+        let pcsx2 = choices(
+            emulator_id,
+            Choice::Flatpak {
+                app_id: app_id.into(),
+            },
+        );
+        let text = render(&[native_and_flatpak(emulator_id, app_id)], &pcsx2);
+        assert!(!text.contains("isn't used for them yet"), "{text}");
+    }
+
     #[test]
     fn only_a_not_launchable_yet_copy_cannot_be_chosen() {
         for kind in [
@@ -6933,6 +7413,7 @@ fn lifecycle_setup_panel(
             .clicked()
         {
             let failed = crate::emulator_install_choice::start_fresh_choices().err();
+            app.emulator_readiness.installation_choice_changed("dolphin");
             ui.data_mut(|data| {
                 if let Some(reason) = failed {
                     data.insert_temp(failed_id, reason);
@@ -6959,6 +7440,125 @@ fn lifecycle_setup_view(
     let mut view = projections.to_vec();
     crate::emulator_install_choice::apply(&mut view, choices);
     view
+}
+
+/// Beside a Flatpak EmuWiz can't start yet (core's one table, which Play's
+/// refusal also reads): what Play can and cannot do with it.
+fn lifecycle_flatpak_note(
+    emulator_id: &str,
+    binding: &archivefs_core::emulator_lifecycle::ExactBinding,
+) -> Option<&'static str> {
+    use archivefs_core::emulator_install_choice::{FlatpakStart, flatpak_start};
+    let archivefs_core::emulator_lifecycle::ExactBinding::FlatpakApp { app_id } = binding else {
+        return None;
+    };
+    Some(match flatpak_start(emulator_id, app_id)? {
+        FlatpakStart::NotYet => "EmuWiz can't start this version yet",
+        FlatpakStart::FloppyGamesOnly => {
+            "EmuWiz can start this version for floppy games, not yet for WHDLoad games"
+        }
+    })
+}
+
+const LIFECYCLE_FORGET_BUTTON: &str = "Forget this choice";
+const LIFECYCLE_FORGET_HOVER: &str = "EmuWiz forgets which copy you chose. Nothing is uninstalled, and your settings, saves and BIOS files stay where they are. Choices you made for single games or systems stay.";
+
+/// What a button in an emulator's Emulator Setup card asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LifecycleChoiceAction {
+    /// Forget which copy was chosen (back to automatic).
+    Forget,
+}
+
+/// Whether "Forget this choice" is offered for `emulator_id`: only when a
+/// choice is saved for it, whether or not its copy is still there.
+fn lifecycle_forget_offered(
+    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+    emulator_id: &str,
+) -> bool {
+    choices.contains_key(&emulator_id.to_ascii_lowercase())
+}
+
+/// The action "Forget this choice" gives when pressed.
+fn lifecycle_forget_action(
+    choices: &BTreeMap<String, crate::emulator_install_choice::Choice>,
+    emulator_id: &str,
+    pressed: bool,
+) -> Option<LifecycleChoiceAction> {
+    (pressed && lifecycle_forget_offered(choices, emulator_id))
+        .then_some(LifecycleChoiceAction::Forget)
+}
+
+/// What Play will do once the choice is forgotten. Which copy Play then
+/// starts is the finders' answer (what is on `PATH`, opt-in emulators,
+/// several copies of one kind), which is not known here, so the card says
+/// only what is certain: EmuWiz picks automatically again.
+const LIFECYCLE_AFTER_FORGET: &str = "EmuWiz goes back to picking automatically.";
+
+/// "Forget this choice": the saved choice goes (only the choices file is
+/// written), and for an emulator that keeps its own program setting that
+/// setting is cleared too, as "Use this installation" sets it. xemu's own
+/// program setting is left as it is (its drive handling is on hold). The
+/// reason, when the choice could not be forgotten.
+fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String> {
+    if let Err(reason) = crate::emulator_install_choice::forget(emulator_id) {
+        return Some(reason);
+    }
+    app.emulator_readiness
+        .installation_choice_changed(emulator_id);
+    if let Some(emulator) = lifecycle_program_setting_emulator(emulator_id) {
+        app.emulator_readiness.choose_program(emulator, None);
+    }
+    None
+}
+
+/// The emulator whose own EmuWiz program setting "Forget this choice" also
+/// clears: one that keeps such a setting, xemu left out (on hold).
+fn lifecycle_program_setting_emulator(
+    emulator_id: &str,
+) -> Option<crate::emulator_setup_overrides::OverridableEmulator> {
+    overridable_emulator(emulator_id).filter(|emulator| {
+        *emulator != crate::emulator_setup_overrides::OverridableEmulator::Xemu
+            && emulator.supports_executable_override()
+    })
+}
+
+/// Said before "Forget this choice" is pressed, when a program is set for
+/// that emulator in EmuWiz: Forget clears it too.
+fn lifecycle_forget_clears_program(
+    emulator_id: &str,
+    overrides: &crate::emulator_setup_overrides::EmulatorPathOverrides,
+) -> Option<String> {
+    let emulator = lifecycle_program_setting_emulator(emulator_id)?;
+    overrides
+        .executable(emulator)
+        .is_some()
+        .then(|| format!("This also clears the program set for {emulator_id} in EmuWiz."))
+}
+
+/// What "Use this installation" (and Browse) sets as the emulator's own
+/// program setting: the chosen program, or none for a Flatpak. `None` when
+/// the emulator keeps no program setting (RetroArch has its own picker).
+fn lifecycle_program_after_choice(
+    emulator_id: &str,
+    binding: &archivefs_core::emulator_lifecycle::ExactBinding,
+) -> Option<(
+    crate::emulator_setup_overrides::OverridableEmulator,
+    Option<PathBuf>,
+)> {
+    let emulator = overridable_emulator(emulator_id)?;
+    Some((
+        emulator,
+        lifecycle_executable_path(binding).map(std::path::Path::to_path_buf),
+    ))
+}
+
+/// Whether a program's folder is on `PATH` (reads the environment only).
+fn lifecycle_on_path(path: &std::path::Path) -> bool {
+    let (Some(folder), Some(search)) = (path.parent(), std::env::var_os("PATH")) else {
+        return false;
+    };
+    std::env::split_paths(&search).any(|dir| dir == folder)
 }
 
 /// The "Use this installation" button for one installation: `None` for the
@@ -6996,16 +7596,50 @@ fn lifecycle_setup_installations(
                     egui::Color32::from_rgb(235, 120, 100),
                     "Your selected installation can no longer be found.",
                 );
-                // Without this the old choice stayed for ever: nothing else
-                // clears it, and every page kept reporting it as broken.
-                if ui
-                    .button("Forget this choice")
-                    .on_hover_text(
-                        "EmuWiz goes back to the installation it finds. Choose another one below at any time.",
-                    )
-                    .clicked()
+            }
+            // A chosen copy that is there but that Play doesn't use for this
+            // emulator's systems (mGBA: RetroArch plays them).
+            if projection.selected.is_some()
+                && !projection.stale_selected
+                && let Some(choice) = choices.get(&projection.emulator_id.to_ascii_lowercase())
+                && let Some(line) = crate::emulator_setup::chosen_copy::chosen_not_used_in_setup(
+                    &projection.emulator_id,
+                    choice,
+                    lifecycle_on_path,
+                )
+            {
+                ui.colored_label(egui::Color32::from_rgb(235, 178, 76), line);
+            }
+            // Change, forget or reset: "Use this installation" below switches
+            // copies; this resets to automatic. Shown whenever a choice is
+            // saved, including one whose copy has gone.
+            if lifecycle_forget_offered(choices, &projection.emulator_id) {
+                ui.label(LIFECYCLE_AFTER_FORGET);
+                if let Some(line) = lifecycle_forget_clears_program(
+                    &projection.emulator_id,
+                    &app.emulator_readiness.emulator_setup_overrides,
+                ) {
+                    ui.label(line);
+                }
+                let clicked = ui
+                    .button(LIFECYCLE_FORGET_BUTTON)
+                    .on_hover_text(LIFECYCLE_FORGET_HOVER)
+                    .clicked();
+                let failed_id = egui::Id::new(("emulator_choice_forget_failed", &projection.emulator_id));
+                if lifecycle_forget_action(choices, &projection.emulator_id, clicked)
+                    == Some(LifecycleChoiceAction::Forget)
                 {
-                    crate::emulator_install_choice::set(&projection.emulator_id, None);
+                    let failed = lifecycle_forget(app, &projection.emulator_id);
+                    ui.data_mut(|data| {
+                        if let Some(reason) = failed {
+                            data.insert_temp(failed_id, reason);
+                        } else {
+                            data.remove::<String>(failed_id);
+                        }
+                    });
+                }
+                if let Some(reason) = ui.data(|data| data.get_temp::<String>(failed_id)) {
+                    ui.label(reason);
                 }
             }
             if let Some(notice) =
@@ -7065,6 +7699,13 @@ fn lifecycle_setup_installations(
                             .unwrap_or("Latest version unknown")
                     ));
                     ui.label(installation.launch_support.label());
+                    // Said before the choice is saved; the button stays, so
+                    // the player may still choose it.
+                    if let Some(note) =
+                        lifecycle_flatpak_note(&projection.emulator_id, &installation.exact_binding)
+                    {
+                        ui.colored_label(egui::Color32::from_rgb(235, 178, 76), note);
+                    }
                     if projection.emulator_id == "xemu" {
                         ui.label(xemu_drive_note(&installation.exact_binding));
                     }
@@ -7270,23 +7911,50 @@ fn choose_installation(
     emulator_id: &str,
     installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
 ) {
-    let Some(choice) =
-        crate::emulator_install_choice::Choice::for_binding(&installation.exact_binding)
-    else {
+    choose_binding(app, context, emulator_id, &installation.exact_binding);
+}
+
+/// Emulator Setup's "Use this installation" for one exact installation:
+/// saves the choice and tells the pages that keep their own program.
+fn choose_binding(
+    app: &mut ArchiveFsApp,
+    context: egui::Context,
+    emulator_id: &str,
+    binding: &archivefs_core::emulator_lifecycle::ExactBinding,
+) {
+    let Some(choice) = crate::emulator_install_choice::Choice::for_binding(binding) else {
         return;
     };
     crate::emulator_install_choice::set(emulator_id, Some(choice));
-    let path =
-        lifecycle_executable_path(&installation.exact_binding).map(|path| path.to_path_buf());
+    app.emulator_readiness
+        .installation_choice_changed(emulator_id);
+    let path = lifecycle_executable_path(binding).map(|path| path.to_path_buf());
     if emulator_id == "RetroArch" {
         if let Some(path) = path {
             app.emulator_readiness
                 .retroarch_installation_picker
                 .start(Some(path), context);
         }
-    } else if let Some(emulator) = overridable_emulator(emulator_id) {
+    } else if let Some((emulator, path)) = lifecycle_program_after_choice(emulator_id, binding) {
         app.emulator_readiness.choose_program(emulator, path);
     }
+}
+
+/// The other copy the shown game's "Use … instead" button names for
+/// `emulator_id`, read from the refusal it was drawn from.
+fn shown_other_copy(
+    input: &launch_readiness_page::LaunchReadinessInput,
+    emulator_id: &str,
+) -> Option<PathBuf> {
+    let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = input else {
+        return None;
+    };
+    plan.candidates
+        .iter()
+        .flat_map(|candidate| &candidate.blockers)
+        .filter_map(|blocker| crate::emulator_setup::chosen_copy::offered_copy(&blocker.detail))
+        .find(|(choice_id, _)| *choice_id == emulator_id)
+        .map(|(_, path)| path)
 }
 
 fn lifecycle_executable_path(
@@ -7570,11 +8238,13 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
     match action {
         ReadinessAction::RecheckReadiness
         | ReadinessAction::LookUpOnline
-        | ReadinessAction::PlayFromZip => None,
+        | ReadinessAction::PlayFromZip
+        | ReadinessAction::UseOtherCopy(_) => None,
         ReadinessAction::ReviewDiscSet => Some(Route::Section(Section::MultiDisc)),
         ReadinessAction::OpenActivity => Some(Route::Section(Section::Activity)),
         ReadinessAction::Play
         | ReadinessAction::PlayWithoutCheats
+        | ReadinessAction::PlayOnceInstead
         | ReadinessAction::ChooseEmulator
         | ReadinessAction::TryAnyway
         | ReadinessAction::SetUpEmulatorOnLaunchPage => Some(Route::Task {

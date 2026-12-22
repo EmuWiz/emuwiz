@@ -100,9 +100,14 @@ impl Snapshot {
         self.profiles.iter().map(|p| p.input.clone())
     }
     /// Puts each ineligible profile's specific reason first on its candidate.
-    /// An eligible profile is left exactly as the planner decided.
+    /// An eligible profile is left exactly as the planner decided. On an
+    /// option stopped by the player's chosen copy of Mesen (it runs after
+    /// `chosen_copy::explain`), the chosen copy's sentence stays first and
+    /// Mesen's own reason follows it.
     pub(crate) fn apply(&self, plan: &mut launch::LaunchPlan) {
         for candidate in &mut plan.candidates {
+            let chosen_copy_first =
+                crate::emulator_setup::chosen_copy::stopped_by_chosen_copy(candidate);
             let launch::LaunchTarget::Standalone {
                 adapter_id: "mesen",
                 profile_id,
@@ -131,8 +136,13 @@ impl Snapshot {
                 } else {
                     launch::LaunchBlockerKind::MesenBindingUnavailable
                 };
+                let at = if chosen_copy_first {
+                    candidate.blockers.len()
+                } else {
+                    0
+                };
                 candidate.blockers.insert(
-                    0,
+                    at,
                     launch::LaunchBlocker::new(kind, format!("{blocker} {NOTHING_CHANGED}")),
                 );
                 candidate.readiness = launch::LaunchReadiness::Blocked;

@@ -310,6 +310,7 @@ fn finished(tone: ReadinessPresentationState, badge: &'static str) -> Option<Che
         fix: None,
         pending: false,
         more_findings: 0,
+        held_actions: Vec::new(),
     })
 }
 
