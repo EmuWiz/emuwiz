@@ -579,18 +579,74 @@ pub(super) struct SavedFileFacts {
     pub file_missing: bool,
 }
 
-/// What the shown game's plan says about which candidate Play starts.
+/// What the shown game's launch card says about which candidate Play starts.
 pub(super) enum PlaySource {
-    /// The launch check has not finished.
+    /// The launch check has not been drawn or has not finished.
     Waiting,
-    /// No single automatic route: Play will ask.
+    /// Only a tie between cores or copies of one kind: Play will ask.
     WillAsk,
     /// A kind of game the shared installation answer does not cover.
     NotCovered,
-    /// The saved emulator choice for this game cannot be used; Play starts
-    /// nothing else in its place.
-    ChoiceUnavailable,
-    Candidate(Box<archivefs_core::launch::LaunchCandidate>),
+    /// The card says Play does not start this game now (nothing installed,
+    /// everything blocked, a chosen emulator gone, a choice to make, the
+    /// source unreachable...). Its own words and action, never an emulator.
+    Card {
+        headline: String,
+        explanation: String,
+        action: Option<launch_readiness_summary::ReadinessAction>,
+    },
+    /// The card offers Play with this candidate. `stamp` moves when the
+    /// emulator environment or its choices do, so an old answer is not kept.
+    Candidate {
+        candidate: Box<archivefs_core::launch::LaunchCandidate>,
+        stamp: Option<u64>,
+    },
+}
+
+/// The pure part of [`NativeWorkflows::play_source`]: an emulator is named
+/// only when the card is Ready (or Ready with warnings) and offers Play;
+/// otherwise the card's own words and action are repeated.
+pub(super) fn play_source_from(
+    summary: &launch_readiness_summary::GameReadinessSummary,
+    input: &launch_readiness_page::LaunchReadinessInput,
+    stamp: Option<u64>,
+) -> PlaySource {
+    use launch_readiness_summary::{ReadinessAction, ReadinessPresentationState as State};
+    let playable = matches!(summary.status, State::Ready | State::ReadyWithWarnings)
+        && summary.primary_action == Some(ReadinessAction::Play);
+    if !playable {
+        return match summary.status {
+            State::Checking => PlaySource::Waiting,
+            _ => PlaySource::Card {
+                headline: summary.headline.clone(),
+                explanation: summary.explanation.clone(),
+                action: summary.primary_action,
+            },
+        };
+    }
+    match input {
+        launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+        | launch_readiness_page::LaunchReadinessInput::RetroArchNotScanned => PlaySource::Waiting,
+        launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
+            let candidate = launch_readiness_summary::selected_candidate(plan)
+                .or_else(|| plan.candidates.first());
+            match candidate {
+                Some(candidate)
+                    if candidate.warnings.iter().any(|w| {
+                        w.kind == archivefs_core::launch::LaunchWarningKind::MultipleEligibleProfiles
+                    }) =>
+                {
+                    PlaySource::WillAsk
+                }
+                Some(candidate) => PlaySource::Candidate {
+                    candidate: Box::new(candidate.clone()),
+                    stamp,
+                },
+                None => PlaySource::NotCovered,
+            }
+        }
+        _ => PlaySource::NotCovered,
+    }
 }
 
 impl NativeWorkflows {
@@ -1565,48 +1621,28 @@ impl NativeWorkflows {
         self.readiness_action_route(ui.ctx(), action?, game_id)
     }
 
-    /// The candidate Play would start for the shown game, for Mr Wizzy's
-    /// "Which emulator?" answer. Reads only the held launch input; the shared
-    /// installation answer is worked out later on a worker.
+    /// What the launch card says Play does for the shown game, for Mr Wizzy's
+    /// "Which emulator?" answer. Reads only held data (the card's own answer
+    /// and the held launch input); the shared installation answer is worked
+    /// out later on a worker. An emulator is named only when the card is
+    /// Ready (or Ready with warnings) and offers Play.
     pub(super) fn play_source(&self, game_id: i64, path: &Path) -> PlaySource {
-        if self.shown_readiness(game_id, path).is_none() {
+        if self.selected_game != Some(game_id) || self.selected.as_deref() != Some(path) {
             return PlaySource::Waiting;
         }
+        let Some(summary) = self
+            .shown_readiness(game_id, path)
+            .cloned()
+            .or_else(|| self.readiness_summary(game_id, path))
+        else {
+            return PlaySource::Waiting;
+        };
         let input = self.shown_launch_input().input;
-        match &*input {
-            launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
-            | launch_readiness_page::LaunchReadinessInput::RetroArchNotScanned => {
-                PlaySource::Waiting
-            }
-            launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
-                use archivefs_core::launch::LaunchWarningKind::{
-                    MultipleEligibleProfiles, PreferredLaunchChoiceUnavailable,
-                };
-                match launch_readiness_summary::selected_candidate(plan) {
-                    // A pick that is only one of several equal ones, or whose
-                    // saved choice cannot be used, is not a pick Play makes.
-                    Some(candidate)
-                        if candidate
-                            .warnings
-                            .iter()
-                            .any(|w| w.kind == PreferredLaunchChoiceUnavailable) =>
-                    {
-                        PlaySource::ChoiceUnavailable
-                    }
-                    Some(candidate)
-                        if candidate
-                            .warnings
-                            .iter()
-                            .any(|w| w.kind == MultipleEligibleProfiles) =>
-                    {
-                        PlaySource::WillAsk
-                    }
-                    Some(candidate) => PlaySource::Candidate(Box::new(candidate.clone())),
-                    None => PlaySource::WillAsk,
-                }
-            }
-            _ => PlaySource::NotCovered,
-        }
+        play_source_from(
+            &summary,
+            &input,
+            self.environment_signature(self.launch_input_memo.now()),
+        )
     }
 
     /// The Library's selected-game panel: the same projection as Game
