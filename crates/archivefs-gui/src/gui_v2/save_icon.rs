@@ -10,6 +10,10 @@ use std::time::Duration;
 /// How big an icon is drawn: a whole multiple of 32, so dots stay square.
 const SHOWN: f32 = 64.0;
 
+/// Most save pictures kept as textures at once (each is 32 by 32, up to
+/// three frames: about 12 KB).
+const MOST_TEXTURES: usize = 400;
+
 /// Textures of the icons on screen, made once each.
 #[derive(Default)]
 pub(super) struct SaveIcons {
@@ -17,19 +21,56 @@ pub(super) struct SaveIcons {
 }
 
 impl SaveIcons {
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.textures.len()
+    }
+
     /// Forgets every texture: the cards have been read again.
     pub(super) fn clear(&mut self) {
         self.textures.clear();
     }
 
-    /// Draws `icon`. `key` names this save among every card listed.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, key: &str, icon: &VmuIcon) {
-        let frames = self.textures.entry(key.to_string()).or_insert_with(|| {
+    /// Draws `icon` into `rect` (a tile): the same textures as [`Self::show`].
+    pub(super) fn paint_in(&mut self, ui: &egui::Ui, rect: egui::Rect, key: &str, icon: &VmuIcon) {
+        let each = frame_seconds(icon.speed);
+        let now = ui.input(|input| input.time);
+        let frames = self.frames(ui.ctx(), key, icon);
+        if frames.is_empty() {
+            return;
+        }
+        let at = frame_at(now, each, frames.len());
+        ui.painter().image(
+            frames[at].id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        if frames.len() > 1 && ui.is_rect_visible(rect) {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(each));
+        }
+    }
+
+    /// The textures of one icon, made once. At most [`MOST_TEXTURES`] icons
+    /// are held: past that the oldest set is dropped and made again when it
+    /// is next on screen, so a long list of cards cannot grow the picture
+    /// memory without limit.
+    fn frames(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        icon: &VmuIcon,
+    ) -> &Vec<egui::TextureHandle> {
+        if !self.textures.contains_key(key) && self.textures.len() >= MOST_TEXTURES {
+            self.textures.clear();
+        }
+        self.textures.entry(key.to_string()).or_insert_with(|| {
             icon.frames
                 .iter()
                 .enumerate()
                 .map(|(at, rgba)| {
-                    ui.ctx().load_texture(
+                    ctx.load_texture(
                         format!("save-icon:{key}:{at}"),
                         egui::ColorImage::from_rgba_unmultiplied(
                             [(rgba.len() / 4).isqrt(); 2],
@@ -39,12 +80,17 @@ impl SaveIcons {
                     )
                 })
                 .collect()
-        });
+        })
+    }
+
+    /// Draws `icon`. `key` names this save among every card listed.
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, key: &str, icon: &VmuIcon) {
+        let each = frame_seconds(icon.speed);
+        let now = ui.input(|input| input.time);
+        let frames = self.frames(ui.ctx(), key, icon);
         if frames.is_empty() {
             return;
         }
-        let each = frame_seconds(icon.speed);
-        let now = ui.input(|input| input.time);
         let at = frame_at(now, each, frames.len());
         let response = ui.add(
             egui::Image::from_texture(&frames[at]).fit_to_exact_size(egui::Vec2::splat(SHOWN)),

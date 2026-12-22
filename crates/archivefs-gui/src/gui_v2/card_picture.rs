@@ -130,8 +130,69 @@ fn contacts(painter: &Painter, body: Rect) {
     }
 }
 
-/// Paints `look` filling `rect` (square or taller).
+/// The original picture of each kind of card (drawn for EmuWiz, transparent,
+/// 256 pixels square; the `@2x` files serve every size).
+fn artwork_bytes(look: CardLook) -> &'static [u8] {
+    match look {
+        CardLook::Ps1 => include_bytes!("../../assets/cards/card_ps1@2x.png"),
+        CardLook::Ps2 => include_bytes!("../../assets/cards/card_ps2@2x.png"),
+        CardLook::Vmu => include_bytes!("../../assets/cards/card_vmu@2x.png"),
+        CardLook::GameCube => include_bytes!("../../assets/cards/card_gamecube@2x.png"),
+        CardLook::N64Pak => include_bytes!("../../assets/cards/card_n64pak@2x.png"),
+        CardLook::Saturn => include_bytes!("../../assets/cards/card_saturn@2x.png"),
+        CardLook::Xbox => include_bytes!("../../assets/cards/card_xbox@2x.png"),
+        CardLook::Handheld => include_bytes!("../../assets/cards/card_handheld@2x.png"),
+        CardLook::Other => include_bytes!("../../assets/cards/card_neutral@2x.png"),
+    }
+}
+
+/// The picture of `look` as a texture, decoded once per window (nine small
+/// files). `None` only if a file could not be decoded: the drawn shapes
+/// below are then used, so a card is never left blank.
+fn texture(ctx: &egui::Context, look: CardLook) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(("card-artwork", look));
+    if let Some(handle) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return handle;
+    }
+    let handle = image::load_from_memory(artwork_bytes(look))
+        .ok()
+        .map(|decoded| {
+            let rgba = decoded.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            ctx.load_texture(
+                format!("card-artwork-{look:?}"),
+                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+    ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+    handle
+}
+
+/// Paints `look` filling `rect` (square or taller): the card's own picture,
+/// or the plain drawn shapes if it cannot be loaded.
 pub(super) fn paint(painter: &Painter, rect: Rect, look: CardLook) {
+    paint_tinted(painter, rect, look, Color32::WHITE);
+}
+
+/// [`paint`], dimmed by `tint` (white is full strength): a card with nothing
+/// on it is drawn quieter than one with saves.
+pub(super) fn paint_tinted(painter: &Painter, rect: Rect, look: CardLook, tint: Color32) {
+    if let Some(handle) = texture(painter.ctx(), look) {
+        let side = rect.width().min(rect.height());
+        painter.image(
+            handle.id(),
+            Rect::from_center_size(rect.center(), Vec2::splat(side)),
+            Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+            tint,
+        );
+        return;
+    }
+    paint_shapes(painter, rect, look);
+}
+
+/// The fallback: the card drawn from plain shapes.
+fn paint_shapes(painter: &Painter, rect: Rect, look: CardLook) {
     match look {
         CardLook::Ps1 => {
             // Light grey card: cut corner, finger grip, white label, contacts.
@@ -376,7 +437,7 @@ mod tests {
             let ctx = egui::Context::default();
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    paint(
+                    paint_shapes(
                         ui.painter(),
                         Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(64.0)),
                         look,
@@ -385,7 +446,7 @@ mod tests {
             });
             let text = format!("{:?}", output.shapes);
             assert!(
-                text.contains("Polygon") || text.contains("Rect"),
+                text.contains("Polygon") || text.contains("Rect") || text.contains("Mesh"),
                 "{look:?} drew nothing"
             );
             drawn.push(text);
@@ -394,6 +455,28 @@ mod tests {
             for b in &drawn[i + 1..] {
                 assert_ne!(a, b, "two card looks drew the same picture");
             }
+        }
+    }
+
+    #[test]
+    fn every_look_has_its_own_picture_that_loads_and_is_painted() {
+        let mut seen = Vec::new();
+        for look in CardLook::ALL {
+            let bytes = artwork_bytes(look);
+            assert!(!seen.contains(&bytes), "{look:?} shares a picture");
+            seen.push(bytes);
+            let ctx = egui::Context::default();
+            assert!(texture(&ctx, look).is_some(), "{look:?} did not decode");
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint(
+                        ui.painter(),
+                        Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(64.0)),
+                        look,
+                    );
+                });
+            });
+            assert!(format!("{:?}", output.shapes).contains("Mesh"), "{look:?}");
         }
     }
 

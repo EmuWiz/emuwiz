@@ -287,9 +287,10 @@ fn tiles_wrap_into_rows_and_say_what_is_on_each_card() {
         "two tiles fit side by side on a wide page"
     );
     let (narrow, _) = tile_positions(&mut scene, 330.0);
+    // Cards with saves come first, so the empty card is the one that wraps.
     assert!(
-        row_of(&narrow, "Test Save").y > row_of(&narrow, "empty").y,
-        "a narrow page wraps the second tile onto its own row"
+        row_of(&narrow, "empty").y > row_of(&narrow, "Test Save").y,
+        "a narrow page wraps the second tile onto its own row, the empty card last"
     );
 }
 
@@ -301,4 +302,40 @@ fn a_console_filter_hides_the_other_consoles_cards() {
     scene.state.filter = Some(super::super::card_picture::CardLook::Vmu);
     let (_, text) = tile_positions(&mut scene, 1400.0);
     assert!(!text.contains("empty") && !text.contains("game"), "{text}");
+}
+
+#[test]
+fn the_empty_card_is_drawn_quieter_and_after_the_card_with_saves() {
+    let mut scene = scene();
+    scene.state.refresh(&scene.ctx);
+    wait(&mut scene.state);
+    assert_eq!(scene.state.gists[&scene.empty].saves, Some(0));
+    assert_eq!(scene.state.gists[&scene.game].saves, Some(1));
+    let (found, _) = tile_positions(&mut scene, 1400.0);
+    let at = |name: &str| found.iter().find(|(text, _)| text == name).unwrap().1;
+    assert!(
+        at("Test Save").x < at("empty").x,
+        "the card with a save comes first"
+    );
+}
+
+#[test]
+fn the_picture_memory_of_save_icons_is_limited() {
+    let ctx = egui::Context::default();
+    let icon = VmuIcon {
+        save_name: "x".into(),
+        frames: vec![vec![255u8; 32 * 32 * 4]],
+        speed: 0,
+    };
+    let mut pictures = super::super::save_icon::SaveIcons::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(54.0));
+            for at in 0..1500 {
+                pictures.paint_in(ui, rect, &format!("card:{at}"), &icon);
+            }
+            assert!(pictures.held() <= 400, "{} held", pictures.held());
+            assert!(pictures.held() > 0);
+        });
+    });
 }
