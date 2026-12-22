@@ -157,7 +157,7 @@ pub(super) fn safety_card(session: &ShownSession) -> (String, String, StatusTone
     let outcome = safety_outcome(session);
     let tone = match outcome {
         "Shut down cleanly" => StatusTone::Success,
-        "Ended unexpectedly" => StatusTone::Warning,
+        "Ended unexpectedly" | "Closed by force" | "A save was not written" => StatusTone::Warning,
         "Session in progress" => StatusTone::Active,
         _ => StatusTone::Info,
     };
@@ -212,6 +212,11 @@ pub(super) fn ran_for(record: &SessionRecord) -> Option<String> {
 /// Only an end that was actually observed to be abnormal is a warning;
 /// everything not known is neutral.
 pub(super) fn session_status(record: &SessionRecord) -> (String, StatusTone) {
+    // What the launch page knew is said first: a close forced through EmuWiz,
+    // or a save the emulator's own output proved it could not write.
+    if record.forced_by_emuwiz() || record.save_write_failed().is_some() {
+        return (record.status_line(), StatusTone::Warning);
+    }
     match (&record.state, &record.end) {
         (SessionState::Requested, _) => (
             "Launch requested; no emulator process recorded yet".to_string(),
@@ -532,6 +537,76 @@ mod tests {
         found
     }
 
+    /// One RetroArch session ended with status 1, with `marks` from Blue.
+    fn retroarch_ended(
+        marks: Option<archivefs_core::save_continuity::session::EmuWizMarks>,
+    ) -> SessionRecord {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = SessionJournal::open(dir.path(), "dev").unwrap();
+        let launch = SessionLaunch {
+            emulator: "RetroArch".into(),
+            profile: "native".into(),
+            ..Default::default()
+        };
+        let session = journal
+            .request(SessionGame::default(), launch, vec![mark("v1")])
+            .unwrap();
+        journal
+            .mark_started(&session.session_id, 72, &Nothing)
+            .unwrap();
+        if let Some(marks) = marks {
+            journal
+                .record_emuwiz_marks(&session.session_id, &marks)
+                .unwrap();
+        }
+        journal
+            .mark_ended(
+                &session.session_id,
+                ExitObservation::Code(1),
+                Some(&[mark("v1")]),
+                &Nothing,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_close_forced_through_blue_is_a_warning_in_the_save_centre() {
+        use archivefs_core::save_continuity::session::EmuWizMarks;
+        let forced = retroarch_ended(Some(EmuWizMarks {
+            forced_close: true,
+            save_write_failed: None,
+        }));
+        assert_eq!(
+            session_status(&forced),
+            (
+                "You closed this by force. The last in-game save may not have been written"
+                    .to_string(),
+                StatusTone::Warning
+            )
+        );
+        assert_eq!(
+            archivefs_core::save_continuity::play_history::safety_outcome(&forced),
+            "Closed by force"
+        );
+        let failed = retroarch_ended(Some(EmuWizMarks {
+            forced_close: false,
+            save_write_failed: Some("Save state could not be written".into()),
+        }));
+        let (words, tone) = session_status(&failed);
+        assert_eq!(tone, StatusTone::Warning);
+        assert!(words.ends_with("A save could not be written: Save state could not be written"));
+
+        // Without marks the same session reads exactly as it did before.
+        let plain = retroarch_ended(None);
+        let (words, tone) = session_status(&plain);
+        assert_eq!(tone, StatusTone::Info);
+        assert_eq!(words, plain.end.as_ref().unwrap().label());
+        assert_eq!(
+            archivefs_core::save_continuity::play_history::safety_outcome(&plain),
+            "Save status unknown"
+        );
+    }
+
     #[test]
     fn a_profile_with_nothing_recorded_shows_nothing_and_creates_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -703,6 +778,7 @@ mod tests {
         // A normal close, or no session information at all: nothing.
         let clean = PrecedingSession::CleanExit {
             session_id: "x".into(),
+            save_write_failed: None,
         };
         assert_eq!(session_notice(&entry(Some(clean))), SessionNotice::None);
         assert_eq!(session_notice(&entry(None)), SessionNotice::None);

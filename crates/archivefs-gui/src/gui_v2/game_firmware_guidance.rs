@@ -126,7 +126,7 @@ impl State {
             ui.small("Read-only guidance for the selected emulator/profile. No downloads, settings changes or emulator execution. Firmware evidence does not prove that a game will run and does not change Launch decisions.");
             ui.small(inventory_note(inventory));
             let Some(request)=request else{ui.label(format!("Unknown: {reason}"));return;};
-            ui.label(format!("Assessed target: {:?}",request.candidate.target));
+            ui.label(format!("Checked for: {}",target_words(&request.candidate.target)));
             if let Source::Unavailable(reason)=&request.source{ui.label(format!("Unknown: {reason}"));return;}
             if ui.add_enabled(self.job.is_none(),egui::Button::new("Check BIOS / firmware evidence")).clicked(){self.start(ui.ctx().clone(),request.clone());}
             if self.job.is_some(){ui.label("Inspecting selected profile and firmware on a worker…");}
@@ -134,9 +134,9 @@ impl State {
             if let Some(r)=&self.result {
                 let expired=self.completed.is_none_or(|at|at.elapsed()>Duration::from_secs(30));
                 ui.label(format!("Required firmware: {}",r.requirement.label));
-                ui.strong(format!("Firmware assessment: {:?}",self.displayed_state().unwrap_or(GameFirmwareState::Unknown)));
+                ui.strong(format!("Firmware: {}",state_words(self.displayed_state().unwrap_or(GameFirmwareState::Unknown))));
                 if expired{ui.label("This observed snapshot expired. Recheck before relying on its evidence.");}else{ui.small("Observed snapshot only. Recheck after changing files or settings; Launch performs its own checks.");ui.ctx().request_repaint_after(Duration::from_secs(1));}
-                ui.label(format!("Evidence freshness: {:?}",if expired { FirmwareFreshnessState::Stale } else { r.freshness.state }));
+                ui.label(freshness_words(if expired { FirmwareFreshnessState::Stale } else { r.freshness.state }));
                 for item in r.evidence.iter().take(12){
                     if let Some(path)=&item.path{ui.label(path.display().to_string());}
                     ui.label(item.provenance.chars().take(1800).collect::<String>());
@@ -263,6 +263,40 @@ fn required_label(platform: &str) -> &'static str {
         _ => "Firmware requirement is unknown.",
     }
 }
+/// What the evidence was checked for, in plain words.
+fn target_words(target: &LaunchTarget) -> String {
+    match target {
+        LaunchTarget::Standalone { adapter_id, .. } => (*adapter_id).to_string(),
+        LaunchTarget::RetroArchCore { core_stem, .. } => {
+            format!("RetroArch with the {core_stem} core")
+        }
+    }
+}
+
+fn state_words(state: GameFirmwareState) -> &'static str {
+    match state {
+        GameFirmwareState::NotRequired => "not needed for this game",
+        GameFirmwareState::Ready => "found and verified",
+        GameFirmwareState::PresentUnverified => "found, but not verified",
+        GameFirmwareState::Missing => "missing",
+        GameFirmwareState::WrongRegion => "found, but for a different region",
+        GameFirmwareState::WrongVersion => "found, but a different version",
+        GameFirmwareState::HashMismatch => "found, but the file does not match a known good copy",
+        GameFirmwareState::MultipleValidOptions => "more than one suitable file found",
+        GameFirmwareState::Unknown => "not known",
+        GameFirmwareState::EmulatorManaged => "handled by the emulator itself",
+        GameFirmwareState::Stale => "out of date: check again",
+    }
+}
+
+fn freshness_words(state: FirmwareFreshnessState) -> &'static str {
+    match state {
+        FirmwareFreshnessState::Current => "This check is current.",
+        FirmwareFreshnessState::Stale => "This check is out of date. Check again.",
+        FirmwareFreshnessState::Unknown => "It is not known whether this check is current.",
+    }
+}
+
 #[cfg(test)]
 #[path = "game_firmware_guidance/tests.rs"]
 mod tests;

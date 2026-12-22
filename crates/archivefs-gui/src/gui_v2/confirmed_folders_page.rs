@@ -34,6 +34,8 @@ pub(super) struct State {
     pub wanted_why: Option<String>,
     /// Ticks taken off because their folder was no longer offered.
     pub lost_ticks: usize,
+    /// The library changed while a read of the folders was running.
+    pub library_changed_during_read: bool,
     pub result: Option<String>,
     pub error: Option<String>,
     /// Why a folder cannot be reached, in plain words, by folder.
@@ -268,7 +270,9 @@ impl App {
     pub(super) fn finish_folder_systems(&mut self, result: Result<FolderSystems, String>) {
         let state = &mut self.folder_systems;
         state.job = None;
-        state.loaded = true;
+        // A library change that arrived during this read is not lost: the
+        // preview is read again.
+        state.loaded = !std::mem::take(&mut state.library_changed_during_read);
         match result {
             Ok(found) => {
                 let changed = found.note.is_some();

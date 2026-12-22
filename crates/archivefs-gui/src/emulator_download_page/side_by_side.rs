@@ -8,7 +8,7 @@ impl EmulatorDownloadPageState {
     pub(super) fn start_side_by_side(
         &mut self,
         id: String,
-        pick_artifact: bool,
+        artifact: Option<PathBuf>,
         context: egui::Context,
     ) {
         if self.task.is_some() {
@@ -18,17 +18,6 @@ impl EmulatorDownloadPageState {
             .filter(|s| s.distribution == EmulatorDistribution::GithubAppImage)
         else {
             return;
-        };
-        let artifact = if pick_artifact {
-            let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose an already downloaded AppImage for read-only verification")
-                .pick_file()
-            else {
-                return;
-            };
-            Some(path)
-        } else {
-            None
         };
         let key = spec.id;
         let (sender, receiver) = mpsc::channel();
@@ -67,8 +56,9 @@ impl EmulatorDownloadPageState {
                 ui.group(|ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(spec.display_name);
-                        if ui.add_enabled(self.task.is_none(),egui::Button::new("Review side-by-side")).clicked() {action=Some(EmulatorDownloadPageAction::ReviewSideBySide(spec.id.into(),false));}
-                        if ui.add_enabled(self.task.is_none(),egui::Button::new("Verify local AppImage…")).clicked() {action=Some(EmulatorDownloadPageAction::ReviewSideBySide(spec.id.into(),true));}
+                        if ui.add_enabled(self.task.is_none(),egui::Button::new("Review side-by-side")).clicked() {action=Some(EmulatorDownloadPageAction::ReviewSideBySide(spec.id.into(),None));}
+                        let clicked=ui.add_enabled(self.task.is_none(),egui::Button::new("Verify local AppImage…")).clicked();
+                        if let Some(path)=crate::ui::picker::Dialog::new().of(spec.id).set_title("Choose an already downloaded AppImage for read-only verification").pick_file_if(ui.ctx(),clicked) {action=Some(EmulatorDownloadPageAction::ReviewSideBySide(spec.id.into(),Some(path)));}
                     });
                     if self.task.as_ref().is_some_and(|(id,_)|id==spec.id) {ui.label("Checking…");}
                     if let Some(result)=self.side_by_side_reviews.get(spec.id) {

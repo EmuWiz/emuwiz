@@ -67,6 +67,11 @@ pub(super) struct ReadinessView {
 
 pub(super) const NOT_PROOF_OF_PLAY: &str = "EmuWiz keeps no record of whether this game actually plays. Recognising it, and passing the launch checks, do not prove that it will run or play correctly.";
 pub(super) const READINESS_PENDING: &str = "Launch readiness for this game has not been answered yet. The readiness card above shows it once the check finishes.";
+/// Ask Mr Wizzy's wording: the page's own check has not answered yet.
+const ASK_CHECKING: &str = "Checking this game now. The answer appears here when its launch check finishes; nothing is read while this window is drawn.";
+/// Passing checks never claim the game plays (see NOT_PROOF_OF_PLAY), so say
+/// only what was found, and where to look if Play still fails.
+const ASK_NOTHING_FOUND: &str = "Nothing found that would stop it starting. Press Play on this page. If it still will not start, this page's launch details say why.";
 const LAST_RUN_NOT_EVIDENCE: &str = "This describes the last time Play was pressed in this session only. It is not a record of gameplay.";
 
 /// Classify the existing identity answer. `identity` is Game Details' answer
@@ -222,9 +227,21 @@ pub(super) fn report(
 
 /// Collapsed by default; text only, no buttons.
 pub(super) fn show(ui: &mut egui::Ui, game_id: i64, report: &GameDoctorReport) {
+    show_with(ui, game_id, report, false);
+}
+
+/// The same words, optionally open. Mr Wizzy shows it open so a person who asks
+/// "why won't this game start?" gets the answer without hunting for it; its
+/// own id keeps the page's open or closed state unchanged.
+fn show_with(ui: &mut egui::Ui, game_id: i64, report: &GameDoctorReport, open: bool) {
+    let salt = if open {
+        "game-doctor-ask"
+    } else {
+        "game-doctor"
+    };
     egui::CollapsingHeader::new("Game Doctor")
-        .id_salt(("game-doctor", game_id))
-        .default_open(false)
+        .id_salt((salt, game_id))
+        .default_open(open)
         .show(ui, |ui| {
             ui.small("Read-only: explains what EmuWiz already knows. Nothing is changed.");
             ui.add_space(theme::SPACE_SM);
@@ -242,6 +259,10 @@ pub(super) fn show(ui: &mut egui::Ui, game_id: i64, report: &GameDoctorReport) {
             }
             ui.add_space(theme::SPACE_SM);
             match &report.readiness {
+                None if open => {
+                    ui.strong("Launch readiness · Checking…");
+                    ui.label(ASK_CHECKING);
+                }
                 None => {
                     ui.strong("Launch readiness · Not answered yet");
                     ui.label(READINESS_PENDING);
@@ -258,6 +279,9 @@ pub(super) fn show(ui: &mut egui::Ui, game_id: i64, report: &GameDoctorReport) {
                         let text = RichText::new(format!("{prefix}: {}", line.title));
                         ui.colored_label(theme::warning(ui), text);
                         ui.small(&line.detail);
+                    }
+                    if open && view.checks_passed && view.lines.is_empty() {
+                        ui.label(ASK_NOTHING_FOUND);
                     }
                 }
             }
@@ -285,6 +309,25 @@ impl super::App {
         );
         ui.add_space(theme::SPACE_SM);
         show(ui, id, &report);
+    }
+
+    /// The Game Doctor's answer for one game, open, for Ask Mr Wizzy. Same
+    /// evidence and wording as Game Details; it reads only what is held.
+    pub(super) fn show_game_doctor_open(&self, ui: &mut egui::Ui, id: i64) {
+        let Some(current) = self.library.game(id) else {
+            return;
+        };
+        let identity = self.detail_identity(current);
+        let review = self.identity_review_for(id);
+        let readiness = self
+            .native_workflows
+            .as_ref()
+            .and_then(|workflows| workflows.shown_readiness(id, &current.archive.absolute_path));
+        let report = report(
+            identity_diagnosis(identity.as_ref(), current, review.as_ref()),
+            readiness,
+        );
+        show_with(ui, id, &report, true);
     }
 }
 

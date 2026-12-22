@@ -352,6 +352,29 @@ fn happy_replace_preserves_removals_and_undo_verifies_preimage() {
     assert_eq!(undone.status, TreeRestoreStatus::Undone);
     assert_eq!(fingerprint(&e.dest()).unwrap(), before);
 }
+/// A file directly in the save folder that the backup does not have is
+/// removed by the restore and kept aside; Undo must find it there. Undo
+/// used to look for it at "removed/<file>/" (a trailing slash), which names
+/// no regular file, and refused every such Undo as "preimage changed".
+#[test]
+fn undo_puts_back_a_removed_top_level_file() {
+    let e = Env::new();
+    e.seed();
+    fs::write(e.dest().join("loose.bin"), b"later progress").unwrap();
+    let before = fingerprint(&e.dest()).unwrap();
+    let p = e.preview();
+    assert!(p.ready());
+    let j = e.apply(&p).unwrap();
+    assert!(!e.dest().join("loose.bin").exists());
+    let undone = undo_directory_restore(&j.journal_path, &e.status, 300).unwrap();
+    assert_eq!(undone.status, TreeRestoreStatus::Undone);
+    assert_eq!(fingerprint(&e.dest()).unwrap(), before);
+    assert_eq!(
+        fs::read(e.dest().join("loose.bin")).unwrap(),
+        b"later progress"
+    );
+}
+
 #[test]
 fn missing_and_empty_destination_restore_and_undo() {
     for exists in [true, false] {

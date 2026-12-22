@@ -880,8 +880,8 @@ fn draw_tape_signal_reading(painter: &egui::Painter, rect: egui::Rect, phase: f3
 /// platforms, so the filter can only narrow candidates, never claim identity
 /// - actual platform/format identity always comes from analysis (Section 4/5
 ///   of the task).
-fn pick_tape_file() -> Option<PathBuf> {
-    rfd::FileDialog::new()
+fn pick_tape_file(context: &egui::Context, clicked: bool) -> Option<PathBuf> {
+    crate::ui::picker::Dialog::new()
         .add_filter(
             "All supported tape images",
             &[
@@ -891,7 +891,7 @@ fn pick_tape_file() -> Option<PathBuf> {
         .add_filter("ZX Spectrum tapes", &["tzx", "cdt", "pzx", "csw", "tap"])
         .add_filter("Commodore tapes", &["tap", "t64"])
         .add_filter("All files", &["*"])
-        .pick_file()
+        .pick_file_if(context, clicked)
 }
 
 fn show_poster_tape_hero(
@@ -929,14 +929,13 @@ fn show_poster_tape_hero(
         let browse_rect = button(0.241, 0.445);
         let formats_rect = button(0.454, 0.659);
         ui.allocate_ui_at_rect(choose_rect, |ui| {
-            if ui
+            let clicked = ui
                 .add_sized(
                     choose_rect.size(),
                     egui::Button::new("Choose tape file").fill(theme::primary_action_fill(ui)),
                 )
-                .clicked()
-                && let Some(path) = pick_tape_file()
-            {
+                .clicked();
+            if let Some(path) = pick_tape_file(ui.ctx(), clicked) {
                 action = Some(TapeInspectorAction::ChooseFile(path));
             }
         });
@@ -1018,10 +1017,10 @@ fn show_poster_tape_hero(
     } else {
         ui.add_space(theme::SPACE_SM);
         ui.horizontal_wrapped(|ui| {
-            if widgets::action_button(ui, "Choose tape file", widgets::ActionStyle::Primary, true)
-                .clicked()
-                && let Some(path) = pick_tape_file()
-            {
+            let clicked =
+                widgets::action_button(ui, "Choose tape file", widgets::ActionStyle::Primary, true)
+                    .clicked();
+            if let Some(path) = pick_tape_file(ui.ctx(), clicked) {
                 action = Some(TapeInspectorAction::ChooseFile(path));
             }
             let label = match library_count {
@@ -1085,15 +1084,14 @@ fn show_tape_hero(
             );
             ui.add_space(theme::SPACE_SM);
             ui.horizontal_wrapped(|ui| {
-                if widgets::action_button(
+                let clicked = widgets::action_button(
                     ui,
                     "Choose tape file",
                     widgets::ActionStyle::Primary,
                     true,
                 )
-                .clicked()
-                    && let Some(path) = pick_tape_file()
-                {
+                .clicked();
+                if let Some(path) = pick_tape_file(ui.ctx(), clicked) {
                     action = Some(TapeInspectorAction::ChooseFile(path));
                 }
                 let browse_label = match library_count {

@@ -199,6 +199,20 @@ impl super::App {
                                 ui.label(RichText::new(played_words(session)).size(page_kit::BODY));
                                 if did_not_start(session) {
                                     page_kit::status_chip(ui, "Did not start", Chip::Attention);
+                                } else if session.record.forced_by_emuwiz() {
+                                    page_kit::status_chip(ui, "Closed by force", Chip::Attention);
+                                    ui.label(
+                                        RichText::new(
+                                            "The last in-game save may not have been written.",
+                                        )
+                                        .size(page_kit::BODY),
+                                    );
+                                } else if session.record.save_write_failed().is_some() {
+                                    page_kit::status_chip(
+                                        ui,
+                                        "A save was not written",
+                                        Chip::Attention,
+                                    );
                                 } else if let Some(end) = session.record.end.as_ref()
                                     && end.abnormal()
                                 {

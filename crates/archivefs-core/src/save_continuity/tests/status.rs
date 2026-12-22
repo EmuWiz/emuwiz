@@ -102,7 +102,8 @@ fn after_a_clean_exit_the_snapshot_says_so_and_still_does_not_call_the_save_good
     assert_eq!(
         preceding,
         PrecedingSession::CleanExit {
-            session_id: session.session_id
+            session_id: session.session_id,
+            save_write_failed: None,
         }
     );
     assert_eq!(preceding.advisory(), Advisory::None);
@@ -544,6 +545,7 @@ fn the_same_bytes_after_a_crash_are_a_separate_snapshot_and_nothing_is_replaced(
         10,
         PrecedingSession::CleanExit {
             session_id: "s1".into(),
+            save_write_failed: None,
         },
     );
     let after_crash = capture(
@@ -591,6 +593,7 @@ fn pruning_never_proposes_the_newest_clean_recovery_point() {
         1,
         PrecedingSession::CleanExit {
             session_id: "s1".into(),
+            save_write_failed: None,
         },
     )
     .manifest()
@@ -744,6 +747,7 @@ fn structure_results_claim_only_what_was_checked() {
     };
     ask.preceding_session = PrecedingSession::CleanExit {
         session_id: "s".into(),
+        save_write_failed: None,
     };
     let manifest = bench
         .store
@@ -872,6 +876,7 @@ fn copy_safety_is_decided_before_and_independently_of_any_exit_classification() 
     for preceding in [
         PrecedingSession::CleanExit {
             session_id: "s".into(),
+            save_write_failed: None,
         },
         PrecedingSession::FatalSignal {
             session_id: "s".into(),

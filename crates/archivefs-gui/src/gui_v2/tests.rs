@@ -8,6 +8,8 @@ mod cheat_finder_slot;
 mod database_recovery;
 #[path = "tests/first_start_preferences.rs"]
 mod first_start_preferences;
+#[path = "tests/folder_systems_reload.rs"]
+mod folder_systems_reload;
 #[path = "tests/launch_refusal.rs"]
 mod launch_refusal;
 #[path = "tests/visual_polish.rs"]
@@ -6621,7 +6623,7 @@ fn problems_page_guidance_follows_the_loaded_summary() {
     assert!(again.iter().any(|v| v.contains("finding(s) to look at")));
 }
 
-fn lifecycle_fixture(
+pub(super) fn lifecycle_fixture(
     id: &str,
     state: archivefs_core::emulator_lifecycle::LifecycleState,
     installations: usize,

@@ -22,6 +22,10 @@ use super::{App, Route};
 #[derive(Default)]
 pub(super) struct State {
     pub job: Option<u64>,
+    /// Open the folder chooser when this page is next drawn.
+    choose_folder: bool,
+    /// Chosen while other folder work was running; added when that ends.
+    add_next: Option<PathBuf>,
     pub loaded: bool,
     pub folders: Vec<FolderOverview>,
     /// What the last single-folder rescan or add found.
@@ -146,7 +150,8 @@ impl App {
             }
             QuickTarget::AddFolder => {
                 self.go(Route::LibraryFolders);
-                self.pick_and_add_folder();
+                // Opened by that page, so the choice belongs to it.
+                self.library_folders.choose_folder = true;
             }
             QuickTarget::CleanUp | QuickTarget::Pending(_) => {}
         }
@@ -154,14 +159,23 @@ impl App {
 
     /// The person picks a folder (the system's own dialog, which only waits
     /// for their choice); EmuWiz adds it as a game folder and scans it.
-    fn pick_and_add_folder(&mut self) {
-        let Some(folder) = rfd::FileDialog::new()
+    fn pick_and_add_folder(&mut self, context: &egui::Context) {
+        let clicked = std::mem::take(&mut self.library_folders.choose_folder);
+        let Some(folder) = crate::ui::picker::Dialog::new()
             .set_title("Choose a folder that holds your games")
-            .pick_folder()
+            .pick_folder_if(context, clicked)
         else {
             return;
         };
-        self.start_library_folders(FolderAction::Add(folder));
+        self.add_folder(folder);
+    }
+
+    fn add_folder(&mut self, folder: PathBuf) {
+        if self.library_folders.job.is_some() {
+            self.library_folders.add_next = Some(folder);
+        } else {
+            self.start_library_folders(FolderAction::Add(folder));
+        }
     }
 
     fn start_library_folders(&mut self, action: FolderAction) {
@@ -199,10 +213,14 @@ impl App {
             }
             Err(error) => state.error = Some(error),
         }
+        if let Some(folder) = self.library_folders.add_next.take() {
+            self.start_library_folders(FolderAction::Add(folder));
+        }
     }
 
     pub(super) fn library_folders_page(&mut self, ui: &mut egui::Ui) {
         use crate::ui::page_kit::{self, Chip};
+        self.pick_and_add_folder(ui.ctx());
         if !self.library_folders.loaded && self.library_folders.job.is_none() {
             self.start_library_folders(FolderAction::Load);
         }
@@ -221,6 +239,12 @@ impl App {
                 ui.spinner();
                 ui.label("Working: progress and Cancel are in Activity.");
             });
+        }
+        if let Some(folder) = &self.library_folders.add_next {
+            ui.label(format!(
+                "{} will be added and scanned next.",
+                folder.display()
+            ));
         }
         if let Some(error) = &self.library_folders.error {
             ui.colored_label(ui.visuals().warn_fg_color, error);
@@ -314,6 +338,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_chosen_while_the_list_is_being_read_is_added_afterwards() {
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.library_folders.job = Some(u64::MAX);
+        app.add_folder("/nowhere/games".into());
+        assert_eq!(app.library_folders.job, Some(u64::MAX));
+        assert!(app.library_folders.add_next.is_some());
+        app.finish_library_folders(Ok(LibraryFolders {
+            folders: Vec::new(),
+            report: None,
+        }));
+        assert!(app.library_folders.add_next.is_none());
+        assert!(app.library_folders.job.is_some_and(|job| job != u64::MAX));
+    }
 
     #[test]
     fn several_folders_are_scanned_in_turn_into_one_report_and_a_failure_is_named() {

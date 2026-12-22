@@ -60,6 +60,12 @@ impl Database {
         self.folder_games(Some(&prefix), true)
     }
 
+    /// Every present game, read once. A caller that needs several folders'
+    /// games filters this in memory instead of scanning the library per folder.
+    pub fn all_folder_games(&self) -> Result<Vec<FolderGame>> {
+        self.folder_games(None, false)
+    }
+
     /// Every present game whose current system came from a folder: a folder
     /// name, a person's own folder name, or a source folder's default.
     pub fn games_with_folder_systems(&self) -> Result<Vec<FolderGame>> {

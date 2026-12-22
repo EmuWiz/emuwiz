@@ -7,7 +7,10 @@
 //! right stick sends nothing at all.
 
 use eframe::egui;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
 /// Radial dead zone, as a share of full deflection.
 pub(super) const DEAD_ZONE: f32 = 0.18;
@@ -83,7 +86,7 @@ impl VirtualMouse {
 /// Feeds the pointer's events into egui's raw input at the start of the next
 /// frame: egui reads pointer state only from raw input, so events pushed
 /// mid-frame would never move it or click anything.
-pub(super) struct Injector(pub(super) Arc<Mutex<Vec<egui::Event>>>);
+pub(super) struct Injector(Queue, Arc<AtomicUsize>);
 
 impl egui::Plugin for Injector {
     fn debug_name(&self) -> &'static str {
@@ -92,6 +95,8 @@ impl egui::Plugin for Injector {
 
     fn input_hook(&mut self, input: &mut egui::RawInput) {
         let mut queued = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        self.1
+            .store(queued.iter().filter(|e| is_press(e)).count(), Relaxed);
         input.events.append(&mut queued);
     }
 }
@@ -114,7 +119,40 @@ pub(super) fn queue(context: &egui::Context, events: impl IntoIterator<Item = eg
 
 /// Once per context.
 pub(super) fn register_injector(context: &egui::Context) {
-    context.add_plugin(Injector(shared(context)));
+    context.add_plugin(Injector(shared(context), injected_presses(context)));
+}
+
+fn is_press(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::PointerButton { pressed: true, .. })
+}
+
+fn injected_presses(context: &egui::Context) -> Arc<AtomicUsize> {
+    context.data_mut(|d| {
+        d.get_temp_mut_or_insert_with::<Arc<AtomicUsize>>(
+            egui::Id::new("pad_mouse_presses"),
+            Default::default,
+        )
+        .clone()
+    })
+}
+
+/// Whether the person pressed a real mouse button, Enter or Space in this
+/// frame's input. Ask before the controller's own key presses are added.
+pub(super) fn pressed_without_pad(context: &egui::Context) -> bool {
+    let from_pad = injected_presses(context).load(Relaxed);
+    context.input(|input| {
+        input.events.iter().filter(|e| is_press(e)).count() > from_pad
+            || input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::Enter | egui::Key::Space,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+    })
 }
 
 /// An arrow with a dark outline so it shows on any background.

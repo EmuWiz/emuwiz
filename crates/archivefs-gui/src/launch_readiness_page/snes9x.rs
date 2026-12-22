@@ -580,10 +580,12 @@ fn show_export(
             }
         });
     };
-    let choose_and_run = |ui: &mut egui::Ui| {
-        let chosen = rfd::FileDialog::new()
+    let choose_and_run = |ui: &mut egui::Ui, clicked: bool| {
+        // Told apart by game, so a late answer never exports another one.
+        let chosen = crate::ui::picker::Dialog::new()
+            .of(rom)
             .set_title("Export the Snes9x saves to")
-            .pick_folder();
+            .pick_folder_if(ui.ctx(), clicked);
         if let Some(folder) = chosen {
             if let Some(dir) = config_dir.as_deref()
                 && let Err(why) = remember_folder(dir, "Snes9x", &folder)
@@ -630,9 +632,8 @@ fn show_export(
                     _ => run(ui, pending.folders.clone(), true, false),
                 }
             }
-            if ui.button("Export elsewhere…").clicked() {
-                choose_and_run(ui);
-            }
+            let clicked = ui.button("Export elsewhere…").clicked();
+            choose_and_run(ui, clicked);
             if ui.button("Cancel").clicked() {
                 cancel(ui);
             }
@@ -666,13 +667,11 @@ fn show_export(
                 }
             }
         }
-        if ui
+        let clicked = ui
             .button("Export to a folder…")
             .on_hover_text("Choose a folder; EmuWiz remembers it for the next export.")
-            .clicked()
-        {
-            choose_and_run(ui);
-        }
+            .clicked();
+        choose_and_run(ui, clicked);
         if let Some(executable) = &executable
             && ui
                 .button("Export to Snes9x's own save folder")

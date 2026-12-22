@@ -687,3 +687,47 @@ fn acceptance_identification_counts() {
     }
     file.flush().unwrap();
 }
+
+#[test]
+fn pause_says_pausing_until_the_pass_and_the_count_have_really_stopped() {
+    let mut state = State::default();
+    let now = Instant::now();
+    state.start_with(|cancel, _, _| {
+        while !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Cancelled),
+            ..AutoPassReport::default()
+        })
+    });
+    state.start_counts(|stop| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err("given up".into())
+    });
+    assert!(!state.pausing());
+    state.stop_for_session();
+    assert!(state.pausing());
+    assert!(state.status_line().starts_with("Pausing"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.pausing() {
+        assert!(Instant::now() < deadline, "Pause never took effect");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+        state.poll_counts();
+    }
+    assert!(state.status_line().starts_with("Paused."));
+    assert_eq!(
+        state.counts_line(),
+        None,
+        "giving up is not shown as an error"
+    );
+    assert!(
+        !state.counts_wanted(ready()),
+        "nothing is read while paused"
+    );
+    state.resume(now);
+    assert!(state.counts_wanted(ready()));
+}

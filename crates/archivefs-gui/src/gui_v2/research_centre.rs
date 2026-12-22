@@ -473,8 +473,8 @@ impl App {
                 kit::BODY,
             );
         }
-        if ui.button("Pick a game file myself...").clicked()
-            && let Some(file) = rfd::FileDialog::new().pick_file()
+        let pick_clicked = ui.button("Pick a game file myself...").clicked();
+        if let Some(file) = crate::ui::picker::Dialog::new().pick_file_if(ui.ctx(), pick_clicked)
             && !self.rosetta.research.manual.contains(&file)
         {
             self.rosetta.research.manual.push(file);

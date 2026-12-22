@@ -23,11 +23,12 @@ use super::cheat_install_plan::{
     match_strength_for_candidate, resolve_cheat_destination, stage_generated_cheat_file,
 };
 use super::destination_safety::DestinationState;
+use super::retroarch_cheat_guard::{execute_guarded_cheat_apply, execute_guarded_cheat_rollback};
 use super::shared_preview::PreviewDestinationState;
 use super::shared_transaction::{
     SharedApplyOptions, SharedApplyResult, SharedRollbackConfirmation, SharedRollbackOptions,
     SharedRollbackPreview, SharedRollbackResult, build_shared_transaction_plan,
-    execute_shared_apply, execute_shared_rollback, preview_shared_rollback,
+    preview_shared_rollback,
 };
 
 /// Identity state before candidate discovery. Only [`Verified`](Self::Verified)
@@ -438,7 +439,7 @@ pub fn apply_cheat_journey(
         &staged.staging_root,
     )
     .map_err(|failure| error(CheatJourneyErrorKind::ApplyFailed, failure.detail))?;
-    let result = execute_shared_apply(
+    let result = execute_guarded_cheat_apply(
         &plan,
         &SharedApplyOptions {
             dry_run: false,
@@ -453,7 +454,8 @@ pub fn apply_cheat_journey(
             history_root: options.history_root.clone(),
             backup_root: options.backup_root.clone(),
         },
-    );
+    )
+    .map_err(|refusal| error(CheatJourneyErrorKind::ApplyFailed, refusal))?;
     Ok(CheatJourneyApplyResult {
         preview_id: preview.preview_id.clone(),
         transaction_id: result.journal.operation_id.clone(),
@@ -488,7 +490,7 @@ pub fn undo_cheat_journey(
             "undo approval does not match the exact undo preview",
         ));
     }
-    Ok(execute_shared_rollback(
+    execute_guarded_cheat_rollback(
         &preview.preview,
         &SharedRollbackOptions {
             confirmation: SharedRollbackConfirmation {
@@ -500,7 +502,8 @@ pub fn undo_cheat_journey(
             history_root: options.history_root.clone(),
             backup_root: options.backup_root.clone(),
         },
-    ))
+    )
+    .map_err(|refusal| error(CheatJourneyErrorKind::ApplyFailed, refusal))
 }
 
 fn validate_game(game: &CheatJourneyGameIdentity) -> Result<(), CheatJourneyError> {

@@ -485,10 +485,15 @@ pub fn carry_ticks_from(
             carried.gone.push(was.dat.raw_catalogue_name.clone());
         }
     }
-    // A single tick for a path no list has named yet is kept as it is.
-    let named: HashSet<&Path> = known
+    // A single tick for a path no list has named yet is kept as it is. One that
+    // any of the packs has named was decided above, maybe by a newer pack.
+    let named: HashSet<&Path> = packs
         .iter()
-        .map(|was| was.dat.relative_path.as_path())
+        .flat_map(|pack| {
+            let away = pack.away_dats.iter().map(|away| &away.dat);
+            pack.dats.iter().chain(away)
+        })
+        .map(|dat| dat.relative_path.as_path())
         .collect();
     let unnamed = packs
         .iter()
@@ -1431,6 +1436,46 @@ mod tests {
         let ticks = carry_ticks_from(&[&small.pack, &complete.pack], &new);
         update.pack.adopt(new, ticks);
         assert_eq!(update.now(), ("BC".into(), "AD".into()));
+
+        // A was ticked by itself, then turned off in a newer pack that was
+        // imported from another folder level. The next one, from the first
+        // level again, has the very path of the old tick.
+        let first = Choices::new(&["A"], &["A"]);
+        let mut second = Choices::new(&[], &[]);
+        Choices::put(&second.temp.path().join("TOSEC"), "A", "2021-01-01");
+        second.pack.dats = inventory_release_pack(second.temp.path()).unwrap().dats;
+        let mut third = Choices::new(&["A"], &[]);
+        let new = third.pack.dats.clone();
+        let ticks = carry_ticks_from(&[&second.pack, &first.pack], &new);
+        third.pack.adopt(new, ticks);
+        assert_eq!(third.now(), ("".into(), "A".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_made_readable_again_is_found_at_the_next_start() {
+        use crate::dat::tosec_release_pack::background::check_registered_packs;
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut c = Choices::new(&["A"], &[]);
+        Choices::put(c.temp.path(), "B", "2021-01-01");
+        let file = c.temp.path().join(Choices::file("B", "2021-01-01"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // The system administrator can read it all the same.
+        if std::fs::File::open(&file).is_ok() {
+            return;
+        }
+        let elsewhere = tempfile::tempdir().unwrap();
+        let stamps = elsewhere.path().join("stamps.json");
+        let start = |c: &Choices| {
+            check_registered_packs(std::slice::from_ref(&c.pack), &stamps, &Default::default())
+        };
+        assert_eq!(start(&c).problems.len(), 1);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut found = start(&c);
+        assert!(found.problems.is_empty() && found.refreshes.len() == 1);
+        c.pack = found.refreshes.remove(0).pack;
+        assert_eq!(c.now(), ("".into(), "AB".into()));
+        assert_eq!(start(&c).unchanged, 1, "and then it is left alone");
     }
 
     #[test]
@@ -1456,6 +1501,12 @@ mod tests {
         );
         assert!(c.refresh().notes().is_empty(), "said once");
         assert!(c.pack.news[0].contains("are ticked"), "still on the page");
+        // Later news is added to what has not been acted on yet.
+        let before = c.pack.news.len();
+        Choices::put(c.temp.path(), "Later", "2021-01-01");
+        Choices::put(c.temp.path(), "Latest", "2021-01-01");
+        c.refresh();
+        assert!(c.pack.news.len() > before && c.pack.news[0].contains("are ticked"));
         // A group that is only partly on takes no new ones, and names them.
         let mut c = Choices::new(&["A", "B"], &["A"]);
         Choices::put(c.temp.path(), "C", "2021-01-01");
