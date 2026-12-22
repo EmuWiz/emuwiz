@@ -13,8 +13,8 @@
 //! the shared storage watch (`crate::storage_gate`): a folder on storage it
 //! knows is not answering is not read at all.
 
-use archivefs_core::launch::installed_game::{InstalledFolderReport, InstallerKind};
 use archivefs_core::Database;
+use archivefs_core::launch::installed_game::{InstalledFolderReport, InstallerKind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;

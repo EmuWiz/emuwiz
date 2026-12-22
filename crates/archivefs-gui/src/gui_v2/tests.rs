@@ -12316,6 +12316,7 @@ mod game_context;
 mod game_detail_facts;
 mod hasheous_check;
 mod history_records;
+mod installed_games_retry;
 mod organisation_outcomes;
 mod ready_filter_consistency;
 mod simple_shell_ui;

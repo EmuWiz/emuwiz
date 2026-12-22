@@ -22,8 +22,8 @@
 //! failed or retried write. Success that changed something asks the window
 //! to load the Library again; a retrier that gives up says so once.
 
-use archivefs_core::launch::installed_game::{InstalledFolderReport, InstallerKind};
 use archivefs_core::Database;
+use archivefs_core::launch::installed_game::{InstalledFolderReport, InstallerKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -38,7 +38,7 @@ pub(super) const PAUSES: [Duration; 4] = [
 ];
 
 /// The one sentence shown when every try failed.
-pub(super) const GAVE_UP: &str = "Some newly installed games could not be added to your library yet. They will appear the next time it loads.";
+pub(super) const GAVE_UP: &str = "Some newly installed games could not be added to your library yet; they will appear the next time it loads.";
 
 /// How a retrier ended, for the window to pick up once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

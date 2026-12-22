@@ -1267,6 +1267,21 @@ impl App {
             self.scan_pause.scan_started();
         }
     }
+    /// A retry of the installed-games refresh ended (the library database was
+    /// busy at first): load the Library again to show what it added, or say
+    /// once, in one plain sentence, that it could not.
+    fn installed_games_retry_ended(&mut self, end: installed_retry::End) {
+        match end {
+            installed_retry::End::Refreshed => self.load(false),
+            installed_retry::End::GaveUp => {
+                self.notice = Some(Notice {
+                    message: installed_retry::GAVE_UP.into(),
+                    done: false,
+                    technical: "The installed-games refresh could not write the library database after several tries.".into(),
+                });
+            }
+        }
+    }
     /// Whether the embedded native app is writing the catalogue (a Sources
     /// action, an alias or platform change, a missing-entry removal, or a
     /// database load). Blue's own scan must not start meanwhile.
@@ -2701,16 +2716,8 @@ impl App {
         self.pbp_export.poll();
         // A retry of the installed-games refresh (the library database was
         // busy) ended: show what it added, or say once that it could not.
-        match installed_retry::RETRIER.take_end() {
-            Some(installed_retry::End::Refreshed) => self.load(false),
-            Some(installed_retry::End::GaveUp) => {
-                self.notice = Some(Notice {
-                    message: installed_retry::GAVE_UP.into(),
-                    done: false,
-                    technical: "The installed-games refresh could not write the library database after several tries.".into(),
-                });
-            }
-            None => {}
+        if let Some(end) = installed_retry::RETRIER.take_end() {
+            self.installed_games_retry_ended(end);
         }
         if self.pbp_export.take_history_refresh() {
             self.send(0, Command::LoadRepairHistory);
