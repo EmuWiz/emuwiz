@@ -59,7 +59,8 @@ fn a_name_and_system_match_is_an_untested_lead_that_may_differ_per_version() {
         Lead::Found {
             sets: 1,
             cheats: 2,
-            exact: false
+            exact: false,
+            at_least: false
         }
     );
     let line = lead_line(&lead);
@@ -110,4 +111,24 @@ fn open_in_cheats_is_handed_over_once() {
     };
     assert_eq!(leads.take_open_cheats(), Some(7));
     assert_eq!(leads.take_open_cheats(), None);
+}
+
+#[test]
+fn an_unreadable_list_is_not_called_a_missing_one() {
+    let line = lead_line(&Lead::Unreadable);
+    assert!(line.contains("could not be read"));
+    assert!(!line.contains("can be downloaded"));
+    assert!(!line.contains("Untested lead"));
+}
+
+#[test]
+fn a_list_that_hit_its_limit_says_at_least() {
+    let line = lead_line(&Lead::Found {
+        sets: 5,
+        cheats: 40,
+        exact: false,
+        at_least: true,
+    });
+    assert!(line.contains("at least 40 codes"), "{line}");
+    assert!(line.contains("at least 5 files"), "{line}");
 }
