@@ -20,7 +20,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use super::catalogue_selection::CatalogueInventoryInputs;
-use super::configured_catalogues::{configured_catalogues, resolve_configured_catalogue_in};
+use super::configured_catalogues::{
+    ConfiguredCatalogue, configured_catalogues, resolve_configured_catalogue_in, same_catalogues,
+};
 use super::reaudit::{
     FirstMatchScope, FirstMatchWait, old_location_rows, plan_first_matching_in, unless_stopped,
 };
@@ -124,6 +126,9 @@ pub struct CollectionCounts {
     /// parts above use (see [game_check](super::game_check)). Verified games,
     /// arcade sets and old locations are not listed.
     pub by_game: HashMap<i64, super::game_check::GameCheck>,
+    /// The catalogues kept changing while the games were counted, so these
+    /// numbers are out of date already: the caller counts again by itself.
+    pub catalogues_changed: bool,
 }
 
 impl std::ops::Deref for CollectionCounts {
@@ -216,19 +221,77 @@ fn counts_by_game(
     stop: &std::sync::atomic::AtomicBool,
     each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
 ) -> Result<CollectionCounts, String> {
+    counts_by_game_from(database_path, inputs, stop, each, &mut || {})
+}
+
+/// A count during which `listed` runs each time the catalogues were listed.
+#[cfg(test)]
+pub(crate) fn collection_counts_while(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    listed: &mut dyn FnMut(),
+) -> Result<CollectionCounts, String> {
+    let stop = Default::default();
+    counts_by_game_from(database_path, inputs, &stop, &mut |_, _, _| {}, listed)
+}
+
+/// How often one count looks at the games again because an update of the
+/// catalogues arrived meanwhile.
+const LOOKS_AGAIN: usize = 2;
+
+fn counts_by_game_from(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+    each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
+    listed: &mut dyn FnMut(),
+) -> Result<CollectionCounts, String> {
     unless_stopped(Some(stop))?;
-    let configured = configured_catalogues(inputs);
+    let mut configured = configured_catalogues(inputs);
+    let mut looks_again = LOOKS_AGAIN;
+    let (gathered, catalogues_changed) = loop {
+        listed();
+        let gathered = gather(database_path, inputs, stop, &configured)?;
+        let now = configured_catalogues(inputs);
+        let changed = !same_catalogues(&configured, &now);
+        if !changed || looks_again == 0 {
+            break (gathered, changed);
+        }
+        looks_again -= 1;
+        configured = now;
+    };
+    let mut counts = count_gathered(database_path, inputs, &configured, &gathered, each)?;
+    counts.catalogues_changed = catalogues_changed;
+    Ok(counts)
+}
+
+/// What a count knows about the games, read with one list of the catalogues.
+struct Gathered {
+    archives: Vec<crate::PersistedArchive>,
+    historical: HashSet<i64>,
+    rows_by_game: HashMap<i64, Vec<SavedDatEvidenceRow>>,
+    reasons: HashMap<i64, String>,
+    arcade_sets: HashSet<i64>,
+    plan: super::reaudit::FirstMatchPlan,
+}
+
+fn gather(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<Gathered, String> {
     let for_platform = |platform: &str| {
         super::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
     };
-    let resolve = |source: &str| resolve_configured_catalogue_in(&configured, source, inputs);
+    let resolve = |source: &str| resolve_configured_catalogue_in(configured, source, inputs);
 
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let archives = db.load_archives().map_err(|e| e.to_string())?;
     let historical: HashSet<i64> = old_location_rows(&db, database_path, &archives)?;
     let mut rows_by_game: HashMap<i64, Vec<SavedDatEvidenceRow>> = HashMap::new();
     for row in db
-        .saved_dat_evidence_status_unless_stopped(&configured, Some(stop))
+        .saved_dat_evidence_status_unless_stopped(configured, Some(stop))
         .map_err(|e| e.to_string())?
     {
         rows_by_game.entry(row.archive_id).or_default().push(row);
@@ -244,7 +307,7 @@ fn counts_by_game(
     // what the pass will read.
     let plan = plan_first_matching_in(
         database_path,
-        &configured,
+        configured,
         &for_platform,
         &resolve,
         FirstMatchScope {
@@ -253,6 +316,31 @@ fn counts_by_game(
             ..Default::default()
         },
     )?;
+    Ok(Gathered {
+        archives,
+        historical,
+        rows_by_game,
+        reasons,
+        arcade_sets,
+        plan,
+    })
+}
+
+fn count_gathered(
+    database_path: &Path,
+    inputs: CatalogueInventoryInputs<'_>,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    gathered: &Gathered,
+    each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
+) -> Result<CollectionCounts, String> {
+    let Gathered {
+        archives,
+        historical,
+        rows_by_game,
+        reasons,
+        arcade_sets,
+        plan,
+    } = gathered;
     let ready: HashSet<i64> = plan
         .plan
         .groups
@@ -265,7 +353,7 @@ fn counts_by_game(
         archive_records: archives.len(),
         ..Default::default()
     };
-    for archive in &archives {
+    for archive in archives {
         if historical.contains(&archive.id) {
             counts.historical_records += 1;
             let system = platforms.get(&archive.id).map(String::as_str);
@@ -284,7 +372,7 @@ fn counts_by_game(
             id: archive.id,
             rows,
             ready: &ready,
-            plan: &plan,
+            plan,
             arcade: arcade_sets.contains(&archive.id),
             missing: archive.last_verified_missing_at.is_some(),
             reason: reasons.get(&archive.id).map(String::as_str),
@@ -303,7 +391,7 @@ fn counts_by_game(
         }
         place(counts.by_system.entry(system).or_default(), &facts);
     }
-    counts.extras = super::extras_lists::extras_proposals_in(&configured, database_path, inputs)
+    counts.extras = super::extras_lists::extras_proposals_in(configured, database_path, inputs)
         .unwrap_or_default();
     Ok(counts)
 }

@@ -1248,7 +1248,7 @@ impl ReauditCatalogues {
     }
 
     /// [`Self::resolve`] with the list from [`Self::configured`], for a run that
-    /// looks up many catalogues. One whose file changed since is refused.
+    /// looks up many catalogues. One whose file changed since is looked up afresh.
     pub fn resolve_in(
         &self,
         configured: &HashMap<String, ConfiguredCatalogue>,

@@ -226,16 +226,37 @@ pub fn resolve_configured_catalogue(
     source_id: &str,
     inputs: CatalogueInventoryInputs<'_>,
 ) -> Result<super::catalogue_selection::ResolvedCatalogue, String> {
-    resolve_configured_catalogue_in(&configured_catalogues(inputs), source_id, inputs)
+    resolve_row(&configured_catalogues(inputs), source_id, inputs)
 }
 
 /// [`resolve_configured_catalogue`] against an already computed set of
 /// configured catalogues. Building that set opens and checks every installed
 /// catalogue file, so a run that looks up many catalogues builds it once and
 /// passes it here. A catalogue whose file is no longer the one `rows` was
-/// built from is refused: its contents must never be used under the digest of
-/// the earlier file.
+/// built from (an update arrived meanwhile) is looked up afresh, as if no list
+/// had been passed; [`same_catalogues`] tells the caller its list is old.
 pub fn resolve_configured_catalogue_in(
+    rows: &HashMap<String, ConfiguredCatalogue>,
+    source_id: &str,
+    inputs: CatalogueInventoryInputs<'_>,
+) -> Result<super::catalogue_selection::ResolvedCatalogue, String> {
+    let resolved = resolve_row(rows, source_id, inputs);
+    // Looked at after reading, so a file replaced before or during it is seen.
+    let as_listed = resolved.is_ok()
+        && rows.get(source_id).is_some_and(|row| {
+            row.sha256.as_ref().is_none_or(|listed| {
+                bounded_sha256(&row.path, inputs.limits.max_file_size)
+                    .is_ok_and(|now| now == *listed)
+            })
+        });
+    if as_listed {
+        resolved
+    } else {
+        resolve_configured_catalogue(source_id, inputs)
+    }
+}
+
+fn resolve_row(
     rows: &HashMap<String, ConfiguredCatalogue>,
     source_id: &str,
     inputs: CatalogueInventoryInputs<'_>,
@@ -243,14 +264,20 @@ pub fn resolve_configured_catalogue_in(
     let row = rows.get(source_id).ok_or_else(|| {
         "the catalogue is disabled, removed, unavailable or ambiguous".to_string()
     })?;
-    let resolved = resolve_catalogue(&row.reference, inputs).map_err(|error| error.to_string())?;
-    // Looked at after reading, so a file replaced before or during it is seen.
-    if let Some(listed) = &row.sha256 {
-        let now = bounded_sha256(&row.path, inputs.limits.max_file_size)
-            .map_err(|error| error.to_string())?;
-        if now != *listed {
-            return Err("the catalogue changed while it was in use; check again".to_string());
-        }
-    }
-    Ok(resolved)
+    resolve_catalogue(&row.reference, inputs).map_err(|error| error.to_string())
+}
+
+/// Whether two lists of the installed catalogues name the same files with the
+/// same contents. A run that built one at its start compares it with a new one
+/// at its end, to notice an update that arrived meanwhile.
+pub fn same_catalogues(
+    one: &HashMap<String, ConfiguredCatalogue>,
+    other: &HashMap<String, ConfiguredCatalogue>,
+) -> bool {
+    one.len() == other.len()
+        && one.iter().all(|(id, row)| {
+            other
+                .get(id)
+                .is_some_and(|now| now.sha256 == row.sha256 && now.path == row.path)
+        })
 }
