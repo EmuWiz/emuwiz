@@ -408,3 +408,22 @@ fn a_launch_on_storage_that_stalled_after_a_good_answer_is_refused_within_the_bo
     assert_eq!(watch.readers(), readers);
     release(&watch, &pipe);
 }
+
+#[test]
+fn the_facts_count_moves_only_when_a_drive_says_something_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("list.dat");
+    fs::write(&file, b"one").unwrap();
+    let watch = watch(Path::new("/nowhere"), Duration::from_secs(30));
+    settle(|| watch.stat(&file, true));
+    assert_eq!(watch.facts_changed(), 0, "a first answer changes nothing");
+    fs::write(&file, b"longer").unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while watch.facts_changed() == 0 {
+        assert!(Instant::now() < until, "the other answer was not counted");
+        watch.stat(&file, true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let facts = settle(|| watch.stat(&file, true)).answered().unwrap();
+    assert_eq!(facts.size, 6);
+}

@@ -7814,7 +7814,7 @@ impl DatSourcesPageState {
     /// Whether a catalogue's file is another than the one that was checked, as
     /// far as its drive has said. Never waits.
     fn is_stale_now(&self, entry: &DatSourceEntry) -> bool {
-        let look = self.storage.stat(&entry.path, true).known();
+        let look = self.look(&entry.path);
         look.and_then(Bounded::answered).is_some_and(|file| {
             entry
                 .health
@@ -7831,6 +7831,7 @@ impl DatSourcesPageState {
         }
         self.action_error = None;
         self.last_validate_all_summary = None;
+        self.look_at_files_again();
         let entries: Vec<DatSourceEntry> = self
             .draft
             .sorted_all()
@@ -9316,7 +9317,7 @@ impl DatSourcesPageState {
             .flatten();
         let mame_replacement_available = mame_replacement_contract(entry).is_some();
         // Never waits: a drive that has not answered says nothing yet.
-        let look = self.storage.stat(&entry.path, true).known();
+        let look = self.look(&entry.path);
         let is_no_file = match &look {
             Some(Bounded::Answered(facts)) => !facts.is_file(),
             Some(Bounded::Absent) => true,

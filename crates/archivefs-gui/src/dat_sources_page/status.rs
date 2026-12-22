@@ -11,7 +11,7 @@ use archivefs_core::dat::updates::AUTOMATIC_UPDATE_INTERVAL_SECONDS;
 use archivefs_core::dat::workflow_status::{
     Downloads, ReadyPack, StatusFacts, Step, Work, WorkKind, WorkflowStatus,
 };
-use archivefs_core::source_availability::{Bounded, StorageWatch};
+use archivefs_core::source_availability::{Bounded, FileFacts, StorageWatch};
 use std::cell::RefCell;
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ pub(super) struct Counter {
     pub(super) putting_back: Option<put_back::Looking>,
     /// Read from small files, so kept between frames.
     downloads: RefCell<Option<KeptDownloads>>,
+    looks: RefCell<KeptLooks>,
 }
 
 /// Which sources it was read for, and when.
@@ -48,6 +49,19 @@ struct KeptDownloads {
 
 /// Something else may write these files too, so they are read again calmly.
 const DOWNLOADS_KEPT: Duration = Duration::from_secs(60);
+
+/// What was last seen of the catalogues' files. Every row of the list needs
+/// it in every frame, and finding out which drive a file is on costs far more
+/// than the look itself.
+#[derive(Default)]
+struct KeptLooks {
+    /// What the drives had said by then.
+    of: u64,
+    files: std::collections::HashMap<PathBuf, (Bounded<FileFacts>, Instant)>,
+}
+
+/// A file changed by something else is noticed within this time.
+const LOOKS_KEPT: Duration = Duration::from_secs(10);
 
 impl Counter {
     pub(super) fn putting_back(&self) -> bool {
@@ -141,6 +155,40 @@ impl DatSourcesPageState {
     /// Work that ends, or an action, may have changed what is installed.
     pub(super) fn read_downloads_again(&mut self) {
         self.status_counts.downloads.take();
+        self.look_at_files_again();
+    }
+
+    pub(super) fn look_at_files_again(&self) {
+        self.status_counts.looks.take();
+    }
+
+    /// What is known of a catalogue's file, following links. Never waits:
+    /// `None` until its drive has answered. Only answers are kept.
+    pub(super) fn look(&self, path: &Path) -> Option<Bounded<FileFacts>> {
+        let mut kept = self.status_counts.looks.borrow_mut();
+        let of = self.storage.facts_changed();
+        if kept.of != of {
+            *kept = KeptLooks {
+                of,
+                ..Default::default()
+            };
+        }
+        if let Some((look, at)) = kept.files.get(path)
+            && at.elapsed() < LOOKS_KEPT
+        {
+            return Some(look.clone());
+        }
+        let look = self.storage.stat(path, true).known();
+        match &look {
+            Some(answer @ (Bounded::Answered(_) | Bounded::Absent)) => {
+                kept.files
+                    .insert(path.to_path_buf(), (answer.clone(), Instant::now()));
+            }
+            _ => {
+                kept.files.remove(path);
+            }
+        }
+        look
     }
 
     fn downloads(&self) -> Downloads {

@@ -188,6 +188,7 @@ struct Shared {
     more: Condvar,
     workers: Mutex<usize>,
     jobs_run: AtomicU64,
+    facts_changed: AtomicU64,
     facts_refresh: Duration,
     job_overdue: Duration,
 }
@@ -233,6 +234,7 @@ impl StorageWatch {
             more: Condvar::new(),
             workers: Mutex::new(0),
             jobs_run: AtomicU64::new(0),
+            facts_changed: AtomicU64::new(0),
             facts_refresh: FACTS_REFRESH,
             job_overdue: JOB_OVERDUE,
         }))
@@ -524,7 +526,10 @@ impl StorageWatch {
                 match state.facts.get_mut(&key) {
                     Some((Bounded::Answered(_), at)) if unasked => *at = Instant::now(),
                     _ => {
-                        state.facts.insert(key, (answer, Instant::now()));
+                        let said = state.facts.insert(key, (answer.clone(), Instant::now()));
+                        if said.is_some_and(|(before, _)| before != answer) {
+                            watch.0.facts_changed.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 drop(state);
@@ -941,6 +946,12 @@ impl StorageWatch {
     /// tests that an unchanged file is not read again.
     pub fn jobs_run(&self) -> u64 {
         self.0.jobs_run.load(Ordering::Relaxed)
+    }
+
+    /// Moves whenever a drive said something else about a file than before:
+    /// who keeps answers of [`stat`](Self::stat) asks again then.
+    pub fn facts_changed(&self) -> u64 {
+        self.0.facts_changed.load(Ordering::Relaxed)
     }
 
     /// Readers started and not yet ended, in the child and in this
