@@ -396,6 +396,11 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
     } = facts;
     let (id, rows, ready, plan, arcade, reason) = (*id, *rows, *ready, *plan, *arcade, *reason);
     buckets.current_games += 1;
+    // "Not in this list" is no answer from a list added since: such a game is
+    // planned again, and the next pass reads it.
+    let another_list_waits = ready.contains(&id)
+        && !plan.settled_before.contains(&id)
+        && !plan.retry_later.contains(&id);
     let current = |verdict: &dyn Fn(&str) -> bool| {
         rows.iter()
             .any(|row| row.status == S::Current && verdict(&row.saved_verdict))
@@ -411,7 +416,9 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         buckets.verified_unconfirmed += 1;
     } else if current(&|v| matches!(v, "conflicting" | "ambiguous_multiple_candidates")) {
         buckets.needs_choice += 1;
-    } else if current(&|v| v == "no_match") || plan.not_listed_games.contains(&id) {
+    } else if (current(&|v| v == "no_match") && !another_list_waits)
+        || plan.not_listed_games.contains(&id)
+    {
         buckets.checked_no_match += 1;
     } else if *missing {
         // Its file is gone from this place and nothing current is saved for

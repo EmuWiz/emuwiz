@@ -2822,6 +2822,37 @@ mod first_matching {
             c.write();
         }
 
+        /// (ready to check, checked and not listed)
+        fn ready_and_not_listed(c: &C64Library) -> (usize, usize) {
+            c.f.sized();
+            let registry = c.registry();
+            let counts = crate::dat::collection_counts::collection_counts(
+                &c.f.db,
+                inputs_for(&registry, &c.f),
+            )
+            .unwrap();
+            assert!(counts.is_consistent(), "{counts:?}");
+            (counts.ready_to_check, counts.checked_no_match)
+        }
+
+        /// A "not found" game shows as ready while a list added since has
+        /// not been asked, and as not found again once it has answered.
+        #[test]
+        fn a_not_found_game_counts_as_ready_while_another_list_waits() {
+            let mut c = c64_checked_against_one_list();
+            let (ready, not_listed) = ready_and_not_listed(&c);
+            assert!(not_listed >= 1);
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            assert_eq!(ready_and_not_listed(&c), (ready + not_listed, 0));
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(ready_and_not_listed(&c), (ready, not_listed));
+        }
+
         /// The common set-up: one catalogue first, a second added later. The
         /// first list's "not found" must not stop the game being tried
         /// against the second, and the answer must then settle.
