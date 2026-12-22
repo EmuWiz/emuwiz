@@ -1372,3 +1372,58 @@ fn access_added_by_the_user_and_removed_by_the_user_follow_flatpaks_order() {
         "the user added it"
     );
 }
+
+fn linked_folder_fixture(name: &str) -> (PathBuf, PathBuf, Pcsx2Profile, Pcsx2BiosSelection) {
+    let root = fixture_root(name);
+    let profile_root = root.join("cfg");
+    let real = root.join("real-bios");
+    write_bios(&real, "x.bin", BIOS_BYTES);
+    symlink(&real, root.join("linked-bios")).unwrap();
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            root.join("linked-bios").display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let evidence = vec![record_for("synthetic", BIOS_BYTES)];
+    let selection = selected(&profile, &evidence);
+    (root, fs::canonicalize(real).unwrap(), profile, selection)
+}
+
+#[test]
+fn a_linked_folder_the_sandbox_already_sees_read_only_is_allowed() {
+    let (root, _real, profile, selection) = linked_folder_fixture("grants-link-ro");
+    let read_only = |_: &std::path::Path| FlatpakAccess::ReadOnly;
+    assert_eq!(
+        pcsx2_bios_read_grants_with(&profile, &selection, &read_only),
+        Ok(Vec::new())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_linked_folder_with_access_to_the_real_place_only_is_refused() {
+    let (root, real, profile, selection) = linked_folder_fixture("grants-link-real-only");
+    let real_only = move |path: &std::path::Path| {
+        if path.starts_with(&real) {
+            FlatpakAccess::ReadOnly
+        } else {
+            FlatpakAccess::None
+        }
+    };
+    let error = pcsx2_bios_read_grants_with(&profile, &selection, &real_only).unwrap_err();
+    assert!(error.contains("reached through a link"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dot_dot_cannot_hide_a_share_from_the_gate() {
+    use std::path::Path;
+    assert_eq!(
+        lexical_normal(Path::new("/home/u/a/../../../mnt/nas/bios")),
+        Path::new("/mnt/nas/bios"),
+        "the folded path starts at the share, so the gate treats it as remote"
+    );
+}

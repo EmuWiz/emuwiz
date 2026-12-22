@@ -569,7 +569,7 @@ fn select_in_folder_with(
     let folder = bios_root.to_path_buf();
     let (look_root, look_name, look_evidence) =
         (folder.clone(), configured.clone(), evidence.to_vec());
-    let answered = gate.ask(bios_root, move || {
+    let answered = gate.ask(&lexical_normal(bios_root), move || {
         resolve_in_folder(&look_root, look_name.as_deref(), &look_evidence)
     });
     let (outcome, fallback) = answered.unwrap_or_else(|| {
@@ -710,9 +710,17 @@ pub fn pcsx2_bios_read_grants_with(
     selection: &Pcsx2BiosSelection,
     access: &dyn Fn(&Path) -> FlatpakAccess,
 ) -> Result<Vec<PathBuf>, String> {
-    let own = flatpak_own_folder(&profile.configuration_path)
-        .map(|own| fs::canonicalize(&own).unwrap_or(own));
-    let inside_own = |path: &Path| own.as_ref().is_some_and(|own| path.starts_with(own));
+    // PCSX2's own folder, as written and as it really is (`~/.var` may be a link).
+    let own_written = flatpak_own_folder(&profile.configuration_path);
+    let own_real = own_written
+        .as_ref()
+        .map(|own| fs::canonicalize(own).unwrap_or_else(|_| own.clone()));
+    let inside_own = |path: &Path| {
+        own_real.as_ref().is_some_and(|own| path.starts_with(own))
+            || own_written
+                .as_ref()
+                .is_some_and(|own| path.starts_with(own))
+    };
     let gate = PathGate::new();
     let did_not_answer = |what: &Path| {
         format!(
@@ -727,8 +735,9 @@ pub fn pcsx2_bios_read_grants_with(
     // has) counts: a start that worked before is not refused.
     let Pcsx2BiosVerificationOutcome::Verified(verified) = &selection.outcome else {
         let folder = selection.folder.clone();
-        let Some(real_folder) = gate.ask(&selection.folder, move || fs::canonicalize(&folder).ok())
-        else {
+        let Some(real_folder) = gate.ask(&lexical_normal(&selection.folder), move || {
+            fs::canonicalize(&folder).ok()
+        }) else {
             return Err(did_not_answer(&selection.folder));
         };
         let real_folder = real_folder.unwrap_or_else(|| selection.folder.clone());
@@ -745,7 +754,7 @@ pub fn pcsx2_bios_read_grants_with(
     let named = verified.path.clone();
     let name = named.file_name().map(std::ffi::OsString::from);
     let look = named.clone();
-    let found = gate.ask(&selection.folder, move || {
+    let found = gate.ask(&lexical_normal(&selection.folder), move || {
         let real_folder = fs::canonicalize(look.parent()?).ok()?;
         let real_file = fs::canonicalize(&look).ok()?;
         Some((real_folder, real_file))
@@ -757,7 +766,7 @@ pub fn pcsx2_bios_read_grants_with(
         Some(name) => real_folder.join(name),
         None => real_file.clone(),
     };
-    let needs = |path: &Path| !inside_own(path) && access(path) != FlatpakAccess::ReadWrite;
+    let needs = |path: &Path| !inside_own(path) && access(path) == FlatpakAccess::None;
     let wanted: Vec<PathBuf> = [by_name.clone(), real_file]
         .into_iter()
         .filter(|path| needs(path))
@@ -767,6 +776,25 @@ pub fn pcsx2_bios_read_grants_with(
             }
             all
         });
+    // The folder as PCSX2's settings name it (`..` folded). When it differs from
+    // the real folder (a link in its path), PCSX2 opens it by THAT name, so the
+    // configured path itself must be visible in the sandbox (or be inside the
+    // app's own folder); seeing only the real place is not enough.
+    let configured = lexical_normal(&selection.folder);
+    let through_link = configured != real_folder;
+    if through_link {
+        let named_here = configured.join(name_of(&named));
+        let seen = inside_own(&configured)
+            || access(&named_here) != FlatpakAccess::None
+            || access(&configured) != FlatpakAccess::None;
+        if !seen {
+            return Err(format!(
+                "PCSX2's BIOS folder {} is reached through a link to {}; give PCSX2 the real folder in its settings so the sandbox can open it",
+                tidy(&selection.folder),
+                real_folder.display()
+            ));
+        }
+    }
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
@@ -777,21 +805,12 @@ pub fn pcsx2_bios_read_grants_with(
             tidy(&named)
         ));
     }
-    // The folder as PCSX2's settings name it (`..` folded) must be the real
-    // folder: a link in the folder's own path would not exist inside the
-    // sandbox. Only matters when the named path itself needs a grant.
-    if wanted.contains(&by_name) && lexical_normal(&selection.folder) != real_folder {
-        return Err(format!(
-            "PCSX2's BIOS folder {} is reached through a link to {}; give PCSX2 the real folder in its settings so the sandbox can open it",
-            tidy(&selection.folder),
-            real_folder.display()
-        ));
-    }
     Ok(wanted)
 }
 
 /// `a/b/../c` as `a/c` without touching the disk (a link in the path is not followed).
-fn lexical_normal(path: &Path) -> PathBuf {
+/// The gate judges local or remote by this, so `..` cannot hide a share.
+pub fn lexical_normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -819,7 +838,7 @@ pub fn pcsx2_bios_read_only_note(
     // The folder's real place is looked up through the gate: a share that does
     // not answer gives no note, never a wait.
     let looked = selection.folder.clone();
-    let folder = PathGate::new().ask(&selection.folder, move || {
+    let folder = PathGate::new().ask(&lexical_normal(&selection.folder), move || {
         fs::canonicalize(&looked).unwrap_or(looked)
     })?;
     let own = fs::canonicalize(&own).unwrap_or(own);
@@ -854,3 +873,9 @@ pub fn pcsx2_profile_bios_inputs(profile: &Pcsx2Profile) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests;
+
+fn name_of(path: &Path) -> std::ffi::OsString {
+    path.file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_default()
+}

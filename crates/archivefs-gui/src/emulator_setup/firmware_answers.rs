@@ -156,7 +156,9 @@ fn stamp(paths: &[PathBuf], wall_now: SystemTime) -> Option<Vec<Watched>> {
         // share that does not answer gives no stamp (the answers then fall
         // back to the timer) instead of a wait with no limit.
         let looked = path.clone();
-        let watched = gate.ask(path, move || look_at(&looked)).flatten()?;
+        // The gate judges local or remote by the path text, so `..` is folded first.
+        let judged = archivefs_core::patch_manager::lexical_normal(path);
+        let watched = gate.ask(&judged, move || look_at(&looked)).flatten()?;
         if unsettled(&watched.itself)
             || unsettled(&watched.target)
             || watched
