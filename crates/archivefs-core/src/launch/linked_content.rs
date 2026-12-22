@@ -132,6 +132,14 @@ impl StagedForLaunch {
             let _ = crate::launch::linked_media::retire_linked_media(staged);
         }
     }
+
+    /// [`Self::retire`] on its own thread, for a window that polls every
+    /// frame: looking at the running programs never waits on its thread.
+    pub fn retire_in_background(&mut self) {
+        if let Some(staged) = self.0.take() {
+            crate::launch::linked_media::retire_linked_media_in_background(staged);
+        }
+    }
 }
 
 /// Immediately before a spawn: when `row` is a linked multi-file game, stages
@@ -162,7 +170,13 @@ pub fn stage_linked_media_in(
         return Ok(StagedForLaunch(None));
     };
     // Layouts a crashed earlier launch left behind (never one in use).
-    let _ = linked_media::retire_idle_linked_layouts(root);
+    let tidy = linked_media::retire_idle_linked_layouts(root);
+    if !tidy.busy.is_empty() {
+        log::info!(
+            "linked-game clean-up left {} layout(s) that another launch or a running game still uses",
+            tidy.busy.len()
+        );
+    }
     let staged = linked_media::stage_linked_media(root, &media)?;
     let handed_over = match arguments
         .iter_mut()

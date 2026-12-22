@@ -737,6 +737,15 @@ impl Backend {
                     &command,
                     Command::CardRestore(job)
                         if matches!(**job, super::card_restore::Job::Create { off_queue: true, .. })
+                ) || matches!(
+                    &command,
+                    // One Xbox game's backup reads the whole drive twice.
+                    Command::XboxSaves(job)
+                        if matches!(
+                            **job,
+                            super::xbox_saves::Job::MeasureGame { .. }
+                                | super::xbox_saves::Job::BackupGame { .. }
+                        )
                 ) {
                     let (sent, repaint) = (answers.clone(), context.clone());
                     let started = std::thread::Builder::new().spawn_worker_thread(move || {

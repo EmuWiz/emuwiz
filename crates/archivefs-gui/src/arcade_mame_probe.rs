@@ -395,6 +395,12 @@ fn note_answer_dropped() {
     ANSWERS_DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Counts one dropped answer, as the probe does when a set changes.
+#[cfg(test)]
+pub(crate) fn note_answer_dropped_for_test() {
+    note_answer_dropped();
+}
+
 pub(crate) fn answers_dropped() -> u64 {
     ANSWERS_DROPPED.load(Ordering::Relaxed)
 }
