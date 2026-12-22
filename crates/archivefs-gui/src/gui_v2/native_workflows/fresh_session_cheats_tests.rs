@@ -132,6 +132,36 @@ fn fresh_session_opens_the_game_without_loading_the_library() {
     ));
 }
 
+/// Reached from the Cheats centre, never through Game details: the page itself
+/// makes this game the one the readiness checks belong to, so Play's pick for
+/// it can be read, and a pick that is not there yet is "not checked", never a
+/// guess from RetroArch's settings file.
+#[test]
+fn the_cheats_page_selects_its_game_and_waits_for_play() {
+    let root = tempfile::tempdir().unwrap();
+    let first = game_file(&root, "first.chd");
+    let second = game_file(&root, "second.chd");
+    let context = egui::Context::default();
+    let mut workflows = fresh(&context);
+    assert!(workflows.selected.is_none());
+    let game = Game::from_archive(row(&first, "PlayStation"));
+    frame(&context, &mut workflows, &game);
+    assert_eq!(workflows.selected.as_deref(), Some(first.as_path()));
+    assert_eq!(
+        workflows.app.archive_context.focused.as_deref(),
+        Some(first.as_path())
+    );
+    // Nothing has said which RetroArch and core Play uses yet.
+    assert_eq!(
+        workflows.app.cheat_play_pick(&first),
+        crate::cheats_mods::play_pick::PlayPick::NotChecked
+    );
+    // Another game takes the selection with it.
+    let other = Game::from_archive(row(&second, "PlayStation"));
+    frame(&context, &mut workflows, &other);
+    assert_eq!(workflows.selected.as_deref(), Some(second.as_path()));
+}
+
 #[test]
 fn fresh_session_follows_another_game_an_emulator_choice_and_a_system_change() {
     let root = tempfile::tempdir().unwrap();

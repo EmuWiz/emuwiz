@@ -3735,11 +3735,18 @@ impl NativeWorkflows {
                 None,
             );
         }
+        // The game on this page is the game the readiness checks belong to
+        // (also when it was reached from the Cheats centre, not Game
+        // details), and Play's pick is read from the one launch input the
+        // window already remembers: no plan is built here every frame.
+        let shown = self.readiness_for_cheats(ui.ctx(), game);
+        self.app
+            .take_play_pick(&game.archive.absolute_path, Some(&*shown));
         self.app
             .open_catalogued_cheats_workspace(ui.ctx(), &game.archive);
         // Same stale-target refresh as Classic's reconcile step.
         self.app
-            .refresh_cheat_workflow_after_target_change(ui.ctx());
+            .refresh_cheat_workflow_after_target_change(ui.ctx(), Some(&*shown));
         if let Some(retained) = self
             .app
             .cheat_workflow
@@ -5321,6 +5328,25 @@ impl NativeWorkflows {
             .and_then(|workflow| workflow.transaction_notice.clone())
             .filter(|notice| notice.to_ascii_lowercase().contains("failed"));
         observe_cheat_activity_state(activity, &mut self.cheat_job, state, error);
+    }
+
+    /// Makes `game` the game the readiness checks belong to and starts them,
+    /// as Game details does, and returns the launch input to read Play's pick
+    /// from (remembered across frames, never built for each one). Without the
+    /// source answering, or before the evidence is in, that input says
+    /// nothing yet, and nothing is written for it.
+    fn readiness_for_cheats(
+        &mut self,
+        context: &egui::Context,
+        game: &crate::gui_v2::library::Game,
+    ) -> std::rc::Rc<launch_readiness_page::LaunchReadinessInput> {
+        let path = game.archive.absolute_path.as_path();
+        self.selected_game = Some(game.archive.id);
+        self.select(path);
+        if self.source_check.borrow_mut().open(path, Some(context)) {
+            self.start_launch_readiness_with(context, false);
+        }
+        self.shown_launch_input().input
     }
 
     fn select(&mut self, path: &Path) {

@@ -13,32 +13,79 @@ use archivefs_core::patch_manager::RetroArchCheatSetupDiscovery;
 use super::add_to_retroarch::Target;
 use crate::*;
 
-/// The RetroArch copy and core Play picked for a game. Empty while Play has
-/// not settled on one, or uses another emulator.
+/// What Play settled on for a game, as far as cheats are concerned. Four
+/// different answers, because each needs a different thing done: wait, ask the
+/// person, or say it is another emulator.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PlayPick(Option<Box<LaunchCandidate>>);
+pub(crate) enum PlayPick {
+    /// Play's plan for this game has not been read yet (or RetroArch has not
+    /// been looked at). Nothing is known: wait, and write nothing.
+    #[default]
+    NotChecked,
+    /// Play's plan is there, but no single way of starting the game stands
+    /// out (two copies or cores that fit equally well).
+    Tie,
+    /// Play starts the game in an emulator other than RetroArch.
+    OtherEmulator,
+    /// Play starts the game in this RetroArch copy and core.
+    RetroArch(Box<LaunchCandidate>),
+}
 
-/// The same pick when it starts the same copy and core: a changed warning on
-/// the plan is not another pick.
+/// The same pick when it says the same: a changed warning on the plan is not
+/// another pick.
 impl PartialEq for PlayPick {
     fn eq(&self, other: &Self) -> bool {
-        self.0.as_ref().map(|c| &c.target) == other.0.as_ref().map(|c| &c.target)
+        match (self, other) {
+            (Self::NotChecked, Self::NotChecked)
+            | (Self::Tie, Self::Tie)
+            | (Self::OtherEmulator, Self::OtherEmulator) => true,
+            (Self::RetroArch(a), Self::RetroArch(b)) => a.target == b.target,
+            _ => false,
+        }
     }
 }
 impl Eq for PlayPick {}
 
+const NOT_CHECKED: &str = "EmuWiz has not finished checking which RetroArch and core Play starts \
+     this game in, so nothing was changed. Wait a moment, then try again.";
+const TIE: &str = "EmuWiz cannot tell which RetroArch and core Play starts for this game, so \
+     nothing was changed. Open Emulators or this game's Play page, choose one, then try again.";
+const OTHER_EMULATOR: &str = "Play starts this game in another emulator, not RetroArch, so these \
+     cheats would do nothing. Nothing was changed.";
+
 impl PlayPick {
-    fn of(candidate: Option<&LaunchCandidate>) -> Self {
-        Self(
-            candidate
-                .filter(|c| matches!(c.target, LaunchTarget::RetroArchCore { .. }))
-                .cloned()
-                .map(Box::new),
-        )
+    /// What Play's plan settled on: the candidate it would start (`None`: no
+    /// single one stands out).
+    pub(crate) fn of(candidate: Option<&LaunchCandidate>) -> Self {
+        match candidate {
+            None => Self::Tie,
+            Some(c) if matches!(c.target, LaunchTarget::RetroArchCore { .. }) => {
+                Self::RetroArch(Box::new(c.clone()))
+            }
+            Some(_) => Self::OtherEmulator,
+        }
+    }
+
+    /// The pick a launch input stands for; `None` while it says nothing yet
+    /// (the game's evidence or RetroArch's scan is not in).
+    pub(crate) fn from_input(input: &launch_readiness_page::LaunchReadinessInput) -> Option<Self> {
+        match input {
+            launch_readiness_page::LaunchReadinessInput::Plan {
+                plan,
+                retroarch_scanned: true,
+                ..
+            } => Some(Self::of(
+                crate::gui_v2::launch_readiness_summary::selected_candidate(plan),
+            )),
+            _ => None,
+        }
     }
 
     pub(crate) fn core(&self) -> Option<&str> {
-        match &self.0.as_ref()?.target {
+        let Self::RetroArch(candidate) = self else {
+            return None;
+        };
+        match &candidate.target {
             LaunchTarget::RetroArchCore { core_stem, .. } => Some(core_stem),
             LaunchTarget::Standalone { .. } => None,
         }
@@ -46,7 +93,10 @@ impl PlayPick {
 
     /// The picked copy among the usable profiles of the cheats page.
     pub(crate) fn profile_id(&self, discovery: &RetroArchCheatSetupDiscovery) -> Option<String> {
-        let LaunchTarget::RetroArchCore { profile, .. } = &self.0.as_ref()?.target else {
+        let Self::RetroArch(candidate) = self else {
+            return None;
+        };
+        let LaunchTarget::RetroArchCore { profile, .. } = &candidate.target else {
             return None;
         };
         discovery
@@ -61,29 +111,17 @@ impl PlayPick {
 }
 
 /// Refuses `target` unless Play uses that RetroArch and core now. Reads the
-/// saved choice and the folders again, so call it from a worker.
+/// saved choice and the folders again, so call it from a worker. Every answer
+/// but "this RetroArch and core" is a refusal that says what to do.
 // Tests pass their own answer: this one reads the person's own folders.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn plays_here(target: &Target) -> Result<(), String> {
-    match &target.plays.0 {
-        Some(candidate) => same_as_play(target, &installation_for_play(candidate)),
-        None => only_copy(
-            target,
-            &archivefs_core::cheat_finder::native_export::only_retroarch()?,
-        ),
+    match &target.plays {
+        PlayPick::RetroArch(candidate) => same_as_play(target, &installation_for_play(candidate)),
+        PlayPick::NotChecked => Err(NOT_CHECKED.into()),
+        PlayPick::Tie => Err(TIE.into()),
+        PlayPick::OtherEmulator => Err(OTHER_EMULATOR.into()),
     }
-}
-
-/// Play has not settled on a RetroArch, so only the one there is will do.
-fn only_copy(target: &Target, settings_file: &Path) -> Result<(), String> {
-    if target.configuration.as_deref() == Some(settings_file) {
-        return Ok(());
-    }
-    Err(
-        "This is no longer the RetroArch EmuWiz uses, so nothing was changed. Look for \
-         RetroArch again on this page, then try again."
-            .into(),
-    )
 }
 
 fn same_as_play(target: &Target, play: &PlayInstallation) -> Result<(), String> {
@@ -144,10 +182,43 @@ impl ArchiveFsApp {
             .unwrap_or_default()
     }
 
-    /// Takes over what Play's plan says for the game on the cheats page. While
-    /// there is no plan (the game is still being read) the last pick stands;
-    /// it is checked again before anything is written.
-    pub(super) fn refresh_cheat_play_pick(&mut self) {
+    /// Takes over what Play's plan says for `archive`, when it is the game the
+    /// readiness belongs to. `shown` is the launch input the window already
+    /// has (built once and remembered, never built here); without one (Classic)
+    /// the plan is built now. While there is no plan yet (the game is still
+    /// being read) the last pick stands; it is checked again before anything is
+    /// written.
+    pub(crate) fn take_play_pick(
+        &mut self,
+        archive: &Path,
+        shown: Option<&launch_readiness_page::LaunchReadinessInput>,
+    ) {
+        if self.archive_context.focused.as_deref() != Some(archive) {
+            return;
+        }
+        let built;
+        let input = match shown {
+            Some(input) => input,
+            None => {
+                let live = match &self.state {
+                    LoadState::Ready(data) => Some(data.as_ref()),
+                    LoadState::Loading { previous, .. } => previous.as_deref(),
+                    LoadState::Error(_) => None,
+                };
+                built = self.build_launch_readiness_input(live);
+                &built
+            }
+        };
+        if let Some(pick) = PlayPick::from_input(input) {
+            self.cheat_play_pick = Some((archive.to_path_buf(), pick));
+        }
+    }
+
+    /// Gives the open cheats workflow Play's pick for its game.
+    pub(super) fn refresh_cheat_play_pick(
+        &mut self,
+        shown: Option<&launch_readiness_page::LaunchReadinessInput>,
+    ) {
         let Some(archive) = self
             .cheat_workflow
             .as_ref()
@@ -156,21 +227,7 @@ impl ArchiveFsApp {
         else {
             return;
         };
-        if self.archive_context.focused.as_deref() == Some(archive.as_path()) {
-            let live = match &self.state {
-                LoadState::Ready(data) => Some(data.as_ref()),
-                LoadState::Loading { previous, .. } => previous.as_deref(),
-                LoadState::Error(_) => None,
-            };
-            if let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } =
-                self.build_launch_readiness_input(live)
-            {
-                let pick = PlayPick::of(
-                    crate::gui_v2::launch_readiness_summary::selected_candidate(&plan),
-                );
-                self.cheat_play_pick = Some((archive.clone(), pick));
-            }
-        }
+        self.take_play_pick(&archive, shown);
         let pick = self.cheat_play_pick(&archive);
         if let Some(workflow) = self.cheat_workflow.as_mut() {
             workflow.routing.plays = pick;

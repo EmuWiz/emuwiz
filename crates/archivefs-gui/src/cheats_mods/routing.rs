@@ -273,12 +273,15 @@ impl ArchiveFsApp {
     /// preview, review or confirmation built for the old target) is
     /// discarded and rebuilt for the current target, so the user can preview
     /// again without reselecting the emulator. Never interrupts an apply in
-    /// flight or a busy adapter task. Returns whether it rebuilt.
+    /// flight or a busy adapter task. Returns whether it rebuilt. `shown` is the
+    /// launch input the window already has for the game (Blue); Classic gives
+    /// none and the plan is built here.
     pub(crate) fn refresh_cheat_workflow_after_target_change(
         &mut self,
         context: &egui::Context,
+        shown: Option<&launch_readiness_page::LaunchReadinessInput>,
     ) -> bool {
-        self.refresh_cheat_play_pick();
+        self.refresh_cheat_play_pick(shown);
         let Some(workflow) = self.cheat_workflow.as_ref() else {
             return false;
         };

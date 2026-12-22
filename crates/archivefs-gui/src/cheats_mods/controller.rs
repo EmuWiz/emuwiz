@@ -6067,7 +6067,7 @@ impl ArchiveFsApp {
         // A changed emulator or RetroArch core (for example after a rescan)
         // rebuilds the workflow so no preview built for the old target
         // survives and a fresh one can be generated.
-        self.refresh_cheat_workflow_after_target_change(context);
+        self.refresh_cheat_workflow_after_target_change(context, None);
     }
 
     /// Applies the profile chooser's highlighted candidate: selects it,

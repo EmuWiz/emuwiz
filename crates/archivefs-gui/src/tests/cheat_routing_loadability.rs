@@ -1098,7 +1098,7 @@ fn the_page_offers_the_cores_once_retroarch_has_been_scanned() {
     let ctx = egui::Context::default();
     let refreshed = (0..200).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(10));
-        app.refresh_cheat_workflow_after_target_change(&ctx)
+        app.refresh_cheat_workflow_after_target_change(&ctx, None)
     });
     assert!(refreshed);
     let workflow = app.cheat_workflow.as_ref().unwrap();
@@ -1107,7 +1107,7 @@ fn the_page_offers_the_cores_once_retroarch_has_been_scanned() {
         offered.contains(&CheatRouteTarget::retroarch(Some("pcsx_rearmed"))),
         "{offered:?}"
     );
-    assert!(!app.refresh_cheat_workflow_after_target_change(&ctx));
+    assert!(!app.refresh_cheat_workflow_after_target_change(&ctx, None));
 }
 
 /// With the catalogue fetched, neither way of looking at RetroArch cheats

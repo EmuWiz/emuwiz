@@ -116,8 +116,84 @@ fn nothing_goes_anywhere_when_play_cannot_say_which_copy() {
         assert!(why.contains(said) && why.contains(next), "{why}");
         assert!(why.contains("nothing was changed"), "{why}");
     }
-    assert!(only_copy(&target, Path::new("/native/retroarch.cfg")).is_ok());
-    assert!(only_copy(&target, Path::new("/flatpak/retroarch.cfg")).is_err());
+}
+
+/// Each answer that is not "this RetroArch and core" refuses, and says why.
+#[test]
+fn plays_here_waits_ties_and_other_emulators_write_nothing() {
+    let mut target = cheats_for("native", "swanstation");
+    // Not checked yet: no guess from the settings file, a wait.
+    target.plays = PlayPick::NotChecked;
+    let why = plays_here(&target).unwrap_err();
+    assert!(
+        why.contains("not finished checking") && why.contains("nothing was changed"),
+        "{why}"
+    );
+    target.plays = PlayPick::Tie;
+    let why = plays_here(&target).unwrap_err();
+    assert!(
+        why.contains("cannot tell which RetroArch and core"),
+        "{why}"
+    );
+    target.plays = PlayPick::of(Some(&standalone()));
+    assert_eq!(target.plays, PlayPick::OtherEmulator);
+    let why = plays_here(&target).unwrap_err();
+    assert!(why.contains("another emulator"), "{why}");
+    assert_eq!(PlayPick::of(None), PlayPick::Tie);
+    assert_eq!(PlayPick::default(), PlayPick::NotChecked);
+    assert_eq!(PlayPick::Tie.core(), None);
+}
+
+fn standalone() -> LaunchCandidate {
+    let mut c = pick(ProfileKind::Native, "swanstation");
+    c.target = LaunchTarget::Standalone {
+        adapter_id: "duckstation",
+        profile_id: "x".into(),
+        profile_path: None,
+    };
+    c
+}
+
+fn plan_input(
+    candidate: LaunchCandidate,
+    scanned: bool,
+) -> crate::launch_readiness_page::LaunchReadinessInput {
+    let mut input = crate::gui_v2::launch_readiness_summary::tests::plan(vec![candidate]);
+    if let crate::launch_readiness_page::LaunchReadinessInput::Plan {
+        retroarch_scanned, ..
+    } = &mut input
+    {
+        *retroarch_scanned = scanned;
+    }
+    input
+}
+
+/// What the window's remembered launch input says becomes the pick; an input
+/// that says nothing yet (evidence or RetroArch not read) changes nothing.
+#[test]
+fn the_pick_comes_from_the_launch_input_and_waits_for_it() {
+    use crate::launch_readiness_page::LaunchReadinessInput;
+    let swan = pick(ProfileKind::Native, "swanstation");
+    assert_eq!(
+        PlayPick::from_input(&plan_input(swan.clone(), true)),
+        Some(PlayPick::of(Some(&swan)))
+    );
+    assert_eq!(PlayPick::from_input(&plan_input(swan.clone(), false)), None);
+    assert_eq!(
+        PlayPick::from_input(&LaunchReadinessInput::EvidenceNotLoaded),
+        None
+    );
+    assert_eq!(
+        PlayPick::from_input(&plan_input(standalone(), true)),
+        Some(PlayPick::OtherEmulator)
+    );
+    // Two equally good cores: a tie, not a guess.
+    let mut two = plan_input(swan.clone(), true);
+    if let LaunchReadinessInput::Plan { plan, .. } = &mut two {
+        plan.candidates
+            .push(pick(ProfileKind::Native, "pcsx_rearmed"));
+    }
+    assert_eq!(PlayPick::from_input(&two), Some(PlayPick::Tie));
 }
 
 #[test]
@@ -132,7 +208,7 @@ fn the_page_starts_with_the_copy_play_uses() {
         Some("flatpak-user")
     );
     assert_eq!(plays_flatpak.core(), Some("swanstation"));
-    assert_eq!(PlayPick::default().profile_id(&discovery), None);
+    assert_eq!(PlayPick::NotChecked.profile_id(&discovery), None);
     // A new warning on the plan is not another pick; another core is.
     let mut warned = pick(ProfileKind::Flatpak, "swanstation");
     warned.readiness = LaunchReadiness::ReadyWithWarnings;
