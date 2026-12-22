@@ -619,15 +619,22 @@ mod hero_tests {
         let ctx = egui::Context::default();
         let mut height = 0.0;
         for _ in 0..2 {
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let before = ui.min_rect().height();
+                    let before = ui.cursor().top();
                     if art {
                         hero_banner_art(ui, "Save Centre", "Your saves in one place.", None, None);
                     } else {
                         hero_banner(ui, "Save Centre", "Your saves in one place.", None);
                     }
-                    height = ui.min_rect().height() - before;
+                    height = ui.cursor().top() - before;
                 });
             });
         }
