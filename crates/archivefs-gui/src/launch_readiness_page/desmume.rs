@@ -281,7 +281,6 @@ mod tests {
     use super::*;
     use archivefs_core::launch::{CandidatePreference, FirmwareReadiness, LaunchContentRef};
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture(
         code: i32,
@@ -297,8 +296,10 @@ mod tests {
         homebrew[0x0c..0x10].copy_from_slice(b"EWZP");
         std::fs::write(&game, homebrew).unwrap();
         let executable = dir.path().join("desmume");
-        std::fs::write(&executable, format!("#!/bin/sh\nexit {code}\n")).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::launch_readiness_page::script_for_tests::write_executable(
+            &executable,
+            format!("#!/bin/sh\nexit {code}\n"),
+        );
         let roots = DesmumeProfileDiscoveryRoots {
             explicit_executables: vec![executable.clone()],
             path_env: None,

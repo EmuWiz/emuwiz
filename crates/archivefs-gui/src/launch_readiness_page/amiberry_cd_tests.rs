@@ -1,6 +1,5 @@
 use super::*;
 use archivefs_core::launch::{CanonicalIdentityStatus, LaunchPlanSummary};
-use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 struct Fixture {
     root: tempfile::TempDir,
@@ -15,8 +14,10 @@ fn fixture() -> Fixture {
     let exe = root.path().join("amiberry");
     let profile = root.path().join("test.uae");
     std::fs::write(&media, b"synthetic CD32 ISO fixture").unwrap();
-    std::fs::write(&exe, b"#!/bin/sh\necho synthetic >&2\nexit 9\n").unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::launch_readiness_page::script_for_tests::write_executable(
+        &exe,
+        b"#!/bin/sh\necho synthetic >&2\nexit 9\n",
+    );
     std::fs::write(root.path().join("main.rom"), b"synthetic main").unwrap();
     std::fs::write(root.path().join("extended.rom"), b"synthetic ext").unwrap();
     std::fs::write(&profile,format!("chipset_compatible=CD32\ncdimage0={}\nkickstart_rom_file={}\nkickstart_ext_rom_file={}\n",media.display(),root.path().join("main.rom").display(),root.path().join("extended.rom").display())).unwrap();
