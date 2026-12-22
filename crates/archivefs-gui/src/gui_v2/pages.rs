@@ -760,7 +760,11 @@ impl App {
                                 .as_mut()
                                 .is_some_and(|workflows| workflows.take_open_dat_details())
                                 || self.review.dat_context.is_some();
-                            egui::CollapsingHeader::new("Details")
+                            let jumps = self
+                                .native_workflows
+                                .as_mut()
+                                .is_some_and(|workflows| *workflows.jump_to_catalogues());
+                            let details = egui::CollapsingHeader::new("Details")
                                 .id_salt("dat-page-details")
                                 // Page tests look at what is inside.
                                 .default_open(cfg!(test))
@@ -772,6 +776,16 @@ impl App {
                                         self.go(Route::TosecInventory);
                                     }
                                 });
+                            // While it slides open only a strip of it counts as
+                            // page, and a jump ends there: jump until all of it
+                            // is there.
+                            if jumps
+                                && !details.fully_open()
+                                && let Some(workflows) = self.native_workflows.as_mut()
+                            {
+                                *workflows.jump_to_catalogues() = true;
+                                ui.ctx().request_repaint();
+                            }
                         }
                         Route::Section(Section::Artwork) => self.artwork_metadata(ui, None),
                         Route::Section(Section::Mods) => self.mods_page(ui, None),
