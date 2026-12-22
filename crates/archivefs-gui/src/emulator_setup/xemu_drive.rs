@@ -415,20 +415,36 @@ mod tests {
         assert!(said.starts_with(&honest), "flatpak chosen: {said}");
         assert!(!said.contains("stay where they were"), "{said}");
         // Nothing chosen and no program setting: the drive before is the one
-        // Play itself used then (here xemu-kvm in ~/Applications, found as
-        // the ordinary copy), noted first or read from the program setting.
+        // Play itself used then, noted first or read from the program
+        // setting. Play's rule (`pick_xemu`, unchanged since dev.10.4)
+        // prefers the Flatpak when it can start, which needs the host's
+        // `/usr/bin/flatpak`; on a computer without it xemu-kvm is the only
+        // copy. Either way that drive is named, never another.
         set_in_memory_for_test("xemu", None);
         let mut state = EmulatorReadinessState::default();
         state.xemu_drive.test_roots = Some(xbox.roots.clone());
         let used_before = state.read_xemu().ok().and_then(|(_, drive)| drive);
-        assert!(
-            used_before.is_some(),
-            "Play uses an xemu with nothing chosen"
+        let flatpak_can_start = std::path::Path::new("/usr/bin/flatpak").is_file();
+        let play_drive = if flatpak_can_start {
+            &xbox.flatpak_drive
+        } else {
+            &xbox.kvm_drive
+        };
+        assert_eq!(
+            used_before.as_deref(),
+            Some(play_drive.as_path()),
+            "with nothing chosen Play uses the Flatpak when it can start (flatpak {flatpak_can_start})"
         );
         let expected = what_changed(used_before.as_deref(), Some(&xbox.kvm_drive));
         for note in [true, false] {
             let said = choose_kvm(&xbox, None, note);
             assert_eq!(said, expected, "nothing chosen, noted {note}");
+            if flatpak_can_start {
+                assert!(
+                    said.starts_with(&honest),
+                    "nothing chosen, noted {note}: {said}"
+                );
+            }
         }
     }
 }
