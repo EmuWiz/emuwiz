@@ -347,13 +347,17 @@ impl KnownView {
         self.poll(ctx);
     }
 
-    pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn show_in_museum(
+        &mut self,
+        ui: &mut egui::Ui,
+        artwork: Option<&mut super::artwork::Artwork>,
+    ) {
         self.poll(ui.ctx());
         self.explore.poll(ui.ctx());
         self.code.poll();
         self.poll_refresh(ui.ctx());
         let Some(game) = self.museum_game.take() else {
-            if !self.show_gallery(ui) {
+            if !self.show_gallery(ui, artwork) {
                 self.show_with(ui, None, false);
             }
             return;
