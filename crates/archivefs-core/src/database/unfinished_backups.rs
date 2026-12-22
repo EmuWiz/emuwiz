@@ -8,7 +8,11 @@
 //!
 //! While a copy is being made, the process holds an advisory lock on the
 //! temporary file. The operating system releases it when the process ends,
-//! however it ends. [`remove_unfinished_library_backups`] (run once, off the
+//! however it ends. On a network or other remote filesystem no lock is taken
+//! and nothing is ever removed: there `flock` becomes a server-side byte-range
+//! lock on the whole file (NFS emulates it that way; on CIFS such locks are
+//! mandatory), which can clash with the locks SQLite itself takes on the same
+//! file, and which closing any other descriptor of the file would drop. [`remove_unfinished_library_backups`] (run once, off the
 //! window thread, at the next start) removes only a temporary copy that:
 //!
 //! - has exactly EmuWiz's own temporary name for this library
@@ -40,25 +44,69 @@ pub(super) fn unfinished_name(stem: &str, suffix: &str) -> String {
     format!("{stem}{UNFINISHED}{suffix}")
 }
 
-/// Marks the copy as in use by this process until the file is closed.
-pub(super) fn hold_in_progress(file: &fs::File) -> bool {
+/// What marking a copy as in use came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InUse {
+    /// This process holds the lock until the file is closed.
+    Held,
+    /// Another process holds it: the file is not ours to use.
+    ByAnother,
+    /// No lock was taken (remote storage, or the filesystem has no locks).
+    NoLock,
+}
+
+/// Marks the copy as in use by this process until the file is closed. On
+/// remote storage (the existing storage detection) nothing is locked.
+pub(super) fn hold_in_progress(file: &fs::File, folder: &Path) -> InUse {
+    if crate::identity_source::hashing::is_remote(folder) {
+        return InUse::NoLock;
+    }
     // SAFETY: flock on a descriptor the caller owns; released when it closes.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        InUse::Held
+    } else if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+        InUse::ByAnother
+    } else {
+        InUse::NoLock
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: runs on the copying thread once the copy has been claimed
+    /// and before it starts, with the temporary file's path.
+    pub(super) static AFTER_CLAIM: std::cell::RefCell<Option<Box<dyn FnMut(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Lets a test look at the claimed copy before it is made. Nothing otherwise.
+pub(super) fn claimed_for_test(partial: &Path) {
+    #[cfg(test)]
+    AFTER_CLAIM.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(partial);
+        }
+    });
+    #[cfg(not(test))]
+    let _ = partial;
 }
 
 /// Gives a finished temporary copy its final name without ever replacing
 /// something that is already there.
+///
+/// One atomic no-replace rename (the one the rename transactions use). Where
+/// the filesystem cannot do that, a hard link, which also refuses an existing
+/// name. If neither is possible it is an error: it never falls back to a
+/// check followed by a rename.
 pub(super) fn publish_without_replacing(partial: &Path, final_path: &Path) -> io::Result<()> {
-    match fs::hard_link(partial, final_path) {
-        Ok(()) => fs::remove_file(partial),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-        // A folder that cannot make links: rename, after checking the name is free.
-        Err(_) => {
-            if fs::symlink_metadata(final_path).is_ok() {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            fs::rename(partial, final_path)
-        }
+    use crate::dat::rename_apply::noclobber::{NoClobberError, rename_noreplace};
+    match rename_noreplace(partial, final_path) {
+        Ok(()) => Ok(()),
+        Err(NoClobberError::DestinationExists) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(_) => match fs::hard_link(partial, final_path) {
+            Ok(()) => fs::remove_file(partial),
+            Err(error) => Err(error),
+        },
     }
 }
 
@@ -108,6 +156,11 @@ pub fn remove_unfinished_library_backups(
     if !fs::symlink_metadata(database_path).is_ok_and(|meta| meta.file_type().is_file()) {
         return removed;
     }
+    // Remote storage: no lock was ever taken there, so nothing proves a copy
+    // unfinished. Leave everything.
+    if crate::identity_source::hashing::is_remote(folder) {
+        return removed;
+    }
     let Ok(entries) = fs::read_dir(folder) else {
         return removed;
     };
@@ -150,7 +203,7 @@ pub fn remove_unfinished_library_backups(
             continue;
         }
         // In use by another running EmuWiz: leave it.
-        if !hold_in_progress(&file) {
+        if hold_in_progress(&file, folder) != InUse::Held {
             continue;
         }
         if fs::remove_file(&path).is_ok() {
@@ -162,7 +215,10 @@ pub fn remove_unfinished_library_backups(
             let mut journal = path.as_os_str().to_os_string();
             journal.push("-journal");
             let journal = PathBuf::from(journal);
-            if fs::symlink_metadata(&journal).is_ok_and(|meta| meta.file_type().is_file()) {
+            // Only a plain file with one name that is ours, never a link.
+            if fs::symlink_metadata(&journal).is_ok_and(|meta| {
+                meta.file_type().is_file() && meta.nlink() == 1 && meta.uid() == me
+            }) {
                 let _ = fs::remove_file(journal);
             }
             removed.push(path);
@@ -274,7 +330,7 @@ mod tests {
         let partial = folder.old(PARTIAL);
         // The other EmuWiz holds the lock while it writes.
         let writer = fs::OpenOptions::new().write(true).open(&partial).unwrap();
-        assert!(hold_in_progress(&writer));
+        assert_eq!(hold_in_progress(&writer, folder.dir.path()), InUse::Held);
         assert!(folder.clean().is_empty());
         assert!(partial.exists());
         // Once that process ends (the lock is released), it is unfinished.
@@ -339,6 +395,71 @@ mod tests {
         fs::remove_file(folder.path(LIBRARY)).unwrap();
         assert!(folder.clean().is_empty());
         assert!(partial.exists());
+    }
+
+    #[test]
+    fn a_copy_holds_its_lock_and_uses_only_the_temporary_name_while_it_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join(LIBRARY);
+        drop(crate::Database::open_or_create(&library).unwrap());
+        if crate::identity_source::hashing::is_remote(dir.path()) {
+            return; // no lock is taken on remote storage, by design
+        }
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = std::rc::Rc::clone(&seen);
+        let folder = dir.path().to_path_buf();
+        AFTER_CLAIM.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |partial| {
+                let names: Vec<String> = fs::read_dir(&folder)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert!(partial.is_file(), "the temporary copy exists");
+                assert!(
+                    !names.iter().any(|name| name.contains(".backup")),
+                    "no finished-looking name while it is made: {names:?}"
+                );
+                // Another process (a new open file) cannot take the lock...
+                let other = fs::OpenOptions::new().read(true).open(partial).unwrap();
+                assert_eq!(hold_in_progress(&other, &folder), InUse::ByAnother);
+                // ...and a clean-up at a later start leaves it alone.
+                let later = SystemTime::now() + Duration::from_secs(3600);
+                let library = folder.join(LIBRARY);
+                assert!(remove_unfinished_library_backups(&library, later).is_empty());
+                assert!(partial.is_file());
+                flag.set(true);
+            }));
+        });
+        let backup = crate::create_verified_library_backup(&library, "before-auto-identify");
+        AFTER_CLAIM.with(|hook| *hook.borrow_mut() = None);
+        let backup = backup.unwrap();
+        assert!(seen.get(), "the hook ran");
+        assert!(backup.backup_path.is_file());
+        assert!(!partial_of(&backup.backup_path).exists());
+    }
+
+    /// The temporary name of a finished backup's copy (same stem).
+    fn partial_of(finished: &Path) -> PathBuf {
+        let name = finished.file_name().unwrap().to_string_lossy().into_owned();
+        let (stem, _) = name.split_once(".backup").unwrap();
+        finished.with_file_name(unfinished_name(stem, ""))
+    }
+
+    #[test]
+    fn a_remote_folder_gets_no_lock_and_no_clean_up() {
+        // The decision is the existing storage detection's; here only that a
+        // folder it calls remote is never touched is checked, by name.
+        let folder = Folder::new();
+        let partial = folder.old(PARTIAL);
+        let file = fs::OpenOptions::new().read(true).open(&partial).unwrap();
+        if crate::identity_source::hashing::is_remote(folder.dir.path()) {
+            assert_eq!(hold_in_progress(&file, folder.dir.path()), InUse::NoLock);
+            assert!(folder.clean().is_empty());
+            assert!(partial.exists());
+        } else {
+            assert_eq!(hold_in_progress(&file, folder.dir.path()), InUse::Held);
+        }
     }
 
     #[test]

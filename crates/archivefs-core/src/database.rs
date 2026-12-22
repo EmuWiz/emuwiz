@@ -2797,6 +2797,13 @@ pub fn create_verified_library_backup_unless_stopped(
             .open(&partial)
         {
             Ok(claim) => {
+                // Another process that already holds this file is making a
+                // copy of its own: leave it and take the next name.
+                if unfinished_backups::hold_in_progress(&claim, parent)
+                    == unfinished_backups::InUse::ByAnother
+                {
+                    continue;
+                }
                 claimed = Some((final_path, partial, claim));
                 break;
             }
@@ -2807,7 +2814,7 @@ pub fn create_verified_library_backup_unless_stopped(
     let (final_path, backup_path, claim) = claimed.ok_or_else(|| {
         ArchiveFsError::Database("could not find a free backup name. Nothing was changed.".into())
     })?;
-    unfinished_backups::hold_in_progress(&claim);
+    unfinished_backups::claimed_for_test(&backup_path);
     let give_up = |message: String| {
         let _ = fs::remove_file(&backup_path);
         ArchiveFsError::Database(message)
