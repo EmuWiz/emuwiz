@@ -29,7 +29,17 @@ pub const PCSX2: KnownEmulator = KnownEmulator {
     id: "PCSX2",
     appimage_stems: &["pcsx2"],
     flatpak_ids: &["net.pcsx2.PCSX2"],
-    portable_markers: &["portable.ini", "portable.txt"],
+    // None beside an AppImage: PCSX2 looks for portable.ini/portable.txt
+    // only in the folder of its own running binary (`EmuFolders::AppRoot`,
+    // from `/proc/self/exe`), which for an AppImage is inside the image, so
+    // a marker beside the `.AppImage` file is never read and the AppImage
+    // keeps its data in `$XDG_CONFIG_HOME/PCSX2` like a native install.
+    // PCSX2 af128f3b810607ba3484184508bb4266e05be809, pcsx2/Pcsx2Config.cpp
+    // (`ShouldUsePortableMode`, `SetAppRoot`) and common/FileSystem.cpp
+    // (`GetProgramPath`); confirmed by a real start (PANTHEON, 2026-12-22).
+    // A native `pcsx2-qt` with a marker beside it is held instead
+    // (`PortableMarkerConflict`).
+    portable_markers: &[],
 };
 pub const DUCKSTATION: KnownEmulator = KnownEmulator {
     id: "DuckStation",

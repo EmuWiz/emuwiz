@@ -1034,21 +1034,19 @@ fn every_page_names_the_chosen_copy_and_its_settings_folder() {
 }
 
 // ---------------------------------------------------------------------
-// Portable copies keep the settings folder beside them
+// A PCSX2 AppImage uses ~/.config/PCSX2, whatever marker is beside it
 // ---------------------------------------------------------------------
 
 /// The owner's PCSX2: an AppImage with an empty `portable.ini` beside it,
-/// so its settings live in that folder; the PCSX2 Flatpak and an ordinary
-/// `~/.config/PCSX2` are there too. Chosen in Emulator Setup, in
-/// `~/Applications` or in a folder of its own, Play's binding, Setup's play
-/// copy (Cheats and Mods write through it) and the facts Saves and Mr Wizzy
-/// show all name the folder beside the AppImage, never `~/.config/PCSX2`
-/// or the Flatpak's.
+/// the PCSX2 Flatpak and `~/.config/PCSX2`. PCSX2 reads a portable marker
+/// only beside its own binary inside the image (PCSX2 af128f3b, see
+/// `installation_known::PCSX2`), and a real start showed it using
+/// `$XDG_CONFIG_HOME/PCSX2`. Chosen in Emulator Setup, in `~/Applications`
+/// or in a folder of its own, Play's binding, Setup's play copy (Cheats and
+/// Mods write through it) and the facts Saves and Mr Wizzy show all name
+/// `~/.config/PCSX2`, never the folder beside the AppImage or the Flatpak's.
 #[test]
-fn a_chosen_portable_pcsx2_appimage_is_named_with_the_folder_beside_it() {
-    use archivefs_core::launch::installation_known::{
-        KnownInstallRoots, PCSX2 as KNOWN, discover_appimages,
-    };
+fn a_chosen_pcsx2_appimage_with_a_marker_beside_it_is_named_with_the_ordinary_folder() {
     for folder in ["home/Applications", "games/ps2"] {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
@@ -1065,17 +1063,6 @@ fn a_chosen_portable_pcsx2_appimage_is_named_with_the_folder_beside_it() {
 
         let named = with_choice("PCSX2", &appimage, || {
             let picked = emulator_install_choice::chosen_programs("PCSX2");
-            // As `from_environment` builds them.
-            let known = KnownInstallRoots {
-                home: home.clone(),
-                user_data: home.join(".local/share"),
-                system_data: root.join("system"),
-                path_dirs: vec![root.join("bin")],
-            };
-            let found: Vec<PathBuf> = discover_appimages(&KNOWN, &known)
-                .into_iter()
-                .map(|found| found.path)
-                .collect();
             let roots = Pcsx2ProfileDiscoveryRoots {
                 xdg_config_home: home.join(".config"),
                 xdg_data_home: home.join(".local/share"),
@@ -1083,9 +1070,7 @@ fn a_chosen_portable_pcsx2_appimage_is_named_with_the_folder_beside_it() {
                 home: home.clone(),
                 flatpak_system_root: root.join("system/flatpak"),
                 appimage_directory: None,
-                portable_configuration_roots: archivefs_core::patch_manager::pcsx2_portable_roots(
-                    &found, &picked,
-                ),
+                portable_configuration_roots: Vec::new(),
                 explicit_executables: picked,
                 path_override: Some(vec![root.join("bin")]),
             };
@@ -1120,7 +1105,7 @@ fn a_chosen_portable_pcsx2_appimage_is_named_with_the_folder_beside_it() {
             });
             Named { play, setup, facts }
         });
-        let expected = (appimage.clone(), beside.clone());
+        let expected = (appimage.clone(), home.join(".config/PCSX2"));
         assert_eq!(
             named,
             Named {

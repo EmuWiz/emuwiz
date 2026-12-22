@@ -218,12 +218,9 @@ pub fn managed_appimages(emulator: &str) -> Vec<PathBuf> {
 pub fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscoveryRoots, String> {
     let mut roots =
         Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())?;
+    // A managed AppImage, like every PCSX2 AppImage, uses the ordinary
+    // settings folder (see `installation_known::PCSX2`).
     roots.explicit_executables.extend(managed.iter().cloned());
-    // A managed portable AppImage keeps its settings beside it, as a found
-    // or chosen one does.
-    roots
-        .portable_configuration_roots
-        .extend(crate::patch_manager::pcsx2_portable_roots(managed, &[]));
     Ok(roots)
 }
 

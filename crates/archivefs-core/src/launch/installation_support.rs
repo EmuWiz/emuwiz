@@ -309,12 +309,11 @@ pub fn add_chosen_programs(
         {
             continue;
         }
-        let portable_marker = path.parent().and_then(|folder| {
-            ["portable.ini", "portable.txt"]
-                .into_iter()
-                .map(|name| folder.join(name))
-                .find(|marker| marker.is_file())
-        });
+        // Only a marker the emulator itself is known to read beside this
+        // program (its `installation_known` entry); anything else could
+        // name a folder the emulator never uses, so it stays ordinary.
+        let portable_marker = super::installation_known::known_emulator(emulator_id)
+            .and_then(|known| super::installation_known::portable_marker_beside(known, &path));
         appimages.push(KnownAppImage {
             emulator_id,
             path,
@@ -740,7 +739,8 @@ mod tests {
             .iter()
             .find(|app| app.emulator_id == "PCSX2")
             .and_then(|app| app.portable_marker.clone());
-        assert_eq!(marker, Some(unusual.join("portable.ini")));
+        // PCSX2 never reads a marker beside its AppImage, so none is noted.
+        assert_eq!(marker, None);
     }
 
     mod real_machine;
