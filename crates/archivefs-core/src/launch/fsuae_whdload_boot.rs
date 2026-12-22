@@ -119,6 +119,9 @@ fn set_wrong(what: impl std::fmt::Display) -> String {
 
 const HELPERS_MISSING: &str = "This WHDLoad game cannot be started: FS-UAE does not have ";
 
+const EXPERT_SET_UP: &str = "Playing WHDLoad games with FS-UAE is an expert set-up that EmuWiz \
+     cannot make for you yet. The easier way is to play this game with Amiberry.";
+
 /// The Amiga programs every start through FS-UAE runs.
 const HELPERS: [(&str, &str); 3] = [
     ("WHDLoad", "Boot/C/WHDLoad"),
@@ -144,8 +147,8 @@ fn missing_helpers(manifest: &BootManifest) -> Option<String> {
         .collect();
     (!missing.is_empty()).then(|| {
         format!(
-            "{HELPERS_MISSING}the Amiga helper programs it needs: {} missing. Put your own copy \
-             into {} and list it in the start-up file, then press Check again.",
+            "{HELPERS_MISSING}the Amiga helper programs it needs: {} missing from {}. \
+             {EXPERT_SET_UP}",
             match missing.as_slice() {
                 [only] => format!("{only} is"),
                 [rest @ .., last] => format!("{} and {last} are", rest.join(", ")),
@@ -435,7 +438,7 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
         return Err(format!(
             "{HELPERS_MISSING}a start-up set for WHDLoad games. It needs your own copies of the \
              Amiga helper programs WHDLoad, SetPatch and uae-configuration, and a file that lists \
-             them. EmuWiz cannot make it for you yet. EmuWiz looked for {}.",
+             them. EmuWiz looked for {}. {EXPERT_SET_UP}",
             set_file.display()
         ));
     }
