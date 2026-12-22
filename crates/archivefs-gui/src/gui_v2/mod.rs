@@ -2933,8 +2933,13 @@ impl App {
                                 }
                                 Payload::ProblemSummary(summary) => {
                                     // One built from results dropped since is not shown.
-                                    if wanted_summary {
-                                        self.problem_summary = Some(summary);
+                                    let unused = if wanted_summary {
+                                        self.problem_summary.replace(summary)
+                                    } else {
+                                        Some(summary)
+                                    };
+                                    if let Some(unused) = unused {
+                                        free_later::free_shared(unused);
                                     }
                                 }
                                 Payload::DuplicatePreview(preview) => {

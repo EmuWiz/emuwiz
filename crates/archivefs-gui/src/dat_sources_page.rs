@@ -16890,7 +16890,7 @@ impl ArchiveFsApp {
         }
         if dat_changed || page.is_busy() {
             ui.ctx().request_repaint();
-        } else if page.no_intro_checking() {
+        } else if page.no_intro_checking() || page.coverage_loading() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }

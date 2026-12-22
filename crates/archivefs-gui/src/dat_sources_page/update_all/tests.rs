@@ -216,3 +216,37 @@ fn the_validation_summary_counts_unknown_as_unchecked_and_lists_failures() {
     assert_eq!(summary.attention.len(), 1);
     assert!(summary.attention[0].technical.contains("detail"));
 }
+
+/// Counting the library read its whole index on the window thread. The page
+/// now shows the previous rows until the worker answers, and keeps them when
+/// the library could not be read.
+#[test]
+fn counting_the_library_never_holds_the_page_and_a_failed_count_keeps_the_rows() {
+    let row = |games| CoverageRow {
+        games,
+        support: platform_catalogue_support("NES", &Default::default(), &Default::default()),
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.update_all.coverage_loaded = true;
+    page.update_all.coverage = vec![row(1)];
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    page.update_all.coverage_job = Some(receiver);
+    assert!(!page.poll_update_all(), "nothing has answered yet");
+    assert!(page.coverage_loading());
+    assert!(!page.is_busy(), "the page's buttons keep working");
+    assert_eq!(page.update_all.coverage, vec![row(1)]);
+
+    sender.send(Some(vec![row(2)])).unwrap();
+    assert!(page.poll_update_all());
+    assert!(!page.coverage_loading());
+    assert_eq!(page.update_all.coverage, vec![row(2)]);
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    page.update_all.coverage_job = Some(receiver);
+    sender.send(None).unwrap();
+    assert!(!page.poll_update_all());
+    assert!(!page.coverage_loading());
+    assert_eq!(page.update_all.coverage, vec![row(2)]);
+}

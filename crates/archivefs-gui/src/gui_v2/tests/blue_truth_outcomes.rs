@@ -347,7 +347,12 @@ fn the_old_game_list_is_never_freed_on_the_window_thread() {
     });
     // `poll` holds a copy for the whole frame in which the new list arrives.
     let this_frame = app.library.clone();
+    let old_problems = Arc::new(problems::ProblemSummary::default());
+    app.problem_summary = Some(old_problems.clone());
     app.library_loaded(1, Arc::new(Library::default()));
+    assert!(app.problem_summary.is_none());
+    // The worker keeps its copy for as long as this one exists.
+    assert_eq!(Arc::strong_count(&old_problems), 2);
     drop(this_frame);
     let thread = freed
         .recv_timeout(std::time::Duration::from_secs(30))

@@ -40,9 +40,52 @@ pub(super) struct Coordinator {
     /// The recommended-catalogues preview is showing, waiting for a Confirm.
     pub(super) confirm_recommended: bool,
     pub(super) coverage_loaded: bool,
+    /// `None` inside: the library could not be read.
+    coverage_job: Option<Receiver<Option<Vec<CoverageRow>>>>,
     pub(super) job: Option<Receiver<RunResult>>,
     /// What the last run said for each source, in plain English.
     pub(super) report: Vec<ReportLine>,
+}
+
+/// Every system in the library with its catalogue situation. Reads the library
+/// index and the installed catalogues only: no network, no game file.
+fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<CoverageRow>> {
+    use archivefs_core::game_identity::IdentityPlatform;
+    let counts = archivefs_core::Database::open_read_only(database)
+        .ok()?
+        .library_platform_counts()
+        .ok()?;
+    let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
+    let failed: BTreeSet<String> = counts
+        .keys()
+        .filter(|platform| {
+            let wanted = IdentityPlatform::from_catalogue(Some(platform));
+            failed_sources
+                .iter()
+                .any(|key| IdentityPlatform::from_catalogue(Some(key)) == wanted)
+        })
+        .cloned()
+        .collect();
+    let mut rows: Vec<CoverageRow> = counts
+        .into_iter()
+        .map(|(platform, games)| CoverageRow {
+            games,
+            support: platform_catalogue_support(&platform, &inventory, &failed),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        (
+            a.support.state,
+            std::cmp::Reverse(a.games),
+            &a.support.platform,
+        )
+            .cmp(&(
+                b.support.state,
+                std::cmp::Reverse(b.games),
+                &b.support.platform,
+            ))
+    });
+    Some(rows)
 }
 
 /// One source's plain-English result from the last Update All / Retry.
@@ -239,61 +282,66 @@ impl DatSourcesPageState {
         self.update_all.job = Some(receiver);
     }
 
-    /// Reads which systems the library holds (a bounded local summary query)
-    /// and classifies each one's catalogue situation. Never touches the
-    /// network or any game file.
+    /// Reads which systems the library holds and classifies each one's
+    /// catalogue situation, on a worker: the count reads the whole library
+    /// index, which held the window for seconds when the disk was busy. The
+    /// rows shown until it answers are the previous ones. An earlier read
+    /// still running is dropped, so its answer never replaces this one.
     pub(super) fn refresh_catalogue_coverage(&mut self) {
         self.update_all.coverage_loaded = true;
+        self.update_all.coverage_job = None;
         let Some(path) = self.database_path.clone() else {
             return;
         };
-        let Ok(database) = archivefs_core::Database::open_read_only(&path) else {
-            return;
-        };
-        let Ok(counts) = database.library_platform_counts() else {
-            return;
-        };
-        let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
-        let failed: BTreeSet<String> = counts
-            .keys()
-            .filter(|platform| {
-                let wanted =
-                    archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(platform));
-                self.update_all.report.iter().any(|line| {
-                    line.failed
-                        && archivefs_core::game_identity::IdentityPlatform::from_catalogue(Some(
-                            &line.source_id.source_key,
-                        )) == wanted
-                })
-            })
-            .cloned()
+        let failed_sources: Vec<String> = self
+            .update_all
+            .report
+            .iter()
+            .filter(|line| line.failed)
+            .map(|line| line.source_id.source_key.clone())
             .collect();
-        let mut rows: Vec<CoverageRow> = counts
-            .into_iter()
-            .map(|(platform, games)| CoverageRow {
-                games,
-                support: platform_catalogue_support(&platform, &inventory, &failed),
-            })
-            .collect();
-        rows.sort_by(|a, b| {
-            (
-                a.support.state,
-                std::cmp::Reverse(a.games),
-                &a.support.platform,
-            )
-                .cmp(&(
-                    b.support.state,
-                    std::cmp::Reverse(b.games),
-                    &b.support.platform,
-                ))
-        });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("catalogue-coverage".into())
+            .spawn(move || {
+                let _ = sender.send(read_coverage(&path, &failed_sources));
+            });
+        if started.is_ok() {
+            self.update_all.coverage_job = Some(receiver);
+        }
+    }
+
+    /// The systems in the library are being counted; nothing waits for it.
+    pub(crate) fn coverage_loading(&self) -> bool {
+        self.update_all.coverage_job.is_some()
+    }
+
+    fn poll_coverage(&mut self) -> bool {
+        let Some(receiver) = &self.update_all.coverage_job else {
+            return false;
+        };
+        let rows = match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Ok(rows) => rows,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.update_all.coverage_job = None;
+        // A library that could not be read leaves the previous rows.
+        let Some(rows) = rows else {
+            return false;
+        };
         self.update_all.coverage = rows;
+        true
     }
 
     pub(super) fn poll_update_all(&mut self) -> bool {
         if !self.update_all.coverage_loaded && self.update_all.job.is_none() {
             self.refresh_catalogue_coverage();
         }
+        self.poll_coverage() | self.poll_update_run()
+    }
+
+    fn poll_update_run(&mut self) -> bool {
         let Some(receiver) = &self.update_all.job else {
             return false;
         };

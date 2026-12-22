@@ -246,6 +246,9 @@ pub(super) struct Problem {
 pub(super) struct ProblemSummary {
     pub(super) problems: Vec<Problem>,
     pub(super) category_indices: BTreeMap<Category, Vec<usize>>,
+    /// How many problems each [`Severity`] has, counted once when built: Home
+    /// shows them in every frame, and must not read the whole list for it.
+    severity_counts: [usize; 3],
 }
 
 impl ProblemSummary {
@@ -349,7 +352,9 @@ impl ProblemSummary {
             ))
         });
         let mut category_indices = BTreeMap::new();
+        let mut severity_counts = [0; 3];
         for (index, problem) in problems.iter().enumerate() {
+            severity_counts[problem.severity as usize] += 1;
             category_indices
                 .entry(problem.category)
                 .or_insert_with(Vec::new)
@@ -358,14 +363,12 @@ impl ProblemSummary {
         Self {
             problems,
             category_indices,
+            severity_counts,
         }
     }
 
     pub(super) fn count(&self, severity: Severity) -> usize {
-        self.problems
-            .iter()
-            .filter(|problem| problem.severity == severity)
-            .count()
+        self.severity_counts[severity as usize]
     }
 
     /// The one "needs attention" number: Home and Problems & Repair both show it.

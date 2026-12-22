@@ -167,7 +167,9 @@ impl super::App {
         }
         self.repair_preview = None;
         self.repair_confirm = false;
-        self.problem_summary = None;
+        if let Some(summary) = self.problem_summary.take() {
+            super::free_later::free_shared(summary);
+        }
         // One being built now describes what is being dropped here.
         self.problem_summary_job = None;
         self.problem_selected = None;
