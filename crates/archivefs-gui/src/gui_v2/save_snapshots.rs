@@ -64,6 +64,25 @@ pub(super) struct RecordSnapshots {
     /// Undo is offered only through an explained step that keeps the newer
     /// progress first (never the plain Undo).
     pub(super) played_since: Option<Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
+    /// The save is on a drive where EmuWiz cannot make sure nothing else is
+    /// using it, and the writers' own check cannot tell: restore, Undo and
+    /// snapshots would all refuse, so they are disabled with the reason
+    /// before any preview, and the copy to this computer is offered.
+    pub(super) unwatchable: Option<archivefs_core::save_storage_guard::UnwatchableSave>,
+}
+
+/// "Copy this save to this computer" on the page: one copy at a time.
+#[derive(Default)]
+pub(super) struct LocalCopyState {
+    pub(super) job: Option<u64>,
+    /// The save the running or last copy was made from.
+    pub(super) original: Option<PathBuf>,
+    pub(super) result: Option<
+        Result<
+            archivefs_core::save_storage_guard::LocalCopy,
+            archivefs_core::save_storage_guard::CopyStopped,
+        >,
+    >,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -84,6 +103,7 @@ pub(super) struct SnapshotReport {
 
 #[derive(Default)]
 pub(super) struct SnapshotPanelState {
+    pub(super) local_copy: LocalCopyState,
     /// EmuWiz's managed snapshot root. `None` in tests unless a fixture sets it.
     pub(super) root: Option<PathBuf>,
     pub(super) root_resolved: bool,
@@ -251,6 +271,10 @@ pub(super) fn load_history(
     let records = targets
         .iter()
         .map(|target| {
+            // The same observation the writers make (`observe_card_now`), so
+            // "cannot change here" is said exactly when they would refuse.
+            let emulator_use =
+                snapshot_emulator_use(target.emulator, &target.location.path, observer);
             (
                 target.location.path.clone(),
                 RecordSnapshots {
@@ -259,11 +283,12 @@ pub(super) fn load_history(
                         &target.location,
                         &target.game_identity,
                     ),
-                    emulator_use: Some(snapshot_emulator_use(
+                    emulator_use: Some(emulator_use),
+                    unwatchable: archivefs_core::save_storage_guard::unwatchable_given(
                         target.emulator,
                         &target.location.path,
-                        observer,
-                    )),
+                        emulator_use == EmulatorUseStatus::Unknown,
+                    ),
                     undoable: receipt_roots
                         .filter(|_| super::single_file_restore::restorable(target))
                         .and_then(|(receipts, backups)| {
@@ -640,13 +665,15 @@ pub(super) fn show(
         ui.weak("No snapshots of this save yet.");
     }
     let restorable = super::single_file_restore::restorable(target);
+    let unwatchable = record_snapshots.unwatchable.clone();
+    let blocked = unwatchable.as_ref().map(|reason| reason.sentence());
     let restore_busy = busy || app.saves_states.single_file.job.is_some();
     let mut preview = None;
     for entry in &record_snapshots.entries {
         let restore = restorable.then_some(!restore_busy);
         if ui
             .push_id(&entry.snapshot.storage_path, |ui| {
-                history_row(ui, entry, restore)
+                history_row(ui, entry, restore, blocked)
             })
             .inner
         {
@@ -662,7 +689,10 @@ pub(super) fn show(
         start = ui
             .add_enabled(create_allowed, egui::Button::new("Create snapshot"))
             .on_hover_text("Copies this save into EmuWiz's local snapshot folder and verifies it. Your save is only read.")
-            .on_disabled_hover_text(closure_message(target.emulator, emulator_use))
+            .on_disabled_hover_text(match &unwatchable {
+                Some(_) => archivefs_core::save_storage_guard::CANNOT_BACK_UP_HERE,
+                None => closure_message(target.emulator, emulator_use),
+            })
             .clicked();
         if !restorable {
             ui.add_enabled(false, egui::Button::new("Restore"))
@@ -692,7 +722,8 @@ pub(super) fn show(
             && undoable.is_none()
             && let Some(receipt) = played_since
             && ui
-                .add_enabled(!restore_busy, egui::Button::new("Undo last restore…"))
+                .add_enabled(!restore_busy && blocked.is_none(), egui::Button::new("Undo last restore…"))
+                .on_disabled_hover_text(blocked.unwrap_or(""))
                 .on_hover_text("You have played this game since the last EmuWiz restore. This shows what would be replaced, and keeps your newer progress in a verified backup first.")
                 .clicked()
         {
@@ -704,7 +735,8 @@ pub(super) fn show(
         } else if idle
             && let Some(receipt) = undoable
             && ui
-                .add_enabled(!restore_busy, egui::Button::new("Undo last restore"))
+                .add_enabled(!restore_busy && blocked.is_none(), egui::Button::new("Undo last restore"))
+                .on_disabled_hover_text(blocked.unwrap_or(""))
                 .on_hover_text("Puts back the save you had before the last EmuWiz restore, if the file has not changed since.")
                 .clicked()
         {
@@ -718,10 +750,14 @@ pub(super) fn show(
         }
         super::single_file_restore::show_flow(ui, app, &target.location.path);
     }
-    if let Some(snapshot) = preview {
+    if let Some(snapshot) = preview
+        && blocked.is_none()
+    {
         super::single_file_restore::begin_preview(app, snapshot, target.clone());
     }
-    if !create_allowed && !busy {
+    if let Some(reason) = &unwatchable {
+        unwatchable_notice(ui, app, reason, &target.location.path);
+    } else if !create_allowed && !busy {
         tip(
             ui,
             "save_snapshot_closure",
@@ -776,7 +812,97 @@ pub(super) fn closure_message(
 
 /// One snapshot. `restore` is `Some(enabled)` when this save type has a
 /// reviewed restore; the return value is whether Restore was clicked.
-fn history_row(ui: &mut egui::Ui, entry: &SnapshotHistoryEntry, restore: Option<bool>) -> bool {
+/// Why this save cannot be changed where it is, what to do instead, and the
+/// copy to this computer.
+fn unwatchable_notice(
+    ui: &mut egui::Ui,
+    app: &mut super::App,
+    reason: &archivefs_core::save_storage_guard::UnwatchableSave,
+    original: &std::path::Path,
+) {
+    use archivefs_core::save_storage_guard::COPY_IS_SEPARATE;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.label(egui::RichText::new(reason.sentence()).color(theme::warning(ui)));
+        let slot = egui::Id::new(("save_local_copy_pick", original));
+        let copy = &app.saves_states.snapshots.local_copy;
+        let running = copy.job.is_some();
+        let start = ui
+            .add_enabled(!running, egui::Button::new("Copy this save to this computer…"))
+            .on_hover_text(format!(
+                "Reads the save here and makes a checked copy in a folder you choose on this computer. The save here is not changed. {COPY_IS_SEPARATE}"
+            ))
+            .clicked();
+        if start {
+            crate::ui::picker::request(
+                ui.ctx(),
+                slot,
+                crate::ui::picker::PickRequest::folder(
+                    "Choose a folder on this computer for the copy",
+                ),
+            );
+        }
+        if let Some(folder) = crate::ui::picker::take(ui.ctx(), slot) {
+            app.start_save_local_copy(original.to_path_buf(), folder);
+        }
+        let copy = &app.saves_states.snapshots.local_copy;
+        if copy.original.as_deref() == Some(original) {
+            if copy.job.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Copying the save and checking the copy…");
+                });
+            }
+            match &copy.result {
+                Some(Ok(done)) => {
+                    ui.label(egui::RichText::new(done.summary()).color(theme::success(ui)));
+                }
+                Some(Err(stopped)) => {
+                    ui.label(egui::RichText::new(stopped.to_string()).color(theme::warning(ui)));
+                }
+                None => {}
+            }
+        }
+        ui.collapsing("Advanced details", |ui| {
+            ui.label(reason.advanced());
+            if let Some(Ok(done)) = &copy.result
+                && copy.original.as_deref() == Some(original)
+            {
+                ui.label(format!("Copy SHA-256: {} ({} bytes)", done.sha256, done.bytes));
+            }
+        });
+    });
+}
+
+/// A finished copy: kept for the page, and the line for Activity.
+pub(super) fn local_copy_received(
+    app: &mut super::App,
+    id: u64,
+    original: PathBuf,
+    result: Result<
+        archivefs_core::save_storage_guard::LocalCopy,
+        archivefs_core::save_storage_guard::CopyStopped,
+    >,
+) -> (String, bool) {
+    let copy = &mut app.saves_states.snapshots.local_copy;
+    if copy.job == Some(id) {
+        copy.job = None;
+    }
+    let message = match &result {
+        Ok(done) => done.summary(),
+        Err(stopped) => stopped.to_string(),
+    };
+    let ok = result.is_ok();
+    copy.original = Some(original);
+    copy.result = Some(result);
+    (message, ok)
+}
+
+fn history_row(
+    ui: &mut egui::Ui,
+    entry: &SnapshotHistoryEntry,
+    restore: Option<bool>,
+    blocked: Option<&str>,
+) -> bool {
     let mut clicked = false;
     let manifest = &entry.snapshot.manifest;
     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -836,12 +962,13 @@ fn history_row(ui: &mut egui::Ui, entry: &SnapshotHistoryEntry, restore: Option<
         if let Some(enabled) = restore {
             clicked = ui
                 .add_enabled(
-                    enabled && entry.compatible(),
+                    enabled && entry.compatible() && blocked.is_none(),
                     egui::Button::new(restore_button_text(&entry.snapshot)),
                 )
                 .on_hover_text(
                     "Shows exactly what would change. Nothing is written until you confirm.",
                 )
+                .on_disabled_hover_text(blocked.unwrap_or(""))
                 .clicked();
         }
     });

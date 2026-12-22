@@ -899,3 +899,74 @@ fn a_carried_multi_disc_save_has_its_undo_on_the_saves_page() {
     assert!(!check.target.exists(), "the copy is taken away");
     assert_eq!(std::fs::read(&original).unwrap(), b"disc one progress");
 }
+
+#[test]
+fn a_save_on_a_drive_emuwiz_cannot_watch_explains_before_any_preview_and_offers_a_copy() {
+    // Owner 2026-12-22: on a network or special drive the write is refused
+    // whatever the person does, so the page says so before a preview, never
+    // asks them to close the emulator, and offers the local copy instead.
+    let context = egui::Context::default();
+    let world = World::new();
+    let target = snapshot_target(&world.record, &world.game()).unwrap();
+    save_snapshots::create(&world.root(), &target, &CLOSED).unwrap();
+    let mut app = world.app(&context);
+    app.saves_states
+        .snapshots
+        .report
+        .as_mut()
+        .unwrap()
+        .records
+        .get_mut(&world.save)
+        .unwrap()
+        .unwatchable = Some(archivefs_core::save_storage_guard::UnwatchableSave {
+        filesystem: "NFS".into(),
+    });
+    let strings = shown(&context, &mut app);
+    for expected in [
+        "EmuWiz can't change saves in this folder.",
+        "Copy the save to a drive in this computer first",
+        "Copy this save to this computer",
+        "Advanced details",
+        "Preview restore",
+    ] {
+        assert!(has(&strings, expected), "missing {expected}: {strings:?}");
+    }
+    assert!(
+        !strings
+            .iter()
+            .any(|line| line.to_lowercase().contains("close it")),
+        "{strings:?}"
+    );
+    // The disabled Preview restore starts nothing.
+    click(&context, &mut app, "Preview restore");
+    assert!(app.saves_states.single_file.job.is_none());
+    assert!(matches!(app.saves_states.single_file.flow, Flow::Idle));
+    assert!(!has(&shown(&context, &mut app), "Review this restore"));
+}
+
+#[test]
+fn a_finished_local_copy_is_shown_with_where_it_is_and_that_the_game_uses_the_original() {
+    let context = egui::Context::default();
+    let world = World::new();
+    let mut app = world.app(&context);
+    let copy = archivefs_core::save_storage_guard::LocalCopy {
+        path: world.dir.path().join("copies/Synthetic.srm"),
+        sha256: "ab".repeat(32),
+        bytes: 14,
+    };
+    app.saves_states.snapshots.local_copy.job = Some(7);
+    let (message, ok) =
+        save_snapshots::local_copy_received(&mut app, 7, world.save.clone(), Ok(copy.clone()));
+    assert!(ok);
+    assert!(message.contains(&copy.path.display().to_string()));
+    assert!(message.contains(archivefs_core::save_storage_guard::COPY_IS_SEPARATE));
+    assert!(app.saves_states.snapshots.local_copy.job.is_none());
+    let (message, ok) = save_snapshots::local_copy_received(
+        &mut app,
+        8,
+        world.save.clone(),
+        Err(archivefs_core::save_storage_guard::CopyStopped::OriginalChanged),
+    );
+    assert!(!ok);
+    assert!(message.starts_with("No copy was made"));
+}

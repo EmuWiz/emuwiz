@@ -367,6 +367,13 @@ pub(super) enum Command {
     SaveTracking(super::save_tracking::Job),
     SingleFileRestore(Box<super::single_file_restore::Job>),
     XboxSaves(Box<super::xbox_saves::Job>),
+    /// Copy a save from a drive EmuWiz cannot watch to a folder on this
+    /// computer. Runs on its own thread: a stalled network read never holds
+    /// up the other commands.
+    SaveLocalCopy {
+        original: std::path::PathBuf,
+        folder: std::path::PathBuf,
+    },
     /// Test only: holds the worker until `gate` is released, so queue order
     /// can be observed deterministically.
     #[cfg(test)]
@@ -510,6 +517,13 @@ pub(super) enum Payload {
     CardRestore(Box<super::card_restore::Outcome>),
     SingleFileRestore(Box<super::single_file_restore::Outcome>),
     XboxSaves(Box<super::xbox_saves::Outcome>),
+    SaveLocalCopy {
+        original: std::path::PathBuf,
+        result: Result<
+            archivefs_core::save_storage_guard::LocalCopy,
+            archivefs_core::save_storage_guard::CopyStopped,
+        >,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -696,7 +710,9 @@ impl Backend {
                 // change, so browsing and searching do not wait behind it.
                 if matches!(
                     command,
-                    Command::ZipLooseScan { .. } | Command::LooseChecksums { .. }
+                    Command::ZipLooseScan { .. }
+                        | Command::LooseChecksums { .. }
+                        | Command::SaveLocalCopy { .. }
                 ) {
                     let (sent, repaint) = (answers.clone(), context.clone());
                     let started = std::thread::Builder::new().spawn_worker_thread(move || {
@@ -1446,6 +1462,12 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             Ok(Payload::SaveSnapshotHistory { report, generation })
         }
         Command::XboxSaves(job) => Ok(Payload::XboxSaves(Box::new(super::xbox_saves::run(*job)))),
+        Command::SaveLocalCopy { original, folder } => Ok(Payload::SaveLocalCopy {
+            result: archivefs_core::save_storage_guard::copy_save_to_this_computer(
+                &original, &folder,
+            ),
+            original,
+        }),
         Command::SingleFileRestore(job) => Ok(Payload::SingleFileRestore(Box::new(
             super::single_file_restore::run(*job),
         ))),

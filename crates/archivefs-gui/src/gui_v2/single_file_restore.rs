@@ -361,7 +361,10 @@ fn apply(
         ),
     }
     .map(|done| (Box::new(done.result.receipt), done.opened_during_restore))
-    .map_err(|error| format!("The save was not restored. {}", explain(&error)))
+    .map_err(|error| {
+        refused_on_unwatchable(&error, &preview.target.location.path)
+            .unwrap_or_else(|| format!("The save was not restored. {}", explain(&error)))
+    })
 }
 
 fn undo(
@@ -371,7 +374,10 @@ fn undo(
 ) -> Result<bool, String> {
     undo_single_file_guarded(receipt, target.emulator, observer)
         .map(|done| done.opened_during_undo)
-        .map_err(|error| format!("Undo did not change the save. {}", explain(&error)))
+        .map_err(|error| {
+            refused_on_unwatchable(&error, &target.location.path)
+                .unwrap_or_else(|| format!("Undo did not change the save. {}", explain(&error)))
+        })
 }
 
 fn undo_keeping_newer(
@@ -386,7 +392,24 @@ fn undo_keeping_newer(
     };
     undo_single_file_keeping_newer_guarded(receipt, target.emulator, observer, &keep)
         .map(|done| (done.opened_during_undo, done.newer_progress_kept))
-        .map_err(|error| format!("Undo did not change the save. {}", explain(&error)))
+        .map_err(|error| {
+            refused_on_unwatchable(&error, &target.location.path)
+                .unwrap_or_else(|| format!("Undo did not change the save. {}", explain(&error)))
+        })
+}
+
+/// The shared sentence when the writer could not tell whether anything is
+/// using the save because of the drive it is on (never "close the emulator").
+pub(super) fn refused_on_unwatchable(
+    error: &archivefs_core::save_snapshots::SaveRestoreError,
+    save: &Path,
+) -> Option<String> {
+    use archivefs_core::save_snapshots::{SaveRestoreError, SaveRestoreRefusal};
+    (matches!(
+        error,
+        SaveRestoreError::Refused(SaveRestoreRefusal::EmulatorStateUnknown)
+    ) && archivefs_core::save_storage_guard::on_unwatchable_storage(save))
+    .then(archivefs_core::save_storage_guard::refused_here)
 }
 
 fn explain(error: &archivefs_core::save_snapshots::SaveRestoreError) -> String {

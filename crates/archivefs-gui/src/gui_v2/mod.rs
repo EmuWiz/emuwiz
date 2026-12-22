@@ -1455,6 +1455,24 @@ impl App {
             self.saves_states.xbox.job = None;
         }
     }
+    /// "Copy this save to this computer": one copy at a time.
+    fn start_save_local_copy(&mut self, original: PathBuf, folder: PathBuf) {
+        let copy = &mut self.saves_states.snapshots.local_copy;
+        if copy.job.is_some() {
+            return;
+        }
+        let id = self.activity.queue(
+            "Copying a save to this computer",
+            Route::Section(Section::Saves),
+            false,
+        );
+        copy.job = Some(id);
+        copy.original = Some(original.clone());
+        copy.result = None;
+        if !self.send(id, Command::SaveLocalCopy { original, folder }) {
+            self.saves_states.snapshots.local_copy.job = None;
+        }
+    }
     fn start_single_file_restore(&mut self, label: &'static str, job: single_file_restore::Job) {
         if self.saves_states.single_file.job.is_some() {
             return;
@@ -2936,6 +2954,12 @@ impl App {
                                 Payload::SingleFileRestore(outcome) => {
                                     let (message, ok) =
                                         single_file_restore::receive(self, id, *outcome);
+                                    self.settle_save_step(id, message, ok);
+                                }
+                                Payload::SaveLocalCopy { original, result } => {
+                                    let (message, ok) = save_snapshots::local_copy_received(
+                                        self, id, original, result,
+                                    );
                                     self.settle_save_step(id, message, ok);
                                 }
                                 Payload::SaveTracking(result) => {

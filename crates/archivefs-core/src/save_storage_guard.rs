@@ -135,17 +135,37 @@ pub fn unwatchable_save(
     save_path: &Path,
     observer: &dyn QuiescenceProvider,
 ) -> Option<UnwatchableSave> {
-    let target = present_target(save_path)?;
-    if !card_storage_unprotectable(&target) || !snapshot_closure_supported(emulator) {
+    if !on_unwatchable_storage(save_path) || !snapshot_closure_supported(emulator) {
         return None;
     }
-    match restore_quiescence_creating(emulator, save_path, observer) {
-        SaveQuiescenceRequirement::Unknown => Some(UnwatchableSave {
-            filesystem: filesystem_name(&target).unwrap_or_else(|| "not known".to_string()),
-        }),
-        _ => None,
-    }
+    unwatchable_given(
+        emulator,
+        save_path,
+        restore_quiescence_creating(emulator, save_path, observer)
+            == SaveQuiescenceRequirement::Unknown,
+    )
 }
+
+/// [`unwatchable_save`] for a caller that has just made the writers' closure
+/// check itself (a page's worker that already observed the emulator for this
+/// save): `closure_unknown` is whether that check answered "not known". Saves
+/// a second scan of every process.
+pub fn unwatchable_given(
+    emulator: StateEmulator,
+    save_path: &Path,
+    closure_unknown: bool,
+) -> Option<UnwatchableSave> {
+    let target = present_target(save_path)?;
+    (closure_unknown && snapshot_closure_supported(emulator) && card_storage_unprotectable(&target))
+        .then(|| UnwatchableSave {
+            filesystem: filesystem_name(&target).unwrap_or_else(|| "not known".to_string()),
+        })
+}
+
+/// Shown on a disabled "Create snapshot" on such storage: a backup must not
+/// copy a save while something may be writing it, and EmuWiz cannot check
+/// that here. Points to the copy, which checks itself by reading twice.
+pub const CANNOT_BACK_UP_HERE: &str = "EmuWiz can't make a backup of saves in this folder. It's on a network or special drive where EmuWiz can't make sure that nothing else is writing the save while it copies. Use \"Copy this save to this computer\" instead: it checks the copy against the original.";
 
 /// The largest save copied. Battery saves are KiB and memory cards a few MiB;
 /// this bounds a mistake (a disc image chosen by accident).

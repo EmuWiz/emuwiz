@@ -1911,3 +1911,64 @@ fn markers_after_a_separator_still_count() {
     with_program(sky.path(), "7503", None);
     assert_eq!(check(sky.path(), "stella").state, Closed);
 }
+
+/// Turns kernel leases off for this thread while it lives, and back on even
+/// when the test fails, so no other test on the thread runs without them.
+struct NoLeases;
+impl NoLeases {
+    fn new() -> Self {
+        card_lease::LEASES_DISABLED.with(|disabled| disabled.set(true));
+        Self
+    }
+}
+impl Drop for NoLeases {
+    fn drop(&mut self) {
+        card_lease::LEASES_DISABLED.with(|disabled| disabled.set(false));
+    }
+}
+
+#[test]
+fn without_leases_a_complete_scan_restores_and_undoes_exactly() {
+    // Network and special drives (owner 2026-12-22): no lease is granted, so
+    // the write rests on the strict process scan alone. When that scan is
+    // complete (root, a container) the restore and its Undo must still work,
+    // with the same backup first and the same exact result.
+    let _no_leases = NoLeases::new();
+    let world = World::new();
+    let applied = world.apply().unwrap();
+    assert_eq!(
+        load_ps2_restore_journal(&applied.journal_path)
+            .unwrap()
+            .phase,
+        Ps2RestorePhase::Published
+    );
+    assert_eq!(fs::read(&world.backup).unwrap(), world.original);
+    assert_eq!(
+        sha256_hex(&world.card_bytes()),
+        applied.result.post_restore_card_sha256
+    );
+    assert_ne!(world.card_bytes(), world.original);
+    assert!(world.stray_temp_files().is_empty());
+    undo_ps2_psu_restore_guarded(&applied.journal_path, &CLOSED, 2).unwrap();
+    assert_eq!(world.card_bytes(), world.original);
+    assert_eq!(
+        load_ps2_restore_journal(&applied.journal_path)
+            .unwrap()
+            .phase,
+        Ps2RestorePhase::Undone
+    );
+    assert!(world.stray_temp_files().is_empty());
+}
+
+#[test]
+fn without_leases_an_incomplete_scan_refuses_and_changes_nothing() {
+    // The ordinary desktop on such a drive: the scan cannot read every
+    // process, so nothing is written (and the card is the same afterwards).
+    let _no_leases = NoLeases::new();
+    let world = World::new();
+    let unknown = Fixed(EmulatorQuiescence::Unknown);
+    let refused = apply_ps2_psu_restore_guarded(&world.plan(), &unknown, &world.options());
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(world.card_bytes(), world.original);
+    assert!(world.stray_temp_files().is_empty());
+}
