@@ -22,6 +22,9 @@ pub(crate) struct Target {
     pub(crate) core_file: Option<PathBuf>,
     /// RetroArch's settings file, only read.
     pub(crate) configuration: Option<PathBuf>,
+    pub(crate) settings_folder: Option<PathBuf>,
+    /// What Play starts this game in.
+    pub(crate) plays: super::play_pick::PlayPick,
 }
 
 /// Where EmuWiz keeps its records, and what it asks RetroArch.
@@ -30,6 +33,8 @@ pub(crate) struct Place {
     pub(crate) data_dir: PathBuf,
     pub(crate) own_name: fn(&Path) -> Result<String, String>,
     pub(crate) idle: fn(&Path) -> Result<(), String>,
+    /// Refuses a RetroArch or core that is not the one Play uses now.
+    pub(crate) plays: fn(&Target) -> Result<(), String>,
 }
 
 /// The person's own (never in tests).
@@ -41,6 +46,7 @@ fn real_place() -> Option<Place> {
         data_dir: CheatStore::default_root().ok()?.parent()?.to_path_buf(),
         own_name: |core| native_export::core_own_name(core, &CurrentExecutableLauncher),
         idle: running_guard::retroarch_idle,
+        plays: super::play_pick::plays_here,
     })
 }
 
@@ -119,8 +125,11 @@ fn answer<T>(from: &Answer<T>) -> Option<Result<T, String>> {
     }
 }
 
-/// The file `target`'s core reads; the core is asked for its folder's name.
+/// The file `target`'s core reads; the core is asked for its folder's name,
+/// and Play must use that RetroArch and core for this game. Asked for the
+/// preview and again just before every write.
 fn place_of(target: &Target, place: &Place) -> Result<ChtPlace, String> {
+    (place.plays)(target)?;
     let core = target.core_file.as_deref().ok_or(
         "The RetroArch core that plays this game was not found, so EmuWiz cannot tell which \
          cheat folder it reads. Nothing was changed.",
@@ -651,12 +660,15 @@ mod tests {
             },
             core_file: Some("/cores/file_name_libretro.so".into()),
             configuration: None,
+            settings_folder: None,
+            plays: Default::default(),
         };
         let mut list = GameCheats {
             test_place: Some(Place {
                 data_dir: root.join("data"),
                 own_name: |_| Ok("Real Core".into()),
                 idle: |_| Ok(()),
+                plays: |_| Ok(()),
             }),
             ..Default::default()
         };
