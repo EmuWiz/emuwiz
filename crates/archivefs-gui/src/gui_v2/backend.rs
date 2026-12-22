@@ -658,6 +658,18 @@ where
     })
 }
 
+/// Names the calling worker (at most 15 bytes are kept), so that a system
+/// monitor shows which background work is busy.
+pub(crate) fn name_this_worker(name: &std::ffi::CStr) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `name` ends in NUL and outlives the call, which copies it.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, name.as_ptr());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = name;
+}
+
 /// The app is closing: no installed-games retry starts or continues.
 #[cfg(not(test))]
 impl Drop for Backend {

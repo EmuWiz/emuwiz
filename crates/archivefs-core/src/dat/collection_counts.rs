@@ -19,6 +19,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use super::auto_identify::PlannedGames;
 use super::catalogue_selection::CatalogueInventoryInputs;
 use super::configured_catalogues::{
     ConfiguredCatalogue, configured_catalogues, resolve_configured_catalogue_in, same_catalogues,
@@ -195,24 +196,28 @@ pub fn collection_counts_by_game(
 
 /// [`collection_counts_unless_stopped`], also compared game by game with what
 /// was verified before the last change of the catalogues. `note` and
-/// `outdated` as in [`catalogue_change`](super::catalogue_change).
+/// `outdated` as in [`catalogue_change`](super::catalogue_change). Also hands
+/// over the games it planned for, so that the background pass that follows need
+/// not look at every game again; `None` when the catalogues changed meanwhile.
 pub fn collection_counts_since_change(
     database_path: &Path,
     inputs: CatalogueInventoryInputs<'_>,
     stop: &std::sync::atomic::AtomicBool,
     note: &Path,
     outdated: &Path,
-) -> Result<CollectionCounts, String> {
+) -> Result<(CollectionCounts, Option<PlannedGames>), String> {
     let failed = |error: crate::ArchiveFsError| error.to_string();
     let mut compare =
         super::catalogue_change::Compare::start(database_path, note).map_err(failed)?;
-    let mut counts = counts_by_game(database_path, inputs, stop, &mut |record, _, one| {
+    let mut each = |record: &crate::PersistedArchive, _: &str, one: Option<&Buckets>| {
         if let Some(one) = one {
             compare.game(record.id, one);
         }
-    })?;
+    };
+    let (mut counts, planned) =
+        counts_and_plan_from(database_path, inputs, stop, &mut each, &mut || {})?;
     counts.change = compare.finish(outdated).map_err(failed)?;
-    Ok(counts)
+    Ok((counts, planned))
 }
 
 fn counts_by_game(
@@ -221,7 +226,7 @@ fn counts_by_game(
     stop: &std::sync::atomic::AtomicBool,
     each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
 ) -> Result<CollectionCounts, String> {
-    counts_by_game_from(database_path, inputs, stop, each, &mut || {})
+    counts_and_plan_from(database_path, inputs, stop, each, &mut || {}).map(|(counts, _)| counts)
 }
 
 /// A count during which `listed` runs each time the catalogues were listed.
@@ -232,20 +237,21 @@ pub(crate) fn collection_counts_while(
     listed: &mut dyn FnMut(),
 ) -> Result<CollectionCounts, String> {
     let stop = Default::default();
-    counts_by_game_from(database_path, inputs, &stop, &mut |_, _, _| {}, listed)
+    counts_and_plan_from(database_path, inputs, &stop, &mut |_, _, _| {}, listed)
+        .map(|(counts, _)| counts)
 }
 
 /// How often one count looks at the games again because an update of the
 /// catalogues arrived meanwhile.
 const LOOKS_AGAIN: usize = 2;
 
-fn counts_by_game_from(
+fn counts_and_plan_from(
     database_path: &Path,
     inputs: CatalogueInventoryInputs<'_>,
     stop: &std::sync::atomic::AtomicBool,
     each: &mut dyn FnMut(&crate::PersistedArchive, &str, Option<&Buckets>),
     listed: &mut dyn FnMut(),
-) -> Result<CollectionCounts, String> {
+) -> Result<(CollectionCounts, Option<PlannedGames>), String> {
     unless_stopped(Some(stop))?;
     let mut configured = configured_catalogues(inputs);
     let mut looks_again = LOOKS_AGAIN;
@@ -262,7 +268,8 @@ fn counts_by_game_from(
     };
     let mut counts = count_gathered(database_path, inputs, &configured, &gathered, each)?;
     counts.catalogues_changed = catalogues_changed;
-    Ok(counts)
+    let planned = (!catalogues_changed).then(|| PlannedGames::new(gathered.plan, configured));
+    Ok((counts, planned))
 }
 
 /// What a count knows about the games, read with one list of the catalogues.

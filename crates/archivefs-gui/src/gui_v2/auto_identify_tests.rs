@@ -815,6 +815,41 @@ fn an_update_of_the_catalogues_is_followed_up_without_being_asked() {
     assert!(pass.counts_stale && pass.problem.is_none());
 }
 
+/// Counting and planning both look at every game: at a start only the count
+/// does, and the first pass follows by itself, whether the count worked or not.
+#[test]
+fn the_first_pass_waits_for_the_first_count() {
+    for fails in [false, true] {
+        let begun = Instant::now();
+        let mut state = State::default();
+        state.tick(begun, ready());
+        let later = begun + FIRST_DELAY;
+        let (release, held) = mpsc::channel::<()>();
+        state.start_counts(move |_| {
+            let _ = held.recv();
+            if fails {
+                return Err("could not be counted".into());
+            }
+            Ok(CollectionCounts::default())
+        });
+        assert!(!state.tick(later, ready()), "the count comes first");
+        assert!(state.status_line().starts_with("Counting your games first"));
+        assert!(state.wake_after(later).is_some(), "looked at again");
+        // The games on network storage are not in the count's plan.
+        state.include_remote = true;
+        assert!(state.tick(later, ready()));
+        state.include_remote = false;
+
+        release.send(()).unwrap();
+        while state.counts_receiver.is_some() {
+            assert!(begun.elapsed() < Duration::from_secs(30), "never counted");
+            std::thread::sleep(Duration::from_millis(5));
+            state.poll_counts();
+        }
+        assert!(state.tick(later, ready()), "then the pass, by itself");
+    }
+}
+
 #[test]
 fn the_person_can_identify_beside_a_running_game_until_it_ends() {
     let now = Instant::now();

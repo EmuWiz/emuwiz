@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::catalogue_selection::{CatalogueResolveError, ResolvedCatalogue};
-use super::configured_catalogues::ConfiguredCatalogue;
+use super::configured_catalogues::{ConfiguredCatalogue, same_catalogues};
 use super::reaudit::{
     FirstMatchPlan, FirstMatchScope, ReauditBlock, ReauditLimits, ReauditPlan, ReauditProgress,
     ReauditReport, background_yield_requested, plan_first_matching_in, plan_reaudit_unless_stopped,
@@ -201,7 +201,58 @@ pub struct AutoPassPlans {
     retry_later: usize,
 }
 
+/// The games without a result that a count of the collection planned for, on
+/// local storage and local archive mounts, and the catalogues it used.
+#[derive(Clone, Debug)]
+pub struct PlannedGames {
+    first: FirstMatchPlan,
+    catalogues: HashMap<String, ConfiguredCatalogue>,
+}
+
+impl PlannedGames {
+    pub(super) fn new(
+        first: FirstMatchPlan,
+        catalogues: HashMap<String, ConfiguredCatalogue>,
+    ) -> Self {
+        Self { first, catalogues }
+    }
+}
+
 impl AutoPassPlans {
+    /// The plans of a run whose games without a result a count just planned.
+    /// `None` when they do not hold any more because the catalogues are not
+    /// `configured` now, or when that cannot be finished: the pass then plans
+    /// by itself. Only for a run without [`AutoPassInputs::include_remote`].
+    pub fn from_count(
+        database_path: &Path,
+        configured: &HashMap<String, ConfiguredCatalogue>,
+        planned: PlannedGames,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
+        if !same_catalogues(&planned.catalogues, configured) {
+            return None;
+        }
+        Self::with_first(database_path, configured, cancel, || Ok(planned.first)).ok()
+    }
+
+    fn with_first(
+        database_path: &Path,
+        configured: &HashMap<String, ConfiguredCatalogue>,
+        cancel: &AtomicBool,
+        first: impl FnOnce() -> Result<FirstMatchPlan, String>,
+    ) -> Result<Self, String> {
+        let mut recheck = plan_reaudit_unless_stopped(database_path, configured, cancel)?;
+        let (settled, later) = recheck.for_automatic_run(database_path, configured)?;
+        let mut first = first()?;
+        let (first_settled, first_later) = first.for_automatic_run();
+        Ok(Self {
+            recheck,
+            first,
+            settled_before: settled + first_settled,
+            retry_later: later + first_later,
+        })
+    }
+
     /// Games still to read.
     pub fn games(&self) -> usize {
         self.recheck.games() + self.first.plan.games()
@@ -245,26 +296,19 @@ fn plan_run(
     inputs: &AutoPassInputs<'_>,
     cancel: &AtomicBool,
 ) -> Result<AutoPassPlans, String> {
-    let mut recheck = plan_reaudit_unless_stopped(database_path, inputs.configured, cancel)?;
-    let (settled, later) = recheck.for_automatic_run(database_path, inputs.configured)?;
-    let mut first = plan_first_matching_in(
-        database_path,
-        inputs.configured,
-        inputs.for_platform,
-        inputs.resolve,
-        FirstMatchScope {
-            archive_mounts: true,
-            include_remote: inputs.include_remote,
-            stop: Some(cancel),
-            ..Default::default()
-        },
-    )?;
-    let (first_settled, first_later) = first.for_automatic_run();
-    Ok(AutoPassPlans {
-        recheck,
-        first,
-        settled_before: settled + first_settled,
-        retry_later: later + first_later,
+    AutoPassPlans::with_first(database_path, inputs.configured, cancel, || {
+        plan_first_matching_in(
+            database_path,
+            inputs.configured,
+            inputs.for_platform,
+            inputs.resolve,
+            FirstMatchScope {
+                archive_mounts: true,
+                include_remote: inputs.include_remote,
+                stop: Some(cancel),
+                ..Default::default()
+            },
+        )
     })
 }
 
