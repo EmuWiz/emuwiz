@@ -75,6 +75,7 @@ pub mod bbc_tape;
 /// Fail-closed typed bezel apply planning. Mutation remains adapter-gated.
 pub mod bezel_apply;
 /// Read-only master BIOS inventory and emulator projection planning.
+pub mod bios_folder;
 pub mod bios_projection;
 pub mod bounded_paths;
 pub mod catalogue_health;

@@ -62,6 +62,47 @@ fn real_directory(path: &std::path::Path, label: &str) -> Result<(), AmigaWHDLoa
     Ok(())
 }
 
+/// How long Play waits for the folders with the Kickstart files.
+const KICKSTART_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What this start needs is looked at anew, and the files to hand over are
+/// read once more. A drive that does not answer ends the start, not EmuWiz.
+fn amiberry_kickstart_arguments(
+    command: &AmigaWHDLoadCommand,
+) -> Result<Vec<std::ffi::OsString>, AmigaWHDLoadLaunchError> {
+    use super::amiberry_whdload_helpers::{HelperCheck, KickstartPlaces, check_amiberry_helpers};
+    let refused = |detail: &str| AmigaWHDLoadLaunchError {
+        detail: detail.into(),
+    };
+    let places = KickstartPlaces::read();
+    let (settings, slave, executable) = (
+        command.profile_configuration.clone(),
+        command.slave.clone(),
+        command.executable.clone(),
+    );
+    let (sender, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let start = check_amiberry_helpers(&settings, &slave, Some(&executable), &places);
+        let same = start.still_the_same();
+        let _ = sender.send((start, same));
+    });
+    let Ok((start, same)) = answer.recv_timeout(KICKSTART_PATIENCE) else {
+        return Err(refused(
+            "The drive with your Kickstart files did not answer, so the game was not started. \
+             Check the drive and press Play again.",
+        ));
+    };
+    if let HelperCheck::Missing(detail) = &start.check {
+        return Err(refused(detail));
+    }
+    if !same {
+        return Err(refused(
+            "A Kickstart file changed while EmuWiz was starting the game. Press Play again.",
+        ));
+    }
+    Ok(start.arguments())
+}
+
 pub fn preflight_amiga_whdload_launch(
     plan: &AmigaWHDLoadCommandPlan,
 ) -> Result<PreparedProcessCommand, AmigaWHDLoadLaunchError> {
@@ -97,14 +138,16 @@ pub fn preflight_amiga_whdload_launch(
         }
     }
     // Looked at again here: the file may have gone since the page said "ready".
-    if command.emulator == crate::patch_manager::AmigaEmulatorKind::Amiberry
-        && let super::amiberry_whdload_helpers::HelperCheck::Missing(detail) =
-            super::amiberry_whdload_helpers::check_amiberry_helpers(
-                &command.profile_configuration,
-                &command.slave,
-            )
-    {
-        return Err(AmigaWHDLoadLaunchError { detail });
+    let mut ready = prepared(command);
+    if command.emulator == crate::patch_manager::AmigaEmulatorKind::Amiberry {
+        let handed_over = amiberry_kickstart_arguments(command)?;
+        // Before `--autoload`, which makes the Amiga ready with what it knows.
+        let at = ready
+            .arguments
+            .iter()
+            .position(|argument| argument == "--autoload")
+            .unwrap_or(0);
+        ready.arguments.splice(at..at, handed_over);
     }
     if let Some(trainer) = command.trainer.as_ref().filter(|t| !t.is_empty()) {
         verify_trainer(command, trainer)?;
@@ -117,7 +160,7 @@ pub fn preflight_amiga_whdload_launch(
     if command.emulator == crate::patch_manager::AmigaEmulatorKind::FsUae {
         return Err(AmigaWHDLoadLaunchError { detail: "FS-UAE WHDLoad requires authorized isolated boot preparation; direct package spawning is unsupported".into() });
     }
-    Ok(prepared(command))
+    Ok(ready)
 }
 
 pub fn spawn_amiga_whdload(
@@ -291,6 +334,65 @@ mod tests {
         assert_eq!(
             preflight_amiga_whdload_launch(&plan).unwrap().arguments,
             command.arguments
+        );
+    }
+
+    #[test]
+    fn a_kickstart_from_the_bios_folder_goes_before_the_game_and_into_no_log() {
+        use crate::launch::amiberry_kickstarts::made_up_rom;
+        let temp = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let folder = temp.path().join(name);
+            fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let boot = folder("WHDBoot");
+        fs::write(boot.join("WHDLoad"), b"made up").unwrap();
+        let configuration = temp.path().join("amiberry.conf");
+        fs::write(
+            &configuration,
+            format!(
+                "whdboot_path={}\nrom_path={}\n",
+                boot.display(),
+                folder("ROMs").display()
+            ),
+        )
+        .unwrap();
+        let bios = folder("My drive/[BIOS] (all)");
+        let rom = bios.join("Kick 3.1 [A1200] (v40).rom");
+        fs::write(&rom, made_up_rom(512 * 1024, 0x1483_a091)).unwrap();
+        crate::bios_folder::remember(Some(&bios)).unwrap();
+        let package = temp.path().join("My Game (Europe) [v1].lha");
+        fs::write(&package, b"verified package fixture").unwrap();
+        let emulator = temp.path().join("Amiberry-8.5.0-x86_64.AppImage");
+        fs::write(&emulator, b"emulator fixture").unwrap();
+        let mut value = input(AmigaEmulatorKind::Amiberry);
+        value.target.as_mut().unwrap().package_path = package.clone();
+        value.profile.configuration = Some(configuration.clone());
+        value.profile.executable = Some(emulator);
+        let plan =
+            crate::launch::amiga_whdload_command::build_amiberry_whdload_command_plan(&value);
+        let shown = plan.command.as_ref().unwrap();
+        assert!(!shown.preview.contains("kickstart_rom_file"));
+        let started = preflight_amiga_whdload_launch(&plan).unwrap();
+        crate::bios_folder::remember(None).unwrap();
+        let mut handed = std::ffi::OsString::from("kickstart_rom_file=");
+        handed.push(&rom);
+        let kept: Vec<std::ffi::OsString> = vec![
+            "--config".into(),
+            configuration.into(),
+            "--autoload".into(),
+            package.into(),
+        ];
+        let mut expected = kept.clone();
+        expected.splice(2..2, ["-s".into(), handed]);
+        assert_eq!(started.arguments, expected);
+        // The start log keeps the game and leaves the Kickstart out.
+        assert_eq!(
+            crate::launch::process_log::kept_arguments(&started.arguments),
+            kept.iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
         );
     }
 

@@ -1,5 +1,13 @@
 //! Project the existing FS-UAE boot planner's refusal into both Blue entry points.
 use super::*;
+use archivefs_core::launch::SelectedWHDLoadSlave;
+use archivefs_core::launch::amiberry_whdload_helpers::{
+    HelperCheck, KickstartPlaces, check_amiberry_helpers,
+};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) {
     for candidate in &mut plan.candidates {
@@ -89,30 +97,92 @@ pub(crate) fn apply(plan: &mut LaunchPlan, context: &AmigaWHDLoadLaunchContext) 
         .count();
 }
 
+/// How long an answer stands before it is looked at again.
+const LOOK_AGAIN: Duration = Duration::from_secs(30);
+/// After this long a drive is said not to answer.
+const NOT_ANSWERING: Duration = Duration::from_secs(10);
+
+/// Looks at Amiberry's and the player's own folders. One look at a time, on
+/// its own thread: a drive that does not answer holds up only this.
+#[derive(Default)]
+struct Looks {
+    answers: HashMap<u64, (Option<Instant>, HelperCheck)>,
+    running: Option<Instant>,
+}
+static LOOKS: LazyLock<Mutex<Looks>> = LazyLock::new(Mutex::default);
+
+fn looks() -> std::sync::MutexGuard<'static, Looks> {
+    LOOKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// "Check again": every answer is looked at anew, and stands until then.
+pub(crate) fn look_again() {
+    for (at, _) in looks().answers.values_mut() {
+        *at = None;
+    }
+}
+
+fn helpers(settings: &Path, slave: &SelectedWHDLoadSlave, program: Option<&Path>) -> HelperCheck {
+    let look = {
+        let (settings, program) = (settings.to_path_buf(), program.map(Path::to_path_buf));
+        let slave = slave.parsed.clone();
+        move || {
+            let places = KickstartPlaces::read();
+            check_amiberry_helpers(&settings, &slave, program.as_deref(), &places).check
+        }
+    };
+    if crate::storage_gate::may_wait() {
+        return look();
+    }
+    let key = crate::storage_gate::also(&(settings, &slave.sha256, program));
+    let mut held = looks();
+    let answer = held.answers.get(&key).cloned();
+    if let Some((Some(at), answer)) = &answer
+        && at.elapsed() < LOOK_AGAIN
+    {
+        return answer.clone();
+    }
+    if held.running.is_none() {
+        let started = std::thread::Builder::new()
+            .name("amiberry-files".into())
+            .spawn(move || {
+                let answer = look();
+                let mut held = looks();
+                held.running = None;
+                if held.answers.len() >= 64 {
+                    held.answers.clear();
+                }
+                held.answers.insert(key, (Some(Instant::now()), answer));
+                drop(held);
+                super::row_link::draw_again(Duration::ZERO);
+            });
+        if started.is_ok() {
+            held.running = Some(Instant::now());
+            super::row_link::draw_again(NOT_ANSWERING);
+        }
+    }
+    if let Some((_, answer)) = answer {
+        return answer;
+    }
+    HelperCheck::NotChecked(
+        if held
+            .running
+            .is_some_and(|since| since.elapsed() >= NOT_ANSWERING)
+        {
+            "Not checked: the drive with your BIOS folder or Amiberry's files is not answering."
+        } else {
+            "Not checked: EmuWiz is still looking whether Amiberry has WHDLoad and its Kickstart \
+             files."
+        }
+        .into(),
+    )
+}
+
 /// What would stop an Amiberry start at Play is said before Play: first the
 /// Amiga helper files, then the start's own conditions.
 fn apply_amiberry(candidate: &mut LaunchCandidate, request: &WHDLoadLaunchInput) {
-    use archivefs_core::launch::amiberry_whdload_helpers::{HelperCheck, check_amiberry_helpers};
     if let (Some(settings), Some(slave)) = (&request.profile.configuration, &request.slave) {
-        // Read off the window's thread, and again every few seconds, so files
-        // Amiberry has just fetched are seen.
-        let parsed = slave.parsed.clone();
-        let found = crate::storage_gate::looked(
-            "whdload-helpers",
-            settings,
-            crate::storage_gate::also(&slave.sha256),
-            move |settings| check_amiberry_helpers(settings, &parsed),
-        );
-        let found = found.map_or_else(
-            || {
-                HelperCheck::NotChecked(
-                    "Not checked: EmuWiz is still looking whether Amiberry has the Amiga helper \
-                     program WHDLoad."
-                        .into(),
-                )
-            },
-            |found| (*found).clone(),
-        );
+        let found = helpers(settings, slave, request.profile.executable.as_deref());
         match found {
             HelperCheck::Present => {}
             HelperCheck::NotChecked(detail) => {
@@ -333,12 +403,13 @@ mod tests {
                 kick_name: None,
                 kick_size: None,
                 kick_crc: None,
+                kick_hints: Vec::new(),
                 config: None,
                 extension_bytes: vec![],
             },
         });
         request.profile.emulator = archivefs_core::patch_manager::AmigaEmulatorKind::Amiberry;
-        request.profile.executable = Some("/disposable/amiberry".into());
+        request.profile.executable = Some("/disposable/Amiberry-8.5.0-x86_64.AppImage".into());
         request.profile.configuration = Some(settings.clone());
         request.profile.eligible = true;
         request.profile.kickstart =

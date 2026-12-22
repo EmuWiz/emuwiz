@@ -1149,6 +1149,7 @@ mod tests {
                 kick_name: None,
                 kick_size: None,
                 kick_crc: None,
+                kick_hints: Vec::new(),
                 config: Some("trainer=0".into()),
                 extension_bytes: Vec::new(),
             },
