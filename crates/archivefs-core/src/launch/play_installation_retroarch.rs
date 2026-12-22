@@ -203,6 +203,9 @@ pub(super) fn answer(
     };
     PlayInstallation::Exact(Box::new(PlayInstallationFacts {
         emulator: EMULATOR.into(),
+        // "native/user" style: not the `native-user-<hash>` id of the cheat setup
+        // profiles (`discover_retroarch_cheat_setup_profiles`); the two are not
+        // interchangeable, and nothing compares them.
         profile_id: format!(
             "{}/{}",
             match profile.profile_kind {
