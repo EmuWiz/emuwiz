@@ -6063,7 +6063,6 @@ mod tests {
         })
     }
 
-    /// Renders one Blue Mods & Patches frame for `game` through the real page.
     /// The cheat game's app with RetroArch's look already answered (nothing
     /// found): the Cheats page starts the game's readiness, which would
     /// otherwise start a scan of this machine's own RetroArch in a test.
@@ -6074,6 +6073,7 @@ mod tests {
         app
     }
 
+    /// Renders one Blue Mods & Patches frame for `game` through the real page.
     fn blue_frame(
         ctx: &egui::Context,
         workflows: &mut NativeWorkflows,
