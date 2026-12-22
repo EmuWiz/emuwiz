@@ -38,9 +38,9 @@ use archivefs_core::patch_manager::{
     generate_shared_operation_id, load_dolphin_destination, load_local_xenia_destination,
     parse_ds_action_replay_document, pnach_line_to_ir, preview_cheat_journey,
     preview_cheat_journey_undo, preview_cheat_pack, preview_shared_rollback,
-    scan_user_cheat_directory, scan_user_cheat_file, select_cheat_journey_candidate,
-    stage_local_dolphin_codes, stage_local_xenia_patch_file, stage_pcsx2_pnach,
-    supported_targets_for, undo_cheat_journey,
+    retroarch_cheat_replaceable, scan_user_cheat_directory, scan_user_cheat_file,
+    select_cheat_journey_candidate, stage_local_dolphin_codes, stage_local_xenia_patch_file,
+    stage_pcsx2_pnach, supported_targets_for, undo_cheat_journey,
 };
 #[path = "user_cheat_import_page/verified_conversion.rs"]
 mod verified_conversion;
@@ -1685,6 +1685,20 @@ impl UserCheatImportPageState {
             "local file",
         ) {
             Ok(preview) => {
+                // Cheats of the player's own are never offered for replacement.
+                if preview.action == CheatJourneyPreviewAction::ReplaceExisting
+                    && let Err(message) = default_shared_history_root()
+                        .map_err(|error| error.detail)
+                        .and_then(|history| {
+                            retroarch_cheat_replaceable(&preview.destination.path, &history)
+                        })
+                {
+                    self.local_install = LocalInstallStage::Blocked {
+                        source_path,
+                        message,
+                    };
+                    return;
+                }
                 self.local_install = LocalInstallStage::Preview {
                     source_path,
                     catalogue_root: found.location.catalogue_root,
@@ -1956,7 +1970,7 @@ impl UserCheatImportPageState {
                             "The exact same content is already installed at this destination - installing again changes nothing.".to_string()
                         }
                         CheatJourneyPreviewAction::ReplaceExisting => {
-                            "A different cheat file already exists at this destination. Installing will back it up and replace it.".to_string()
+                            "An earlier cheat file with no cheats of your own is already here. Installing will back it up and replace it.".to_string()
                         }
                     });
                     egui::CollapsingHeader::new("Parsed contents to be written")
