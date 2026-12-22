@@ -619,14 +619,14 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn games_wait_for_a_catalogue_for_test(&mut self, system: &str) {
+    pub(super) fn games_wait_for_a_catalogue_for_test(&mut self, systems: &[&str]) {
+        use archivefs_core::dat::workflow_status::SystemWithoutCatalogue;
+        let waits = |system: &&str| SystemWithoutCatalogue {
+            system: (*system).into(),
+            games: 3,
+        };
         self.status_counts = Some(LastCount {
-            systems_without_catalogue: vec![
-                archivefs_core::dat::workflow_status::SystemWithoutCatalogue {
-                    system: system.into(),
-                    games: 3,
-                },
-            ],
+            systems_without_catalogue: systems.iter().map(waits).collect(),
             ..Default::default()
         });
     }

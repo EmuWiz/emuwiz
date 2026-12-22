@@ -483,6 +483,15 @@ impl WorkflowStatus {
         }
     }
 
+    /// The catalogues [`Step::ChooseSystems`] is about, for the list it opens.
+    pub fn systems_to_choose(&self) -> Vec<&SystemChoice> {
+        self.catalogues
+            .as_ref()
+            .map_or_else(Vec::new, |catalogues| {
+                worth_a_choice(catalogues, &self.systems_without_catalogue)
+            })
+    }
+
     /// The one button to stand out: the first thing that is needed. `None`
     /// when nothing is.
     pub fn next_step(&self) -> Option<&Step> {

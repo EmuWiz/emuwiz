@@ -301,15 +301,27 @@ const DAT_WINDOW: [f32; 2] = [1280.0, 720.0];
 /// (page tests start with them open). Number 40 has the wrong system, number
 /// 50 has none and is for a system whose games wait.
 fn long_dat_page(context: &egui::Context) -> (tempfile::TempDir, App) {
+    let lists: Vec<_> = (0..60)
+        .map(|number| match number {
+            40 => ("Nintendo - Virtual Boy", "platform = \"Sega Pico\""),
+            50 => ("Nintendo - Game Boy (Private)", ""),
+            _ => ("Nintendo - Virtual Boy", "platform = \"Virtual Boy\""),
+        })
+        .collect();
+    dat_page(context, &lists, &["Game Boy"])
+}
+
+/// A page with one read catalogue for each header name and setting, closed
+/// Details, and games of `waiting` systems without a catalogue.
+fn dat_page(
+    context: &egui::Context,
+    lists: &[(&str, &str)],
+    waiting: &[&str],
+) -> (tempfile::TempDir, App) {
     use std::fmt::Write as _;
     let folder = tempfile::tempdir().unwrap();
     let mut registry = String::new();
-    for number in 0..60 {
-        let (header, system) = match number {
-            40 => ("Nintendo - Virtual Boy", "platform = \"Sega Pico\"\n"),
-            50 => ("Nintendo - Game Boy (Private)", ""),
-            _ => ("Nintendo - Virtual Boy", "platform = \"Virtual Boy\"\n"),
-        };
+    for (number, (header, setting)) in lists.iter().enumerate() {
         let file = folder.path().join(format!("{number}.dat"));
         std::fs::write(
             &file,
@@ -319,10 +331,12 @@ fn long_dat_page(context: &egui::Context) -> (tempfile::TempDir, App) {
             ),
         )
         .unwrap();
+        let enabled = !setting.contains("enabled");
+        let setting = if enabled { setting } else { "" };
         write!(
             registry,
             "[[sources]]\nid = \"{number}\"\ndisplay_name = \"Catalogue {number}\"\n\
-             path = \"{}\"\nkind = \"file\"\nenabled = true\npriority = 100\n{system}\n",
+             path = \"{}\"\nkind = \"file\"\nenabled = {enabled}\npriority = 100\n{setting}\n\n",
             file.display()
         )
         .unwrap();
@@ -342,7 +356,7 @@ fn long_dat_page(context: &egui::Context) -> (tempfile::TempDir, App) {
     app.router.current = Route::Section(Section::Dat);
     frame(context, &mut app, DAT_WINDOW);
     app.auto_identify
-        .games_wait_for_a_catalogue_for_test("Game Boy");
+        .games_wait_for_a_catalogue_for_test(waiting);
     app.native_workflows
         .as_mut()
         .unwrap()
@@ -421,11 +435,95 @@ fn choose_the_system_goes_to_the_list_when_details_was_closed() {
     press(&context, &mut app, "Choose the system");
     let output = settled(&context, &mut app);
     assert!(
-        seen(&output, "Catalogue 50 · DAT file").is_some(),
+        seen(&output, "Catalogue 50 · DAT file · no system set yet").is_some(),
         "in view: {:#?}",
         text(&output)
     );
     assert!(!still_jumps(&mut app));
+}
+
+/// The button speaks of a number, and the list shows exactly those. One of
+/// each kind: only the first three can be settled by a choice.
+#[test]
+fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
+    let context = egui::Context::default();
+    let lists = [
+        ("Nintendo - Game Boy (Private)", ""),
+        ("Non-Redump - Sega - Dreamcast", ""),
+        ("IBM - PC and Compatibles", ""),
+        // Certain, so EmuWiz sets it itself.
+        ("Nintendo - Game Boy", ""),
+        ("Nobody - Never Heard Of It", ""),
+        ("Nintendo - Wallpapers", ""),
+        ("", ""),
+        // None of its games waits.
+        ("Nintendo - Virtual Boy (Private)", ""),
+        ("Nintendo - Game Boy (Private)", "platform = \"Game Boy\""),
+        ("Nintendo - Game Boy (Private)", "enabled = false"),
+    ];
+    let (_folder, mut app) = dat_page(&context, &lists, &["Game Boy", "Dreamcast", "DOS"]);
+    let listed = |output: &egui::FullOutput| {
+        let texts = text(output);
+        let rows = texts
+            .iter()
+            .filter_map(|one| one.strip_suffix(" · DAT file · no system set yet"));
+        rows.map(str::to_string).collect::<Vec<_>>()
+    };
+    // It counts on a worker.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let top = text(&frame(&context, &mut app, DAT_WINDOW));
+        if top
+            .iter()
+            .any(|one| one.starts_with("3 catalogues may be for games you have"))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{top:#?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    press(&context, &mut app, "Choose the system");
+    let output = settled(&context, &mut app);
+    let line = "Showing the 3 catalogues that need a system.";
+    assert!(seen(&output, line).is_some(), "{:#?}", text(&output));
+    let three = ["Catalogue 0", "Catalogue 1", "Catalogue 2"];
+    assert_eq!(listed(&output), three);
+
+    // A choice is saved at once. The status counts anew, and its list, which
+    // the page takes over in each frame, has lost the catalogue too.
+    press(&context, &mut app, "Use it for Sega Dreamcast");
+    let asked = |app: &App| {
+        let ui = &app.native_workflows.as_ref().unwrap().app.sources_ui;
+        ui.dat_sources_ui
+            .needs_system
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while asked(&app) != ["0", "2"] {
+        assert!(std::time::Instant::now() < deadline, "{:?}", asked(&app));
+        frame(&context, &mut app, DAT_WINDOW);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let output = settled(&context, &mut app);
+    let texts = text(&output);
+    assert!(
+        texts
+            .iter()
+            .any(|one| one == "Showing the 2 catalogues that need a system."),
+        "{texts:#?}"
+    );
+    assert_eq!(listed(&output), ["Catalogue 0", "Catalogue 2"]);
+
+    press(&context, &mut app, "Show all");
+    let output = settled(&context, &mut app);
+    assert_eq!(listed(&output), Vec::<String>::new());
+    let ui = &app.native_workflows.as_ref().unwrap().app.sources_ui;
+    let ui = &ui.dat_sources_ui;
+    assert!(ui.show_all_local_dat_sources);
+    assert!(ui.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::All);
 }
 
 /// Nothing keeps the window drawing for a list that is not going to be shown.

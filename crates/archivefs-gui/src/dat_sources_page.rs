@@ -10376,6 +10376,9 @@ pub(crate) struct DatSourcesPageUi {
     /// When the page last jumped to the list; see [`keep_jump`].
     jumped_at: Option<f64>,
     pub(crate) local_source_status: LocalDatStatusFilter,
+    /// The catalogues the status asks a system for, by id, with the systems
+    /// their headers name.
+    pub(crate) needs_system: BTreeMap<String, Vec<String>>,
     /// Which source's detail disclosure is open.
     pub(crate) open_inspect: Option<String>,
     /// Which source's platform picker is open.
@@ -10435,6 +10438,26 @@ pub(crate) struct DatSourcesPageUi {
 }
 
 impl DatSourcesPageUi {
+    /// Whether the list of installed catalogues shows `row` now.
+    fn lists(&self, row: &DatSourceRowView) -> bool {
+        local_dat_row_listed(
+            row,
+            self.show_all_local_dat_sources,
+            self.show_unassigned_local_dat_sources,
+            &self.local_source_query,
+            self.local_source_status,
+        ) && (self.local_source_status != LocalDatStatusFilter::NeedsSystem
+            || self.needs_system.contains_key(&row.id))
+    }
+
+    /// Shows the catalogues the status asks a system for, and only those.
+    pub(crate) fn show_needs_system(&mut self) {
+        self.local_source_query.clear();
+        self.local_source_status = LocalDatStatusFilter::NeedsSystem;
+        self.show_unassigned_local_dat_sources = true;
+        self.go_to_local_source = true;
+    }
+
     /// Shows this one catalogue of the list, open and marked, and scrolls to
     /// it. Details must be open for it to be seen.
     pub(crate) fn show_entry(&mut self, id: &str) {
@@ -10568,6 +10591,8 @@ pub(crate) enum LocalDatStatusFilter {
     Ready,
     NeedsAttention,
     Unassigned,
+    /// Those of [`DatSourcesPageUi::needs_system`].
+    NeedsSystem,
 }
 
 pub(crate) fn local_dat_row_matches_filter(
@@ -10605,7 +10630,9 @@ pub(crate) fn local_dat_row_matches_filter(
                     DatHealthState::Invalid | DatHealthState::Unreadable
                 )
         }
-        LocalDatStatusFilter::Unassigned => row.platform_display.is_none(),
+        LocalDatStatusFilter::Unassigned | LocalDatStatusFilter::NeedsSystem => {
+            row.platform_display.is_none()
+        }
     };
     text_matches && status_matches
 }
@@ -10727,6 +10754,7 @@ pub(crate) fn show_dat_sources_page(
                 LocalDatStatusFilter::Ready => "Ready",
                 LocalDatStatusFilter::NeedsAttention => "Needs attention",
                 LocalDatStatusFilter::Unassigned => "Not configured",
+                LocalDatStatusFilter::NeedsSystem => "Needs a system",
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(
@@ -10749,25 +10777,18 @@ pub(crate) fn show_dat_sources_page(
                     LocalDatStatusFilter::Unassigned,
                     "Not configured",
                 );
+                ui.selectable_value(
+                    &mut ui_state.local_source_status,
+                    LocalDatStatusFilter::NeedsSystem,
+                    "Needs a system",
+                );
             });
         ui.label("Searches name, path, platform and catalogue id.");
     });
     let searching = !ui_state.local_source_query.trim().is_empty();
     let mut show_matches = std::mem::take(&mut ui_state.go_to_local_source);
     if searching {
-        let matches = view
-            .rows
-            .iter()
-            .filter(|row| {
-                local_dat_row_listed(
-                    row,
-                    ui_state.show_all_local_dat_sources,
-                    ui_state.show_unassigned_local_dat_sources,
-                    &ui_state.local_source_query,
-                    ui_state.local_source_status,
-                )
-            })
-            .count();
+        let matches = view.rows.iter().filter(|row| ui_state.lists(row)).count();
         ui.horizontal_wrapped(|ui| {
             ui.strong(if matches == 0 {
                 "No installed catalogue matches this search.".to_string()
@@ -10837,6 +10858,10 @@ pub(crate) fn show_dat_sources_page(
             show_matches,
         ))
         .show(ui, |ui| {
+    let needs_system = ui_state.local_source_status == LocalDatStatusFilter::NeedsSystem;
+    if needs_system {
+        show_needs_system_line(ui, view, ui_state);
+    }
     ui.label(egui::RichText::new("User-added DAT files and folders. These stay local-only and are never updateable.").color(theme::muted(ui)).small());
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(format!("{} source(s)", view.rows.len())).strong());
@@ -10884,17 +10909,10 @@ pub(crate) fn show_dat_sources_page(
         let visible_rows = view
             .rows
             .iter()
-            .filter(|row| {
-                local_dat_row_listed(
-                    row,
-                    ui_state.show_all_local_dat_sources,
-                    ui_state.show_unassigned_local_dat_sources,
-                    &ui_state.local_source_query,
-                    ui_state.local_source_status,
-                )
-            })
+            .filter(|row| ui_state.lists(row))
             .collect::<Vec<_>>();
-        if visible_rows.is_empty() {
+        // The line above the list says it when none needs a system.
+        if visible_rows.is_empty() && !(needs_system && !searching) {
             ui.label(
                 egui::RichText::new(if searching {
                     "No installed catalogue matches this search."
@@ -10922,6 +10940,11 @@ pub(crate) fn show_dat_sources_page(
             } else {
                 format!("{} · {}", row.display_name, row.kind_label)
             };
+            let title = if needs_system {
+                format!("{title} · no system set yet")
+            } else {
+                title
+            };
             // The one the page was opened for stands out and is open.
             let asked_for = row.id == ui_state.local_source_query;
             let mut frame = egui::Frame::NONE;
@@ -10939,9 +10962,24 @@ pub(crate) fn show_dat_sources_page(
                         if action.is_none()
                             && let Some(row_action) = show_source_row(ui, row, view, ui_state)
                         {
-                            action = Some(row_action);
+                            action = Some(if needs_system {
+                                save_chosen_system_now(view, row, row_action)
+                            } else {
+                                row_action
+                            });
                         }
                     });
+                if needs_system
+                    && action.is_none()
+                    && let Some(systems) = ui_state.needs_system.get(&row.id)
+                    && let Some(platform) = show_named_systems(ui, &row.id, systems)
+                {
+                    let chosen = DatSourcesPageAction::SetPlatform {
+                        id: row.id.clone(),
+                        platform: Some(platform),
+                    };
+                    action = Some(save_chosen_system_now(view, row, chosen));
+                }
             });
             ui.add_space(8.0);
         }
@@ -13948,17 +13986,81 @@ fn show_last_import(
             ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
         }
         // Saved in the same press: nothing else is waiting for Save.
-        show_platform_control(ui, row, ui_state).map(|chosen| match chosen {
-            DatSourcesPageAction::SetPlatform {
-                id,
-                platform: Some(platform),
-            } if !view.dirty && row.platform_id.is_none() => {
-                DatSourcesPageAction::AssignPlatformNow { id, platform }
-            }
-            other => other,
-        })
+        show_platform_control(ui, row, ui_state)
+            .map(|chosen| save_chosen_system_now(view, row, chosen))
     })
     .inner
+}
+
+/// A system chosen for a catalogue without one is saved in the same press,
+/// unless other edits wait for Save.
+fn save_chosen_system_now(
+    view: &DatSourcesPageView,
+    row: &DatSourceRowView,
+    chosen: DatSourcesPageAction,
+) -> DatSourcesPageAction {
+    match chosen {
+        DatSourcesPageAction::SetPlatform {
+            id,
+            platform: Some(platform),
+        } if !view.dirty && row.platform_id.is_none() => {
+            DatSourcesPageAction::AssignPlatformNow { id, platform }
+        }
+        other => other,
+    }
+}
+
+/// Which catalogues the list shows after "Choose the system", what the last
+/// choice did, and the way back to all of them.
+fn show_needs_system_line(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) {
+    let shown = view.rows.iter().filter(|row| ui_state.lists(row)).count();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(match shown {
+            0 if !ui_state.local_source_query.trim().is_empty() => {
+                "None of the catalogues that need a system matches this search.".to_string()
+            }
+            0 => "No catalogue needs a system any more.".to_string(),
+            1 => "Showing the 1 catalogue that needs a system.".to_string(),
+            n => format!("Showing the {n} catalogues that need a system."),
+        });
+        if ui.button("Show all").clicked() {
+            ui_state.local_source_query.clear();
+            ui_state.local_source_status = LocalDatStatusFilter::All;
+            ui_state.show_all_local_dat_sources = true;
+        }
+    });
+    match &view.platform_assignment {
+        Some(Ok(saved)) => {
+            ui.label(saved);
+        }
+        Some(Err(error)) => {
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+        }
+        None => {}
+    }
+    if view.dirty {
+        ui.label("Other changes wait for Save, so a system chosen here is saved with them.");
+    }
+}
+
+/// One button for each system the catalogue's header names.
+fn show_named_systems(ui: &mut egui::Ui, id: &str, systems: &[String]) -> Option<String> {
+    let mut chosen = None;
+    ui.push_id(("named-systems", id), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for system in systems {
+                let name = archivefs_core::platform::display_name_for(system);
+                if ui.button(format!("Use it for {name}")).clicked() {
+                    chosen = Some(system.clone());
+                }
+            }
+        });
+    });
+    chosen
 }
 
 /// The catalogues whose own header does not name TOSEC, each of which the
