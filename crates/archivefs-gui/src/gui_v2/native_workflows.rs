@@ -1015,6 +1015,13 @@ impl NativeWorkflows {
                     && self.app.launch_standalone.was_cancelled()
                 {
                     "Cancelled before the game started. Your ZIP was not changed.".into()
+                } else if matches!(self.launch_kind, Some(LaunchKind::RetroArch))
+                    && self.app.launch_retroarch.crash_words().is_some()
+                {
+                    // Not "finished": the emulator crashed (RetroArch's own
+                    // output and how it ended are on the game's page).
+                    "The emulator stopped unexpectedly. See the game's page for what happened."
+                        .into()
                 } else if error.is_some() {
                     "The game could not be launched safely.".into()
                 } else {
@@ -6097,7 +6104,14 @@ impl NativeWorkflows {
 
     fn launch_failure(&self) -> Option<String> {
         match self.launch_kind {
-            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_detail(),
+            Some(LaunchKind::RetroArch) => {
+                self.app.launch_retroarch.failure_detail().or_else(|| {
+                    self.app
+                        .launch_retroarch
+                        .crash_words()
+                        .map(|what| format!("RetroArch stopped unexpectedly: {what}."))
+                })
+            }
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_detail(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_detail(),
             Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_detail(),
@@ -6111,7 +6125,14 @@ impl NativeWorkflows {
         technical: String,
     ) -> launch_readiness_summary::LaunchFailure {
         let message = match self.launch_kind {
-            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_message(),
+            Some(LaunchKind::RetroArch) => {
+                self.app.launch_retroarch.failure_message().or_else(|| {
+                    self.app
+                        .launch_retroarch
+                        .crash_words()
+                        .map(|_| "The emulator stopped unexpectedly.")
+                })
+            }
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_message(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_message(),
             Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_message(),
