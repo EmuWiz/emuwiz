@@ -110,7 +110,9 @@ mod tests {
             config_file: None,
             overrides: Vec::new(),
             save_folders: Vec::new(),
+            save_folders_state: shared_answer::SaveFoldersState::Known,
             core: None,
+            core_library: None,
             shared_with: Vec::new(),
         }
     }

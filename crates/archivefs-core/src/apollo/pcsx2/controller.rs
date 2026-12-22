@@ -634,6 +634,33 @@ fn sha256_hex(text: &str) -> String {
 
 const ACHIEVEMENTS: &str = "Achievements";
 
+/// The section a line opens, read the way PCSX2 does: spaces inside the
+/// brackets and a comment after `]` are allowed. A line that starts with `[`,
+/// mentions "achievements" and cannot be read as a header is an error, so
+/// nothing is written rather than risk a login landing in a backup.
+fn section_name(line: &str) -> Result<Option<&str>, String> {
+    let t = line.trim();
+    let Some(rest) = t.strip_prefix('[') else {
+        return Ok(None);
+    };
+    let unreadable = || {
+        Err("PCSX2's settings file has a section header EmuWiz can't read safely, so it changed nothing.".to_string())
+    };
+    let mentions = t.to_ascii_lowercase().contains("achievements");
+    let Some((inner, after)) = rest.split_once(']') else {
+        return if mentions { unreadable() } else { Ok(None) };
+    };
+    let after = after.trim();
+    if !after.is_empty() && !after.starts_with(';') && !after.starts_with('#') {
+        return if mentions {
+            unreadable()
+        } else {
+            Ok(Some(inner.trim()))
+        };
+    }
+    Ok(Some(inner.trim()))
+}
+
 /// `text` without its `[Achievements]` section, and that section's own bytes
 /// with the line it started on. Backups are kept without it: it can hold the
 /// player's RetroAchievements login, which would stay on disk after they log out.
@@ -643,7 +670,7 @@ fn split_achievements(text: &str) -> Result<(String, Option<(usize, String)>), S
     let mut at = None;
     let mut inside = false;
     for (i, line) in text.split_inclusive('\n').enumerate() {
-        match super::header_of(line) {
+        match section_name(line)? {
             Some(name) if name.eq_ignore_ascii_case(ACHIEVEMENTS) => {
                 if at.is_some() {
                     return Err("PCSX2's settings file has two [Achievements] sections, so EmuWiz changed nothing.".into());

@@ -641,6 +641,52 @@ fn a_differently_written_achievements_header_is_kept_out_of_the_backup_too() {
 }
 
 #[test]
+fn a_header_with_spaces_inside_the_brackets_is_kept_out_of_the_backup() {
+    let original = with_achievements_in_the_middle().replace("[Achievements]", "[ Achievements ]");
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    for entry in fs::read_dir(&f.stores.backups).unwrap() {
+        let kept = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!kept.to_lowercase().contains("achievements"));
+        assert!(!kept.contains(LOGIN_LINE));
+    }
+    undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+#[test]
+fn a_header_with_a_comment_after_the_bracket_is_kept_out_of_the_backup() {
+    let original =
+        with_achievements_in_the_middle().replace("[Achievements]", "[Achievements] ; note");
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    for entry in fs::read_dir(&f.stores.backups).unwrap() {
+        let kept = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!kept.to_lowercase().contains("achievements"));
+        assert!(!kept.contains(LOGIN_LINE));
+    }
+    undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+#[test]
+fn an_achievements_header_that_cannot_be_read_refuses_apply_and_writes_nothing() {
+    for bad in ["[Achievements", "[Achievements] junk"] {
+        let original = with_achievements_in_the_middle().replace("[Achievements]", bad);
+        let f = fx(&original);
+        let changes = plan(&original, 0, Mode::FillMissing).unwrap();
+        assert!(apply(&f.stores, &f.ini, &changes, CLOSED).is_err(), "{bad}");
+        assert_eq!(fs::read_to_string(&f.ini).unwrap(), original, "{bad}");
+        let backups = fs::read_dir(&f.stores.backups)
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(backups, 0, "{bad}");
+    }
+}
+
+#[test]
 fn undo_after_the_player_logged_out_keeps_their_logout_and_takes_back_the_buttons() {
     let original = with_achievements_in_the_middle();
     let f = fx(&original);
