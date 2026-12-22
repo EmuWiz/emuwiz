@@ -304,11 +304,26 @@ impl DatKnowledge {
         }
     }
 
-    /// The most decisive of several sources' answers for one game.
-    pub(super) fn best(all: Vec<Self>) -> Option<Self> {
-        all.into_iter()
-            .filter(|knowledge| !knowledge.stale)
-            .max_by_key(Self::rank)
+    /// The most decisive of several sources' answers for one game. Of two that
+    /// verify it and name it alike but for a release number, the plain name.
+    pub(super) fn best(mut all: Vec<Self>) -> Option<Self> {
+        all.retain(|knowledge| !knowledge.stale);
+        let verified: Vec<(usize, &str)> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, one)| {
+                matches!(one.state, DatVerificationState::VerifiedSingleMatch { .. })
+            })
+            .filter_map(|(index, one)| Some((index, one.title.as_deref()?)))
+            .collect();
+        let names: Vec<&str> = verified.iter().map(|(_, name)| *name).collect();
+        if names.iter().any(|name| *name != names[0])
+            && let Some(plain) = archivefs_core::dat::release_names::plain_name(&names)
+        {
+            let index = verified[plain].0;
+            return Some(all.swap_remove(index));
+        }
+        all.into_iter().max_by_key(Self::rank)
     }
 }
 

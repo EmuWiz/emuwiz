@@ -123,6 +123,42 @@ fn the_rule_refuses_ambiguity_disagreement_and_missing_names() {
     assert!(
         matches!(decide_verified_dat_name(&[ok.clone(), other]), V::NotUsable(r) if r.contains("disagree"))
     );
+    // A release number in front is no other name, in either order.
+    let numbered = row(
+        "b",
+        Status::Current,
+        "verified_single_match",
+        Some("z002 - Game (USA).gba"),
+    );
+    for rows in [
+        [ok.clone(), numbered.clone()],
+        [numbered.clone(), ok.clone()],
+    ] {
+        let V::Usable {
+            rom_name,
+            game_name,
+            dat_source_id,
+            ..
+        } = decide_verified_dat_name(&rows)
+        else {
+            panic!("the plain name is usable");
+        };
+        assert_eq!(
+            (&*rom_name, &*game_name, &*dat_source_id),
+            ("Game (USA).gba", "Game (USA)", "a")
+        );
+    }
+    // Two numbers and no plain name: nothing to choose by.
+    let twenty = row(
+        "a",
+        Status::Current,
+        "verified_single_match",
+        Some("2921 - Game (USA).gba"),
+    );
+    assert!(matches!(
+        decide_verified_dat_name(&[numbered, twenty]),
+        V::NotUsable(_)
+    ));
     // A current "more than one possible match" beside a match: refuse.
     // The persisted "several candidates" verdict refuses like "conflicting".
     let ambiguous = row("b", Status::Current, "ambiguous_multiple_candidates", None);

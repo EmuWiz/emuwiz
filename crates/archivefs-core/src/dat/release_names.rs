@@ -39,6 +39,18 @@ pub fn compatible_release_names(a: &str, b: &str) -> bool {
         && !video_contradicts(&b, &a)
 }
 
+/// Which of `names` is the plain one, when the others only have a release
+/// number in front of it: the name to show and to rename to, in whatever order
+/// the catalogues come. `None` when they differ in anything else, or when none
+/// of them is without a number.
+pub fn plain_name(names: &[&str]) -> Option<usize> {
+    names.iter().position(|plain| {
+        names
+            .iter()
+            .all(|name| name == plain || numbered_form_of(name, plain))
+    })
+}
+
 /// `numbered` is exactly `plain` with a release number in front, as some
 /// lists of the same catalogue publish it (`2921 - Game (USA)`). No-Intro uses
 /// four forms, and only those count: `2921`, `x476`, `z002` and `xB14`.
@@ -575,6 +587,19 @@ mod tests {
         ] {
             assert!(!same(a, b) && !same(b, a), "{a} / {b}");
         }
+    }
+
+    #[test]
+    fn the_plain_name_is_found_in_any_order_and_only_beside_numbered_ones() {
+        for numbered in ["2921 - Game", "x476 - Game", "z002 - Game", "xB14 - Game"] {
+            assert_eq!(plain_name(&["Game", numbered]), Some(0));
+            assert_eq!(plain_name(&[numbered, "Game"]), Some(1));
+            assert_eq!(plain_name(&[numbered, "Game", "Other"]), None);
+            assert_eq!(plain_name(&[numbered, "Game (Rev 1)"]), None);
+        }
+        assert_eq!(plain_name(&["z002 - Game", "2921 - Game"]), None);
+        assert_eq!(plain_name(&["Game"]), Some(0));
+        assert_eq!(plain_name(&[]), None);
     }
 
     #[test]

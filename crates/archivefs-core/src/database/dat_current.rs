@@ -1015,6 +1015,8 @@ fn status_reason(status: SavedDatEvidenceStatus) -> &'static str {
 }
 
 /// The single rule for a verified rename name, on already-judged rows.
+/// Catalogues whose names differ only by a release number in front of one of
+/// them agree: the plain name is used.
 pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
     use SavedDatEvidenceStatus as S;
     let current: Vec<&SavedDatNameRow> = rows.iter().filter(|r| r.status == S::Current).collect();
@@ -1066,6 +1068,16 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
                 row.through_archive_member,
             )),
         }
+    }
+    let roms: Vec<&str> = names.iter().map(|(rom, ..)| *rom).collect();
+    let games: Vec<&str> = names.iter().map(|(_, game, ..)| *game).collect();
+    if names.len() > 1
+        && crate::dat::release_names::plain_name(&games).is_some()
+        && let Some(plain) = crate::dat::release_names::plain_name(&roms)
+    {
+        let member = names.iter().any(|(.., member)| *member);
+        let (rom, game, source, _) = names[plain];
+        names = vec![(rom, game, source, member)];
     }
     if names.len() > 1 {
         return VerifiedDatName::NotUsable(format!(
