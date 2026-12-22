@@ -68,6 +68,31 @@ fn on_window_thread() -> bool {
     WINDOW_THREAD.with(std::cell::Cell::get)
 }
 
+/// The process lists with a running-check scan in progress (one each).
+static SCANS_IN_PROGRESS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Held by the one running-check scan of a process list; freed when that
+/// scan ends, however late.
+struct ScanSlot(PathBuf);
+impl ScanSlot {
+    fn take(root: &Path) -> Option<Self> {
+        let mut busy = SCANS_IN_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
+        if busy.iter().any(|r| r == root) {
+            return None;
+        }
+        busy.push(root.to_path_buf());
+        Some(Self(root.to_path_buf()))
+    }
+}
+impl Drop for ScanSlot {
+    fn drop(&mut self) {
+        SCANS_IN_PROGRESS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|r| r != &self.0);
+    }
+}
+
 /// A binding naming only the emulator: no file, no game.
 fn emulator_binding(emulator: &str) -> DirectorySaveBinding {
     DirectorySaveBinding {
@@ -97,22 +122,29 @@ impl ProcScanQuiescence {
     }
     /// Also count a process running one of `executables` (as given and as
     /// resolved) as the emulator, in [`Self::report_for_missing_target`].
+    ///
+    /// Only stored here: each path is resolved when a scan runs (for the
+    /// running check, on its worker, within its time limit), never on the
+    /// caller's thread, where a program on a stalled mount could hang it.
     pub fn with_executables(mut self, executables: impl IntoIterator<Item = PathBuf>) -> Self {
         for executable in executables {
-            if let Ok(real) = fs::canonicalize(&executable)
-                && !self.executables.contains(&real)
-            {
-                self.executables.push(real);
-            }
             if !self.executables.contains(&executable) {
                 self.executables.push(executable);
             }
         }
         self
     }
-    fn configured_executable(&self, value: &str) -> bool {
-        let value = Path::new(value.trim().trim_end_matches(" (deleted)"));
-        !value.as_os_str().is_empty() && self.executables.iter().any(|known| known == value)
+    /// The configured programs as given and as resolved.
+    fn resolved_executables(&self) -> Vec<PathBuf> {
+        let mut all = self.executables.clone();
+        for executable in &self.executables {
+            if let Ok(real) = fs::canonicalize(executable)
+                && !all.contains(&real)
+            {
+                all.push(real);
+            }
+        }
+        all
     }
     /// Strict scan: every uninspectable process is `Unknown`.
     pub fn report(&self, binding: &DirectorySaveBinding) -> ProcScanReport {
@@ -153,7 +185,11 @@ impl ProcScanQuiescence {
     ///
     /// `ignore` drops processes the caller has proved its own (Cheat
     /// Finder's session RetroArch); they count neither way.
-    pub fn report_emulator(&self, emulator: &str, ignore: &dyn Fn(u32) -> bool) -> ProcScanReport {
+    pub(super) fn report_emulator(
+        &self,
+        emulator: &str,
+        ignore: &dyn Fn(u32) -> bool,
+    ) -> ProcScanReport {
         let emulator = if emulator.eq_ignore_ascii_case(RETROARCH_FOR_PLAYSTATION_CARDS) {
             "retroarch"
         } else {
@@ -198,6 +234,14 @@ impl ProcScanQuiescence {
                 "EmuWiz could not check whether {emulator} is running (it was asked at the wrong moment). Try again; if this keeps happening, please report it."
             ));
         }
+        // One scan at a time: a scan stuck on a read that never returns
+        // keeps its worker; while it is stuck no other is started (so they
+        // never pile up), and the answer is Unknown.
+        let Some(slot) = ScanSlot::take(&self.proc_root) else {
+            return unknown(format!(
+                "An earlier check is still waiting for a program on this computer that is not responding, so EmuWiz cannot tell whether {emulator} is running. Try again in a moment."
+            ));
+        };
         let scanner = Self {
             proc_root: self.proc_root.clone(),
             executables: self.executables.clone(),
@@ -207,6 +251,7 @@ impl ProcScanQuiescence {
         let spawned = std::thread::Builder::new()
             .name("running-check".into())
             .spawn(move || {
+                let _slot = slot;
                 let _ = sender.send(scanner.report_emulator(&asked, &|_| false));
             });
         let report = match spawned.map(|_| receiver.recv_timeout(limit)) {
@@ -265,6 +310,15 @@ impl ProcScanQuiescence {
         missing_ok: bool,
         identity_only: bool,
     ) -> ProcScanReport {
+        let executables = if self.executables.is_empty() {
+            Vec::new()
+        } else {
+            self.resolved_executables()
+        };
+        let configured_executable = |value: &str| {
+            let value = Path::new(value.trim().trim_end_matches(" (deleted)"));
+            !value.as_os_str().is_empty() && executables.iter().any(|known| known == value)
+        };
         let known = EmulatorIdentity::for_binding(binding).or_else(|| {
             identity_only
                 .then(|| EmulatorIdentity::running_check_only(&binding.emulator))
@@ -364,11 +418,19 @@ impl ProcScanQuiescence {
                             .file_name()
                             .and_then(|name| name.to_str())
                             .unwrap_or("");
+                        // `flatpak run <id>`, never `flatpak update <id>`;
+                        // options (`--filesystem=/roms/mame`) name nothing.
+                        let launches = match launcher {
+                            "flatpak" => tokens.iter().any(|token| token == "run"),
+                            "bwrap" => true,
+                            _ => false,
+                        };
                         if who.name(executable)
-                            || (["flatpak", "bwrap"].contains(&launcher)
-                                && tokens
-                                    .iter()
-                                    .any(|token| token.contains(who.flatpak_id) || who.name(token)))
+                            || (launches
+                                && tokens.iter().skip(1).any(|token| {
+                                    !token.starts_with('-')
+                                        && (token.contains(who.flatpak_id) || who.name(token))
+                                }))
                         {
                             report.emulator_processes.push(pid);
                         }
@@ -379,9 +441,7 @@ impl ProcScanQuiescence {
                         }
                         // The configured executable, by path (missing-save
                         // scan only, see `executables`).
-                        if card.is_none()
-                            && leaf == "cmdline"
-                            && self.configured_executable(executable)
+                        if card.is_none() && leaf == "cmdline" && configured_executable(executable)
                         {
                             report.emulator_processes.push(pid);
                         }
@@ -428,15 +488,15 @@ impl ProcScanQuiescence {
                 .iter()
                 .skip(1)
                 .any(|token| !token.trim().is_empty());
-            if executable_hidden && tokens_seen.iter().any(|token| who.marker(token)) {
+            if executable_hidden && tokens_seen.iter().any(|token| who.marker_argument(token)) {
                 report.emulator_processes.push(pid);
             }
             // After an update or a replaced AppImage the kernel shows the
             // running file as "<path> (deleted)": still the same program.
             if card.is_none()
-                && executable.as_ref().is_ok_and(|executable| {
-                    self.configured_executable(&executable.to_string_lossy())
-                })
+                && executable
+                    .as_ref()
+                    .is_ok_and(|executable| configured_executable(&executable.to_string_lossy()))
             {
                 report.emulator_processes.push(pid);
             }
@@ -496,7 +556,10 @@ impl ProcScanQuiescence {
             if identity_only
                 && executable_hidden
                 && tokens_seen.iter().any(|token| {
-                    who.name(token) || token.contains(who.flatpak_id) || who.marker(token)
+                    !token.starts_with('-')
+                        && (who.name(token)
+                            || token.contains(who.flatpak_id)
+                            || who.marker_argument(token))
                 })
             {
                 report.emulator_processes.push(pid);
@@ -509,11 +572,10 @@ impl ProcScanQuiescence {
             } else if descriptors_unreadable {
                 // Without readable descriptors, any emulator marker at all in
                 // the command line counts, not only the executable.
-                if tokens_seen
-                    .iter()
-                    .any(|token| who.name(token) || token.contains(who.flatpak_id))
-                    || who.marker(&cgroup_text)
-                    || tokens_seen.iter().any(|token| who.marker(token))
+                if tokens_seen.iter().any(|token| {
+                    !token.starts_with('-') && (who.name(token) || token.contains(who.flatpak_id))
+                }) || who.marker(&cgroup_text)
+                    || tokens_seen.iter().any(|token| who.marker_argument(token))
                 {
                     report.emulator_processes.push(pid);
                 }
@@ -982,7 +1044,7 @@ impl EmulatorIdentity {
                     &["mame"],
                 ),
                 "stella" => (&["stella"], "io.github.stella_emu.Stella", &["stella"]),
-                "hatari" => (&["hatari"], "org.tuxfamily.hatari", &["hatari"]),
+                "hatari" => (&["hatari"], "org.tuxfamily.Hatari", &["hatari"]),
                 "azahar" => (
                     &["azahar", "azahar-qt", "azahar-room"],
                     "org.azahar_emu.Azahar",
@@ -1126,9 +1188,27 @@ impl EmulatorIdentity {
         false
     }
 
+    /// A marker as a whole word of `text` (words are runs of letters,
+    /// digits, `-` and `_`), or a word that starts with it and `-` or `_`
+    /// (`retrodeck-1234` in a scope name): never inside another word, so
+    /// `x128` is not in `1024x1280`, nor `stella` in `constellation`.
     fn marker(&self, text: &str) -> bool {
         let text = text.to_ascii_lowercase();
-        self.markers.iter().any(|marker| text.contains(marker))
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .any(|word| {
+                self.markers.iter().any(|marker| {
+                    word == *marker
+                        || word
+                            .strip_prefix(marker)
+                            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'))
+                })
+            })
+    }
+
+    /// [`Self::marker`] in one command-line argument: options
+    /// (`--filesystem=/roms/mame`) name nothing.
+    fn marker_argument(&self, token: &str) -> bool {
+        !token.starts_with('-') && self.marker(token)
     }
 
     fn scope(&self, cgroup: &str) -> bool {
@@ -1136,11 +1216,23 @@ impl EmulatorIdentity {
     }
 
     fn name(&self, value: &str) -> bool {
+        // Scripts, settings and logs are not the emulator, whatever they
+        // are called (`retroarch-backup.sh`, `pcsx2.ini`).
+        const NOT_A_PROGRAM: &[&str] = &[
+            ".sh", ".bash", ".zsh", ".fish", ".py", ".pl", ".rb", ".js", ".lua", ".cfg", ".conf",
+            ".ini", ".json", ".toml", ".yaml", ".yml", ".txt", ".log", ".bak", ".desktop", ".md",
+        ];
         let name = Path::new(value.trim())
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        if NOT_A_PROGRAM
+            .iter()
+            .any(|extension| name.ends_with(extension))
+        {
+            return false;
+        }
         self.names.iter().any(|expected| {
             name == *expected
                 || name.strip_prefix(expected).is_some_and(|suffix| {

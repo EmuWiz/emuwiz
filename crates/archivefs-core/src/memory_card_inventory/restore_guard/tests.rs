@@ -1727,20 +1727,135 @@ fn the_running_check_never_runs_on_the_window_thread_or_without_a_time_limit() {
         Err(_) => assert!(cfg!(debug_assertions)),
         Ok(answer) => assert_eq!(answer.state, EmulatorQuiescence::Unknown),
     }
+}
 
-    let many: Vec<(String, &str, &str, Option<&Path>)> = (0..300)
-        .map(|n| (format!("{}", 8000 + n), "bash", "/bin/bash", None))
-        .collect();
-    let entries: Vec<(&str, &str, &str, Option<&Path>)> = many
-        .iter()
-        .map(|(pid, comm, cmdline, fd)| (pid.as_str(), *comm, *cmdline, *fd))
-        .collect();
-    let busy = fake_proc(&entries);
-    let answer = ProcScanQuiescence::with_root(busy.path().to_path_buf()).running_check_within(
-        "pcsx2",
-        &|_| false,
-        std::time::Duration::ZERO,
-    );
+/// A read that never returns (a command line that is really stuck, here a
+/// pipe nobody writes to) ends the check as `Unknown` within its limit;
+/// while that scan is stuck no second one starts, and once it ends the
+/// check answers normally again.
+#[test]
+fn a_stuck_read_answers_unknown_in_time_and_scans_never_pile_up() {
+    let stuck = fake_proc(&[("7200", "worker", "/usr/bin/worker", None)]);
+    let cmdline = stuck.path().join("7200/cmdline");
+    fs::remove_file(&cmdline).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&cmdline)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let scanner = ProcScanQuiescence::with_root(stuck.path().to_path_buf());
+    let started = std::time::Instant::now();
+    let answer =
+        scanner.running_check_within("pcsx2", &|_| false, std::time::Duration::from_millis(500));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
     assert_eq!(answer.state, EmulatorQuiescence::Unknown);
     assert!(answer.message.unwrap().contains("took too long"));
+    // Still stuck: no second scan, and the answer says why.
+    let again = scanner.running_check("pcsx2", &|_| false);
+    assert_eq!(again.state, EmulatorQuiescence::Unknown);
+    assert!(again.message.unwrap().contains("still waiting"));
+    // Unstick it (a writer closes the pipe), and the next check answers.
+    // The stuck scan holds the pipe open; the path becomes an ordinary
+    // file for the next scan, then the writer closes and the stuck read
+    // ends.
+    let writer = fs::OpenOptions::new().write(true).open(&cmdline).unwrap();
+    fs::remove_file(&cmdline).unwrap();
+    fs::write(&cmdline, "/usr/bin/worker").unwrap();
+    drop(writer);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let answer = scanner.running_check("pcsx2", &|_| false);
+        if answer.state == EmulatorQuiescence::Closed {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{answer:?}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Stricter matching, in both directions for each case: the emulator is
+/// still found, and the look-alike is not.
+#[test]
+fn look_alikes_are_not_the_emulator_and_the_emulator_still_is() {
+    let state =
+        |entries: &[(&str, &str, &str, Option<&Path>)], hidden: Option<&str>, emulator: &str| {
+            let root = fake_proc(entries);
+            if let Some(pid) = hidden {
+                with_program(root.path(), pid, None);
+            }
+            check(root.path(), emulator).state
+        };
+    use EmulatorQuiescence::{Closed, Running};
+    // Markers are whole words: a hidden program whose argument is a picture
+    // size or a word containing the marker is not VICE or Stella.
+    let x128 = [("7300", "x128", "/usr/bin/x128", None)];
+    assert_eq!(state(&x128, None, "vice"), Running);
+    let picture = [(
+        "7301",
+        "convert",
+        "/usr/bin/convert -resize 1024x1280 a.png",
+        None,
+    )];
+    assert_eq!(state(&picture, Some("7301"), "vice"), Closed);
+    let hidden_vice = [("7302", "sh", "/bin/sh /opt/vice/x128", None)];
+    assert_eq!(state(&hidden_vice, Some("7302"), "vice"), Running);
+    let stella = [("7303", "stella", "/usr/bin/stella", None)];
+    assert_eq!(state(&stella, None, "stella"), Running);
+    let sky = [("7304", "python3", "/usr/bin/python3 constellation.py", None)];
+    assert_eq!(state(&sky, Some("7304"), "stella"), Closed);
+
+    // RetroArch's Flatpak given a folder named mame is not MAME; MAME's own
+    // Flatpak still is.
+    let retroarch = [(
+        "7310",
+        "flatpak",
+        "/usr/bin/flatpak run --filesystem=/roms/mame org.libretro.RetroArch",
+        None,
+    )];
+    assert_eq!(state(&retroarch, None, "mame"), Closed);
+    assert_eq!(state(&retroarch, None, "retroarch"), Running);
+    let mame = [(
+        "7311",
+        "flatpak",
+        "/usr/bin/flatpak run org.mamedev.MAME",
+        None,
+    )];
+    assert_eq!(state(&mame, None, "mame"), Running);
+
+    // A backup script named after RetroArch is not RetroArch; a wrapper
+    // named exactly like it still is.
+    let backup = [(
+        "7320",
+        "bash",
+        "/bin/bash /home/u/retroarch-backup.sh",
+        None,
+    )];
+    assert_eq!(state(&backup, None, "retroarch"), Closed);
+    let wrapper = [("7321", "bash", "/bin/bash /home/u/bin/retroarch", None)];
+    assert_eq!(state(&wrapper, None, "retroarch"), Running);
+
+    // Updating the emulator's Flatpak is not running it; running it is.
+    let update = [(
+        "7330",
+        "flatpak",
+        "/usr/bin/flatpak update net.pcsx2.PCSX2",
+        None,
+    )];
+    assert_eq!(state(&update, None, "pcsx2"), Closed);
+    let run = [(
+        "7331",
+        "flatpak",
+        "/usr/bin/flatpak run net.pcsx2.PCSX2",
+        None,
+    )];
+    assert_eq!(state(&run, None, "pcsx2"), Running);
+
+    // A Flatpak scope still names its app, Hatari's id as Flathub spells it.
+    let scoped = fake_proc(&[("7340", "main", "/app/bin/main", None)]);
+    fs::write(
+        scoped.path().join("7340/cgroup"),
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.tuxfamily.Hatari-99.scope\n",
+    )
+    .unwrap();
+    assert_eq!(check(scoped.path(), "hatari").state, Running);
 }
