@@ -1474,6 +1474,26 @@ impl App {
             self.saves_states.xbox.job = None;
         }
     }
+    /// Looks again at Xbox drives that were open, keeping the list shown.
+    /// Every such re-check reuses one Activity entry.
+    fn start_xbox_recheck(&mut self) {
+        const LABEL: &str = "Checking an Xbox drive that was open";
+        let xbox = &self.saves_states.xbox;
+        if xbox.job.is_some() {
+            return;
+        }
+        let id = match xbox.recheck_entry {
+            Some(id) if self.activity.reopen(id, LABEL) => id,
+            _ => self
+                .activity
+                .queue(LABEL, Route::Section(Section::Saves), false),
+        };
+        self.saves_states.xbox.recheck_entry = Some(id);
+        self.saves_states.xbox.job = Some(id);
+        if !self.send(id, Command::XboxSaves(Box::new(xbox_saves::Job::Read))) {
+            self.saves_states.xbox.job = None;
+        }
+    }
     fn start_single_file_restore(&mut self, label: &'static str, job: single_file_restore::Job) {
         if self.saves_states.single_file.job.is_some() {
             return;
