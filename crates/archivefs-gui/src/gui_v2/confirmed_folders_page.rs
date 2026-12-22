@@ -214,10 +214,18 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
                 assigned_at,
             )
             .map_err(|error| error.to_string())?;
-            Some(format!(
-                "Your choice was taken back for {taken} game{}. Your game files were not changed.",
-                plural(taken)
-            ))
+            let mut text = format!(
+                "Your choice was taken back for {} game{}. Your game files were not changed.",
+                taken.taken,
+                plural(taken.taken)
+            );
+            if taken.unchecked > 0 || taken.record_kept {
+                text.push_str(&format!(
+                    " {} of them could not be checked for a saved copy of the choice (their drive is not connected, or the copy could not be cleared), so a choice also made in a game's own panel may come back at the next scan.",
+                    if taken.record_kept { taken.taken } else { taken.unchecked }
+                ));
+            }
+            Some(text)
         }
         FolderAction::Undo(chosen) => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
@@ -454,11 +462,18 @@ impl App {
             && let Some((folder, platform, effect)) = &found.effect
         {
             // A count only: the rest of the page is as it was.
-            state
-                .effects
-                .insert((folder.clone(), platform.clone()), effect.clone());
+            // A count taken while the library changed is outdated: it is not
+            // kept, and the page is read again, so Confirm never rests on it.
+            if outdated {
+                state
+                    .effects_asked
+                    .remove(&(folder.clone(), platform.clone()));
+            } else {
+                state
+                    .effects
+                    .insert((folder.clone(), platform.clone()), effect.clone());
+            }
             state.effect_failed = false;
-            state.loaded = true;
             return;
         }
         match result {

@@ -339,7 +339,7 @@ pub fn undo_choice(
     store: &Path,
     archive_ids: &[i64],
     assigned_at: &str,
-) -> crate::Result<usize> {
+) -> crate::Result<Undone> {
     let still = database.archive_ids_still_chosen_at(archive_ids, assigned_at)?;
     let paths: Vec<PathBuf> = database
         .manual_choice_rows()?
@@ -348,10 +348,31 @@ pub fn undo_choice(
         .map(|row| row.path)
         .collect();
     let changed = database.clear_manual_platform_for_archives(&still)?.changed;
-    if let Err(error) = crate::manual_platform_choices::forget_saved_for(store, &paths) {
-        log::warn!("saved system choices were not cleared: {error}");
-    }
-    Ok(changed)
+    let (unchecked, record_kept) =
+        match crate::manual_platform_choices::forget_saved_for(store, &paths) {
+            Ok(unchecked) => (unchecked, false),
+            Err(error) => {
+                log::warn!("saved system choices were not cleared: {error}");
+                (0, true)
+            }
+        };
+    Ok(Undone {
+        taken: changed,
+        unchecked,
+        record_kept,
+    })
+}
+
+/// What taking a batch back did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Undone {
+    pub taken: usize,
+    /// Games whose file could not be read now (a drive not connected, a file
+    /// gone): a record saved for one of them by content stays, and the choice
+    /// can return at the next scan.
+    pub unchecked: usize,
+    /// The saved records could not be cleared at all.
+    pub record_kept: bool,
 }
 
 #[cfg(test)]

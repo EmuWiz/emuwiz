@@ -213,7 +213,9 @@ fn two_choices_are_listed_apart_and_each_is_undone_alone_after_a_reload() {
         .unwrap();
     assert_eq!(amiga.archive_ids.len(), 2);
     assert_eq!(
-        undo_choice(&mut db, &lib.store, &amiga.archive_ids, &amiga.assigned_at).unwrap(),
+        undo_choice(&mut db, &lib.store, &amiga.archive_ids, &amiga.assigned_at)
+            .unwrap()
+            .taken,
         2
     );
 

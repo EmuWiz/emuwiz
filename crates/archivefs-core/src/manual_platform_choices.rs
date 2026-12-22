@@ -143,15 +143,20 @@ pub fn forget_all(store: &Path, games: &[PathBuf]) -> crate::Result<()> {
 /// file only when its size matches a saved choice (as [`restore`] does), so a
 /// batch of unrelated games costs only their sizes. Used when a choice is
 /// taken back, so the next scan does not put it back.
-pub fn forget_saved_for(store: &Path, games: &[PathBuf]) -> crate::Result<()> {
+///
+/// Returns how many games could not be looked at (a drive that is not
+/// connected, a file that is gone): a saved record of theirs, if any, stays.
+pub fn forget_saved_for(store: &Path, games: &[PathBuf]) -> crate::Result<usize> {
     let mut choices = load(store);
     if choices.choices.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let mut unchecked = 0usize;
     let sizes: std::collections::HashSet<u64> = choices.choices.iter().map(|c| c.size).collect();
     let before = choices.choices.len();
     for game in games {
         let Ok(meta) = std::fs::symlink_metadata(game) else {
+            unchecked += 1;
             continue;
         };
         if !meta.is_file() || !sizes.contains(&meta.len()) {
@@ -164,9 +169,10 @@ pub fn forget_saved_for(store: &Path, games: &[PathBuf]) -> crate::Result<()> {
         }
     }
     if choices.choices.len() == before {
-        return Ok(());
+        return Ok(unchecked);
     }
-    save(store, &choices)
+    save(store, &choices)?;
+    Ok(unchecked)
 }
 
 /// Re-applies remembered choices to games the database no longer has a
