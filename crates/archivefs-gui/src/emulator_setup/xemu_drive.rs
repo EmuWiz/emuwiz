@@ -25,6 +25,30 @@ pub(crate) struct XemuDriveNote {
     pub(crate) test_roots: Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots>,
 }
 
+/// How the Emulator Setup page names a copy Play does not use: by its
+/// program, or by its settings folder when no single program uses it.
+fn other_xemu_name(other: &archivefs_core::launch::XemuInstall) -> String {
+    if other.flatpak {
+        return "the Flatpak xemu".to_string();
+    }
+    let folder = other
+        .profile_id
+        .strip_prefix("xemu:")
+        .unwrap_or(&other.profile_id);
+    match other.programs.as_slice() {
+        [one] => format!("xemu at {}", one.display()),
+        [] => format!("xemu settings at {folder} (no program found)"),
+        several => format!(
+            "xemu settings at {folder} (used by: {})",
+            several
+                .iter()
+                .map(|program| program.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// What the player is told after choosing a different program.
 fn what_changed(before: Option<&Path>, after: Option<&Path>) -> String {
     match (before, after) {
@@ -224,11 +248,7 @@ impl EmulatorReadinessState {
             None => {}
         }
         for other in &self.xemu_drive.others {
-            let name = if other.flatpak {
-                "the Flatpak xemu".to_string()
-            } else {
-                format!("xemu at {}", other.program.display())
-            };
+            let name = other_xemu_name(other);
             let drive = other.drive.as_ref().map_or_else(
                 || "no virtual hard drive named in its settings".to_string(),
                 |drive| drive.display().to_string(),
@@ -278,7 +298,7 @@ mod tests {
             state.xemu_drive.now = Some(Err("old answer".into()));
             state.xemu_drive.others = vec![archivefs_core::launch::XemuInstall {
                 profile_id: "xemu:/old".into(),
-                program: "/old/xemu".into(),
+                programs: vec!["/old/xemu".into()],
                 flatpak: false,
                 drive: None,
                 eeprom: None,

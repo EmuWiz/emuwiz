@@ -696,7 +696,7 @@ fn a_chosen_xemu_that_cannot_start_starts_nothing_and_every_drive_stays_listed()
     set_in_memory_for_test("xemu", None);
     let kvm = installs
         .iter()
-        .find(|install| install.program == xbox.kvm)
+        .find(|install| install.programs == [xbox.kvm.clone()])
         .expect("xemu-kvm's copy is still listed");
     assert_eq!(kvm.drive.as_deref(), Some(xbox.kvm_drive.as_path()));
     assert!(kvm.eeprom.is_some());
@@ -738,4 +738,50 @@ fn a_chosen_xemu_kvm_keeps_the_settings_drive_and_eeprom_it_had_before() {
             .iter()
             .any(|folder| folder.kind == SaveFolderKind::Eeprom)
     );
+}
+
+/// Saves lists every xemu settings folder that names a drive, however many
+/// programs use it: with the Flatpak chosen and two native programs (no
+/// single one starts the native folder) the native drive is still listed,
+/// with both programs; with the only native program gone it is listed with
+/// none. Starting and binding keep their exactly-one rule.
+#[test]
+fn every_xemu_drive_is_listed_whatever_the_number_of_programs() {
+    let _guard = test_guard();
+    let xbox = xbox();
+    let bin = xbox.roots.home.join("bin");
+    let second = program(bin.join("xemu"));
+    let mut roots = xbox.roots.clone();
+    roots.path_override = Some(vec![bin]);
+    let native = |installs: &[crate::launch::XemuInstall]| {
+        installs
+            .iter()
+            .find(|install| install.drive.as_deref() == Some(xbox.kvm_drive.as_path()))
+            .cloned()
+    };
+    set_in_memory_for_test(
+        "xemu",
+        Some(Choice::Flatpak {
+            app_id: "app.xemu.xemu".into(),
+        }),
+    );
+    let two = crate::launch::xemu_installs(&roots, None);
+    set_in_memory_for_test("xemu", None);
+    let listed = native(&two).expect("the native drive is listed");
+    let mut programs = listed.programs.clone();
+    programs.sort();
+    let mut expected = vec![xbox.kvm.clone(), second.clone()];
+    expected.sort();
+    assert_eq!(programs, expected);
+    assert!(!listed.flatpak);
+    assert!(
+        two.iter()
+            .any(|install| install.drive.as_deref() == Some(xbox.flatpak_drive.as_path()))
+    );
+
+    fs::remove_file(&second).unwrap();
+    fs::remove_file(&xbox.kvm).unwrap();
+    let gone = crate::launch::xemu_installs(&roots, None);
+    let listed = native(&gone).expect("the drive of a gone program is still listed");
+    assert!(listed.programs.is_empty(), "{listed:?}");
 }

@@ -778,12 +778,15 @@ pub struct XemuChoice {
     pub drive: Option<PathBuf>,
 }
 
-/// One xemu that could be started, with the virtual hard drive named in its
-/// own settings (where its Xbox saves are).
+/// One xemu settings folder, with the virtual hard drive named in its own
+/// settings (where its Xbox saves are) and the programs that use it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XemuInstall {
     pub profile_id: String,
-    pub program: PathBuf,
+    /// The program that starts it when exactly one does; otherwise every
+    /// program found for it (none: no program found). Shown only: starting
+    /// and binding keep their exactly-one rule.
+    pub programs: Vec<PathBuf>,
     pub flatpak: bool,
     pub drive: Option<PathBuf>,
     /// The console identity file (EEPROM) named in its settings. Saves the
@@ -796,10 +799,12 @@ pub struct XemuInstall {
 ///
 /// Every copy is listed whatever is chosen in Emulator Setup, so the saves
 /// on a copy Play does not use are still shown; a copy is listed with the
-/// program Play starts it with when it is the chosen one.
+/// program Play starts it with when it is the chosen one. A settings folder
+/// with a drive is listed even when no single program starts it (two
+/// programs, or none left), so its saves are never hidden.
 pub fn xemu_installs(roots: &XemuProfileDiscoveryRoots, in_use: Option<&str>) -> Vec<XemuInstall> {
     use crate::emulator_install_choice::without_choice;
-    use crate::patch_manager::resolve_xemu_native_launch_binding;
+    use crate::patch_manager::{XemuInstallationType, resolve_xemu_native_launch_binding};
     let chosen = discover_xemu_profiles(roots);
     let discovered = without_choice(|| discover_xemu_profiles(roots));
     let mut installs: Vec<XemuInstall> = discovered
@@ -811,7 +816,21 @@ pub fn xemu_installs(roots: &XemuProfileDiscoveryRoots, in_use: Option<&str>) ->
                 .iter()
                 .find(|own| own.profile_id == profile.profile_id)
                 .and_then(|own| resolve_xemu_native_launch_binding(own).ok())
-                .or_else(|| without_choice(|| resolve_xemu_native_launch_binding(profile).ok()))?;
+                .or_else(|| without_choice(|| resolve_xemu_native_launch_binding(profile).ok()));
+            let programs: Vec<PathBuf> = match binding {
+                Some(binding) => vec![binding.executable],
+                // Every program that could use this folder, for the label.
+                None => profile
+                    .executable_candidates
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.installation_type == profile.installation_type
+                            || (profile.installation_type == XemuInstallationType::Native
+                                && candidate.installation_type == XemuInstallationType::Explicit)
+                    })
+                    .map(|candidate| candidate.path.clone())
+                    .collect(),
+            };
             let files = crate::patch_manager::inspect_xemu_game(
                 profile,
                 &crate::patch_manager::XemuGameRequest::default(),
@@ -826,9 +845,13 @@ pub fn xemu_installs(roots: &XemuProfileDiscoveryRoots, in_use: Option<&str>) ->
             };
             let drive = path_of(crate::patch_manager::XemuSystemFileKind::HddImage);
             let eeprom = path_of(crate::patch_manager::XemuSystemFileKind::Eeprom);
+            // Listed when one program starts it, or its settings name a drive.
+            if programs.len() != 1 && drive.is_none() {
+                return None;
+            }
             Some(XemuInstall {
                 profile_id: profile.profile_id.clone(),
-                program: binding.executable,
+                programs,
                 flatpak: profile.installation_type
                     == crate::patch_manager::XemuInstallationType::FlatpakUser,
                 drive,
@@ -852,7 +875,7 @@ mod install_list_tests {
     fn install(id: &str, flatpak: bool, drive: &str) -> XemuInstall {
         XemuInstall {
             profile_id: id.into(),
-            program: "/p/xemu".into(),
+            programs: vec!["/p/xemu".into()],
             flatpak,
             drive: Some(drive.into()),
             eeprom: None,
