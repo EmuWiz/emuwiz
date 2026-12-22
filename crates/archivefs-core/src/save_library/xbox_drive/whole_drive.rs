@@ -48,6 +48,50 @@ pub struct DriveContext<'a> {
     pub snapshot_root: &'a Path,
     /// EmuWiz-owned folder recording which console each backup came from.
     pub console_root: &'a Path,
+    /// EmuWiz-owned folder where a restore keeps its copy of the drive it
+    /// replaces (the Undo copy).
+    pub restore_backups: &'a Path,
+}
+
+/// Why this drive cannot be backed up as a file, in plain words, or `None`.
+/// Backups are ordinary save snapshots, which hold files up to 4 GB; a raw
+/// (uncompressed) xemu drive is 8 GB.
+pub fn drive_backup_limit(drive: &Path) -> Option<String> {
+    let size = std::fs::metadata(drive).ok()?.len();
+    (size > crate::save_snapshots::MAX_SNAPSHOT_BYTES).then(|| {
+        format!(
+            "This drive file is {:.1} GB. EmuWiz can back up and restore drive files up to 4 GB, so it offers no backup for it. xemu's usual drive format (qcow2) stays small.",
+            size as f64 / 1e9
+        )
+    })
+}
+
+/// Why EmuWiz will not change this drive file at all, in plain words.
+fn unchangeable(drive: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(drive).ok()?;
+    if metadata.file_type().is_symlink() {
+        return Some("xemu's settings point to a link to the drive, not the drive itself. EmuWiz does not replace a drive through a link; point xemu at the drive file to restore it.".into());
+    }
+    if metadata.nlink() > 1 {
+        return Some("This drive file also has another name (a hard link). Replacing it would leave the other name on the old drive, so EmuWiz does not replace it.".into());
+    }
+    if crate::memory_card_inventory::restore_guard::card_storage_unprotectable(drive) {
+        return Some("This drive is on a network or FUSE filesystem, where EmuWiz cannot prove that no program writes to it. EmuWiz only replaces drives on a local disk.".into());
+    }
+    None
+}
+
+/// The number of snapshots xemu saved inside a qcow2 drive (its own "save
+/// states"); `None` for a raw drive or an unreadable header.
+pub fn emulator_snapshot_count(drive: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut header = [0u8; 64];
+    std::fs::File::open(drive)
+        .ok()?
+        .read_exact(&mut header)
+        .ok()?;
+    (header[..4] == *b"QFI\xfb").then(|| u32::from_be_bytes(header[60..64].try_into().unwrap()))
 }
 
 /// Whether the console identity now is the one the backup was made with.
@@ -74,6 +118,9 @@ pub fn backup_drive(
     context: &DriveContext<'_>,
     observer: &dyn QuiescenceProvider,
 ) -> Result<SaveSnapshot, String> {
+    if let Some(why) = drive_backup_limit(context.drive) {
+        return Err(why);
+    }
     let held = DriveClosed::prove(observer, context.drive)?;
     held.guard(|| backup_drive_held(context, &held, None))
 }
@@ -173,46 +220,77 @@ pub struct DriveRestorePreview {
     /// The two exact images the person is asked to exchange.
     pub decision: ReplaceDecision,
     pub console: ConsoleMatch,
-    /// Free space the restore needs: beside the drive (the staged copy and,
-    /// at worst, a copied backup of the current drive) and where backups
-    /// are kept (the untouched copy of the drive as it is now).
+    /// Free space the restore needs, per disk.
     pub space: RestoreSpace,
+    /// Snapshots xemu itself keeps inside the current drive; they go back
+    /// with the drive too (`None`: not a qcow2 drive).
+    pub emulator_snapshots: Option<u32>,
+}
+
+/// Free space a restore needs, one entry per disk (filesystem): the new
+/// drive beside the old one, the kept copy of the drive as it is now, and
+/// the restore's own Undo copy. Places on the same disk are added up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreSpace {
+    pub disks: Vec<DiskNeed>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RestoreSpace {
-    pub beside_drive_needed: u64,
-    pub beside_drive_free: Option<u64>,
-    pub backups_needed: u64,
-    pub backups_free: Option<u64>,
+pub struct DiskNeed {
+    /// A folder on that disk, for the message.
+    pub folder: PathBuf,
+    pub needed: u64,
+    pub free: Option<u64>,
 }
 
 impl RestoreSpace {
     pub fn enough(&self) -> bool {
-        self.beside_drive_free
-            .is_some_and(|free| free >= self.beside_drive_needed)
-            && self
-                .backups_free
-                .is_some_and(|free| free >= self.backups_needed)
+        self.disks
+            .iter()
+            .all(|disk| disk.free.is_some_and(|free| free >= disk.needed))
     }
 }
 
-fn restore_space(drive: &Path, image: &Path, snapshot_root: &Path) -> Result<RestoreSpace, String> {
+fn restore_space(
+    drive: &Path,
+    image: &Path,
+    snapshot_root: &Path,
+    restore_backups: &Path,
+) -> Result<RestoreSpace, String> {
+    use std::os::unix::fs::MetadataExt;
     let size = |path: &Path| {
         std::fs::metadata(path)
             .map(|m| m.len())
             .map_err(|e| e.to_string())
     };
     let (current, backup) = (size(drive)?, size(image)?);
-    let free = |dir: Option<&Path>| {
-        dir.and_then(crate::save_snapshots::history::nearest_existing_directory)
-            .and_then(|dir| FilesystemSpace.available_bytes(&dir).ok())
-    };
+    let parent = drive.parent().ok_or("The drive has no folder.")?;
+    let mut disks: Vec<(Option<u64>, DiskNeed)> = Vec::new();
+    for (folder, needed) in [
+        (parent, backup),
+        (snapshot_root, current),
+        (restore_backups, current),
+    ] {
+        let existing = crate::save_snapshots::history::nearest_existing_directory(folder);
+        let device = existing
+            .as_deref()
+            .and_then(|dir| std::fs::metadata(dir).ok())
+            .map(|m| m.dev());
+        // Unknown disks are never added together with another.
+        match disks.iter_mut().find(|(d, _)| d.is_some() && *d == device) {
+            Some((_, need)) => need.needed = need.needed.saturating_add(needed),
+            None => disks.push((
+                device,
+                DiskNeed {
+                    folder: folder.to_path_buf(),
+                    needed,
+                    free: existing.and_then(|dir| FilesystemSpace.available_bytes(&dir).ok()),
+                },
+            )),
+        }
+    }
     Ok(RestoreSpace {
-        beside_drive_needed: backup.saturating_add(current),
-        beside_drive_free: free(drive.parent()),
-        backups_needed: current,
-        backups_free: free(Some(snapshot_root)),
+        disks: disks.into_iter().map(|(_, need)| need).collect(),
     })
 }
 
@@ -225,8 +303,8 @@ pub fn preview_drive_restore(
     observer: &dyn QuiescenceProvider,
 ) -> Result<DriveRestorePreview, String> {
     let drive = context.drive;
-    if std::fs::symlink_metadata(drive).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("xemu's settings point to a link to the drive, not the drive itself. EmuWiz does not replace a drive through a link; point xemu at the drive file to restore it.".into());
+    if let Some(why) = unchangeable(drive).or_else(|| drive_backup_limit(drive)) {
+        return Err(why);
     }
     let held = DriveClosed::prove(observer, drive)?;
     held.guard(|| preview_held(snapshot, context, &held))
@@ -246,6 +324,13 @@ fn preview_held(
         );
     }
     let current = hash_large_file(drive).map_err(|e| e.to_string())?;
+    // A drive that cannot be read cannot be compared; EmuWiz says so rather
+    // than restore over something it cannot describe.
+    if let Err(error) = super::list_saves(drive) {
+        return Err(format!(
+            "The drive as it is now cannot be read ({error}), so EmuWiz cannot show what a restore would change and does not restore over it. Your backups are unchanged."
+        ));
+    }
     let lines = compare_drives(drive, &image).map_err(|e: XboxDriveError| e.to_string())?;
     if !held.still_closed() {
         return Err("xemu or another program opened the drive while it was being checked. Close it and try again.".into());
@@ -258,7 +343,13 @@ fn preview_held(
             with_sha256: backup.sha256,
         },
         console: console_match(context, snapshot),
-        space: restore_space(drive, &image, context.snapshot_root)?,
+        space: restore_space(
+            drive,
+            &image,
+            context.snapshot_root,
+            context.restore_backups,
+        )?,
+        emulator_snapshots: emulator_snapshot_count(drive),
     })
 }
 
@@ -270,16 +361,64 @@ pub struct DriveRestoreDone {
     /// The full, untouched backup of the drive as it was just before the
     /// restore, kept whatever happens to the swap's own backup.
     pub before: SaveSnapshot,
-    /// xemu or another program may have opened a drive while it was being
-    /// exchanged. Nothing is reversed automatically; the person is told.
+    /// A program (xemu or another) opened the new drive, or the old one,
+    /// while it was being exchanged. Nothing is reversed automatically.
     pub opened_during: bool,
+    /// Leftover files of an earlier interrupted restore that were removed.
+    pub leftovers_removed: usize,
+}
+
+/// What is on the drive after a failed step, by its SHA-256: never assumed.
+fn what_is_there(drive: &Path, before: &str, after: &str, why: &str) -> String {
+    match hash_large_file(drive) {
+        Ok(now) if now.sha256 == before => format!("Nothing was changed: {why}."),
+        Ok(now) if now.sha256 == after => format!(
+            "The drive WAS changed, but EmuWiz could not finish recording it ({why}). Do not start xemu yet; open Saves again so EmuWiz can check the record."
+        ),
+        _ => format!(
+            "EmuWiz cannot tell what is on the drive now ({why}). Do not start xemu; the drive as it was is kept in your drive backups."
+        ),
+    }
+}
+
+/// Removes files an interrupted restore of this drive left beside it
+/// (`.<drive name>.emuwiz-restore-<time>`): only plain files of that exact
+/// form that are not the drive itself.
+fn remove_leftover_stages(drive: &Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(parent), Some(name)) = (drive.parent(), drive.file_name()) else {
+        return 0;
+    };
+    let prefix = format!(".{}.emuwiz-restore-", name.to_string_lossy());
+    let live = std::fs::metadata(drive).ok().map(|m| (m.dev(), m.ino()));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        let plain = std::fs::symlink_metadata(&path).is_ok_and(|m| {
+            m.is_file() && !m.file_type().is_symlink() && Some((m.dev(), m.ino())) != live
+        });
+        if plain && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Puts `snapshot` back onto the drive, exactly as `preview` showed and the
-/// person confirmed. First a full backup of the drive as it is now is kept;
-/// then the image swap backs it up again (its receipt is the Undo) and
-/// moves a staged copy of the backup into place, so the stored backup
-/// itself is never moved or changed.
+/// person confirmed. First a full backup of the drive as it is now is kept
+/// and read back; then the image swap copies it again (its receipt is the
+/// Undo) and moves a staged copy of the backup into place, so the stored
+/// backup itself is never moved or changed.
 pub fn restore_drive(
     snapshot: &SaveSnapshot,
     preview: &DriveRestorePreview,
@@ -293,8 +432,14 @@ pub fn restore_drive(
     if context.drive != drive {
         return Err("The confirmed restore is for another drive.".into());
     }
+    if context.restore_backups != backup_root {
+        return Err("The restore's backup folder is not the one its space was checked for.".into());
+    }
+    if let Some(why) = unchangeable(drive) {
+        return Err(why);
+    }
     let held = DriveClosed::prove(observer, drive)?;
-    held.guard(|| {
+    let result = held.guard(|| {
         restore_held(
             snapshot,
             preview,
@@ -305,8 +450,23 @@ pub fn restore_drive(
             &held,
             now_unix_seconds,
         )
+    });
+    result.map_err(|(why, may_have_replaced)| {
+        if may_have_replaced {
+            what_is_there(
+                drive,
+                &preview.decision.replace_sha256,
+                &preview.decision.with_sha256,
+                &why,
+            )
+        } else {
+            why
+        }
     })
 }
+
+/// The error and whether the drive may have been replaced.
+type Failed = (String, bool);
 
 #[allow(clippy::too_many_arguments)]
 fn restore_held(
@@ -318,52 +478,82 @@ fn restore_held(
     observer: &dyn QuiescenceProvider,
     held: &DriveClosed<'_>,
     now_unix_seconds: u64,
-) -> Result<DriveRestoreDone, String> {
+) -> Result<DriveRestoreDone, Failed> {
+    let not = |why: String| (why, false);
     let drive = preview.drive.as_path();
-    let (image, recorded) = backup_image(snapshot, drive)?;
+    let (image, recorded) = backup_image(snapshot, drive).map_err(not)?;
     if recorded != preview.decision.with_sha256 {
-        return Err("The backup is not the one that was confirmed.".into());
+        return Err(not("The backup is not the one that was confirmed.".into()));
     }
-    let parent = drive.parent().ok_or("The drive has no folder.")?;
-    let space = restore_space(drive, &image, context.snapshot_root)?;
+    let parent = drive
+        .parent()
+        .ok_or_else(|| not("The drive has no folder.".into()))?;
+    let leftovers_removed = remove_leftover_stages(drive);
+    let space = restore_space(drive, &image, context.snapshot_root, backup_root).map_err(not)?;
     if !space.enough() {
-        return Err(format!(
-            "Not enough free space: {} MB needed beside the drive and {} MB where backups are kept. Nothing was changed.",
-            space.beside_drive_needed / (1024 * 1024),
-            space.backups_needed / (1024 * 1024)
+        let lines: Vec<String> = space
+            .disks
+            .iter()
+            .map(|d| {
+                format!(
+                    "{} MB on the disk of {}",
+                    d.needed / (1024 * 1024),
+                    d.folder.display()
+                )
+            })
+            .collect();
+        return Err(not(format!(
+            "Not enough free space: {} are needed. Nothing was changed.",
+            lines.join(" and ")
+        )));
+    }
+    if hash_large_file(drive)
+        .map_err(|e| not(e.to_string()))?
+        .sha256
+        != preview.decision.replace_sha256
+    {
+        return Err(not(
+            "The drive has changed since you confirmed. Nothing was changed; check again.".into(),
         ));
     }
-    if hash_large_file(drive).map_err(|e| e.to_string())?.sha256 != preview.decision.replace_sha256
-    {
-        return Err(
-            "The drive has changed since you confirmed. Nothing was changed; check again.".into(),
-        );
-    }
     // The untouched copy of the drive as it is now, kept before anything
-    // changes (its own free-space check is in the snapshot).
+    // changes (its own free-space check is in the snapshot), then read back.
     let before = backup_drive_held(
         context,
         held,
         Some(format!("{now_unix_seconds}{BEFORE_RESTORE_SUFFIX}")),
     )
     .map_err(|why| {
-        format!("The drive could not be backed up first, so nothing was changed. {why}")
+        not(format!(
+            "The drive could not be backed up first, so nothing was changed. {why}"
+        ))
     })?;
+    let (kept, _) = backup_image(&before, drive).map_err(not)?;
+    if hash_large_file(&kept).map(|h| h.sha256).ok().as_deref()
+        != Some(preview.decision.replace_sha256.as_str())
+    {
+        return Err(not(
+            "The copy of the drive kept before restoring did not read back correctly, so nothing was changed.".into(),
+        ));
+    }
     let name = drive
         .file_name()
-        .ok_or("The drive path has no file name.")?;
+        .ok_or_else(|| not("The drive path has no file name.".into()))?;
     let staged = parent.join(format!(
         ".{}.emuwiz-restore-{now_unix_seconds}",
         name.to_string_lossy()
     ));
+    let remove_staged = || {
+        let _ = std::fs::remove_file(&staged);
+    };
     // `create_new` semantics: never write over an existing file.
     {
-        let mut from = std::fs::File::open(&image).map_err(|e| e.to_string())?;
+        let mut from = std::fs::File::open(&image).map_err(|e| not(e.to_string()))?;
         let mut to = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staged)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| not(e.to_string()))?;
         // The new drive keeps the permissions of the one it replaces.
         let copied = std::io::copy(&mut from, &mut to)
             .and_then(|_| {
@@ -372,8 +562,8 @@ fn restore_held(
             })
             .and_then(|()| to.sync_all());
         if let Err(error) = copied {
-            let _ = std::fs::remove_file(&staged);
-            return Err(error.to_string());
+            remove_staged();
+            return Err(not(error.to_string()));
         }
     }
     // The new drive must end up with the same owner as the old one; EmuWiz
@@ -382,9 +572,16 @@ fn restore_held(
         use std::os::unix::fs::MetadataExt;
         let owner = |path: &Path| std::fs::metadata(path).map(|m| (m.uid(), m.gid()));
         if owner(drive).ok() != owner(&staged).ok() {
-            let _ = std::fs::remove_file(&staged);
-            return Err("The drive belongs to another user account, so EmuWiz cannot replace it with the same owner. Nothing was changed.".into());
+            remove_staged();
+            return Err(not("The drive belongs to another user account, so EmuWiz cannot replace it with the same owner. Nothing was changed.".into()));
         }
+    }
+    // Leased before the exchange: the lease follows the file through the
+    // rename, so xemu opening the new drive at once is seen and never has
+    // the old drive put back under it.
+    if let Err(why) = held.lease_incoming(&staged) {
+        remove_staged();
+        return Err(not(why));
     }
     let request = ImageSwapRequest {
         staged_image: staged.clone(),
@@ -396,6 +593,7 @@ fn restore_held(
         game_identity: Some(DRIVE_BACKUP_IDENTITY.into()),
     };
     let still_safe = || held.still_closed();
+    let after_place_safe = || held.incoming_intact() && held.still_closed();
     let options = ImageSwapOptions {
         backup_root: backup_root.to_path_buf(),
         receipt_root: receipt_root.to_path_buf(),
@@ -403,31 +601,59 @@ fn restore_held(
         quiescence: SaveQuiescenceRequirement::ConfirmedClosed,
         space: &FilesystemSpace,
         still_safe: &still_safe,
+        after_place_safe: &after_place_safe,
+        // A link would give the live drive a second name, and no lease can
+        // be taken on a file with two names.
+        link_backup: false,
     };
     let result = swap_in(&request, &preview.decision, &options);
     // On success the staged copy was moved onto the drive's name; on a
     // refusal it is still ours to remove.
     if result.is_err() && staged.exists() {
-        let _ = std::fs::remove_file(&staged);
+        remove_staged();
     }
-    let swap = result.map_err(|e| e.to_string())?;
-    // The old drive (now the swap's backup) still unopened for writing, and
-    // the new drive provably closed under a fresh lease of its own.
-    let opened_during = !held.lease_intact() || DriveClosed::prove(observer, drive).is_err();
+    let swap = result.map_err(|e| (e.to_string(), e.may_have_replaced()))?;
+    // Neither the old drive nor the new one was opened for writing, and the
+    // new drive is provably closed under a fresh lease of its own.
+    let opened_during = !held.lease_intact()
+        || !held.incoming_intact()
+        || DriveClosed::prove(observer, drive).is_err();
     Ok(DriveRestoreDone {
         swap,
         before,
         opened_during,
+        leftovers_removed,
     })
 }
 
-/// Puts back the drive a [`restore_drive`] replaced.
+/// Puts back the drive a [`restore_drive`] replaced. Refused, with the
+/// reason in plain words, when xemu has been used since (the drive changed):
+/// Undo would lose that newer progress in every game on the drive.
 pub fn undo_drive_restore(
     receipt: &SaveRestoreReceipt,
     observer: &dyn QuiescenceProvider,
 ) -> Result<(), String> {
     let drive = receipt.target_binding.target_path.clone();
+    if let Some(why) = unchangeable(&drive) {
+        return Err(why);
+    }
     let held = DriveClosed::prove(observer, &drive)?;
+    let restored = receipt.post_restore_actual_sha256.clone();
+    let earlier = receipt
+        .pre_restore_target_sha256
+        .clone()
+        .unwrap_or_default();
+    let now = held
+        .guard(|| hash_large_file(&drive))
+        .map_err(|e| e.to_string())?;
+    if now.sha256 == earlier {
+        return Err(
+            "This restore has already been undone: the drive is the one it replaced.".into(),
+        );
+    }
+    if now.sha256 != restored {
+        return Err("The drive has changed since this restore: xemu has been used, or a later restore was made. Undo would put back the drive from before this restore and lose everything since, in every game on the drive, so EmuWiz does not do it. Undo the later restore first, or, to go back anyway, restore the backup \"kept before restoring\" (your current drive is backed up first).".into());
+    }
     let still_safe = || held.still_closed();
     held.guard(|| {
         undo_swap(
@@ -437,7 +663,7 @@ pub fn undo_drive_restore(
             &still_safe,
         )
     })
-    .map_err(|e| e.to_string())
+    .map_err(|e| what_is_there(&drive, &restored, &earlier, &e.to_string()))
 }
 
 /// The drive restores recorded for `drive`, newest first.
@@ -449,6 +675,8 @@ pub fn drive_restores(
     list_swaps(receipt_root, backup_root)
         .into_iter()
         .filter(|receipt| receipt.target_binding.target_path == drive)
+        // An undone restore is finished: it is not offered again.
+        .filter(|receipt| !crate::save_snapshots::single_file_restore_undone(receipt))
         .collect()
 }
 

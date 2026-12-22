@@ -110,6 +110,16 @@ pub struct ImageSwapOptions<'a> {
     /// Asked once more after the receipt is durable, immediately before the
     /// live image changes.
     pub still_safe: &'a dyn Fn() -> bool,
+    /// Asked after the new image is in place, before anything would put the
+    /// old one back: nothing has opened the new image (the caller's lease
+    /// on it is intact) and the emulator is still closed. If not, nothing
+    /// is reversed: the emulator may already be using the new image.
+    pub after_place_safe: &'a dyn Fn() -> bool,
+    /// Whether the backup may be a hard link to the player's image. A link
+    /// gives the live image a second name for a moment, which stops a
+    /// kernel lease being taken on it; callers that prove closure with a
+    /// lease (xemu drives) pass `false` and get a verified copy.
+    pub link_backup: bool,
 }
 
 /// How the backup of the player's image came to be.
@@ -147,6 +157,25 @@ pub enum ImageSwapError {
     /// player's image itself.
     StagedImageUnsafe(PathBuf),
     Restore(SaveRestoreError),
+    /// The new image IS in place, but its record could not be completed
+    /// (the folder could not be made durable, or the receipt not written).
+    ReplacedNotRecorded(String),
+    /// The new image IS in place, but a program opened it (or the emulator
+    /// started) before it could be checked, so it was not reversed.
+    ReplacedThenOpened,
+}
+
+impl ImageSwapError {
+    /// Whether the player's image may no longer be the one it was.
+    pub fn may_have_replaced(&self) -> bool {
+        match self {
+            Self::ReplacedNotRecorded(_) | Self::ReplacedThenOpened => true,
+            Self::Restore(SaveRestoreError::Refused(refusal)) => {
+                matches!(refusal, SaveRestoreRefusal::RollbackFailed)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for ImageSwapError {
@@ -163,6 +192,13 @@ impl std::fmt::Display for ImageSwapError {
                 path.display()
             ),
             Self::Restore(error) => error.fmt(f),
+            Self::ReplacedNotRecorded(detail) => write!(
+                f,
+                "the new image is in place, but its record could not be completed: {detail}"
+            ),
+            Self::ReplacedThenOpened => f.write_str(
+                "the new image is in place, but a program opened it before it could be checked, so it was not reversed",
+            ),
         }
     }
 }
@@ -188,6 +224,10 @@ thread_local! {
     pub(crate) static STOP: std::cell::Cell<Option<Stop>> = const { std::cell::Cell::new(None) };
     /// A test pretends links and renames cross filesystems on this thread.
     pub(crate) static OTHER_FILESYSTEM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Run once right after the new image is renamed into place: a test's
+    /// program opening it at that moment.
+    pub(crate) static AFTER_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -477,7 +517,8 @@ fn make_backup(
         let copy_path = files.join(name);
         // A hard link keeps the old image's bytes under a second name
         // without copying them. It refuses an existing name.
-        let linked = !pretend_other_filesystem()
+        let linked = options.link_backup
+            && !pretend_other_filesystem()
             && match fs::hard_link(&request.player_image, &copy_path) {
                 Ok(()) => true,
                 Err(error)
@@ -795,9 +836,22 @@ pub fn swap_in(
     // the image and refuses unless the new bytes are really there, so a
     // receipt for an exchange that never happened can only be refused.
     let receipt = receipt_for(request, options, &transaction, &backup);
-    persist_receipt(&receipt)?;
+    // A backup made as a hard link by this call gives the live image a
+    // second name; on any refusal before the exchange it is removed again,
+    // so the image is left exactly as it was (one name, leasable).
+    let discard_link = || {
+        if backup_method == BackupMethod::Linked {
+            let _ = fs::remove_dir_all(&place.folder);
+            let _ = sync_parent(&place.folder);
+        }
+    };
+    if let Err(error) = persist_receipt(&receipt) {
+        discard_link();
+        return Err(error.into());
+    }
     let discard_journal = || {
         let _ = fs::remove_file(&receipt.receipt_path);
+        discard_link();
     };
     if !player.stamp.still_at(target) {
         discard_journal();
@@ -856,19 +910,23 @@ pub fn swap_in(
         }
         return Err(error.into());
     }
-    sync_parent(parent).map_err(|detail| io_at(parent, detail))?;
     #[cfg(test)]
-    stop_at(Stop::AfterPlace)?;
+    if let Some(hook) = AFTER_RENAME.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    // From here on the new image is in place: no error may claim otherwise.
+    sync_parent(parent)
+        .map_err(|detail| ImageSwapError::ReplacedNotRecorded(detail.to_string()))?;
+    #[cfg(test)]
+    stop_at(Stop::AfterPlace).map_err(|e| ImageSwapError::ReplacedNotRecorded(e.to_string()))?;
 
     match hash_large_file(target) {
-        Ok(actual) if actual.sha256 == request.staged_sha256 => Ok(finish(
-            receipt,
-            backup,
-            backup_method,
-            &place,
-            actual.sha256,
-            false,
-        )?),
+        Ok(actual) if actual.sha256 == request.staged_sha256 => {
+            finish(receipt, backup, backup_method, &place, actual.sha256, false)
+                .map_err(|error| ImageSwapError::ReplacedNotRecorded(error.to_string()))
+        }
+        // Never put the old image back over one the emulator may be using.
+        _ if !(options.after_place_safe)() => Err(ImageSwapError::ReplacedThenOpened),
         _ => Err(
             if roll_back(request, parent, &place, &transaction).is_ok() {
                 discard_journal();

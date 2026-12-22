@@ -27,7 +27,7 @@ pub(super) const CONSOLE_CHANGED: &str = "This xemu's console identity (its EEPR
 pub(super) const CONSOLE_UNKNOWN: &str = "EmuWiz cannot tell whether this xemu's console identity (its EEPROM file) is the one this backup was made with.";
 
 /// Above the list in the whole-drive restore confirmation.
-pub(super) const WHOLE_DRIVE_WARNING: &str = "This puts the whole drive back as it was. It changes every game's saves on it, not only this game's. The current drive is backed up first, and Undo puts it back.";
+pub(super) const WHOLE_DRIVE_WARNING: &str = "This puts the whole drive back as it was: every game's saves, game data, caches and xemu's own snapshots on it, not only this game's saves. The current drive is backed up first, and Undo puts it back as long as xemu has not been used since.";
 
 const PICK_SLOT: &str = "xbox_save_export";
 
@@ -58,6 +58,8 @@ pub(super) struct DriveHistory {
     pub(super) eeprom: Option<PathBuf>,
     /// Space taken by the drives restores replaced, kept for Undo.
     pub(super) undo_bytes: u64,
+    /// Why this drive cannot be backed up (read on the worker), if so.
+    pub(super) backup_limit: Option<String>,
 }
 
 pub(super) enum Job {
@@ -135,6 +137,7 @@ fn history_of(
                     restores: xbox_drive::drive_restores(&d.drive, &backups, &receipts),
                     eeprom: eeproms.get(&d.drive).cloned(),
                     undo_bytes: 0,
+                    backup_limit: xbox_drive::drive_backup_limit(&d.drive),
                 },
             )
         })
@@ -163,7 +166,7 @@ pub(super) fn run(job: Job) -> Outcome {
             drive,
             profile,
             eeprom,
-        } => Outcome::BackedUp(roots().and_then(|(snapshots, _, _)| {
+        } => Outcome::BackedUp(roots().and_then(|(snapshots, backups, _)| {
             let consoles = console_root(&snapshots);
             let context = xbox_drive::DriveContext {
                 drive: &drive,
@@ -171,6 +174,7 @@ pub(super) fn run(job: Job) -> Outcome {
                 eeprom: eeprom.as_deref(),
                 snapshot_root: &snapshots,
                 console_root: &consoles,
+                restore_backups: &backups,
             };
             xbox_drive::backup_drive(&context, &observer()).map(|_| ())
         })),
@@ -178,7 +182,7 @@ pub(super) fn run(job: Job) -> Outcome {
             snapshot,
             drive,
             eeprom,
-        } => Outcome::Previewed(roots().and_then(|(snapshots, _, _)| {
+        } => Outcome::Previewed(roots().and_then(|(snapshots, backups, _)| {
             let consoles = console_root(&snapshots);
             let context = xbox_drive::DriveContext {
                 drive: &drive,
@@ -186,6 +190,7 @@ pub(super) fn run(job: Job) -> Outcome {
                 eeprom: eeprom.as_deref(),
                 snapshot_root: &snapshots,
                 console_root: &consoles,
+                restore_backups: &backups,
             };
             xbox_drive::preview_drive_restore(&snapshot, &context, &observer())
                 .map(|preview| (snapshot, Box::new(preview)))
@@ -203,6 +208,7 @@ pub(super) fn run(job: Job) -> Outcome {
                 eeprom: eeprom.as_deref(),
                 snapshot_root: &snapshots,
                 console_root: &consoles,
+                restore_backups: &backups,
             };
             xbox_drive::restore_drive(
                 &snapshot,
@@ -328,12 +334,12 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
                 state,
                 result.map(|xemu_started| {
                     if xemu_started {
-                        "The drive is back as it was in the backup, but xemu was started while it was being replaced. Close xemu and start it again before playing; if anything looks wrong, Undo puts the previous drive back.".into()
+                        "The drive is back as it was in the backup, but a program (probably xemu) opened the drive while it was being replaced. EmuWiz reversed nothing, so as not to pull the drive away from it. Close xemu; if it changed the drive, Undo will say so, and the drive as it was before the restore is kept as a backup either way.".into()
                     } else {
                         "The drive is back as it was in the backup. Undo puts the previous drive back.".into()
                     }
                 }),
-                "The drive was not replaced. It is as it was.",
+                "The restore did not finish.",
             )
         }
         Outcome::Deleted(result) => {
@@ -349,7 +355,7 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
             settle(
                 state,
                 result.map(|()| "The previous drive is back.".into()),
-                "Undo did not finish. The drive was not changed. The drive as it was before the restore is also kept as a backup (\"kept before the restore\"); Put this backup back uses it.",
+                "Undo did not finish. The drive as it was before the restore is also kept as a backup (\"kept before the restore\").",
             )
         }
         Outcome::Exported(Ok(folder)) => {
@@ -382,7 +388,9 @@ pub(super) fn job_failed(app: &mut super::App, error: &str) {
     state.job = None;
     state.feedback = Some((
         false,
-        format!("The step did not finish. The drive was not changed. {error}"),
+        format!(
+            "The step stopped unexpectedly ({error}). EmuWiz cannot be sure whether the drive was changed, so do not start xemu yet: open Saves again and EmuWiz checks it."
+        ),
     ));
 }
 
@@ -451,7 +459,11 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App, game: &super::librar
     };
     let saves = xbox_drive::saves_for_title(&drives, &title_id);
     if saves.is_empty() {
-        ui.weak("No saves for this game on any xemu drive.");
+        if drives.iter().any(|d| d.listing.is_err()) {
+            ui.weak("EmuWiz could not read every xemu drive (see above), so it cannot say whether this game has saves.");
+        } else {
+            ui.weak("No saves for this game on any xemu drive.");
+        }
     }
     for (drive, save) in saves {
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -557,6 +569,12 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
             if unchanged > 0 {
                 ui.weak(format!("{unchanged} other save(s) stay the same."));
             }
+            if let Some(count) = preview.emulator_snapshots.filter(|count| *count > 0) {
+                ui.colored_label(
+                    theme::warning(ui),
+                    format!("xemu keeps {count} snapshot(s) of its own inside this drive. They go back to how they were in the backup too."),
+                );
+            }
             if preview
                 .lines
                 .iter()
@@ -566,13 +584,15 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
             }
             let space = &preview.space;
             let free = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_string(), size_text);
-            ui.weak(format!(
-                "Needs {} free beside the drive ({} free) and {} where backups are kept ({} free). The drive as it is now is kept as a backup first.",
-                size_text(space.beside_drive_needed),
-                free(space.beside_drive_free),
-                size_text(space.backups_needed),
-                free(space.backups_free),
-            ));
+            for disk in &space.disks {
+                ui.weak(format!(
+                    "Needs {} free on the disk of {} ({} free).",
+                    size_text(disk.needed),
+                    disk.folder.display(),
+                    free(disk.free),
+                ));
+            }
+            ui.weak("The drive as it is now is kept as a backup first.");
             let enough = space.enough();
             if !enough {
                 ui.colored_label(
@@ -628,6 +648,18 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                 "This frees {}. The backup cannot be brought back. The drive itself is not changed.",
                 size_text(snapshot.manifest.source_size_bytes)
             ));
+            let only_one = app
+                .saves_states
+                .xbox
+                .history
+                .get(&drive)
+                .is_some_and(|h| h.backups.len() <= 1);
+            if only_one {
+                ui.colored_label(
+                    theme::warning(ui),
+                    "This is the only backup of this drive. After deleting it there is no copy to go back to.",
+                );
+            }
             let restored_after = app
                 .saves_states
                 .xbox
@@ -679,7 +711,9 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
             ui.strong(drive.drive.display().to_string());
             ui.horizontal_wrapped(|ui| {
                 let readable = drive.listing.is_ok();
-                if ui
+                if let Some(why) = &history.backup_limit {
+                    ui.weak(why);
+                } else if ui
                     .add_enabled(!busy && readable, egui::Button::new("Back up whole drive"))
                     .on_hover_text("Keeps a full copy of this drive: every game's saves on it. The drive is only read.")
                     .clicked()

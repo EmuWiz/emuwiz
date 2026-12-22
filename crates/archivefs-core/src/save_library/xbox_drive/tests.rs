@@ -455,6 +455,7 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
         eeprom: Some(&eeprom),
         snapshot_root: &snapshots,
         console_root: &consoles,
+        restore_backups: &backups,
     };
     assert!(backup_drive(&context, &running).is_err());
     let backup = backup_drive(&context, &closed).unwrap();
@@ -517,7 +518,14 @@ fn a_whole_drive_goes_back_and_undo_returns_the_later_progress() {
         played
     );
     assert_eq!(drive_backups(&drive, &snapshots).len(), 2);
-    assert!(preview.space.beside_drive_needed > 0);
+    assert!(preview.space.enough());
+    assert_eq!(
+        preview.space.disks.len(),
+        1,
+        "every place is on one disk here, so the needs are added up"
+    );
+    let size = std::fs::metadata(&drive).unwrap().len();
+    assert!(preview.space.disks[0].needed >= 2 * size);
     // A kept backup is deleted only for exactly this drive, when asked.
     assert!(
         delete_drive_backup(
@@ -570,29 +578,30 @@ fn a_drive_backup_only_goes_back_onto_the_same_unchanged_drive() {
     let other = temp.path().join("other.qcow2");
     disk.qcow2(&other, |_, _| {});
     let (snapshots, consoles) = (temp.path().join("s"), temp.path().join("c"));
-    fn context<'a>(drive: &'a Path, snapshots: &'a Path, consoles: &'a Path) -> DriveContext<'a> {
+    let b = temp.path().join("b");
+    fn with<'a>(drive: &'a Path, roots: &'a (PathBuf, PathBuf, PathBuf)) -> DriveContext<'a> {
         DriveContext {
             drive,
             profile: "flatpak",
             eeprom: None,
-            snapshot_root: snapshots,
-            console_root: consoles,
+            snapshot_root: &roots.0,
+            console_root: &roots.1,
+            restore_backups: &roots.2,
         }
     }
-    let backup = backup_drive(&context(&drive, &snapshots, &consoles), &closed).unwrap();
-    assert!(
-        preview_drive_restore(&backup, &context(&other, &snapshots, &consoles), &closed).is_err()
-    );
-    let mut preview =
-        preview_drive_restore(&backup, &context(&drive, &snapshots, &consoles), &closed).unwrap();
+    let roots = (snapshots.clone(), consoles.clone(), b.clone());
+
+    let backup = backup_drive(&with(&drive, &roots), &closed).unwrap();
+    assert!(preview_drive_restore(&backup, &with(&other, &roots), &closed).is_err());
+    let mut preview = preview_drive_restore(&backup, &with(&drive, &roots), &closed).unwrap();
     // Pretend the drive was different when the person confirmed.
     preview.decision.replace_sha256 = "0".repeat(64);
     assert!(
         restore_drive(
             &backup,
             &preview,
-            &context(&drive, &snapshots, &consoles),
-            &temp.path().join("b"),
+            &with(&drive, &roots),
+            &b,
             &temp.path().join("r"),
             &closed,
             1
@@ -629,10 +638,13 @@ fn a_program_opening_the_drive_for_writing_stops_the_step_and_is_not_held_up() {
     std::fs::write(&drive, b"drive").unwrap();
     let closed = Sees(EmulatorQuiescence::Closed);
     let held = DriveClosed::prove(&closed, &drive).unwrap();
-    if !held.kernel_backed() {
-        // No lease on this filesystem: the strict scan decides instead.
-        return;
-    }
+    // Never passes silently: without a kernel lease this test proves
+    // nothing, so a machine that grants none must say so.
+    assert!(
+        held.kernel_backed(),
+        "no kernel lease was granted on {}; this test needs one",
+        drive.display()
+    );
     assert!(held.still_closed());
     let waited = held.guard(|| {
         // A separate process opens the drive for writing (appending
@@ -664,4 +676,400 @@ fn a_program_opening_the_drive_for_writing_stops_the_step_and_is_not_held_up() {
     assert!(!held.still_closed(), "the step must not carry on");
     assert!(!held.lease_intact());
     assert_eq!(std::fs::read(&drive).unwrap(), b"drive");
+}
+
+// ------------------------------------------------- review #1183 (B1 to B6)
+
+/// One restore set up on a fresh qcow2 drive: backed up, then played on.
+struct Journey {
+    temp: tempfile::TempDir,
+    drive: PathBuf,
+    snapshots: PathBuf,
+    consoles: PathBuf,
+    backups: PathBuf,
+    receipts: PathBuf,
+    data: Vec<u8>,
+    played: Vec<u8>,
+    backup: crate::save_snapshots::SaveSnapshot,
+    /// Each restore runs at a later time (its kept copy is named by it).
+    now: std::cell::Cell<u64>,
+}
+
+impl Journey {
+    fn new() -> Self {
+        let temp = tempdir().unwrap();
+        let drive = temp.path().join("xemu").join("xbox_hdd.qcow2");
+        std::fs::create_dir(drive.parent().unwrap()).unwrap();
+        let (disk, data) = console_drive();
+        disk.qcow2(&drive, |_, _| {});
+        let root = |name: &str| temp.path().join(name);
+        let (snapshots, consoles, backups, receipts) = (
+            root("snapshots"),
+            root("consoles"),
+            root("restore-backups"),
+            root("restore-receipts"),
+        );
+        let backup = backup_drive(
+            &DriveContext {
+                drive: &drive,
+                profile: "xemu-kvm",
+                eeprom: None,
+                snapshot_root: &snapshots,
+                console_root: &consoles,
+                restore_backups: &backups,
+            },
+            &Sees(EmulatorQuiescence::Closed),
+        )
+        .unwrap();
+        let mut played = data.clone();
+        played[0] ^= 0xFF;
+        let (mut played_disk, _) = console_drive();
+        played_disk.cluster(7, &played[..CLUSTER as usize]);
+        std::fs::remove_file(&drive).unwrap();
+        played_disk.qcow2(&drive, |_, _| {});
+        Self {
+            temp,
+            drive,
+            snapshots,
+            consoles,
+            backups,
+            receipts,
+            data,
+            played,
+            backup,
+            now: std::cell::Cell::new(1_800_000_000),
+        }
+    }
+    fn context(&self) -> DriveContext<'_> {
+        DriveContext {
+            drive: &self.drive,
+            profile: "xemu-kvm",
+            eeprom: None,
+            snapshot_root: &self.snapshots,
+            console_root: &self.consoles,
+            restore_backups: &self.backups,
+        }
+    }
+    fn preview(&self, observer: &dyn QuiescenceProvider) -> Result<DriveRestorePreview, String> {
+        preview_drive_restore(&self.backup, &self.context(), observer)
+    }
+    fn restore(
+        &self,
+        preview: &DriveRestorePreview,
+        observer: &dyn QuiescenceProvider,
+    ) -> Result<DriveRestoreDone, String> {
+        restore_drive(
+            &self.backup,
+            preview,
+            &self.context(),
+            &self.backups,
+            &self.receipts,
+            observer,
+            {
+                self.now.set(self.now.get() + 1);
+                self.now.get()
+            },
+        )
+    }
+    fn beside_drive(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.drive.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// Closed until the n-th question, then running: the last check before the
+/// exchange must be what refuses (removing that check fails this test).
+struct StartsAt {
+    asked: std::cell::Cell<usize>,
+    at: usize,
+}
+impl QuiescenceProvider for StartsAt {
+    fn observe(&self, _: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.asked.set(self.asked.get() + 1);
+        if self.asked.get() >= self.at {
+            EmulatorQuiescence::Running
+        } else {
+            EmulatorQuiescence::Closed
+        }
+    }
+}
+
+#[test]
+fn xemu_starting_at_the_last_moment_stops_the_restore_and_changes_nothing() {
+    let j = Journey::new();
+    let preview = j.preview(&Sees(EmulatorQuiescence::Closed)).unwrap();
+    // Count the questions a whole restore asks, then start xemu just
+    // before the last one.
+    let counting = StartsAt {
+        asked: std::cell::Cell::new(0),
+        at: usize::MAX,
+    };
+    j.restore(&preview, &counting).unwrap();
+    let asked = counting.asked.get();
+    let j = Journey::new();
+    let preview = j.preview(&Sees(EmulatorQuiescence::Closed)).unwrap();
+    // The proof at the start, the backup's own check, and the swap's final
+    // `still_safe` are all asked; the final one is the swap's last.
+    let late = StartsAt {
+        asked: std::cell::Cell::new(0),
+        at: asked - 1,
+    };
+    let refused = j.restore(&preview, &late);
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        first_save_bytes(&j.drive),
+        j.played,
+        "the drive is unchanged"
+    );
+    assert!(
+        !j.beside_drive()
+            .iter()
+            .any(|n| n.contains("emuwiz-restore")),
+        "no staged copy left: {:?}",
+        j.beside_drive()
+    );
+}
+
+/// B1: a program opening the new drive right after the exchange (and
+/// writing to it) is never answered by putting the old drive back under it.
+#[test]
+fn a_program_opening_the_new_drive_at_once_is_never_rolled_back_under() {
+    use crate::save_snapshots::large_file_swap::AFTER_RENAME;
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let held = DriveClosed::prove(&closed, &j.drive).unwrap();
+    assert!(held.kernel_backed(), "this test needs a kernel lease");
+    drop(held);
+    let preview = j.preview(&closed).unwrap();
+    let drive = j.drive.clone();
+    AFTER_RENAME.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            // Held back by the lease until EmuWiz releases it, then writes.
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("printf x >> \"$1\"")
+                .arg("sh")
+                .arg(&drive)
+                .spawn()
+                .unwrap();
+            std::mem::forget(status);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }))
+    });
+    let result = j.restore(&preview, &closed);
+    AFTER_RENAME.with(|hook| hook.borrow_mut().take());
+    let message = result.unwrap_err();
+    // Not reversed: the backup's drive is in place (plus what the program
+    // wrote), and the message does not claim nothing changed.
+    assert!(!message.starts_with("Nothing was changed"), "{message}");
+    let bytes = std::fs::read(&j.drive).unwrap();
+    let kept = std::fs::read(j.backup.storage_path.join("files/xbox_hdd.qcow2")).unwrap();
+    assert!(
+        bytes.starts_with(&kept),
+        "the restored drive was not put back"
+    );
+}
+
+/// B3: interrupted after the new drive is in place, the result says so.
+#[test]
+fn a_restore_interrupted_after_the_exchange_says_the_drive_was_changed() {
+    use crate::save_snapshots::large_file_swap::{STOP, Stop};
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let preview = j.preview(&closed).unwrap();
+    STOP.set(Some(Stop::AfterPlace));
+    let message = j.restore(&preview, &closed).unwrap_err();
+    assert!(message.contains("WAS changed"), "{message}");
+    assert_eq!(first_save_bytes(&j.drive), j.data);
+}
+
+/// Interrupted after the backup, before the exchange: nothing changed, and
+/// the drive keeps one name (no leftover link locks it out of leases).
+#[test]
+fn a_restore_interrupted_before_the_exchange_changes_nothing_and_can_run_again() {
+    use crate::save_snapshots::large_file_swap::{STOP, Stop};
+    use std::os::unix::fs::MetadataExt;
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let preview = j.preview(&closed).unwrap();
+    STOP.set(Some(Stop::AfterBackup));
+    let message = j.restore(&preview, &closed).unwrap_err();
+    assert!(!message.contains("WAS changed"), "{message}");
+    assert_eq!(first_save_bytes(&j.drive), j.played);
+    assert_eq!(std::fs::metadata(&j.drive).unwrap().nlink(), 1);
+    // A staged copy left by a crash is recognised and removed next time.
+    std::fs::write(
+        j.drive
+            .parent()
+            .unwrap()
+            .join(".xbox_hdd.qcow2.emuwiz-restore-17"),
+        b"left over",
+    )
+    .unwrap();
+    let preview = j.preview(&closed).unwrap();
+    let done = j.restore(&preview, &closed).unwrap();
+    assert_eq!(done.leftovers_removed, 1);
+    assert_eq!(first_save_bytes(&j.drive), j.data);
+}
+
+/// Undo keeps the drive's permissions, refuses after xemu has been used
+/// since (naming why), and a finished restore is not offered again.
+#[test]
+fn undo_keeps_permissions_refuses_after_play_and_is_offered_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    std::fs::set_permissions(&j.drive, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let preview = j.preview(&closed).unwrap();
+    let done = j.restore(&preview, &closed).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&j.drive), 0o600);
+
+    // Played since: Undo would lose it, so it is refused with the reason.
+    let mut drive_bytes = std::fs::read(&j.drive).unwrap();
+    let restored = drive_bytes.clone();
+    drive_bytes.push(1);
+    std::fs::write(&j.drive, &drive_bytes).unwrap();
+    let why = undo_drive_restore(&done.swap.receipt, &closed).unwrap_err();
+    assert!(why.contains("changed since this restore"), "{why}");
+    std::fs::write(&j.drive, &restored).unwrap();
+
+    undo_drive_restore(&done.swap.receipt, &closed).unwrap();
+    assert_eq!(first_save_bytes(&j.drive), j.played);
+    assert_eq!(mode(&j.drive), 0o600, "Undo keeps the permissions");
+    assert!(drive_restores(&j.drive, &j.backups, &j.receipts).is_empty());
+}
+
+/// B2 and linked drives: a drive with a second name, or reached through a
+/// symbolic link, is never replaced; the reason is said.
+#[test]
+fn linked_drives_are_not_replaced() {
+    let j = Journey::new();
+    let closed = Sees(EmulatorQuiescence::Closed);
+    let other = j.temp.path().join("second-name.qcow2");
+    std::fs::hard_link(&j.drive, &other).unwrap();
+    let why = j.preview(&closed).unwrap_err();
+    assert!(why.contains("hard link"), "{why}");
+    std::fs::remove_file(&other).unwrap();
+
+    let real = j.temp.path().join("real.qcow2");
+    std::fs::rename(&j.drive, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &j.drive).unwrap();
+    let why = j.preview(&closed).unwrap_err();
+    assert!(why.contains("link"), "{why}");
+}
+
+/// B6: a drive file over 4 GB is not offered a backup, with the reason.
+#[test]
+fn a_drive_over_four_gigabytes_is_not_offered_a_backup() {
+    let temp = tempdir().unwrap();
+    let drive = temp.path().join("xbox_hdd.img");
+    let file = std::fs::File::create(&drive).unwrap();
+    file.set_len(crate::save_snapshots::MAX_SNAPSHOT_BYTES + 1)
+        .unwrap();
+    let why = drive_backup_limit(&drive).unwrap();
+    assert!(why.contains("4 GB"), "{why}");
+    let snapshots = temp.path().join("s");
+    let refused = backup_drive(
+        &DriveContext {
+            drive: &drive,
+            profile: "xemu-kvm",
+            eeprom: None,
+            snapshot_root: &snapshots,
+            console_root: &temp.path().join("c"),
+            restore_backups: &temp.path().join("b"),
+        },
+        &Sees(EmulatorQuiescence::Closed),
+    );
+    assert_eq!(refused.unwrap_err(), why);
+    assert!(!snapshots.exists());
+}
+
+/// B4: folders inside a save are listed, exported and compared, never
+/// dropped; a cluster chain running into a free cluster is damage.
+#[test]
+fn folders_inside_a_save_are_kept_and_a_chain_into_a_free_cluster_is_damage() {
+    let temp = tempdir().unwrap();
+    let (mut disk, _) = console_drive();
+    // Save folder 5 gains a subfolder "levels" (cluster 13) with one file.
+    disk.cluster(
+        5,
+        &folder(&[
+            entry(
+                "SaveMeta.xbx",
+                false,
+                6,
+                utf16(
+                    "Name=Campaign
+",
+                )
+                .len() as u32,
+            ),
+            entry("SaveImage.xbx", false, 11, 5),
+            entry("save.dat", false, 7, 20_000),
+            entry("levels", true, 13, 0),
+        ]),
+    );
+    disk.cluster(13, &folder(&[entry("level1.bin", false, 14, 4)]));
+    disk.cluster(14, b"lvl1");
+    disk.link(13, END);
+    disk.link(14, END);
+    let image = temp.path().join("sub.img");
+    disk.sparse_raw(&image);
+    let listing = list_saves(&image).unwrap();
+    assert!(
+        listing.saves[0]
+            .files
+            .iter()
+            .any(|(name, size)| name == "levels/level1.bin" && *size == 4),
+        "{:?}",
+        listing.saves[0].files
+    );
+    let out = temp.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let folder_out = export_save(&image, "4D530004", "0123456789AB", &out).unwrap();
+    assert_eq!(
+        std::fs::read(folder_out.join("levels/level1.bin")).unwrap(),
+        b"lvl1"
+    );
+
+    // The same drive with only the nested file changed: the change is seen.
+    let mut changed = disk;
+    changed.cluster(14, b"lvl2");
+    let other = temp.path().join("sub2.img");
+    changed.sparse_raw(&other);
+    let lines = compare_drives(&other, &image).unwrap();
+    assert!(
+        lines.iter().any(|l| l.change == SaveChange::GoesBack),
+        "{lines:?}"
+    );
+
+    // A chain whose next link is a free cluster is damage, not an end.
+    let (mut broken, _) = console_drive();
+    broken.link(7, 9); // cluster 9 is free (its link is 0)
+    let image = temp.path().join("free.img");
+    broken.sparse_raw(&image);
+    let out = temp.path().join("out2");
+    std::fs::create_dir(&out).unwrap();
+    assert!(matches!(
+        export_save(&image, "4D530004", "0123456789AB", &out),
+        Err(XboxDriveError::Damaged(_))
+    ));
+}
+
+/// B5: xemu's own snapshots inside the drive are counted for the warning.
+#[test]
+fn the_restore_preview_counts_xemus_own_snapshots() {
+    let j = Journey::new();
+    let preview = j.preview(&Sees(EmulatorQuiescence::Closed)).unwrap();
+    assert_eq!(preview.emulator_snapshots, Some(0));
+    let mut bytes = std::fs::read(&j.drive).unwrap();
+    bytes[60..64].copy_from_slice(&2u32.to_be_bytes());
+    let elsewhere = j.temp.path().join("snap.qcow2");
+    std::fs::write(&elsewhere, &bytes).unwrap();
+    assert_eq!(emulator_snapshot_count(&elsewhere), Some(2));
 }

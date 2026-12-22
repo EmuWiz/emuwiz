@@ -1526,6 +1526,20 @@ fn undo_single_file_restore_inner(
     remove_owned_stale_stages(parent, &prefix);
     let stage = parent.join(unique_stage_name(&prefix));
     copy_and_verify(&backup, &stage, &backup_hash)?;
+    // The file put back keeps the permissions of the one it replaces.
+    if let Ok(live) = fs::symlink_metadata(target)
+        && live.is_file()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::Permissions::from_mode(live.permissions().mode() & 0o7777);
+        if let Err(error) = fs::set_permissions(&stage, mode) {
+            let _ = fs::remove_file(&stage);
+            return Err(SaveRestoreError::Io {
+                path: stage.clone(),
+                detail: format!("could not keep the file's permissions: {error}"),
+            });
+        }
+    }
     if !still_safe() {
         let _ = fs::remove_file(&stage);
         return Err(SaveRestoreError::Refused(SaveRestoreRefusal::SaveInUse));

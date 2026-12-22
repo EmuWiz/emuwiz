@@ -29,6 +29,11 @@ const MAX_DIR_ENTRIES: usize = 16_384;
 const MAX_META_BYTES: u64 = 64 * 1024;
 /// Largest single file `export_save` copies (an Xbox save is small).
 pub const MAX_EXPORT_FILE: u64 = 64 * 1024 * 1024;
+/// The most one save may hold in all, read into memory at once.
+const MAX_SAVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Folders inside a save, at most this deep, and at most this many files.
+const MAX_SAVE_DEPTH: usize = 8;
+const MAX_SAVE_FILES: usize = 4_096;
 const MAX_L2_CACHE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +325,11 @@ struct Entry {
     size: u32,
 }
 
+/// A cluster in use pointing at a free one: the chain is broken.
+fn free_link() -> XboxDriveError {
+    XboxDriveError::Damaged("a cluster chain runs into a free cluster".into())
+}
+
 impl Fatx {
     fn open(drive: &mut Drive) -> Result<Self, XboxDriveError> {
         let base = DATA_PARTITION_OFFSET;
@@ -365,16 +375,23 @@ impl Fatx {
             let mut b = [0u8; 4];
             drive.read_at(self.fat_offset + u64::from(cluster) * 4, &mut b)?;
             let v = u32::from_le_bytes(b);
-            Ok((v != 0 && v < 0xFFFF_FFF0).then_some(v))
+            if v == 0 {
+                return Err(free_link());
+            }
+            Ok((v < 0xFFFF_FFF0).then_some(v))
         } else {
             let mut b = [0u8; 2];
             drive.read_at(self.fat_offset + u64::from(cluster) * 2, &mut b)?;
             let v = u16::from_le_bytes(b);
-            Ok((v != 0 && v < 0xFFF0).then_some(u32::from(v)))
+            if v == 0 {
+                return Err(free_link());
+            }
+            Ok((v < 0xFFF0).then_some(u32::from(v)))
         }
     }
 
-    /// The clusters of a chain, refusing loops and out-of-range links.
+    /// The clusters of a chain, refusing loops, out-of-range links and links
+    /// into a free cluster (a chain must end with the end marker).
     fn chain(
         &self,
         drive: &mut Drive,
@@ -571,13 +588,10 @@ pub fn list_saves(image: &Path) -> Result<DriveListing, XboxDriveError> {
             .iter()
             .filter(|e| e.directory && is_hex_id(&e.name, 12))
         {
-            let files: Vec<Entry> = fatx
-                .list(&mut drive, save.first_cluster)?
-                .into_iter()
-                .filter(|e| !e.directory)
-                .collect();
+            let files = save_files(&mut drive, &fatx, save.first_cluster)?;
             let save_name = match files
                 .iter()
+                .map(|(_, e)| e)
                 .find(|e| e.name.eq_ignore_ascii_case("SaveMeta.xbx"))
             {
                 Some(meta) => fatx
@@ -592,10 +606,10 @@ pub fn list_saves(image: &Path) -> Result<DriveListing, XboxDriveError> {
                 title_name: title_name.clone(),
                 save_id: save.name.to_ascii_uppercase(),
                 save_name,
-                size_bytes: files.iter().map(|f| u64::from(f.size)).sum(),
+                size_bytes: files.iter().map(|(_, f)| u64::from(f.size)).sum(),
                 files: files
                     .iter()
-                    .map(|f| (f.name.clone(), u64::from(f.size)))
+                    .map(|(path, f)| (path.clone(), u64::from(f.size)))
                     .collect(),
             });
         }
@@ -630,6 +644,13 @@ pub fn export_save(
     ));
     std::fs::create_dir(&target).map_err(io)?;
     for (name, bytes) in contents {
+        // Folders inside the save are made as they come (paths checked in
+        // `save_files`: plain names joined by "/").
+        if let Some(folder) = Path::new(&name).parent()
+            && !folder.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(target.join(folder)).map_err(io)?;
+        }
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -656,27 +677,70 @@ fn save_contents(
     let udata = folder(fatx.find(drive, fatx.root_cluster, "UDATA")?)?;
     let title = folder(fatx.find(drive, udata.first_cluster, title_id)?)?;
     let save = folder(fatx.find(drive, title.first_cluster, save_id)?)?;
-    let files: Vec<Entry> = fatx
-        .list(drive, save.first_cluster)?
-        .into_iter()
-        .filter(|e| !e.directory)
-        .collect();
     let mut contents = Vec::new();
-    for file in &files {
-        // Names come from the drive: plain names only, never a path.
-        if file.name.is_empty()
-            || file.name.contains(['/', '\\', '\0'])
-            || file.name == "."
-            || file.name == ".."
-        {
-            return Err(XboxDriveError::Damaged("a file name in the save".into()));
-        }
-        contents.push((
-            file.name.clone(),
-            fatx.read_file(drive, file, MAX_EXPORT_FILE)?,
-        ));
+    for (path, file) in save_files(drive, fatx, save.first_cluster)? {
+        contents.push((path, fatx.read_file(drive, &file, MAX_EXPORT_FILE)?));
     }
     Ok(contents)
+}
+
+/// Every file in a save, folders inside it included, as ("a/b/name",
+/// entry). Names come from the drive: plain names only. Refused, never
+/// silently cut short, past [`MAX_SAVE_DEPTH`], [`MAX_SAVE_FILES`] or
+/// [`MAX_SAVE_BYTES`] in all.
+fn save_files(
+    drive: &mut Drive,
+    fatx: &Fatx,
+    first_cluster: u32,
+) -> Result<Vec<(String, Entry)>, XboxDriveError> {
+    fn walk(
+        drive: &mut Drive,
+        fatx: &Fatx,
+        cluster: u32,
+        prefix: &str,
+        depth: usize,
+        out: &mut Vec<(String, Entry)>,
+        total: &mut u64,
+    ) -> Result<(), XboxDriveError> {
+        if depth > MAX_SAVE_DEPTH {
+            return Err(XboxDriveError::Damaged(
+                "folders nested too deeply in a save".into(),
+            ));
+        }
+        for entry in fatx.list(drive, cluster)? {
+            if entry.name.is_empty()
+                || entry.name.contains(['/', '\\', '\0'])
+                || entry.name == "."
+                || entry.name == ".."
+            {
+                return Err(XboxDriveError::Damaged("a file name in the save".into()));
+            }
+            let path = format!("{prefix}{}", entry.name);
+            if entry.directory {
+                walk(
+                    drive,
+                    fatx,
+                    entry.first_cluster,
+                    &format!("{path}/"),
+                    depth + 1,
+                    out,
+                    total,
+                )?;
+                continue;
+            }
+            *total = total.saturating_add(u64::from(entry.size));
+            if out.len() >= MAX_SAVE_FILES || *total > MAX_SAVE_BYTES {
+                return Err(XboxDriveError::Damaged(
+                    "a save larger than EmuWiz reads".into(),
+                ));
+            }
+            out.push((path, entry));
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(drive, fatx, first_cluster, "", 0, &mut out, &mut 0)?;
+    Ok(out)
 }
 
 /// Fingerprint of one save's contents: SHA-256 over each file's name,
@@ -820,6 +884,11 @@ pub struct DriveClosed<'a> {
     had_lease: bool,
     /// The lease was broken and has been released for the opener.
     broken: std::sync::atomic::AtomicBool,
+    /// A lease on the new drive file a restore is about to move into place,
+    /// so a program opening it right after the exchange is seen too.
+    incoming: std::sync::Mutex<Option<CardWriteLease>>,
+    incoming_leased: std::sync::atomic::AtomicBool,
+    incoming_broken: std::sync::atomic::AtomicBool,
 }
 
 fn refusal(state: EmulatorQuiescence) -> String {
@@ -883,7 +952,38 @@ impl<'a> DriveClosed<'a> {
             had_lease: lease.is_some(),
             lease: std::sync::Mutex::new(lease),
             broken: std::sync::atomic::AtomicBool::new(false),
+            incoming: std::sync::Mutex::new(None),
+            incoming_leased: std::sync::atomic::AtomicBool::new(false),
+            incoming_broken: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Also lease `file`, the new drive a restore will move into place (it
+    /// keeps its inode through the rename, so the lease follows it). Taken
+    /// whenever the drive itself is kernel-leased; without that, only the
+    /// process scan speaks, as for the drive.
+    pub fn lease_incoming(&self, file: &Path) -> Result<(), String> {
+        if !self.had_lease {
+            return Ok(());
+        }
+        match CardWriteLease::acquire(file, None) {
+            CardLeaseAttempt::Held(lease) => {
+                *lock_lease(&self.incoming) = Some(lease);
+                self.incoming_leased
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            _ => Err("EmuWiz could not take a lease on the new drive file, so it cannot prove nothing opens it during the exchange. Nothing was changed.".into()),
+        }
+    }
+
+    /// Nothing has opened the new drive file for writing since it was
+    /// leased (true when it was never leased: see [`Self::lease_incoming`]).
+    pub fn incoming_intact(&self) -> bool {
+        !self
+            .incoming_leased
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || !release_if_broken(&self.incoming, &self.incoming_broken)
     }
 
     fn lease(&self) -> std::sync::MutexGuard<'_, Option<CardWriteLease>> {
@@ -905,10 +1005,14 @@ impl<'a> DriveClosed<'a> {
         // Only the lease and the flag go to the watcher (the observer need
         // not be shareable between threads).
         let (lease, broken) = (&self.lease, &self.broken);
+        let (incoming, incoming_broken) = (&self.incoming, &self.incoming_broken);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                    if release_if_broken(lease, broken) {
+                    // Each broken lease is released at once for its opener.
+                    let old = release_if_broken(lease, broken);
+                    let new = release_if_broken(incoming, incoming_broken);
+                    if old && new {
                         return;
                     }
                     std::thread::sleep(BREAK_POLL);
@@ -922,7 +1026,7 @@ impl<'a> DriveClosed<'a> {
 
     /// Nothing opened the drive for writing since, and no xemu started.
     pub fn still_closed(&self) -> bool {
-        if self.release_if_broken() {
+        if self.release_if_broken() || !self.incoming_intact() {
             return false;
         }
         let binding = drive_binding(&self.drive);
@@ -1014,9 +1118,10 @@ pub fn saves_for_title<'a>(
 
 mod whole_drive;
 pub use whole_drive::{
-    BEFORE_RESTORE_SUFFIX, ConsoleMatch, DRIVE_BACKUP_IDENTITY, DriveContext, DriveRestoreDone,
-    DriveRestorePreview, RestoreSpace, backup_drive, delete_drive_backup, drive_backups,
-    drive_restores, preview_drive_restore, restore_drive, undo_drive_restore,
+    BEFORE_RESTORE_SUFFIX, ConsoleMatch, DRIVE_BACKUP_IDENTITY, DiskNeed, DriveContext,
+    DriveRestoreDone, DriveRestorePreview, RestoreSpace, backup_drive, delete_drive_backup,
+    drive_backup_limit, drive_backups, drive_restores, emulator_snapshot_count,
+    preview_drive_restore, restore_drive, undo_drive_restore,
 };
 
 #[cfg(test)]
