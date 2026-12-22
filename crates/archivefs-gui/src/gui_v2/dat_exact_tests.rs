@@ -393,6 +393,66 @@ fn corrupt_zip_is_not_checked_in_library_and_has_no_definitive_attention_negativ
     ));
 }
 
+/// A system taken back lets the games checked with that list be checked again,
+/// and leaves the results of every other list alone.
+#[test]
+fn undo_of_a_system_has_the_games_of_that_list_checked_again() {
+    use crate::dat_sources_page::{DatSourcesPageAction, DatSourcesPageState};
+    let fixture = fixture(&names(3));
+    audit_and_save(&fixture);
+    let mut database = Database::open_or_create(&fixture.db).unwrap();
+    let ids: Vec<i64> = load_library(&fixture.db)
+        .unwrap()
+        .games
+        .iter()
+        .filter(|game| game.identified)
+        .map(|game| game.archive.id)
+        .collect();
+    assert!(!ids.is_empty());
+    for id in &ids {
+        let mut other = database
+            .library_dat_identity_for_item(*id, SOURCE)
+            .unwrap()
+            .unwrap();
+        other.source.source_id = "other".into();
+        database.persist_library_dat_identity(*id, &other).unwrap();
+    }
+    drop(database);
+
+    let config = fixture.db.with_file_name("dat_sources.toml");
+    let list = |id: &str| {
+        format!(
+            "[[sources]]\nid = \"{id}\"\ndisplay_name = \"{id}\"\npath = \"{}\"\n\
+             kind = \"file\"\nenabled = true\npriority = 100\n\n",
+            fixture.dat.display()
+        )
+    };
+    std::fs::write(&config, list(SOURCE)).unwrap();
+    let mut page = DatSourcesPageState::load(config, Vec::new(), TrustedRoots::none())
+        .with_database_path(Some(fixture.db.clone()));
+    for platform in ["Game Boy Color", ""] {
+        page.apply(DatSourcesPageAction::AssignPlatformNow {
+            id: SOURCE.into(),
+            platform: platform.into(),
+        });
+        let said = page.take_platform_assignment().unwrap();
+        assert!(said.is_ok(), "{said:?}");
+        let connection = rusqlite::Connection::open(&fixture.db).unwrap();
+        let waits = |source: &str| -> i64 {
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM library_dat_identities
+                     WHERE dat_source_id = ?1 AND revision_marked_stale = 1",
+                    [source],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(waits(SOURCE) > 0, platform.is_empty());
+        assert_eq!(waits("other"), 0);
+    }
+}
+
 #[test]
 fn a_stale_exact_row_does_not_verify_a_game() {
     let fixture = fixture(&names(3));

@@ -385,7 +385,7 @@ impl Step {
             Self::RetryDownloads => "Try the downloads again".into(),
             Self::ShowCatalogueProblems => "Show and repair them".into(),
             Self::FindFile { .. } => "Find the file".into(),
-            Self::ChooseSystems => "Choose the system".into(),
+            Self::ChooseSystems => "Review these lists".into(),
             Self::SetSystems { ids } if ids.len() == 1 => "Set its system".into(),
             Self::SetSystems { .. } => "Set their systems".into(),
             Self::ChooseMatches => "Choose the right match".into(),
@@ -434,6 +434,25 @@ pub struct WorkflowStatus {
     pub downloads: Downloads,
     /// What is needed first, then the offers.
     pub needs: Vec<Need>,
+}
+
+/// Why EmuWiz asks before it uses catalogues whose header names a system: said
+/// by the status and above the list it opens. `several`: one of them names more
+/// than one system.
+pub fn why_asked(number: usize, several: bool) -> String {
+    let is = match number {
+        1 => "It is not an ordinary game list",
+        _ => "They are not ordinary game lists",
+    };
+    let which = match (several, number) {
+        (false, _) => "",
+        (true, 1) => ", or names more than one system",
+        (true, _) => ", or name more than one system",
+    };
+    format!(
+        "{is} (but updates, downloads or older dumps, for example){which}, so EmuWiz asks before using {}.",
+        if number == 1 { "it" } else { "them" }
+    )
 }
 
 impl WorkflowStatus {
@@ -907,8 +926,16 @@ fn needs(facts: &StatusFacts) -> Vec<Need> {
             add(
                 true,
                 format!(
-                    "{} may be for games you have, but EmuWiz cannot tell the system for certain.",
-                    counted(choices.len(), "catalogue", "catalogues")
+                    "{} not in use yet. {}",
+                    counted(
+                        choices.len(),
+                        "catalogue for games you have is",
+                        "catalogues for games you have are"
+                    ),
+                    why_asked(
+                        choices.len(),
+                        choices.iter().any(|one| one.systems.len() > 1)
+                    )
                 ),
                 Step::ChooseSystems,
             );

@@ -147,6 +147,7 @@ mod platform_corrections_panel;
 mod put_back;
 mod save_result;
 mod status;
+mod suggested;
 mod tosec_job;
 mod tosec_packs;
 #[cfg(test)]
@@ -285,9 +286,21 @@ pub(crate) struct DatSourceRowView {
     pub(crate) named_system: Option<&'static str>,
     /// What tells it from the others of its name.
     pub(crate) told_apart: Option<String>,
+    /// For one that is not an ordinary game list: what part it covers.
+    pub(crate) covers: Option<suggested::Covers>,
     /// `catalogue_use` is what it will be after Save: the list, its file, its
     /// system or its switch has an unsaved change.
     pub(crate) use_unsaved: bool,
+}
+
+impl DatSourceRowView {
+    /// Its name, with what tells it from others of that name.
+    pub(crate) fn name_told_apart(&self) -> String {
+        match &self.told_apart {
+            Some(apart) => format!("{} \u{b7} {apart}", self.display_name),
+            None => self.display_name.clone(),
+        }
+    }
 }
 
 impl Default for DatSourceRowView {
@@ -325,6 +338,7 @@ impl Default for DatSourceRowView {
             catalogue_use: CatalogueUse::default(),
             named_system: None,
             told_apart: None,
+            covers: None,
             use_unsaved: false,
         }
     }
@@ -1025,6 +1039,9 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) put_back: Vec<String>,
     /// Outcome of the last explicit platform assignment (`Ok` = saved).
     pub(crate) platform_assignment: Option<Result<String, String>>,
+    pub(crate) suggested: suggested::SuggestedView,
+    /// How many of the changes that wait for Save remove a catalogue.
+    pub(crate) removals_wait: usize,
     /// Which system each catalogue's header names, from its last check.
     pub(crate) recognition: RecognitionView,
     pub(crate) save_results: Vec<DatSaveResult>,
@@ -3808,9 +3825,8 @@ pub(crate) struct DatSourcesPageState {
     load_problems: Vec<String>,
     save_state: DatSaveState,
     platform_assignment: Option<Result<String, String>>,
-    /// Each catalogue as it was before the suggested systems were set for all
-    /// at once, and the system it got.
-    suggested_before: Vec<(DatSourceEntry, String)>,
+    /// The systems last set for many catalogues at once, with their Undo.
+    suggested: suggested::Suggested,
     /// Whether EmuWiz was told not to set a system by itself, for each
     /// catalogue the person chose one for. Undo puts it back.
     declined_before_choice: BTreeMap<String, bool>,
@@ -3994,6 +4010,7 @@ impl DatSourcesPageState {
         // No fallback folder (it used to be the shared temp folder): when the
         // data folder cannot be resolved the page refuses every journal action.
         let transaction_dir = resolve_journal_dir().map_err(|error| error.to_string());
+        let suggested = suggested::Suggested::load(&config_path);
         let managed_config_path = default_managed_dat_sources_config_path()
             .unwrap_or_else(|_| config_path.with_file_name("managed_dat_sources.toml"));
         let managed_root =
@@ -4204,6 +4221,7 @@ impl DatSourcesPageState {
             save_state: DatSaveState::Idle,
             platform_assignment: None,
             declined_before_choice: BTreeMap::new(),
+            suggested,
             save_results: BTreeMap::new(),
             validated_awaiting_audit: Default::default(),
             action_error: None,
@@ -5282,6 +5300,7 @@ impl DatSourcesPageState {
         if !matches!(action, DatSourcesPageAction::AssignPlatformNow { .. }) {
             self.platform_assignment = None;
         }
+        self.suggested.forget_said();
         match action {
             DatSourcesPageAction::PlatformCorrections(action) => {
                 self.platform_corrections
@@ -5359,11 +5378,9 @@ impl DatSourcesPageState {
                 }
             }
             DatSourcesPageAction::UseSuggestedSystems(choices) => {
-                self.platform_assignment = Some(self.use_suggested_systems(&choices));
+                self.use_suggested_systems(&choices);
             }
-            DatSourcesPageAction::UndoSuggestedSystems => {
-                self.platform_assignment = Some(self.undo_suggested_systems());
-            }
+            DatSourcesPageAction::UndoSuggestedSystems => self.undo_suggested_systems(),
             DatSourcesPageAction::PutBackCatalogues => self.put_back_catalogues(),
             DatSourcesPageAction::Remove { id } => {
                 self.action_error = None;
@@ -7599,8 +7616,14 @@ impl DatSourcesPageState {
     /// Remembers, before a system is chosen for a catalogue without one,
     /// whether EmuWiz may still set it by itself.
     fn note_before_choice(&mut self, id: &str) {
+        // One only cleared here, and not saved, still has the earlier note.
+        let still_saved = self
+            .saved
+            .get(id)
+            .is_some_and(|entry| entry.platform.is_some());
         if let Some(entry) = self.draft.get(id)
             && entry.platform.is_none()
+            && !still_saved
         {
             self.declined_before_choice
                 .insert(id.to_string(), entry.automatic_system_declined);
@@ -7666,6 +7689,8 @@ impl DatSourcesPageState {
                 take_back(draft);
             }
             self.declined_before_choice.remove(id);
+            // What was saved with it meanwhile rested on the choice.
+            self.mark_results_stale(&[id.to_string()]);
             return Ok(format!("Saved: {name} is no longer used for a system."));
         }
         if !replaces
@@ -7689,81 +7714,6 @@ impl DatSourcesPageState {
             draft.set_platform_by_person(Some(platform.to_string()));
         }
         Ok(format!("Saved: {name} is now used for {platform}."))
-    }
-
-    /// Sets all of `choices` in one save, or none.
-    fn use_suggested_systems(&mut self, choices: &[(String, String)]) -> Result<String, String> {
-        if self.load_error.is_some() {
-            return Err("Not saved: the existing catalogue list could not be read.".into());
-        }
-        if self.is_dirty() {
-            return Err("Not saved: save or discard the other changes first.".into());
-        }
-        let mut next = self.saved.clone();
-        let mut before = Vec::new();
-        for (id, platform) in choices {
-            // One that got a system meanwhile keeps it.
-            if archivefs_core::canonical_platform_for_alias(platform) == Some(platform.as_str())
-                && let Some(entry) = next.get_mut(id)
-                && entry.platform.is_none()
-            {
-                before.push((entry.clone(), platform.clone()));
-                entry.set_platform_by_person(Some(platform.clone()));
-            }
-        }
-        if before.is_empty() {
-            return Err("Nothing was changed: these catalogues have a system by now.".into());
-        }
-        self.save_checked(&next)
-            .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
-        self.draft = next.clone();
-        self.take_saved(next);
-        let set = before.len();
-        self.suggested_before = before;
-        Ok(format!(
-            "Saved: {set} catalogues are now used for the systems they name."
-        ))
-    }
-
-    /// Those of the last [`Self::use_suggested_systems`] that are still as it
-    /// set them, as they were before it.
-    fn suggested_to_undo(&self) -> impl Iterator<Item = &DatSourceEntry> {
-        self.suggested_before
-            .iter()
-            .filter(|(before, platform)| {
-                self.saved.get(&before.id).is_some_and(|now| {
-                    now.platform_chosen_by_person && now.platform.as_ref() == Some(platform)
-                })
-            })
-            .map(|(before, _)| before)
-    }
-
-    fn undo_suggested_systems(&mut self) -> Result<String, String> {
-        let back: Vec<DatSourceEntry> = self.suggested_to_undo().cloned().collect();
-        if back.is_empty() {
-            return Err("There is nothing to undo.".into());
-        }
-        let restore = |list: &mut DatSourceRegistry| {
-            for before in &back {
-                if let Some(entry) = list.get_mut(&before.id) {
-                    entry.set_platform_by_person(None);
-                    // It was no "no" to a system that proves itself later.
-                    entry.automatic_system_declined = before.automatic_system_declined;
-                }
-            }
-        };
-        let mut next = self.saved.clone();
-        restore(&mut next);
-        self.save_checked(&next)
-            .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
-        self.take_saved(next);
-        // Other changes that wait for Save stay.
-        restore(&mut self.draft);
-        self.suggested_before.clear();
-        Ok(format!(
-            "Saved: {} catalogues are without a system again.",
-            back.len()
-        ))
     }
 
     fn save(&mut self) {
@@ -7805,30 +7755,37 @@ impl DatSourcesPageState {
                     // The same list with new contents.
                     self.signal_identification_since(signalled);
                 }
-                if let Some(database_path) = self.database_path.clone()
-                    && !stale_sources.is_empty()
-                {
-                    let result = archivefs_core::Database::open_or_create(database_path).and_then(
-                        |mut database| {
-                            for source_id in &stale_sources {
-                                database.mark_library_dat_identities_stale_for_source(source_id)?;
-                                database.mark_dat_set_results_stale_for_source(source_id)?;
-                            }
-                            Ok(())
-                        },
-                    );
-                    if let Err(error) = result {
-                        self.action_error = Some(format!(
-                            "DAT sources were saved, but prior audit results could not be marked stale: {error}"
-                        ));
-                    }
-                }
+                self.mark_results_stale(&stale_sources);
                 true
             }
             Err(error) => {
                 self.save_state = DatSaveState::Failed(error);
                 false
             }
+        }
+    }
+
+    /// Lets every game whose saved result came from one of these catalogues be
+    /// checked again. Other results are not touched.
+    fn mark_results_stale(&mut self, source_ids: &[String]) {
+        let Some(database_path) = self.database_path.clone() else {
+            return;
+        };
+        if source_ids.is_empty() {
+            return;
+        }
+        let result =
+            archivefs_core::Database::open_or_create(database_path).and_then(|mut database| {
+                for source_id in source_ids {
+                    database.mark_library_dat_identities_stale_for_source(source_id)?;
+                    database.mark_dat_set_results_stale_for_source(source_id)?;
+                }
+                Ok(())
+            });
+        if let Err(error) = result {
+            self.action_error = Some(format!(
+                "DAT sources were saved, but prior audit results could not be marked stale: {error}"
+            ));
         }
     }
 
@@ -8708,6 +8665,7 @@ impl DatSourcesPageState {
             coverage_sources,
             unresolved,
             pending_consequences,
+            removals_wait,
             policy,
             dirty,
         } = kept;
@@ -8769,6 +8727,8 @@ impl DatSourcesPageState {
             config_path: self.config_path.clone(),
             save_state: self.save_state.clone(),
             platform_assignment: self.platform_assignment.clone(),
+            suggested: self.suggested_view(),
+            removals_wait,
             recognition,
             last_import: self.last_import.clone(),
             put_back: self.put_back_lines(),
@@ -9766,6 +9726,7 @@ impl DatSourcesPageState {
             catalogue_use: CatalogueUse::default(),
             named_system: None,
             told_apart: None,
+            covers: None,
             use_unsaved: saved.is_none_or(|saved| {
                 (saved.enabled, &saved.path, &saved.platform)
                     != (entry.enabled, &entry.path, &entry.platform)
@@ -10562,6 +10523,8 @@ pub(crate) struct DatSourcesPageUi {
     pub(crate) needs_system: Option<BTreeMap<String, Vec<String>>>,
     /// The catalogue a system was last chosen for in that list.
     pub(crate) system_chosen_for: Option<String>,
+    /// What setting all the suggested systems would do is being shown.
+    pub(crate) suggested_shown: bool,
     /// Which source's detail disclosure is open.
     pub(crate) open_inspect: Option<String>,
     /// Which source's platform picker is open.
@@ -10649,6 +10612,7 @@ impl DatSourcesPageUi {
     pub(crate) fn show_needs_system(&mut self) {
         self.local_source_query.clear();
         self.local_source_status = LocalDatStatusFilter::NeedsSystem;
+        self.suggested_shown = false;
         self.show_unassigned_local_dat_sources = true;
         self.go_to_local_source = true;
     }
@@ -11060,6 +11024,9 @@ pub(crate) fn show_dat_sources_page(
     {
         action = Some(undo);
     }
+    if suggested::show_undo(ui, view) && action.is_none() {
+        action = Some(DatSourcesPageAction::UndoSuggestedSystems);
+    }
     ui.label(egui::RichText::new("User-added DAT files and folders. These stay local-only and are never updateable.").color(theme::muted(ui)).small());
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(format!("{} source(s)", view.rows.len())).strong());
@@ -11136,7 +11103,9 @@ pub(crate) fn show_dat_sources_page(
             let open = ui_state
                 .local_sources_expanded
                 .unwrap_or(view.rows.len() < 10 || row.current_file_missing_or_invalid);
-            let title = if shared_names.contains(row.display_name.as_str()) {
+            let title = if let Some(apart) = &row.told_apart {
+                format!("{} · {} · {apart}", row.display_name, row.kind_label)
+            } else if shared_names.contains(row.display_name.as_str()) {
                 format!("{} · {} · id {}", row.display_name, row.kind_label, row.id)
             } else {
                 format!("{} · {}", row.display_name, row.kind_label)
@@ -14238,6 +14207,9 @@ fn show_needs_system_line(
     let all = count(&|row| ui_state.needs_a_system(row));
     ui.horizontal_wrapped(|ui| {
         ui.strong(match all {
+            _ if view.load_error.is_some() => {
+                "Your catalogue list could not be read. Nothing was changed.".to_string()
+            }
             0 if ui_state.needs_system.is_none() => {
                 "EmuWiz is still counting which catalogues need a system.".to_string()
             }
@@ -14266,13 +14238,48 @@ fn show_needs_system_line(
         ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
     }
     if view.dirty {
+        let changed = view.rows.iter().filter(|row| row.changed).count() + view.removals_wait;
+        let mut waits = match changed {
+            0 | 1 => "Another change waits for Save".to_string(),
+            n => format!("{n} changes wait for Save"),
+        };
+        match view.removals_wait {
+            0 => {}
+            1 if changed == 1 => waits.push_str(", a removal"),
+            n => waits.push_str(&format!(", {n} of them a removal")),
+        }
         let save = ui.horizontal_wrapped(|ui| {
-            ui.label("Other changes wait for Save, so a system chosen here is saved with them.");
+            ui.label(format!(
+                "{waits}. A system chosen here is saved together with that."
+            ));
             ui.button("Save now").clicked()
         });
         if save.inner {
             return Some(DatSourcesPageAction::Save);
         }
+        if let DatSaveState::Failed(error) = &view.save_state {
+            ui.colored_label(
+                widgets::StatusTone::Warning.color(ui),
+                format!("Not saved: {error}."),
+            );
+            let again = ui.horizontal_wrapped(|ui| {
+                ui.label("Try Save again in a moment. If the list was changed elsewhere, read it again and make your changes once more.");
+                ui.button("Read the list again, without these changes")
+                    .clicked()
+            });
+            if again.inner {
+                return Some(DatSourcesPageAction::ReloadSetup);
+            }
+        }
+    }
+    // Taken back, or refused: there is nothing to undo any more.
+    if view.rows.iter().any(|row| {
+        row.platform_id.is_none() && ui_state.system_chosen_for.as_ref() == Some(&row.id)
+    }) {
+        ui_state.system_chosen_for = None;
+    }
+    if let Some(action) = suggested::show(ui, view, ui_state) {
+        return Some(action);
     }
     let chosen = view.rows.iter().find(|row| {
         row.platform_id.is_some() && ui_state.system_chosen_for.as_ref() == Some(&row.id)
@@ -14284,18 +14291,13 @@ fn show_needs_system_line(
         return None;
     };
     let undo = ui.horizontal_wrapped(|ui| {
-        let same_name = view
-            .rows
-            .iter()
-            .any(|other| other.id != row.id && other.display_name == row.display_name);
         ui.label(format!(
             "\u{201c}{}\u{201d}{} {} for {}.",
             row.display_name,
-            if same_name {
-                format!(" (id {})", row.id)
-            } else {
-                String::new()
-            },
+            row.told_apart
+                .as_ref()
+                .map(|apart| format!(" ({apart})"))
+                .unwrap_or_default(),
             if row.use_unsaved {
                 "is used after Save"
             } else {
@@ -14306,7 +14308,6 @@ fn show_needs_system_line(
         ui.button("Undo").clicked()
     });
     undo.inner.then(|| {
-        ui_state.system_chosen_for = None;
         // No system: only this choice is taken back, saved at once if it was
         // saved. Other changes stay as they are.
         DatSourcesPageAction::AssignPlatformNow {

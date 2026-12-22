@@ -87,6 +87,7 @@ pub(super) struct Kept {
     pub(super) coverage_sources: Vec<SourceCoverageEntry>,
     pub(super) unresolved: Vec<UnresolvedDatRowView>,
     pub(super) pending_consequences: Vec<String>,
+    pub(super) removals_wait: usize,
     pub(super) policy: DatPolicyView,
     pub(super) dirty: bool,
 }
@@ -97,6 +98,16 @@ pub(super) struct Keeper {
     kept: Option<Kept>,
     #[cfg(test)]
     pub(super) made: usize,
+}
+
+/// No-Intro numbers the version of a list with release numbers (`#010`), and
+/// dates the others.
+fn version_note(version: &str) -> Option<String> {
+    if version.starts_with('#') {
+        return Some("with release numbers".to_string());
+    }
+    archivefs_core::dat::catalogue_overview::catalogue_date(version)
+        .map(|date| format!("version of {date}"))
 }
 
 impl DatSourcesPageState {
@@ -194,9 +205,47 @@ impl DatSourcesPageState {
             coverage_sources: view.coverage_sources,
             unresolved: view.unresolved,
             pending_consequences: view.pending_consequences,
+            removals_wait: view.removals_wait,
             policy: view.policy,
             dirty: view.dirty,
         });
+    }
+
+    /// What to add to the name of each catalogue that shares it with another.
+    /// No-Intro publishes many lists twice, once with release numbers in front
+    /// of the games' names; only the version it wrote in them says which is
+    /// which.
+    fn told_apart(&self) -> std::collections::HashMap<&str, String> {
+        let mut names: BTreeMap<&str, Vec<&DatSourceEntry>> = BTreeMap::new();
+        for entry in self.draft.entries() {
+            names.entry(&entry.display_name).or_default().push(entry);
+        }
+        names.retain(|_, same| same.len() > 1);
+        let mut told = std::collections::HashMap::new();
+        if names.is_empty() {
+            return told;
+        }
+        let root = archivefs_core::app_dirs::data_path("no_intro_pack");
+        let versions = match (&self.no_intro_status, root) {
+            (Some(status), Ok(root)) => update_health::no_intro_versions(status, &root),
+            _ => Default::default(),
+        };
+        for same in names.into_values() {
+            let notes: Vec<Option<String>> = same
+                .iter()
+                .map(|entry| versions.get(&entry.path).and_then(|v| version_note(v)))
+                .collect();
+            for (entry, note) in same.iter().zip(&notes) {
+                let alone = notes.iter().filter(|other| *other == note).count() == 1;
+                let text = match note {
+                    Some(note) if alone => note.clone(),
+                    Some(note) => format!("{note} · id {}", entry.id),
+                    None => format!("id {}", entry.id),
+                };
+                told.insert(entry.id.as_str(), text);
+            }
+        }
+        told
     }
 
     fn make_kept(&self) -> Kept {
@@ -219,6 +268,17 @@ impl DatSourcesPageState {
                 _ => None,
             })
             .collect();
+        let mut covers: std::collections::HashMap<&str, suggested::Covers> = recognition
+            .rows
+            .iter()
+            .filter_map(|row| match &row.state {
+                RecognitionState::Recognised(header) => {
+                    Some((row.source_id.as_str(), suggested::covers(header)?))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut apart = self.told_apart();
         let saved = by_id(&self.saved);
         let rows: Vec<DatSourceRowView> = self
             .draft
@@ -227,9 +287,13 @@ impl DatSourcesPageState {
             .map(|entry| DatSourceRowView {
                 catalogue_use: uses.remove(entry.id.as_str()).unwrap_or_default(),
                 named_system: named.remove(entry.id.as_str()),
+                covers: covers.remove(entry.id.as_str()),
+                told_apart: apart.remove(entry.id.as_str()),
                 ..self.row_view(entry, saved.get(entry.id.as_str()).copied())
             })
             .collect();
+        let drafted = by_id(&self.draft);
+        let removals_wait = saved.keys().filter(|id| !drafted.contains_key(*id)).count();
         let managed_rows = self.managed_rows_view();
         let redump_bios_rows = self.redump_bios_rows_view();
         let redump_game_rows = self.redump_game_rows_view();
@@ -252,6 +316,7 @@ impl DatSourcesPageState {
                 })
                 .collect(),
             pending_consequences: self.pending_consequences(&rows),
+            removals_wait,
             policy: self.policy_view(),
             dirty: self.is_dirty(),
             rows,
@@ -288,3 +353,14 @@ impl DatSourcesPageState {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn a_version_tells_the_numbered_list_from_the_dated_one() {
+    let note = |version| version_note(version);
+    assert_eq!(note("#010 + z002").as_deref(), Some("with release numbers"));
+    assert_eq!(
+        note("20260613-202423").as_deref(),
+        Some("version of 2026-06-13")
+    );
+    assert_eq!(note("beta"), None);
+}

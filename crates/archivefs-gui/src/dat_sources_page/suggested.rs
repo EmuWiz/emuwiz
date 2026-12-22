@@ -1,0 +1,406 @@
+//! Catalogues whose header names one system, but which are not ordinary game
+//! lists: EmuWiz sets none of them by itself. The person can agree to all of
+//! them at once, after seeing what they are, and take all back at once.
+use super::*;
+use archivefs_core::dat::catalogue_recognition::CatalogueRecognition;
+use archivefs_core::dat::workflow_status::why_asked;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const FILE: &str = "suggested_systems.json";
+
+/// One catalogue as the button set it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SetOne {
+    id: String,
+    system: String,
+    /// Whether EmuWiz had been told not to set a system by itself.
+    declined_before: bool,
+}
+
+impl SetOne {
+    fn still_so(&self, list: &DatSourceRegistry) -> bool {
+        list.get(&self.id).is_some_and(|entry| {
+            entry.platform_chosen_by_person && entry.platform.as_ref() == Some(&self.system)
+        })
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Record {
+    catalogues: Vec<SetOne>,
+}
+
+/// What was last set for all at once. Kept beside the catalogue list, so that
+/// Undo is still there after a restart.
+#[derive(Debug, Default)]
+pub(super) struct Suggested {
+    record: Record,
+    said: Option<Result<String, String>>,
+}
+
+/// What the page shows of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SuggestedView {
+    /// How many can still be taken back.
+    pub(crate) undo: usize,
+    pub(crate) said: Option<Result<String, String>>,
+}
+
+impl Suggested {
+    pub(super) fn load(config_path: &Path) -> Self {
+        let record = std::fs::read(config_path.with_file_name(FILE))
+            .ok()
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .unwrap_or_default();
+        Self { record, said: None }
+    }
+
+    pub(super) fn forget_said(&mut self) {
+        self.said = None;
+    }
+}
+
+/// Whole or not at all: an interrupted save leaves the earlier record.
+fn write(config_path: &Path, record: &Record) -> Result<(), String> {
+    use std::io::Write;
+    let folder = config_path.parent().ok_or("no settings folder")?;
+    let text = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(folder).map_err(|error| error.to_string())?;
+    file.write_all(&text).map_err(|error| error.to_string())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|error| error.to_string())?;
+    file.persist(config_path.with_file_name(FILE))
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn catalogues(number: usize) -> String {
+    match number {
+        1 => "1 catalogue".into(),
+        n => format!("{n} catalogues"),
+    }
+}
+
+impl DatSourcesPageState {
+    pub(super) fn suggested_view(&self) -> SuggestedView {
+        let set = self.suggested.record.catalogues.iter();
+        SuggestedView {
+            undo: set.filter(|one| one.still_so(&self.saved)).count(),
+            said: self.suggested.said.clone(),
+        }
+    }
+
+    pub(super) fn use_suggested_systems(&mut self, choices: &[(String, String)]) {
+        self.suggested.said = Some(self.try_use_suggested(choices));
+    }
+
+    pub(super) fn undo_suggested_systems(&mut self) {
+        self.suggested.said = Some(self.try_undo_suggested());
+    }
+
+    /// Sets all of `choices` in one save, or none.
+    fn try_use_suggested(&mut self, choices: &[(String, String)]) -> Result<String, String> {
+        if self.load_error.is_some() {
+            return Err("Not saved: the existing catalogue list could not be read.".into());
+        }
+        if self.is_dirty() {
+            return Err("Not saved: save or discard the other changes first.".into());
+        }
+        let mut next = self.saved.clone();
+        let mut record = Record::default();
+        for (id, system) in choices {
+            // One that got a system meanwhile keeps it.
+            if archivefs_core::canonical_platform_for_alias(system) == Some(system.as_str())
+                && let Some(entry) = next.get_mut(id)
+                && entry.platform.is_none()
+            {
+                record.catalogues.push(SetOne {
+                    id: id.clone(),
+                    system: system.clone(),
+                    declined_before: entry.automatic_system_declined,
+                });
+                entry.set_platform_by_person(Some(system.clone()));
+            }
+        }
+        let set = record.catalogues.len();
+        if set == 0 {
+            return Err("Nothing was changed: these catalogues have a system by now.".into());
+        }
+        // The way back first. Alone it does nothing: it counts only for a
+        // catalogue that is set as it says.
+        write(&self.config_path, &record).map_err(|error| {
+            format!("Not saved, because Undo could not be prepared: {error}. Nothing was changed.")
+        })?;
+        if let Err(error) = self.save_checked(&next) {
+            let _ = write(&self.config_path, &self.suggested.record);
+            return Err(format!("Not saved: {error}. Nothing was changed."));
+        }
+        self.draft = next.clone();
+        self.take_saved(next);
+        self.suggested.record = record;
+        Ok(format!(
+            "Saved: {} now used for the system named in {}.",
+            match set {
+                1 => "1 catalogue is".into(),
+                n => format!("{n} catalogues are"),
+            },
+            if set == 1 { "it" } else { "them" },
+        ))
+    }
+
+    /// Takes back those that are still as [`Self::try_use_suggested`] left
+    /// them, and names the others.
+    fn try_undo_suggested(&mut self) -> Result<String, String> {
+        let (back, changed): (Vec<_>, Vec<_>) = self
+            .suggested
+            .record
+            .catalogues
+            .iter()
+            .cloned()
+            .partition(|one| one.still_so(&self.saved));
+        if back.is_empty() {
+            return Err("There is nothing to undo.".into());
+        }
+        let restore = |list: &mut DatSourceRegistry| {
+            for one in back
+                .iter()
+                .filter(|one| one.still_so(list))
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                if let Some(entry) = list.get_mut(&one.id) {
+                    entry.set_platform_by_person(None);
+                    // Undo is no "no" to a system that proves itself later.
+                    entry.automatic_system_declined = one.declined_before;
+                }
+            }
+        };
+        let mut next = self.saved.clone();
+        restore(&mut next);
+        self.save_checked(&next)
+            .map_err(|error| format!("Not saved: {error}. Nothing was changed."))?;
+        self.take_saved(next);
+        // Other changes that wait for Save stay.
+        restore(&mut self.draft);
+        self.suggested.record = Record::default();
+        // Left behind it would do nothing: none of them is set as it says.
+        let _ = write(&self.config_path, &self.suggested.record);
+        let ids: Vec<String> = back.iter().map(|one| one.id.clone()).collect();
+        self.mark_results_stale(&ids);
+        let mut said = format!(
+            "Saved: {} without a system again. Games that were checked with {} are checked again.",
+            match back.len() {
+                1 => "1 catalogue is".into(),
+                n => format!("{n} catalogues are"),
+            },
+            if back.len() == 1 { "it" } else { "them" },
+        );
+        let left: Vec<&str> = changed
+            .iter()
+            .filter_map(|one| self.saved.get(&one.id))
+            .map(|entry| entry.display_name.as_str())
+            .collect();
+        if !left.is_empty() {
+            said.push_str(&format!(
+                " Changed since and left as they are: {}.",
+                left.join(", ")
+            ));
+        }
+        Ok(said)
+    }
+}
+
+/// What a list is, in a person's words, and what using it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    AddOns,
+    Development,
+    MemoryCards,
+    OlderDumps,
+    Downloads,
+    Encryption,
+    OutsideRedump,
+    Other,
+}
+
+impl Kind {
+    fn of(header: &CatalogueRecognition) -> Self {
+        let CatalogueRecognition::Extras { what, .. } = header else {
+            return Self::OutsideRedump;
+        };
+        let says = |words: &[&str]| words.iter().any(|word| what.contains(word));
+        if says(&["Update", "DLC", "Content", "Avatars", "Themes"]) {
+            Self::AddOns
+        } else if says(&["Development", "Dev ROMs", "Lotcheck", "NPDP"]) {
+            Self::Development
+        } else if says(&["Memory Card", "Visual Memory"]) {
+            Self::MemoryCards
+        } else if says(&["Deprecated"]) {
+            Self::OlderDumps
+        } else if says(&["Digital", "CDN", "PSN"]) {
+            Self::Downloads
+        } else if says(&["crypted"]) {
+            Self::Encryption
+        } else {
+            Self::Other
+        }
+    }
+
+    fn says(self) -> &'static str {
+        match self {
+            Self::AddOns => {
+                "Updates, DLC and other add-ons. They can verify such files, not the games themselves."
+            }
+            Self::Development => {
+                "Development material. They can verify files from development kits and test copies."
+            }
+            Self::MemoryCards => "Memory card contents. They can verify such files.",
+            Self::OlderDumps => {
+                "Older dumps. They can verify copies that the newer lists no longer name."
+            }
+            Self::Downloads => "Games sold as downloads. They can verify such copies.",
+            Self::Encryption => {
+                "Games as encrypted or decrypted copies. A file is only ever one of the two, so these lists do not get in each other's way."
+            }
+            Self::OutsideRedump => {
+                "Discs collected outside Redump, whose list vouches for its discs. They can verify discs that Redump does not know."
+            }
+            Self::Other => "Other special lists. They can verify exactly the files that they name.",
+        }
+    }
+}
+
+pub(super) fn covers(header: &CatalogueRecognition) -> Option<Covers> {
+    matches!(
+        header,
+        CatalogueRecognition::Extras { .. } | CatalogueRecognition::NeedsReview { .. }
+    )
+    .then(|| Covers(Kind::of(header)))
+}
+
+/// What part of a system's games a list covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Covers(Kind);
+
+/// The way back for all that were set at once. Always there while it does
+/// something, not only while catalogues without a system are shown.
+pub(super) fn show_undo(ui: &mut egui::Ui, view: &DatSourcesPageView) -> bool {
+    match &view.suggested.said {
+        Some(Ok(said)) => {
+            ui.label(said);
+        }
+        Some(Err(error)) => {
+            ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
+        }
+        None => {}
+    }
+    if view.suggested.undo == 0 {
+        return false;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!(
+            "The system of {} was set in one step.",
+            catalogues(view.suggested.undo)
+        ));
+        ui.button(format!("Undo for all {}", view.suggested.undo))
+            .clicked()
+    })
+    .inner
+}
+
+/// The button for all that have exactly one suggestion: first what it does,
+/// then the choice.
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let asked = ui_state.needs_system.as_ref()?;
+    let open: Vec<&DatSourceRowView> = view
+        .rows
+        .iter()
+        .filter(|row| ui_state.needs_a_system(row))
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let several = open
+        .iter()
+        .any(|row| asked.get(&row.id).is_some_and(|systems| systems.len() > 1));
+    ui.label(why_asked(open.len(), several));
+    let mut systems: BTreeMap<&str, Vec<&DatSourceRowView>> = BTreeMap::new();
+    for row in open {
+        if let Some([one]) = asked.get(&row.id).map(Vec::as_slice) {
+            systems.entry(one).or_default().push(row);
+        }
+    }
+    let number: usize = systems.values().map(Vec::len).sum();
+    // One alone has its own button in its row.
+    if number < 2 {
+        return None;
+    }
+    if !ui_state.suggested_shown {
+        ui_state.suggested_shown = ui
+            .add_enabled(
+                !view.dirty,
+                egui::Button::new(format!(
+                    "Use the suggested system for {}\u{2026}",
+                    catalogues(number)
+                )),
+            )
+            .on_disabled_hover_text("Save or discard the other changes first.")
+            .clicked();
+        return None;
+    }
+    let (mut set, mut close) = (false, false);
+    ui.group(|ui| {
+        ui.strong(format!("What this does for {}:", catalogues(number)));
+        for (system, rows) in &systems {
+            let name = archivefs_core::platform::display_name_for(system);
+            egui::CollapsingHeader::new(format!("{name}: {}", rows.len()))
+                .id_salt(("suggested-systems", *system))
+                .default_open(systems.len() < 4)
+                .show(ui, |ui| {
+                    let mut kinds: BTreeMap<Kind, Vec<&&DatSourceRowView>> = BTreeMap::new();
+                    for row in rows {
+                        let kind = row.covers.map_or(Kind::Other, |covers| covers.0);
+                        kinds.entry(kind).or_default().push(row);
+                    }
+                    for (kind, rows) in kinds {
+                        ui.label(kind.says());
+                        for row in rows {
+                            ui.weak(format!("  \u{2022} {}", row.name_told_apart()));
+                        }
+                    }
+                });
+        }
+        ui.label(
+            "A game that is missing from one of these lists is not marked as wrong. No game is moved, renamed or changed. You can undo it for all of them, also after a restart.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            set = ui
+                .add_enabled(
+                    !view.dirty,
+                    egui::Button::new(format!("Set the system for all {number}")),
+                )
+                .clicked();
+            close = ui.button("Not now").clicked();
+        });
+    });
+    let action = set.then(|| {
+        let all = systems.iter().flat_map(|(system, rows)| {
+            rows.iter()
+                .map(|row| (row.id.clone(), (*system).to_string()))
+        });
+        DatSourcesPageAction::UseSuggestedSystems(all.collect())
+    });
+    if set || close {
+        ui_state.suggested_shown = false;
+    }
+    if set {
+        ui_state.system_chosen_for = None;
+    }
+    action
+}

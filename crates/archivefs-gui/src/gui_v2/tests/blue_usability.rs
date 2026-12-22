@@ -432,7 +432,7 @@ fn a_catalogue_opened_from_the_status_is_in_view_when_details_was_closed() {
 fn choose_the_system_goes_to_the_list_when_details_was_closed() {
     let context = egui::Context::default();
     let (_folder, mut app) = long_dat_page(&context);
-    press(&context, &mut app, "Choose the system");
+    press(&context, &mut app, "Review these lists");
     let output = settled(&context, &mut app);
     assert!(
         seen(&output, "Catalogue 50 · DAT file · no system set yet").is_some(),
@@ -476,7 +476,7 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         let top = text(&frame(&context, &mut app, DAT_WINDOW));
         if top
             .iter()
-            .any(|one| one.starts_with("3 catalogues may be for games you have"))
+            .any(|one| one.starts_with("3 catalogues for games you have are not in use yet"))
         {
             break;
         }
@@ -484,7 +484,7 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
-    press(&context, &mut app, "Choose the system");
+    press(&context, &mut app, "Review these lists");
     let output = settled(&context, &mut app);
     let line = "Showing the 3 catalogues that need a system.";
     assert!(seen(&output, line).is_some(), "{:#?}", text(&output));
@@ -560,6 +560,49 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
     assert!(texts.iter().any(|one| one == line), "{texts:#?}");
     list(&mut app).local_source_query.clear();
 
+    // Those that name one system can be set at once, after a look at what that
+    // does; the one that names two stays. One Undo takes all back, also after
+    // a restart.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let from_top = |app: &mut App, label: &str| {
+        for _ in 0..30 {
+            input(&context, app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
+        }
+        press(&context, app, label);
+    };
+    from_top(
+        &mut app,
+        "Use the suggested system for 2 catalogues\u{2026}",
+    );
+    let texts = text(&settled(&context, &mut app));
+    for line in ["Nintendo Game Boy: 1", "Sega Dreamcast: 1"] {
+        assert!(texts.iter().any(|one| one == line), "{line}: {texts:#?}");
+    }
+    assert!(!saved().contains("platform = \"Dreamcast\""), "only shown");
+    press(&context, &mut app, "Set the system for all 2");
+    while asked(&app) != ["2"] {
+        assert!(std::time::Instant::now() < deadline, "{:?}", asked(&app));
+        frame(&context, &mut app, DAT_WINDOW);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(saved().contains("platform = \"Dreamcast\""));
+    app.native_workflows
+        .as_mut()
+        .unwrap()
+        .app
+        .load_dat_sources_page(folder.path().join("dat_sources.toml"));
+    settled(&context, &mut app);
+    from_top(&mut app, "Undo for all 2");
+    while asked(&app).len() != 3 {
+        assert!(std::time::Instant::now() < deadline, "{:?}", asked(&app));
+        frame(&context, &mut app, DAT_WINDOW);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!saved().contains("platform = \"Dreamcast\""));
+    assert!(!saved().contains("platform_automatic_declined"));
+    assert_eq!(listed(&settled(&context, &mut app)), three);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     // Saved before another edit: only the choice is taken back, at once.
     press(&context, &mut app, "Use it for Sega Dreamcast");
     settled(&context, &mut app);
