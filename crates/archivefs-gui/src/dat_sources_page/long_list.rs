@@ -22,7 +22,7 @@ struct List {
     previous: Option<egui::Id>,
     /// Of the row drawn last.
     height: Option<Height>,
-    /// The row with the keyboard's focus and the one before it.
+    /// The row that last had the keyboard's focus and the one before it.
     focus: Option<egui::Id>,
     before_focus: Option<egui::Id>,
 }
@@ -72,10 +72,11 @@ pub(crate) fn row(
         let seen =
             egui::Rect::from_min_size(ui.cursor().min, room).expand2(egui::vec2(0.0, beside));
         let at_an_end = list.before == 0 || list.before + 1 == rows;
-        let by_focus = ui.memory(|memory| memory.focused()).is_some()
-            && (list.focus == Some(of_row)
-                || list.before_focus == Some(of_row)
-                || list.previous.is_some() && list.previous == list.focus);
+        // Also when nothing has the focus: on its way from one row to the
+        // next it is nowhere, and the next one must be there to take it.
+        let by_focus = list.focus == Some(of_row)
+            || list.before_focus == Some(of_row)
+            || list.previous.is_some() && list.previous == list.focus;
         if !at_an_end && !by_focus && !ui.is_rect_visible(seen) {
             ui.allocate_space(room);
             list.before += 1;
