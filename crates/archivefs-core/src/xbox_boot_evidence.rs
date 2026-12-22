@@ -129,6 +129,30 @@ pub fn observe_xbox_disc(bytes: &[u8]) -> XboxBootObservation {
     observation
 }
 
+/// The title ID of an Original Xbox disc image, read from its own
+/// `default.xbe`: an XDVDFS volume whose root holds a `default.xbe` with the
+/// XBEH magic and a certificate naming a non-zero title ID, and no
+/// `default.xex` (an Xbox 360 disc). Anything else, unreadable included, is
+/// `None`. Bounded: the volume descriptor, the root directory and one
+/// [`XBE_PREFIX_READ_BYTES`] read; never the whole image.
+pub fn xbox_title_id_in_disc_image(file: &mut std::fs::File) -> Option<String> {
+    use crate::xdvdfs_traversal::{find_path_in_disc_image, read_file_prefix_in_disc_image};
+    let entry = find_path_in_disc_image(file, "default.xbe").ok()??;
+    if entry.is_directory || find_path_in_disc_image(file, "default.xex").ok()?.is_some() {
+        return None;
+    }
+    let prefix =
+        read_file_prefix_in_disc_image(file, "default.xbe", XBE_PREFIX_READ_BYTES).ok()??;
+    let start = usize::try_from(xbe_certificate_file_offset(&prefix)?).ok()?;
+    let end = start
+        .checked_add(XBE_CERTIFICATE_READ_BYTES)?
+        .min(prefix.len());
+    let certificate = prefix.get(start..end)?;
+    parse_xbe_header(&prefix, Some(certificate))?
+        .title_id
+        .filter(|id| id != "00000000")
+}
+
 /// Whether `sector` (bytes read at [`crate::xdvdfs_signature::XDVDFS_VOLUME_DESCRIPTOR_OFFSET`])
 /// begins with the XDVDFS magic - re-exported here under the Xbox-specific
 /// name for callers that only care about this one platform's evidence.
