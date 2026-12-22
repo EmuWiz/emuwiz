@@ -106,6 +106,23 @@ pub fn title_id_of(content: &Path) -> Option<String> {
     param_sfo_of(content).and_then(|bytes| title_id_from_sfo(&bytes))
 }
 
+/// The game's program file: `content` itself, or the `EBOOT.BIN` a game
+/// folder holds. Saved cheats are kept under this file's own checksum, so
+/// they belong to this version of the game.
+pub fn program_of(content: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(content).ok()?;
+    if meta.is_file() {
+        return Some(content.to_path_buf());
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+    ["PS3_GAME/USRDIR/EBOOT.BIN", "USRDIR/EBOOT.BIN"]
+        .iter()
+        .map(|leaf| content.join(leaf))
+        .find(|file| std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()))
+}
+
 /// What a look at the player's RPCS3 found for one game (read only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
