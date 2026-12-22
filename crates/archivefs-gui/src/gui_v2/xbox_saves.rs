@@ -625,10 +625,12 @@ fn play_profile(
     }
 }
 
-/// Said instead of backup and restore while Play's xemu is undecided.
+/// Said instead of restore while Play's xemu is undecided. Backing up only
+/// reads a drive, so it stays offered (owner 2026-12-22: never disable a
+/// backup merely because a restore would be unsafe).
 fn play_undecided_text(why: &str) -> String {
     format!(
-        "EmuWiz cannot tell which xemu Play starts ({why}), so it backs up and restores no drive here until that is settled in Emulator Setup. Saves are still shown, and Undo still works."
+        "EmuWiz cannot tell which xemu Play starts ({why}), so it restores no drive here until that is settled in Emulator Setup. Saves are still shown, drives can still be backed up, and Undo still works."
     )
 }
 
@@ -1182,8 +1184,7 @@ fn show_drives(ui: &mut egui::Ui, app: &mut super::App, drives: &[DriveSaves], b
                 // an Xbox drive at all, with the reason).
                 if let Some(why) = &history.backup_limit {
                     ui.weak(why);
-                } else if undecided.is_none()
-                    && ui
+                } else if ui
                     .add_enabled(!busy, egui::Button::new("Back up whole drive"))
                     .on_hover_text("Keeps a full copy of this drive: every game's saves on it. The drive is only read.")
                     .clicked()
@@ -1599,7 +1600,7 @@ mod tests {
                 None,
                 Some("the xemu you chose to use cannot be started".into())
             ),
-            "the reason is what turns backup and restore off"
+            "the reason is what turns restore off"
         );
         assert_eq!(
             play_profile(PlayInstallation::NotYetShared {
@@ -1609,7 +1610,8 @@ mod tests {
         );
         let text = play_undecided_text("there is more than one xemu here");
         assert!(text.contains("there is more than one xemu here"));
-        assert!(text.contains("backs up and restores no drive"));
+        assert!(text.contains("restores no drive"));
+        assert!(text.contains("can still be backed up"));
         assert!(text.contains("Undo still works"));
     }
 
