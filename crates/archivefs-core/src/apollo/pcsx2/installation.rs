@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use crate::emulator_install_choice::Choice;
 use crate::launch::installation::LaunchInstallation;
+use crate::launch::play_installation::{self as shared_answer, installation_by_profile};
 use crate::patch_manager::{
     Pcsx2InstallationType, Pcsx2ProfileDiscoveryRoots, discover_pcsx2_profiles,
     resolve_pcsx2_native_launch_binding,
@@ -104,13 +105,41 @@ pub fn launchable(roots: &Pcsx2ProfileDiscoveryRoots) -> Result<Vec<PlayInstalla
         .collect())
 }
 
-/// The PCSX2 Play starts, from the environment and the saved choice.
+/// The PCSX2 Play starts, from the environment and the saved choice, then
+/// read through the shared answer (`play_installation`) so the settings
+/// folder and program are exactly the ones every other page uses.
 pub fn play_installation() -> Result<PlayInstallation, String> {
     let roots = Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|e| e.to_string())?;
-    select(
+    let mine = select(
         launchable(&roots)?,
         crate::emulator_install_choice::get("pcsx2").as_ref(),
-    )
+    )?;
+    shared(mine, installation_by_profile("pcsx2", &mine.profile_id))
+}
+
+/// Combine the copy chosen above with the shared answer about it. `Exact`
+/// supplies the settings folder and program; `Ambiguous` and `Gone` offer no
+/// changes; `NotYetShared` keeps what was found here.
+fn shared(
+    mine: PlayInstallation,
+    answer: shared_answer::PlayInstallation,
+) -> Result<PlayInstallation, String> {
+    use shared_answer::PlayInstallation as Answer;
+    match answer {
+        Answer::Exact(facts) => Ok(PlayInstallation {
+            config_dir: facts.settings_folder,
+            executable: facts.program,
+            installation: facts.launch,
+            ..mine
+        }),
+        Answer::Ambiguous { reason, .. } => Err(format!(
+            "{reason} Choose which PCSX2 to use in Emulator Setup."
+        )),
+        Answer::Gone { what, .. } => Err(format!(
+            "{what} Choose which PCSX2 to use in Emulator Setup."
+        )),
+        Answer::NotYetShared { .. } => Ok(mine),
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +224,41 @@ mod tests {
         let e = select(vec![flatpak(), portable()], None).unwrap_err();
         assert!(e.contains("more than one PCSX2"), "{e}");
         assert!(e.contains("Flatpak") && e.contains("portable"), "{e}");
+    }
+
+    #[test]
+    fn the_shared_answer_decides_ambiguous_and_gone_offer_no_changes_and_not_yet_shared_keeps_ours()
+    {
+        use shared_answer::PlayInstallation as Answer;
+        let e = shared(
+            flatpak(),
+            Answer::Ambiguous {
+                emulator: "pcsx2".into(),
+                reason: "Two copies.".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("Two copies.") && e.contains("Emulator Setup"),
+            "{e}"
+        );
+        let e = shared(
+            flatpak(),
+            Answer::Gone {
+                emulator: "pcsx2".into(),
+                what: "Nothing starts.".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("Nothing starts."), "{e}");
+        let kept = shared(
+            flatpak(),
+            Answer::NotYetShared {
+                emulator: "pcsx2".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.profile_id, "flatpak");
     }
 
     #[test]

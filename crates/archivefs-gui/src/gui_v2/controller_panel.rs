@@ -55,6 +55,8 @@ pub(super) struct ControllerState {
     message: Option<(bool, String)>,
     working: bool,
     rx: Option<Receiver<Message>>,
+    /// Set by the "Open Emulator Setup" button; the page drains it next frame.
+    pub(super) open_setup: bool,
 }
 
 pub(super) fn applies_to_platform(platform: &str) -> bool {
@@ -213,6 +215,9 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64)
             }
             Some(Err(reason)) => {
                 ui.add(egui::Label::new(egui::RichText::new(reason).weak()).wrap());
+                if ui.button("Open Emulator Setup").clicked() {
+                    state.open_setup = true;
+                }
             }
             Some(Ok(view)) => body(ui, state, &view),
         });
