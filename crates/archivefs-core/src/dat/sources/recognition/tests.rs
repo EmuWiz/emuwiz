@@ -711,7 +711,7 @@ fn an_applied_system_still_backed_by_an_ordinary_list_stays_set() {
 }
 
 #[test]
-fn a_manual_choice_is_backed_only_by_a_header_that_names_it() {
+fn a_manual_choice_stands_unless_the_header_names_something_else() {
     let setup = Setup::new(&[
         (
             "extras",
@@ -754,7 +754,7 @@ fn a_manual_choice_is_backed_only_by_a_header_that_names_it() {
         ("ordinary", RecognitionGroup::AlreadySet),
         ("other", RecognitionGroup::Conflict),
         ("source", RecognitionGroup::Conflict),
-        ("unknown", RecognitionGroup::Conflict),
+        ("unknown", RecognitionGroup::AlreadySet),
     ] {
         assert_eq!(group_of(&registry, id), expected, "{id}");
     }
@@ -1486,5 +1486,157 @@ mod tosec_release_pack_bulk {
         assert_eq!(pack.platform(SHOOT), None);
         assert_eq!(pack.platform(SPORTS).as_deref(), Some("Commodore 64"));
         assert_eq!(pack.platform(RACING).as_deref(), Some("Commodore 128"));
+    }
+}
+
+#[test]
+fn automatic_matches_set_the_certain_systems_only_and_settle() {
+    let setup = Setup::new(&[
+        ("gbc", "gbc.dat", "Nintendo - Game Boy Color"),
+        ("extra", "e.dat", "Nintendo - Game Boy Advance (e-Reader)"),
+        ("off", "off.dat", "Nintendo - Game Boy"),
+        ("mine", "mine.dat", "Sega - Game Gear"),
+    ]);
+    setup.edit(|registry| {
+        registry.get_mut("off").unwrap().enabled = false;
+        registry
+            .get_mut("mine")
+            .unwrap()
+            .set_platform_by_person(Some("MasterSystem".into()));
+    });
+    let applied = apply_automatic_matches(&setup.config).unwrap().unwrap();
+    assert_eq!(applied.applied.len(), 1);
+    let after = setup.registry();
+    assert_eq!(
+        platforms(&after),
+        vec![
+            ("extra".into(), None),
+            ("gbc".into(), Some("Game Boy Color".into())),
+            ("mine".into(), Some("MasterSystem".into())),
+            ("off".into(), None),
+        ]
+    );
+    assert_eq!(
+        after.get("gbc").unwrap().platform_provenance(),
+        PlatformProvenance::AppliedFromRecognition
+    );
+    // Nothing left to set: a second run writes nothing.
+    let saved = std::fs::read(&setup.config).unwrap();
+    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
+}
+
+#[test]
+fn an_undone_automatic_system_is_never_set_by_itself_again() {
+    let setup = Setup::new(&[("gbc", "gbc.dat", "Nintendo - Game Boy Color")]);
+    apply_automatic_matches(&setup.config).unwrap().unwrap();
+    // As after a restart: everything is read back from the settings.
+    let last = last_undoable_apply(&setup.registry()).unwrap();
+    undo_apply(&setup.config, &setup.revision(), &last.batch).unwrap();
+    assert_eq!(platforms(&setup.registry())[0].1, None);
+    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert_eq!(platforms(&setup.registry())[0].1, None);
+    // The person can still apply it themselves, which takes the "no" back.
+    let preview = safe_matches(&setup.registry());
+    assert_eq!(preview.len(), 1);
+    apply_safe_matches(
+        &setup.config,
+        &setup.revision(),
+        &setup.registry(),
+        &preview,
+    )
+    .unwrap();
+    assert!(
+        !setup
+            .registry()
+            .get("gbc")
+            .unwrap()
+            .automatic_system_declined
+    );
+}
+
+#[test]
+fn a_system_the_person_cleared_is_not_set_by_itself() {
+    let setup = Setup::new(&[
+        ("cleared", "c.dat", "Nintendo - Game Boy Color"),
+        ("never", "n.dat", "Nintendo - Game Boy Advance"),
+    ]);
+    setup.edit(|registry| {
+        let cleared = registry.get_mut("cleared").unwrap();
+        cleared.set_platform_by_person(Some("Game Boy Color".into()));
+        cleared.set_platform_by_person(None);
+        // Clearing what was never set is no decision.
+        registry
+            .get_mut("never")
+            .unwrap()
+            .set_platform_by_person(None);
+    });
+    apply_automatic_matches(&setup.config).unwrap().unwrap();
+    assert_eq!(
+        platforms(&setup.registry()),
+        vec![
+            ("cleared".into(), None),
+            ("never".into(), Some("Game Boy Advance".into())),
+        ]
+    );
+}
+
+#[test]
+fn a_catalogue_changed_since_its_check_is_not_set_by_itself() {
+    let setup = Setup::new(&[("gbc", "gbc.dat", "Nintendo - Game Boy Color")]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    touch(&setup.path("gbc.dat"));
+    let saved = std::fs::read(&setup.config).unwrap();
+    assert!(apply_automatic_matches(&setup.config).unwrap().is_none());
+    assert_eq!(std::fs::read(&setup.config).unwrap(), saved);
+}
+
+/// The game check refuses a list with no MD5 or SHA-1 for a game file, so the
+/// page must not call it in use.
+#[test]
+fn a_list_without_comparable_checksums_is_not_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    for (rom, in_use) in [
+        (
+            r#"name="g.gb" sha1="a94a8fe5ccb19ba61c4c0873d391e987982fbbd3""#,
+            true,
+        ),
+        (r#"name="g.gb" crc="0c7e7fd8""#, false),
+        (
+            r#"name="g" sha1="a94a8fe5ccb19ba61c4c0873d391e987982fbbd3""#,
+            false,
+        ),
+    ] {
+        let path = dir.path().join("gb.dat");
+        std::fs::write(
+            &path,
+            format!(
+                "<datafile><header><name>Nintendo - Game Boy</name><version>1</version></header>\
+                 <game name=\"G\"><rom size=\"4\" {rom}/></game></datafile>"
+            ),
+        )
+        .unwrap();
+        let mut entry =
+            DatSourceEntry::new("gb".into(), "gb".into(), path.clone(), DatSourceKind::File);
+        entry.set_platform_by_person(Some("Game Boy".into()));
+        let (report, _) = crate::dat::sources::validate_dat_source(
+            &entry,
+            crate::dat::limits::DatLimits::default(),
+        );
+        entry.health = report.to_health(&path, DatSourceKind::File);
+        let mut registry = DatSourceRegistry::new();
+        registry.add(entry).unwrap();
+        // The answer is kept with the settings.
+        let (registry, _) = DatSourceRegistry::from_config(&registry.to_config());
+        let expected = if in_use {
+            CatalogueUse::InUse
+        } else {
+            CatalogueUse::NoChecksums
+        };
+        assert_eq!(
+            recognition_rows(&registry)[0].catalogue_use(),
+            expected,
+            "{rom}"
+        );
     }
 }

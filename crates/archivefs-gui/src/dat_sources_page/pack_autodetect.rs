@@ -38,11 +38,9 @@ impl DatSourcesPageState {
             .name("catalogue-pack-detect".to_string())
             .spawn(move || {
                 let packs = detect_packs(&folder);
-                // Catalogues left off for want of a system switch on now that
-                // the library holds it.
-                let switched_on =
-                    reactivate_for_library(&state_path, &registry_path, database_path.as_deref());
-                let _ = sender.send((packs, switched_on));
+                let reconciled =
+                    reconcile_catalogues(&state_path, &registry_path, database_path.as_deref());
+                let _ = sender.send((packs, reconciled));
             });
         if spawned.is_ok() {
             self.pack_detect = Some(receiver);
@@ -51,7 +49,8 @@ impl DatSourcesPageState {
 
     /// Whenever the library changes (a scan finished, a system was assigned),
     /// switches on the catalogues that were left off for a system the library
-    /// now holds. The work runs on its own thread; only the result is applied.
+    /// now holds, and sets the systems that are certain. The work runs on its
+    /// own thread; only the result is applied.
     pub(super) fn poll_pack_reconcile(&mut self) -> bool {
         if let Some(receiver) = self.pack_reconcile.as_ref() {
             return match receiver.try_recv() {
@@ -60,19 +59,13 @@ impl DatSourcesPageState {
                     self.pack_reconcile = None;
                     false
                 }
-                Ok(switched_on) => {
+                Ok(reconciled) => {
                     self.pack_reconcile = None;
-                    if switched_on > 0 && !self.is_dirty() && !self.is_busy() {
-                        self.reload_setup();
-                        self.identity_enrichment_generation += 1;
+                    let took = self.take_reconciled(&reconciled);
+                    if took {
                         self.pack_reconcile_seen = self.identity_enrichment_generation;
-                        self.update_all.pack_notice = Some(format!(
-                            "{switched_on} catalogue(s) were switched on because your library now holds their system."
-                        ));
-                        true
-                    } else {
-                        false
                     }
+                    took
                 }
             };
         }
@@ -93,7 +86,7 @@ impl DatSourcesPageState {
         let spawned = std::thread::Builder::new()
             .name("catalogue-pack-reconcile".to_string())
             .spawn(move || {
-                let _ = sender.send(reactivate_for_library(
+                let _ = sender.send(reconcile_catalogues(
                     &state_path,
                     &registry_path,
                     database_path.as_deref(),
@@ -103,6 +96,43 @@ impl DatSourcesPageState {
             self.pack_reconcile = Some(receiver);
         }
         false
+    }
+
+    /// Shows what a reconcile changed in the saved list, and lets
+    /// identification look at the games again. Unsaved edits are never
+    /// dropped for it: they keep the page as it is.
+    pub(super) fn take_reconciled(&mut self, reconciled: &Reconciled) -> bool {
+        let Some(notice) = reconciled.notice() else {
+            return false;
+        };
+        if self.is_dirty() || self.is_busy() {
+            return false;
+        }
+        let signalled = self.identity_enrichment_generation;
+        self.reload_setup();
+        self.signal_identification_since(signalled);
+        self.update_all.pack_notice = Some(notice);
+        true
+    }
+
+    /// After the check of a pack just imported: saves what it recorded, so
+    /// the reconcile can set the systems that are certain. Anything the person
+    /// changed meanwhile is theirs to save; then nothing is saved here.
+    pub(super) fn finish_pack_checks(&mut self) {
+        if !std::mem::take(&mut self.pack_checks_autosave) {
+            return;
+        }
+        let mut checked = self.saved.clone();
+        for entry in self.draft.entries() {
+            if let Some(saved) = checked.get_mut(&entry.id) {
+                saved.health = entry.health.clone();
+            }
+        }
+        if checked.to_config() == self.draft.to_config() {
+            let signalled = self.identity_enrichment_generation;
+            self.save();
+            self.signal_identification_since(signalled);
+        }
     }
 
     /// Records catalogues left off for a system the library lacks, and says so.
@@ -127,7 +157,7 @@ impl DatSourcesPageState {
         let Some(receiver) = self.pack_detect.as_ref() else {
             return false;
         };
-        let (found, switched_on) = match receiver.try_recv() {
+        let (found, reconciled) = match receiver.try_recv() {
             Ok(found) => found,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -136,19 +166,13 @@ impl DatSourcesPageState {
             }
         };
         self.pack_detect = None;
-        if switched_on > 0 && !self.is_dirty() && !self.is_busy() {
-            self.reload_setup();
-            self.identity_enrichment_generation += 1;
-            self.update_all.pack_notice = Some(format!(
-                "{switched_on} catalogue(s) were switched on because your library now holds their system."
-            ));
-        }
+        let took = self.take_reconciled(&reconciled);
         if self.is_busy() {
             // Try again on the next poll with the same answer.
             self.pack_detect_pending = found;
-            return switched_on > 0;
+            return took;
         }
-        self.act_on_detected_packs(found) || switched_on > 0
+        self.act_on_detected_packs(found) || took
     }
 
     /// Acts on one TOSEC and one No-Intro pack at most, newest first, and
@@ -206,7 +230,73 @@ impl DatSourcesPageState {
     }
 }
 
-/// Runs the reconcile for the saved state; returns how many were switched on.
+/// What one reconcile changed in the saved catalogue list.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Reconciled {
+    pub(super) switched_on: usize,
+    pub(super) systems_set: usize,
+}
+
+impl Reconciled {
+    fn notice(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.switched_on > 0 {
+            parts.push(format!(
+                "{} catalogue(s) were switched on because your library now holds their system.",
+                self.switched_on
+            ));
+        }
+        if self.systems_set > 0 {
+            parts.push(format!(
+                "EmuWiz set the system for {} catalogue(s) that name it clearly. You can undo this in the catalogue list.",
+                self.systems_set
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+/// The ids of the pack catalogues EmuWiz left off by itself.
+pub(super) fn left_off_pack_ids() -> std::collections::BTreeSet<String> {
+    // Page tests must never read the real settings.
+    if cfg!(test) {
+        return Default::default();
+    }
+    auto_catalogues::default_state_path()
+        .ok()
+        .and_then(|path| AutoState::load(&path).ok())
+        .map(|state| state.inactive_pack_ids.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Brings the saved catalogue list up to date without anybody asking:
+/// catalogues left off for want of a system switch on once the library holds
+/// it, then the systems that are certain are set (undoable, and only while
+/// "Add compatible catalogues automatically" is on).
+pub(super) fn reconcile_catalogues(
+    state_path: &Path,
+    registry_path: &Path,
+    database_path: Option<&Path>,
+) -> Reconciled {
+    let switched_on = reactivate_for_library(state_path, registry_path, database_path);
+    let automatic = AutoState::load(state_path).is_ok_and(|state| state.enabled);
+    let systems_set = if automatic && registry_path.exists() {
+        // A refusal (the list changed meanwhile) changes nothing; the next
+        // reconcile looks again.
+        archivefs_core::dat::sources::recognition::apply_automatic_matches(registry_path)
+            .ok()
+            .flatten()
+            .map_or(0, |applied| applied.applied.len())
+    } else {
+        0
+    };
+    Reconciled {
+        switched_on,
+        systems_set,
+    }
+}
+
+/// Switches left-off catalogues on; returns how many.
 fn reactivate_for_library(
     state_path: &Path,
     registry_path: &Path,

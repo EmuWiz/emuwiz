@@ -212,6 +212,7 @@ mod emulator_setup;
 use emulator_setup::*;
 mod emulator_install_choice;
 mod emulator_inventory_page;
+mod emulator_scheduler;
 mod emulator_setup_overrides;
 mod emulator_setup_page;
 mod gamer_platform_shelf;
@@ -555,6 +556,8 @@ pub fn run() -> eframe::Result<()> {
         "EmuWiz",
         options,
         Box::new(|creation_context| {
+            // The window thread: the running check refuses to run here.
+            archivefs_core::memory_card_inventory::restore_guard::mark_window_thread();
             Ok(Box::new(ArchiveFsApp::new(
                 creation_context.egui_ctx.clone(),
             )))

@@ -29,12 +29,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
+mod maintenance;
+use archivefs_core::emulator_maintenance::{FlatpakUpdateRecord, MaintenancePrefs, PlannedUpdate};
+
 /// Everything that touches the network or the process table.  The live
 /// implementation is the only one used outside tests; tests substitute
 /// disposable fixtures.  No method can relax a core check: the core still
 /// validates the plan, artifact checksum, quiescence and filesystem identity.
 pub(super) trait UpdateBackend: Send + Sync {
     fn check(&self, installations: &[EmulatorInstallation]) -> UpdateReport;
+    /// Completes a discovered inventory (package ownership, Flatpak and
+    /// AppImage versions). Runs on the worker, never on the window thread.
+    fn resolve(&self, _inventory: &mut archivefs_core::emulator_inventory::EmulatorInventory) {}
+    /// How each pending update would be applied. Runs on the worker.
+    fn plan(
+        &self,
+        _installations: &[EmulatorInstallation],
+        _report: &UpdateReport,
+    ) -> Vec<PlannedUpdate> {
+        Vec::new()
+    }
     fn artifact(
         &self,
         installation: &EmulatorInstallation,
@@ -54,6 +68,29 @@ pub(super) trait UpdateBackend: Send + Sync {
 struct LiveBackend;
 
 impl UpdateBackend for LiveBackend {
+    fn resolve(&self, inventory: &mut archivefs_core::emulator_inventory::EmulatorInventory) {
+        archivefs_core::emulator_resolve::enrich_inventory(inventory);
+    }
+    fn plan(
+        &self,
+        installations: &[EmulatorInstallation],
+        report: &UpdateReport,
+    ) -> Vec<PlannedUpdate> {
+        let rows: Vec<_> = report
+            .results
+            .iter()
+            .filter_map(|r| {
+                let i = installations
+                    .iter()
+                    .find(|i| i.executable_path == r.executable_path)?;
+                Some(update_centre::row_for(i, r.clone()))
+            })
+            .collect();
+        let prefs = MaintenancePrefs::default_path()
+            .map(|p| MaintenancePrefs::load(&p))
+            .unwrap_or_default();
+        archivefs_core::emulator_maintenance::bulk_update_plan(&rows, &prefs)
+    }
     fn check(&self, installations: &[EmulatorInstallation]) -> UpdateReport {
         emulator_update::check_updates(installations, &mut OfficialMetadataProvider::default())
     }
@@ -110,7 +147,15 @@ fn set_phase(phase: &Phase, text: &'static str) {
 }
 
 enum JobDone {
-    Checked(UpdateReport),
+    Checked(
+        UpdateReport,
+        Box<archivefs_core::emulator_inventory::EmulatorInventory>,
+        Vec<PlannedUpdate>,
+    ),
+    /// A maintenance action finished: what to tell the player.
+    Maintenance(Result<String, String>),
+    AptPreview(Result<maintenance::AptPending, String>),
+    AptRollbackPreview(Result<maintenance::AptRollbackPending, String>),
     Prepared(Result<Box<UpdateReview>, String>),
     Applied(Box<Result<UpdateJournal, UpdateExecutionError>>),
     RolledBack(
@@ -137,6 +182,23 @@ pub(super) struct BlueUpdateState {
     backend: Option<Arc<dyn UpdateBackend>>,
     /// Saved update records have been read once for this page.
     records_loaded: bool,
+    /// Automatic-maintenance preferences, read once and rewritten on change.
+    prefs: Option<MaintenancePrefs>,
+    /// What each pending update would use, worked out on the worker.
+    plan: Vec<PlannedUpdate>,
+    /// The newest Undo record per Flatpak.
+    flatpak_records: Vec<FlatpakUpdateRecord>,
+    /// A package update waiting for the player's confirmation.
+    apt_pending: Option<maintenance::AptPending>,
+    /// A package roll-back waiting for the player's confirmation, with every
+    /// change apt would make.
+    apt_rollback_pending: Option<maintenance::AptRollbackPending>,
+    /// Package updates that can be rolled back.
+    apt_records: Vec<archivefs_core::emulator_maintenance::DistributionUpdateRecord>,
+    /// Updates that started and never finished.
+    pending: Vec<archivefs_core::emulator_maintenance::PendingFlatpakUpdate>,
+    /// The player ticked 'I understand there is no rollback'.
+    apt_accept_no_rollback: bool,
 }
 
 /// What the user asked for during one frame; applied after drawing.
@@ -148,6 +210,7 @@ enum Intent {
     ReviewUndo(PathBuf),
     Undo,
     Recover(PathBuf, Box<UpdateJournal>),
+    Maint(maintenance::MaintIntent),
 }
 
 impl EmulatorInventoryPageState {
@@ -227,7 +290,10 @@ impl EmulatorInventoryPageState {
         let root = job.root.clone();
         self.blue.job = None;
         match done {
-            JobDone::Checked(report) => {
+            JobDone::Checked(report, resolved, plan) => {
+                self.inventory = Some(*resolved);
+                self.blue.plan = plan;
+                self.note_check_finished();
                 self.error = None;
                 self.feedback = None;
                 // A preview was built from the previous check; never keep it
@@ -241,6 +307,9 @@ impl EmulatorInventoryPageState {
                 self.confirmation.clear();
                 self.review = Some(*review);
             }
+            JobDone::Maintenance(result) => self.finish_maintenance(result),
+            JobDone::AptPreview(result) => self.finish_apt_preview(result),
+            JobDone::AptRollbackPreview(result) => self.finish_apt_rollback_preview(result),
             JobDone::Prepared(Err(message)) => {
                 self.review = None;
                 self.error = Some(message);
@@ -265,6 +334,7 @@ impl EmulatorInventoryPageState {
             return;
         }
         self.blue.records_loaded = true;
+        self.refresh_maintenance_records();
         if self.inventory.is_some() {
             return;
         }
@@ -274,8 +344,7 @@ impl EmulatorInventoryPageState {
         };
         match roots {
             Ok(roots) => {
-                let mut inventory = emulator_inventory::discover_installed_emulators_read_only();
-                archivefs_core::emulator_resolve::enrich_inventory(&mut inventory);
+                let inventory = emulator_inventory::discover_installed_emulators_read_only();
                 self.records = discover_records(&inventory, &roots);
             }
             Err(e) => {
@@ -302,14 +371,18 @@ impl EmulatorInventoryPageState {
             PathBuf::new(),
             "Asking each emulator's official release source for its latest version…",
             move |_| {
-                let mut installations = inventory.installations.clone();
+                let mut resolved = inventory.clone();
+                backend.resolve(&mut resolved);
+                let mut installations = resolved.installations.clone();
                 for installation in &mut installations {
                     installation.channel = prefs.effective(
                         &installation.executable_path.to_string_lossy(),
                         installation.channel,
                     );
                 }
-                JobDone::Checked(backend.check(&installations))
+                let report = backend.check(&installations);
+                let plan = backend.plan(&installations, &report);
+                JobDone::Checked(report, Box::new(resolved), plan)
             },
         );
     }
@@ -491,6 +564,7 @@ impl EmulatorInventoryPageState {
             ui.colored_label(egui::Color32::from_rgb(110, 190, 120), feedback);
         }
 
+        self.blue_maintenance(ui, busy, &mut intent);
         self.blue_availability(ui, busy, &mut intent);
         self.blue_review(ui, busy, &mut intent);
         self.blue_undo(ui, busy, &mut intent);
@@ -510,6 +584,7 @@ impl EmulatorInventoryPageState {
             Some(Intent::ReviewUndo(target)) => self.review_undo_for(&target),
             Some(Intent::Undo) => self.start_undo(&ctx),
             Some(Intent::Recover(record, journal)) => self.start_recover(&ctx, record, *journal),
+            Some(Intent::Maint(action)) => self.start_maintenance(&ctx, action),
             None => {}
         }
     }
@@ -560,13 +635,28 @@ impl EmulatorInventoryPageState {
                         );
                     });
                     ui.label(format!(
-                        "Installed {}  \u{2192}  Latest {}",
-                        result.installed_version.as_deref().unwrap_or("version unknown"),
-                        result.available_version.as_deref().unwrap_or("unknown")
+                        "You have {}; newest is {}",
+                        result.installed_version.as_deref().unwrap_or("a version EmuWiz cannot read"),
+                        result.available_version.as_deref().unwrap_or("not known yet")
                     ));
-                    ui.small(result.executable_path.display().to_string());
-                    if let Some(warning) = &result.warning {
-                        ui.small(warning);
+                    // Where the file is and why a check was uncertain are
+                    // for troubleshooting, not for the first glance.
+                    egui::CollapsingHeader::new("Advanced Details")
+                        .id_salt(("blue_update_details", &result.executable_path))
+                        .show(ui, |ui| {
+                            ui.small(format!("Program: {}", result.executable_path.display()));
+                            if let Some(warning) = &result.warning {
+                                ui.small(warning);
+                            }
+                            if let Some(manual) = row.as_ref().and_then(|r| r.manual.as_ref()) {
+                                ui.small(format!(
+                                    "Official download: {} ({}, {}).",
+                                    manual.url, manual.package_name, manual.arch
+                                ));
+                            }
+                        });
+                    if result.status == UpdateStatus::UpdateAvailable {
+                        self.maintenance_actions(ui, busy, result, intent);
                     }
                     if result.status == UpdateStatus::UpdateAvailable
                         && let (Some(installation), Some(row)) = (installation, &row)
@@ -588,12 +678,6 @@ impl EmulatorInventoryPageState {
                             }
                             Some(reason) => {
                                 ui.small(reason);
-                                if let Some(manual) = &row.manual {
-                                    ui.small(format!(
-                                        "Official download: {} ({}, {}).",
-                                        manual.url, manual.package_name, manual.arch
-                                    ));
-                                }
                             }
                         }
                     }

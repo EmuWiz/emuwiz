@@ -1311,6 +1311,7 @@ fn bare_config_entry(id: &str, path: &str) -> DatSourceConfigEntry {
         platform_recognised_batch: None,
         platform_recognised_platform: None,
         platform_set_by: None,
+        platform_automatic_declined: None,
         origin: None,
         added_unix_seconds: None,
         health_state: None,
@@ -1327,6 +1328,7 @@ fn bare_config_entry(id: &str, path: &str) -> DatSourceConfigEntry {
         health_header_name: None,
         health_header_ecosystem: None,
         health_header_observed: None,
+        health_comparable_checksums: None,
         unknown_fields: toml::Table::new(),
     }
 }
@@ -3968,4 +3970,31 @@ fn a_registered_zip_or_non_catalogue_file_validates_as_invalid_with_the_reason()
         "{}",
         report.summary
     );
+}
+
+/// A list that was removed comes back also while its file is away; a new one
+/// is still refused.
+#[test]
+fn an_entry_is_put_back_without_its_file_but_never_twice() {
+    let entry = entry_for(
+        Path::new("/nonexistent/emuwiz-test/away.dat"),
+        DatSourceKind::File,
+    );
+    let mut registry = DatSourceRegistry::new();
+    assert!(matches!(
+        registry.add(entry.clone()),
+        Err(DatRegistryError::Path { .. })
+    ));
+    registry.put_back(entry.clone()).unwrap();
+    assert_eq!(registry.get(&entry.id), Some(&entry));
+    assert!(matches!(
+        registry.put_back(entry.clone()),
+        Err(DatRegistryError::DuplicateId { .. })
+    ));
+    let mut same_path = entry;
+    same_path.id = "other".into();
+    assert!(matches!(
+        registry.put_back(same_path),
+        Err(DatRegistryError::DuplicatePath { .. })
+    ));
 }

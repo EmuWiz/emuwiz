@@ -675,6 +675,7 @@ impl App {
             }
         });
         if again {
+            super::free_later::free(report);
             self.start_duplicate_scan();
         } else {
             self.duplicate_report = Some(report);

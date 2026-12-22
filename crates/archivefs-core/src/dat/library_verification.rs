@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 
 use super::catalogue_selection::ResolvedCatalogue;
 use super::header_match::extension_fits_kind;
-use super::identity::{DatPlatformIdentity, identify_dat_source};
 use super::library_identity_projection::project_dat_audit_for_library_identity;
 use super::library_identity_summary::DatVerificationState;
 use super::limits::DatLimits;
@@ -189,6 +188,15 @@ fn ext(path: &Path) -> String {
         .unwrap_or("")
         .to_ascii_lowercase()
 }
+/// Whether a game file can be compared with this entry: an ordinary file with
+/// an MD5 or SHA-1. A catalogue with no such entry verifies nothing.
+pub(crate) fn has_comparable_checksum(game: &super::model::DatGameEntry) -> bool {
+    game.roms.iter().any(|r| {
+        r.loadflag.is_none()
+            && (r.md5.is_some() || r.sha1.is_some())
+            && !ext(Path::new(&r.name)).is_empty()
+    })
+}
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -222,15 +230,15 @@ fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 
 /// Whether the frozen catalogue is for `platform`, from its own header.
 ///
-/// An ordinary game list must name `platform`. Extras (downloadable
-/// content, e-Reader cards and so on) and Non-Redump discs are only
+/// An ordinary game list must name `platform`. Any other header is only
 /// accepted when the person set that system for the catalogue themselves
 /// (`chosen`; a system applied from a recognised header is not a choice),
-/// and so is a header naming more than one system when the person chose
-/// one of them. A header with no name is read from its description by the
-/// same rules. One with neither is accepted only for the system the person
-/// chose, and only when the older evidence agrees. Any other header
-/// (several systems, not games, ambiguous, unsupported) is refused.
+/// and only where it leaves the system open: extras, homebrew and Non-Redump
+/// discs of that system, one of several systems it names, a system EmuWiz
+/// does not know, or no name (see [`CatalogueRecognition::allows_choice`]).
+/// A header with no name is read from its description by the same rules.
+///
+/// [`CatalogueRecognition::allows_choice`]: super::catalogue_recognition::CatalogueRecognition::allows_choice
 fn catalogue_is_for(parsed: &ParsedDat, platform: &str, chosen: Option<&str>) -> bool {
     use super::catalogue_recognition::{CatalogueRecognition, recognise_catalogue, same_platform};
     let ecosystem = Some(parsed.source.ecosystem);
@@ -247,29 +255,9 @@ fn catalogue_is_for(parsed: &ParsedDat, platform: &str, chosen: Option<&str>) ->
     }
     match &recognition {
         CatalogueRecognition::Games { .. } => recognition.is_for(platform),
-        // Extras and Non-Redump discs count only for a system the person
-        // chose themselves.
-        CatalogueRecognition::Extras { .. } | CatalogueRecognition::NeedsReview { .. } => {
-            recognition.is_for(platform) && chosen_here()
-        }
-        // The person resolved the ambiguity by choosing one of the systems
-        // the header names.
-        CatalogueRecognition::Ambiguous { platforms } => {
-            platforms
-                .iter()
-                .any(|candidate| same_platform(candidate, platform))
-                && chosen_here()
-        }
-        // Nothing in the header names a system. File names, folders and game
-        // names alone never back a system: only the person's own choice does.
-        CatalogueRecognition::NoName => {
-            chosen_here()
-                && matches!(
-                    identify_dat_source(parsed),
-                    DatPlatformIdentity::Resolved { platform: p, .. } if p == platform
-                )
-        }
-        _ => false,
+        // Anything else counts only for a system the person chose themselves.
+        // File names, folders and game names alone never back a system.
+        _ => chosen_here() && recognition.allows_choice(platform),
     }
 }
 
@@ -307,11 +295,7 @@ fn catalogue_fits(
             "Use the existing MAME collection health workflow for arcade set verification.".into(),
         );
     }
-    if !parsed.games.iter().flat_map(|g| &g.roms).any(|r| {
-        r.loadflag.is_none()
-            && (r.md5.is_some() || r.sha1.is_some())
-            && !ext(Path::new(&r.name)).is_empty()
-    }) {
+    if !parsed.games.iter().any(has_comparable_checksum) {
         return Err("This catalogue has no supported ROM content hashes. Names, CRC-only, SHA-256-only and disk-only catalogues cannot provide this verification.".into());
     }
     Ok(())

@@ -326,6 +326,16 @@ fn output_written_before_a_stop_request_or_a_forced_stop_is_kept() {
 /// What happened to a child whose reader went away while it was still
 /// running: how it ended, and whether it got as far as writing its save.
 fn child_that_loses_its_reader(protect: bool) -> (std::process::ExitStatus, bool) {
+    child_whose_reader_is_copied(protect, None)
+}
+
+/// As [`child_that_loses_its_reader`]; `holder` is how long a helper process
+/// keeps its own copy of the read end, as a child that another thread forked
+/// at the same moment would until it execs.
+fn child_whose_reader_is_copied(
+    protect: bool,
+    holder: Option<&str>,
+) -> (std::process::ExitStatus, bool) {
     let directory = tempfile::tempdir().unwrap();
     let save = directory.path().join("game.srm");
     let (reader, writer) = std::io::pipe().unwrap();
@@ -343,11 +353,31 @@ fn child_that_loses_its_reader(protect: bool) -> (std::process::ExitStatus, bool
         survive_a_lost_reader(&mut process);
     }
     let mut child = process.spawn().unwrap();
+    let mut copy = holder.map(|seconds| {
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let fd = reader.as_raw_fd();
+        let mut helper = Command::new("sleep");
+        helper.arg(seconds);
+        // SAFETY: only async-signal-safe fcntl calls between fork and exec.
+        unsafe {
+            helper.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                Ok(())
+            });
+        }
+        helper.spawn().unwrap()
+    });
     // The command still holds its own copies of the write end; let go of
     // them, then of the only reader, while the child is still asleep.
     drop(process);
     drop(reader);
     let status = child.wait().unwrap();
+    if let Some(helper) = copy.as_mut() {
+        let _ = helper.kill();
+        let _ = helper.wait();
+    }
     (status, save.is_file())
 }
 
@@ -363,9 +393,35 @@ fn an_emulator_that_loses_its_reader_still_quits_normally_and_writes_its_save() 
 /// reaches its save.
 #[test]
 fn without_that_protection_the_same_emulator_is_killed_before_it_saves() {
-    let (status, saved) = child_that_loses_its_reader(false);
-    assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status:?}");
-    assert!(!saved);
+    // A process another test forked at the same moment can still hold a copy
+    // of the read end until it execs, which keeps the pipe open: the child
+    // then ends normally and writes its save. Only exactly that shape is
+    // tried again; any other result fails at once, and five of them in a row
+    // fail too. (Making the pipe and the start one step would not help: the
+    // other test's fork is what holds the descriptor.)
+    let mut stray_readers = 0;
+    for _ in 0..5 {
+        let (status, saved) = child_that_loses_its_reader(false);
+        if status.success() && saved {
+            stray_readers += 1;
+            continue;
+        }
+        assert_eq!(status.signal(), Some(libc::SIGPIPE), "{status:?}");
+        assert!(!saved);
+        return;
+    }
+    panic!(
+        "the pipe stayed open in {stray_readers} tries in a row: no SIGPIPE ever reached the child"
+    );
+}
+
+/// Proves the explanation above: while anything holds a copy of the read
+/// end the pipe is not lost, and the unprotected child is not killed.
+#[test]
+fn a_stray_copy_of_the_read_end_keeps_the_pipe_open_so_nothing_is_killed() {
+    let (status, saved) = child_whose_reader_is_copied(false, Some("2"));
+    assert!(status.success(), "{status:?}");
+    assert!(saved, "a held pipe must let the child finish and save");
 }
 
 #[test]
