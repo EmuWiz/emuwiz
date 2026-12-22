@@ -2660,8 +2660,8 @@ fn show_matches_opens_the_list_and_scrolls_to_an_unassigned_catalogue() {
 
     // Opened for one catalogue by its id, from the top of the page.
     state = DatSourcesPageUi::default();
-    for _ in 0..40 {
-        texts = frame(
+    for _ in 0..3 {
+        frame(
             &mut state,
             vec![
                 egui::Event::PointerMoved(inside_page),
@@ -2673,6 +2673,10 @@ fn show_matches_opens_the_list_and_scrolls_to_an_unassigned_catalogue() {
                 },
             ],
         );
+    }
+    // The wheel runs on for a while, and a running wheel wins over a jump.
+    for _ in 0..40 {
+        texts = frame(&mut state, vec![]);
     }
     let other = "No-Intro: Nintendo - Nintendo DSi (Digital) · File · id 201";
     assert!(find(&texts, other).is_none(), "not at the top: {texts:#?}");
