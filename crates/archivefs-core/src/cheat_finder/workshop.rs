@@ -858,7 +858,7 @@ impl Workshop {
             trying: BTreeMap::new(),
             trying_places: BTreeMap::new(),
             library_roots: cheat_store::protected_library_folders,
-            retroarch: native_export::discover_target,
+            retroarch: native_export::discover_checked_target,
             retroarch_idle: super::running_guard::retroarch_idle,
             running_core,
             picked: BTreeSet::new(),
@@ -5222,6 +5222,7 @@ mod tests {
             rule: native_export::rule_for(native_export::GAME_BOY_PROFILE).unwrap(),
             cheat_root: root.clone(),
             core_file: Some(core),
+            cores: Vec::new(),
             applies_on_load: None,
         });
         let mut w = Workshop {

@@ -29,16 +29,25 @@ pub(super) struct Source {
     /// RetroArch switches on a game's enabled cheats by itself; `None` when
     /// its setting is not known.
     pub applies_on_load: Option<bool>,
+    /// This RetroArch's cores: file name without `_libretro`, and the file.
+    pub cores: Vec<(String, PathBuf)>,
+    /// Asks a core whether it reads that cheat folder.
+    pub reads_folder: fn(&Path, &str) -> Result<(), String>,
 }
 
 /// The person's own (never in tests).
 #[cfg(not(test))]
 pub(super) fn real_source() -> Option<Source> {
     use archivefs_core::cheat_finder::{cheat_store::CheatStore, native_export, running_guard};
+    use archivefs_core::launch::libretro_probe::CurrentExecutableLauncher;
     let target = native_export::discover_target(&native_export::RULES[0]);
     Some(Source {
         data_dir: CheatStore::default_root().ok()?.parent()?.to_path_buf(),
         applies_on_load: target.as_ref().ok().and_then(|t| t.applies_on_load),
+        cores: target.as_ref().map(|t| t.cores.clone()).unwrap_or_default(),
+        reads_folder: |core, folder| {
+            native_export::core_reads_folder(core, folder, &CurrentExecutableLauncher)
+        },
         target_root: target.map(|t| t.cheat_root),
         idle: running_guard::retroarch_idle,
     })

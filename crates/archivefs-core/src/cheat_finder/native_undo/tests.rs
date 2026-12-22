@@ -42,6 +42,7 @@ fn rig() -> Rig {
             rule: crate::cheat_finder::native_export::rule_for(GAME_BOY_PROFILE).unwrap(),
             cheat_root: root,
             core_file: None,
+            cores: Vec::new(),
             applies_on_load: None,
         },
         _d: d,

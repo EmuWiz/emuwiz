@@ -270,11 +270,67 @@ pub struct RetroArchTarget {
     pub cheat_root: PathBuf,
     /// RetroArch's own core file for the machine, when found.
     pub core_file: Option<PathBuf>,
+    /// Every core of this RetroArch: its file name without `_libretro`, and
+    /// the file.
+    pub cores: Vec<(String, PathBuf)>,
     /// The machine.
     pub rule: &'static ExportRule,
     /// Whether RetroArch switches on a game's enabled cheats by itself when
     /// the game starts (its own setting, only read); `None` when not known.
     pub applies_on_load: Option<bool>,
+}
+
+/// The name an installed core gives itself, which RetroArch uses for the core's
+/// cheat folder. Asked from the core in the isolated probe: the `.info` file,
+/// the file name and even which core the file really is can all differ (some
+/// packages install one core under the file name of another).
+pub fn core_own_name(
+    core_file: &Path,
+    probe: &dyn crate::launch::libretro_probe::ProbeLauncher,
+) -> Result<String, String> {
+    let shown = core_file.file_name().unwrap_or_default().to_string_lossy();
+    // Packages link one core file to another; the probe takes no links.
+    let real = std::fs::canonicalize(core_file)
+        .map_err(|e| format!("RetroArch's {shown} could not be read: {e}"))?;
+    crate::launch::libretro_probe::probe_core_library_name(&real, probe)
+        .map(|found| found.library_name)
+        .map_err(|e| {
+            format!(
+                "EmuWiz could not ask RetroArch's {shown} which cheat folder it uses, so nothing \
+                 was changed ({e:?})."
+            )
+        })
+}
+
+/// Refuses a core that does not read `folder`.
+pub fn core_reads_folder(
+    core_file: &Path,
+    folder: &str,
+    probe: &dyn crate::launch::libretro_probe::ProbeLauncher,
+) -> Result<(), String> {
+    let own = core_own_name(core_file, probe)?;
+    if own == folder {
+        return Ok(());
+    }
+    Err(format!(
+        "The {} in your RetroArch is really the {own} core, not {folder}. This cheat was made for \
+         {folder} and would do nothing there, so nothing was changed. To use it, install the \
+         {folder} core in RetroArch.",
+        core_file.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+/// [`discover_target`], with the core asked whether it reads the rule's folder.
+pub fn discover_checked_target(rule: &'static ExportRule) -> Result<RetroArchTarget, String> {
+    let target = discover_target(rule)?;
+    if let Some(core) = &target.core_file {
+        core_reads_folder(
+            core,
+            rule.folder,
+            &crate::launch::libretro_probe::CurrentExecutableLauncher,
+        )?;
+    }
+    Ok(target)
 }
 
 /// The one RetroArch setup EmuWiz can use (the same discovery and choice as
@@ -314,16 +370,23 @@ pub fn discover_target(rule: &'static ExportRule) -> Result<RetroArchTarget, Str
         .iter()
         .position(|p| p.profile_id == profile.profile_id)
         .ok_or("RetroArch's setup could not be matched to its cores")?;
-    let core_file = discovery
+    let cores: Vec<(String, PathBuf)> = discovery
         .environment
         .profiles
         .get(index)
-        .and_then(|p| p.cores.iter().find(|c| c.core_stem == rule.core_stem))
+        .into_iter()
+        .flat_map(|p| &p.cores)
         .filter(|c| !c.full_path.lossy)
-        .map(|c| PathBuf::from(&c.full_path.display));
+        .map(|c| (c.core_stem.clone(), PathBuf::from(&c.full_path.display)))
+        .collect();
+    let core_file = cores
+        .iter()
+        .find(|(stem, _)| stem == rule.core_stem)
+        .map(|(_, file)| file.clone());
     Ok(RetroArchTarget {
         cheat_root: PathBuf::from(&root.display),
         core_file,
+        cores,
         rule,
         applies_on_load: Some(&profile.configuration_path)
             .filter(|path| !path.lossy)
