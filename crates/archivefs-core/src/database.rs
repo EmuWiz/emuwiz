@@ -17000,8 +17000,11 @@ mod tests {
         let config = config_for(&source, &mount);
         let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
         scan_and_persist(&mut database, &config, "initial-scan").unwrap();
-        let archive =
-            find_archive(&database.load_archives().unwrap(), "Some Game (USA).iso").clone();
+        let archive = find_archive(
+            &database.load_archives().unwrap(),
+            "xbox/Some Game (USA).iso",
+        )
+        .clone();
         assert_eq!(
             archive.platform.as_deref(),
             Some("Xbox"),
@@ -17023,8 +17026,11 @@ mod tests {
 
         database.set_manual_platform(archive.id, "Xbox").unwrap();
         scan_and_persist(&mut database, &config, "rescan").unwrap();
-        let archive =
-            find_archive(&database.load_archives().unwrap(), "Some Game (USA).iso").clone();
+        let archive = find_archive(
+            &database.load_archives().unwrap(),
+            "xbox/Some Game (USA).iso",
+        )
+        .clone();
         assert_eq!(
             archive
                 .identity_report
