@@ -228,6 +228,7 @@ fn a_profile_or_a_games_own_controller_settings_are_found_and_named_plainly() {
     let none = overrides(&digital_keyboard(), Some(&games));
     assert_eq!(none.profile, None);
     assert_eq!(none.games, 2);
+    assert_eq!(none.names, vec!["SLUS-00001", "SLUS-00002"]);
     let global = format!(
         "{}\n[ControllerPorts]\nInputProfileName = Couch\n",
         digital_keyboard()

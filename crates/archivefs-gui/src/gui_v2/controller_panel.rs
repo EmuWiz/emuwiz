@@ -1,8 +1,8 @@
-//! The Controller panel for one PlayStation 2 game: which controller PCSX2 is
-//! set up for, which buttons are mapped, and a known-good game-controller
-//! mapping with Preview, Apply and Undo.
+//! The Controller panel for one PlayStation 1 or 2 game: which controller
+//! PCSX2 or DuckStation is set up for, which buttons are mapped, and a
+//! known-good game-controller mapping with Preview, Apply and Undo.
 //!
-//! The pad settings are PCSX2's own and shared by every PS2 game on that
+//! The pad settings are the emulator's own and shared by every game on that
 //! installation, and the panel says so before Apply. Files are read and
 //! written on a worker thread, never while drawing. EmuWiz does not open
 //! input devices, so it names the controller number it would use and says
@@ -11,9 +11,10 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use archivefs_core::apollo::duckstation;
 use archivefs_core::apollo::pcsx2::Pcsx2Stores;
 use archivefs_core::apollo::pcsx2::controller::{
-    self, Change, ListedPad, Mode, PadStatus, PadVerdict, pcsx2_run_state,
+    self, Change, ListedPad, Mode, PadSpec, PadStatus, PadVerdict, pcsx2_run_state,
 };
 use archivefs_core::patch_manager::Pcsx2InstallationType;
 use eframe::egui;
@@ -23,13 +24,57 @@ use crate::ui::page_kit::{self, Chip};
 
 const MAX_DEVICE: u32 = 7;
 
+/// Which emulator's pad the panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Target {
+    #[default]
+    Pcsx2,
+    DuckStation,
+}
+
+impl Target {
+    fn name(self) -> &'static str {
+        match self {
+            Target::Pcsx2 => "PCSX2",
+            Target::DuckStation => "DuckStation",
+        }
+    }
+    fn console(self) -> &'static str {
+        match self {
+            Target::Pcsx2 => "PS2",
+            Target::DuckStation => "PS1",
+        }
+    }
+    fn journal(self) -> &'static str {
+        match self {
+            Target::Pcsx2 => "pcsx2-style-journal.json",
+            Target::DuckStation => "duckstation-controller-store.json",
+        }
+    }
+    fn backups(self) -> &'static str {
+        match self {
+            Target::Pcsx2 => "pcsx2-settings-backups",
+            Target::DuckStation => "duckstation-settings-backups",
+        }
+    }
+    fn run_state(self, program: Option<&std::path::Path>) -> controller::RunState {
+        match self {
+            Target::Pcsx2 => pcsx2_run_state(program),
+            Target::DuckStation => duckstation::duckstation_run_state(program),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct View {
+    target: Target,
     label: String,
+    /// Why a chosen profile or a game's own settings may replace these.
+    overrides: Option<duckstation::Overrides>,
     ini: PathBuf,
     /// The chosen copy's settings folder when this was read.
     dir: PathBuf,
-    /// Files EmuWiz changed on a PCSX2 copy that is no longer the chosen one.
+    /// Files EmuWiz changed on a copy that is no longer the chosen one.
     other_undo: Vec<controller::Undoable>,
     /// The chosen copy's program when it is a plain program (not a Flatpak).
     program: Option<PathBuf>,
@@ -49,6 +94,7 @@ enum Message {
 #[derive(Default)]
 pub(super) struct ControllerState {
     game: Option<i64>,
+    target: Target,
     view: Option<Result<View, String>>,
     loading: bool,
     device: Option<u32>,
@@ -85,15 +131,43 @@ fn load_due(state: &ControllerState, open: bool, now: std::time::Instant) -> boo
                 .is_none_or(|t| now.duration_since(t) >= REREAD))
 }
 
-pub(super) fn applies_to_platform(platform: &str) -> bool {
-    ps2_style::applies_to_platform(platform)
+/// The emulator whose pad the panel shows for a game on `platform`.
+pub(super) fn target_for_platform(platform: &str) -> Option<Target> {
+    if ps2_style::applies_to_platform(platform) {
+        return Some(Target::Pcsx2);
+    }
+    let p = platform.to_ascii_lowercase();
+    let other_sony = [
+        "playstation 2",
+        "playstation 3",
+        "playstation 4",
+        "playstation 5",
+    ]
+    .iter()
+    .any(|n| p.contains(n))
+        || p.contains("portable")
+        || p.contains("vita")
+        || p.contains("psp")
+        || p.contains("ps2");
+    ((p.contains("playstation") && !other_sony) || p == "ps1" || p == "psx")
+        .then_some(Target::DuckStation)
 }
 
-fn stores() -> Result<Pcsx2Stores, String> {
+impl View {
+    /// The pad table for what the file holds now.
+    fn spec(&self) -> &'static PadSpec {
+        match self.target {
+            Target::Pcsx2 => &controller::PCSX2,
+            Target::DuckStation => duckstation::spec_for(self.text.as_deref().unwrap_or_default()),
+        }
+    }
+}
+
+fn stores(target: Target) -> Result<Pcsx2Stores, String> {
     Ok(Pcsx2Stores {
-        journal: archivefs_core::app_dirs::data_path("pcsx2-style-journal.json")
+        journal: archivefs_core::app_dirs::data_path(target.journal())
             .map_err(|e| e.to_string())?,
-        backups: archivefs_core::app_dirs::data_path("pcsx2-settings-backups")
+        backups: archivefs_core::app_dirs::data_path(target.backups())
             .map_err(|e| e.to_string())?,
     })
 }
@@ -115,7 +189,10 @@ fn skipped_note(ui: &mut egui::Ui, view: &View, mode: Mode) {
     if mode != Mode::ReplaceKeyboard {
         return;
     }
-    let skipped = controller::skipped_multi_keyboard(view.text.as_deref().unwrap_or_default());
+    let skipped = controller::skipped_multi_keyboard_for(
+        view.spec(),
+        view.text.as_deref().unwrap_or_default(),
+    );
     if !skipped.is_empty() {
         ui.add(
             egui::Label::new(
@@ -131,7 +208,10 @@ fn skipped_note(ui: &mut egui::Ui, view: &View, mode: Mode) {
     }
 }
 
-fn load() -> Result<View, String> {
+fn load(target: Target) -> Result<View, String> {
+    if target == Target::DuckStation {
+        return load_duckstation();
+    }
     let found = ps2_style::installation()?;
     let data_dir = found.config_dir.clone();
     let modern = data_dir.join("inis/PCSX2.ini");
@@ -140,36 +220,74 @@ fn load() -> Result<View, String> {
     } else {
         data_dir.join("PCSX2.ini")
     };
-    if std::fs::symlink_metadata(&ini).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(
-            "PCSX2's settings file is a link to another file. EmuWiz never changes a file through a link, so it offers no changes here; set the controller in PCSX2's own Controller settings."
-                .into(),
-        );
-    }
-    let text = match std::fs::read_to_string(&ini) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => {
-            return Err(
-                "EmuWiz couldn't read PCSX2's settings file, so it offers no changes here.".into(),
-            );
-        }
-    };
+    let text = read_settings(Target::Pcsx2, &ini)?;
     let status = controller::analyze(text.as_deref())?;
     Ok(View {
+        target: Target::Pcsx2,
+        overrides: None,
         second_pad: controller::second_pad_availability(controller::installation_version(
             &found,
             &flatpak_roots(),
         )),
         pads: controller::listed_pads(),
-        can_undo: controller::can_undo(&stores()?, &ini),
+        can_undo: controller::can_undo(&stores(Target::Pcsx2)?, &ini),
         label: found.label(),
         dir: found.config_dir.clone(),
-        other_undo: controller::undoable_files(&stores()?)
+        other_undo: controller::undoable_files(&stores(Target::Pcsx2)?)
             .into_iter()
             .filter(|u| u.ini != ini)
             .collect(),
         program: program_of(&found),
+        ini,
+        text,
+        status,
+    })
+}
+
+/// The settings file's text; `None` when the emulator has not made one yet.
+fn read_settings(target: Target, ini: &std::path::Path) -> Result<Option<String>, String> {
+    let name = target.name();
+    if std::fs::symlink_metadata(ini).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "{name}'s settings file is a link to another file. EmuWiz never changes a file through a link, so it offers no changes here; set the controller in {name}'s own Controller settings."
+        ));
+    }
+    match std::fs::read_to_string(ini) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(format!(
+            "EmuWiz couldn't read {name}'s settings file, so it offers no changes here."
+        )),
+    }
+}
+
+/// DuckStation: the folder comes only from the shared answer about the copy
+/// Play starts.
+fn load_duckstation() -> Result<View, String> {
+    let spec_target = Target::DuckStation;
+    let found = duckstation::installation::play_installation()?;
+    let ini = found.settings_file();
+    let text = read_settings(spec_target, &ini)?;
+    let spec = duckstation::spec_for(text.as_deref().unwrap_or_default());
+    let status = controller::analyze_for(spec, text.as_deref())?;
+    let store = stores(spec_target)?;
+    let overrides = duckstation::overrides(
+        text.as_deref().unwrap_or_default(),
+        Some(&found.game_settings_dir()),
+    );
+    Ok(View {
+        target: spec_target,
+        overrides: overrides.any().then_some(overrides),
+        second_pad: Ok(()),
+        pads: controller::listed_pads(),
+        can_undo: controller::can_undo_for(spec, &store, &ini),
+        label: found.label.clone(),
+        dir: found.config_dir.clone(),
+        other_undo: controller::undoable_files_for(spec, &store)
+            .into_iter()
+            .filter(|u| u.ini != ini)
+            .collect(),
+        program: found.program.clone(),
         ini,
         text,
         status,
@@ -260,24 +378,28 @@ fn headline(status: &PadStatus) -> (String, Chip) {
     }
 }
 
-/// Draws the panel for the selected PlayStation 2 game, or nothing.
-pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64) {
-    if state.game != Some(game_id) {
+/// Draws the panel for the selected PlayStation game, or nothing.
+pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64, target: Target) {
+    if state.game != Some(game_id) || state.target != target {
         *state = ControllerState {
             game: Some(game_id),
+            target,
             ..ControllerState::default()
         };
     }
     poll(state);
     ui.add_space(crate::ui::theme::SPACE_SM);
     let header = egui::CollapsingHeader::new("Controller")
-        .id_salt(("v2_pcsx2_controller", game_id))
+        .id_salt(("v2_pcsx2_controller", game_id, target.name()))
         .default_open(false)
         .show(ui, |ui| match state.view.clone() {
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Checking your PCSX2 controller settings…");
+                    ui.label(format!(
+                        "Checking your {} controller settings…",
+                        target.name()
+                    ));
                 });
             }
             Some(Err(reason)) => {
@@ -291,7 +413,9 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut ControllerState, game_id: i64)
     let open = header.body_returned.is_some();
     if load_due(state, open, std::time::Instant::now()) {
         state.loading = true;
-        spawn(state, ui.ctx(), || Message::Loaded(Box::new(load())));
+        spawn(state, ui.ctx(), move || {
+            Message::Loaded(Box::new(load(target)))
+        });
     } else if open {
         ui.ctx().request_repaint_after(REREAD);
     }
@@ -301,8 +425,9 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     ui.add(
         egui::Label::new(
             egui::RichText::new(format!(
-                "These are {}'s controller settings for player 1. They are shared by every PlayStation 2 game on it.",
-                view.label
+                "These are {}'s controller settings for player 1. They are shared by every PlayStation {} game on it.",
+                view.label,
+                if view.target == Target::Pcsx2 { "2" } else { "1" }
             ))
             .weak(),
         )
@@ -320,6 +445,7 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             chip,
         );
     });
+    overrides_note(ui, view);
     let missing = view.status.missing();
     if !missing.is_empty() && view.status.verdict == PadVerdict::Partial {
         ui.add(
@@ -343,13 +469,14 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         });
 
     if view.text.is_none() {
-        // PCSX2 has not run yet: its own first-run setup must come first, so
-        // EmuWiz does not create a partial settings file.
+        // The emulator has not run yet: its own first-run setup must come
+        // first, so EmuWiz does not create a partial settings file.
         ui.add(
             egui::Label::new(
-                egui::RichText::new(
-                    "PCSX2 hasn't created its settings yet. Start PCSX2 once and finish its first-run setup, then come back here.",
-                )
+                egui::RichText::new(format!(
+                    "{0} hasn't created its settings yet. Start {0} once and finish its first-run setup, then come back here.",
+                    view.target.name()
+                ))
                 .color(ui.visuals().warn_fg_color),
             )
             .wrap(),
@@ -379,10 +506,12 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             let ini = view.ini.clone();
             let dir = view.dir.clone();
             let program = view.program.clone();
+            let target = view.target;
+            let spec = view.spec();
             spawn(state, ui.ctx(), move || {
                 Message::Done(
-                    same_copy(&dir, program.as_deref())
-                        .and_then(|()| run_undo(&ini, program.as_deref())),
+                    same_copy(target, &dir, program.as_deref())
+                        .and_then(|()| run_undo(target, spec, &ini, program.as_deref())),
                 )
             });
         }
@@ -402,7 +531,10 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         if ui
             .add_enabled(
                 !state.working,
-                egui::Button::new("Undo on the PCSX2 you used before"),
+                egui::Button::new(format!(
+                    "Undo on the {} you used before",
+                    view.target.name()
+                )),
             )
             .on_hover_text(earlier.ini.display().to_string())
             .clicked()
@@ -410,8 +542,10 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             state.working = true;
             let ini = earlier.ini.clone();
             let program = earlier.program.clone();
+            let target = view.target;
+            let spec = view.spec();
             spawn(state, ui.ctx(), move || {
-                Message::Done(run_undo(&ini, program.as_deref()))
+                Message::Done(run_undo(target, spec, &ini, program.as_deref()))
             });
         }
     }
@@ -425,6 +559,37 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         )
         .wrap(),
     );
+}
+
+/// A chosen controller profile or games with their own controller settings
+/// replace these buttons: said plainly, with the names under Details.
+fn overrides_note(ui: &mut egui::Ui, view: &View) {
+    let Some(found) = &view.overrides else {
+        return;
+    };
+    let Some(note) = found.note() else {
+        return;
+    };
+    ui.add(egui::Label::new(egui::RichText::new(note).color(ui.visuals().warn_fg_color)).wrap());
+    if !found.names.is_empty() {
+        egui::CollapsingHeader::new("Details")
+            .id_salt("v2_duckstation_controller_overrides")
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("Games with their own controller settings:").small());
+                for name in &found.names {
+                    ui.label(egui::RichText::new(name).small());
+                }
+                if found.games > found.names.len() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "and {} more",
+                            found.games - found.names.len()
+                        ))
+                        .small(),
+                    );
+                }
+            });
+    }
 }
 
 fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
@@ -444,7 +609,7 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     ui.add(
         egui::Label::new(
             egui::RichText::new(
-                "PCSX2 counts game controllers from 0 in the order the system lists them. EmuWiz doesn't open input devices, so it can't tell which pad is number 0. If the wrong pad responds, Undo and try another number.",
+                "The emulator counts game controllers from 0 in the order the system lists them. EmuWiz doesn't open input devices, so it can't tell which pad is number 0. If the wrong pad responds, Undo and try another number.",
             )
             .small()
             .weak(),
@@ -482,7 +647,12 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         state.plan = Some((
             device,
             mode,
-            controller::plan(view.text.as_deref().unwrap_or_default(), device, mode),
+            controller::plan_for(
+                view.spec(),
+                view.text.as_deref().unwrap_or_default(),
+                device,
+                mode,
+            ),
         ));
     }
     let Some((_, _, plan)) = state.plan.clone() else {
@@ -512,9 +682,9 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                 egui::Label::new(
                     egui::RichText::new(
                         if mode == Mode::ReplaceKeyboard {
-                            "Keyboard buttons shown above are replaced; buttons already on a controller are kept. Deadzone, sensitivity and rumble strength are not touched. PCSX2 must be closed."
+                            "Keyboard buttons shown above are replaced; buttons already on a controller are kept. Deadzone, sensitivity and rumble strength are not touched. The emulator must be closed."
                         } else {
-                            "Buttons you have already set are kept. Deadzone, sensitivity and rumble strength are not touched. PCSX2 must be closed."
+                            "Buttons you have already set are kept. Deadzone, sensitivity and rumble strength are not touched. The emulator must be closed."
                         },
                     )
                     .small()
@@ -523,15 +693,27 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                 .wrap(),
             );
             if ui
-                .add_enabled(!state.working, egui::Button::new("Apply to all PS2 games"))
+                .add_enabled(
+                    !state.working,
+                    egui::Button::new(format!("Apply to all {} games", view.target.console())),
+                )
                 .clicked()
             {
                 state.working = true;
                 let ini = view.ini.clone();
                 let program = view.program.clone();
                 let dir = view.dir.clone();
+                let target = view.target;
+                let spec = view.spec();
                 spawn(state, ui.ctx(), move || {
-                    Message::Done(run_apply(&ini, &dir, program.as_deref(), &changes))
+                    Message::Done(run_apply(
+                        target,
+                        spec,
+                        &ini,
+                        &dir,
+                        program.as_deref(),
+                        &changes,
+                    ))
                 });
             }
         }
@@ -552,10 +734,21 @@ fn program_of(
 /// may have chosen another one in Emulator Setup since. Looked up again on the
 /// worker, right before anything is written.
 fn same_copy(
+    target: Target,
     shown: &std::path::Path,
     shown_program: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    same_copy_as(shown, shown_program, ps2_style::installation())
+    match target {
+        Target::Pcsx2 => same_copy_as(shown, shown_program, ps2_style::installation()),
+        Target::DuckStation => {
+            let now = duckstation::installation::play_installation()?;
+            if now.config_dir == shown && now.program.as_deref() == shown_program {
+                Ok(())
+            } else {
+                Err("You chose a different DuckStation in Emulator Setup. EmuWiz has reloaded this page; check it and try again.".into())
+            }
+        }
+    }
 }
 
 /// Same settings folder and same program: the running check must look at the
@@ -574,37 +767,46 @@ fn same_copy_as(
 }
 
 fn run_apply(
+    target: Target,
+    spec: &PadSpec,
     ini: &std::path::Path,
     dir: &std::path::Path,
     program: Option<&std::path::Path>,
     changes: &[Change],
 ) -> Result<String, String> {
-    same_copy(dir, program)?;
-    let report = controller::apply_with_program(&stores()?, ini, program, changes, &|| {
-        pcsx2_run_state(program)
-    })?;
+    same_copy(target, dir, program)?;
+    let report =
+        controller::apply_with_program_for(spec, &stores(target)?, ini, program, changes, &|| {
+            target.run_state(program)
+        })?;
     Ok(format!(
         "Done: {} setting(s) changed or added. A backup is kept, and you can Undo.",
         report.written
     ))
 }
 
-fn run_undo(ini: &std::path::Path, program: Option<&std::path::Path>) -> Result<String, String> {
-    let undone = controller::undo(&stores()?, ini, &|| pcsx2_run_state(program))?;
+fn run_undo(
+    target: Target,
+    spec: &PadSpec,
+    ini: &std::path::Path,
+    program: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let undone = controller::undo_for(spec, &stores(target)?, ini, &|| target.run_state(program))?;
     let note = undone
         .as_ref()
         .and_then(|r| r.note.clone())
         .map(|n| format!(" {n}"))
         .unwrap_or_default();
-    undone_text(undone).map(|text| format!("{text}{note}"))
+    undone_text(target, undone).map(|text| format!("{text}{note}"))
 }
 
-fn undone_text(undone: Option<controller::UndoReport>) -> Result<String, String> {
+fn undone_text(target: Target, undone: Option<controller::UndoReport>) -> Result<String, String> {
     match undone {
         None => Ok("Nothing to undo.".into()),
-        Some(r) if r.restored_exactly => {
-            Ok("Undone: PCSX2's settings are exactly as they were.".into())
-        }
+        Some(r) if r.restored_exactly => Ok(format!(
+            "Undone: {}'s settings are exactly as they were.",
+            target.name()
+        )),
         Some(r) if r.left.is_empty() => Ok(format!(
             "Undone: {} setting(s) taken back. Everything else was kept.",
             r.restored.len()
@@ -620,7 +822,7 @@ fn undone_text(undone: Option<controller::UndoReport>) -> Result<String, String>
 /// "Also work while streaming": the same layout for a second controller
 /// number, added as extra lines. Available even when the pad is already set up.
 fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
-    if view.status.pad_type.as_deref() != Some("DualShock2") {
+    if view.status.pad_type.as_deref() != Some(view.spec().standard_type) {
         return;
     }
     if let Err(why) = &view.second_pad {
@@ -675,7 +877,7 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "PCSX2 gives each controller a number in the order it sees them, and frees the number when it disconnects. EmuWiz can't tell which number a stream's controller will get.",
+                        "The emulator gives each controller a number in the order it sees them, and frees the number when it disconnects. EmuWiz can't tell which number a stream's controller will get.",
                     )
                     .small()
                     .weak(),
@@ -695,7 +897,11 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             if state.second_plan.as_ref().is_none_or(|(d, _)| *d != device) {
                 state.second_plan = Some((
                     device,
-                    controller::plan_second_pad(view.text.as_deref().unwrap_or_default(), device),
+                    controller::plan_second_pad_for(
+                        view.spec(),
+                        view.text.as_deref().unwrap_or_default(),
+                        device,
+                    ),
                 ));
             }
             let Some((_, plan)) = state.second_plan.clone() else {
@@ -729,7 +935,7 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(
-                                "With two numbers, a game's rumble goes to both controllers when both are connected. PCSX2 must be closed.",
+                                "With two numbers, a game's rumble goes to both controllers when both are connected. The emulator must be closed.",
                             )
                             .small()
                             .weak(),
@@ -744,8 +950,17 @@ fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
                         let ini = view.ini.clone();
                         let program = view.program.clone();
                         let dir = view.dir.clone();
+                        let target = view.target;
+                        let spec = view.spec();
                         spawn(state, ui.ctx(), move || {
-                            Message::Done(run_apply(&ini, &dir, program.as_deref(), &changes))
+                            Message::Done(run_apply(
+                                target,
+                                spec,
+                                &ini,
+                                &dir,
+                                program.as_deref(),
+                                &changes,
+                            ))
                         });
                     }
                 }
@@ -839,6 +1054,40 @@ mod tests {
         tx.send(Message::Done(Ok("done".into()))).unwrap();
         poll(&mut state);
         assert!(!state.loading && !state.working && state.view.is_none());
+    }
+
+    #[test]
+    fn the_panel_picks_the_emulator_by_platform() {
+        assert_eq!(
+            target_for_platform("Sony - PlayStation 2"),
+            Some(Target::Pcsx2)
+        );
+        assert_eq!(
+            target_for_platform("Sony - PlayStation"),
+            Some(Target::DuckStation)
+        );
+        for other in [
+            "Sony - PlayStation 3",
+            "Sony - PlayStation Portable",
+            "Sony - PlayStation Vita",
+            "Sega - Dreamcast",
+        ] {
+            assert_eq!(target_for_platform(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn undo_texts_name_the_emulator() {
+        let exact = controller::UndoReport {
+            restored: vec!["x".into()],
+            left: Vec::new(),
+            restored_exactly: true,
+            note: None,
+        };
+        assert_eq!(
+            undone_text(Target::DuckStation, Some(exact)).unwrap(),
+            "Undone: DuckStation's settings are exactly as they were."
+        );
     }
 
     #[test]

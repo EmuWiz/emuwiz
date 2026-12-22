@@ -15,7 +15,9 @@
 use std::fs;
 use std::path::Path;
 
-use super::pcsx2::controller::{PadKey, PadSpec};
+pub mod installation;
+
+use super::pcsx2::controller::{PadKey, PadSpec, RunState};
 
 const fn pk(
     key: &'static str,
@@ -119,6 +121,17 @@ pub fn spec_for(global: &str) -> &'static PadSpec {
     &DIGITAL
 }
 
+/// The shared "is DuckStation running" check (CHRONOS's `emulator_running_now`).
+/// `Unknown` is never treated as closed. Call it off the window thread.
+pub fn duckstation_run_state(program: Option<&Path>) -> RunState {
+    crate::memory_card_inventory::restore_guard::emulator_running_now(
+        "duckstation",
+        program,
+        &|_| false,
+    )
+    .into()
+}
+
 /// Why `[Pad1]` in `settings.ini` may not be what a game uses.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Overrides {
@@ -127,6 +140,8 @@ pub struct Overrides {
     /// How many game settings files carry their own controller setup or choose
     /// a profile.
     pub games: usize,
+    /// Their file names without `.ini` (game serials), the first few, sorted.
+    pub names: Vec<String>,
 }
 
 impl Overrides {
@@ -160,6 +175,8 @@ impl Overrides {
     }
 }
 
+const MAX_NAMES: usize = 20;
+
 /// Looks for the settings that replace `[Pad1]`: the profile named in
 /// `global` and the game files under `game_settings`. Reads only section
 /// headers and the two key names; no value other than the profile name is
@@ -168,6 +185,7 @@ pub fn overrides(global: &str, game_settings: Option<&Path>) -> Overrides {
     let mut out = Overrides {
         profile: key_in(global, "ControllerPorts", "InputProfileName").filter(|v| !v.is_empty()),
         games: 0,
+        names: Vec::new(),
     };
     let Some(dir) = game_settings else {
         return out;
@@ -195,8 +213,13 @@ pub fn overrides(global: &str, game_settings: Option<&Path>) -> Overrides {
             key_in(&text, "ControllerPorts", "InputProfileName").is_some_and(|v| !v.is_empty());
         if own || profile {
             out.games += 1;
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                out.names.push(stem.to_string());
+            }
         }
     }
+    out.names.sort();
+    out.names.truncate(MAX_NAMES);
     out
 }
 

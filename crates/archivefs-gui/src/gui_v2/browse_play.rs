@@ -2449,11 +2449,14 @@ impl App {
                                     &game.title,
                                 );
                             }
-                            if super::controller_panel::applies_to_platform(&game.platform) {
+                            if let Some(target) =
+                                super::controller_panel::target_for_platform(&game.platform)
+                            {
                                 super::controller_panel::show(
                                     ui,
                                     &mut self.pcsx2_controller,
                                     id,
+                                    target,
                                 );
                             }
                             if super::ps2_style::applies_to_platform(&game.platform) {
