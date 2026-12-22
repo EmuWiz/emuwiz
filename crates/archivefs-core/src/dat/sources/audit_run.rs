@@ -320,8 +320,8 @@ pub struct DatAuditOutcome {
     /// text heuristic. `None` for a combined multi-source audit.
     #[serde(default)]
     pub catalogue_ecosystem: Option<DatEcosystem>,
-    /// Set by the library check for a TOSEC list that EmuWiz itself
-    /// downloaded, going by its own record of that download.
+    /// Set for a TOSEC list of X68000 disks that EmuWiz itself downloaded,
+    /// going by its own record of that download.
     #[serde(skip)]
     pub downloaded_disks: Option<crate::dat::dim_contents::DownloadedDisks>,
     /// A No-Intro representation stated by the DAT header and classified by
@@ -1063,6 +1063,14 @@ pub fn run_dat_audit_with_targets(
         report.summary = combined_summary(&report.entries);
     }
 
+    let downloaded_disks = super::super::dim_contents::is_x68000(request.platform.as_deref())
+        .then(|| {
+            super::super::dim_contents::DownloadedDisks::recorded(
+                &request.dat_path,
+                catalogue_sha256.as_deref()?,
+            )
+        })
+        .flatten();
     let outcome = DatAuditOutcome {
         source_id: request.source_id.clone(),
         source_display_name: request.source_display_name.clone(),
@@ -1078,7 +1086,7 @@ pub fn run_dat_audit_with_targets(
         catalogue_author,
         catalogue_homepage,
         catalogue_ecosystem,
-        downloaded_disks: None,
+        downloaded_disks,
         catalogue_variant,
         content: DatAuditContentOutcome {
             selection: content_selection,

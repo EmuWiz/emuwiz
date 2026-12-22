@@ -10372,6 +10372,9 @@ impl Database {
                     && let Some(name) = &persisted.canonical.canonical_dat_name
                 {
                     verified_current_names.insert(name.clone());
+                    // A game of several disks has a name no entry has.
+                    let entries = persisted.matched_entries.iter();
+                    verified_current_names.extend(entries.map(|entry| entry.game_name.clone()));
                     *verified_current_name_hits.entry(name.clone()).or_insert(0) += 1;
                 }
             }
@@ -10659,6 +10662,7 @@ impl Database {
                     ))
                 })?;
             if let Some(name) = persisted.canonical.canonical_dat_name {
+                names.extend(persisted.matched_entries.into_iter().map(|e| e.game_name));
                 names.insert(name);
             }
         }

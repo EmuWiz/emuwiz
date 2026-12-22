@@ -504,6 +504,11 @@ impl ManagedSourceStore {
         Ok(snapshots)
     }
 
+    /// The record of one download, checked with its file.
+    pub(crate) fn snapshot(&self, hash: &str) -> Result<ManagedSourceSnapshot> {
+        self.load_snapshot(hash)
+    }
+
     /// Returns snapshots that are eligible for rollback, in the same order as
     /// the store's persisted history.  Provider adapters use this instead of
     /// maintaining a second active-snapshot history of their own.

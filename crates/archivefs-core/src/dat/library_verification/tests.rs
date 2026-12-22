@@ -2475,3 +2475,164 @@ fn an_x68000_disk_that_cannot_be_read_again_is_not_called_unlisted() {
         t.unchecked[0].reason
     );
 }
+
+// ---- An entry that lists one file is not yet a whole game.
+
+/// The first game's saved state, by the check of the library and by checking
+/// the folder from the DATs page, which saves what the audit found.
+fn both_ways(make: impl Fn() -> Fixture, platform: &str, files: &[(&str, &[u8])]) -> [String; 2] {
+    let prepare = || {
+        let f = make();
+        f.add(1, "game.zip", Some(b"placeholder"), Some(platform));
+        f.zip_members("game.zip", files);
+        f
+    };
+    let state = |f: &Fixture| f.saved_state(1).map_or("none".into(), |(state, _)| state);
+    let checked = prepare();
+    checked.run_for(platform);
+    let page = prepare();
+    crate::dat::dim_contents::TEST_MANAGED_ROOT.set(Some(page.dir.path().to_path_buf()));
+    let outcome = run_dat_audit_with_targets(
+        &DatAuditRequest {
+            source_id: "synthetic".into(),
+            source_display_name: "Synthetic".into(),
+            dat_path: page.dat.clone(),
+            dat_kind: DatSourceKind::File,
+            scan_root: page.root.clone(),
+            limits: DatLimits::default(),
+            policy: None,
+            platform: Some(platform.into()),
+        },
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+        AuditCacheConfig::Disabled,
+        &AuditTargets::FolderWalk,
+    );
+    crate::dat::dim_contents::TEST_MANAGED_ROOT.set(None);
+    Database::open_or_create(&page.db)
+        .unwrap()
+        .persist_library_dat_identities_and_platforms_from_audit(&outcome.unwrap())
+        .unwrap();
+    [state(&checked), state(&page)]
+}
+
+/// `(game, file, contents)` rows as libretro's list for `system` writes them.
+fn list_for(system: &str, rows: &[(&str, &str, &[u8])]) -> String {
+    let games: String = rows
+        .iter()
+        .map(|(game, file, body)| {
+            format!(
+                "game (\n\tname \"{game}\"\n\trom ( name \"{file}\" size {} crc {:08X} sha1 {} )\n)\n",
+                body.len(),
+                crc_of(body),
+                sha1_hex(body).to_uppercase()
+            )
+        })
+        .collect();
+    format!("clrmamepro (\n\tname \"{system}\"\n\tdescription \"{system}\"\n)\n\n{games}")
+}
+
+const VERIFIED: &str = "verified_single_match";
+
+#[test]
+fn one_disk_of_several_is_never_verified_by_a_list_of_the_persons_own() {
+    let disk = raw_disk(3);
+    // The list knows the first disk only, and says so in either name.
+    for (game, file) in [
+        ("Game (Disk 1 of 2)", "Game (1990)(Maker)(Disk 1 of 2).dim"),
+        ("Game", "Game (1990)(Maker)(Disk 1 of 2).dim"),
+        ("GAME (DISK A)", "GAME.dim"),
+        ("Game", "Game (1990)(Maker)[Side B].dim"),
+    ] {
+        let list = libretro_list(&[(game, file, &disk)]);
+        for state in both_ways(|| Fixture::own_list(&list), X68000, &[("a.hdm", &disk)]) {
+            assert_ne!(state, VERIFIED, "{game} / {file}");
+        }
+    }
+}
+
+const X68000: &str = "Sharp X68000";
+
+#[test]
+fn one_disk_of_several_is_never_verified_by_the_downloaded_list() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    let make = || Fixture::downloaded_list(&list);
+    assert_eq!(
+        both_ways(make, X68000, &[("a.hdm", &one)]),
+        ["conflicting"; 2]
+    );
+    let both: [(&str, &[u8]); 2] = [("a.hdm", &one), ("b.hdm", &two)];
+    assert_eq!(both_ways(make, X68000, &both), [VERIFIED; 2]);
+}
+
+#[test]
+fn parts_that_only_show_beside_each_other_are_never_verified() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        ("Game", "Game (1990)(Maker)[city data 1].dim", &one),
+        ("Game", "Game (1990)(Maker)[city data 2].dim", &two),
+    ]);
+    for state in both_ways(|| Fixture::own_list(&list), X68000, &[("a.hdm", &one)]) {
+        assert_ne!(state, VERIFIED);
+    }
+}
+
+#[test]
+fn one_track_is_never_verified_as_the_whole_disc() {
+    let track = body(2352 * 20, 7);
+    for file in ["Disc Game (USA) (Track 02).bin", "Disc Game (USA).bin"] {
+        let list = list_for("Sega - Dreamcast", &[("Disc Game (USA)", file, &track)]);
+        for state in both_ways(|| Fixture::own_list(&list), "Dreamcast", &[(file, &track)]) {
+            assert_ne!(state, VERIFIED, "{file}");
+        }
+    }
+}
+
+#[test]
+fn a_whole_game_in_one_file_is_verified_either_way() {
+    let disk = raw_disk(3);
+    for file in [
+        "Game (1990)(Maker).dim",
+        "Game (1990)(Maker)(Disk 1 of 1)[a].dim",
+    ] {
+        let list = libretro_list(&[("Game", file, &disk)]);
+        for make in [Fixture::own_list, Fixture::downloaded_list] {
+            let states = both_ways(|| make(&list), X68000, &[("a.hdm", &disk)]);
+            assert_eq!(states, [VERIFIED; 2], "{file}");
+        }
+    }
+    let rom = body(32 * 1024, 5);
+    let name = "Cart Game (USA).md";
+    let list = list_for(
+        "Sega - Mega Drive - Genesis",
+        &[("Cart Game (USA)", name, &rom)],
+    );
+    let states = both_ways(|| Fixture::own_list(&list), "MegaDrive", &[(name, &rom)]);
+    assert_eq!(states, [VERIFIED; 2]);
+}
+
+#[test]
+fn several_disks_are_saved_under_the_games_name() {
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let list = libretro_list(&[
+        (SHORT, FILE_1, &one),
+        ("Game (Disk 2) (Disk B)", FILE_2, &two),
+    ]);
+    let listed = [as_dim(DISK_1, &one), as_dim(DISK_2, &two)];
+    for f in [Fixture::downloaded_list(&list), Fixture::x68000(&listed)] {
+        f.check_disks(&[("a.hdm", &one), ("b.hdm", &two)]);
+        let facts: serde_json::Value = serde_json::from_str(&f.saved_state(1).unwrap().1).unwrap();
+        assert_eq!(
+            facts["canonical"]["canonical_dat_name"],
+            "Game (1990)(Maker)"
+        );
+        // The entry that matched is still the one the list has.
+        let entry = facts["matched_entries"][0]["game_name"].as_str().unwrap();
+        assert!(entry.contains("(Disk 1"), "{entry}");
+    }
+}

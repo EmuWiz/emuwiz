@@ -275,10 +275,9 @@ pub(crate) fn tosec_download(
             continue;
         }
         return store
-            .list_snapshots()
-            .ok()?
-            .into_iter()
-            .find(|snapshot| snapshot.sha256 == digest && snapshot.source == source.reference)
+            .snapshot(digest)
+            .ok()
+            .filter(|snapshot| snapshot.source == source.reference)
             .map(|snapshot| snapshot.sha256);
     }
     None

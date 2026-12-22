@@ -243,12 +243,13 @@ pub(crate) fn not_read_again(path: &Path) -> UnhashedFile {
 
 /// The digest under which an answer from one catalogue is remembered. Raw
 /// disks are compared with DIM images now, so an answer about an X68000 game
-/// from before that is not the one the same catalogue gives today.
+/// from before that is not the one the same catalogue gives today; nor is one
+/// from before libretro's list could verify any (2).
 pub(crate) fn answer_digest(platform: &str, catalogue_sha256: &str) -> String {
     if !is_x68000(Some(platform)) {
         return catalogue_sha256.to_string();
     }
-    sha2::Sha256::digest(format!("raw disks as DIM\n{catalogue_sha256}"))
+    sha2::Sha256::digest(format!("raw disks as DIM 2\n{catalogue_sha256}"))
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -370,8 +371,39 @@ fn missing_files(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DownloadedDisks(BTreeSet<String>);
 
+#[cfg(test)]
+thread_local! {
+    /// Where a test keeps its downloaded catalogues.
+    pub(crate) static TEST_MANAGED_ROOT: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn managed_root() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = TEST_MANAGED_ROOT.with_borrow(Clone::clone) {
+        return Some(root);
+    }
+    super::updates::managed_dat_root().ok()
+}
+
 impl DownloadedDisks {
-    pub(crate) fn of(games: &[super::model::DatGameEntry]) -> Self {
+    /// The disks of the list at `path`, when EmuWiz's own record says that it
+    /// downloaded exactly these bytes.
+    pub(crate) fn recorded(path: &Path, sha256: &str) -> Option<Self> {
+        let store = managed_root()?.join("custom");
+        let recorded = super::libretro_source::tosec_download(path, &store)?;
+        (recorded == sha256).then(|| Self::read(path)).flatten()
+    }
+
+    /// Reads the entries as they are written: that one lists a single disk of
+    /// a game is what is counted here.
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let limits = super::limits::DatLimits::default();
+        let list = super::parsers::clrmamepro::parse_clrmamepro(path, limits).ok()?;
+        Some(Self::of(&list.dat.games))
+    }
+
+    fn of(games: &[super::model::DatGameEntry]) -> Self {
         let mut times: BTreeMap<&str, usize> = BTreeMap::new();
         for rom in games.iter().flat_map(|game| &game.roms) {
             *times.entry(&rom.name).or_default() += 1;
@@ -479,13 +511,29 @@ pub(crate) fn judge_archive<'a>(
         if games.len() > 1 {
             return None;
         }
+        // Several disks are the game, not its first disk.
+        let whole_game = games.keys().find(|game| game.of > 1);
+        let named = |game_name| whole_game.map_or(game_name, |game| game.title.clone());
         let verdict = match member.verdict.clone()? {
             AuditVerdict::Exact {
                 game_name,
                 rom_name,
-                ..
-            } if !likely.is_empty() => AuditVerdict::Probable {
+                algorithm,
+            } if likely.is_empty() => AuditVerdict::Exact {
+                game_name: named(game_name),
+                rom_name,
+                algorithm,
+            },
+            AuditVerdict::Exact {
                 game_name,
+                rom_name,
+                ..
+            }
+            | AuditVerdict::Probable {
+                game_name,
+                rom_name,
+            } => AuditVerdict::Probable {
+                game_name: named(game_name),
                 rom_name,
             },
             verdict => verdict,

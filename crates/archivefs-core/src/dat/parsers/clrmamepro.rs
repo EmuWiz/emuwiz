@@ -34,6 +34,8 @@ use super::super::model::{
 use super::super::parser::{DiagnosticSeverity, ParseError, ParseOutcome, ParseWarning};
 use encoding_rs::WINDOWS_1252;
 
+/// The entries as they are written. Whether one stands for a whole game is
+/// judged afterwards, by [`super::parse_dat_file`].
 pub fn parse_clrmamepro(path: &Path, limits: DatLimits) -> Result<ParseOutcome, ParseError> {
     parse_clrmamepro_with_sink(path, limits, super::EntrySink::collect())
 }
@@ -831,6 +833,7 @@ fn emit_game(
             // Fail-closed for set completeness (see
             // `DatGameEntry::unsupported_structure`): any nested block or
             // field this parser did not read, and the game may list more.
+            // An entry for one part of a game is marked once all are read.
             unsupported_structure: unread,
         })?;
     }
