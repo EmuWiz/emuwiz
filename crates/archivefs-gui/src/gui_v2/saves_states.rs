@@ -607,6 +607,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             ))
         });
         if workflows.show_save_vault(ui, advanced) {
+            super::setup_target::request(ui.ctx(), "PCSX2");
             app.go(Route::Section(Section::Emulators));
         }
         return;

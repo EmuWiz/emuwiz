@@ -2063,6 +2063,10 @@ impl NativeWorkflows {
             // Emulator Setup opens at that emulator's card, once.
             self.app.emulator_readiness.emulator_setup_focus =
                 Some(crate::EmulatorSetupFocus::Emulator(card.to_owned()));
+        } else if action == ReadinessAction::SetUpEmulator
+            && let Some(emulator) = super::setup_target::for_game(&self.shown_launch_input().input)
+        {
+            super::setup_target::request(context, emulator);
         }
         // An ordinary Play never inherits an earlier "Play once": that
         // one-time choice is dropped before it runs (and before the card is
@@ -5414,6 +5418,15 @@ impl NativeWorkflows {
                 return Some(Route::Section(super::routes::Section::History));
             }
             A::OpenEmulatorSetup => {
+                let emulator = super::setup_target::for_cheats(
+                    self.app
+                        .cheat_workflow
+                        .as_ref()
+                        .and_then(|workflow| workflow.platform.as_deref()),
+                );
+                if let Some(emulator) = emulator {
+                    super::setup_target::request(context, emulator);
+                }
                 return Some(Route::Section(super::routes::Section::Emulators));
             }
             A::MatchCandidates => self.app.start_cheat_candidate_match(context.clone()),
@@ -7790,7 +7803,7 @@ fn lifecycle_setup_installations(
     let (view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
     for projection in &view {
         ui.push_id(("emulator", &projection.emulator_id), |ui| {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            let card = egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&projection.emulator_id);
                 ui.label(lifecycle_primary_state_label(
@@ -7947,6 +7960,7 @@ fn lifecycle_setup_installations(
                 },
             );
             });
+            super::setup_target::reveal(ui, &projection.emulator_id, card.response.rect);
         });
     }
     ui.separator();

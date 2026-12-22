@@ -2549,6 +2549,7 @@ impl App {
                         .on_hover_text(super::tool_pages::rpcs3_installed::RPCS3_MISSING_GUIDANCE)
                         .clicked()
                 {
+                    super::setup_target::request(ui.ctx(), "RPCS3");
                     this.go(Route::Section(Section::Emulators));
                 }
             }

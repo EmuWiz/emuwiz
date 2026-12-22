@@ -74,12 +74,16 @@ pub struct LocalModPackagePageState {
 }
 
 impl LocalModPackagePageState {
-    /// Whether a Cemu or RPCS3 panel asked to open Emulator Setup (to
-    /// choose which copy Play uses) since the last call.
-    pub(crate) fn take_open_setup(&mut self) -> bool {
+    /// The emulator (Cemu or RPCS3) whose panel asked to open Emulator Setup
+    /// (to choose which copy Play uses) since the last call.
+    pub(crate) fn take_open_setup(&mut self) -> Option<&'static str> {
         let cemu = self.cemu.take_open_setup();
         let rpcs3 = self.rpcs3.take_open_setup();
-        cemu || rpcs3
+        if cemu {
+            Some("Cemu")
+        } else {
+            rpcs3.then_some("RPCS3")
+        }
     }
 }
 

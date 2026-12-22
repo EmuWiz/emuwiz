@@ -162,7 +162,7 @@ impl NativeWorkflows {
                         Some(crate::emulator_setup::play_copy::OPEN_SETUP),
                     )
                 {
-                    return Some(Route::Section(Section::Emulators));
+                    return Some(super::setup_target::route(ui.ctx(), "Dolphin"));
                 }
                 let chosen = workflow.selected_dolphin_profile_id.clone();
                 if chosen.as_deref().is_none_or(|id| {
@@ -205,7 +205,7 @@ impl NativeWorkflows {
         self.app
             .dolphin_texture_mod
             .take_open_emulator_setup()
-            .then_some(Route::Section(Section::Emulators))
+            .then(|| super::setup_target::route(ui.ctx(), "Dolphin"))
     }
 
     /// The PCSX2 Play uses, found on a worker with Play's own inputs (never
@@ -219,7 +219,7 @@ impl NativeWorkflows {
             &workflow.archive_path,
             crate::ready_game_identity(workflow),
         )
-        .then_some(Route::Section(Section::Emulators))
+        .then(|| super::setup_target::route(ui.ctx(), "PCSX2"))
     }
 
     /// The PPSSPP Play uses, found on a worker with Play's own inputs;
@@ -233,7 +233,7 @@ impl NativeWorkflows {
             &self.app.emulator_readiness.emulator_setup_overrides,
             crate::ready_game_identity(workflow),
         )
-        .then_some(Route::Section(Section::Emulators))
+        .then(|| super::setup_target::route(ui.ctx(), "PPSSPP"))
     }
 }
 

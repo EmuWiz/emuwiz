@@ -832,7 +832,8 @@ pub(super) fn show_mods_page(
                             discovery_identity(selected_game),
                         );
                         add_package(ui, &mut state.local, selected_game);
-                        if state.local.take_open_setup() {
+                        if let Some(emulator) = state.local.take_open_setup() {
+                            super::setup_target::request(ui.ctx(), emulator);
                             destination = Some(Route::Section(Section::Emulators));
                         }
                         super::patch_composition::show(

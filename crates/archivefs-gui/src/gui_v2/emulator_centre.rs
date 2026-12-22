@@ -154,9 +154,11 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
             )
             .clicked()
         {
+            super::setup_target::request(ui.ctx(), &tile.id);
             route = Some(DETAIL);
         }
         if tile.status.is_installed() && page_kit::secondary_button(ui, "Settings").clicked() {
+            super::setup_target::request(ui.ctx(), &tile.id);
             route = Some(DETAIL);
         }
         if tile.has_presets

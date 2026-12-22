@@ -13388,6 +13388,67 @@ fn emulator_setup_opens_at_the_requested_native_card_in_blue() {
     }
 }
 
+/// "Set up" on an emulator's tile opens Emulator Setup at that emulator's
+/// card, not at the top of the long page, and later draws leave the page alone.
+#[test]
+fn set_up_on_a_tile_opens_emulator_setup_at_that_emulator() {
+    use archivefs_core::emulator_lifecycle::LifecycleState::MultipleInstallations;
+    for wanted in ["Testemu02", "Testemu09", "Testemu14"] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.simple.enabled = true;
+        app.environment = Some(super::environment::EnvironmentSnapshot {
+            lifecycle: (1..=16)
+                .map(|n| lifecycle_fixture(&format!("Testemu{n:02}"), MultipleInstallations, 2))
+                .collect(),
+            ..Default::default()
+        });
+        app.router.current = Route::Section(Section::EmulatorsFamily);
+        let tall = [1280.0, 6000.0];
+        frame(&context, &mut app, tall);
+        let output = frame(&context, &mut app, tall);
+        let name = text_bounds(&output, wanted)[0];
+        let button = text_bounds(&output, "Set up")
+            .into_iter()
+            .filter(|rect| rect.min.y > name.max.y && rect.min.x > name.min.x - 10.0)
+            .min_by(|a, b| {
+                let far = |rect: &egui::Rect| rect.center().distance(name.center());
+                far(a).total_cmp(&far(b))
+            })
+            .expect("the tile's own button")
+            .center();
+        for pressed in [true, false] {
+            frame_with_events(
+                &context,
+                &mut app,
+                tall,
+                vec![
+                    egui::Event::PointerMoved(button),
+                    egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.router.current, Route::Section(Section::Emulators));
+        let window = [1280.0, 720.0];
+        let mut output = frame(&context, &mut app, window);
+        for _ in 0..60 {
+            output = frame(&context, &mut app, window);
+        }
+        let names = text_bounds(&output, wanted);
+        assert!(
+            names
+                .iter()
+                .any(|rect| rect.min.y > 60.0 && rect.max.y < 400.0),
+            "{wanted}'s card is not at the top of the view: {names:?}"
+        );
+    }
+}
+
 /// At 1280x720 a Museum title's Details and Play buttons are on screen
 /// without scrolling (CI run 47481600700: "Details" was not drawn at all).
 #[test]
