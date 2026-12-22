@@ -231,7 +231,6 @@ mod tests {
     use super::*;
     use archivefs_core::launch::{CandidatePreference, FirmwareReadiness, LaunchContentRef};
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture(
         code: i32,
@@ -247,8 +246,10 @@ mod tests {
         homebrew[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
         std::fs::write(&game, homebrew).unwrap();
         let executable = dir.path().join("RMG");
-        std::fs::write(&executable, format!("#!/bin/sh\nexit {code}\n")).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::launch_readiness_page::script_for_tests::write_executable(
+            &executable,
+            format!("#!/bin/sh\nexit {code}\n"),
+        );
         let roots = RmgProfileDiscoveryRoots {
             explicit_executables: vec![executable.clone()],
             path_env: None,

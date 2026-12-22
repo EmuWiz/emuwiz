@@ -455,6 +455,10 @@ pub struct DatValidationReport {
     /// read (or for a folder): the header is then not recorded.
     #[serde(skip)]
     pub parsed_observation: Option<String>,
+    /// Whether any entry has a checksum game files can be compared with.
+    /// `None` when nothing was parsed.
+    #[serde(skip)]
+    pub comparable_checksums: Option<bool>,
 }
 
 impl DatValidationReport {
@@ -480,6 +484,7 @@ impl DatValidationReport {
             observed_modified_subsec_nanos: modified_nanos,
             arcade_catalogue_revisions: arcade_catalogue_revisions(&self.files),
             header: None,
+            comparable_checksums: self.comparable_checksums,
         }
         .with_header(kind, &self.files, self.parsed_observation.as_deref())
     }
@@ -628,6 +633,7 @@ pub fn validate_dat_source(
         formats: Vec::new(),
         path_refusal: None,
         parsed_observation: None,
+        comparable_checksums: None,
     };
 
     if let Err(refusal) = validate_dat_path(&entry.path, entry.kind) {
@@ -680,12 +686,16 @@ pub fn validate_dat_source(
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
 
         let checkpoint = expected.checkpoint();
+        let mut comparable = false;
         let parsed = super::super::parsers::visit_dat_file_bound_raw(path, limits, &mut |game| {
+            comparable |= crate::dat::library_verification::has_comparable_checksum(&game);
             expected.extend_from(std::slice::from_ref(&game));
             Ok(())
         });
         let outcome = match parsed {
             Ok((parsed, digest)) => {
+                report.comparable_checksums =
+                    Some(comparable || report.comparable_checksums == Some(true));
                 if entry.kind == DatSourceKind::File {
                     expected.catalogue_sha256 = Some(digest);
                 }

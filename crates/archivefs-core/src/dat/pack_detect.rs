@@ -11,6 +11,7 @@
 //! and a ZIP of Redump DATs is not recognised here. Detection reads only the
 //! ZIP directory of top-level `.zip` files, opens nothing it does not need,
 //! and changes nothing.
+use crate::zip_open::{NameReader, ZipNames};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -21,6 +22,8 @@ const MIN_PACK_DATS: usize = 50;
 const MAX_ZIP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Most ZIPs looked into in one folder.
 const MAX_ZIPS: usize = 64;
+/// The time all the ZIPs of the folder together may take.
+const DETECT_TIME: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectedPackKind {
@@ -62,7 +65,11 @@ pub fn classify_entries<'a>(
         }
         let mut parts = lower.split('/').filter(|part| !part.is_empty());
         let first = parts.next().unwrap_or("");
-        if first == "tosec" {
+        // A release has `TOSEC`, `TOSEC-ISO` and `TOSEC-PIX` side by side.
+        let tosec_folder = first
+            .strip_prefix("tosec")
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()));
+        if tosec_folder {
             tosec += 1;
         } else if first == "no-intro" {
             no_intro += 1;
@@ -83,6 +90,7 @@ pub fn detect_packs(folder: &Path) -> Vec<DetectedPack> {
     let Ok(read) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
+    let reader = NameReader::new(DETECT_TIME, std::sync::Arc::default());
     let mut found = Vec::new();
     for entry in read.flatten().take(4096) {
         if found.len() >= MAX_ZIPS {
@@ -97,22 +105,13 @@ pub fn detect_packs(folder: &Path) -> Vec<DetectedPack> {
         if !is_zip || !meta.is_file() || meta.len() > MAX_ZIP_BYTES || meta.len() < 1024 * 1024 {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
+        // Only the end of the file is read: most ZIPs here are no pack.
+        let ZipNames::Listed(names) = reader.names(&path) else {
             continue;
         };
-        let Ok(mut archive) = zip::ZipArchive::new(file) else {
-            continue;
-        };
-        if archive.len() > 100_000 {
+        if names.len() > 100_000 {
             continue;
         }
-        let names: Vec<String> = (0..archive.len())
-            .filter_map(|index| {
-                let entry = archive.by_index_raw(index).ok()?;
-                let name = entry.name().ok()?;
-                Some(name.into_owned())
-            })
-            .collect();
         let Some((kind, dat_count)) = classify_entries(names.iter().map(String::as_str)) else {
             continue;
         };
@@ -155,6 +154,15 @@ mod tests {
         assert_eq!(
             classify_entries(no_intro.iter().map(String::as_str)),
             Some((DetectedPackKind::NoIntro, 60))
+        );
+        // Every part of a release is counted, not only its largest folder.
+        let mut release = names("TOSEC", 60);
+        release.extend(names("TOSEC-ISO", 30));
+        release.extend(names("TOSEC-PIX", 13));
+        release.extend(names("Tosecond", 9));
+        assert_eq!(
+            classify_entries(release.iter().map(String::as_str)),
+            Some((DetectedPackKind::Tosec, 103))
         );
         // Redump-looking, too small, or not a pack at all.
         let redump = names("Redump", 80);

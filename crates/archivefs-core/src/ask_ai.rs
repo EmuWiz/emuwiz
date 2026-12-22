@@ -21,7 +21,14 @@ pub const TIMEOUT: Duration = Duration::from_secs(45);
 /// How long to wait to reach the model at all. A model that is switched off
 /// refuses at once; this only bounds a computer that does not answer.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// Shown when nothing is listening at the saved address.
+/// Shown when nothing is listening at the saved address (the connection is
+/// refused at once): the person, or a streaming set-up, switched it off.
+pub const SWITCHED_OFF: &str =
+    "Your local AI is switched off. Mr Wizzy's ordinary help still works without it.";
+/// Shown when the saved address gives no answer at all in time.
+pub const NO_REPLY: &str =
+    "Your local AI did not answer in time. Mr Wizzy's ordinary help still works without it.";
+/// Shown for any other way the request could not even start.
 pub const NOT_RUNNING: &str =
     "The AI helper is not running right now. Mr Wizzy's built-in answers still work.";
 /// Shown when the model is reached but does not answer in time.
@@ -34,7 +41,9 @@ const MAX_REPLY_BYTES: u64 = 256 * 1024;
 /// Questions are cut to this many characters before they are redacted.
 const MAX_QUESTION_CHARS: usize = 600;
 
-const SYSTEM: &str = "You are Mr Wizzy, a friendly helper inside EmuWiz, a retro game \
+/// The fixed instruction that goes with every question; shown to the person
+/// under Details before anything is sent.
+pub const SYSTEM_INSTRUCTION: &str = "You are Mr Wizzy, a friendly helper inside EmuWiz, a retro game \
 collection manager. Give short, plain advice for an ordinary person. You can only advise: \
 never claim to have changed anything, and never invent menu names. If you are unsure, say so.";
 
@@ -111,9 +120,15 @@ fn build_prompt(
     question: &str,
     facts: Option<&[String]>,
 ) -> String {
-    let question: String = question.trim().chars().take(MAX_QUESTION_CHARS).collect();
+    // Redact first, then cut, so a cut can never split an address or an email
+    // into a piece the redactor no longer recognises.
+    let question: String = redactor
+        .text(question.trim())
+        .chars()
+        .take(MAX_QUESTION_CHARS)
+        .collect();
     let head = format!("Page: {}", redactor.text(page.trim()));
-    let tail = format!("Question: {}", redactor.text(&question));
+    let tail = format!("Question: {question}");
     let Some(facts) = facts else {
         return format!("{head}\n{tail}");
     };
@@ -150,7 +165,7 @@ pub fn run(
     if cancel.load(Ordering::SeqCst) {
         return None;
     }
-    let result = provider.ask(SYSTEM, prompt);
+    let result = provider.ask(SYSTEM_INSTRUCTION, prompt);
     if cancel.load(Ordering::SeqCst) {
         return None;
     }
@@ -169,12 +184,109 @@ impl Ask for OpenAiChat {
 /// What the person is told when the request itself failed.
 fn failure_message(error: &ureq::Error) -> String {
     match error {
-        ureq::Error::Timeout(which)
-            if !matches!(which, ureq::Timeout::Connect | ureq::Timeout::Resolve) =>
-        {
-            BUSY.into()
-        }
+        ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => NO_REPLY.into(),
+        ureq::Error::Timeout(_) => BUSY.into(),
+        ureq::Error::ConnectionFailed => SWITCHED_OFF.into(),
+        ureq::Error::Io(io) => match io.kind() {
+            std::io::ErrorKind::ConnectionRefused => SWITCHED_OFF.into(),
+            _ => NOT_RUNNING.into(),
+        },
         _ => NOT_RUNNING.into(),
+    }
+}
+
+/// What the person is told when the AI answered with an error status. A 400 or
+/// 404 usually means the saved model name is not one the server has.
+fn status_message(status: u16) -> String {
+    if matches!(status, 400 | 404) {
+        format!(
+            "The AI service answered with an error ({status}). The model name saved in AI settings may not exist there."
+        )
+    } else {
+        format!("The AI service answered with an error ({status}).")
+    }
+}
+
+/// Whether the saved address answers at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Up,
+    /// Nothing is listening: the connection is refused.
+    Off,
+    /// The address did not answer in time.
+    NoAnswer,
+}
+
+/// The saved address without any login, path or query: safe to show under
+/// Details. Never includes a key.
+#[must_use]
+pub fn display_address(base_url: &str) -> String {
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return String::new();
+    };
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+        _ => String::new(),
+    }
+}
+
+/// A quiet look at whether anything listens at a local address: connection
+/// attempts only, no request, bounded by `wait` in total. Call it off the
+/// window thread. A name can have several addresses (IPv6 first, say) and the
+/// real request tries them all, so the look does too. An address that is not
+/// local is never contacted and reads as `Off`.
+#[must_use]
+pub fn probe(base_url: &str, wait: Duration) -> Reach {
+    use std::net::ToSocketAddrs;
+    if !is_local_address(base_url) {
+        return Reach::Off;
+    }
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return Reach::Off;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return Reach::Off;
+    };
+    let Ok(addresses) = (host.trim_matches(['[', ']']), port).to_socket_addrs() else {
+        return Reach::Off;
+    };
+    probe_addresses(&addresses.collect::<Vec<_>>(), wait)
+}
+
+/// Tries each address in turn within `wait` in total, each with an equal share
+/// of the time left (so a first address that silently drops the connection
+/// cannot use it all): `Up` as soon as one answers, `NoAnswer` when none did and
+/// one ran out of time, else `Off`.
+fn probe_addresses(addresses: &[std::net::SocketAddr], wait: Duration) -> Reach {
+    probe_with(addresses, wait, |address, share| {
+        std::net::TcpStream::connect_timeout(address, share).map(|_| ())
+    })
+}
+
+fn probe_with(
+    addresses: &[std::net::SocketAddr],
+    wait: Duration,
+    connect: impl Fn(&std::net::SocketAddr, Duration) -> std::io::Result<()>,
+) -> Reach {
+    let deadline = std::time::Instant::now() + wait;
+    let mut timed_out = false;
+    for (index, address) in addresses.iter().enumerate() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let remaining = u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
+        match connect(address, left / remaining) {
+            Ok(()) => return Reach::Up,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => timed_out = true,
+            Err(_) => {}
+        }
+    }
+    if timed_out {
+        Reach::NoAnswer
+    } else {
+        Reach::Off
     }
 }
 
@@ -220,10 +332,7 @@ impl OpenAiChat {
             .send(body.to_string())
             .map_err(|error| failure_message(&error))?;
         if !(200..300).contains(&response.status().as_u16()) {
-            return Err(format!(
-                "The AI service answered with an error ({}).",
-                response.status().as_u16()
-            ));
+            return Err(status_message(response.status().as_u16()));
         }
         let mut bytes = Vec::new();
         response
@@ -304,8 +413,103 @@ mod tests {
         };
         let started = std::time::Instant::now();
         let result = provider(port).chat("s", "p", Duration::from_secs(2), Duration::from_secs(5));
-        assert_eq!(result, Err(NOT_RUNNING.to_string()));
+        assert_eq!(result, Err(SWITCHED_OFF.to_string()));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn an_error_answer_names_the_status_and_hints_at_the_model() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let result = provider(port).chat("s", "p", Duration::from_secs(2), Duration::from_secs(5));
+        let message = result.unwrap_err();
+        assert!(message.contains("(404)"), "{message}");
+        assert!(message.contains("model"), "{message}");
+        server.join().unwrap();
+        assert!(!status_message(500).contains("model"));
+    }
+
+    #[test]
+    fn the_quiet_look_follows_the_ai_off_and_back_on() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/v1");
+        assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Up);
+        drop(listener);
+        assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Off);
+        let _back = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert_eq!(probe(&url, Duration::from_secs(1)), Reach::Up);
+    }
+
+    #[test]
+    fn a_name_with_two_addresses_is_up_when_only_the_second_answers() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_address = open.local_addr().unwrap();
+        assert_eq!(
+            probe_addresses(&[closed, open_address], Duration::from_secs(1)),
+            Reach::Up
+        );
+        assert_eq!(
+            probe_addresses(&[closed], Duration::from_secs(1)),
+            Reach::Off
+        );
+        assert_eq!(probe_addresses(&[], Duration::from_secs(1)), Reach::Off);
+    }
+
+    #[test]
+    fn a_first_address_that_drops_the_connection_cannot_use_all_the_time() {
+        use std::net::SocketAddr;
+        let first: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let second: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let shares = std::sync::Mutex::new(Vec::new());
+        let wait = Duration::from_secs(2);
+        let reach = probe_with(&[first, second], wait, |address, share| {
+            shares.lock().unwrap().push(share);
+            if *address == first {
+                Err(std::io::ErrorKind::TimedOut.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(reach, Reach::Up);
+        let shares = shares.into_inner().unwrap();
+        // The first address was given half, so the second still had its turn.
+        assert!(shares[0] <= wait / 2, "{shares:?}");
+        assert!(
+            shares[1] >= wait / 2 - Duration::from_millis(200),
+            "{shares:?}"
+        );
+    }
+
+    #[test]
+    fn the_quiet_look_never_contacts_a_public_address() {
+        assert_eq!(
+            probe("https://api.example.com/v1", Duration::from_millis(200)),
+            Reach::Off
+        );
+    }
+
+    #[test]
+    fn the_address_shown_under_details_has_no_login_or_path() {
+        assert_eq!(
+            // Built in pieces so no source line looks like a login in a URL.
+            display_address(&format!("http://{}{}@192.168.1.5:8080/v1?k=1", "me", ":x")),
+            "http://192.168.1.5:8080"
+        );
+        assert_eq!(display_address("not a url"), "");
     }
 
     #[test]
@@ -505,6 +709,20 @@ mod tests {
         ] {
             assert!(!is_local_address(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_email_or_address_across_the_cut_is_never_left_partly_visible() {
+        let redactor = AiRedactor::default();
+        let filler = "a ".repeat(MAX_QUESTION_CHARS / 2 - 4);
+        let email = format!("{filler}write to person@example.com now");
+        let prompt = redacted_prompt(&redactor, "p", &email);
+        assert!(!prompt.contains("person@"), "{prompt}");
+        assert!(!prompt.contains("@exam"), "{prompt}");
+        let ip = format!("{filler}the box is 192.168.100.200 today");
+        let prompt = redacted_prompt(&redactor, "p", &ip);
+        assert!(!prompt.contains("192.168"), "{prompt}");
+        assert!(!prompt.contains("100.200"), "{prompt}");
     }
 
     #[test]

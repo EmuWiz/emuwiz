@@ -420,9 +420,15 @@ pub struct SaveLibrary {
     pub icons: BTreeMap<(PathBuf, String), vmu::VmuIcon>,
     /// Save folders left alone for the storage they are on.
     pub skipped: Vec<SkippedFolder>,
+    /// Folders that hold saves EmuWiz does not read yet (RetroArch's save
+    /// states), so an answer never takes them for "no saves".
+    pub not_read: Vec<SkippedFolder>,
     /// What could not be read, in plain words.
     pub problems: Vec<String>,
 }
+
+/// Why a RetroArch states folder is named but not read.
+pub const RETROARCH_STATES_NOT_READ: &str = "EmuWiz does not read RetroArch save states yet";
 
 /// Letters and digits only, upper case: `SLUS_203.12` and `SLUS-20312` agree.
 pub fn plain_code(code: &str) -> String {
@@ -617,13 +623,35 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
         }
         // Named if not read: it may say that saves are kept elsewhere.
         let file = config.join("retroarch.cfg");
-        library.may_read(guard, &file, "RetroArch settings", false);
+        let local = library.may_read(guard, &file, "RetroArch settings", false);
+        let mut states_folders = vec![config.join("states")];
         match catalogue::kept_in(config, home, guard) {
             Some((saves, states)) => {
-                library.save_folders.extend(states);
+                library.save_folders.extend(states.clone());
+                states_folders.extend(states);
                 retroarch_saves.extend(saves);
             }
-            None => library.save_folders.push(config.clone()),
+            None => {
+                library.save_folders.push(config.clone());
+                if local && !guard.place(&file).absent {
+                    library.problems.push(format!(
+                        "RetroArch settings could not be read, so where it keeps saves is not known: {}",
+                        file.display()
+                    ));
+                }
+            }
+        }
+        // RetroArch's states are not read: named, never taken for "none".
+        for folder in states_folders {
+            let place = guard.place(&folder);
+            if !place.absent && !library.not_read.iter().any(|known| known.path == folder) {
+                library.not_read.push(SkippedFolder {
+                    path: folder,
+                    what: "RetroArch save states".to_string(),
+                    storage: place.storage,
+                    because: RETROARCH_STATES_NOT_READ,
+                });
+            }
         }
     }
     for folder in retroarch_saves {
@@ -685,6 +713,7 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
     drop(allowed);
     note_refused(&mut library, refused_now.into_inner());
     library.skipped.sort();
+    library.not_read.sort();
     library.save_folders.sort();
     library.save_folders.dedup();
     library.problems.sort();

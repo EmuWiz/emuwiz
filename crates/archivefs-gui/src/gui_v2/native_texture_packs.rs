@@ -10,7 +10,7 @@ use archivefs_core::game_identity::{GameIdentityReport, IdentityPlatform};
 use eframe::egui;
 
 use super::{Activity, NativeWorkflows, Route, Section};
-use crate::emulator_setup::{DolphinProfilesState, Pcsx2ProfilesState};
+use crate::emulator_setup::DolphinProfilesState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Engine {
@@ -116,12 +116,12 @@ impl NativeWorkflows {
                 return None;
             }
         }
+        let _ = activity;
         match engine {
             Engine::Dolphin => self.show_dolphin_packs(ui),
-            Engine::Pcsx2 => self.show_pcsx2_packs(ui),
-            Engine::Ppsspp => self.show_ppsspp_packs(ui),
+            Engine::Pcsx2 => return self.show_pcsx2_packs(ui),
+            Engine::Ppsspp => return self.show_ppsspp_packs(ui),
         }
-        let _ = activity;
         None
     }
 
@@ -199,106 +199,32 @@ impl NativeWorkflows {
         }
     }
 
-    fn show_pcsx2_packs(&mut self, ui: &mut egui::Ui) {
-        let Some(workflow) = self.app.cheat_workflow.as_mut() else {
-            return;
-        };
-        match &self.app.emulator_readiness.pcsx2_profiles {
-            Pcsx2ProfilesState::NotScanned | Pcsx2ProfilesState::Error(_) => {
-                if let Pcsx2ProfilesState::Error(message) =
-                    &self.app.emulator_readiness.pcsx2_profiles
-                {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        format!("PCSX2 discovery failed: {message}"),
-                    );
-                }
-                if ui.button("Scan for PCSX2").clicked() {
-                    let context = ui.ctx().clone();
-                    self.app.start_pcsx2_profile_scan(context);
-                }
-            }
-            Pcsx2ProfilesState::Scanning { .. } => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Scanning PCSX2 profiles locally…");
-                });
-            }
-            Pcsx2ProfilesState::Ready(discovery) => {
-                if discovery.profiles.is_empty() {
-                    ui.label("No PCSX2 profile was found, so texture packs are unavailable. Nothing was created.");
-                    return;
-                }
-                let chosen = workflow.selected_pcsx2_profile_id.clone();
-                if chosen.as_deref().is_none_or(|id| {
-                    !discovery
-                        .profiles
-                        .iter()
-                        .any(|profile| profile.eligible && profile.profile_id == id)
-                }) {
-                    workflow.selected_pcsx2_profile_id = None;
-                    ui.label("Choose the PCSX2 profile to install into.");
-                }
-                for profile in &discovery.profiles {
-                    ui.push_id(("texture-pcsx2-profile", &profile.profile_id), |ui| {
-                        crate::cheats_mods::show_pcsx2_profile_card(
-                            ui,
-                            workflow,
-                            profile,
-                            &mut self.app.clipboard,
-                        );
-                    });
-                }
-                let Some(profile) = workflow
-                    .selected_pcsx2_profile_id
-                    .as_deref()
-                    .and_then(|id| {
-                        discovery
-                            .profiles
-                            .iter()
-                            .find(|profile| profile.eligible && profile.profile_id == id)
-                    })
-                else {
-                    return;
-                };
-                crate::pcsx2_texture_mod_page::show_pcsx2_texture_mod_panel(
-                    ui,
-                    &mut self.app.dolphin_texture_mod.pcsx2_texture_mod,
-                    &workflow.archive_path,
-                    profile,
-                    crate::ready_game_identity(workflow),
-                );
-            }
-        }
+    /// The PCSX2 Play uses, found on a worker with Play's own inputs (never
+    /// a separate scan); returns Emulator Setup when the player asks to
+    /// choose there.
+    fn show_pcsx2_packs(&mut self, ui: &mut egui::Ui) -> Option<Route> {
+        let workflow = self.app.cheat_workflow.as_ref()?;
+        crate::pcsx2_texture_mod_page::show_for_play_copy(
+            ui,
+            &mut self.app.dolphin_texture_mod.pcsx2_texture_mod,
+            &workflow.archive_path,
+            crate::ready_game_identity(workflow),
+        )
+        .then_some(Route::Section(Section::Emulators))
     }
 
-    fn show_ppsspp_packs(&mut self, ui: &mut egui::Ui) {
-        let Some(workflow) = self.app.cheat_workflow.as_ref() else {
-            return;
-        };
-        let profile =
-            self.app
-                .ppsspp_texture_mod
-                .eligible_profile(std::time::Instant::now(), || {
-                    let roots =
-                    archivefs_core::patch_manager::PpssppProfileDiscoveryRoots::from_environment()
-                        .ok()?;
-                    archivefs_core::patch_manager::discover_ppsspp_profiles(&roots)
-                        .profiles
-                        .into_iter()
-                        .find(|profile| profile.eligible)
-                });
-        let Some(profile) = profile else {
-            ui.label("No usable PPSSPP profile was found, so texture packs are unavailable. Nothing was created.");
-            return;
-        };
-        crate::ppsspp_texture_mod_page::show_ppsspp_texture_mod_panel(
+    /// The PPSSPP Play uses, found on a worker with Play's own inputs;
+    /// returns Emulator Setup when the player asks to choose there.
+    fn show_ppsspp_packs(&mut self, ui: &mut egui::Ui) -> Option<Route> {
+        let workflow = self.app.cheat_workflow.as_ref()?;
+        crate::ppsspp_texture_mod_page::show_for_play_copy(
             ui,
             &mut self.app.ppsspp_texture_mod,
             &workflow.archive_path,
-            &profile,
+            &self.app.emulator_readiness.emulator_setup_overrides,
             crate::ready_game_identity(workflow),
-        );
+        )
+        .then_some(Route::Section(Section::Emulators))
     }
 }
 

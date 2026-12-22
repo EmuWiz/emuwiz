@@ -105,6 +105,11 @@ pub struct DatSourceConfigEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_set_by: Option<String>,
 
+    /// `true` when EmuWiz must not set this catalogue's system by itself
+    /// again (see `DatSourceEntry::automatic_system_declined`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_automatic_declined: Option<bool>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
 
@@ -162,6 +167,10 @@ pub struct DatSourceConfigEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_header_observed: Option<String>,
 
+    /// `false` when no entry has a checksum game files can be compared with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_comparable_checksums: Option<bool>,
+
     /// Keys inside this entry that a newer build wrote.
     #[serde(flatten)]
     pub unknown_fields: toml::Table,
@@ -205,6 +214,7 @@ impl DatSourceConfigEntry {
             },
             platform_recognised_from: self.platform_recognised_from_header,
             platform_chosen_by_person: self.platform_set_by.as_deref() == Some("person"),
+            automatic_system_declined: self.platform_automatic_declined == Some(true),
             origin: self.origin,
             added_unix_seconds: self.added_unix_seconds,
             health: DatSourceHealth {
@@ -230,6 +240,7 @@ impl DatSourceConfigEntry {
                         ecosystem: self.health_header_ecosystem,
                         observed,
                     }),
+                comparable_checksums: self.health_comparable_checksums,
             },
             unknown_fields: self.unknown_fields,
         }
@@ -256,6 +267,7 @@ impl DatSourceConfigEntry {
                 .map(|receipt| receipt.platform.clone()),
             platform_set_by: (entry.platform.is_some() && entry.platform_chosen_by_person)
                 .then(|| "person".to_string()),
+            platform_automatic_declined: entry.automatic_system_declined.then_some(true),
             origin: entry.origin.clone(),
             added_unix_seconds: entry.added_unix_seconds,
             health_state: entry.health.state,
@@ -286,6 +298,7 @@ impl DatSourceConfigEntry {
                 .header
                 .as_ref()
                 .map(|header| header.observed.clone()),
+            health_comparable_checksums: entry.health.comparable_checksums,
             unknown_fields: entry.unknown_fields.clone(),
         }
     }
