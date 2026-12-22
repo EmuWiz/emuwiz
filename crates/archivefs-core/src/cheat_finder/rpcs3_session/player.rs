@@ -1,6 +1,7 @@
 //! Starting a Cheat Finder session on the player's own RPCS3, from a game
 //! file alone: the one way in for the command line and for Blue.
 
+use crate::emulator_install_choice::{self, Choice};
 use std::path::{Path, PathBuf};
 
 use super::super::finder::StartFailure;
@@ -103,12 +104,48 @@ pub fn program_of(content: &Path) -> Option<PathBuf> {
         .find(|file| std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()))
 }
 
+/// Whether the player's RPCS3 has an update of this game installed (its own
+/// copy of the game under `dev_hdd0/game`), which a session does not run.
+/// A game that is itself installed there is not an update.
+fn update_installed(config: &Path, title_id: &str, content: &Path) -> bool {
+    let installed = config.join("dev_hdd0/game").join(title_id);
+    !content.starts_with(&installed)
+        && std::fs::symlink_metadata(installed.join("PARAM.SFO")).is_ok_and(|m| m.is_file())
+}
+
 /// What a look at the player's RPCS3 found for one game (read only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
+    /// An update of this game is installed; a session runs without it.
+    pub update_installed: bool,
     pub title_id: String,
     /// The player has saves of this game that a session can start from.
     pub has_saves: bool,
+}
+
+/// Why Cheat Finder cannot use the RPCS3 the player chose for Play, if it
+/// cannot. Cheat Finder runs the RPCS3 Flatpak only; it never starts another
+/// copy in place of the chosen one.
+pub fn chosen_copy_problem(chosen: Option<&Choice>) -> Option<String> {
+    match chosen {
+        None => None,
+        Some(Choice::Flatpak { app_id }) if app_id == APP_ID => None,
+        Some(Choice::Flatpak { app_id }) => Some(format!(
+            "You chose the RPCS3 Flatpak {app_id} for Play. Cheat Finder can use only the RPCS3 \
+             Flatpak ({APP_ID}) for now, so it did not start. Choose that one in Emulator Setup \
+             to use Cheat Finder with it"
+        )),
+        Some(Choice::Path { path }) => Some(format!(
+            "You chose the RPCS3 at {} for Play. Cheat Finder can use only the RPCS3 Flatpak \
+             ({APP_ID}) for now, so it did not start. Choose the Flatpak in Emulator Setup to \
+             use Cheat Finder with it",
+            path.display()
+        )),
+    }
+}
+
+fn copy_check() -> Result<(), String> {
+    chosen_copy_problem(emulator_install_choice::get("RPCS3").as_ref()).map_or(Ok(()), Err)
 }
 
 fn rpcs3_config() -> Result<PathBuf, String> {
@@ -122,6 +159,7 @@ fn rpcs3_config() -> Result<PathBuf, String> {
 /// A read-only look at the player's RPCS3 for `content`: the game, the
 /// firmware and the game's saves. Starts nothing and changes nothing.
 pub fn look(content: &Path) -> Result<Look, String> {
+    copy_check()?;
     let config = rpcs3_config()?;
     let program = program_of(content).ok_or_else(|| {
         "EmuWiz found no PlayStation 3 program (EBOOT.BIN) at that place".to_string()
@@ -144,6 +182,7 @@ pub fn look(content: &Path) -> Result<Look, String> {
             .any(|e| e.file_name().to_string_lossy().starts_with(&title_id))
     });
     Ok(Look {
+        update_installed: update_installed(&config, &title_id, &program),
         title_id,
         has_saves,
     })
@@ -156,6 +195,7 @@ pub fn start_for_player(
     parent: PathBuf,
     options: &Rpcs3Start,
 ) -> Result<StandaloneRun<Rpcs3Emulator>, StartFailure> {
+    copy_check().map_err(refusal)?;
     let profile = profiles::by_id(RPCS3_PROFILE_ID)
         .ok_or_else(|| refusal("Cheat Finder has no PlayStation 3 support in this version"))?;
     let home = std::env::var_os("HOME")
@@ -224,6 +264,7 @@ pub fn start_for_player(
             dev_flash,
             exdata: exdata.is_dir().then_some(exdata),
             savedata: savedata.is_dir().then_some(savedata),
+            update_installed: update_installed(&config, &title_id, &content),
         },
         &title_id,
         output,
@@ -256,6 +297,31 @@ pub fn start_for_player(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_rpcs3_flatpak_can_be_used_and_another_choice_is_refused_in_words() {
+        assert_eq!(chosen_copy_problem(None), None);
+        let own = Choice::Flatpak {
+            app_id: APP_ID.into(),
+        };
+        assert_eq!(chosen_copy_problem(Some(&own)), None);
+        let path = Choice::Path {
+            path: "/opt/rpcs3/rpcs3".into(),
+        };
+        let said = chosen_copy_problem(Some(&path)).unwrap();
+        assert!(
+            said.contains("/opt/rpcs3/rpcs3") && said.contains("did not start"),
+            "{said}"
+        );
+        let other = Choice::Flatpak {
+            app_id: "org.example.Rpcs3".into(),
+        };
+        assert!(
+            chosen_copy_problem(Some(&other))
+                .unwrap()
+                .contains("org.example.Rpcs3")
+        );
+    }
 
     fn sfo(title: &str) -> Vec<u8> {
         // header(20) + one entry(16) + key table + data table

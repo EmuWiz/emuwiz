@@ -94,7 +94,35 @@ pub struct Rpcs3Files {
     pub exdata: Option<PathBuf>,
     /// The player's save folder (`savedata`): this game's folders are copied.
     pub savedata: Option<PathBuf>,
+    /// The player's RPCS3 has an update of this game installed. A session
+    /// runs the game as its own files are, without that update.
+    pub update_installed: bool,
 }
+
+/// What a session needs to read of the game: the folder that holds it, so
+/// that a disc or folder game finds its other files, or the program itself
+/// when it stands alone. Always shared read-only. A place that is too short
+/// to be a game's own folder (a whole drive, the home folder) is never
+/// shared.
+pub fn game_root(content: &Path) -> PathBuf {
+    let game = (content.file_name().is_some_and(|n| n == "EBOOT.BIN"))
+        .then(|| content.parent())
+        .flatten()
+        .filter(|usrdir| usrdir.file_name().is_some_and(|n| n == "USRDIR"))
+        .and_then(Path::parent);
+    let root = match game {
+        Some(g) if g.file_name().is_some_and(|n| n == "PS3_GAME") => g.parent(),
+        other => other,
+    };
+    match root {
+        Some(r) if r.components().count() >= 4 => r.to_path_buf(),
+        _ => content.to_path_buf(),
+    }
+}
+
+/// Said before the start when the player's RPCS3 holds an update.
+pub const UPDATE_NOTE: &str =
+    "This game has an update installed in your RPCS3. The session runs the game without it.";
 
 /// How the session shows and plays the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,7 +365,7 @@ impl StandaloneEmulator for Rpcs3Emulator {
             app_id: APP_ID.into(),
             commit: Some(self.flatpak.commit.clone()),
             read_write: vec![scratch.to_path_buf()],
-            read_only: vec![content.to_path_buf()],
+            read_only: vec![game_root(content)],
             devices: self.flatpak.devices,
             must_not_write,
             inside_environment: Vec::new(),
@@ -373,6 +401,9 @@ impl StandaloneEmulator for Rpcs3Emulator {
             self.bring_saves(&config.join("dev_hdd0/home/00000001/savedata"))?;
         } else {
             self.notes.push(FRESH.to_string());
+        }
+        if self.files.update_installed {
+            self.notes.push(UPDATE_NOTE.to_string());
         }
         let settings = self.settings(&socket)?;
         std::fs::write(config.join("config.yml"), settings)

@@ -187,6 +187,13 @@ impl App {
         {
             xemu.poll();
         }
+        if let Some(ps3) = self
+            .mods
+            .finder_page_mut()
+            .and_then(|page| page.ps3.as_mut())
+        {
+            ps3.poll();
+        }
         let Some(page) = self.mods.finder_page() else {
             return;
         };
@@ -709,6 +716,15 @@ fn ps3_before(
     ps3: &Ps3Standalone,
     click: &mut impl FnMut(Action),
 ) {
+    if ps3.looking.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Looking at your RPCS3 and this game…");
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+        return;
+    }
     if let Some(why) = &ps3.problem {
         ui.colored_label(ui.visuals().warn_fg_color, why);
         if ui.button("Check again").clicked() {
@@ -729,6 +745,9 @@ fn ps3_before(
         click(Action::SetFresh(fresh));
     }
     ui.label(ps3.saves_line());
+    if ps3.update_installed {
+        ui.label(archivefs_core::cheat_finder::rpcs3_session::UPDATE_NOTE);
+    }
     ui.strong(super::ps3::SESSION_ONLY);
     ui.weak(
         "Values you find can be changed while the game runs, and are checked and read back. \

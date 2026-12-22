@@ -14,6 +14,7 @@ fn emulator(output: Output) -> Rpcs3Emulator {
             dev_flash: "/nowhere/dev_flash".into(),
             exdata: None,
             savedata: None,
+            update_installed: false,
         },
         "NPEB00526",
         output,
@@ -104,4 +105,30 @@ fn copying_a_tree_refuses_a_link() {
     std::os::unix::fs::symlink("/etc", from.join("link")).unwrap();
     assert!(copy_tree(&from, &root.join("bad")).is_err());
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_disc_or_folder_game_shares_its_own_folder_and_a_lone_program_only_itself() {
+    let game = |p: &str| game_root(Path::new(p));
+    assert_eq!(
+        game("/mnt/games/ps3/NPEB00526/PS3_GAME/USRDIR/EBOOT.BIN"),
+        Path::new("/mnt/games/ps3/NPEB00526")
+    );
+    assert_eq!(
+        game("/mnt/games/ps3/NPEB00526/USRDIR/EBOOT.BIN"),
+        Path::new("/mnt/games/ps3/NPEB00526")
+    );
+    // A lone program, or a place too short to be a game's folder: itself.
+    assert_eq!(
+        game("/mnt/games/ps3/EBOOT.BIN"),
+        Path::new("/mnt/games/ps3/EBOOT.BIN")
+    );
+    assert_eq!(
+        game("/a/PS3_GAME/USRDIR/EBOOT.BIN"),
+        Path::new("/a/PS3_GAME/USRDIR/EBOOT.BIN")
+    );
+    assert_eq!(
+        game("/home/me/USRDIR/EBOOT.BIN"),
+        Path::new("/home/me/USRDIR/EBOOT.BIN")
+    );
 }

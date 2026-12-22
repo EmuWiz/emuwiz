@@ -4,11 +4,12 @@
 //! `archivefs_core::cheat_finder::rpcs3_session::player::start_for_player`.
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use archivefs_core::cheat_finder::rpcs3_session::player::{Look, Rpcs3Start};
 
 /// Said before the player starts searching, never only after a find.
-pub(super) const SESSION_ONLY: &str = "Most values found in PS3 games only last for this session.";
+pub(super) const SESSION_ONLY: &str = "Values found in PS3 games only last for this session.";
 
 /// Said before the start, never only after it.
 pub(super) const WITHOUT_SAVES: &str =
@@ -16,6 +17,22 @@ pub(super) const WITHOUT_SAVES: &str =
 /// Said with the saves choice.
 pub(super) const WITH_SAVES: &str = "Copies of your saves of this game are used; your own saves are only read. Progress made in \
      the session isn't kept.";
+
+type Looked = Result<Look, String>;
+
+/// A look that is still being made on its own thread.
+#[derive(Debug, Clone)]
+pub(in crate::gui_v2) struct Looking {
+    answer: Arc<OnceLock<Looked>>,
+}
+
+impl PartialEq for Looking {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.answer, &other.answer)
+    }
+}
+
+impl Eq for Looking {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::gui_v2) struct Ps3Standalone {
@@ -25,17 +42,57 @@ pub(in crate::gui_v2) struct Ps3Standalone {
     pub fresh: bool,
     /// The player has saves of this game to start from.
     pub has_saves: bool,
+    /// The player's RPCS3 has an update of this game, which a session does
+    /// not run. Said before the start.
+    pub update_installed: bool,
     /// Why a session cannot start, when it cannot.
     pub problem: Option<String>,
+    /// The look is still being made: it reads the game's drive, so it never
+    /// runs on the window's thread.
+    pub looking: Option<Looking>,
 }
 
 impl Ps3Standalone {
-    /// A look at what is installed (a few small local folders, read only).
+    /// Starts looking with `look`, on its own thread (never the window's:
+    /// the game may be on a slow or remote drive).
+    pub(super) fn look(content: PathBuf, look: impl FnOnce() -> Looked + Send + 'static) -> Self {
+        let answer = Arc::new(OnceLock::new());
+        let slot = Arc::clone(&answer);
+        let started = std::thread::Builder::new()
+            .name("cheat-finder-ps3-look".into())
+            .spawn(move || {
+                let _ = slot.set(look());
+            });
+        let mut page = Self::from_look(content, Err(String::new()));
+        page.fresh = false;
+        match started {
+            Ok(_) => {
+                page.problem = None;
+                page.looking = Some(Looking { answer });
+            }
+            Err(_) => {
+                page.problem = Some("EmuWiz could not look at what is installed".into());
+            }
+        }
+        page
+    }
+
+    /// The look at the player's RPCS3 and the game (read only).
     pub(super) fn look_at_players(content: PathBuf) -> Self {
-        Self::from_look(
-            content.clone(),
-            archivefs_core::cheat_finder::rpcs3_session::player::look(&content),
-        )
+        let path = content.clone();
+        Self::look(content, move || {
+            archivefs_core::cheat_finder::rpcs3_session::player::look(&path)
+        })
+    }
+
+    /// Takes the look's answer once it is in. Never waits.
+    pub(super) fn poll(&mut self) {
+        let Some(looked) = self.looking.as_ref().and_then(|l| l.answer.get().cloned()) else {
+            return;
+        };
+        let fresh = self.fresh;
+        *self = Self::from_look(self.content.clone(), looked);
+        self.fresh = fresh || !self.has_saves;
     }
 
     pub(super) fn from_look(content: PathBuf, look: Result<Look, String>) -> Self {
@@ -44,13 +101,17 @@ impl Ps3Standalone {
                 content,
                 fresh: !look.has_saves,
                 has_saves: look.has_saves,
+                update_installed: look.update_installed,
                 problem: None,
+                looking: None,
             },
             Err(why) => Self {
                 content,
                 fresh: true,
                 has_saves: false,
+                update_installed: false,
                 problem: Some(why),
+                looking: None,
             },
         }
     }
@@ -58,12 +119,12 @@ impl Ps3Standalone {
     pub(super) fn look_again(self) -> Self {
         let fresh = self.fresh;
         let mut again = Self::look_at_players(self.content);
-        again.fresh = fresh || !again.has_saves;
+        again.fresh = fresh;
         again
     }
 
     pub(super) fn may_start(&self) -> bool {
-        self.problem.is_none()
+        self.problem.is_none() && self.looking.is_none()
     }
 
     /// The text that goes with the player's choice.
@@ -93,15 +154,14 @@ mod tests {
     fn found(has_saves: bool) -> Result<Look, String> {
         Ok(Look {
             title_id: "NPEB00526".into(),
+            update_installed: false,
             has_saves,
         })
     }
 
     #[test]
     fn the_session_only_limit_is_said_before_searching() {
-        assert!(
-            SESSION_ONLY.starts_with("Most values found in PS3 games only last for this session")
-        );
+        assert!(SESSION_ONLY.starts_with("Values found in PS3 games only last for this session"));
     }
 
     #[test]
@@ -113,10 +173,44 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_update_is_known_before_the_start() {
+        let look = Ok(Look {
+            title_id: "NPEB00526".into(),
+            update_installed: true,
+            has_saves: false,
+        });
+        assert!(Ps3Standalone::from_look("/g".into(), look).update_installed);
+    }
+
+    #[test]
     fn without_saves_the_text_says_so_before_the_start() {
         let page = Ps3Standalone::from_look("/g".into(), found(false));
         assert_eq!(page.saves_line(), WITHOUT_SAVES);
         assert!(page.start(false).fresh);
+    }
+
+    #[test]
+    fn the_look_answers_from_its_own_thread_and_the_start_waits_for_it() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let mut page = Ps3Standalone::look("/g".into(), move || {
+            let _ = wait.recv();
+            found(true)
+        });
+        assert!(page.looking.is_some() && !page.may_start());
+        page.poll();
+        assert!(
+            page.looking.is_some(),
+            "no answer yet, and poll did not wait"
+        );
+        go.send(()).unwrap();
+        for _ in 0..200 {
+            page.poll();
+            if page.looking.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(page.looking.is_none() && page.may_start() && page.has_saves);
     }
 
     #[test]
