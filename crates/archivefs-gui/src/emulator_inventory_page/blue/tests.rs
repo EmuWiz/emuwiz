@@ -165,7 +165,7 @@ fn render(page: &mut EmulatorInventoryPageState) -> String {
     rendered
 }
 
-/// Drives check → preview → (optional typed confirmation) in the page.
+/// Drives check to preview to (optional typed confirmation) in the page.
 fn review(page: &mut EmulatorInventoryPageState, installation: &EmulatorInstallation) {
     let ctx = egui::Context::default();
     page.start_check(&ctx);
@@ -401,7 +401,7 @@ fn progress_is_shown_while_a_worker_runs_and_controls_pause() {
         "Looking up the official download and its published checksum…",
         move |_| {
             let _ = hold.recv();
-            JobDone::Checked(UpdateReport::default())
+            JobDone::Checked(UpdateReport::default(), Box::default(), Vec::new())
         },
     );
     let shown = render(&mut page);

@@ -19,12 +19,32 @@ use archivefs_core::patch_manager::{
 };
 use eframe::egui;
 
+use crate::emulator_setup::play_copy::{self, PlayCopy, PlayCopyLookup, SameCopy};
 use crate::ui::components as widgets;
+
+/// Which PCSX2 Play uses now. Production: `pcsx2_play_copy_now`.
+pub(crate) type FindPlayCopy = fn() -> PlayCopy<Pcsx2Profile>;
+
+/// Play's own lookup; in tests, which have no config isolation, nothing is
+/// found unless a test supplies `find_play_copy`.
+fn default_find() -> FindPlayCopy {
+    if cfg!(test) {
+        || PlayCopy::NotFound
+    } else {
+        play_copy::pcsx2_play_copy_now
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Pcsx2TextureModPageState {
     key: Option<(PathBuf, String)>,
     stage: Option<Stage>,
+    /// Which PCSX2 Play uses, found on a worker.
+    play_copy: PlayCopyLookup<Pcsx2Profile>,
+    /// The copy the pack was chosen for; the install rechecks it.
+    planned_copy: Option<SameCopy>,
+    /// Replaces `pcsx2_play_copy_now` (tests never look at the real machine).
+    pub(crate) find_play_copy: Option<FindPlayCopy>,
 }
 
 enum Stage {
@@ -502,6 +522,7 @@ pub(crate) fn show_pcsx2_texture_mod_panel(
     state: &mut Pcsx2TextureModPageState,
     archive: &Path,
     profile: &Pcsx2Profile,
+    same_copy: &SameCopy,
     report: Option<&GameIdentityReport>,
 ) {
     state.sync(archive, profile);
@@ -540,6 +561,7 @@ pub(crate) fn show_pcsx2_texture_mod_panel(
                     std::thread::spawn(move || {
                         let _ = sender.send(rfd::FileDialog::new().pick_folder());
                     });
+                    state.planned_copy = Some(same_copy.clone());
                     state.stage = Some(Stage::Picking {
                         receiver,
                         archive: archive.to_path_buf(),
@@ -572,7 +594,12 @@ pub(crate) fn show_pcsx2_texture_mod_panel(
                 )
                 .clicked()
                 {
-                    state.stage = Some(spawn_apply(transaction, destination));
+                    state.stage = Some(spawn_apply(
+                        transaction,
+                        destination,
+                        state.planned_copy.clone(),
+                        state.find_play_copy.unwrap_or_else(default_find),
+                    ));
                 } else {
                     state.stage = Some(Stage::Preview {
                         plan,
@@ -676,35 +703,90 @@ fn undo_preview(journal: &Path, destination: PathBuf, backup_root: &Path, back: 
     }
 }
 
-fn spawn_apply(plan: SharedTransactionPlan, destination: PathBuf) -> Stage {
+/// The texture-pack panel for the PCSX2 Play uses: the answer comes from a
+/// worker with Play's own inputs (managed AppImages, the saved choice).
+/// Until it arrives the panel says it is checking; any answer but one copy
+/// is explained and nothing is offered. Returns whether "Open Emulator
+/// Setup" was pressed.
+pub(crate) fn show_for_play_copy(
+    ui: &mut egui::Ui,
+    state: &mut Pcsx2TextureModPageState,
+    archive: &Path,
+    report: Option<&GameIdentityReport>,
+) -> bool {
+    let find = state.find_play_copy.unwrap_or_else(default_find);
+    let answer = state.play_copy.answer(std::time::Instant::now(), find);
+    if state.play_copy.is_running() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    match answer {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking which PCSX2 Play uses…");
+            });
+            false
+        }
+        Some(PlayCopy::Exact(profile, same_copy)) => {
+            show_pcsx2_texture_mod_panel(ui, state, archive, &profile, &same_copy, report);
+            false
+        }
+        Some(other) => play_copy::show_unanswered(ui, "PCSX2", &other),
+    }
+}
+
+/// Installs on a worker, after checking there that Play still uses the
+/// PCSX2 (`find`) the pack was chosen for; otherwise nothing is written.
+fn spawn_apply(
+    plan: SharedTransactionPlan,
+    destination: PathBuf,
+    planned: Option<SameCopy>,
+    find: impl FnOnce() -> PlayCopy<Pcsx2Profile> + Send + 'static,
+) -> Stage {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = (|| {
+        let result = install_if_still_the_copy(&plan, planned.as_ref(), &find(), || {
             let history_root = default_shared_history_root().map_err(|e| e.detail)?;
             let backup_root = default_shared_backup_root().map_err(|e| e.detail)?;
-            Ok::<_, String>(execute_pcsx2_texture_pack_apply(
-                &plan,
-                &SharedApplyOptions {
-                    dry_run: false,
-                    confirmation: Some(SharedApplyConfirmation {
-                        plan_id: plan.plan_id.clone(),
-                        general_approved: true,
-                        replacement_approved: true,
-                    }),
-                    operation_id: generate_shared_operation_id(),
-                    timestamp_unix_seconds: now(),
-                    current_context: plan.context.clone(),
-                    history_root,
-                    backup_root,
-                },
-            ))
-        })();
+            Ok((history_root, backup_root))
+        });
         let _ = sender.send(result);
     });
     Stage::Applying {
         receiver,
         destination,
     }
+}
+
+/// The install worker's body: refuses, writing nothing, unless `now` is
+/// still the copy `planned` (folder and program) the pack was chosen for.
+/// `roots` gives the history and backup folders.
+fn install_if_still_the_copy(
+    plan: &SharedTransactionPlan,
+    planned: Option<&SameCopy>,
+    now: &PlayCopy<Pcsx2Profile>,
+    roots: impl FnOnce() -> Result<(PathBuf, PathBuf), String>,
+) -> Result<Pcsx2TexturePackApplyResult, String> {
+    let planned = planned.ok_or_else(|| play_copy::changed_sentence("PCSX2"))?;
+    play_copy::still_the_copy("PCSX2", planned, now)?;
+    let (history_root, backup_root) = roots()?;
+    Ok(execute_pcsx2_texture_pack_apply(
+        plan,
+        &SharedApplyOptions {
+            dry_run: false,
+            confirmation: Some(SharedApplyConfirmation {
+                plan_id: plan.plan_id.clone(),
+                general_approved: true,
+                replacement_approved: true,
+            }),
+            operation_id: generate_shared_operation_id(),
+            timestamp_unix_seconds: self::now(),
+            current_context: plan.context.clone(),
+            history_root,
+            backup_root,
+        },
+    ))
 }
 
 fn spawn_rollback(preview: SharedRollbackPreview) -> Stage {
@@ -758,6 +840,16 @@ mod tests {
         }
     }
 
+    /// What makes the fixture profile the copy Play uses.
+    fn copy() -> SameCopy {
+        SameCopy {
+            folder: PathBuf::from("/disposable/PCSX2"),
+            program: PathBuf::from("/disposable/bin/pcsx2-qt"),
+            launch: archivefs_core::launch::installation::LaunchInstallation::Native,
+            data: None,
+        }
+    }
+
     /// The page after the install worker reported `apply` and `rollback`.
     fn state_after(
         apply: SharedApplyResult,
@@ -773,6 +865,7 @@ mod tests {
                 receiver,
                 destination: PathBuf::from("/disposable/destination"),
             }),
+            ..Default::default()
         };
         assert!(state.poll());
         assert!(matches!(state.stage, Some(Stage::Applied { .. })));
@@ -782,7 +875,9 @@ mod tests {
     /// One frame of the whole panel, as the user sees it.
     fn panel_text(state: &mut Pcsx2TextureModPageState) -> String {
         let profile = profile();
-        render(|ui| show_pcsx2_texture_mod_panel(ui, state, Path::new(ARCHIVE), &profile, None))
+        render(|ui| {
+            show_pcsx2_texture_mod_panel(ui, state, Path::new(ARCHIVE), &profile, &copy(), None)
+        })
     }
 
     fn panel_after(apply: SharedApplyResult, rollback: Option<SharedRollbackResult>) -> String {
@@ -1235,6 +1330,7 @@ mod tests {
                 destination: PathBuf::from("/disposable/destination"),
                 back: Box::new(back),
             }),
+            ..Default::default()
         };
         let text = panel_text(&mut state);
         assert!(text.contains("Undo refused"), "{text}");
@@ -1266,6 +1362,7 @@ mod tests {
         let mut state = Pcsx2TextureModPageState {
             key: None,
             stage: Some(Stage::RollingBack(receiver)),
+            ..Default::default()
         };
         assert!(state.poll());
         let Some(Stage::Failed(detail)) = state.stage else {
@@ -1410,6 +1507,7 @@ mod tests {
                         receiver,
                         destination: self.destination(),
                     }),
+                    ..Default::default()
                 };
                 assert!(state.poll());
                 state
@@ -1418,7 +1516,14 @@ mod tests {
             fn text(&self, state: &mut Pcsx2TextureModPageState) -> String {
                 let profile = self.profile();
                 render(|ui| {
-                    show_pcsx2_texture_mod_panel(ui, state, Path::new(ARCHIVE), &profile, None)
+                    show_pcsx2_texture_mod_panel(
+                        ui,
+                        state,
+                        Path::new(ARCHIVE),
+                        &profile,
+                        &copy(),
+                        None,
+                    )
                 })
             }
 
@@ -1530,6 +1635,70 @@ mod tests {
         /// destination was replaced. The page reads the engine's recorded
         /// publication, so it must require recovery and never say nothing
         /// was written, whatever the failure detail says.
+        /// Two copies of PCSX2: the pack goes into the one Play uses, and
+        /// nothing is written when Play's copy changed after the pack was
+        /// chosen, or when no single copy is chosen.
+        #[test]
+        fn a_pack_goes_only_into_the_copy_play_uses_and_never_after_it_changed() {
+            let fixture = Fixture::new();
+            let other = fixture.root.join("flatpak/config/PCSX2");
+            fs::create_dir_all(other.join("textures")).unwrap();
+            let chosen = SameCopy {
+                folder: fixture.profile().configuration_path,
+                ..copy()
+            };
+            let elsewhere = SameCopy {
+                folder: other.clone(),
+                program: PathBuf::from("/usr/bin/flatpak"),
+                launch: archivefs_core::launch::installation::LaunchInstallation::Flatpak {
+                    app_id: "net.pcsx2.PCSX2".into(),
+                },
+                data: None,
+            };
+            let plan = fixture.transaction();
+            let roots = || -> Result<(PathBuf, PathBuf), String> {
+                Ok((fixture.history(), fixture.backups()))
+            };
+            let other_copy = PlayCopy::Exact(
+                Pcsx2Profile {
+                    configuration_path: other.clone(),
+                    ..profile()
+                },
+                elsewhere,
+            );
+            for now in [other_copy, PlayCopy::ChooseOne { copies: 2 }] {
+                let refused = install_if_still_the_copy(&plan, Some(&chosen), &now, roots);
+                assert_eq!(refused.err(), Some(play_copy::changed_sentence("PCSX2")));
+            }
+            assert_eq!(
+                install_if_still_the_copy(
+                    &plan,
+                    None,
+                    &PlayCopy::Exact(fixture.profile(), chosen.clone()),
+                    roots
+                )
+                .err(),
+                Some(play_copy::changed_sentence("PCSX2"))
+            );
+            assert_eq!(fs::read(fixture.file("a.png")).unwrap(), b"original-a");
+            assert!(!fixture.history().exists());
+
+            let installed = install_if_still_the_copy(
+                &plan,
+                Some(&chosen),
+                &PlayCopy::Exact(fixture.profile(), chosen.clone()),
+                roots,
+            )
+            .unwrap();
+            assert_eq!(installed.apply.journal.status, SharedApplyStatus::Success);
+            assert_eq!(fs::read(fixture.file("a.png")).unwrap(), b"pack-a");
+            assert!(
+                fs::read_dir(other.join("textures"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
         #[test]
         fn a_checkpoint_failure_after_publication_requires_recovery() {
             let fixture = Fixture::new();

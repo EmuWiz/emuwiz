@@ -177,7 +177,6 @@ pub(crate) fn refusal_text(error: AzaharHomebrewLaunchError) -> String {
 mod tests {
     use super::*;
     use archivefs_core::launch::{FirmwareReadiness, StandaloneProfileInput, build_launch_plan};
-    use std::os::unix::fs::PermissionsExt;
 
     fn sample_3dsx() -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -232,8 +231,10 @@ mod tests {
         let file = dir.path().join(name);
         std::fs::write(&file, bytes).unwrap();
         let executable = dir.path().join("azahar");
-        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::launch_readiness_page::script_for_tests::write_executable(
+            &executable,
+            "#!/bin/sh\nexit 0\n",
+        );
         let context = Context::inspect(file.clone());
         let plan = plan_for(&context, &executable, "azahar");
         Fixture {

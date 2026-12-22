@@ -323,6 +323,9 @@ impl App {
         // Database status's upgrade may finish while another page is shown.
         self.tools.database.settle(context);
         self.poll_library_upgrade(context);
+        // The saved emulator-maintenance schedule, whichever page is open (on
+        // the one path every frame takes, so tests reach it too).
+        self.tick_emulator_maintenance(context);
         // Blue's folder scan and database upgrade write the catalogue; the
         // native Sources page must not start its own writer meanwhile. Set
         // here, on the one path every frame takes (eframe and tests alike).

@@ -604,7 +604,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 ui.ctx().clone(),
             ))
         });
-        workflows.show_save_vault(ui, advanced);
+        if workflows.show_save_vault(ui, advanced) {
+            app.go(Route::Section(Section::Emulators));
+        }
         return;
     }
     if refresh && !app.saves_states.loading {
