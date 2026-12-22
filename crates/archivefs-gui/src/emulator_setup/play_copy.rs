@@ -423,6 +423,27 @@ pub(crate) fn still_the_copy<P>(
     }
 }
 
+/// Right before a write that was planned from a profile picked on its own
+/// page (not from Play's answer): `Ok` only when that profile's settings
+/// `folder` is the one Play uses `now`. Otherwise nothing may be written,
+/// and the error says which copy Play uses or why there is none.
+pub(crate) fn writes_into_play_copy<P>(
+    emulator: &str,
+    folder: &Path,
+    now: &PlayCopy<P>,
+) -> Result<(), String> {
+    match now.same_copy() {
+        Some(copy) if copy.folder == folder => Ok(()),
+        Some(copy) => Err(format!(
+            "Play uses the {emulator} in {}, not the one picked here, so nothing was changed. Pick that one, or choose another in Emulator Setup.",
+            copy.folder.display()
+        )),
+        None => Err(now
+            .sentence(emulator)
+            .unwrap_or_else(|| changed_sentence(emulator))),
+    }
+}
+
 // ---------------------------------------------------------------------
 // Play's discovery roots (shared with readiness_input and the PCSX2 scan)
 // ---------------------------------------------------------------------
