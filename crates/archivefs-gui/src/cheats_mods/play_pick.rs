@@ -87,8 +87,13 @@ fn only_copy(target: &Target, settings_file: &Path) -> Result<(), String> {
 fn same_as_play(target: &Target, play: &PlayInstallation) -> Result<(), String> {
     let facts = match play {
         PlayInstallation::Exact(facts) => facts,
-        PlayInstallation::Ambiguous { reason: why, .. }
-        | PlayInstallation::Gone { what: why, .. } => {
+        PlayInstallation::Gone { what: why, .. } => {
+            return Err(format!(
+                "Play cannot start this game in RetroArch now ({why}), so nothing was changed. \
+                 Put that right first, then try again."
+            ));
+        }
+        PlayInstallation::Ambiguous { reason: why, .. } => {
             return Err(format!(
                 "EmuWiz cannot tell which RetroArch Play starts for this game ({why}), so \
                  nothing was changed. Open Emulators, choose RetroArch, pick the one you use, \

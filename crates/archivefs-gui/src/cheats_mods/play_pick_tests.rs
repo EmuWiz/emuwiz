@@ -2,7 +2,9 @@ use std::path::PathBuf;
 
 use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};
 use archivefs_core::launch::installation::LaunchInstallation;
-use archivefs_core::launch::play_installation::{InstallKind, PlayInstallationFacts};
+use archivefs_core::launch::play_installation::{
+    InstallKind, PlayInstallationFacts, SaveFoldersState,
+};
 use archivefs_core::launch::{
     CandidatePreference, FirmwareReadiness, LaunchContentRef, LaunchReadiness,
 };
@@ -48,6 +50,7 @@ fn plays(copy: &str, core: &str) -> PlayInstallation {
         config_file: None,
         overrides: vec![],
         save_folders: vec![],
+        save_folders_state: SaveFoldersState::Known,
         core: Some(core.into()),
         core_library: Some(format!("/{copy}/cores/{core}_libretro.so").into()),
         shared_with: vec![],
@@ -105,12 +108,13 @@ fn nothing_goes_anywhere_when_play_cannot_say_which_copy() {
         emulator: "retroarch".into(),
         what: "the one you chose is gone".into(),
     };
-    for (play, said) in [(asks, "two copies"), (gone, "the one you chose is gone")] {
+    for (play, said, next) in [
+        (asks, "two copies", "Open Emulators"),
+        (gone, "the one you chose is gone", "Put that right first"),
+    ] {
         let why = same_as_play(&target, &play).unwrap_err();
-        assert!(
-            why.contains(said) && why.contains("Open Emulators"),
-            "{why}"
-        );
+        assert!(why.contains(said) && why.contains(next), "{why}");
+        assert!(why.contains("nothing was changed"), "{why}");
     }
     assert!(only_copy(&target, Path::new("/native/retroarch.cfg")).is_ok());
     assert!(only_copy(&target, Path::new("/flatpak/retroarch.cfg")).is_err());
