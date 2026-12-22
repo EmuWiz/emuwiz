@@ -2021,6 +2021,8 @@ mod tests {
     /// ([`stand_in_for`]).
     const ROW_GAMES: &[(&str, &str, StandIn)] = &[
         ("duckstation", "/g/game.chd", StandIn::ReviewedCore),
+        // A CUE sheet, where the reviewed Beetle PSX core really plays it.
+        ("duckstation", "/g/game.cue", StandIn::ReviewedCore),
         ("ppsspp", "/g/a.iso", StandIn::ReviewedCore),
         ("melonds", "/g/a.nds", StandIn::ReviewedCore),
         ("desmume", "/g/a.nds", StandIn::ReviewedCore),
@@ -2046,26 +2048,39 @@ mod tests {
         ("desmume", "/g/a.nds", StandIn::Standalone("melonds")),
     ];
 
-    /// A row's name in [`HELD_ROWS`]: the emulator, and the stand-in when
-    /// it is not the reviewed core.
-    fn row_name(adapter: &str, stand_in: StandIn) -> String {
-        match stand_in {
+    /// A row's name in [`HELD_ROWS`]: the emulator, the stand-in when it
+    /// is not the reviewed core, and the game's extension when another row
+    /// has the same emulator and stand-in.
+    fn row_name(adapter: &str, file: &str, stand_in: StandIn) -> String {
+        let name = match stand_in {
             StandIn::ReviewedCore => adapter.to_owned(),
             StandIn::UnreviewedCore => format!("{adapter}+unreviewed core"),
             StandIn::Standalone(other) => format!("{adapter}+{other}"),
+        };
+        let shared = ROW_GAMES
+            .iter()
+            .filter(|(other, _, other_stand_in)| *other == adapter && *other_stand_in == stand_in)
+            .count()
+            > 1;
+        match Path::new(file)
+            .extension()
+            .and_then(|extension| extension.to_str())
+        {
+            Some(extension) if shared => format!("{name} {extension}"),
+            _ => name,
         }
     }
 
     /// The rows whose game is held: where that emulator is the automatic
     /// route with a working copy (Flycast on Dreamcast, DuckStation on a
-    /// PlayStation CHD, Hatari as the incumbent Atari ST route), and where
-    /// Play would ask with a working copy but another route would start the
+    /// PlayStation CHD but not on a CUE sheet the reviewed core plays,
+    /// Hatari as the incumbent Atari ST route), and where Play would ask with a working copy but another route would start the
     /// game by itself without it. Every other row plays exactly as with no
     /// choice, in the RetroArch core Play already uses.
     const HELD_ROWS: &[&str] = &[
         "azahar+unreviewed core",
         "desmume+melonds",
-        "duckstation",
+        "duckstation chd",
         "flycast",
         "hatari",
         "melonds+desmume",
@@ -2083,7 +2098,7 @@ mod tests {
             "melonDS's request needs its settings folder and program rediscovered; that discovery is covered with a fake program in melonds_tests, not started here",
         ),
         (
-            "duckstation",
+            "duckstation chd",
             "the only stand-in, the reviewed Beetle PSX core, carries RetroArchChdSupportUnconfirmed on a CHD, so RetroArch builds no Play request for it, held or not; Fix is the way out",
         ),
     ];
@@ -2302,7 +2317,7 @@ mod tests {
         let mut held_for = Vec::new();
         let mut ran = Vec::new();
         for &(adapter, file, stand_in) in ROW_GAMES {
-            let name = row_name(adapter, stand_in);
+            let name = row_name(adapter, file, stand_in);
             let entry = CHOOSABLE
                 .iter()
                 .find(|entry| entry.adapter_id == adapter)
@@ -2381,6 +2396,11 @@ mod tests {
                     }),
                     "{name}: {card:?}"
                 );
+                if name == "duckstation chd" {
+                    // Beetle PSX may not read a CHD: Fix, never Play once.
+                    assert!(card.play_once.is_none(), "{name}: {card:?}");
+                    assert!(!card.fixes.is_empty(), "{name}: {card:?}");
+                }
                 // Repaired: a usable copy, and it is the route again, or
                 // (beside an unreviewed core or another emulator) Play asks
                 // again exactly as before it went.
