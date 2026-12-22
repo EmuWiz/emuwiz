@@ -2748,10 +2748,7 @@ fn a_finished_upgrade_reload_waits_for_a_load_already_in_flight() {
     app.tools.database.library_changed = true;
     let _ = frame(&context, &mut app, [1280.0, 900.0]);
     // Taken at once and kept as the app's own request until a load can run.
-    assert!(
-        app.library_reload_wanted,
-        "the reload is kept, not dropped"
-    );
+    assert!(app.library_reload_wanted, "the reload is kept, not dropped");
     assert_eq!(app.load_job, Some(99));
     app.load_job = None;
     let _ = frame(&context, &mut app, [1280.0, 900.0]);
