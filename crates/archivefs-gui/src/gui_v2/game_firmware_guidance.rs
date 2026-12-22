@@ -9,6 +9,8 @@ use archivefs_core::{
     patch_manager::*,
 };
 use std::time::{Duration, Instant};
+/// How long the panel may go undrawn before coming back counts as returning.
+const RETURN_GAP: Duration = Duration::from_secs(3);
 #[path = "game_firmware_inspection.rs"]
 mod inspection;
 #[derive(Clone, Debug)]
@@ -49,6 +51,9 @@ pub(super) struct State {
     result: Option<GameFirmwareReadiness>,
     completed: Option<Instant>,
     error: Option<String>,
+    /// When this panel was last drawn: a gap means the player left the page
+    /// and has come back, so the answer is refreshed (and kept meanwhile).
+    last_shown: Option<Instant>,
 }
 impl State {
     fn select(&mut self, key: String) {
@@ -76,12 +81,16 @@ impl State {
             Err(e) => self.error = Some(e),
         }
     }
-    fn start(&mut self, ctx: egui::Context, request: Request) {
+    /// Starts a check. `keep` leaves the shown answer on screen until the
+    /// new one arrives (a refresh); otherwise the old answer is dropped.
+    fn start(&mut self, ctx: egui::Context, request: Request, keep: bool) {
         if self.job.is_some() {
             return;
         }
-        self.result = None;
-        self.completed = None;
+        if !keep {
+            self.result = None;
+            self.completed = None;
+        }
         self.error = None;
         let (tx, rx) = mpsc::channel();
         self.job = Some(Job {
@@ -135,7 +144,19 @@ impl State {
             && self.job.is_none()
             && self.error.is_none()
         {
-            self.start(ui.ctx().clone(), request.clone());
+            self.start(ui.ctx().clone(), request.clone(), false);
+        }
+        // Back on the page after a while (a BIOS may have been added meanwhile):
+        // refresh the answer in the background and keep the old one shown.
+        let returned = self.last_shown.is_some_and(|at| at.elapsed() > RETURN_GAP);
+        self.last_shown = Some(Instant::now());
+        if let Some(request) = &request
+            && returned
+            && unavailable.is_none()
+            && self.result.is_some()
+            && self.job.is_none()
+        {
+            self.start(ui.ctx().clone(), request.clone(), true);
         }
         // No panel while the first answer is on its way, nor for a game
         // that needs no BIOS (or whose emulator looks after its own).
@@ -176,7 +197,7 @@ impl State {
                 .add_enabled(self.job.is_none(), egui::Button::new(label))
                 .clicked()
         {
-            self.start(ui.ctx().clone(), request.clone());
+            self.start(ui.ctx().clone(), request.clone(), self.result.is_some());
         }
         let expired = self
             .completed

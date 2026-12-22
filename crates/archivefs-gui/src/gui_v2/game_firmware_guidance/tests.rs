@@ -458,3 +458,21 @@ fn a_game_that_needs_no_bios_shows_no_panel() {
     assert!(text_rect(&out, "BIOS / firmware").is_none());
     assert!(text_rect(&out, "Check again").is_none());
 }
+
+#[test]
+fn coming_back_to_the_page_refreshes_in_the_background_and_keeps_the_answer() {
+    let f = Fixture::new();
+    let readiness = inspection::inspect(f.request.clone()).unwrap();
+    let mut s = State {
+        key: format!("{:?}", f.request),
+        result: Some(readiness),
+        completed: Some(Instant::now()),
+        last_shown: Some(Instant::now() - Duration::from_secs(30)),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let out = frame(&mut s, &ctx, &f.request, vec![]);
+    assert!(s.job.is_some(), "a refresh should have started");
+    assert!(s.result.is_some(), "the old answer stays on screen");
+    assert!(text_rect(&out, "Check again").is_some());
+}

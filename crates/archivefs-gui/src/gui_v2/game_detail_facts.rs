@@ -56,6 +56,9 @@ pub(super) struct Sources<'a> {
     /// That match still holds against the current catalogue.
     pub dat_current: bool,
     pub discs: Option<&'a str>,
+    /// The copy the launch check names, when known exactly (else the row
+    /// names the copy and says nothing about who chose it).
+    pub shown_copy: Option<&'a ShownCopy>,
 }
 
 /// The disc set of one entry, worked out away from the UI thread.
@@ -457,12 +460,25 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
     }
 }
 
+/// The copy the launch check really names, when it is known exactly: the
+/// program Play runs, or the Flatpak's app id. Comes from the shared answer
+/// (`installation_for_play`), worked out on a worker, never per frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ShownCopy {
+    Program(std::path::PathBuf),
+    Flatpak(String),
+}
+
 /// Which copy of the emulator this is and who picked it, in words the
 /// player knows; the internal profile id stays in the technical details.
+/// "Your choice" only when the copy shown is compared with, and is, the saved
+/// one; where it can't be compared the copy is named and nothing is said
+/// about who chose it.
 fn copy_in_words(
     name: &str,
     profile: &str,
     saved: Option<&archivefs_core::emulator_install_choice::Choice>,
+    shown: Option<&ShownCopy>,
 ) -> String {
     use archivefs_core::emulator_install_choice::Choice;
     let id = profile.to_ascii_lowercase();
@@ -474,21 +490,39 @@ fn copy_in_words(
     } else {
         None
     };
-    // "Your choice" only when the copy shown IS the saved one: a Flatpak
-    // choice with a Flatpak shown, a program choice with a program shown.
-    let yours = match saved {
-        Some(Choice::Flatpak { .. }) => flatpak,
-        Some(Choice::Path { .. }) => !flatpak,
-        None => false,
+    let who = match (saved, shown) {
+        (None, _) => Some("chosen automatically"),
+        (Some(Choice::Path { path }), Some(ShownCopy::Program(program))) => {
+            Some(if program == path {
+                "your choice"
+            } else {
+                "not your saved choice"
+            })
+        }
+        (Some(Choice::Flatpak { app_id }), Some(ShownCopy::Flatpak(shown_id))) => {
+            Some(if shown_id == app_id {
+                "your choice"
+            } else {
+                "not your saved choice"
+            })
+        }
+        // A program saved but a Flatpak shown, or the other way round.
+        (Some(Choice::Path { .. }), Some(ShownCopy::Flatpak(_)))
+        | (Some(Choice::Flatpak { .. }), Some(ShownCopy::Program(_))) => {
+            Some("not your saved choice")
+        }
+        // Not compared: only the kind can speak, and only against it.
+        (Some(Choice::Flatpak { .. }), None) if !flatpak => Some("not your saved choice"),
+        (Some(Choice::Path { .. }), None) if flatpak => Some("not your saved choice"),
+        (Some(_), None) => None,
     };
-    let who = if yours {
-        "your choice"
-    } else {
-        "chosen automatically"
+    let named = match kind {
+        Some(kind) => format!("{name} ({kind})"),
+        None => name.to_owned(),
     };
-    match kind {
-        Some(kind) => format!("{name} ({kind}) · {who}"),
-        None => format!("{name} · {who}"),
+    match who {
+        Some(who) => format!("{named} · {who}"),
+        None => named,
     }
 }
 
@@ -530,6 +564,7 @@ fn emulator(sources: Sources<'_>) -> Fact {
                 &emulator.name,
                 &emulator.profile,
                 saved_choice_for(&emulator.name, &emulator.profile).as_ref(),
+                sources.shown_copy,
             )),
         );
     }
@@ -620,7 +655,7 @@ mod tests;
 
 #[cfg(test)]
 mod copy_words_tests {
-    use super::copy_in_words;
+    use super::{ShownCopy, copy_in_words};
     use archivefs_core::emulator_install_choice::Choice;
 
     fn flatpak() -> Choice {
@@ -628,50 +663,104 @@ mod copy_words_tests {
             app_id: "net.pcsx2.PCSX2".into(),
         }
     }
-    fn program() -> Choice {
-        Choice::Path {
-            path: "/apps/PCSX2.AppImage".into(),
-        }
+    fn program(path: &str) -> Choice {
+        Choice::Path { path: path.into() }
     }
 
     #[test]
     fn the_copy_is_named_in_words_and_never_by_its_id() {
-        let line = copy_in_words("PCSX2", "pcsx2-flatpak-user-3cbb80dc77e52892", None);
+        let line = copy_in_words("PCSX2", "pcsx2-flatpak-user-3cbb80dc77e52892", None, None);
         assert_eq!(line, "PCSX2 (Flatpak) · chosen automatically");
         assert!(!line.contains("3cbb"), "{line}");
         assert_eq!(
-            copy_in_words("PCSX2", "pcsx2-native-1a2b", None),
+            copy_in_words("PCSX2", "pcsx2-native-1a2b", None, None),
             "PCSX2 · chosen automatically"
         );
         assert_eq!(
-            copy_in_words("PCSX2", "", None),
+            copy_in_words("PCSX2", "", None, None),
             "PCSX2 · chosen automatically"
         );
     }
 
     #[test]
-    fn it_is_your_choice_only_when_the_copy_shown_is_the_saved_one() {
-        let shown = "pcsx2-flatpak-user-3cbb80dc77e52892";
+    fn it_is_your_choice_only_when_the_copy_shown_is_compared_and_is_the_saved_one() {
+        let shown = ShownCopy::Program("/apps/A.AppImage".into());
         assert_eq!(
-            copy_in_words("PCSX2", shown, Some(&flatpak())),
-            "PCSX2 (Flatpak) · your choice"
-        );
-        assert_eq!(
-            copy_in_words("PCSX2", "pcsx2-native-1a2b", Some(&program())),
+            copy_in_words(
+                "PCSX2",
+                "pcsx2-native-1",
+                Some(&program("/apps/A.AppImage")),
+                Some(&shown)
+            ),
             "PCSX2 · your choice"
         );
+        let flat = ShownCopy::Flatpak("net.pcsx2.PCSX2".into());
+        assert_eq!(
+            copy_in_words(
+                "PCSX2",
+                "pcsx2-flatpak-user-1",
+                Some(&flatpak()),
+                Some(&flat)
+            ),
+            "PCSX2 (Flatpak) · your choice"
+        );
     }
 
     #[test]
-    fn a_saved_choice_never_makes_another_copy_yours() {
-        // Play once, or a choice that can't be used: another copy is shown.
+    fn two_programs_a_saved_b_shown_is_not_your_saved_choice() {
+        let shown = ShownCopy::Program("/apps/B.AppImage".into());
         assert_eq!(
-            copy_in_words("PCSX2", "pcsx2-native-1a2b", Some(&flatpak())),
-            "PCSX2 · chosen automatically"
+            copy_in_words(
+                "PCSX2",
+                "pcsx2-native-1",
+                Some(&program("/apps/A.AppImage")),
+                Some(&shown)
+            ),
+            "PCSX2 · not your saved choice"
+        );
+        let other = ShownCopy::Flatpak("org.other.PCSX2".into());
+        assert_eq!(
+            copy_in_words(
+                "PCSX2",
+                "pcsx2-flatpak-user-1",
+                Some(&flatpak()),
+                Some(&other)
+            ),
+            "PCSX2 (Flatpak) · not your saved choice"
+        );
+    }
+
+    #[test]
+    fn a_saved_choice_never_makes_another_kind_of_copy_yours_nor_automatic() {
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-native-1a2b", Some(&flatpak()), None),
+            "PCSX2 · not your saved choice"
         );
         assert_eq!(
-            copy_in_words("PCSX2", "pcsx2-flatpak-user-1", Some(&program())),
-            "PCSX2 (Flatpak) · chosen automatically"
+            copy_in_words(
+                "PCSX2",
+                "pcsx2-flatpak-user-1",
+                Some(&program("/apps/A.AppImage")),
+                None
+            ),
+            "PCSX2 (Flatpak) · not your saved choice"
+        );
+    }
+
+    #[test]
+    fn where_the_copy_cannot_be_compared_it_is_named_and_nothing_is_said_about_who_chose_it() {
+        assert_eq!(
+            copy_in_words(
+                "PCSX2",
+                "pcsx2-native-1a2b",
+                Some(&program("/apps/A.AppImage")),
+                None
+            ),
+            "PCSX2"
+        );
+        assert_eq!(
+            copy_in_words("PCSX2", "pcsx2-flatpak-user-1", Some(&flatpak()), None),
+            "PCSX2 (Flatpak)"
         );
     }
 

@@ -3284,6 +3284,9 @@ impl App {
                     .game_detail_facts
                     .discs_for(id, &self.library)
                     .map(|found| found.guidance.headline.as_str()),
+                // Not compared yet: the row names the copy and says nothing
+                // about who chose it.
+                shown_copy: None,
             },
         );
         super::game_detail_facts::show(ui, game, &rows);
