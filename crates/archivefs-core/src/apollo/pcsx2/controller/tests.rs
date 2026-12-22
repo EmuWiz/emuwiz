@@ -245,3 +245,196 @@ fn a_first_run_install_with_no_settings_file_is_never_given_a_partial_one() {
     assert!(e.contains("Start PCSX2 once"));
     assert!(!ini.exists() && !ini.parent().unwrap().exists());
 }
+
+// ------------------------------------------------- second controller (streaming)
+
+/// A realistic file with player 1 mapped to controller 0, as PCSX2's own
+/// automatic mapping writes it.
+fn mapped_to_zero() -> String {
+    let f = fx(&no_pad());
+    let changes = plan(&no_pad(), 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    fs::read_to_string(&f.ini).unwrap()
+}
+
+#[test]
+fn the_second_controller_copies_every_input_for_the_other_number() {
+    let text = mapped_to_zero();
+    let changes = plan_second_pad(&text, 1).unwrap();
+    // All 24 buttons and sticks, the analog button and both rumble motors.
+    assert_eq!(changes.len(), PAD_KEYS.len());
+    assert!(
+        changes
+            .iter()
+            .all(|c| c.kind == ChangeKind::AddLine && c.before.is_none())
+    );
+    let get = |k: &str| changes.iter().find(|c| c.key == k).unwrap().after.clone();
+    assert_eq!(get("Cross"), "SDL-1/FaceSouth");
+    assert_eq!(get("L2"), "SDL-1/+LeftTrigger");
+    assert_eq!(get("LUp"), "SDL-1/-LeftY");
+    assert_eq!(get("RRight"), "SDL-1/+RightX");
+    assert_eq!(get("Analog"), "SDL-1/Guide");
+    assert_eq!(get("LargeMotor"), "SDL-1/LargeMotor");
+}
+
+#[test]
+fn the_second_controller_copies_the_players_own_layout_not_the_default() {
+    let text = mapped_to_zero().replace("Cross = SDL-0/FaceSouth", "Cross = SDL-0/FaceEast");
+    let c = plan_second_pad(&text, 1).unwrap();
+    assert_eq!(
+        c.iter().find(|c| c.key == "Cross").unwrap().after,
+        "SDL-1/FaceEast"
+    );
+}
+
+#[test]
+fn a_button_that_already_has_the_other_number_is_skipped() {
+    let mut text = mapped_to_zero();
+    text = text.replace(
+        "Cross = SDL-0/FaceSouth\n",
+        "Cross = SDL-0/FaceSouth\nCross = SDL-1/FaceSouth\n",
+    );
+    let c = plan_second_pad(&text, 1).unwrap();
+    assert!(c.iter().all(|c| c.key != "Cross"));
+    assert_eq!(c.len(), PAD_KEYS.len() - 1);
+}
+
+#[test]
+fn a_keyboard_only_pad_has_no_layout_to_copy() {
+    let e = plan_second_pad(&keyboard_pad(), 1).unwrap_err();
+    assert!(e.contains("isn't mapped to a game controller"));
+}
+
+#[test]
+fn it_is_refused_when_player_two_already_uses_that_number() {
+    let text = mapped_to_zero().replace(
+        "[Pad2]\nType = None",
+        "[Pad2]\nType = DualShock2\nCross = SDL-1/FaceSouth",
+    );
+    let e = plan_second_pad(&text, 1).unwrap_err();
+    assert!(e.contains("player 2") && e.contains("both players"), "{e}");
+    // Another number is still fine.
+    assert!(plan_second_pad(&text, 2).is_ok());
+}
+
+#[test]
+fn apply_refuses_if_player_two_took_the_number_after_the_preview() {
+    let text = mapped_to_zero();
+    let f = fx(&text);
+    let changes = plan_second_pad(&text, 1).unwrap();
+    fs::write(
+        &f.ini,
+        text.replace(
+            "[Pad2]\nType = None",
+            "[Pad2]\nType = DualShock2\nUp = SDL-1/DPadUp",
+        ),
+    )
+    .unwrap();
+    assert!(apply(&f.stores, &f.ini, &changes, CLOSED).is_err());
+}
+
+#[test]
+fn second_controller_apply_keeps_what_is_there_and_undo_is_byte_exact() {
+    let text = mapped_to_zero();
+    let f = fx(&text);
+    let changes = plan_second_pad(&text, 1).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert!(after.contains("Cross = SDL-0/FaceSouth\nCross = SDL-1/FaceSouth\n"));
+    let s = analyze(Some(&after)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert_eq!(s.devices, vec![0, 1]);
+    // Already two numbers: no further numbers are offered for the same pad.
+    assert_eq!(suggest_second_device(&s), 2);
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(u.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), text);
+}
+
+#[test]
+fn undo_works_on_the_file_as_pcsx2_rewrote_it_in_a_different_order() {
+    let text = mapped_to_zero();
+    let f = fx(&text);
+    let changes = plan_second_pad(&text, 1).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    // PCSX2 saved after a game: it lists the second line first for some
+    // buttons, moves a section and changes an unrelated setting.
+    let mut t = fs::read_to_string(&f.ini).unwrap();
+    t = t.replace(
+        "Cross = SDL-0/FaceSouth\nCross = SDL-1/FaceSouth\n",
+        "Cross = SDL-1/FaceSouth\nCross = SDL-0/FaceSouth\n",
+    );
+    t = t.replace("SettingsVersion = 1", "SettingsVersion = 3");
+    fs::write(&f.ini, &t).unwrap();
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(!u.restored_exactly);
+    assert!(u.left.is_empty());
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert!(after.contains("Cross = SDL-0/FaceSouth\n"));
+    assert!(!after.contains("SDL-1/"));
+    assert!(after.contains("SettingsVersion = 3"));
+}
+
+#[test]
+fn undo_leaves_a_line_the_player_already_removed_and_says_so() {
+    let text = mapped_to_zero();
+    let f = fx(&text);
+    let changes = plan_second_pad(&text, 1).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let t = fs::read_to_string(&f.ini)
+        .unwrap()
+        .replace("Start = SDL-1/Start\n", "")
+        .replace("[UI]\n", "[UI]\nExtra = 1\n");
+    fs::write(&f.ini, t).unwrap();
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert_eq!(u.left, vec!["Start".to_string()]);
+}
+
+#[test]
+fn repeated_pad_lines_do_not_upset_the_other_pcsx2_editors() {
+    use crate::apollo::pcsx2::IniText;
+    let text = mapped_to_zero();
+    let f = fx(&text);
+    let changes = plan_second_pad(&text, 1).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let with_repeats = fs::read_to_string(&f.ini).unwrap();
+    // The text round-trips byte for byte, and writing a graphics key
+    // elsewhere in the file keeps every repeated pad line.
+    let mut ini = IniText::parse(&with_repeats);
+    assert_eq!(ini.text(), with_repeats);
+    ini.set("EmuCore/GS", "upscale_multiplier", "3").unwrap();
+    let edited = ini.text();
+    assert_eq!(edited.matches("SDL-1/").count(), PAD_KEYS.len());
+    assert_eq!(
+        IniText::parse(&edited)
+            .values("Pad1", "Cross")
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn the_logged_version_gates_the_option_only_when_it_is_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    assert!(
+        supports_second_pad(dir.path()),
+        "unknown version is not a reason to refuse"
+    );
+    fs::write(logs.join("emulog.txt"), "[ 0.2065] PCSX2 v2.8.2\n").unwrap();
+    assert_eq!(logged_version(dir.path()), Some((2, 8, 2)));
+    assert!(supports_second_pad(dir.path()));
+    fs::write(logs.join("emulog.txt"), "[ 0.2] PCSX2 v1.7.5000\n").unwrap();
+    assert!(!supports_second_pad(dir.path()));
+}
+
+#[test]
+fn listed_pads_are_names_only_and_virtual_ones_are_marked() {
+    let text = "I: Bus=0003 Vendor=045e Product=02ea Version=0408\nN: Name=\"Sunshine X-Box One (virtual) pad\"\nP: Phys=\nH: Handlers=event14 js2 \n\nI: Bus=0011 Vendor=0001 Product=0001 Version=ab41\nN: Name=\"AT Translated Set 2 keyboard\"\nH: Handlers=sysrq kbd event3 leds \n\nI: Bus=0003 Vendor=054c Product=0ce6 Version=8111\nN: Name=\"Wireless Controller\"\nH: Handlers=event20 js0 \n";
+    let pads = listed_pads_from(text);
+    assert_eq!(pads.len(), 2);
+    assert!(pads[0].virtual_pad && pads[0].name.contains("Sunshine"));
+    assert!(!pads[1].virtual_pad && pads[1].name == "Wireless Controller");
+}

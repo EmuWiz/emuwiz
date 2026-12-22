@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use archivefs_core::apollo::pcsx2::Pcsx2Stores;
 use archivefs_core::apollo::pcsx2::controller::{
-    self, Change, Mode, PadStatus, PadVerdict, pcsx2_run_state,
+    self, Change, ListedPad, Mode, PadStatus, PadVerdict, pcsx2_run_state,
 };
 use eframe::egui;
 
@@ -29,6 +29,8 @@ struct View {
     text: Option<String>,
     status: PadStatus,
     can_undo: bool,
+    supports_second: bool,
+    pads: Vec<ListedPad>,
 }
 
 enum Message {
@@ -44,6 +46,8 @@ pub(super) struct ControllerState {
     device: Option<u32>,
     replace_keyboard: bool,
     plan: Option<(u32, Mode, Result<Vec<Change>, String>)>,
+    second_device: Option<u32>,
+    second_plan: Option<(u32, Result<Vec<Change>, String>)>,
     message: Option<(bool, String)>,
     working: bool,
     rx: Option<Receiver<Message>>,
@@ -74,6 +78,8 @@ fn load() -> Result<View, String> {
     let text = std::fs::read_to_string(&ini).ok();
     let status = controller::analyze(text.as_deref())?;
     Ok(View {
+        supports_second: controller::supports_second_pad(&data_dir),
+        pads: controller::listed_pads(),
         can_undo: controller::can_undo(&stores()?, &ini),
         label: found.label(),
         ini,
@@ -111,6 +117,7 @@ fn poll(state: &mut ControllerState) {
             state.working = false;
             state.rx = None;
             state.plan = None;
+            state.second_plan = None;
             state.message = Some(match result {
                 Ok(text) => (true, text),
                 Err(text) => (false, text),
@@ -247,8 +254,11 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
             )
             .wrap(),
         );
-    } else if view.status.verdict != PadVerdict::Controller {
-        offer(ui, state, view);
+    } else {
+        if view.status.verdict != PadVerdict::Controller {
+            offer(ui, state, view);
+        }
+        streaming(ui, state, view);
     }
     if let Some((ok, text)) = &state.message {
         ui.add_space(4.0);
@@ -409,4 +419,134 @@ fn run_undo(ini: &std::path::Path) -> Result<String, String> {
             r.left.join(", ")
         )),
     }
+}
+
+/// "Also work while streaming": the same layout for a second controller
+/// number, added as extra lines. Available even when the pad is already set up.
+fn streaming(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
+    if !view.supports_second || view.status.pad_type.as_deref() != Some("DualShock2") {
+        return;
+    }
+    ui.add_space(6.0);
+    egui::CollapsingHeader::new("Also work while streaming")
+        .id_salt("v2_pcsx2_controller_second")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Adds the same buttons for a second controller number, so this layout also works when a stream's controller or a second pad connects. Nothing you have set is changed.",
+                    )
+                    .weak(),
+                )
+                .wrap(),
+            );
+            let suggested = controller::suggest_second_device(&view.status);
+            let device = state.second_device.get_or_insert(suggested);
+            let mut d = *device;
+            ui.horizontal(|ui| {
+                ui.label("Controller number to add");
+                ui.add(egui::DragValue::new(&mut d).range(0..=MAX_DEVICE));
+            });
+            if d != *device {
+                *device = d;
+                state.second_plan = None;
+            }
+            let device = *device;
+            for pad in &view.pads {
+                let kind = if pad.virtual_pad {
+                    "streaming or software pad"
+                } else {
+                    "pad"
+                };
+                ui.label(
+                    egui::RichText::new(format!("The system lists: {} ({kind})", pad.name)).small(),
+                );
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "PCSX2 gives each controller a number in the order it sees them, and frees the number when it disconnects. EmuWiz can't tell which number a stream's controller will get.",
+                    )
+                    .small()
+                    .weak(),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "A second controller will also control player 1, so this isn't for two-player games on one screen.",
+                    )
+                    .small()
+                    .color(ui.visuals().warn_fg_color),
+                )
+                .wrap(),
+            );
+            if state.second_plan.as_ref().is_none_or(|(d, _)| *d != device) {
+                state.second_plan = Some((
+                    device,
+                    controller::plan_second_pad(view.text.as_deref().unwrap_or_default(), device),
+                ));
+            }
+            let Some((_, plan)) = state.second_plan.clone() else {
+                return;
+            };
+            match plan {
+                Err(reason) => {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(reason).color(ui.visuals().warn_fg_color),
+                        )
+                        .wrap(),
+                    );
+                }
+                Ok(changes) if changes.is_empty() => {
+                    ui.label(format!("Controller number {device} is already added for every button."));
+                }
+                Ok(changes) => {
+                    ui.label(egui::RichText::new("Preview").strong());
+                    ui.label(format!(
+                        "Adds {} lines to player 1, including both sticks, the triggers, the analog button and rumble. Existing lines stay.",
+                        changes.len()
+                    ));
+                    egui::CollapsingHeader::new("Show every line")
+                        .id_salt("v2_pcsx2_controller_second_lines")
+                        .show(ui, |ui| {
+                            for line in controller::preview_lines(&changes) {
+                                ui.label(egui::RichText::new(line).small());
+                            }
+                        });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "With two numbers, a game's rumble goes to both controllers when both are connected. PCSX2 must be closed.",
+                            )
+                            .small()
+                            .weak(),
+                        )
+                        .wrap(),
+                    );
+                    if ui
+                        .add_enabled(!state.working, egui::Button::new("Also work while streaming"))
+                        .clicked()
+                    {
+                        state.working = true;
+                        let ini = view.ini.clone();
+                        spawn(state, ui.ctx(), move || {
+                            Message::Done(run_apply(&ini, &changes))
+                        });
+                    }
+                }
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Steps: start the stream before you start the game. If the controller doesn't respond, press Undo and add the other number.",
+                    )
+                    .small(),
+                )
+                .wrap(),
+            );
+        });
 }

@@ -260,9 +260,22 @@ pub enum Mode {
     ReplaceKeyboard,
 }
 
+/// How a change is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChangeKind {
+    /// The key gets this one value (a new key, or a replaced keyboard button).
+    #[default]
+    Set,
+    /// One more line for a key that already has bindings. Nothing existing is
+    /// changed; Undo removes exactly this line.
+    AddLine,
+}
+
 /// One line the mapping would write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
+    #[serde(default)]
+    pub kind: ChangeKind,
     pub key: String,
     pub label: String,
     /// What the key holds now (`None` = no line).
@@ -277,6 +290,7 @@ pub fn plan(global: &str, device: u32, mode: Mode) -> Result<Vec<Change>, String
     let mut out = Vec::new();
     match ini.get(PAD, TYPE)?.as_deref() {
         None | Some("") | Some("None") => out.push(Change {
+            kind: ChangeKind::Set,
             key: TYPE.into(),
             label: "Pad 1 type".into(),
             before: ini.get(PAD, TYPE)?,
@@ -297,6 +311,7 @@ pub fn plan(global: &str, device: u32, mode: Mode) -> Result<Vec<Change>, String
         };
         if replace && values.len() <= 1 {
             out.push(Change {
+                kind: ChangeKind::Set,
                 key: k.key.into(),
                 label: k.label.into(),
                 before: values.first().cloned(),
@@ -312,11 +327,156 @@ pub fn preview_lines(changes: &[Change]) -> Vec<String> {
     changes
         .iter()
         .map(|c| match &c.before {
+            _ if c.kind == ChangeKind::AddLine => {
+                format!("{}: also {}", c.label, c.after)
+            }
             None => format!("{}: add {}", c.label, c.after),
             Some(b) if b.is_empty() => format!("{}: add {}", c.label, c.after),
             Some(b) => format!("{}: {} becomes {}", c.label, b, c.after),
         })
         .collect()
+}
+
+// ----------------------------------------------------- second controller
+
+/// `SDL-3/FaceSouth` -> (3, "FaceSouth").
+fn split_sdl(binding: &str) -> Option<(u32, &str)> {
+    if binding.contains('&') {
+        return None;
+    }
+    let rest = binding.trim().strip_prefix("SDL-")?;
+    let (n, tail) = rest.split_once('/')?;
+    Some((n.parse().ok()?, tail))
+}
+
+/// Pads 2 to 8 that already use controller number `device`.
+fn other_pads_using(ini: &IniText, device: u32) -> Vec<String> {
+    let prefix = format!("SDL-{device}/");
+    let mut hit = Vec::new();
+    for n in 2..=8 {
+        let section = format!("Pad{n}");
+        let uses = PAD_KEYS.iter().any(|k| {
+            ini.values(&section, k.key)
+                .unwrap_or_default()
+                .iter()
+                .any(|v| v.trim_start().starts_with(&prefix))
+        });
+        if uses {
+            hit.push(format!("player {n}"));
+        }
+    }
+    hit
+}
+
+/// A sensible number for the second controller: the lowest number the pad is
+/// not already bound to.
+pub fn suggest_second_device(status: &PadStatus) -> u32 {
+    (0..8).find(|d| !status.devices.contains(d)).unwrap_or(1)
+}
+
+/// "Also work while streaming": the same layout as pad 1 already has, added
+/// as extra lines for controller number `device`. Nothing that is there is
+/// changed. `Err` is the plain-English reason there is nothing to offer.
+pub fn plan_second_pad(global: &str, device: u32) -> Result<Vec<Change>, String> {
+    let ini = IniText::parse(global);
+    if !matches!(ini.get(PAD, TYPE)?.as_deref(), Some(PAD_TYPE)) {
+        return Err("Set up player 1's controller first.".into());
+    }
+    let users = other_pads_using(&ini, device);
+    if !users.is_empty() {
+        return Err(format!(
+            "Controller number {device} is already used for {}. Adding it to player 1 would let that one controller move both players, so EmuWiz doesn't offer it.",
+            users.join(" and ")
+        ));
+    }
+    let mut out = Vec::new();
+    let mut found_controller = false;
+    for k in PAD_KEYS {
+        let values = ini.values(PAD, k.key)?;
+        let prefix = format!("SDL-{device}/");
+        let Some((_, tail)) = values.iter().find_map(|v| split_sdl(v)) else {
+            continue;
+        };
+        found_controller = true;
+        if values.iter().any(|v| v.trim_start().starts_with(&prefix)) {
+            continue;
+        }
+        out.push(Change {
+            kind: ChangeKind::AddLine,
+            key: k.key.into(),
+            label: k.label.into(),
+            before: None,
+            after: format!("{prefix}{tail}"),
+        });
+    }
+    if !found_controller {
+        return Err(
+            "Player 1 isn't mapped to a game controller yet, so there is no layout to copy.".into(),
+        );
+    }
+    Ok(out)
+}
+
+/// A game controller the system lists, by name only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedPad {
+    pub name: String,
+    /// A software pad such as Sunshine's "(virtual)" one, not hardware.
+    pub virtual_pad: bool,
+}
+
+/// Pads in the text of `/proc/bus/input/devices`: entries with a joystick
+/// handler. Names only: this does not say which number PCSX2 will give them.
+pub fn listed_pads_from(text: &str) -> Vec<ListedPad> {
+    text.split("\n\n")
+        .filter(|block| {
+            block
+                .lines()
+                .any(|l| l.starts_with("H:") && l.split_whitespace().any(|w| w.starts_with("js")))
+        })
+        .filter_map(|block| {
+            let name = block
+                .lines()
+                .find_map(|l| l.strip_prefix("N: Name="))?
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            let lower = name.to_ascii_lowercase();
+            Some(ListedPad {
+                virtual_pad: lower.contains("virtual") || lower.contains("sunshine"),
+                name,
+            })
+        })
+        .collect()
+}
+
+/// The pads listed right now. Reads one text file; opens no input device.
+pub fn listed_pads() -> Vec<ListedPad> {
+    fs::read_to_string("/proc/bus/input/devices")
+        .map(|t| listed_pads_from(&t))
+        .unwrap_or_default()
+}
+
+/// The PCSX2 version its own log last recorded ("PCSX2 v2.8.2"), if any.
+pub fn logged_version(config_dir: &Path) -> Option<(u32, u32, u32)> {
+    let text = read_text(&config_dir.join("logs/emulog.txt")).ok()?;
+    let line = text.lines().take(40).find(|l| l.contains("PCSX2 v"))?;
+    let v = line.split("PCSX2 v").nth(1)?;
+    let mut parts = v
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u32>().ok());
+    Some((
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+        parts.next().flatten().unwrap_or(0),
+    ))
+}
+
+/// Several lines for one button, and the numbering this relies on, exist from
+/// PCSX2 2.0. An unknown version is not a reason to refuse.
+pub fn supports_second_pad(config_dir: &Path) -> bool {
+    logged_version(config_dir).is_none_or(|(major, _, _)| major >= 2)
 }
 
 // -------------------------------------------------------------- journal
@@ -409,13 +569,33 @@ pub fn apply(
             return Err(format!("{} is not a pad setting EmuWiz writes", c.key));
         }
         let now_values = ini.values(PAD, &c.key)?;
-        if now_values.len() > 1 || now_values.first() != c.before.as_ref() {
-            return Err(format!(
-                "{} changed since the preview. Preview again.",
-                c.label
-            ));
+        match c.kind {
+            ChangeKind::Set => {
+                if now_values.len() > 1 || now_values.first() != c.before.as_ref() {
+                    return Err(format!(
+                        "{} changed since the preview. Preview again.",
+                        c.label
+                    ));
+                }
+                ini.set(PAD, &c.key, &c.after)?;
+            }
+            ChangeKind::AddLine => {
+                if now_values.is_empty() || now_values.iter().any(|v| v == &c.after) {
+                    return Err(format!(
+                        "{} changed since the preview. Preview again.",
+                        c.label
+                    ));
+                }
+                if let Some((device, _)) = split_sdl(&c.after)
+                    && !other_pads_using(&ini, device).is_empty()
+                {
+                    return Err(format!(
+                        "Controller number {device} is now used for another player. Preview again."
+                    ));
+                }
+                ini.push_value(PAD, &c.key, &c.after)?;
+            }
         }
-        ini.set(PAD, &c.key, &c.after)?;
     }
     let text = ini.text();
     fs::create_dir_all(&stores.backups).map_err(|e| e.to_string())?;
@@ -498,6 +678,14 @@ pub fn undo(
     } else {
         let mut ini = IniText::parse(&current);
         for c in record.changes.iter().rev() {
+            if c.kind == ChangeKind::AddLine {
+                // Only the line Apply added, wherever PCSX2 has put it.
+                match ini.pop_value(PAD, &c.key, &c.after) {
+                    Ok(true) => report.restored.push(c.label.clone()),
+                    _ => report.left.push(c.label.clone()),
+                }
+                continue;
+            }
             let holds = ini.values(PAD, &c.key).unwrap_or_default();
             if holds.len() == 1 && holds[0] == c.after {
                 let ok = match &c.before {
