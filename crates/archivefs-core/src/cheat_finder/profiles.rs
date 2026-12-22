@@ -1257,6 +1257,7 @@ mod tests {
                 ("atari-8bit-atari800", "partly usable"),
                 ("playstation-2-pcsx2", "partly usable"),
                 ("xbox-xemu", "partly usable"),
+                ("playstation-3-rpcs3", "partly usable"),
             ]
         );
     }

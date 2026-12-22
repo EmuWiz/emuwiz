@@ -84,6 +84,23 @@ pub fn title_id_of(content: &Path) -> Option<String> {
     })
 }
 
+/// The game's program file: `content` itself, or the `EBOOT.BIN` a game
+/// folder holds. Saved cheats are kept under this file's own checksum, so
+/// they belong to this version of the game.
+pub fn program_of(content: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(content).ok()?;
+    if meta.is_file() {
+        return Some(content.to_path_buf());
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+    ["PS3_GAME/USRDIR/EBOOT.BIN", "USRDIR/EBOOT.BIN"]
+        .iter()
+        .map(|leaf| content.join(leaf))
+        .find(|file| std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()))
+}
+
 /// Starts a Cheat Finder session for `content` on the player's RPCS3.
 /// `parent` is where the session's own folder is made.
 pub fn start_for_player(
@@ -97,6 +114,11 @@ pub fn start_for_player(
         .map(PathBuf::from)
         .filter(|h| h.is_absolute())
         .ok_or_else(|| refusal("EmuWiz could not find your home folder"))?;
+    let content = program_of(&content).ok_or_else(|| {
+        refusal(
+            "EmuWiz found no PlayStation 3 program (EBOOT.BIN) at that place. Nothing was started",
+        )
+    })?;
     let title_id = options
         .title_id
         .clone()
