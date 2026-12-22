@@ -76,6 +76,14 @@ pub(super) struct State {
     pub(super) details: bool,
 }
 
+/// A profile that has not scanned yet has no saved results: an empty plan
+/// (so no card), not "could not be listed". A library that may have existed
+/// keeps the real error.
+fn plan_when_never_scanned(database: &std::path::Path) -> Option<ReauditPlan> {
+    (archivefs_core::library_absence(database) == archivefs_core::LibraryAbsence::NeverCreated)
+        .then(ReauditPlan::default)
+}
+
 pub(super) fn reason_text(status: SavedDatEvidenceStatus) -> &'static str {
     match status {
         SavedDatEvidenceStatus::Current => "backed by a current check",
@@ -194,6 +202,9 @@ impl State {
     fn list_scope(&mut self, include_remote: bool) {
         self.list_with(move || {
             let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
+            if let Some(nothing) = plan_when_never_scanned(&database) {
+                return Ok(nothing);
+            }
             let catalogues = ReauditCatalogues::load_default()?.configured();
             if include_remote {
                 plan_reaudit_with_remote(&database, &catalogues)

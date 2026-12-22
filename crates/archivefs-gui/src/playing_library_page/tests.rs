@@ -2325,8 +2325,29 @@ mod esde {
         prober
             .environment
             .push(("EMUWIZ_SOURCE_PROBE_CHILD".into(), "1".into()));
-        prober.deadline = std::time::Duration::from_millis(400);
+        // Seconds, not milliseconds: far longer than any frame a busy machine
+        // can draw slowly, so only a frame that really waits for the stalled
+        // storage can reach it.
+        prober.deadline = std::time::Duration::from_secs(3);
 
+        // The control for the bound further down: the same preparation run on
+        // THIS thread, as if it were the window thread, waits for the stalled
+        // storage for the whole deadline. A frame that did that would fail the
+        // check below, however busy the machine is.
+        {
+            state.request_undo(UndoTarget::Linked);
+            let mut on_the_window_thread = state.clone();
+            let started = std::time::Instant::now();
+            on_the_window_thread.prepare_undo_preview(
+                &ReadAsStorage(&prober, Storage::Remote),
+                &AtomicBool::new(false),
+            );
+            assert!(
+                started.elapsed() >= prober.deadline,
+                "a read on the window thread must wait for the stalled storage ({:?})",
+                started.elapsed()
+            );
+        }
         let mut slowest_frame = std::time::Duration::ZERO;
         let mut most_readers = 0;
         for attempt in 0..4 * MAX_PER_MOUNT {
@@ -2376,11 +2397,11 @@ mod esde {
         );
         assert!(most_readers > 0, "the fixture did stall readers");
         // A frame that waited for the storage could not end before the
-        // reader's deadline; anything shorter is the machine being busy,
+        // half the reader's deadline (seconds); anything shorter is the machine being busy,
         // not the screen waiting (a fixed 200 ms failed at 200.4 ms on a
         // loaded build host).
         assert!(
-            slowest_frame < prober.deadline,
+            slowest_frame < prober.deadline / 2,
             "a frame took {slowest_frame:?} while storage was stalled (reader deadline {:?})",
             prober.deadline
         );
