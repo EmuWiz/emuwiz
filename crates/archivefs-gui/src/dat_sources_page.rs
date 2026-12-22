@@ -1310,6 +1310,18 @@ fn managed_dat_status_from_outcome(outcome: ManagedDatUpdateOutcome) -> ManagedD
     }
 }
 
+fn results_stale_for(database_path: &std::path::Path, source_ids: &[String]) -> Result<(), String> {
+    let mut database =
+        archivefs_core::Database::open_or_create(database_path).map_err(|e| e.to_string())?;
+    for source_id in source_ids {
+        database
+            .mark_library_dat_identities_stale_for_source(source_id)
+            .and_then(|_| database.mark_dat_set_results_stale_for_source(source_id))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn source_requires_dat_identity_stale_mark(
     before: &DatSourceEntry,
     after: &DatSourceEntry,
@@ -3827,6 +3839,8 @@ pub(crate) struct DatSourcesPageState {
     platform_assignment: Option<Result<String, String>>,
     /// The systems last set for many catalogues at once, with their Undo.
     suggested: suggested::Suggested,
+    /// Results of catalogues taken back, being marked for another check.
+    marking_stale: Vec<Receiver<Result<(), String>>>,
     /// Whether EmuWiz was told not to set a system by itself, for each
     /// catalogue the person chose one for. Undo puts it back.
     declined_before_choice: BTreeMap<String, bool>,
@@ -4222,6 +4236,7 @@ impl DatSourcesPageState {
             platform_assignment: None,
             declined_before_choice: BTreeMap::new(),
             suggested,
+            marking_stale: Vec::new(),
             save_results: BTreeMap::new(),
             validated_awaiting_audit: Default::default(),
             action_error: None,
@@ -4456,7 +4471,9 @@ impl DatSourcesPageState {
     /// Asks for the next frame after a `poll`. A running job, which can take
     /// half an hour, is looked at ten times a second, not at the screen's rate.
     pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
-        let reading = self.catalogue_check.is_some() || self.tosec_managed_reading.is_some();
+        let reading = self.catalogue_check.is_some()
+            || self.tosec_managed_reading.is_some()
+            || !self.marking_stale.is_empty();
         if self.is_busy() || reading || self.file_looks.is_looking() {
             context.request_repaint_after(std::time::Duration::from_millis(100));
         } else if changed {
@@ -4930,6 +4947,7 @@ impl DatSourcesPageState {
         }
         changed |= self.poll_managed_dat_job();
         changed |= self.poll_catalogue_check();
+        changed |= self.poll_marking_stale();
         changed |= self.poll_status_counts();
         changed |= self.poll_no_intro_check();
         changed |= self.poll_health_checks();
@@ -7690,7 +7708,7 @@ impl DatSourcesPageState {
             }
             self.declined_before_choice.remove(id);
             // What was saved with it meanwhile rested on the choice.
-            self.mark_results_stale(&[id.to_string()]);
+            self.mark_results_stale_in_background(vec![id.to_string()]);
             return Ok(format!("Saved: {name} is no longer used for a system."));
         }
         if !replaces
@@ -7774,14 +7792,53 @@ impl DatSourcesPageState {
         if source_ids.is_empty() {
             return;
         }
-        let result =
-            archivefs_core::Database::open_or_create(database_path).and_then(|mut database| {
-                for source_id in source_ids {
-                    database.mark_library_dat_identities_stale_for_source(source_id)?;
-                    database.mark_dat_set_results_stale_for_source(source_id)?;
-                }
-                Ok(())
+        let result = results_stale_for(&database_path, source_ids);
+        self.results_marked(result);
+    }
+
+    /// The same on a worker: the library may be busy with a check, and the
+    /// window must not wait for it. Identification looks again afterwards.
+    fn mark_results_stale_in_background(&mut self, source_ids: Vec<String>) {
+        let Some(database_path) = self.database_path.clone() else {
+            return;
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let ids = source_ids.clone();
+        let spawned = std::thread::Builder::new()
+            .name("catalogue-results-stale".to_string())
+            .spawn(move || {
+                let _ = sender.send(results_stale_for(&database_path, &ids));
             });
+        match spawned {
+            Ok(_) => self.marking_stale.push(receiver),
+            Err(_) => self.mark_results_stale(&source_ids),
+        }
+    }
+
+    fn poll_marking_stale(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let mut answers = Vec::new();
+        self.marking_stale
+            .retain(|receiver| match receiver.try_recv() {
+                Err(TryRecvError::Empty) => true,
+                Ok(answer) => {
+                    answers.push(answer);
+                    false
+                }
+                Err(TryRecvError::Disconnected) => {
+                    answers.push(Err("the work stopped early".to_string()));
+                    false
+                }
+            });
+        let changed = !answers.is_empty();
+        for answer in answers {
+            self.results_marked(answer);
+            self.identity_enrichment_generation += 1;
+        }
+        changed
+    }
+
+    fn results_marked(&mut self, result: Result<(), String>) {
         if let Err(error) = result {
             self.action_error = Some(format!(
                 "DAT sources were saved, but prior audit results could not be marked stale: {error}"

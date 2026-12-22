@@ -187,8 +187,8 @@ impl DatSourcesPageState {
         self.suggested.record = Record::default();
         // Left behind it would do nothing: none of them is set as it says.
         let _ = write(&self.config_path, &self.suggested.record);
-        let ids: Vec<String> = back.iter().map(|one| one.id.clone()).collect();
-        self.mark_results_stale(&ids);
+        let ids = back.iter().map(|one| one.id.clone()).collect();
+        self.mark_results_stale_in_background(ids);
         let mut said = format!(
             "Saved: {} without a system again. Games that were checked with {} are checked again.",
             match back.len() {

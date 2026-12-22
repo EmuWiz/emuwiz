@@ -448,6 +448,12 @@ fn undo_of_a_system_has_the_games_of_that_list_checked_again() {
                 )
                 .unwrap()
         };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while platform.is_empty() && waits(SOURCE) == 0 {
+            assert!(std::time::Instant::now() < deadline, "never marked");
+            page.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(waits(SOURCE) > 0, platform.is_empty());
         assert_eq!(waits("other"), 0);
     }
