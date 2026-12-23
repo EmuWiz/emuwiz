@@ -1548,6 +1548,8 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             stage("content hints", content_hints.len());
             let modified = super::save_centre_rows::modified_times(&inventory.records);
             stage("modified times", inventory.records.len());
+            // Newest first: the save the person played last is at the top.
+            super::save_centre_rows::newest_first(&mut inventory.records, &modified);
             log::info!(
                 "save centre: whole check took {} ms",
                 started.elapsed().as_millis()

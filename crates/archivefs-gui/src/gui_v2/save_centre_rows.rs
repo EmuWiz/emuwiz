@@ -45,6 +45,12 @@ pub(super) struct RowGame {
 
 pub(super) type RowGames = BTreeMap<PathBuf, RowGame>;
 
+/// Orders saves newest first by when they last changed; a save whose time
+/// is unknown goes last. Equal times keep the inventory's own order.
+pub(super) fn newest_first(records: &mut [PersistentStateRecord], modified: &Modified) {
+    records.sort_by(|a, b| modified.get(&b.path).cmp(&modified.get(&a.path)));
+}
+
 /// Ties each record to its game by the existing identity rule
 /// (`saves_states::record_belongs_to_game`) and nothing weaker: a file name
 /// never names a game here. Candidate games come from an index of the
@@ -223,6 +229,29 @@ mod tests {
             size_bytes: 0,
             warnings: Vec::new(),
         }
+    }
+
+    /// ORACLE 2026-12-23: the Save Centre lists the newest save first; one
+    /// whose time is unknown goes last, and equal times keep their order.
+    #[test]
+    fn saves_are_listed_newest_first() {
+        let path = std::path::Path::new;
+        let mut records = vec![
+            record(path("/s/a.srm"), PersistentStateType::NativeSave),
+            record(path("/s/b.srm"), PersistentStateType::NativeSave),
+            record(path("/s/c.srm"), PersistentStateType::NativeSave),
+            record(path("/s/d.srm"), PersistentStateType::NativeSave),
+        ];
+        let mut modified = Modified::new();
+        modified.insert(PathBuf::from("/s/a.srm"), 100);
+        modified.insert(PathBuf::from("/s/b.srm"), 300);
+        modified.insert(PathBuf::from("/s/d.srm"), 100);
+        newest_first(&mut records, &modified);
+        let order: Vec<_> = records
+            .iter()
+            .map(|r| r.path.display().to_string())
+            .collect();
+        assert_eq!(order, ["/s/b.srm", "/s/a.srm", "/s/d.srm", "/s/c.srm"]);
     }
 
     #[test]
