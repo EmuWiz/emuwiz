@@ -355,13 +355,17 @@ pub(super) fn classify_live_journal(database_path: &Path) -> Result<Option<LiveJ
 }
 
 /// Which journal (identity, size, time) lies beside the database with a live
-/// header and no visible writer. `None` when there is none or it is not clear.
+/// header while the kernel shows that nobody holds SQLite's write lock. A
+/// writer holds that lock for its whole transaction, however slow it is, so
+/// it is never taken for abandoned. `None` when there is none, when a writer
+/// is at work, and when the locks cannot be read.
 pub(super) fn abandoned_journal(database_path: &Path) -> Option<(u64, u64, i64, i64)> {
     use std::os::unix::fs::MetadataExt;
     if !matches!(
         classify_live_journal(database_path),
         Ok(Some(LiveJournalVerdict::ActivityUndetermined))
-    ) {
+    ) || !matches!(sqlite_write_lock_held(database_path), Ok(false))
+    {
         return None;
     }
     let found = std::fs::symlink_metadata(sidecar(database_path, "-journal")).ok()?;

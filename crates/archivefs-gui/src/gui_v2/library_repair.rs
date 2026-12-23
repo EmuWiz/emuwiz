@@ -871,11 +871,9 @@ fn repaired_text(repaired: &Repaired) -> String {
         "Nothing had to be undone: the half-finished change had not reached your library yet."
     });
     text.push_str(&format!(
-        "\n\nA safety copy of your library as it was before the repair is kept in {}. EmuWiz never deletes it; you can delete it yourself when you no longer need it.",
+        "\n\n{UNTIL_DONE} After Done the repair can no longer be undone from here; the safety copy of your library as it was before the repair stays in {}. EmuWiz never deletes it; you can delete it yourself when you no longer need it.",
         receipt.recovery_dir.display()
     ));
-    text.push_str("\n\n");
-    text.push_str(UNTIL_DONE);
     text
 }
 

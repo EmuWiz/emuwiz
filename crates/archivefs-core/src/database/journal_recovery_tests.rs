@@ -1140,3 +1140,18 @@ fn opening_a_library_that_needs_repair_does_not_wait_for_the_check() {
         assert!(error.contains("database-recover-journal"), "{error}");
     }
 }
+
+/// A slow writer is told by its lock, not by its journal standing still.
+#[test]
+fn a_writer_at_work_is_never_taken_for_an_abandoned_journal() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("library.sqlite3");
+    let writer = cut_off_write(&database);
+    for _ in 0..3 {
+        assert_eq!(super::journal_state::abandoned_journal(&database), None);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    drop(writer);
+    let cut_off = interrupted_library(&temp.path().join("other"), true);
+    assert!(super::journal_state::abandoned_journal(&cut_off).is_some());
+}
