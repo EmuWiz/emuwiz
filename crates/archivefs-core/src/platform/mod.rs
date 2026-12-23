@@ -654,6 +654,19 @@ pub const PLATFORMS: &[Platform] = &[
         explanation: "`.woz`/`.2mg`/`.nib` are Apple II disk formats. `.dsk` is shared with several other systems and is only weak evidence.",
     },
     Platform {
+        id: "Apple IIGS",
+        display_name: "Apple IIGS",
+        folder_aliases: &["appleiigs", "apple2gs", "iigs", "appleiigsgames"],
+        filename_aliases: &[],
+        strong_extensions: &[],
+        weak_extensions: &[],
+        magic: &[],
+        layout: &[],
+        conflicts_with: &[],
+        preferred_emulator: None,
+        explanation: "IIGS software shares disk formats with the Apple II, so a file ending alone never names the IIGS; only its folder does. It needs its own emulator, not the Apple II one.",
+    },
+    Platform {
         id: "Macintosh",
         display_name: "Apple Macintosh",
         folder_aliases: &[
