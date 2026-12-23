@@ -1386,9 +1386,10 @@ impl ReadinessSources<'_> {
         // the card's note below.
         let mut pcsx2_choice_words: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
-        // The same system the card shows: a resolved identity, the report's
-        // platform, or the system the folder or catalogue says ("worked out
-        // from the file's location").
+        // Reached only once the game's system is resolved (an unknown one
+        // returned above). Whether it is PS2 is read from what the card goes
+        // by: the resolved identity, the report's platform, or the system
+        // the folder or catalogue says.
         let is_ps2_game = is_ps2_game(
             &identity_status,
             selected_game_identity_report.map(|report| report.platform),
