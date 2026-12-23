@@ -1552,6 +1552,17 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 "save centre: whole check took {} ms",
                 started.elapsed().as_millis()
             );
+            // Kept for the next opening (shown as a past check, never acted on).
+            #[cfg(not(test))]
+            if let Some(path) = super::save_centre_kept::default_path() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
+                if let Err(error) = super::save_centre_kept::keep(&path, now, &inventory, &modified)
+                {
+                    log::debug!("save centre: the last check was not kept: {error}");
+                }
+            }
             Ok(Payload::PersistentStateInventory {
                 state_names,
                 name_matches,

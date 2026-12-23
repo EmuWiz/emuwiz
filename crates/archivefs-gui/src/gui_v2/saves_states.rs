@@ -70,6 +70,13 @@ pub(super) struct SavesStatesState {
     /// a rename or any other replacement reads the names again.
     pub(super) member_names_library: std::sync::Weak<super::library::Library>,
     pub(super) member_names_number: u64,
+    /// When the list shown is the kept last check (not this run's own):
+    /// when that check finished. None once a fresh check has arrived.
+    pub(super) kept_from: Option<i64>,
+    /// The kept last check, read once by a short worker thread.
+    pub(super) kept_read:
+        Option<std::sync::mpsc::Receiver<Option<super::save_centre_kept::KeptCheck>>>,
+    pub(super) kept_tried: bool,
     /// What an unmatched save's own contents suggest, read by the worker.
     pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
@@ -87,6 +94,44 @@ pub(super) struct SavesStatesState {
 }
 
 impl SavesStatesState {
+    /// Shows the kept last check while there is nothing newer: read once,
+    /// off the page's thread, and only used if no fresh check arrived first.
+    pub(super) fn take_kept_check(&mut self, library: &[Game]) {
+        if !self.kept_tried {
+            self.kept_tried = true;
+            if self.inventory.is_none() && !cfg!(test) {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let started = std::thread::Builder::new()
+                    .name("save-centre-kept-check".into())
+                    .spawn(move || {
+                        let kept = super::save_centre_kept::default_path()
+                            .and_then(|path| super::save_centre_kept::read(&path));
+                        let _ = sender.send(kept);
+                    });
+                if started.is_ok() {
+                    self.kept_read = Some(receiver);
+                }
+            }
+        }
+        let Some(receiver) = &self.kept_read else {
+            return;
+        };
+        match receiver.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) | Ok(None) => self.kept_read = None,
+            Ok(Some(kept)) => {
+                self.kept_read = None;
+                if self.inventory.is_none() {
+                    self.row_games =
+                        super::save_centre_rows::confirmed_games(&kept.inventory.records, library);
+                    self.modified = kept.modified;
+                    self.inventory = Some(kept.inventory);
+                    self.kept_from = Some(kept.taken_unix);
+                }
+            }
+        }
+    }
+
     /// The number of `library` for the worker's kept member names: the same
     /// while it is the same library, a new one when it was replaced.
     pub(super) fn library_number(
@@ -715,6 +760,40 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         super::kept_copies::show(app, ui, game);
     }
 
+    // The last check, kept from before, is a picture of the past: it says
+    // when it is from and that it is checked again, and nothing on it can
+    // be acted on until the fresh check has listed it again.
+    if let Some(taken) = app.saves_states.kept_from {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
+        ui.horizontal_wrapped(|ui| {
+            if app.saves_states.loading {
+                ui.spinner();
+            }
+            ui.label(format!(
+                "These are your saves {}. EmuWiz is checking them again; buttons return when that is done.",
+                super::save_centre_kept::from_words(taken, now)
+            ));
+        });
+        ui.add_enabled_ui(false, |ui| {
+            show_records(app, ui, &selected_game, &state_target);
+        });
+        return;
+    }
+    show_records(app, ui, &selected_game, &state_target);
+}
+
+/// The listed saves, and everything that acts on them.
+fn show_records(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    selected_game: &Option<Game>,
+    state_target: &Option<(
+        archivefs_core::save_state_compatibility::SaveStateCompatibilityTarget,
+        Vec<archivefs_core::launch::LaunchBlocker>,
+    )>,
+) {
     let Some(inventory) = app.saves_states.inventory.as_ref() else {
         if !app.saves_states.loading
             && empty_state(
@@ -925,7 +1004,12 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             })
             .collect();
         super::card_restore::ensure_history(app, locations);
-        super::card_restore::panel::show(ui, app);
+        // Restore records and storage come after the person's own saves
+        // (at 1280x720 they hid every save, 2026-12-23), unless a record
+        // needs attention: restores are paused then, and that is seen first.
+        if super::card_restore::panel::needing_attention(app) > 0 {
+            super::card_restore::panel::show(ui, app);
+        }
     }
     {
         {
@@ -1005,6 +1089,10 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 });
             }
         }
+    }
+    if selected_game.is_none() && super::card_restore::panel::needing_attention(app) == 0 {
+        ui.add_space(theme::SPACE_SM);
+        super::card_restore::panel::show(ui, app);
     }
     if !inventory_warnings.is_empty() {
         ui.colored_label(theme::warning(ui), "Some save locations could not be fully checked. This list may be incomplete; review Emulator Setup and refresh after correcting the locations.");

@@ -213,6 +213,7 @@ mod retroarch_journey_tests;
 mod romm_library;
 mod routes;
 mod saturn_manifest;
+mod save_centre_kept;
 mod save_centre_rows;
 mod save_compatibility;
 mod save_content_hints;
@@ -3040,6 +3041,9 @@ impl App {
                                         self.saves_states.loading = false;
                                     }
                                     if generation == self.saves_states.generation {
+                                        // A fresh check replaces the kept one whole.
+                                        self.saves_states.kept_from = None;
+                                        self.saves_states.kept_read = None;
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
