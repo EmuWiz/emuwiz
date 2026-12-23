@@ -869,6 +869,68 @@ mod once_tests {
         }
     }
 
+    fn program_at(home: &std::path::Path, relative: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = home.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn settings_at(folder: &std::path::Path) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("xemu.toml"), b"[sys]\n").unwrap();
+    }
+
+    /// Reviewer A point 2: xemu-kvm is installed but has never been opened
+    /// (no settings folder); the Flatpak has settings. Nothing is chosen: the
+    /// Flatpak must NOT be taken silently; the question names both, xemu-kvm
+    /// first and Recommended.
+    #[test]
+    fn a_program_never_opened_beside_a_flatpak_with_settings_asks_and_names_both() {
+        crate::emulator_install_choice::set_in_memory_for_test("xemu", None);
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        settings_at(&home.join(".var/app/app.xemu.xemu/data/xemu/xemu"));
+        std::fs::create_dir_all(home.join(".local/share/flatpak/app/app.xemu.xemu")).unwrap();
+        let launcher = program_at(temp.path(), "bin/flatpak");
+        crate::patch_manager::set_xemu_flatpak_launcher_for_test(Some(launcher));
+        let kvm = program_at(&home, "Applications/xemu-kvm");
+        let roots = roots_in(&home);
+        let asked = xemu_for_disc(&roots, None);
+        crate::patch_manager::set_xemu_flatpak_launcher_for_test(None);
+        let asked = asked.expect_err("nothing chosen and two xemus: ask");
+        assert!(
+            asked.contains(&format!("{} (Recommended)", kvm.display())),
+            "{asked}"
+        );
+        assert!(
+            asked.contains("the xemu Flatpak (app.xemu.xemu)"),
+            "{asked}"
+        );
+        assert!(!asked.contains("no xemu"), "{asked}");
+    }
+
+    /// Reviewer A point 2: two native programs sharing one settings folder:
+    /// the question names both (never "no xemu found").
+    #[test]
+    fn two_native_programs_in_one_folder_ask_and_name_both() {
+        crate::emulator_install_choice::set_in_memory_for_test("xemu", None);
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        settings_at(&home.join(".local/share/xemu/xemu"));
+        let kvm = program_at(&home, "Applications/xemu-kvm");
+        let plain = program_at(&home, ".local/bin/xemu");
+        let asked = xemu_for_disc(&roots_in(&home), None).expect_err("two programs: ask");
+        assert!(
+            asked.contains(&format!("{} (Recommended)", kvm.display())),
+            "{asked}"
+        );
+        assert!(asked.contains(&plain.display().to_string()), "{asked}");
+        assert!(!asked.contains("no xemu"), "{asked}");
+    }
+
     /// Owner rule: Play once never changes what is saved, and the saved
     /// choice does not decide that start. The saved choices file is byte for
     /// byte the same afterwards; the one-time program is the one started.

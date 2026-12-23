@@ -320,6 +320,60 @@ mod tests {
         summary
     }
 
+    /// Reviewer A R1: "Play once" with another xemu reaches the request: the
+    /// request carries the one-time xemu in its roots and names exactly that
+    /// program, with a different xemu chosen and gone.
+    #[test]
+    fn a_one_time_xemu_reaches_the_launch_request_with_exactly_that_program() {
+        use crate::launch_readiness_page::{
+            GamerPlayAction, StandaloneLaunchRequest, TypedLaunchRequest, gamer_play_action,
+        };
+        use archivefs_core::patch_manager::XemuOnce;
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".local/share/xemu/xemu");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("xemu.toml"),
+            "[general]\nshow_welcome = false\n",
+        )
+        .unwrap();
+        let program = home.path().join("Applications/xemu-kvm");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut roots = xemu_roots(home.path());
+        roots.once = Some(XemuOnce::Program(program.clone()));
+        let discovery = discover_xemu_profiles(&roots);
+        let profile_id = discovery
+            .profiles
+            .iter()
+            .find(|profile| profile.eligible)
+            .expect("the native profile is found")
+            .profile_id
+            .clone();
+        let context = XemuLaunchContext {
+            discovery,
+            roots,
+            verified_xbox_title_id: Some("4D530002".into()),
+        };
+        let input = input(
+            candidate(standalone("xemu", &profile_id), &[]),
+            Some(context),
+            None,
+        );
+        let GamerPlayAction::Launch(request) = gamer_play_action(&input) else {
+            panic!("the one-time xemu must give a launch request");
+        };
+        let TypedLaunchRequest::Standalone(StandaloneLaunchRequest::Xemu(request, roots)) =
+            *request
+        else {
+            panic!("an xemu request");
+        };
+        assert_eq!(request.expected_executable, program);
+        assert_eq!(roots.once, Some(XemuOnce::Program(program)));
+    }
+
     #[test]
     fn a_ready_xbox_game_on_the_xemu_flatpak_is_warned_with_the_cause_and_the_fix() {
         let home = tempfile::tempdir().unwrap();

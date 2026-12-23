@@ -2885,4 +2885,34 @@ mod tests {
         let unchosen = unusable(&[folder(false)], |_| None, |_| None, |_| None);
         assert!(unchosen.is_empty(), "{unchosen:?}");
     }
+
+    /// Reviewer A point 4: the card's words name the one other xemu that can
+    /// play once, and its drive when it differs; several send to Emulator
+    /// Setup; the button parses back exactly what the words said.
+    #[test]
+    fn the_play_once_words_round_trip_and_name_the_other_drive() {
+        use archivefs_core::patch_manager::XemuOnce;
+        let program = XemuOnce::Program("/home/p/Applications/xemu-kvm".into());
+        let said = xemu_once_sentence(std::slice::from_ref(&program), true);
+        let (once, label) =
+            xemu_once_from(&format!("The copy of xemu you chose can't be found.{said}"))
+                .expect("offered");
+        assert_eq!(once, program);
+        assert!(label.contains("/home/p/Applications/xemu-kvm"), "{label}");
+        assert!(label.contains("not the Flatpak's"), "{label}");
+        // Both native: the same settings folder, nothing to say about a drive.
+        let same = xemu_once_sentence(std::slice::from_ref(&program), false);
+        let (_, label) = xemu_once_from(&same).unwrap();
+        assert!(!label.contains("drive"), "{label}");
+        // The Flatpak: its own drive and saves, named.
+        let flatpak = xemu_once_sentence(&[XemuOnce::Flatpak], false);
+        let (once, label) = xemu_once_from(&flatpak).unwrap();
+        assert_eq!(once, XemuOnce::Flatpak);
+        assert!(label.contains("own drive and saves"), "{label}");
+        // Several, or none: no button, and the words say where to go.
+        assert!(
+            xemu_once_from(&xemu_once_sentence(&[XemuOnce::Flatpak, program], false)).is_none()
+        );
+        assert!(xemu_once_sentence(&[], false).is_empty());
+    }
 }
