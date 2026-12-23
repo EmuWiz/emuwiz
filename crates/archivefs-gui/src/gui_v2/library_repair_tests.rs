@@ -526,6 +526,48 @@ fn blue_shows_the_repair_in_place_of_the_load_failure_and_holds_loads_while_it_r
     assert_eq!(committed_games(&database), GAMES);
 }
 
+/// On a small window a finished repair leaves the games in reach without
+/// Done, also when the load after it failed; Home says that in one line.
+#[test]
+fn a_finished_repair_leaves_the_games_in_reach_on_a_small_window() {
+    use super::super::library_failure::NOT_REFRESHED_ON_HOME;
+    use super::super::tests::text_bounds;
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.library_repair = LibraryRepair::pinned(&context, database);
+    app.library_repair.library_unavailable();
+    settle(&mut app.library_repair);
+    app.library_repair.repair();
+    settle(&mut app.library_repair);
+    let bottom = |output: &egui::FullOutput, said: &str| {
+        let found = text_bounds(output, said);
+        assert!(!found.is_empty(), "{said} is shown");
+        found.iter().map(|line| line.bottom()).fold(0.0, f32::max)
+    };
+    app.router.current = Route::BrowsePlay;
+    frame(&context, &mut app, [1280.0, 720.0]);
+    let output = frame(&context, &mut app, [1280.0, 720.0]);
+    assert!(bottom(&output, UNDO) < 360.0, "the card is short");
+    app.library_load_failed("database error: the disk could not be read");
+    frame(&context, &mut app, [1280.0, 720.0]);
+    let output = frame(&context, &mut app, [1280.0, 720.0]);
+    assert!(bottom(&output, UNDO) < 360.0, "the card is short");
+    assert!(bottom(&output, "Retry") < 600.0, "Retry is in view");
+    app.router.current = Route::Home;
+    frame(&context, &mut app, [1280.0, 720.0]);
+    let output = frame(&context, &mut app, [1280.0, 720.0]);
+    let shown = text(&output);
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.contains(NOT_REFRESHED_ON_HOME))
+    );
+    assert!(bottom(&output, "Retry") < 660.0, "Retry is in view");
+}
+
 /// The check runs at every start: the same library is not copied again.
 #[test]
 fn checking_again_at_the_next_start_makes_no_second_copy() {

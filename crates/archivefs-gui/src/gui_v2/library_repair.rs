@@ -769,6 +769,9 @@ fn holder_sentence(holder: &Holder) -> String {
     }
 }
 
+/// The one thing to know beside a finished repair's two buttons.
+const UNDO_UNTIL_DONE: &str = "You can undo the repair until you press Done.";
+
 /// Heading and plain text for a phase. `None` for phases with no panel.
 pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
     Some(match phase {
@@ -993,7 +996,10 @@ impl App {
 
     /// The repair panel. Drawn in place of the load-failure panel while a
     /// repair is offered or running, and above the page to report one.
-    pub(super) fn show_library_repair(&mut self, ui: &mut egui::Ui) {
+    /// `compact`: on the Library pages, which do not scroll, a finished repair
+    /// takes only two lines, with its report under Details. The games and Retry
+    /// stay in reach on a small window without Done, which ends Undo.
+    pub(super) fn show_library_repair(&mut self, ui: &mut egui::Ui, compact: bool) {
         let phase = self.library_repair.phase().clone();
         let Some((heading, text)) = words(&phase) else {
             return;
@@ -1024,8 +1030,16 @@ impl App {
                 }
                 _ => {}
             }
-            ui.heading(heading);
-            ui.label(&text);
+            let compact = compact && matches!(phase, Phase::Repaired(_));
+            if compact {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(heading);
+                    ui.label(UNDO_UNTIL_DONE);
+                });
+            } else {
+                ui.heading(heading);
+                ui.label(&text);
+            }
             if self.library_repair.unseen_programs && matches!(phase, Phase::Needed(_)) {
                 ui.label(UNSEEN);
             }
@@ -1067,9 +1081,17 @@ impl App {
                 Phase::Idle | Phase::StillSaving(_) | Phase::Checking(_) | Phase::Working(_) => {}
             });
             if let Some(technical) = technical_of(&phase) {
-                egui::CollapsingHeader::new("Technical details")
+                let title = if compact {
+                    "Details"
+                } else {
+                    "Technical details"
+                };
+                egui::CollapsingHeader::new(title)
                     .id_salt("library_repair_details")
                     .show(ui, |ui| {
+                        if compact {
+                            ui.label(&text);
+                        }
                         ui.label(technical);
                     });
             }
