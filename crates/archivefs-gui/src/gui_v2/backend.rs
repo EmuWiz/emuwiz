@@ -1416,13 +1416,22 @@ pub(super) fn execute(
                 None
             };
             let path = default_database_path().map_err(|error| error.to_string())?;
+            let before = Instant::now();
             clear_unfinished_safety_copies(&path);
+            let safety_copies = before.elapsed();
             let sources = archivefs_core::load_source_folder_configs_default()
                 .map(|sources| sources.iter().filter(|source| source.enabled).count())
                 .unwrap_or_default();
             // What RPCS3 has installed now, before the Library is read:
             // looked at off this thread and waited for a few seconds at most.
+            let looked = Instant::now();
             super::installed_look::sync_installed_games(&path);
+            log::debug!(
+                "gui_v2 library: before the first rows: safety copies {} ms, sources {} ms, installed look {} ms",
+                safety_copies.as_millis(),
+                (looked - before - safety_copies).as_millis(),
+                looked.elapsed().as_millis()
+            );
             // The games first: the window can show them while their saved
             // catalogue results are read.
             let (first, rest) = library_first_rows(&path)?;
@@ -2183,6 +2192,35 @@ pub(super) fn load_library_with_catalogues(
     Ok(library)
 }
 
+/// How long each part of a library read took, for the debug log.
+struct PartTimes {
+    at: Instant,
+    parts: Vec<(&'static str, u128)>,
+}
+
+impl PartTimes {
+    fn new() -> Self {
+        Self {
+            at: Instant::now(),
+            parts: Vec::new(),
+        }
+    }
+
+    /// Ends the part named `name`, started at the last mark.
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.parts.push((name, (now - self.at).as_millis()));
+        self.at = now;
+    }
+
+    fn text(&self) -> String {
+        (self.parts.iter())
+            .map(|(name, ms)| format!("{name} {ms} ms"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// What the second part of a library read needs from the first.
 pub(super) struct LibraryRest {
     database: Database,
@@ -2196,6 +2234,7 @@ pub(super) struct LibraryRest {
 /// library file (nothing more to read).
 pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<LibraryRest>), String> {
     let start = Instant::now();
+    let mut parts = PartTimes::new();
     if !path.exists() {
         return Ok((Library::default(), None));
     }
@@ -2205,6 +2244,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     let upgrade =
         archivefs_core::pending_index_only_upgrade(path).map(|from| (path.to_path_buf(), from));
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
+    parts.mark("upgrade check and open");
     // The Library asks for installed games explicitly; every file tool reads
     // through loaders that never return them.
     let archives = database
@@ -2216,6 +2256,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
         .into_iter()
         .map(|row| (row.archive_id, row))
         .collect();
+    parts.mark("rows");
     // EmuWiz's own applied renames are evidence that an old row has moved. They
     // sit beside the database; nothing is written.
     let renames = path
@@ -2226,6 +2267,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
             )
         })
         .unwrap_or_default();
+    parts.mark("renames");
     // A source that is no longer configured is an old library location.
     let configured: std::collections::HashSet<i64> = database
         .list_source_folders()
@@ -2250,6 +2292,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     .filter(|result| !result.stale)
     .filter_map(|result| result.archive_id)
     .collect();
+    parts.mark("sources and set audits");
     // An old-location row is retired only when its path is confirmed absent;
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
@@ -2262,6 +2305,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         });
     // Unknown is never treated as missing: every mark then counts as unconfirmed.
+    parts.mark("rows built and sorted");
     library.set_storage(
         &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
             |_| {
@@ -2272,6 +2316,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
             },
         ),
     );
+    parts.mark("storage");
     for game in &mut library.games {
         game.installed_unchecked = installed
             .get(&game.archive.id)
@@ -2282,15 +2327,18 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,
     };
+    parts.mark("reference inventory");
     library.upgrade = upgrade;
     library.mark_checks_pending();
     library.verification = super::library::VerificationCounts::of(&library.games);
+    parts.mark("counts");
     library.load_ms = start.elapsed().as_millis();
     log::debug!(
         "gui_v2 library: first rows, {} games, {} ms",
         library.games.len(),
         library.load_ms
     );
+    log::debug!("gui_v2 library: first rows parts: {}", parts.text());
     Ok((
         library,
         Some(LibraryRest {
