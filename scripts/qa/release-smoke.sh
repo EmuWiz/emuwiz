@@ -12,6 +12,13 @@ SMOKE_HEADLESS="${SMOKE_HEADLESS:-1}"
 FAILED=0
 RETENTION_ANNOUNCED=0
 SMOKE_ROOT=""
+# The real home comes from the account, not from $HOME: tests run with HOME
+# pointing at a scratch folder, and the guard must still protect the real one.
+REAL_HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"
+if [[ -z "$REAL_HOME" || "$REAL_HOME" != /* ]]; then
+    echo "Cannot find this account's real home folder; refusing to run." >&2
+    exit 2
+fi
 APP_BINARY=""
 CLI_BINARY=""
 LOG_INDEX=0
@@ -46,14 +53,22 @@ validate_isolated_path() {
         echo "$label resolves outside smoke root: $path" >&2
         return 1
     }
-    case "$path" in
-        "$HOME/.config"|"$HOME/.config"/*|\
-        "$HOME/.local/share"|"$HOME/.local/share"/*|\
-        "$HOME/.cache"|"$HOME/.cache"/*)
-            echo "$label resolves to a real EmuWiz path: $path" >&2
-            return 1
-            ;;
-    esac
+    local home
+    for home in "$REAL_HOME" "$HOME"; do
+        # $HOME counts too when it differs from the real home, unless it is
+        # this run's own scratch folder.
+        if [[ "$home" != "$REAL_HOME" ]] && path_is_inside "$home" "$SMOKE_ROOT"; then
+            continue
+        fi
+        case "$path" in
+            "$home/.config"|"$home/.config"/*|\
+            "$home/.local/share"|"$home/.local/share"/*|\
+            "$home/.cache"|"$home/.cache"/*)
+                echo "$label resolves to a real EmuWiz path: $path" >&2
+                return 1
+                ;;
+        esac
+    done
 }
 
 external_snapshot() {
@@ -61,10 +76,10 @@ external_snapshot() {
     : > "$output"
     local path
     for path in \
-        "$HOME/.config" \
-        "$HOME/.local/share" \
-        "$HOME/.cache" \
-        "$HOME/.local/state"; do
+        "$REAL_HOME/.config" \
+        "$REAL_HOME/.local/share" \
+        "$REAL_HOME/.cache" \
+        "$REAL_HOME/.local/state"; do
         if [[ -d "$path" ]]; then
             # These roots may contain unrelated large installations.  A
             # bounded inventory catches accidental top-level config/data,
@@ -206,6 +221,19 @@ self_test() {
         echo "self-test failed: unsafe path accepted" >&2
         return 1
     fi
+    # The real home stays protected even when HOME points at a scratch folder.
+    # A smoke root that sits inside the real cache must still be refused.
+    local saved_root="$SMOKE_ROOT" saved_home="$HOME"
+    SMOKE_ROOT="$REAL_HOME/.cache"
+    HOME="$test_root/other-home"
+    if validate_isolated_path unsafe "$REAL_HOME/.cache/emuwiz-smoke" 2>/dev/null; then
+        HOME="$saved_home"
+        SMOKE_ROOT="$saved_root"
+        echo "self-test failed: real home accepted when HOME is a scratch folder" >&2
+        return 1
+    fi
+    HOME="$saved_home"
+    SMOKE_ROOT="$saved_root"
     echo "[self-test] failed process and timeout handling"
     if run_command self-failed sh -c 'exit 7'; then
         echo "self-test failed: failed process accepted" >&2
