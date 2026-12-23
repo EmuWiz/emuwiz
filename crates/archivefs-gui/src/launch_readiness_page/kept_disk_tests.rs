@@ -237,3 +237,49 @@ fn a_saved_disk_shared_by_library_games_is_named_on_the_page_and_in_the_reset_qu
     assert!(line.ends_with(", and 2 more."), "{line}");
     assert!(!line.contains(&game_name(&five[3])), "{line}");
 }
+
+#[test]
+fn a_removal_that_was_cut_off_is_listed_for_its_game_and_finished_when_asked() {
+    let s = scratch();
+    let disk = s.play(b"level 3");
+    let key = disk.parent().unwrap().to_path_buf();
+    let (_, shown) = s.perform(Some(&Action::Reset));
+    let entry = shown.earlier[0].entry.clone();
+    assert!(shown.removals.is_empty());
+    // As a removal leaves it that was stopped before anything was deleted.
+    let left = entry.with_file_name(format!(
+        ".{}.removing",
+        entry.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::rename(&entry, &left).unwrap();
+    // A folder EmuWiz never makes there is left alone.
+    let foreign = entry.with_file_name(".notes.removing");
+    std::fs::create_dir(&foreign).unwrap();
+
+    // Found by its record: the game has no saved disk now.
+    assert!(!key.exists());
+    let (_, shown) = s.perform(None);
+    assert!(shown.earlier.is_empty());
+    assert_eq!(shown.removals.len(), 1);
+    assert_eq!(shown.removals[0].0, left);
+    // Another game is not told about it.
+    let other = s.original.with_file_name("Other.adf");
+    std::fs::write(&other, b"other").unwrap();
+    let (_, elsewhere) = perform(&s.disks(&NoEmulator), &other, None);
+    assert!(elsewhere.removals.is_empty());
+
+    let (note, _) = s.perform(Some(&Action::FinishRemoval(foreign.clone())));
+    assert!(note.unwrap().contains("Nothing was deleted"));
+    assert!(foreign.exists());
+    let (note, shown) = s.perform(Some(&Action::FinishRemoval(left.clone())));
+    assert!(note.unwrap().starts_with("Removed."));
+    assert!(shown.removals.is_empty());
+    assert!(!left.exists());
+}
+
+#[test]
+fn a_partly_done_removal_never_says_that_nothing_was_deleted() {
+    let said = not_done(&format!("{} (x)", dosbox_overlay::PARTLY_REMOVED));
+    assert!(!said.contains("Nothing was deleted"), "{said}");
+    assert!(not_done("it is open.").ends_with("it is open. Nothing was deleted."));
+}

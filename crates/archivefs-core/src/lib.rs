@@ -230,6 +230,7 @@ pub use database::database_restore_fault_injection;
 pub use database::library_titles;
 pub use database::list_new_folder_at;
 pub use database::remove_unfinished_library_backups;
+pub use database::says_library_is_busy;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
@@ -861,6 +862,7 @@ pub mod confirmed_folders;
 pub mod es_de_gamelist_relink;
 /// Renames ES-DE's downloaded artwork to follow games EmuWiz moved.
 pub mod es_de_media_follow;
+pub mod es_de_media_tags;
 /// Game package boundaries (single file, CUE/GDI/M3U set, game folder).
 pub mod game_package;
 /// Manual system choices kept outside the database (survive rebuilds).

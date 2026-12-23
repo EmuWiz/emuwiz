@@ -188,12 +188,15 @@ fn binding(folder: &Path) -> DirectorySaveBinding {
 
 /// Whether anything is using the kept folder `folder` now, for the module that
 /// moves a kept folder aside (`launch::game_working_earlier`): the check a
-/// backup or a restore makes here, not a second one.
+/// backup or a restore makes here, not a second one. `patience` is the job's.
 pub(crate) fn folder_in_use(
     folder: &Path,
     observer: &dyn QuiescenceProvider,
+    patience: &LeasePatience,
 ) -> EmulatorQuiescence {
-    KeptCopyUse::new(observer, None).observe(&binding(folder))
+    KeptCopyUse::new(observer, None)
+        .check_within(&binding(folder), patience)
+        .0
 }
 
 fn identity(folder: &Path) -> String {

@@ -40,6 +40,7 @@ pub mod name_sources;
 pub mod permission_preflight;
 pub mod plan;
 pub mod playlist_follow;
+mod playlist_follow_tags;
 pub mod protected_catalogue;
 pub mod rename_guard;
 pub(crate) mod run_cache;
