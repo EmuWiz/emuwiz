@@ -1,5 +1,6 @@
 //! BIOS / firmware projection review and explicit immutable-link setup.
 
+use archivefs_core::bios_folder;
 use archivefs_core::bios_projection::{
     self, BiosProjectionAction, BiosProjectionMethod, BiosProjectionPlan, BiosProjectionResult,
     BiosProjectionStatus,
@@ -9,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 mod information_viewer;
 pub(crate) use information_viewer::FirmwareNavigation;
@@ -28,6 +30,14 @@ struct AppliedBiosSetup {
     transaction: bios_projection::BiosProjectionTransaction,
 }
 
+enum PageAnswer {
+    Remembered(Result<Option<(PathBuf, bool)>, String>),
+    Inspected {
+        folder: PathBuf,
+        result: Result<BiosProjectionResult, String>,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct BiosProjectionPageState {
     master_root: String,
@@ -40,6 +50,13 @@ pub(crate) struct BiosProjectionPageState {
     applied_setup: Option<AppliedBiosSetup>,
     doctor_refresh_requested: bool,
     information: information_viewer::FirmwareInformationViewer,
+    /// Set once the remembered folder has been asked for.
+    asked: bool,
+    /// The folder EmuWiz remembers, and whether it is there now.
+    remembered: Option<(PathBuf, bool)>,
+    /// The settings file and the folder are read off the window's thread. A
+    /// newer request replaces the one before; its answer is then dropped.
+    reading: Option<mpsc::Receiver<PageAnswer>>,
     /// Bumped by every inspection so cached firmware views never outlive it.
     inventory_generation: u64,
 }
@@ -66,16 +83,45 @@ impl BiosProjectionPageState {
             self.result.as_ref().map(|result| &result.inventory),
             self.inventory_generation,
         );
-        crate::widgets::folder_picker(ui, "BIOS folder", &mut self.master_root);
-        if crate::widgets::action_button(
+        self.poll(ui.ctx());
+        let picked = crate::widgets::folder_picker(ui, "BIOS folder", &mut self.master_root);
+        let inspect = crate::widgets::action_button(
             ui,
             "Inspect BIOS Folder",
             crate::widgets::ActionStyle::Primary,
             true,
         )
-        .clicked()
-        {
-            self.inspect();
+        .clicked();
+        if picked || inspect {
+            self.inspect(ui.ctx());
+        }
+        if self.reading.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking at your BIOS folder…");
+            });
+        }
+        match self.remembered.clone() {
+            Some((folder, there)) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if there {
+                        format!("EmuWiz remembers {}.", folder.display())
+                    } else {
+                        format!(
+                            "{} is not connected. EmuWiz keeps it and uses it again when the \
+                             drive is back.",
+                            folder.display()
+                        )
+                    });
+                    if ui.button("Forget this folder").clicked() {
+                        self.master_root.clear();
+                        self.remember(ui.ctx(), None);
+                    }
+                });
+            }
+            None => {
+                ui.small("EmuWiz remembers the folder you pick here. It only reads it.");
+            }
         }
         crate::widgets::folder_picker(ui, "Approved setup destination", &mut self.target_root);
         ui.small("EmuWiz creates BIOS links in this explicitly supplied folder only; it does not edit emulator settings.");
@@ -196,16 +242,96 @@ impl BiosProjectionPageState {
         std::mem::take(&mut self.doctor_refresh_requested)
     }
 
-    fn inspect(&mut self) {
+    fn inspect(&mut self, ctx: &egui::Context) {
         self.error = None;
         self.feedback = None;
-        let root = PathBuf::from(self.master_root.trim());
-        self.inventory_generation += 1;
-        match bios_projection::inspect_master_root(&root) {
-            Ok(inventory) => self.result = Some(bios_projection::plan_projections(&inventory)),
-            Err(error) => {
-                self.result = None;
-                self.error = Some(error.to_string());
+        let folder = PathBuf::from(self.master_root.trim());
+        self.read(ctx, move || PageAnswer::Inspected {
+            result: bios_projection::inspect_master_root(&folder)
+                .map(|inventory| bios_projection::plan_projections(&inventory))
+                .map_err(|error| error.to_string()),
+            folder,
+        });
+    }
+
+    fn read(&mut self, ctx: &egui::Context, work: impl FnOnce() -> PageAnswer + Send + 'static) {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+            ctx.request_repaint();
+        });
+        self.reading = Some(receiver);
+    }
+
+    fn remember(&mut self, ctx: &egui::Context, folder: Option<PathBuf>) {
+        self.read(ctx, move || {
+            PageAnswer::Remembered(
+                bios_folder::remember(folder.as_deref()).map(|()| folder.map(|it| (it, true))),
+            )
+        });
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if !self.asked {
+            self.asked = true;
+            self.read(ctx, || {
+                PageAnswer::Remembered(bios_folder::remembered().map(|folder| {
+                    folder.map(|folder| {
+                        let there = folder.is_dir();
+                        (folder, there)
+                    })
+                }))
+            });
+        }
+        let answer = match self.reading.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(answer)) => answer,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.reading = None;
+                return;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => return,
+        };
+        self.reading = None;
+        if let Some(folder) = self.answered(answer) {
+            self.remember(ctx, Some(folder));
+        }
+    }
+
+    /// Takes an answer in. Returns the folder to remember from now on: only
+    /// one the player picked and that could be opened.
+    fn answered(&mut self, answer: PageAnswer) -> Option<PathBuf> {
+        match answer {
+            PageAnswer::Remembered(Ok(remembered)) => {
+                if let Some((folder, _)) = &remembered
+                    && self.master_root.trim().is_empty()
+                {
+                    self.master_root = folder.display().to_string();
+                }
+                self.remembered = remembered;
+                None
+            }
+            PageAnswer::Remembered(Err(error)) => {
+                self.error = Some(error);
+                None
+            }
+            PageAnswer::Inspected { folder, result } => {
+                self.inventory_generation += 1;
+                match result {
+                    Ok(result) => {
+                        self.result = Some(result);
+                        let known = self
+                            .remembered
+                            .as_ref()
+                            .is_some_and(|(held, there)| *there && *held == folder);
+                        (folder.is_absolute() && !known).then_some(folder)
+                    }
+                    Err(error) => {
+                        self.result = None;
+                        self.error = Some(error);
+                        None
+                    }
+                }
             }
         }
     }
@@ -544,6 +670,33 @@ mod tests {
             target_state_label(bios_projection::BiosTargetState::ExistingCorrectLink)
                 .contains("configured")
         );
+    }
+
+    #[test]
+    fn a_remembered_folder_is_shown_and_kept_while_its_drive_is_away() {
+        let mut page = BiosProjectionPageState::default();
+        let away = PathBuf::from("/drive that is away/[BIOS]");
+        page.answered(PageAnswer::Remembered(Ok(Some((away.clone(), false)))));
+        assert_eq!(page.master_root, away.display().to_string());
+        // A folder that cannot be opened does not replace the remembered one.
+        let keep = page.answered(PageAnswer::Inspected {
+            folder: "/another".into(),
+            result: Err("The folder is missing".into()),
+        });
+        assert_eq!(keep, None);
+        assert_eq!(page.remembered, Some((away, false)));
+        assert!(page.error.is_some());
+        // One that was opened does.
+        let there = tempdir().unwrap();
+        let inventory = bios_projection::inspect_master_root(there.path()).unwrap();
+        let keep = page.answered(PageAnswer::Inspected {
+            folder: there.path().to_path_buf(),
+            result: Ok(bios_projection::plan_projections(&inventory)),
+        });
+        assert_eq!(keep.as_deref(), Some(there.path()));
+        // Forgotten on request.
+        page.answered(PageAnswer::Remembered(Ok(None)));
+        assert_eq!(page.remembered, None);
     }
 
     #[cfg(unix)]

@@ -603,7 +603,9 @@ fn walk_source(
             let entry =
                 entry.map_err(|error| DiscoveryError::Io(format!("{}: {error}", dir.display())))?;
             let path = entry.path();
-            if crate::dat::rename_apply::is_private_recovery_path(&path) {
+            if crate::dat::rename_apply::is_private_recovery_path(&path)
+                || crate::patch_output_recovery::tree::is_kept_copy(&path)
+            {
                 continue;
             }
             let metadata = std::fs::symlink_metadata(&path)

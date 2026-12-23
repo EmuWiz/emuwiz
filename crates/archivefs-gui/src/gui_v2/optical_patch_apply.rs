@@ -5,20 +5,71 @@
 //! Core owns review, staging, verification, the journal, publication and Undo
 //! (`patch_output_recovery::tree`). This module only collects the person's
 //! explicit choices, runs Core on a worker and shows what Core recorded. The
-//! original set is never written: every result is a new folder beside it,
+//! original set is never written: every result is a new folder in
+//! EmuWiz's own patched games folder (or one the person chose),
 //! and Undo moves that folder back out of the library without deleting it.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use archivefs_core::patch_output_recovery::tree::{self, PreparedTreePatch, TreePatchState};
 use eframe::egui;
 
 mod gdi;
+mod place;
 mod saturn;
 
-pub(super) use gdi::show as show_gdi;
-pub(super) use saturn::show as show_saturn;
+use place::{LibraryUpdate, Place};
+
+pub(super) use gdi::{applies as gdi_applies, show as show_gdi};
+pub(super) use saturn::{applies as saturn_applies, show as show_saturn};
+
+/// The person asked to go to a patched copy that is in place. The page that
+/// shows this workflow answers with `take_open_request`: only the app can
+/// look in the library or search the game folders.
+#[derive(Clone, Default)]
+struct OpenRequest(PathBuf);
+
+fn open_request_id() -> egui::Id {
+    egui::Id::new("optical_patch_apply_open_request")
+}
+
+/// The patched copy's folder the person asked to open, once.
+pub(super) fn take_open_request(ctx: &egui::Context) -> Option<PathBuf> {
+    ctx.data_mut(|data| data.remove_temp::<OpenRequest>(open_request_id()))
+        .map(|request| request.0)
+}
+
+fn reload_request_id() -> egui::Id {
+    egui::Id::new("optical_patch_apply_reload_request")
+}
+
+/// Whether a patched copy just appeared in or left the library, once.
+pub(super) fn take_reload_request(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| data.remove_temp::<bool>(reload_request_id()))
+        .is_some()
+}
+
+/// Asks again later: the library is still being read.
+pub(super) fn keep_open_request(ctx: &egui::Context, folder: PathBuf) {
+    ctx.data_mut(|data| data.insert_temp(open_request_id(), OpenRequest(folder)));
+}
+
+fn open_copy_button(ui: &mut egui::Ui, folder: &Path) {
+    if ui
+        .button("Open the patched copy")
+        .on_hover_text(
+            "Opens its game page so you can play it. If it is not in your library yet, EmuWiz \
+             searches your game folders first.",
+        )
+        .clicked()
+    {
+        let request = OpenRequest(folder.to_owned());
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(open_request_id(), request));
+    }
+}
 
 const JOURNAL_PREFIX: &str = ".emuwiz-patch-tree-";
 const MAX_JOURNALS: usize = 256;
@@ -31,6 +82,9 @@ type Prepare = Arc<dyn Fn() -> std::io::Result<PreparedTreePatch> + Send + Sync>
 struct Reviewed {
     lines: Vec<String>,
     destination: PathBuf,
+    /// A private working folder this review holds (a disc unpacked from a
+    /// ZIP), so it is not listed as an abandoned copy.
+    work: Option<PathBuf>,
     prepare: Prepare,
 }
 
@@ -66,8 +120,8 @@ fn apply(reviewed: &Reviewed) -> Result<Applied, String> {
             Err(message) => {
                 return Err(if message.starts_with(NOTHING_CHANGED) {
                     format!(
-                        "The patched copy was built and verified but could not be published: \
-                         {error}. It is kept, unpublished, and listed under Patched copies. The \
+                        "The patched copy was built and verified but could not be put in the \
+                         library: {error}. EmuWiz keeps it, listed under Patched copies. The \
                          original is unchanged."
                     )
                 } else {
@@ -83,28 +137,23 @@ fn apply(reviewed: &Reviewed) -> Result<Applied, String> {
     })
 }
 
-/// The first free "<folder>.patched" name beside the original set.
-fn sibling_destination(set_dir: &Path) -> Result<PathBuf, String> {
-    let parent = set_dir
-        .parent()
-        .ok_or("This disc's folder has no parent folder to hold a patched copy.")?;
-    let name = set_dir
-        .file_name()
-        .ok_or("This disc's folder has no name.")?
-        .to_string_lossy();
+/// The first free "<name> - patched" folder in `home`.
+fn free_destination(home: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    let name = name.to_string_lossy();
     for n in 1..=9 {
-        let candidate = parent.join(if n == 1 {
-            format!("{name}.patched")
+        let candidate = home.join(if n == 1 {
+            format!("{name} - patched")
         } else {
-            format!("{name}.patched-{n}")
+            format!("{name} - patched {n}")
         });
         if std::fs::symlink_metadata(&candidate).is_err() {
             return Ok(candidate);
         }
     }
     Err(format!(
-        "Nine patched copies of \"{name}\" already exist beside it. Move or rename one first; \
-         EmuWiz never replaces an existing folder."
+        "Nine patched copies of \"{name}\" already exist in {}. Move or rename one first; \
+         EmuWiz never replaces an existing folder.",
+        home.display()
     ))
 }
 
@@ -203,9 +252,9 @@ enum Action {
     Publish,
 }
 
-const UNDONE: &str = "Undone: the patched copy was moved back out of the library and kept \
-                      unpublished. Nothing was deleted and the original is unchanged.";
-const PUBLISHED: &str = "Published: the verified patched copy is in the library again.";
+const UNDONE: &str = "Undone: the patched copy is out of your games. EmuWiz keeps it, so you can \
+                      put it back. The original is unchanged.";
+const PUBLISHED: &str = "Done: the patched copy is back in your games.";
 const NOTHING_CHANGED: &str = "Nothing was changed.";
 
 fn run(action: Action, journal: &Path) -> Result<String, String> {
@@ -271,15 +320,95 @@ struct Workflow {
     /// Moves on every input change. A review that started under an older
     /// value describes inputs the person has since changed.
     generation: u64,
+    /// Set while a check runs: Cancel gives it up without waiting for it.
+    checking: Option<Arc<AtomicBool>>,
 }
 type Shared = Arc<Mutex<Workflow>>;
+
+impl History {
+    fn add(&mut self, other: History) {
+        self.found.extend(other.found);
+        self.unreadable += other.unreadable;
+        self.unchecked += other.unchecked;
+        self.unfinished.extend(other.unfinished);
+        self.unfinished.truncate(MAX_UNFINISHED_SHOWN);
+    }
+}
+
+/// This disc's copies in every folder that may hold one. Call on a worker.
+fn all_records(place: &Place) -> History {
+    let mut history = History::default();
+    for folder in place.searched() {
+        history.add(records(&folder, &place.bound));
+    }
+    history
+}
+
+/// After a copy appeared or went: the library, then this disc's records.
+/// `None` when nothing appeared or went.
+fn settle(
+    ctx: &egui::Context,
+    place: &Place,
+    destination: Option<&Path>,
+) -> (History, Option<LibraryUpdate>) {
+    let update = destination.map(|destination| place.update_library(destination));
+    if update == Some(LibraryUpdate::Read) {
+        ctx.data_mut(|data| data.insert_temp(reload_request_id(), true));
+    }
+    (all_records(place), update)
+}
+
+fn not_added(folder: &Path) -> String {
+    format!(
+        "The copy will not show up in your library: {} holds one of your game folders, and \
+         adding it would list those games twice. Choose another folder to see it there.",
+        folder.display()
+    )
+}
+
+fn switched_off(folder: &Path) -> String {
+    format!(
+        "The copy shows up in your library once the game folder {} is switched on.",
+        folder.display()
+    )
+}
+
+/// What the library list shows after Undo or putting a copy back, when it
+/// could not be brought up to date at once.
+fn library_note(action: Action, update: Option<&LibraryUpdate>) -> Option<String> {
+    match (update?, action) {
+        (LibraryUpdate::Read, _) => None,
+        (LibraryUpdate::Later, Action::Undo) => {
+            Some("The library still lists it until your next Search for Games.".into())
+        }
+        (LibraryUpdate::Later, Action::Publish) => {
+            Some("The library lists it after your next Search for Games.".into())
+        }
+        // Never listed, so nothing is left behind.
+        (LibraryUpdate::NotAdded(_), Action::Undo)
+        | (LibraryUpdate::SwitchedOff { listed: false, .. }, Action::Undo) => None,
+        (LibraryUpdate::SwitchedOff { folder, .. }, Action::Undo) => Some(format!(
+            "The library still lists it until the game folder {} is switched on and searched \
+             again.",
+            folder.display()
+        )),
+        (LibraryUpdate::NotAdded(folder), Action::Publish) => Some(not_added(folder)),
+        (LibraryUpdate::SwitchedOff { listed: true, .. }, Action::Publish) => None,
+        (LibraryUpdate::SwitchedOff { folder, .. }, Action::Publish) => Some(switched_off(folder)),
+    }
+}
 
 impl Workflow {
     /// The inputs changed: an earlier Preview authorises nothing, and neither
     /// does one that is still being worked out.
     fn clear_review(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.reviewed = None;
+        if let Some(reviewed) = self.reviewed.take()
+            && reviewed.work.is_some()
+        {
+            // Removing an unpacked disc is file work: never on the window.
+            crate::gui_v2::backend::spawn_worker(move || drop(reviewed));
+        }
         self.confirmed = false;
         self.applied = None;
         self.error = None;
@@ -293,6 +422,16 @@ impl Workflow {
         self.clear_review();
         self.busy = true;
         Some(self.generation)
+    }
+
+    /// Gives up a running check. Its worker may still wait for a drive that
+    /// does not answer; whatever it brings back is dropped.
+    fn cancel_check(&mut self) {
+        if let Some(cancel) = self.checking.take() {
+            cancel.store(true, Ordering::Relaxed);
+            self.clear_review();
+            self.busy = false;
+        }
     }
 
     /// A review worker finished. Its result is kept only if no input changed
@@ -338,23 +477,54 @@ fn shared_for(ui: &egui::Ui, kind: &str, source: &Path) -> Shared {
     })
 }
 
+/// Asks the shared bounded reader whether every file's drive answers, so a
+/// check does not start reading from one that hangs. Call on a worker.
+fn require_answering(files: &[PathBuf]) -> Result<(), String> {
+    let prober = archivefs_core::source_availability::SourceProber::live();
+    for file in files {
+        if !prober.probe(file).availability.playable() {
+            return Err(format!(
+                "{} could not be read. Check that its drive is connected, then try again. \
+                 Nothing was changed.",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn start_review(
     shared: &Shared,
     ctx: &egui::Context,
-    work: impl FnOnce() -> Result<Reviewed, String> + Send + 'static,
+    files: Vec<PathBuf>,
+    work: impl FnOnce(&AtomicBool) -> Result<Reviewed, String> + Send + 'static,
 ) {
-    let Some(generation) = shared.lock().unwrap().begin_review() else {
-        return;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let generation = {
+        let mut state = shared.lock().unwrap();
+        let Some(generation) = state.begin_review() else {
+            return;
+        };
+        state.checking = Some(cancel.clone());
+        generation
     };
     let (shared, ctx) = (shared.clone(), ctx.clone());
     crate::gui_v2::backend::spawn_worker(move || {
-        let result = work();
-        shared.lock().unwrap().finish_review(generation, result);
+        let result = require_answering(&files).and_then(|()| work(&cancel));
+        {
+            let mut state = shared.lock().unwrap();
+            // Cancelled: another check may be running by now.
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            state.checking = None;
+            state.finish_review(generation, result);
+        }
         ctx.request_repaint();
     });
 }
 
-fn start_history(shared: &Shared, ctx: &egui::Context, parent: PathBuf, bound: PathBuf) {
+fn start_history(shared: &Shared, ctx: &egui::Context, place: Place) {
     {
         let mut state = shared.lock().unwrap();
         if state.busy {
@@ -366,7 +536,7 @@ fn start_history(shared: &Shared, ctx: &egui::Context, parent: PathBuf, bound: P
     }
     let (shared, ctx) = (shared.clone(), ctx.clone());
     crate::gui_v2::backend::spawn_worker(move || {
-        let found = records(&parent, &bound);
+        let found = all_records(&place);
         let mut state = shared.lock().unwrap();
         state.history = Some(found);
         state.busy = false;
@@ -375,8 +545,8 @@ fn start_history(shared: &Shared, ctx: &egui::Context, parent: PathBuf, bound: P
 }
 
 /// Preview, confirmation, Apply and the list of patched copies. `confirm` is
-/// the sentence the person ticks; `parent`/`bound` locate this game's journals.
-fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Path, bound: &Path) {
+/// the sentence the person ticks; `place` locates this game's copies.
+fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, place: &Place) {
     let mut apply_now = None;
     let mut refresh = false;
     let mut act = None;
@@ -387,6 +557,9 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Working… large discs take a while to copy and verify.");
+                if state.checking.is_some() && ui.button("Cancel").clicked() {
+                    state.cancel_check();
+                }
             });
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));
@@ -394,6 +567,7 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
         if let Some(error) = &state.error {
             ui.colored_label(ui.visuals().warn_fg_color, error);
         }
+        let mut cancelled = false;
         if let Some(reviewed) = &state.reviewed {
             ui.strong("Preview");
             for line in &reviewed.lines {
@@ -415,17 +589,22 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                 {
                     apply_now = Some(reviewed.clone());
                 }
+                // Also gives back the space a disc unpacked for this check uses.
+                cancelled = ui
+                    .add_enabled(!state.busy, egui::Button::new("Cancel"))
+                    .clicked();
             }
+        }
+        if cancelled {
+            state.clear_review();
         }
         if let Some(applied) = &state.applied {
             ui.colored_label(
                 crate::ui::theme::success(ui),
                 format!("Patched copy created: {}", applied.destination.display()),
             );
-            ui.label(
-                "The original disc was not changed. Scan the library to see the copy; Undo is \
-                 under Patched copies below.",
-            );
+            ui.label("The original disc was not changed. Undo is under Patched copies below.");
+            open_copy_button(ui, &applied.destination);
             if let Some(note) = &applied.note {
                 ui.label(note);
             }
@@ -435,7 +614,9 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
         ui.strong("Patched copies of this disc");
         if ui
             .add_enabled(!state.busy, egui::Button::new("Check patched copies"))
-            .on_hover_text("Reads and verifies EmuWiz's patch journals beside this disc.")
+            .on_hover_text(
+                "Finds the copies EmuWiz made of this disc and checks that they are unchanged.",
+            )
             .clicked()
         {
             refresh = true;
@@ -453,15 +634,16 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                     ui.label(record.destination.display().to_string());
                     let offer = match &record.state {
                         Ok(TreePatchState::Published) => {
-                            ui.label("Published and verified unchanged.");
+                            ui.label("In your game folder, and unchanged since it was made.");
+                            open_copy_button(ui, &record.destination);
                             Some((Action::Undo, "Undo (move out of the library, keep it)"))
                         }
                         Ok(TreePatchState::Staged) => {
                             ui.label(format!(
-                                "Not published. The verified copy is kept at {}.",
+                                "Not in your library. EmuWiz keeps this copy at {}.",
                                 record.staging.display()
                             ));
-                            Some((Action::Publish, "Publish this copy"))
+                            Some((Action::Publish, "Put this copy in the library"))
                         }
                         Err(why) => {
                             ui.colored_label(
@@ -500,7 +682,8 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                             )
                             .clicked()
                         {
-                            act = Some((record.journal.clone(), action));
+                            act =
+                                Some((record.journal.clone(), record.destination.clone(), action));
                         }
                         if ui.button("Cancel").clicked() {
                             state.pending = None;
@@ -523,13 +706,22 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
                     ),
                 );
             }
-            if !history.unfinished.is_empty() {
+            let held = state
+                .reviewed
+                .as_ref()
+                .and_then(|reviewed| reviewed.work.as_ref());
+            let unfinished: Vec<_> = history
+                .unfinished
+                .iter()
+                .filter(|folder| Some(*folder) != held)
+                .collect();
+            if !unfinished.is_empty() {
                 ui.label(
                     "Unfinished copies in this folder (a patch that failed or was interrupted, \
                      for this or another disc). EmuWiz does not use them and never deletes \
                      them; each is safe to remove yourself once no patch is running:",
                 );
-                for folder in &history.unfinished {
+                for folder in unfinished {
                     ui.weak(folder.display().to_string());
                 }
             }
@@ -542,20 +734,37 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
     }
     let ctx = ui.ctx().clone();
     if let Some(reviewed) = apply_now {
-        let (shared, parent, bound) = (shared.clone(), parent.to_owned(), bound.to_owned());
+        let (shared, place) = (shared.clone(), place.clone());
         crate::gui_v2::backend::spawn_worker(move || {
-            let result = apply(&reviewed);
-            let found = records(&parent, &bound);
+            let mut result = apply(&reviewed);
+            let made = result.as_ref().ok().map(|done| done.destination.as_path());
+            let (found, update) = settle(&ctx, &place, made);
+            if let (Ok(done), Some(said)) =
+                (&mut result, library_note(Action::Publish, update.as_ref()))
+            {
+                done.note = Some(match done.note.take() {
+                    Some(note) => format!("{note} {said}"),
+                    None => said,
+                });
+            }
             shared.lock().unwrap().finish_apply(result, found);
             ctx.request_repaint();
         });
-    } else if let Some((journal, action)) = act {
-        let (shared, parent, bound) = (shared.clone(), parent.to_owned(), bound.to_owned());
+    } else if let Some((journal, destination, action)) = act {
+        let (shared, place) = (shared.clone(), place.clone());
         crate::gui_v2::backend::spawn_worker(move || {
             let result = run(action, &journal);
-            let found = records(&parent, &bound);
+            let (found, update) = settle(
+                &ctx,
+                &place,
+                result.is_ok().then_some(destination.as_path()),
+            );
             let mut state = shared.lock().unwrap();
-            state.note = Some(result.unwrap_or_else(|error| error));
+            let said = result.unwrap_or_else(|error| error);
+            state.note = Some(match library_note(action, update.as_ref()) {
+                Some(note) => format!("{said} {note}"),
+                None => said,
+            });
             state.pending = None;
             state.pending_confirmed = false;
             state.applied = None;
@@ -565,7 +774,7 @@ fn show_workflow(ui: &mut egui::Ui, shared: &Shared, confirm: &str, parent: &Pat
             ctx.request_repaint();
         });
     } else if refresh {
-        start_history(shared, &ctx, parent.to_owned(), bound.to_owned());
+        start_history(shared, &ctx, place.clone());
     }
 }
 

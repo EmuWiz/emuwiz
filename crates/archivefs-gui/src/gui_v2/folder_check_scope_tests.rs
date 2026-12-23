@@ -36,6 +36,50 @@ fn every_record_is_in_exactly_one_part_and_the_checked_part_is_what_is_read() {
     assert!(text.contains("Of 16 library records"), "{text}");
 }
 
+/// Organise Library counts its scope on the window thread when it opens:
+/// each system name is looked up once per pass, never once per game (that
+/// held the window for most of a second on a 147,000-game library), and the
+/// counts are the same as judging every game on its own.
+#[test]
+fn the_scope_looks_each_system_name_up_once_and_counts_the_same() {
+    use super::folder_check::{Judge, scope_judged};
+    let names = [
+        Some("NES"),
+        Some("Nintendo - Super Nintendo"),
+        Some("ZX Spectrum"),
+        None,
+    ];
+    let rows: Vec<_> = (0..2000)
+        .map(|id| {
+            let mut row = archive(id, &format!("Game {id}"), names[id as usize % names.len()]);
+            row.platform_source = None;
+            row
+        })
+        .collect();
+    let library = Library::new(rows);
+    let mut judge = Judge::new();
+    let scope = scope_judged(&library.games, 0, 0, &mut judge);
+    let distinct: std::collections::HashSet<&str> = library
+        .games
+        .iter()
+        .map(|game| game.platform.as_str())
+        .collect();
+    assert_eq!(judge.lookups(), distinct.len());
+    // The same counts as judging each game on its own.
+    let cartridge = archivefs_core::folder_platform_check::cartridge_platforms();
+    let other = library
+        .games
+        .iter()
+        .filter(|game| {
+            archivefs_core::canonical_platform_for_alias(&game.platform)
+                .is_some_and(|system| !cartridge.contains(&system))
+        })
+        .count();
+    assert_eq!(scope.other_systems, other);
+    assert_eq!(scope.checked, library.games.len() - other);
+    assert_eq!(scope.checked, candidates_of(&library.games).len());
+}
+
 /// Reading games on network and archive-mounted storage in the background is
 /// the person's own standing choice: off until they switch it on, kept across
 /// restarts, and its wording never promises a match.

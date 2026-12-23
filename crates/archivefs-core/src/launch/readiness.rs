@@ -423,6 +423,9 @@ pub enum LaunchBlockerKind {
     WhdloadProfileMissing,
     /// WHDLoad's existing Amiga Kickstart readiness gate is not satisfied.
     WhdloadKickstartUnavailable,
+    /// The emulator lacks an Amiga program WHDLoad games are started with
+    /// (WHDLoad itself, a Kickstart table, SetPatch, uae-configuration).
+    WhdloadHelperMissing,
     /// Saved WHDLoad trainer options are malformed, stale, conflicting or
     /// not bound to the selected game and slave.
     WhdloadTrainerOptionsRefused,
@@ -663,6 +666,9 @@ pub enum LaunchWarningKind {
     /// available (owner decision 2026-11-13): saves or states may fail to be
     /// kept, which the detail says; it never makes the candidate `Ready`.
     RetroArchSaveDirectoryUnusable,
+    /// EmuWiz could not find out whether Amiberry has the helper files a
+    /// WHDLoad game needs. Said as "not checked"; Play stays available.
+    WhdloadHelperNotChecked,
 }
 
 impl LaunchWarningKind {

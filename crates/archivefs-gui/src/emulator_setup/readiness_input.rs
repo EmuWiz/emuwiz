@@ -1163,11 +1163,11 @@ impl ReadinessSources<'_> {
                         };
                         for profile in &discovery.profiles {
                             let emulator = profile.emulator;
-                            let candidate_count = discovery
-                                .profiles
-                                .iter()
-                                .filter(|other| other.emulator == emulator)
-                                .count();
+                            let setups = discovery.setups(emulator);
+                            if !setups.iter().any(|setup| std::ptr::eq(*setup, profile)) {
+                                continue;
+                            }
+                            let candidate_count = setups.len();
                             let inspection =
                                 archivefs_core::patch_manager::inspect_amiga_whdload_game(
                                     profile,

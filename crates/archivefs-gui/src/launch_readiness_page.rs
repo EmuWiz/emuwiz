@@ -3359,11 +3359,13 @@ fn record_states_of(
                         // Recorded first, without reading the game; its
                         // SHA-1 is read afterwards in a thread of its own,
                         // so a slow or hung game drive never holds this one.
-                        if state_origin::record_retroarch_run(&root, &run, &folder, unix_now())
-                            .is_ok()
-                        {
-                            state_origin::link_game_sha1_in_background(root, &run, &GAME_SHA1_READ);
-                        }
+                        let _ = state_origin::record_then_link(
+                            &root,
+                            &run,
+                            &folder,
+                            unix_now(),
+                            &GAME_SHA1_READ,
+                        );
                     }
                 }
             })
@@ -6097,8 +6099,17 @@ fn sega_pico_first_candidate(plan: &LaunchPlan) -> Option<usize> {
         })
 }
 
-fn readiness_label_and_tone(readiness: LaunchReadiness) -> (&'static str, widgets::StatusTone) {
-    match readiness {
+fn readiness_label_and_tone(candidate: &LaunchCandidate) -> (&'static str, widgets::StatusTone) {
+    // What could not be looked at is never called ready.
+    if candidate.blockers.is_empty()
+        && candidate
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == LaunchWarningKind::WhdloadHelperNotChecked)
+    {
+        return ("Not checked", widgets::StatusTone::Warning);
+    }
+    match candidate.readiness {
         LaunchReadiness::Ready => ("Ready", widgets::StatusTone::Success),
         LaunchReadiness::ReadyWithWarnings => ("Ready with warnings", widgets::StatusTone::Warning),
         LaunchReadiness::Blocked => ("Blocked", widgets::StatusTone::Blocked),
@@ -6152,8 +6163,7 @@ fn show_launch_recipe(
         xenia,
         melonds,
     );
-    let readiness =
-        readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate.readiness));
+    let readiness = readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate));
 
     widgets::card(ui, |ui| {
         ui.label(egui::RichText::new("Launch recipe").strong());
@@ -7318,9 +7328,7 @@ fn typed_launch_request(
                 .find(|(candidate_adapter, candidate_profile, _)| {
                     candidate_adapter == adapter_id && candidate_profile == profile_id
                 })
-        && candidate.readiness == LaunchReadiness::Ready
-        && candidate.blockers.is_empty()
-        && candidate.warnings.is_empty()
+        && amiga_boot::whdload_status_allows_request(candidate)
     {
         let _ = (candidate_adapter, candidate_profile);
         return Some(TypedLaunchRequest::AmigaWHDLoad(request.clone()));
@@ -8026,7 +8034,7 @@ fn show_candidate(
             || rmg_blocked)
             .then_some(("Needs attention", widgets::StatusTone::Blocked));
         let (readiness_label, readiness_tone) =
-            readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate.readiness));
+            readiness_override.unwrap_or_else(|| readiness_label_and_tone(candidate));
 
         let recommended = recommended_gba_candidate(plan, |c| {
             retroarch_launch_request_checked(plan, c, retroarch).is_ok()

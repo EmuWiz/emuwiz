@@ -826,6 +826,7 @@ pub(super) fn show_mods_page(
                 match state.tab {
                     Tab::Installed => installed(ui, state.history.as_ref(), &scope),
                     Tab::Add => {
+                        patch_disc(ui, selected_game);
                         super::mod_discovery::show(
                             ui,
                             &mut state.discovery,
@@ -1544,6 +1545,30 @@ fn receipt_card(ui: &mut egui::Ui, receipt: &ModReceiptSummary) {
             }
         });
     });
+}
+
+/// "Patch this disc", for a game whose stored form can be patched. It needs no
+/// verified identity: Core checks the patch against the disc itself.
+fn patch_disc(ui: &mut egui::Ui, game: Option<&crate::gui_v2::library::Game>) {
+    let Some(game) = game else { return };
+    let source = &game.archive.absolute_path;
+    let saturn = super::saturn_manifest::applies(game);
+    if saturn && super::optical_patch_apply::saturn_applies(source) {
+        widgets::card(ui, |ui| {
+            ui.heading("Patch this game");
+            super::optical_patch_apply::show_saturn(ui, source);
+        });
+    } else if saturn {
+        widgets::card(ui, |ui| {
+            ui.heading("Patch this game");
+            ui.label("EmuWiz can patch a Saturn game stored as a CUE sheet with its track files, or as a ZIP holding them. This one is stored in another form, so it cannot be patched here yet. Nothing was changed.");
+        });
+    } else if super::optical_patch_apply::gdi_applies(source) {
+        widgets::card(ui, |ui| {
+            ui.heading("Patch this game");
+            super::optical_patch_apply::show_gdi(ui, source);
+        });
+    }
 }
 
 fn add_package(

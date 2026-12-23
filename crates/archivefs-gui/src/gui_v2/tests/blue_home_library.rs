@@ -916,7 +916,7 @@ fn arcade_game_details_explain_missing_machine_and_controller_evidence_at_compac
 
 // ---- Batch 5: Setup & Doctor ----
 
-fn snapshot_with_sources() -> crate::gui_v2::environment::EnvironmentSnapshot {
+pub(super) fn snapshot_with_sources() -> crate::gui_v2::environment::EnvironmentSnapshot {
     crate::gui_v2::environment::EnvironmentSnapshot {
         config_present: true,
         database_present: true,
