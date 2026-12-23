@@ -44,7 +44,14 @@ pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 g
 /// Below this height the page keeps its rows for the games.
 /// Play while a game's saved catalogue results are still being read.
 pub(super) const PLAY_WAITS_FOR_CATALOGUE: &str =
-    "Checking this game's catalogue match. Play is ready in a moment.";
+    "Checking this game's catalogue match. You can press Play now.";
+/// Play pressed while the catalogue match is checked.
+pub(super) const PLAY_AFTER_CHECKS: &str = "Checking this game, then it starts.";
+/// The check took long: ask again rather than start out of the blue.
+pub(super) const PLAY_AFTER_LONG_CHECK: &str = "Checked. Press Play to start it now.";
+/// How long a remembered Play may wait and still start by itself.
+pub(super) const PLAY_AFTER_CHECKS_AT_MOST: std::time::Duration =
+    std::time::Duration::from_secs(10);
 const SHORT_WINDOW: f32 = 640.0;
 /// Below this height the view choices (All Games, One per Game, Options,
 /// Counts by system) are one "View" menu instead of a row of buttons, so the
@@ -203,6 +210,9 @@ pub(super) struct BrowsePlayState {
     /// The games shown before a reload nobody asked for: the shelf stays
     /// where it was if the new list holds the same games, in the same order.
     place: Option<Vec<i64>>,
+    /// Play pressed on this game while its catalogue results were still being
+    /// read, and when: it starts once they are in, by the usual rules.
+    pub(super) play_after_checks: Option<(i64, std::time::Instant)>,
     /// Plain-language reason some covers are missing, taken from the covers
     /// drawn last frame, so it is said once instead of on every card.
     cover_note: Option<String>,
@@ -2560,6 +2570,8 @@ impl App {
     ) {
         use super::launch_readiness_summary::{self as readiness, CompactChoice};
         let id = game.archive.id;
+        // A remembered Play that may start now (see `play_after_checks`).
+        let mut start_remembered = None;
         let details = if game.is_preservation_only() {
             ui.add(
                 egui::Label::new(
@@ -2622,20 +2634,43 @@ impl App {
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else if game.checks_pending {
-            // Its saved catalogue results are still being read: no readiness
-            // answer yet, and no Play that would decide without them.
-            ui.add_enabled(
-                false,
-                egui::Button::new(RichText::new("Play").strong()).min_size(egui::vec2(width, 40.0)),
-            );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(PLAY_WAITS_FOR_CATALOGUE)
-                        .size(theme::METADATA_SIZE)
-                        .color(theme::SECONDARY_TEXT),
-                )
-                .wrap(),
-            );
+            // Its saved catalogue results are still being read: Play can be
+            // pressed now and is remembered; the usual rules decide once the
+            // results are in. Nothing starts without them.
+            let waiting = this
+                .browse_play
+                .play_after_checks
+                .is_some_and(|(game, _)| game == id);
+            if waiting {
+                ui.horizontal(|ui| {
+                    super::busy_symbol::show(ui);
+                    ui.label(RichText::new(PLAY_AFTER_CHECKS).strong());
+                });
+                if ui
+                    .add_sized([width, 34.0], egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    this.browse_play.play_after_checks = None;
+                }
+            } else {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Play").strong())
+                            .min_size(egui::vec2(width, 40.0)),
+                    )
+                    .clicked()
+                {
+                    this.browse_play.play_after_checks = Some((id, std::time::Instant::now()));
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(PLAY_WAITS_FOR_CATALOGUE)
+                            .size(theme::METADATA_SIZE)
+                            .color(theme::SECONDARY_TEXT),
+                    )
+                    .wrap(),
+                );
+            }
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else {
@@ -2673,6 +2708,28 @@ impl App {
                 let result = CheckedReadiness::from_compact(&view);
                 this.browse_play.readiness.record(game, result);
             }
+            // A Play remembered while the catalogue match was checked: once
+            // the answer is final, today's rules decide; after a long wait the
+            // person is asked instead.
+            let mut remembered = None;
+            if let Some((game_id, pressed)) = this.browse_play.play_after_checks {
+                if game_id != id {
+                    this.browse_play.play_after_checks = None;
+                } else if !view.pending && !view.spinner {
+                    this.browse_play.play_after_checks = None;
+                    remembered = Some(pressed.elapsed() <= PLAY_AFTER_CHECKS_AT_MOST);
+                }
+            }
+            if remembered == Some(false) && view.play_enabled {
+                ui.label(RichText::new(PLAY_AFTER_LONG_CHECK).strong());
+            }
+            if remembered == Some(true)
+                && view.play_enabled
+                && let Some(route) =
+                    workflows.readiness_action_route(ui.ctx(), readiness::ReadinessAction::Play, id)
+            {
+                start_remembered = Some(route);
+            }
             let rows = if tight { 2 } else { 3 };
             if let Some(note) = workflows.copies_changed_note(id) {
                 ui.colored_label(crate::ui::theme::warning(ui), note);
@@ -2695,6 +2752,8 @@ impl App {
         };
         if details {
             this.go(Route::Game(id));
+        } else if let Some(route) = start_remembered {
+            this.go(route);
         }
         this.surprise_retry_offer(ui, game);
         if !game.no_file_launch() && !library_compact(ui.ctx()) && theme::blue_profile(ui) {

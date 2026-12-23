@@ -12421,6 +12421,7 @@ mod history_records;
 mod installed_games_retry;
 mod organisation_outcomes;
 mod progressive_load;
+mod progressive_load;
 mod ready_filter_consistency;
 mod simple_shell_ui;
 mod slice2b_layout;
