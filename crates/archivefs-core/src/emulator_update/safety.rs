@@ -206,7 +206,7 @@ pub(super) fn exchange_entries(a: &Path, b: &Path) -> Result<bool, UpdateExecuti
     if rc != 0 {
         let error = std::io::Error::last_os_error();
         return match error.raw_os_error() {
-            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
+            Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) => Ok(false),
             _ => Err(io_err(error)),
         };
     }
