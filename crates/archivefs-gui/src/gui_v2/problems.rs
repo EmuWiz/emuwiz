@@ -357,7 +357,9 @@ impl ProblemSummary {
                 &b.id,
             ))
         });
-        Self::from_problems(problems)
+        let mut summary = Self::from_problems(problems);
+        summary.checks_pending = library.checks_pending();
+        summary
     }
 
     /// Indexes and counts `problems`, which are shown in the order given.
@@ -375,7 +377,7 @@ impl ProblemSummary {
             problems,
             category_indices,
             severity_counts,
-            checks_pending: library.checks_pending(),
+            checks_pending: false,
         }
     }
 

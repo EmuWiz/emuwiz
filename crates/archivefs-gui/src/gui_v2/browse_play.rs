@@ -286,7 +286,7 @@ pub(super) struct BrowsePlayState {
     /// Where the shelf's scrolling viewport was drawn last frame.
     pub(super) shelf_rect: Option<egui::Rect>,
     key: Option<FilterKey>,
-    indices: Arc<Vec<usize>>,
+    pub(super) indices: Arc<Vec<usize>>,
     applied_generation: Option<u64>,
     // Keep the allocation token alive so pointer-based keys cannot suffer ABA.
     library_token: std::sync::Weak<super::library::Library>,
@@ -294,7 +294,7 @@ pub(super) struct BrowsePlayState {
     reset_scroll: bool,
     /// The games shown before a reload nobody asked for: the shelf stays
     /// where it was if the new list holds the same games, in the same order.
-    place: Option<Vec<i64>>,
+    pub(super) place: Option<Vec<i64>>,
     /// Play pressed on this game while its catalogue results were still being
     /// read, and when: it starts once they are in, by the usual rules.
     pub(super) play_after_checks: Option<RememberedPlay>,
