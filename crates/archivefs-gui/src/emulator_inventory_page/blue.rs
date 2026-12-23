@@ -724,6 +724,34 @@ impl EmulatorInventoryPageState {
                 ui.label(value);
             });
         }
+        {
+            let size = std::fs::metadata(&plan.target_path)
+                .map(|m| format!("{:.1} MiB", m.len() as f64 / 1_048_576.0))
+                .unwrap_or_else(|_| "size unknown".into());
+            ui.strong(format!(
+                "{} {} \u{2192} {}: your old version is kept ({} at {}).",
+                review.installation.emulator.label(),
+                plan.installed_version,
+                plan.new_version,
+                size,
+                plan.target_path.display()
+            ));
+            let name = plan
+                .target_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !plan.installed_version.is_empty() && name.contains(&plan.installed_version) {
+                ui.label(format!(
+                    "The file keeps its name ({name}) so shortcuts and your chosen emulator keep working; the version shown here is the real one."
+                ));
+            }
+            if let Some(why) =
+                archivefs_core::emulator_update_centre::update_blocker(&review.installation)
+            {
+                ui.label(why);
+            }
+        }
         if plan.save_state_warning {
             ui.colored_label(
                 egui::Color32::from_rgb(235, 178, 76),
