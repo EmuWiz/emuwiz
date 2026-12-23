@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use super::Database;
 use super::journal_recovery::{
     JournalRecoveryCheck, JournalRecoveryState, apply_journal_recovery, check_journal_recovery,
-    journal_recoveries, prepare_journal_recovery, read_journal_recovery_receipt,
+    prepare_journal_recovery, read_journal_recovery_receipt,
 };
 
 const ROWS: usize = 400;

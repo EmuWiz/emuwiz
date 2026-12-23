@@ -40,6 +40,9 @@ use super::journal_state::{self, RollbackJournalState};
 use super::{Database, MIGRATIONS, latest_known_version, now_utc_string};
 use crate::{ArchiveFsError, Result};
 
+/// Starts the refusal of a check that found too little free space. Nothing
+/// was copied then.
+pub const RECOVERY_NEEDS_ROOM: &str = "preparing a recovery needs about";
 const RECEIPT_FORMAT: u32 = 1;
 const RECEIPT_NAME: &str = "receipt.json";
 /// Written instead of a receipt when the recovered copy did not pass.
@@ -735,8 +738,8 @@ fn prepare_locked(database_path: &Path) -> Result<JournalRecoveryCheck> {
     let needed = 2 * (before.0.len + journal_bytes) + 64 * 1024 * 1024;
     if free < needed {
         return Err(refuse(format!(
-            "preparing a recovery needs about {} MiB free beside the library database and \
-             only {} MiB is free. Nothing was changed.",
+            "{RECOVERY_NEEDS_ROOM} {} MiB free beside the library database and only {} MiB is \
+             free. Nothing was changed.",
             needed / (1024 * 1024),
             free / (1024 * 1024)
         )));

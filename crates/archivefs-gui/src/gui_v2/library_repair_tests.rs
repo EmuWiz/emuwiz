@@ -547,3 +547,28 @@ fn a_repair_that_fails_on_the_copy_is_not_offered() {
     assert!(said.contains("nothing in it was changed"), "{said}");
     assert_eq!(library_files(&database), before);
 }
+
+/// Too little room is said with the numbers, and says what to do.
+#[test]
+fn too_little_room_for_the_safety_copy_is_said_plainly() {
+    let failure = Failure {
+        holder: None,
+        unchanged: true,
+        folder: None,
+        next: None,
+        changed_since_repair: false,
+        copy_failed: false,
+        technical: format!(
+            "database error: {} 900 MiB free beside the library database and only 120 MiB is free. Nothing was changed.",
+            archivefs_core::RECOVERY_NEEDS_ROOM
+        ),
+    };
+    assert_eq!(stopped_action(&failure), Some(("Try again", Choice::Retry)));
+    let (heading, said) = words(&Phase::Stopped(failure)).unwrap();
+    assert_eq!(heading, NO_ROOM_HEADING);
+    assert!(
+        said.contains("needs about 900 MB, and 120 MB is free"),
+        "{said}"
+    );
+    assert!(said.contains("Nothing was copied or changed"), "{said}");
+}

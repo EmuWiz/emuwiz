@@ -602,6 +602,7 @@ pub(super) const NEEDED_HEADING: &str = "Your library needs a quick repair";
 pub(super) const NEEDED: &str = "EmuWiz was closed while it was saving a change to your library, so the change was left half-finished and EmuWiz cannot open your library until it is repaired. The repair undoes that half-finished change, which puts your library back exactly as it was last saved. Your games and saves are not affected.";
 pub(super) const SAFETY_FIRST: &str = "EmuWiz has already made a safety copy and tried the repair on a second copy, which worked. You can undo the repair afterwards. If EmuWiz was scanning when it closed, scan again afterwards to pick up what that scan had not saved.";
 pub(super) const UNSEEN: &str = "If another EmuWiz window is open, close it first.";
+pub(super) const NO_ROOM_HEADING: &str = "Not enough free space to repair your library";
 pub(super) const COPY_FAILED_HEADING: &str = "Your library could not be repaired automatically";
 pub(super) const COPY_FAILED: &str = "EmuWiz tried the repair on a copy of your library, and the copy did not pass its check. So EmuWiz has not repaired your library, and nothing in it was changed. Your games and saves are not affected.";
 pub(super) const REPAIR: &str = "Repair my library";
@@ -658,6 +659,7 @@ pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
                 format!("{} Nothing was changed.", holder_sentence(holder)),
             ),
             None if failure.changed_since_repair => (UNDO_REFUSED_HEADING, UNDO_REFUSED.into()),
+            None if needs_room(failure) => (NO_ROOM_HEADING, no_room_text(&failure.technical)),
             None if failure.copy_failed => (COPY_FAILED_HEADING, copy_failed_text(failure)),
             None => (STOPPED_HEADING, stopped_text(failure)),
         },
@@ -665,6 +667,28 @@ pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
             (REPAIRED_HEADING, repaired_text(repaired))
         }
     })
+}
+
+/// Too little free space for the safety copy; nothing was copied.
+fn needs_room(failure: &Failure) -> bool {
+    failure
+        .technical
+        .contains(archivefs_core::RECOVERY_NEEDS_ROOM)
+}
+
+fn no_room_text(technical: &str) -> String {
+    // The refusal names the needed and the free space, in that order.
+    let mib: Vec<&str> = technical
+        .split_whitespace()
+        .filter(|word| word.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    let amounts = match mib[..] {
+        [needed, free, ..] => format!(" It needs about {needed} MB, and {free} MB is free."),
+        _ => String::new(),
+    };
+    format!(
+        "Your library needs a quick repair, but there is not enough free space on the drive it is on for the safety copy EmuWiz makes first.{amounts} Nothing was copied or changed. Your games and saves are not affected. Free some space, then try again."
+    )
 }
 
 fn copy_failed_text(failure: &Failure) -> String {
