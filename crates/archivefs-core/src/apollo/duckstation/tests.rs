@@ -367,3 +367,48 @@ fn beside_keyboard_adds_the_controller_next_to_the_keyboard_for_duckstation() {
     assert!(r.restored_exactly);
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
 }
+
+/// DuckStation rewrites its settings file and may put the two lines of a
+/// button in another order: Undo still takes back exactly our line.
+#[test]
+fn undo_after_duckstation_reordered_the_lines_takes_back_our_line_only() {
+    let original = digital_keyboard();
+    let f = applied(&original, Mode::BesideKeyboard);
+    let after = fs::read_to_string(&f.ini).unwrap();
+    let reordered = after.replacen(
+        "Cross = Keyboard/K\nCross = SDL-0/A\n",
+        "Cross = SDL-0/A\nCross = Keyboard/K\n",
+        1,
+    );
+    assert_ne!(reordered, after);
+    fs::write(&f.ini, &reordered).unwrap();
+    let r = undo_for(spec_for(&original), &f.stores, &f.ini, CLOSED)
+        .unwrap()
+        .unwrap();
+    assert!(!r.restored_exactly);
+    assert!(r.left.is_empty());
+    let now = fs::read_to_string(&f.ini).unwrap();
+    assert!(now.contains("Cross = Keyboard/K"));
+    assert!(!now.contains("Cross = SDL-0/A"));
+    assert!(now.contains(LOGIN_LINE));
+}
+
+/// The player removed the keyboard line after Apply: Undo takes back our
+/// line, and says the button is empty now rather than hiding it.
+#[test]
+fn undo_after_the_player_removed_the_keyboard_line_says_the_button_is_empty() {
+    let original = digital_keyboard();
+    let f = applied(&original, Mode::BesideKeyboard);
+    let after = fs::read_to_string(&f.ini).unwrap();
+    let removed = after.replacen("Cross = Keyboard/K\n", "", 1);
+    assert_ne!(removed, after);
+    fs::write(&f.ini, &removed).unwrap();
+    let r = undo_for(spec_for(&original), &f.stores, &f.ini, CLOSED)
+        .unwrap()
+        .unwrap();
+    assert!(!r.restored_exactly);
+    let note = r.note.unwrap();
+    assert!(note.contains("Cross"), "{note}");
+    assert!(note.contains("empty"), "{note}");
+    assert!(!fs::read_to_string(&f.ini).unwrap().contains("Cross ="));
+}

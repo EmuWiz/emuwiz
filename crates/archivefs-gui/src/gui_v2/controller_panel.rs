@@ -388,6 +388,19 @@ fn chip_label(status: &PadStatus) -> &'static str {
     }
 }
 
+/// The chip text: "Ready" is only said when nothing replaces this pad for the
+/// game; a chosen profile is named, and games with their own setup are said.
+fn chip_text(status: &PadStatus, overrides: Option<&duckstation::Overrides>) -> String {
+    let base = chip_label(status);
+    match overrides {
+        Some(o) if base == "Ready" => match &o.profile {
+            Some(name) => format!("Uses profile {name}"),
+            None => "Some games differ".to_string(),
+        },
+        _ => base.to_string(),
+    }
+}
+
 /// The quiet second line when keyboard lines are still there beside the
 /// controller ones.
 fn keyboard_note(status: &PadStatus) -> Option<&'static str> {
@@ -606,12 +619,8 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     let (text, chip) = headline(&view.status);
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(text).strong());
-        let label = if view.overrides.is_some() && chip_label(&view.status) == "Ready" {
-            "Ready, but see below"
-        } else {
-            chip_label(&view.status)
-        };
-        page_kit::status_chip(ui, label, chip);
+        let label = chip_text(&view.status, view.overrides.as_ref());
+        page_kit::status_chip(ui, &label, chip);
     });
     let only_keyboard = keyboard_only_labels(&view.status);
     if view.status.verdict == PadVerdict::Partial && !only_keyboard.is_empty() {
@@ -706,7 +715,7 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     ui.add(
         egui::Label::new(
             egui::RichText::new(
-                "EmuWiz can't press your buttons. After applying, start a game and try them yourself.",
+                "EmuWiz can't press your buttons. After applying, start a game and try them yourself. If only one of the keyboard and the controller responds, press Undo or use the box above.",
             )
             .small()
             .weak(),
@@ -1018,20 +1027,30 @@ fn run_undo(
 }
 
 fn undone_text(target: Target, undone: Option<controller::UndoReport>) -> Result<String, String> {
+    let with_note = |text: String, note: &Option<String>| match note {
+        Some(n) => format!("{text} {n}"),
+        None => text,
+    };
     match undone {
         None => Ok("Nothing to undo.".into()),
         Some(r) if r.restored_exactly => Ok(format!(
             "Undone: {}'s settings are exactly as they were.",
             target.name()
         )),
-        Some(r) if r.left.is_empty() => Ok(format!(
-            "Undone: {} setting(s) taken back. Everything else was kept.",
-            r.restored.len()
+        Some(r) if r.left.is_empty() => Ok(with_note(
+            format!(
+                "Undone: {} setting(s) taken back. Everything else was kept.",
+                r.restored.len()
+            ),
+            &r.note,
         )),
-        Some(r) => Ok(format!(
-            "Undone: {} setting(s) taken back. Left as you have them now: {}.",
-            r.restored.len(),
-            r.left.join(", ")
+        Some(r) => Ok(with_note(
+            format!(
+                "Undone: {} setting(s) taken back. Left as you have them now: {}.",
+                r.restored.len(),
+                r.left.join(", ")
+            ),
+            &r.note,
         )),
     }
 }
@@ -1458,6 +1477,33 @@ mod tests {
             partial_headline(&status),
             "1 of 2 buttons use a game controller; 1 still uses only the keyboard."
         );
+    }
+
+    #[test]
+    fn ready_is_not_said_when_a_profile_or_game_setup_replaces_the_pad() {
+        let ready = PadStatus {
+            pad_type: None,
+            rows: Vec::new(),
+            verdict: PadVerdict::Controller,
+            devices: vec![0],
+            keyboard_kept: false,
+            other_pad_type: false,
+        };
+        assert_eq!(chip_text(&ready, None), "Ready");
+        let profile = duckstation::Overrides {
+            profile: Some("Couch".into()),
+            games: 0,
+            names: Vec::new(),
+            couldnt_check: false,
+        };
+        assert_eq!(chip_text(&ready, Some(&profile)), "Uses profile Couch");
+        let games = duckstation::Overrides {
+            profile: None,
+            games: 2,
+            names: Vec::new(),
+            couldnt_check: false,
+        };
+        assert_eq!(chip_text(&ready, Some(&games)), "Some games differ");
     }
 
     #[test]

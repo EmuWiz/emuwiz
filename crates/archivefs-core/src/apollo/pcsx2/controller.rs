@@ -1163,11 +1163,19 @@ pub fn undo_for(
     }
     if !put_back {
         let mut ini = IniText::parse(&current);
+        let mut emptied: Vec<String> = Vec::new();
         for c in record.changes.iter().rev() {
             if c.kind == ChangeKind::AddLine {
                 // Only the line Apply added, wherever PCSX2 has put it.
                 match ini.pop_value(pad, &c.key, &c.after) {
-                    Ok(true) => report.restored.push(c.label.clone()),
+                    Ok(true) => {
+                        report.restored.push(c.label.clone());
+                        // The player removed the other line since: the button
+                        // is empty now, and the person is told.
+                        if ini.values(pad, &c.key).unwrap_or_default().is_empty() {
+                            emptied.push(c.label.clone());
+                        }
+                    }
                     _ => report.left.push(c.label.clone()),
                 }
                 continue;
@@ -1209,6 +1217,21 @@ pub fn undo_for(
         }
         if record.section_created {
             let _ = ini.drop_section_if_empty(pad);
+        }
+        if !emptied.is_empty() {
+            let line = format!(
+                "{} had no other binding left (its other line was removed since), so {} empty now.",
+                emptied.join(", "),
+                if emptied.len() == 1 {
+                    "that button is"
+                } else {
+                    "those buttons are"
+                }
+            );
+            report.note = Some(match report.note.take() {
+                Some(n) => format!("{n} {line}"),
+                None => line,
+            });
         }
         write_atomic(ini_path, &ini.text())?;
     }
