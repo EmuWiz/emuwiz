@@ -952,6 +952,29 @@ fn a_new_drive_number_leaves_undo_on_offer_and_an_unproven_one_says_why() {
     }
 }
 
+/// A save played since the rename is not called a changed output: the look at
+/// the game's saves says whether it goes back. A missing one is still named.
+#[test]
+fn a_save_played_since_is_left_to_the_look_at_the_saves() {
+    use archivefs_core::dat::rom_organisation::game_rename::SAVE_ENTRY_KEY;
+    let dir = tempfile::tempdir().unwrap();
+    let (source, destination, mut entry) = real_output(dir.path());
+    entry
+        .unknown
+        .insert(SAVE_ENTRY_KEY.into(), serde_json::json!({ "game": source }));
+    let history = entry_of(
+        &tx("t", TransactionState::Applied, vec![entry]),
+        Source::CanonicalOrganisation,
+    );
+    std::fs::write(&destination, b"played after the rename, longer").unwrap();
+    assert!(check_undo_safety(&history).safe());
+    std::fs::remove_file(&destination).unwrap();
+    assert!(matches!(
+        check_undo_safety(&history).blockers[0],
+        Blocker::OutputMissing(_)
+    ));
+}
+
 /// A whole batch: every file of the drive goes by the one proven folder.
 #[test]
 fn a_batch_under_a_new_drive_number_leaves_undo_on_offer() {

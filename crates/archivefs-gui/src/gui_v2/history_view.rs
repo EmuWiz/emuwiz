@@ -1638,7 +1638,12 @@ fn check_entry(entry: &TransactionEntry, blockers: &mut Vec<Blocker>) {
                 blockers.push(Blocker::OutputMissing(name));
                 return;
             }
-            if !identity_still_matches(&entry.identity, &entry.destination_path) {
+            // A save that was played since goes back with its game or holds it;
+            // which one, the look at its saves says (`UndoSaveOutlook`).
+            let save = entry
+                .unknown
+                .contains_key(archivefs_core::dat::rom_organisation::game_rename::SAVE_ENTRY_KEY);
+            if !save && !identity_still_matches(&entry.identity, &entry.destination_path) {
                 blockers.push(
                     match archivefs_core::dat::rename_apply::unproven_drive(entry) {
                         Some(reason) => Blocker::DriveUnproven(name, reason),

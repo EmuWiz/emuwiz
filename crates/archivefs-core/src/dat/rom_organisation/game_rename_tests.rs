@@ -3694,6 +3694,66 @@ fn an_undo_after_a_new_drive_number_takes_the_saves_played_and_made_since() {
     }
 }
 
+/// Reviewer C D1: a save on another drive that nothing proves and that differs
+/// in more than the drive's number may be an older copy of that drive. The
+/// game stays with it, and the preview says so too.
+#[test]
+fn a_changed_save_on_an_unproven_drive_keeps_the_game() {
+    use crate::dat::rename_apply::drive_number::testing::record_another_number;
+    let lib = Lib::new("Zelda.nes", Some("nes"));
+    let other = tempfile::tempdir_in("/dev/shm").unwrap();
+    let locations = saves_in(other.path());
+    std::fs::write(other.path().join("Zelda.srm"), b"save").unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
+    let mut tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations)
+        .unwrap()
+        .transaction;
+    for entry in &mut tx.entries {
+        if entry.unknown.contains_key(SAVE_ENTRY_KEY) {
+            record_another_number(entry, 1 << 40);
+        }
+    }
+    crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+    let save = other.path().join("Zelda (USA).srm");
+    std::fs::write(&save, b"an older copy").unwrap();
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert!(outlook.games.is_empty() && outlook.held.len() == 1);
+    let held = rollback_organisation_transaction(&mut tx, &lib.journal(), &no_cancel(), &lib.root)
+        .unwrap()
+        .kept_for_retroarch;
+    for held in [&outlook.held, &held] {
+        let why = &held[0].reason;
+        assert!(why.contains("whether this is the same drive"), "{why}");
+        assert!(!why.contains("rename the game again"), "{why}");
+    }
+    assert_eq!(std::fs::read(&save).unwrap(), b"an older copy");
+    assert!(!lib.game.exists() && !other.path().join("Zelda.srm").exists());
+}
+
+/// Reviewer C D2: a game without saves on a drive that nothing proves: the
+/// preview does not promise the old name that Undo then refuses.
+#[test]
+fn the_preview_holds_a_game_without_saves_on_an_unproven_drive() {
+    use crate::dat::rename_apply::drive_number::UNPROVEN;
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let mut tx = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none())
+        .unwrap()
+        .transaction;
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert_eq!(outlook.games, vec![("Quest.nes".to_string(), 0)]);
+    // Only the file's number: no recorded folder has it, so none proves it.
+    tx.entries[0].identity.dev += 1;
+    crate::dat::rename_apply::write_journal(&lib.journal(), &tx).unwrap();
+    let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
+    assert!(outlook.games.is_empty());
+    assert_eq!(outlook.held.len(), 1);
+    assert!(outlook.held[0].reason.contains(UNPROVEN));
+    let id = tx.transaction_id.clone();
+    super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+    assert!(!lib.game.exists());
+}
+
 /// The same for a set of a playlist and two cue sheets: every name, every
 /// sheet's text and the saves of both discs.
 #[test]

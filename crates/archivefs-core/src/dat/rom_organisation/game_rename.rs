@@ -622,7 +622,34 @@ pub fn undo_save_outlook(
     // As Undo itself begins: with the numbers the drives have now.
     #[cfg(unix)]
     let transaction = &*crate::dat::rename_apply::with_numbers_now(transaction);
-    let found = first_save_on_undo(transaction, &live_save_locations())?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut found = first_save_on_undo(transaction, &live_save_locations())?;
+    // A game on a drive that nothing proves is refused by the Undo itself.
+    #[cfg(unix)]
+    for entry in transaction.entries.iter().filter(|e| is_game_entry(e)) {
+        let unproven = game_group(&transaction.entries, entry)
+            .into_iter()
+            .filter(|member| {
+                matches!(
+                    member.state,
+                    EntryState::Applied | EntryState::RollbackFailed
+                ) && !member.unknown.contains_key(SAVE_ENTRY_KEY)
+            })
+            .find_map(crate::dat::rename_apply::unproven_drive);
+        if let Some(why) = unproven
+            && !found.keep.contains(&entry.destination_path)
+        {
+            let game = file_name_of(&entry.destination_path);
+            hold_game(
+                &mut found,
+                &transaction.entries,
+                entry,
+                format!(
+                    "{game} keeps its new name or place: {why}. Nothing is changed for it, and this stays in History."
+                ),
+            );
+        }
+    }
     // Saves made since, and saves renamed with the game that playing has
     // changed: both go back with it.
     let saves_of = |game: &Path| {
@@ -1020,6 +1047,19 @@ fn changed_saves(
         }
         if !current_is_plain_file(&member.destination_path) {
             return Err(kept(format!("{name} is not a plain file.")));
+        }
+        // Played since, or an older copy of the drive connected in its place:
+        // taking that one along would part the game from its newest save.
+        #[cfg(unix)]
+        if member.identity.dev != current.dev
+            && !crate::dat::rename_apply::drive_number::only_number_differs(
+                &member.identity,
+                &current,
+            )
+        {
+            return Err(Kept::from(format!(
+                "{game} keeps its new name or place with its saves: {name} is on a drive that has another number than at the rename, and it has changed since, so EmuWiz cannot tell whether this is the same drive. If another drive is connected there, connect the right one and press Undo again. Nothing was changed for it, and this stays in History."
+            )));
         }
         changed.push((member, current));
     }
