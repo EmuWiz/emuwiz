@@ -180,8 +180,8 @@ impl Database {
 
     /// The ids of the first `limit` rows the Library would list, in display
     /// name order (case folded for ASCII, then id): the same listing rule as
-    /// [`Self::load_library_archives`], only rows of a source the library
-    /// still has, and no row marked missing. A start shows these first; the
+    /// [`Self::load_library_archives`], only rows of a source still in the
+    /// settings (not removed) or an installed game, and no row marked missing. A start shows these first; the
     /// whole list decides the final order.
     pub fn library_first_page_ids(&self, limit: usize) -> Result<Vec<i64>> {
         let mut statement = self
@@ -189,8 +189,9 @@ impl Database {
             .prepare(&format!(
                 "SELECT a.id FROM archives a \
                  WHERE a.last_verified_missing_at IS NULL \
-                 AND a.source_folder_id IN (SELECT id FROM source_folders) \
-                 AND (a.archive_kind <> '{INSTALLED_GAME_ARCHIVE_KIND}' \
+                 AND ((a.archive_kind <> '{INSTALLED_GAME_ARCHIVE_KIND}' \
+                   AND a.source_folder_id IN (SELECT id FROM source_folders \
+                     WHERE removed_from_config_at IS NULL)) \
                  OR EXISTS (SELECT 1 FROM installed_games g WHERE g.archive_id = a.id \
                    AND g.last_check <> 'not_installed' \
                    AND NOT EXISTS (SELECT 1 FROM installed_game_hidden h \

@@ -828,6 +828,7 @@ fn verified_x68000_child_entry() {
                     reason: "Verification status unavailable",
                     explanation: String::new(),
                     action: super::super::game_verification_guidance::Action::Review,
+                    checked: None,
                 }),
             );
             blue.wait_until(|b| b.shown("only a guess from the folder"), 30);

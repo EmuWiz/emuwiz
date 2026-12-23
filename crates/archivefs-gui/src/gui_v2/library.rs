@@ -84,6 +84,8 @@ pub(super) struct LibraryBreakdown {
     pub(super) filtered: usize,
     /// Games whose files were gone at the last scan, hidden until asked for.
     pub(super) missing_hidden: usize,
+    /// Storage not looked at yet: missing and unreachable are not known.
+    pub(super) storage_pending: bool,
     /// Older records a current game replaces.
     pub(super) older_versions: usize,
     /// Records of removed library locations, kept but not listed.
@@ -136,6 +138,7 @@ impl Library {
             removed_locations: self.retired.len(),
             unreachable,
             missing,
+            storage_pending: self.games.iter().any(|game| game.storage_pending),
         }
     }
 }
@@ -525,9 +528,11 @@ impl Game {
         }
     }
     /// Confirmed gone by a complete scan, on storage that is there now. Files on
-    /// storage that is away are not this.
+    /// storage that is away are not this, and nothing is until its storage has
+    /// been looked at.
     pub fn known_missing(&self) -> bool {
-        self.archive.last_verified_missing_at.is_some()
+        !self.storage_pending
+            && self.archive.last_verified_missing_at.is_some()
             && matches!(
                 self.storage,
                 None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
@@ -933,6 +938,11 @@ impl Library {
         for game in &mut self.games {
             game.storage_pending = true;
         }
+        // No count, colour or sentence about missing or away games until
+        // storage has answered.
+        self.known_missing.clear();
+        self.unavailable.clear();
+        self.storage_findings.clear();
     }
 
     /// The rest of the read failed: nothing is verified, nothing waits.
@@ -1105,6 +1115,19 @@ impl Library {
     }
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
         self.title_twins.contains(&id)
+    }
+    /// The number of games the person has, the same on every page: without the
+    /// ones known to be missing, which are listed only on request.
+    pub fn total(&self) -> usize {
+        let missing: usize = self.known_missing.values().sum();
+        self.games.len().saturating_sub(missing)
+    }
+    /// [`Self::total`] system by system.
+    pub(super) fn totals(&self) -> impl Iterator<Item = (&String, usize)> {
+        self.platforms.iter().map(|(name, all)| {
+            let missing = self.known_missing.get(name).copied().unwrap_or(0);
+            (name, all.saturating_sub(missing))
+        })
     }
     /// Marks games on storage that cannot be relied on now.
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
@@ -1693,6 +1716,9 @@ mod tests {
             (0, 0, 0)
         );
         assert_eq!(listed.accounted(), listed.records);
+        // The number of games every page names is what is left of the records.
+        let kept_aside = hidden.missing_hidden + hidden.older_versions + hidden.removed_locations;
+        assert_eq!(library.total(), hidden.records - kept_aside);
         assert_eq!(listed.unreachable, 1);
         // Impossible inputs never make a line negative or break the sum.
         let odd = library.breakdown(99, 200, false);

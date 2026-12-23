@@ -1193,19 +1193,32 @@ impl App {
         self.refilter();
         // The remembered cards hand over to the same games here: the shelf
         // keeps drawing them, in their order, until the filter answers.
-        if let Some(page) = self.browse_play.start_page.take() {
-            let seeded = (page.indices.iter())
-                .map(|&index| {
-                    let id = page.library.games[index].archive.id;
+        // Only while the shelf still shows the view the cards were made for.
+        let view = self.browse_play_start_view();
+        if let Some(page) = self
+            .browse_play
+            .start_page
+            .take()
+            .filter(|page| view.as_ref() == Some(&page.view))
+        {
+            // A card the whole library lists under another id (an older
+            // location) is shown as that game; one it does not list is left
+            // out, never the whole shelf.
+            let mut seen = std::collections::HashSet::new();
+            let seeded: Vec<usize> = (page.indices.iter())
+                .filter_map(|&index| {
+                    let id = self.library.resolve(page.library.games[index].archive.id);
                     self.library.by_id.get(&id).copied()
                 })
-                .collect::<Option<Vec<_>>>();
-            if let Some(seeded) = seeded {
+                .filter(|index| seen.insert(*index))
+                .collect();
+            if !seeded.is_empty() {
                 self.browse_play.indices = Arc::new(seeded);
                 self.browse_play.keep_list_until_answer = true;
                 self.browse_play.start_shown = Some(browse_play::StartShown {
                     total: page.total,
                     ids: page.ids(),
+                    view: page.view.clone(),
                 });
             }
         }
@@ -1285,7 +1298,7 @@ impl App {
         // never a plain success (Night Watch S06-06).
         let loaded = format!(
             "{} games available to browse. Original game files were not changed.{}{}",
-            browse_play::thousands(library.games.len()),
+            browse_play::thousands(library.total()),
             library
                 .scan_note
                 .as_deref()
@@ -3741,6 +3754,9 @@ impl App {
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;
+                                // "The check changed, look again": the page reads
+                                // the saved check again instead of showing the old one.
+                                self.review.invalidate();
                             }
                             if self.folder_systems.job == Some(id) {
                                 self.finish_folder_systems(Err(error.clone()));
