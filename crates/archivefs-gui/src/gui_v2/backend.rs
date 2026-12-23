@@ -556,18 +556,23 @@ impl Command {
         matches!(self, Command::Load { .. })
     }
 
-    /// A check still parked beside the queue that a newer one of its kind
-    /// replaces: the untied-save check of a game no longer on screen (each
-    /// game opened asks for one; going back to a game asks again).
+    /// A check that a newer one of its kind replaces: the untied-save check
+    /// of a game no longer on screen (each game opened asks for one; going
+    /// back to a game asks again). A parked one is answered as not wanted; a
+    /// running one gives up its kind once, so the newer one starts at once.
     fn replaces_parked(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self, Command::BesideBlock(_, _, "UntiedSaveCheck")) {
+            return true;
+        }
         matches!(self, Command::UntiedSaveCheck { .. })
     }
 
     /// Commands that run on their own thread beside the queue (see
     /// `BesideLane`): long reads, or a copy into a folder of their own, that
     /// need nothing a load or scan writes. Each still waits for every other
-    /// command sent before it; one sent after it does not wait for it, so a
-    /// save change is guarded by the window (`Command::save_change`).
+    /// command sent before it; one sent after it does not wait for it, so the
+    /// window keeps a save change from running beside a check of that save.
     pub(super) fn runs_beside_queue(&self) -> bool {
         #[cfg(test)]
         if matches!(self, Command::BesideBlock(..)) {
@@ -585,9 +590,12 @@ impl Command {
                 }
         ) || matches!(
             self,
-            // Only reads snapshots, checked and working copies and receipts
-            // (receipts are replaced whole, so it sees old or new); the
-            // window asks again after every save change.
+            // Reads snapshots, checked and working copies and receipts
+            // (receipts are replaced whole, so it sees old or new). Its one
+            // write: it clears an "undo not finished" marker once the save
+            // shows that Undo completed (settle_undo_from_save). The window
+            // asks again after every save change and keeps Restore and Undo
+            // greyed out while it reads.
             Command::SaveSnapshotHistory { .. }
         ) || matches!(
             self,
@@ -848,7 +856,11 @@ struct Queues {
     /// library database).
     unfinished: std::collections::BTreeSet<u64>,
     /// Kinds started beside the queue and not yet finished: one each.
-    beside: std::collections::HashSet<&'static str>,
+    beside: std::collections::HashMap<&'static str, u64>,
+    /// A running check of each kind that a newer one replaced (see
+    /// [`Command::replaces_parked`]): it gave up its kind, so the newer one
+    /// does not wait for a drive that hangs. One per kind at most.
+    abandoned: std::collections::HashMap<&'static str, u64>,
     /// Commands beside the queue that have passed their wait and are running.
     executing: usize,
     /// The window is closing: nothing beside the queue starts any more.
@@ -869,7 +881,8 @@ struct Beside {
 }
 
 /// At most this many commands beside the queue run at once; more wait on
-/// their own threads (one per kind at most), never in the queue.
+/// their own threads (one per kind, two for a kind whose running check was
+/// replaced), never in the queue.
 const BESIDE_AT_ONCE: usize = 4;
 
 impl Queues {
@@ -1021,7 +1034,7 @@ impl BesideLane {
             label,
             barrier,
         };
-        if queues.beside.contains(label) {
+        if let Some(&holder) = queues.beside.get(label) {
             // A newer check for another game replaces one still parked: its
             // answer is no longer wanted.
             let replaced = if beside.command.replaces_parked() {
@@ -1033,7 +1046,18 @@ impl BesideLane {
             } else {
                 None
             };
-            queues.parked.push_back(beside);
+            // The running one is no longer wanted either: it gives up its
+            // kind (unless one already did), and the newer one starts now.
+            let start_now =
+                beside.command.replaces_parked() && !queues.abandoned.contains_key(label);
+            let mut to_start = None;
+            if start_now {
+                queues.abandoned.insert(label, holder);
+                queues.beside.insert(label, id);
+                to_start = Some(beside);
+            } else {
+                queues.parked.push_back(beside);
+            }
             drop(queues);
             if let Some(replaced) = replaced {
                 let outcome = Ok(Payload::NotWanted);
@@ -1043,9 +1067,12 @@ impl BesideLane {
                 });
                 self.repaint.request_repaint();
             }
+            if let Some(beside) = to_start {
+                self.spawn(beside);
+            }
             return;
         }
-        queues.beside.insert(label);
+        queues.beside.insert(label, id);
         drop(queues);
         self.spawn(beside);
     }
@@ -1073,14 +1100,14 @@ impl BesideLane {
             if held.closed {
                 // Closing while it waited: it never begins.
                 drop(held);
-                lane.release(label, false);
+                lane.release(label, id, false);
                 return;
             }
             held.executing += 1;
             drop(held);
             if lane.answers.send(Event::Started(id)).is_err() {
                 // The window has closed: nothing may begin now.
-                lane.release(label, true);
+                lane.release(label, id, true);
                 return;
             }
             lane.repaint.request_repaint();
@@ -1095,22 +1122,29 @@ impl BesideLane {
             );
             let _ = lane.answers.send(Event::Finished { id, outcome });
             lane.repaint.request_repaint();
-            lane.release(label, true);
+            lane.release(label, id, true);
         });
         if started.is_err() {
-            self.release(label, false);
+            self.release(label, id, false);
             let outcome = Err("The check could not start.".to_string());
             let _ = self.answers.send(Event::Finished { id, outcome });
             self.repaint.request_repaint();
         }
     }
 
-    /// One of `label` has ended (`ran`: it held one of the places): the
-    /// oldest parked one of that kind, if any, starts.
-    fn release(&self, label: &'static str, ran: bool) {
+    /// Command `id` of `label` has ended (`ran`: it held one of the
+    /// places): the oldest parked one of that kind, if any, starts. One that
+    /// gave up its kind only frees its place.
+    fn release(&self, label: &'static str, id: u64, ran: bool) {
         let mut queues = self.lock();
         if ran {
             queues.executing -= 1;
+        }
+        if queues.abandoned.get(label) == Some(&id) {
+            queues.abandoned.remove(label);
+            drop(queues);
+            self.settled.notify_all();
+            return;
         }
         let next = (!queues.closed)
             .then(|| {
@@ -1121,8 +1155,13 @@ impl BesideLane {
             })
             .flatten()
             .and_then(|at| queues.parked.remove(at));
-        if next.is_none() {
-            queues.beside.remove(label);
+        match &next {
+            Some(next) => {
+                queues.beside.insert(label, next.id);
+            }
+            None => {
+                queues.beside.remove(label);
+            }
         }
         drop(queues);
         self.settled.notify_all();
@@ -1450,7 +1489,7 @@ impl Backend {
     }
 
     /// Nothing beside the queue waits any longer, and nothing parked starts.
-    fn close_beside(&self) {
+    pub(super) fn close_beside(&self) {
         self.queues
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

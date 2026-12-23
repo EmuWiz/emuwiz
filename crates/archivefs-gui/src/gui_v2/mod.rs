@@ -3818,6 +3818,12 @@ impl App {
                             if self.saves_states.snapshots.history_job == Some(id) {
                                 self.saves_states.snapshots.history_job = None;
                             }
+                            // A failed check no longer says "checking". No
+                            // result is kept; it is asked again once another game
+                            // was opened (at once could repeat a failure every frame).
+                            if self.saves_states.snapshots.untied.job == Some(id) {
+                                self.saves_states.snapshots.untied.job = None;
+                            }
                             if self.saves_states.card_restore.job == Some(id) {
                                 card_restore::job_failed(self, &error);
                             }

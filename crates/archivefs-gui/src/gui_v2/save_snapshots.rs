@@ -1173,6 +1173,8 @@ pub(super) fn local_copy_received(
     let ok = result.is_ok();
     copy.original = Some(original);
     copy.result = Some(result);
+    // A new working copy: the history shown is read again.
+    app.saves_states.snapshots.loaded_for = None;
     (message, ok)
 }
 

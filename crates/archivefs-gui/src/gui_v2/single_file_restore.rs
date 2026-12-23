@@ -720,6 +720,9 @@ pub(super) fn begin_preview_into(
 /// Preview / Done / feedback for the record at `path`.
 pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
     let busy = app.saves_states.single_file.job.is_some();
+    // The history read runs beside the queue: while it reads (on a slow
+    // drive too), restoring or undoing could see the save as in use.
+    let reading = app.saves_states.snapshots.history_job.is_some();
     if let Some((feedback_path, ok, message)) = &app.saves_states.single_file.feedback
         && feedback_path == path
     {
@@ -828,6 +831,7 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                     confirm = ui
                         .add_enabled(
                             !busy
+                                && !reading
                                 && preview.preflight.ready()
                                 && !preview.identical
                                 && (!preview.target.owner_unproven
@@ -861,7 +865,10 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 ui.weak("EmuWiz refuses if RetroArch is running or the save is open. Nothing happens until you confirm.");
                 ui.horizontal_wrapped(|ui| {
                     confirm = ui
-                        .add_enabled(!busy, egui::Button::new("Undo and keep my newer progress"))
+                        .add_enabled(
+                            !busy && !reading,
+                            egui::Button::new("Undo and keep my newer progress"),
+                        )
                         .clicked();
                     cancel = ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked();
                 });
@@ -896,7 +903,7 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                     app.saves_states.single_file.flow = Flow::Idle;
                 }
             } else if ui
-                .add_enabled(!busy, egui::Button::new("Undo this restore"))
+                .add_enabled(!busy && !reading, egui::Button::new("Undo this restore"))
                 .on_hover_text("Puts back the save you had before this restore, if the file has not changed since.")
                 .clicked()
             {

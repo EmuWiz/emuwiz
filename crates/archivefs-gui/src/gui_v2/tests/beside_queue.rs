@@ -306,55 +306,103 @@ fn a_check_waiting_for_an_earlier_command_never_begins_once_the_window_closes() 
             super::backend::Command::BesideBlock(gate(true), Arc::clone(&counts), "copy"),
         )
         .unwrap();
-    // The earlier command ends only after closing has begun.
-    let late = Arc::clone(&change);
-    let opener = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        release(&late);
-    });
-    drop(backend);
-    opener.join().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    // Closing begins, with the window's answers still received; only then
+    // does the earlier command end.
+    backend.close_beside();
+    release(&change);
+    let deadline = std::time::Instant::now() + Duration::from_millis(800);
+    let mut first_done = false;
+    while let Ok(event) = backend
+        .rx
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+    {
+        match event {
+            super::backend::Event::Started(2) => panic!("it began after closing"),
+            super::backend::Event::Finished { id: 2, .. } => panic!("it ran after closing"),
+            super::backend::Event::Finished { id: 1, .. } => first_done = true,
+            _ => {}
+        }
+    }
+    assert!(first_done, "the earlier command still ends");
     assert_eq!(counts.1.load(Ordering::SeqCst), 0, "it never ran");
 }
 
-/// Each game opened asks for its untied-save check. A newer one replaces
-/// one still parked, so the game on screen is not checked after every game
-/// opened before it; the replaced one keeps no result.
-#[test]
-fn a_newer_untied_save_check_replaces_one_still_parked() {
-    let backend = super::backend::Backend::start(egui::Context::default());
-    let hang = gate(false);
-    // Stands for a check of this kind still running on a slow drive.
-    backend.send(1, beside(&hang, "UntiedSaveCheck")).unwrap();
-    wait_started(&backend, 1);
-    let untied = |game: i64| super::backend::Command::UntiedSaveCheck {
+fn untied(game: i64) -> super::backend::Command {
+    super::backend::Command::UntiedSaveCheck {
         saves: Vec::new(),
         key: (game, 0),
-    };
+    }
+}
+
+/// The finished answer of `id` (other events skipped): its untied-check key.
+fn untied_answer(backend: &super::backend::Backend, id: u64) -> Option<(i64, u64)> {
+    loop {
+        match backend.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            super::backend::Event::Finished {
+                id: done,
+                outcome: Ok(super::backend::Payload::UntiedSaveCheck { key, .. }),
+            } if done == id => return Some(key),
+            super::backend::Event::Finished { id: done, .. } if done == id => return None,
+            _ => {}
+        }
+    }
+}
+
+/// Each game opened asks for its untied-save check. The check of the game
+/// on screen never waits for one of a game left behind that hangs on a slow
+/// drive: that one gives up its place in line.
+#[test]
+fn the_check_of_the_game_on_screen_never_waits_for_a_hanging_one_left_behind() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let hang = gate(false);
+    // Stands for the check of a game left behind, hanging on its drive.
+    backend.send(1, beside(&hang, "UntiedSaveCheck")).unwrap();
+    wait_started(&backend, 1);
     backend.send(2, untied(2)).unwrap();
+    assert_eq!(untied_answer(&backend, 2), Some((2, 0)), "answered at once");
+    release(&hang);
+    assert_eq!(next_finished(&backend, Duration::from_secs(10)), Some(1));
+}
+
+/// With drives that keep hanging, at most two checks of this kind run (one
+/// left behind and the newest), and a newer one replaces one still parked;
+/// the replaced one is answered as not wanted and keeps no result.
+#[test]
+fn hanging_untied_checks_never_pile_up_and_a_newer_one_replaces_one_parked() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let hang = gate(false);
+    let counts = running();
+    for id in [1, 2] {
+        backend
+            .send(
+                id,
+                super::backend::Command::BesideBlock(
+                    Arc::clone(&hang),
+                    Arc::clone(&counts),
+                    "UntiedSaveCheck",
+                ),
+            )
+            .unwrap();
+        wait_started(&backend, id);
+    }
     backend.send(3, untied(3)).unwrap();
+    backend.send(4, untied(4)).unwrap();
     match backend.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
         super::backend::Event::Finished {
-            id: 2,
+            id: 3,
             outcome: Ok(super::backend::Payload::NotWanted),
         } => {}
         _ => panic!("the replaced check is answered as not wanted"),
     }
-    release(&hang);
-    assert_eq!(next_finished(&backend, Duration::from_secs(10)), Some(1));
-    loop {
-        if let super::backend::Event::Finished { id, outcome } =
-            backend.rx.recv_timeout(Duration::from_secs(10)).unwrap()
-        {
-            assert_eq!(id, 3);
-            assert!(matches!(
-                outcome,
-                Ok(super::backend::Payload::UntiedSaveCheck { key: (3, 0), .. })
-            ));
-            break;
-        }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while counts.0.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
     }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(counts.0.load(Ordering::SeqCst), 2, "the newest waits");
+    release(&hang);
+    assert_eq!(untied_answer(&backend, 4), Some((4, 0)));
+    assert_eq!(counts.1.load(Ordering::SeqCst), 2, "never more than two");
 }
 
 #[test]
