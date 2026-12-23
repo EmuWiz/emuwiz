@@ -41,16 +41,14 @@ pub const DEFAULT_MAME_SOFTWARE_LISTS: &[&str] = &[
 /// [`add_lists_for_owned_systems`]). Amstrad GX4000: MAME lists the raw `.bin`
 /// cartridge dumps exactly, where TOSEC lists only `.cpr` files.
 ///
-/// The other lists were checked by hashing two of the person's smallest files
-/// per system: both are in the list (owner Point 5 follow-up, 2026-12-23).
-pub const MAME_LISTS_BY_SYSTEM: &[(&str, &str)] = &[
-    ("AmstradGX4000", "gx4000"),
-    ("PC Engine", "pce"),
-    ("Atari5200", "a5200"),
-    ("Virtual Boy", "vboy"),
-    ("Sega Pico", "pico"),
-    ("Videopac", "videopac"),
-];
+/// A list belongs here only while no other usable catalogue covers the same
+/// files. GX4000: No-Intro has no list for it and TOSEC lists only `.cpr`, so
+/// none of its entries can hit a `.bin`. The lists for Atari 5200, PC Engine,
+/// Virtual Boy, Sega Pico and Videopac fit the files too (two of two checked),
+/// but No-Intro lists exist for all five, and two exact hits with different
+/// titles would end as "several" and verify nothing: they wait for a way to
+/// put the MAME list second (owner Point 5 follow-up, 2026-12-23).
+pub const MAME_LISTS_BY_SYSTEM: &[(&str, &str)] = &[("AmstradGX4000", "gx4000")];
 
 /// The system a per-system MAME list is for, by its list name. The catalogue
 /// rows use it, so a list is matched to its system even when its short name
@@ -1600,14 +1598,9 @@ mod tests {
             );
         }
         assert_eq!(mame_list_system("nes"), None);
-    }
-
-    #[test]
-    fn the_pce_list_serves_both_names_of_the_pc_engine_and_a_list_row_matches_its_system() {
-        use crate::dat::catalogue_recognition::same_platform;
-        assert_eq!(mame_list_system("pce"), Some("PC Engine"));
-        assert!(same_platform("PC Engine", "TurboGrafx-16"));
-        assert_eq!(mame_list_system("vboy"), Some("Virtual Boy"));
-        assert_eq!(mame_list_system("a5200"), Some("Atari5200"));
+        // Systems with a No-Intro list are not covered by a MAME list.
+        for list in ["pce", "a5200", "vboy", "pico", "videopac"] {
+            assert_eq!(mame_list_system(list), None, "{list}");
+        }
     }
 }
