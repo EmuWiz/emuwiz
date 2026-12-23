@@ -437,6 +437,11 @@ fn status_line(
     let (status, colour) = status_text(game, blue);
     let status = match not_ready {
         Some(reason) => format!("Not ready · {reason}"),
+        // The card has room for a few words: the long form (platform known,
+        // game not yet identified) is in Game Details and the hover text.
+        None if status == "Platform recognised · Game not yet identified" => {
+            "Not verified".to_string()
+        }
         None => status.to_string(),
     };
     let colour = if not_ready.is_some() {

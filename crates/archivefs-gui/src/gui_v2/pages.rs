@@ -1232,9 +1232,9 @@ impl App {
         let route = self.router.current.clone();
         // A compact Library has no trail: selecting a game would push the
         // search and cards down under the pointer. Its title row has Back.
-        if matches!(route, Route::BrowsePlayGame(_))
-            && super::browse_play::library_compact(ui.ctx())
-        {
+        // (At every size: the empty row once kept for it only pushed the
+        // games down.)
+        if matches!(route, Route::BrowsePlay | Route::BrowsePlayGame(_)) {
             return;
         }
         let game_title = route
@@ -1510,9 +1510,8 @@ impl App {
             // The Library's quick actions sit on the title row: no extra
             // height, and the same row whether or not a game is selected.
             let mut chosen = None;
-            let back = matches!(self.router.current, Route::BrowsePlayGame(_))
-                && super::browse_play::library_compact(ui.ctx())
-                && self.router.can_back();
+            let back =
+                matches!(self.router.current, Route::BrowsePlayGame(_)) && self.router.can_back();
             let mut go_back = false;
             ui.horizontal_wrapped(|ui| {
                 ui.heading(title);
