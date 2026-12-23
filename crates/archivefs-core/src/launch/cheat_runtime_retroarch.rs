@@ -1198,8 +1198,16 @@ pub fn launch_prepared_command(
     if let Some(w) = writeback {
         let launch_roots = super::retroarch_resource_projection::approved_retroarch_launch_roots();
         let step_program = program.clone();
+        // If the step cannot start (the closure is dropped unrun) or dies,
+        // the launch is handed over at once, so saving does not wait for an
+        // EmuWiz restart.
+        let hand_over_guard = HandOverIfUnfinished {
+            root: w.launch_root.clone(),
+            finished: false,
+        };
         session.after_exit_in_background(move || {
             use settings_writeback::{Writeback, pending::finish_in_session};
+            let mut hand_over = hand_over_guard;
             let own_free = || {
                 crate::cheat_finder::running_guard::retroarch_on_own_settings(
                     &w.real,
@@ -1230,6 +1238,7 @@ pub fn launch_prepared_command(
                     None,
                     Some(&format!("{why}; they are saved after it closes")),
                 );
+                hand_over.finished = true;
                 return format!(
                     "Settings changed during play are not saved yet: {why}. EmuWiz keeps them \
                      and saves them after it closes, also after EmuWiz is restarted."
@@ -1237,6 +1246,7 @@ pub fn launch_prepared_command(
             }
             let outcome = settings_writeback::write_back_checked(&w, &recheck);
             finish_in_session(&w.launch_root, Some(&outcome), None);
+            hand_over.finished = true;
             match outcome {
                 Writeback::NotSaved(_) => format!(
                     "{} EmuWiz keeps them and tries again, also after it is restarted.",
@@ -1308,6 +1318,26 @@ pub fn launch_prepared_command(
     }
 }
 
+/// Dropped with the settings step: when the step did not finish (it panicked,
+/// or could not start and was dropped unrun), the launch is handed over to
+/// the next look.
+struct HandOverIfUnfinished {
+    root: PathBuf,
+    finished: bool,
+}
+
+impl Drop for HandOverIfUnfinished {
+    fn drop(&mut self) {
+        if !self.finished {
+            settings_writeback::pending::finish_in_session(
+                &self.root,
+                None,
+                Some("the saving step did not finish; it is tried again at the next look"),
+            );
+        }
+    }
+}
+
 /// Dropped while a launch's start failed: clears its waiting settings.
 struct StartFailed {
     root: PathBuf,
@@ -1317,7 +1347,7 @@ struct StartFailed {
 
 impl Drop for StartFailed {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed && !std::thread::panicking() {
             settings_writeback::pending::discard_cheat_settings(&self.root);
         }
     }

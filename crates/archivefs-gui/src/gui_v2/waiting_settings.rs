@@ -66,6 +66,7 @@ fn now_unix() -> u64 {
 /// What a choice does, on a worker.
 enum Choice {
     UseTheirs,
+    KeepCurrent,
     Undo,
 }
 
@@ -272,6 +273,10 @@ impl WaitingSettings {
                     ),
                     Err(why) => format!("Nothing was changed: {why}."),
                 },
+                Choice::KeepCurrent => match kept_aside::keep_the_current(&file) {
+                    Ok(()) => "Your current RetroArch settings are kept.".into(),
+                    Err(why) => format!("Nothing was changed: {why}."),
+                },
                 Choice::Undo => match kept_aside::undo(&file, &backups(&data), &free) {
                     Ok(()) => "Undone; you can choose again.".into(),
                     Err(why) => format!("Not undone: {why}."),
@@ -335,14 +340,12 @@ impl WaitingSettings {
                                 .add_enabled(!busy, egui::Button::new("Keep the current ones"))
                                 .clicked()
                             {
-                                // One small file write: no process scan.
-                                self.said = Some(match kept_aside::keep_the_current(&kept.file) {
-                                    Ok(()) => "Your current RetroArch settings are kept.".into(),
-                                    Err(why) => format!("Nothing was changed: {why}."),
-                                });
-                                if let Some((_, data)) = self.where_to_look() {
-                                    self.refresh(&data);
-                                }
+                                self.choose(
+                                    Choice::KeepCurrent,
+                                    kept.file.clone(),
+                                    kept.game.clone(),
+                                    ui.ctx(),
+                                );
                             }
                         });
                     }

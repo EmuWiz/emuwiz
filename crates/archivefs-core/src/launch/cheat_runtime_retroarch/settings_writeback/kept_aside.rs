@@ -262,6 +262,8 @@ pub fn use_the_games(
 
 /// "Keep the current ones": nothing is written.
 pub fn keep_the_current(file: &Path) -> Result<(), String> {
+    let first = read_record(file)?;
+    let _lock = lock_for(file, &first.settings_file)?;
     let mut record = read_record(file)?;
     if record.choice.is_some() {
         return Err("a choice was already made for these settings".into());
