@@ -1716,6 +1716,8 @@ enum Seen {
     Ambiguous,
     /// Some of the game's disks match, and which; not the whole game.
     Partly(String),
+    /// Exact matches only, but maybe not the whole game.
+    NotWhole,
     /// A definitive "not in this catalogue", with its proof.
     NoMatch(Box<PersistedLibraryDatIdentity>),
     /// The catalogue was usable and the game was read, or its format is not
@@ -1746,9 +1748,11 @@ impl Seen {
 
     fn of_reason(reason: &str) -> Self {
         use super::library_verification::{
-            MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+            EXACT_NOT_WHOLE, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
         };
-        if [
+        if reason == EXACT_NOT_WHOLE {
+            Self::NotWhole
+        } else if [
             NOT_IN_CATALOGUE_FORMATS,
             MEMBERS_WITHOUT_RESULT,
             NO_DEFINITIVE_RESULT,
@@ -1796,9 +1800,10 @@ pub enum PriorAttempt {
 /// reason is retried (at most daily), never given up on.
 fn reason_is_definitive(reason: &str) -> bool {
     use super::library_verification::{
-        MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+        EXACT_NOT_WHOLE, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
     };
     [
+        EXACT_NOT_WHOLE,
         NOT_IN_CATALOGUE_FORMATS,
         MEMBERS_WITHOUT_RESULT,
         NO_DEFINITIVE_RESULT,
@@ -1981,6 +1986,10 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     }
     if let Some(index) = seen.iter().position(|s| matches!(s, Seen::Ambiguous)) {
         return Settled::Ambiguous(format!("{}{LISTED_MORE_THAN_ONCE}", names[index]));
+    }
+    // Like the above, another list's match does not settle it.
+    if seen.iter().any(|s| matches!(s, Seen::NotWhole)) {
+        return Settled::Ambiguous(super::library_verification::EXACT_NOT_WHOLE.into());
     }
     let named: Vec<(usize, &Option<String>)> = seen
         .iter()
@@ -2289,10 +2298,10 @@ fn screen_pool(
                 // archive as a whole got no result (a member listed twice,
                 // one disk of several, say): that is evidence about the game,
                 // never "not listed".
-                let seen = if screened.member_hits.contains(&exclusion.path) {
-                    Seen::Ambiguous
-                } else {
-                    Seen::of_reason(&exclusion.reason)
+                let seen = match Seen::of_reason(&exclusion.reason) {
+                    Seen::NotWhole => Seen::NotWhole,
+                    _ if screened.member_hits.contains(&exclusion.path) => Seen::Ambiguous,
+                    seen => seen,
                 };
                 this.insert(*id, seen);
             }

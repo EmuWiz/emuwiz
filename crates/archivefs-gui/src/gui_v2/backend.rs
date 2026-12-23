@@ -397,6 +397,9 @@ pub(super) enum Command {
     /// can be observed deterministically.
     #[cfg(test)]
     Block(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+    /// The same, among the page reads.
+    #[cfg(test)]
+    PageBlock(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
 }
 
 impl Command {
@@ -464,6 +467,53 @@ impl Command {
             Command::UntiedSaveCheck { .. } => "UntiedSaveCheck",
             #[cfg(test)]
             Command::Block(..) => "Block",
+            #[cfg(test)]
+            Command::PageBlock(..) => "PageBlock",
+        }
+    }
+
+    /// Only read, for the page being looked at: see [`super::page_reads`].
+    pub(super) fn is_page_read(&self) -> bool {
+        use super::{confirmed_folders_page as systems, library_folders_page as folders};
+        match self {
+            Command::Detail { .. }
+            | Command::DiscLookup { .. }
+            | Command::LoadIdentityKnowledge { .. }
+            | Command::BuildProblemSummary { .. } => true,
+            Command::FolderSystems { action } => matches!(
+                action,
+                systems::FolderAction::Load
+                    | systems::FolderAction::Review(..)
+                    | systems::FolderAction::Effect(..)
+            ),
+            Command::LibraryFolders { action } => matches!(action, folders::FolderAction::Load),
+            #[cfg(test)]
+            Command::PageBlock(..) => true,
+            _ => false,
+        }
+    }
+
+    /// The same page read once more, for those that open the database.
+    pub(super) fn read_again(&self) -> Option<Self> {
+        match self {
+            Command::Detail { game, generation } => Some(Command::Detail {
+                game: game.clone(),
+                generation: *generation,
+            }),
+            Command::LoadIdentityKnowledge { archive_id } => Some(Command::LoadIdentityKnowledge {
+                archive_id: *archive_id,
+            }),
+            Command::FolderSystems { action } if self.is_page_read() => {
+                Some(Command::FolderSystems {
+                    action: action.clone(),
+                })
+            }
+            Command::LibraryFolders { action } if self.is_page_read() => {
+                Some(Command::LibraryFolders {
+                    action: action.clone(),
+                })
+            }
+            _ => None,
         }
     }
 
@@ -804,6 +854,9 @@ pub(super) struct Backend {
     list_answers: Option<Sender<Event>>,
     #[cfg_attr(not(test), allow(dead_code))]
     list_worker: Option<std::thread::JoinHandle<()>>,
+    page_reads: super::page_reads::PageReads,
+    /// `None` when it could not be started: the queue then reads the pages.
+    page_reader: Option<std::thread::JoinHandle<()>>,
     wake: Sender<()>,
     /// Test seam: a raw request channel standing in for the worker, so a
     /// test can read the exact command the App sent. Never set in production.
@@ -881,6 +934,7 @@ impl Drop for Backend {
     fn drop(&mut self) {
         super::installed_retry::RETRIER.close();
         self.close_list_lane();
+        self.page_reads.close();
     }
 }
 
@@ -892,10 +946,13 @@ impl Drop for Backend {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.close_list_lane();
-        if let Some(list_worker) = self.list_worker.take()
-            && !std::thread::panicking()
-        {
-            let _ = list_worker.join();
+        self.page_reads.close();
+        for lane in [self.list_worker.take(), self.page_reader.take()] {
+            if let Some(lane) = lane
+                && !std::thread::panicking()
+            {
+                let _ = lane.join();
+            }
         }
         let Some(worker) = self.worker.take() else {
             return;
@@ -922,6 +979,13 @@ impl Drop for Backend {
     }
 }
 
+/// Runs `work` and contains a panic in it (a third-party decoder's, say) at
+/// the worker's edge.
+pub(super) fn contained(work: impl FnOnce() -> Result<Payload, String>) -> Result<Payload, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()))
+}
+
 impl Backend {
     pub fn start(context: eframe::egui::Context) -> Self {
         let (wake, tokens) = mpsc::channel::<()>();
@@ -933,6 +997,14 @@ impl Backend {
             std::thread::Builder::new()
                 .name("game-list".into())
                 .spawn_worker_thread(move || run_list_lane(lane, sent, repaint))
+                .ok()
+        };
+        let page_reads = super::page_reads::PageReads::default();
+        let page_reader = {
+            let (lane, sent, repaint) = (page_reads.clone(), answers.clone(), context.clone());
+            std::thread::Builder::new()
+                .name("page-reads".into())
+                .spawn_worker_thread(move || lane.run(sent, repaint))
                 .ok()
         };
         let list_answers = list_worker.is_some().then(|| answers.clone());
@@ -1005,6 +1077,8 @@ impl Backend {
             list_lane,
             list_answers,
             list_worker,
+            page_reads,
+            page_reader,
             wake,
             raw: None,
             rx,
@@ -1021,6 +1095,8 @@ impl Backend {
             list_lane: ListLane::default(),
             list_answers: None,
             list_worker: None,
+            page_reads: Default::default(),
+            page_reader: None,
             wake,
             raw: Some(requests),
             rx,
@@ -1038,6 +1114,8 @@ impl Backend {
             list_lane: ListLane::default(),
             list_answers: None,
             list_worker: None,
+            page_reads: Default::default(),
+            page_reader: None,
             wake,
             raw: None,
             rx,
@@ -1073,6 +1151,10 @@ impl Backend {
             {
                 let _ = answers.send(answer);
             }
+            return Ok(());
+        }
+        if self.page_reader.is_some() && command.is_page_read() {
+            self.page_reads.add(id, command);
             return Ok(());
         }
         self.queues
@@ -1111,7 +1193,11 @@ fn clear_unfinished_safety_copies(path: &std::path::Path) {
     });
 }
 
-fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload, String> {
+pub(super) fn execute(
+    id: u64,
+    command: Command,
+    answers: &Sender<Event>,
+) -> Result<Payload, String> {
     match command {
         Command::NativeRomm(work) => {
             super::native_workflows::native_romm::run(*work);
@@ -1525,7 +1611,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             Ok(Payload::DuplicateApplied(Box::new(record)))
         }
         #[cfg(test)]
-        Command::Block(gate) => {
+        Command::Block(gate) | Command::PageBlock(gate) => {
             let (open, signal) = &*gate;
             let mut open = open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             while !*open {

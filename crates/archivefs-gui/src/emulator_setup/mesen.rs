@@ -96,6 +96,18 @@ impl Snapshot {
             }],
         }
     }
+    /// Whether the library verified the file is not known: a refusal for want
+    /// of that says `why` instead of "not verified".
+    pub(crate) fn without_a_verification_answer(mut self, why: &str) -> Self {
+        for profile in &mut self.profiles {
+            if let Some(blocker) = &mut profile.blocker
+                && blocker == launch::mesen_nes_zip::MESEN_NES_NO_VERIFIED_DATA
+            {
+                *blocker = why.into();
+            }
+        }
+        self
+    }
     pub(crate) fn inputs(&self) -> impl Iterator<Item = launch::StandaloneProfileInput> + '_ {
         self.profiles.iter().map(|p| p.input.clone())
     }
