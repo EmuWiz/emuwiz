@@ -282,7 +282,7 @@ impl<'a> Drive<'a> {
             let mut last = i64::MIN;
             loop {
                 let rows: Vec<(i64, i64, Vec<u8>)> = connection
-                    .prepare_cached(&sql)
+                    .prepare(&sql)
                     .and_then(|mut statement| {
                         statement
                             .query_map(params![self.source, last, READ_RECORDS], |r| {
@@ -319,7 +319,7 @@ impl<'a> Drive<'a> {
             let mut last = i64::MIN;
             loop {
                 let rows: Vec<(i64, i64, Vec<u8>)> = connection
-                    .prepare_cached(
+                    .prepare(
                         "SELECT f.id,f.archive_id,a.absolute_path_cached \
                      FROM verified_identity_facts f CROSS JOIN archives a ON a.id=f.archive_id \
                      WHERE a.source_folder_id=?1 AND f.file_device=?2 AND f.id>?3 \
@@ -554,8 +554,9 @@ impl<'a> Drive<'a> {
             return Ok(None);
         }
         let (mut looked_at, mut games) = (0, Vec::new());
+        let mut statements = Statements::of(&tx).map_err(failed)?;
         for record in found.iter().take(batch_records()) {
-            if self.change_one(&tx, record).map_err(failed)? {
+            if self.change_one(&mut statements, record).map_err(failed)? {
                 games.push(record.archive);
             }
             looked_at += 1;
@@ -563,34 +564,26 @@ impl<'a> Drive<'a> {
                 break;
             }
         }
+        drop(statements);
         tx.commit().map_err(failed)?;
         Ok(Some((looked_at, games)))
     }
 
     /// Whether the record was still what was copied, and has the new number now.
-    fn change_one(&self, tx: &Connection, record: &Found) -> rusqlite::Result<bool> {
+    fn change_one(&self, on: &mut Statements<'_>, record: &Found) -> rusqlite::Result<bool> {
         let (table, hash) = match &record.was {
-            Was::Facts(table, hash) => (table, hash),
+            Was::Facts(table, hash) => (*table, hash),
             Was::Device(old) => {
-                return Ok(tx
-                    .prepare_cached(
-                        "UPDATE verified_identity_facts SET file_device=?1 \
-                         WHERE id=?2 AND archive_id=?3 AND file_device=?4",
-                    )?
-                    .execute(params![
-                        self.now as i64,
-                        record.key,
-                        record.archive,
-                        *old as i64
-                    ])?
-                    == 1);
+                let changed = on.device.execute(params![
+                    self.now as i64,
+                    record.key,
+                    record.archive,
+                    *old as i64
+                ])?;
+                return Ok(changed == 1);
             }
         };
-        let (name, key) = FACTS[*table];
-        let stored: Option<Vec<u8>> = tx
-            .prepare_cached(&format!(
-                "SELECT facts_json FROM {name} WHERE {key}=?1 AND archive_id=?2"
-            ))?
+        let stored: Option<Vec<u8>> = on.read[table]
             .query_row(params![record.key, record.archive], |r| r.get(0))
             .optional()?;
         let Some(new) = stored
@@ -599,10 +592,7 @@ impl<'a> Drive<'a> {
         else {
             return Ok(false);
         };
-        Ok(tx
-            .prepare_cached(&format!("UPDATE {name} SET facts_json=?1 WHERE {key}=?2"))?
-            .execute(params![new, record.key])?
-            == 1)
+        Ok(on.write[table].execute(params![new, record.key])? == 1)
     }
 
     /// Whether `path` is on the drive of the folder, by its place.
@@ -637,6 +627,34 @@ impl<'a> Drive<'a> {
             }
         }
         changed.then(|| serde_json::to_vec(&facts).ok()).flatten()
+    }
+}
+
+/// What one transaction reads and writes, by the index in [`FACTS`].
+struct Statements<'a> {
+    read: [rusqlite::Statement<'a>; 2],
+    write: [rusqlite::Statement<'a>; 2],
+    device: rusqlite::Statement<'a>,
+}
+
+impl<'a> Statements<'a> {
+    fn of(tx: &'a Connection) -> rusqlite::Result<Self> {
+        let read = |(name, key): (&str, &str)| {
+            tx.prepare(&format!(
+                "SELECT facts_json FROM {name} WHERE {key}=?1 AND archive_id=?2"
+            ))
+        };
+        let write = |(name, key): (&str, &str)| {
+            tx.prepare(&format!("UPDATE {name} SET facts_json=?1 WHERE {key}=?2"))
+        };
+        Ok(Self {
+            read: [read(FACTS[0])?, read(FACTS[1])?],
+            write: [write(FACTS[0])?, write(FACTS[1])?],
+            device: tx.prepare(
+                "UPDATE verified_identity_facts SET file_device=?1 \
+                 WHERE id=?2 AND archive_id=?3 AND file_device=?4",
+            )?,
+        })
     }
 }
 
