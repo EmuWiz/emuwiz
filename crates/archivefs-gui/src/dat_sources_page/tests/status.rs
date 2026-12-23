@@ -1,7 +1,7 @@
 //! The one status as this page makes it, and as it is drawn.
 use super::super::*;
 use super::{Fixture, rendered_text_contains};
-use crate::workflow_status_view::{Identification, StatusUi, show};
+use crate::workflow_status_view::{Identification, StatusPart, StatusUi, show};
 use archivefs_core::dat::workflow_status::{
     GameCounts, HoldReason, Overall, Step, Work, WorkKind, WorkflowStatus,
 };
@@ -9,7 +9,7 @@ use archivefs_core::dat::workflow_status::{
 fn draw(status: &WorkflowStatus) -> egui::FullOutput {
     egui::Context::default().run(egui::RawInput::default(), |context| {
         egui::CentralPanel::default().show(context, |ui| {
-            show(ui, status, &mut StatusUi::default());
+            show(ui, status, &mut StatusUi::default(), StatusPart::Whole);
         });
     })
 }

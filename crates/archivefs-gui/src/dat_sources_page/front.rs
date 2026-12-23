@@ -9,9 +9,11 @@ use archivefs_core::dat::catalogue_support::CatalogueSupport;
 /// Which part of the page is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DatPagePart {
-    /// Front and details below each other, as in the setup assistant.
+    /// All below each other, as in the setup assistant.
     All,
     Front,
+    /// The list of catalogues with its search.
+    List,
     /// What there is for the system of the game the page was opened for.
     System,
     Details,
@@ -60,9 +62,15 @@ pub(super) fn show(
     if let Some(asked) = show_unsaved(ui, view) {
         action = action.or(Some(asked));
     }
-    if let Some(asked) = show_catalogue_list(ui, view, ui_state) {
-        action = action.or(Some(asked));
-    }
+    action
+}
+
+pub(super) fn show_list(
+    ui: &mut egui::Ui,
+    view: &DatSourcesPageView,
+    ui_state: &mut DatSourcesPageUi,
+) -> Option<DatSourcesPageAction> {
+    let action = show_catalogue_list(ui, view, ui_state);
     ui.add_space(8.0);
     action
 }

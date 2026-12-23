@@ -3797,10 +3797,9 @@ impl NativeWorkflows {
         &mut self,
         ui: &mut egui::Ui,
         identification: crate::workflow_status_view::Identification,
-        details: bool,
-        on_catalogue_page: bool,
+        part: crate::workflow_status_view::StatusPart,
     ) -> Option<crate::workflow_status_view::Ask> {
-        use crate::workflow_status_view::Ask;
+        use crate::workflow_status_view::{Ask, StatusPart};
         use archivefs_core::dat::workflow_status::Step;
         // Without a settings folder the page below says so.
         self.app.ensure_dat_sources_page_loaded().ok()?;
@@ -3814,11 +3813,12 @@ impl NativeWorkflows {
             list.needs_system = needs_system(&status).or(list.needs_system.take());
         }
         let ui_state = &mut self.status_ui;
-        ui_state.on_catalogue_page = on_catalogue_page;
-        let ask = if details {
+        let ask = if part == StatusPart::Details {
             crate::workflow_status_view::show_details(ui, &status, ui_state)
+        } else if part == StatusPart::Offers {
+            crate::workflow_status_view::show_offers(ui, &status, ui_state, part)
         } else {
-            let ask = crate::workflow_status_view::show(ui, &status, ui_state);
+            let ask = crate::workflow_status_view::show(ui, &status, ui_state, part);
             let (said, removed) = (page.status_said(), page.just_removed());
             let way_back = crate::workflow_status_view::show_way_back(
                 ui,

@@ -10917,6 +10917,7 @@ pub(crate) fn show_dat_sources_page(
     ui_state: &mut DatSourcesPageUi,
 ) -> Option<DatSourcesPageAction> {
     let front = front::show(ui, view, ui_state);
+    let front = front.or(front::show_list(ui, view, ui_state));
     front.or(show_dat_details(ui, view, ui_state))
 }
 
@@ -17751,7 +17752,7 @@ impl ArchiveFsApp {
         let assignment_action = if simple_check
             || matches!(
                 part,
-                front::DatPagePart::Details | front::DatPagePart::System
+                front::DatPagePart::Details | front::DatPagePart::System | front::DatPagePart::List
             ) {
             None
         } else {
@@ -17784,6 +17785,7 @@ impl ArchiveFsApp {
             match part {
                 front::DatPagePart::All => show_dat_sources_page(ui, &view, ui_state),
                 front::DatPagePart::Front => front::show(ui, &view, ui_state),
+                front::DatPagePart::List => front::show_list(ui, &view, ui_state),
                 front::DatPagePart::System => front::show_system(ui, &view, ui_state),
                 front::DatPagePart::Details => show_dat_details(ui, &view, ui_state),
             }

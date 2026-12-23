@@ -57,8 +57,6 @@ pub(crate) enum Ask {
 /// Which list under the status is open.
 #[derive(Debug, Default)]
 pub(crate) struct StatusUi {
-    /// Drawn above the catalogues, where the line of TOSEC offers its pack.
-    pub(crate) on_catalogue_page: bool,
     open: Option<Step>,
     /// The old entries the person is asked about before they go.
     removing: Option<PathBuf>,
@@ -69,6 +67,18 @@ fn opens_here(step: &Step) -> bool {
     matches!(step, Step::ShowCatalogueProblems | Step::GetCatalogues)
 }
 
+/// Which part of the status a page shows here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusPart {
+    /// All that is not under Details, in one card.
+    Whole,
+    /// The catalogue page has its catalogues between these two. An imported
+    /// TOSEC pack is offered there, in the line of TOSEC.
+    Top,
+    Offers,
+    Details,
+}
+
 /// The height of a button.
 const HEADLINE_HEIGHT: f32 = 44.0;
 
@@ -76,6 +86,7 @@ pub(crate) fn show(
     ui: &mut egui::Ui,
     status: &WorkflowStatus,
     state: &mut StatusUi,
+    part: StatusPart,
 ) -> Option<Ask> {
     let mut ask = None;
     widgets::full_width_card(ui, |ui| {
@@ -111,13 +122,11 @@ pub(crate) fn show(
         }
         // Why identification waits is the headline already: its button only.
         let said = |need: &&(usize, &Need)| status.headline.contains(&need.1.sentence);
-        let on_page = state.on_catalogue_page;
         let needs: Vec<(usize, &Need)> = status
             .needs
             .iter()
             .enumerate()
             .filter(|(_, need)| !need.in_details())
-            .filter(|(_, need)| !on_page || !matches!(need.step, Step::UseImported { .. }))
             .collect();
         let next = status.next_step();
         let mut draw = |ui: &mut egui::Ui, (index, need): &(usize, &Need), said: bool| {
@@ -154,18 +163,45 @@ pub(crate) fn show(
                 games.checked_now, games.verified_now
             ));
         }
-        let offers: Vec<_> = needs
-            .iter()
-            .filter(|need| !need.1.needed && !said(need))
-            .collect();
-        if !offers.is_empty() {
+        if part == StatusPart::Whole && !offers(status, part).is_empty() {
             ui.separator();
-            ui.weak("You can also");
-            for need in offers {
-                draw(ui, need, false);
-            }
+            ask = ask.take().or(show_offers(ui, status, state, part));
         }
     });
+    ask
+}
+
+/// What the person can do, though everything works without it.
+fn offers(status: &WorkflowStatus, part: StatusPart) -> Vec<(usize, &Need)> {
+    let needs = status.needs.iter().enumerate();
+    needs
+        .filter(|(_, need)| !need.needed && !need.in_details())
+        .filter(|(_, need)| !status.headline.contains(&need.sentence))
+        .filter(|(_, need)| {
+            part == StatusPart::Whole || !matches!(need.step, Step::UseImported { .. })
+        })
+        .collect()
+}
+
+pub(crate) fn show_offers(
+    ui: &mut egui::Ui,
+    status: &WorkflowStatus,
+    state: &mut StatusUi,
+    part: StatusPart,
+) -> Option<Ask> {
+    let offers = offers(status, part);
+    if offers.is_empty() {
+        return None;
+    }
+    let mut ask = None;
+    ui.weak("You can also");
+    for (index, need) in offers {
+        ui.push_id(("status-need", index), |ui| {
+            ask = ask
+                .take()
+                .or(show_need(ui, status, state, need, None, false));
+        });
+    }
     ask
 }
 

@@ -21,6 +21,7 @@ use crate::ui::{
     components::{StatusTone, page_hero},
     theme,
 };
+use crate::workflow_status_view::StatusPart;
 use eframe::egui::{self, Color32, RichText};
 
 pub(super) fn primary(ui: &mut egui::Ui, text: &str) -> bool {
@@ -754,15 +755,17 @@ impl App {
                         Route::Section(Section::Romm) => self.romm_library_page(ui),
                         Route::Section(Section::Dat) => {
                             self.dat_page_for_a_game(ui);
-                            self.show_workflow_status(ui, false);
+                            self.show_workflow_status(ui, StatusPart::Top);
                             ui.add_space(8.0);
                             self.dat_page_part(ui, DatPagePart::Front);
+                            self.show_workflow_status(ui, StatusPart::Offers);
+                            self.dat_page_part(ui, DatPagePart::List);
                             egui::CollapsingHeader::new("Details")
                                 .id_salt("dat-page-details")
                                 // Page tests look at what is inside.
                                 .default_open(cfg!(test))
                                 .show(ui, |ui| {
-                                    self.show_workflow_status(ui, true);
+                                    self.show_workflow_status(ui, StatusPart::Details);
                                     self.dat_sources(ui);
                                     if ui.button("Open TOSEC Collection Inventory").clicked() {
                                         self.go(Route::TosecInventory);
@@ -4699,8 +4702,7 @@ impl App {
 
     /// Catalogues and identification in one status: what is going on, the
     /// numbers, and the next step.
-    /// `details`: the part under Details that nobody has to act on.
-    fn show_workflow_status(&mut self, ui: &mut egui::Ui, details: bool) {
+    fn show_workflow_status(&mut self, ui: &mut egui::Ui, shown: StatusPart) {
         use crate::workflow_status_view::Ask;
         use archivefs_core::dat::workflow_status::Step;
         let part = self.auto_identify.status_part();
@@ -4710,8 +4712,7 @@ impl App {
             ))
         });
         let now = std::time::Instant::now();
-        let on_catalogue_page = self.router.current == Route::Section(Section::Dat);
-        match workflows.show_workflow_status(ui, part, details, on_catalogue_page) {
+        match workflows.show_workflow_status(ui, part, shown) {
             Some(Ask::Pause) => self.auto_identify.stop_for_session(),
             Some(Ask::Step(Step::IdentifyAnyway)) => self.auto_identify.identify_anyway(now),
             Some(Ask::Step(Step::ResumeIdentification)) => self.auto_identify.resume(now),
@@ -4730,12 +4731,12 @@ impl App {
 
     fn activities(&mut self, ui: &mut egui::Ui) {
         ui.label("Work continues when you leave this page. No estimated completion time is shown unless it is known.");
-        self.show_workflow_status(ui, false);
+        self.show_workflow_status(ui, StatusPart::Whole);
         egui::CollapsingHeader::new("Details")
             .id_salt("activity-status-details")
             .default_open(cfg!(test))
             .show(ui, |ui| {
-                self.show_workflow_status(ui, true);
+                self.show_workflow_status(ui, StatusPart::Details);
                 self.show_auto_identify(ui);
             });
         self.show_unlisted_catalogues(ui);
