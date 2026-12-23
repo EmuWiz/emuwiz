@@ -1202,3 +1202,55 @@ fn the_card_never_says_needs_setup_for_a_game_with_no_system() {
         assert_ne!(card_headline(&why), "Needs setup");
     }
 }
+
+/// A count from before the last check must not say "Not checked yet" over its
+/// answer, and the likely other version stands below the card with one button.
+#[test]
+fn an_older_count_never_hides_what_the_last_check_said() {
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    let game = fixture("Amiga", "lha").game;
+    for (why, headline, button) in [
+        (
+            CheckWhy::Ready,
+            "Verification: Checked, no certain match",
+            None,
+        ),
+        (
+            CheckWhy::Unsettled("only a weak checksum matched".into()),
+            "Verification: Checked, not settled",
+            Some("See why"),
+        ),
+    ] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.review.verification_guidance = State {
+            game: Some(game.archive.id),
+            result: Some(Guidance {
+                checked: Some("Checked on 2026-12-22 with \u{201c}Amiga\u{201d}.".into()),
+                ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", Action::Recheck)
+            }),
+            other_version: archivefs_core::dat::other_version::other_version(
+                "EvilDawn_v1.0.lha",
+                ["EvilDawn_v1.1.lha"],
+            ),
+            ..State::default()
+        };
+        let mut counts = archivefs_core::dat::collection_counts::CollectionCounts::default();
+        counts.by_game.insert(game.archive.id, GameCheck { why });
+        app.auto_identify.counts = Some(counts);
+        let output = context.run(eframe::egui::RawInput::default(), |context| {
+            eframe::egui::CentralPanel::default().show(context, |ui| {
+                app.detail_verification_guidance(ui, &game);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|text| text == headline), "{texts:#?}");
+        let all = texts.join(" ");
+        assert!(!all.contains("Not checked yet"), "{all}");
+        assert_eq!(all.matches("you likely have version 1.0").count(), 1);
+        assert_eq!(texts.iter().any(|text| text == "See why"), button.is_some());
+    }
+}
