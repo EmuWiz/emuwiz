@@ -63,7 +63,8 @@ pub fn name_says_7z_or_rar(name: &str) -> bool {
 }
 
 /// Whether the first bytes of the file at `path` are a 7z or RAR signature.
-/// `false` when the file cannot be read: the name alone then decides.
+/// `false` when the file cannot be read: the name decides then (see
+/// [`name_policy`]).
 fn content_says_7z_or_rar(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
@@ -105,7 +106,14 @@ pub fn name_policy(path: &Path) -> NamePolicy {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(name_says_7z_or_rar);
-    if by_name || content_says_7z_or_rar(path) {
+    // A file that cannot be opened (drive away, no permission) cannot be
+    // proved to be a ZIP either: a ".zip" name is not trusted then, so the
+    // file keeps its name (it could not be renamed safely anyway).
+    let unreadable_zip = std::fs::File::open(path).is_err()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if by_name || unreadable_zip || content_says_7z_or_rar(path) {
         NamePolicy::KeepsItsName
     } else {
         NamePolicy::MayRename
@@ -165,10 +173,19 @@ mod tests {
             name_policy(&dir.path().join("Gone.7z")),
             NamePolicy::KeepsItsName
         );
+        // Cannot be read: a ".zip" name is not trusted, never guessed to be a ZIP.
         assert_eq!(
             name_policy(&dir.path().join("Gone.zip")),
+            NamePolicy::KeepsItsName
+        );
+        assert_eq!(
+            name_policy(&dir.path().join("Gone.nes")),
             NamePolicy::MayRename
         );
+        // A 7z called .zip keeps its name too.
+        let disguised = dir.path().join("Lies.zip");
+        std::fs::write(&disguised, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0]).unwrap();
+        assert_eq!(name_policy(&disguised), NamePolicy::KeepsItsName);
         assert!(keeps_its_name(&rar).is_some());
         assert!(keeps_its_name(&zip).is_none());
     }
