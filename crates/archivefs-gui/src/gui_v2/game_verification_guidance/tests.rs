@@ -992,3 +992,54 @@ fn each_reason_a_game_is_unchecked_opens_the_page_that_fixes_it_and_never_acts()
     // The one-game check already has its one button, which the card points at.
     assert_eq!(button(CheckFix::CheckNow), None);
 }
+
+#[test]
+fn the_card_offers_one_button_and_names_it_for_what_it_really_does() {
+    use super::super::routes::Route;
+    use archivefs_core::dat::game_check::CheckFix;
+    let game = fixture("ZX Spectrum", "tap").game;
+    let id = game.archive.id;
+    let one_game = Action::one_game_check(&game, None);
+    // Ready to check: a "Check now" right on the card, the game's own check.
+    assert_eq!(
+        card_button(CheckFix::CheckNow, &game, one_game, false),
+        Some(("Check now", one_game.route(&game)))
+    );
+    // Choosing says so only where choosing verifies the game.
+    assert_eq!(
+        card_button(CheckFix::ChooseMatch, &game, one_game, true),
+        Some(("Choose the match", Route::ReviewIdentity(id)))
+    );
+    assert_eq!(
+        card_button(CheckFix::ChooseMatch, &game, one_game, false),
+        Some(("See the possible matches", Route::ReviewIdentity(id)))
+    );
+    // Every other fix keeps its own page and label.
+    assert_eq!(
+        card_button(CheckFix::SetSystem, &game, one_game, false),
+        Some(("Choose the system", Route::ReviewIdentity(id)))
+    );
+}
+
+#[test]
+fn the_card_never_says_needs_setup_for_a_game_with_no_system() {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    use archivefs_core::dat::game_check::CheckWhy;
+    assert_eq!(
+        card_headline(&CheckWhy::Waiting(WaitingFor::SystemKnown)),
+        "Needs a system"
+    );
+    for why in [
+        CheckWhy::Ready,
+        CheckWhy::NoMatch,
+        CheckWhy::NeedsChoice,
+        CheckWhy::FileMoved,
+        CheckWhy::NeedsCheckingAgain,
+        CheckWhy::Unsettled("x".into()),
+        CheckWhy::Waiting(WaitingFor::Catalogue),
+        CheckWhy::Waiting(WaitingFor::FileAccess),
+        CheckWhy::Waiting(WaitingFor::NetworkStorage),
+    ] {
+        assert_ne!(card_headline(&why), "Needs setup");
+    }
+}

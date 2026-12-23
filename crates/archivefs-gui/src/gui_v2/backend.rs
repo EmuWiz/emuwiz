@@ -218,6 +218,17 @@ pub(super) enum Command {
     LibraryFolders {
         action: super::library_folders_page::FolderAction,
     },
+    /// The person's choice of title for a file whose exact bytes match
+    /// several entries, and its Undo.
+    ChooseTitle {
+        archive_id: i64,
+        source_id: String,
+        title: String,
+    },
+    UndoTitleChoice {
+        archive_id: i64,
+        source_id: String,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -428,6 +439,12 @@ pub(super) enum Payload {
         archive_id: i64,
     },
     SystemAssigned {
+        archive_id: i64,
+    },
+    TitleChosen {
+        archive_id: i64,
+    },
+    TitleChoiceUndone {
         archive_id: i64,
     },
     FolderSystems(super::confirmed_folders_page::FolderSystems),
@@ -1180,6 +1197,23 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::identity_review_page::assign_system_at(&path, &archive_path, &platform)?;
             Ok(Payload::SystemAssigned { archive_id })
+        }
+        Command::ChooseTitle {
+            archive_id,
+            source_id,
+            title,
+        } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            super::identity_review_page::choose_title_at(&path, archive_id, &source_id, &title)?;
+            Ok(Payload::TitleChosen { archive_id })
+        }
+        Command::UndoTitleChoice {
+            archive_id,
+            source_id,
+        } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            super::identity_review_page::undo_title_at(&path, archive_id, &source_id)?;
+            Ok(Payload::TitleChoiceUndone { archive_id })
         }
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;

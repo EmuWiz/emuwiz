@@ -5101,10 +5101,32 @@ fn persist_library_dat_identity_row(
     persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
     now: &str,
 ) -> Result<LibraryDatIdentityPersistOutcome> {
+    persist_library_dat_identity_row_as(conn, archive_id, persisted, now, false)
+}
+
+/// [`persist_library_dat_identity_row`], where `own_choice` is true only for the
+/// person's own choice of title or its Undo. Every automatic save leaves a
+/// person's choice of title in place when it finds the same bytes under the
+/// same entries again.
+fn persist_library_dat_identity_row_as(
+    conn: &Connection,
+    archive_id: i64,
+    persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    now: &str,
+    own_choice: bool,
+) -> Result<LibraryDatIdentityPersistOutcome> {
     use crate::dat::library_identity_summary::DatAuditCompleteness;
 
     let source_id = persisted.source.source_id.clone();
     let existing = library_dat_identity_for_item_conn(conn, archive_id, &source_id)?;
+
+    if !own_choice
+        && existing
+            .as_ref()
+            .is_some_and(|prior| prior.keeps_choice_over(persisted))
+    {
+        return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
+    }
 
     if persisted.completeness == DatAuditCompleteness::Partial
         && !persisted.carries_identity()
@@ -9312,6 +9334,102 @@ impl Database {
             db_error("failed to commit library DAT identity transaction", error)
         })?;
         Ok(outcome)
+    }
+
+    /// Saves the person's choice of title for a file whose exact bytes match
+    /// several catalogue entries (see [`crate::dat::title_choice`]). The result
+    /// it replaces is kept in history in the same transaction, so
+    /// [`Self::undo_library_dat_title_choice`] can put it back. Nothing but
+    /// this one saved result changes; no file is touched.
+    pub fn choose_library_dat_title(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+    ) -> Result<()> {
+        let now = now_utc_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start title choice transaction", error))?;
+        let existing = library_dat_identity_for_item_conn(&tx, archive_id, dat_source_id)?
+            .ok_or_else(|| {
+                ArchiveFsError::Database("This game has no saved check to choose from.".into())
+            })?;
+        let chosen = existing
+            .with_title_chosen(title, &now)
+            .map_err(|refusal| ArchiveFsError::Database(refusal.message().to_string()))?;
+        if let LibraryDatIdentityPersistOutcome::RefusedPlatform(reason) =
+            persist_library_dat_identity_row_as(&tx, archive_id, &chosen, &now, true)?
+        {
+            return Err(ArchiveFsError::Database(format!(
+                "The choice was not saved: {}",
+                reason.reason()
+            )));
+        }
+        tx.commit()
+            .map_err(|error| db_error("failed to commit title choice", error))?;
+        Ok(())
+    }
+
+    /// Puts back the several-entries result a person's choice of title
+    /// replaced. The choice itself is kept in history.
+    pub fn undo_library_dat_title_choice(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+    ) -> Result<()> {
+        let now = now_utc_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start title choice undo", error))?;
+        let current = library_dat_identity_for_item_conn(&tx, archive_id, dat_source_id)?
+            .and_then(|row| row.person_choice.clone())
+            .ok_or_else(|| {
+                ArchiveFsError::Database("There is no choice of yours to undo here.".into())
+            })?;
+        let mut statement = tx
+            .prepare(
+                "SELECT facts_json FROM library_dat_identity_history \
+                 WHERE archive_id = ?1 AND dat_source_id = ?2 \
+                 ORDER BY id DESC",
+            )
+            .map_err(|error| db_error("failed to prepare title choice undo", error))?;
+        let rows = statement
+            .query_map(params![archive_id, dat_source_id], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .map_err(|error| db_error("failed to read replaced results", error))?;
+        let mut earlier = None;
+        for row in rows {
+            let bytes = row.map_err(|error| db_error("failed to read a replaced result", error))?;
+            if let Ok(identity) = serde_json::from_slice::<
+                crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+            >(&bytes)
+                && identity.is_what_choice_replaced(&current)
+            {
+                earlier = Some(identity);
+                break;
+            }
+        }
+        drop(statement);
+        let Some(earlier) = earlier else {
+            return Err(ArchiveFsError::Database(
+                "The result your choice replaced was not kept, so it cannot be undone here.".into(),
+            ));
+        };
+        if let LibraryDatIdentityPersistOutcome::RefusedPlatform(reason) =
+            persist_library_dat_identity_row_as(&tx, archive_id, &earlier, &now, true)?
+        {
+            return Err(ArchiveFsError::Database(format!(
+                "The earlier result was not put back: {}",
+                reason.reason()
+            )));
+        }
+        tx.commit()
+            .map_err(|error| db_error("failed to commit title choice undo", error))?;
+        Ok(())
     }
 
     /// The stored DAT identity for one library item and one DAT source, if
@@ -25420,6 +25538,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                person_choice: None,
             }
         }
 
@@ -25447,6 +25566,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                person_choice: None,
             }
         }
 
@@ -25465,6 +25585,93 @@ echo "$out"
                 )
                 .unwrap()
                 .expect("a stored summary")
+        }
+
+        /// A person's choice of title for a file whose exact bytes match several
+        /// entries: saved as a verified result that says it is the person's,
+        /// kept when the same check runs again, and undone from history.
+        #[test]
+        fn a_persons_title_choice_is_kept_by_later_checks_and_can_be_undone() {
+            let (_root, mut database) = open("title-choice");
+            let id = seed_archive(&database, "Zelda.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            several.matched_entries.push(second);
+            database.persist_library_dat_identity(id, &several).unwrap();
+
+            // Nothing outside the offered entries can be chosen.
+            assert!(
+                database
+                    .choose_library_dat_title(id, "no-intro-nes", "Mario (USA)")
+                    .is_err()
+            );
+            database
+                .choose_library_dat_title(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            let stored = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                stored.verification_state,
+                DatVerificationState::VerifiedSingleMatch { .. }
+            ));
+            assert_eq!(
+                stored.canonical.canonical_dat_name.as_deref(),
+                Some("Zelda (USA) (Rev 1)")
+            );
+            assert_eq!(
+                stored.person_choice.as_ref().map(|c| c.title.as_str()),
+                Some("Zelda (USA) (Rev 1)")
+            );
+
+            // The same check finding the same bytes again leaves the choice.
+            assert_eq!(
+                database.persist_library_dat_identity(id, &several).unwrap(),
+                LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult
+            );
+            assert!(
+                database
+                    .library_dat_identity_for_item(id, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_some()
+            );
+
+            // Undo puts the several-entries result back, and a second Undo has
+            // nothing to undo.
+            database
+                .undo_library_dat_title_choice(id, "no-intro-nes")
+                .unwrap();
+            let back = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(back.person_choice.is_none());
+            assert!(matches!(
+                back.verification_state,
+                DatVerificationState::AmbiguousMultipleCandidates { .. }
+            ));
+            assert_eq!(back.ambiguous_candidates, several.ambiguous_candidates);
+            assert!(
+                database
+                    .undo_library_dat_title_choice(id, "no-intro-nes")
+                    .is_err()
+            );
         }
 
         /// Owner policy 2026-11-26 (Check Games Stage C): a result is saved

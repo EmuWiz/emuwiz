@@ -598,37 +598,99 @@ impl super::App {
             return;
         };
         let one_game = Action::one_game_check(game, Some(&guidance));
-        if show(ui, &guidance, one_game) {
+        let check = self
+            .auto_identify
+            .counts
+            .as_ref()
+            .and_then(|counts| counts.by_game.get(&game.archive.id))
+            .cloned();
+        let mut route = None;
+        let mut more = false;
+        match check.filter(|check| check.fix().is_some()) {
+            // One problem, one button: the step that really helps. The older
+            // card, with its own button, stays one click away.
+            Some(check) => {
+                let can_choose = self.can_choose_title(game, &check);
+                ui.strong(format!("Verification: {}", card_headline(&check.why)));
+                ui.add(eframe::egui::Label::new(check.sentence()).wrap());
+                if let Some((label, to)) = check
+                    .fix()
+                    .and_then(|fix| card_button(fix, game, one_game, can_choose))
+                    && ui.button(label).clicked()
+                {
+                    route = Some(to);
+                }
+                ui.collapsing("More for this game", |ui| {
+                    more = show(ui, &guidance, one_game);
+                });
+            }
+            None => {
+                more = show(ui, &guidance, one_game);
+                let check = self
+                    .auto_identify
+                    .counts
+                    .as_ref()
+                    .and_then(|counts| counts.by_game.get(&game.archive.id));
+                match check {
+                    // A reason with nothing to press (old location, no match).
+                    Some(check) => {
+                        ui.add(eframe::egui::Label::new(check.sentence()).wrap());
+                    }
+                    // The reason is not known yet. If a running game is why,
+                    // say so here, where the player is looking.
+                    None => {
+                        if let Some(running) = self.auto_identify.held_by_game() {
+                            ui.add(
+                                eframe::egui::Label::new(format!(
+                                    "Identification is paused while {running} is running. It continues when you stop playing."
+                                ))
+                                .wrap(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if more {
             if guidance.action == Action::Validate {
                 self.review.dat_context = Some((game.archive.id, game.platform.clone()));
             }
             // Navigation only: the existing workflow owns selection,
             // population preview and explicit audit confirmation.
-            self.go_verification(guidance.action.route(game));
+            route = Some(guidance.action.route(game));
         }
-        if let Some(route) = self.show_why_unchecked(ui, game) {
+        if let Some(route) = route {
             self.go_verification(route);
         }
     }
 
-    /// Why this game has no verified result, in the collection counting pass's
-    /// own terms (one sentence), with the existing button that fixes it. Shown
-    /// only once that pass has answered; nothing is read here, and the button
-    /// only opens the page that owns the fix.
-    fn show_why_unchecked(
-        &self,
-        ui: &mut eframe::egui::Ui,
+    /// Whether choosing between this game's entries would verify it (the
+    /// file's exact bytes match each of them). Reads the saved result the
+    /// review page reads, once; until it is read the answer is "no", which
+    /// only makes the button say "See the possible matches".
+    fn can_choose_title(
+        &mut self,
         game: &Game,
-    ) -> Option<super::routes::Route> {
-        let check = self
-            .auto_identify
-            .counts
-            .as_ref()?
-            .by_game
-            .get(&game.archive.id)?;
-        ui.add(eframe::egui::Label::new(check.sentence()).wrap());
-        let (label, route) = why_unchecked_button(check.fix()?, game)?;
-        ui.button(label).clicked().then_some(route)
+        check: &archivefs_core::dat::game_check::GameCheck,
+    ) -> bool {
+        use archivefs_core::dat::game_check::CheckFix;
+        if check.fix() != Some(CheckFix::ChooseMatch) {
+            return false;
+        }
+        let id = game.archive.id;
+        self.ensure_identity_knowledge(id);
+        if self.review.knowledge_for != Some(id) {
+            return false;
+        }
+        self.review
+            .knowledge
+            .as_ref()
+            .and_then(|known| known.saved.as_deref())
+            .and_then(|saved| {
+                let name = game.archive.relative_path.file_name()?.to_string_lossy();
+                archivefs_core::dat::title_choice::match_case(saved, &name)
+            })
+            .is_some_and(|case| case.can_choose())
     }
 
     /// Opens a verification route for a game. Check Games without a system
@@ -641,6 +703,45 @@ impl super::App {
             self.verification = None;
         }
         self.go(route);
+    }
+}
+
+/// The card's heading for each reason: it says what the player needs to do,
+/// never "needs setup" for a game whose system is not even known.
+fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static str {
+    use archivefs_core::dat::collection_counts::WaitingFor;
+    use archivefs_core::dat::game_check::CheckWhy;
+    match why {
+        CheckWhy::Ready => "Not checked yet",
+        CheckWhy::NoMatch => "Not recognised",
+        CheckWhy::Unsettled(_) => "Checked, not settled",
+        CheckWhy::NeedsChoice => "Needs your choice",
+        CheckWhy::FileMoved => "Old location",
+        CheckWhy::NeedsCheckingAgain => "Needs checking again",
+        CheckWhy::Waiting(WaitingFor::SystemKnown) => "Needs a system",
+        CheckWhy::Waiting(WaitingFor::Catalogue) => "No catalogue yet",
+        CheckWhy::Waiting(WaitingFor::FileAccess) => "File not reachable",
+        CheckWhy::Waiting(WaitingFor::NetworkStorage) => "Waiting to be read",
+    }
+}
+
+/// The card's one button: the next step that really helps. "Check now" is the
+/// game's own one-game check; a choice of match says so only when choosing
+/// would verify the game.
+fn card_button(
+    fix: archivefs_core::dat::game_check::CheckFix,
+    game: &Game,
+    one_game: Action,
+    can_choose: bool,
+) -> Option<(&'static str, super::routes::Route)> {
+    use archivefs_core::dat::game_check::CheckFix;
+    match fix {
+        CheckFix::CheckNow => Some(("Check now", one_game.route(game))),
+        CheckFix::ChooseMatch if !can_choose => Some((
+            "See the possible matches",
+            super::routes::Route::ReviewIdentity(game.archive.id),
+        )),
+        other => why_unchecked_button(other, game),
     }
 }
 

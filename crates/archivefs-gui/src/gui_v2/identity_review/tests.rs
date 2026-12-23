@@ -38,6 +38,7 @@ fn known(state: State, title: Option<&str>) -> DatKnowledge {
         candidates: Vec::new(),
         technical: "technical".into(),
         header: Default::default(),
+        saved: None,
     }
 }
 

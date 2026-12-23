@@ -3353,6 +3353,24 @@ impl App {
                                     self.activity.settle(id, note, activity::Settled::Done);
                                     self.finish_library_folders(Ok(found));
                                 }
+                                Payload::TitleChosen { archive_id } => {
+                                    self.activity.settle(
+                                        id,
+                                        "Your choice of title was saved as yours. Your game file was not changed."
+                                            .into(),
+                                        activity::Settled::Done,
+                                    );
+                                    self.finish_system_assignment(archive_id);
+                                }
+                                Payload::TitleChoiceUndone { archive_id } => {
+                                    self.activity.settle(
+                                        id,
+                                        "Your choice of title was undone. Your game file was not changed."
+                                            .into(),
+                                        activity::Settled::Done,
+                                    );
+                                    self.finish_system_assignment(archive_id);
+                                }
                                 Payload::SystemAssigned { archive_id } => {
                                     self.activity.settle(
                                         id,

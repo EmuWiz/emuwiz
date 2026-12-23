@@ -327,6 +327,7 @@ fn knowledge(
         candidates: vec!["Candidate A".into(), "Candidate B".into()],
         technical: "Existing catalogue provenance, hash, revision and freshness".into(),
         header: Default::default(),
+        saved: None,
     }
 }
 

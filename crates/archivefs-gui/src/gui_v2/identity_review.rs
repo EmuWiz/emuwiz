@@ -131,6 +131,12 @@ pub(super) struct DatKnowledge {
     /// The saved catalogue header, used only to check which system the
     /// catalogue is for. Nothing stored is changed.
     pub header: CatalogueHeader,
+    /// The saved result itself, kept only so the review page can offer a
+    /// choice of title (see `archivefs_core::dat::title_choice`) and say when
+    /// the title is the person's. Absent where the knowledge was not read from
+    /// a saved result.
+    pub saved:
+        Option<Box<archivefs_core::dat::library_identity_summary::PersistedLibraryDatIdentity>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -289,6 +295,7 @@ impl DatKnowledge {
                 names: summary.source.catalogue_names.clone(),
                 ecosystem: summary.source.ecosystem,
             },
+            saved: None,
         }
     }
 
