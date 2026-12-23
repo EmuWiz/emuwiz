@@ -403,11 +403,9 @@ pub struct DatGameEntry {
     /// set it; malformed nesting and unrepresented structures still do.
     ///
     /// `false` is a positive claim that the parser preserved every structural
-    /// element it recognizes, never a default assumed without evidence. Every
-    /// entry the ClrMamePro parser produces sets this
-    /// `true` unconditionally: that parser does not currently attempt to
-    /// detect any of this structure, so it cannot honestly claim `false`
-    /// for anything.
+    /// element it recognizes, never a default assumed without evidence. The
+    /// ClrMamePro parser represents none of this structure, so it claims
+    /// `false` only for a game of which it understood every field.
     #[serde(default)]
     pub unsupported_structure: bool,
 }

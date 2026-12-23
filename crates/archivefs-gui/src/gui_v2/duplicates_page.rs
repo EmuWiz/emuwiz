@@ -752,6 +752,11 @@ impl App {
                 Some("Find duplicates"),
             )
         };
+        if self.library.results_failed() {
+            ui.label(super::library::DUPLICATES_AFTER_FAILED_CHECKS);
+        } else if self.duplicates_after_checks {
+            ui.label(super::library::DUPLICATES_AFTER_CHECKS);
+        }
         if clicked {
             self.start_duplicate_scan();
         }

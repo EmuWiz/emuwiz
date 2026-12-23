@@ -200,9 +200,11 @@ fn a_verified_zip_gets_a_safe_outer_rename() {
     assert_eq!(outcome.report.counts.complete_sets, 1);
 }
 
-// C. verified 7z outer rename
+// C. a verified 7z keeps its file name (owner decision 26 Nov 2026: 7z and RAR
+// archives retain their original filenames; the earlier version of this test
+// demanded the opposite and was turned round on the owner's decision, not weakened)
 #[test]
-fn a_verified_7z_gets_a_safe_outer_rename() {
+fn a_verified_7z_is_never_given_another_name() {
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
     use std::io::Cursor;
 
@@ -232,11 +234,19 @@ fn a_verified_7z_gets_a_safe_outer_rename() {
 
     let outcome = scan(&dat, &roms);
 
-    assert_eq!(outcome.repair_plan.proposals.len(), 1);
-    let proposal = &outcome.repair_plan.proposals[0];
-    assert!(proposal.is_outer_archive);
-    assert_eq!(proposal.source_path, archive);
-    assert_eq!(proposal.destination(), Some(&roms.join("Game (World).7z")));
+    assert!(
+        outcome
+            .repair_plan
+            .proposals
+            .iter()
+            .all(
+                |proposal| proposal.destination() != Some(&roms.join("Game (World).7z"))
+                    && !proposal.actionable()
+            ),
+        "no rename of the 7z is offered: {:?}",
+        outcome.repair_plan.proposals
+    );
+    assert!(archive.exists());
 }
 
 // D. a `.rar` stays compatible when no provider exists

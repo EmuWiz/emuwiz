@@ -597,13 +597,195 @@ pub(crate) fn checks_finished_for(path: &std::path::Path) -> u64 {
 pub(crate) fn check_unchecked_catalogues_at_startup() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("catalogue-startup-check".into())
             .spawn(|| {
                 let cancel = std::sync::atomic::AtomicBool::new(false);
-                let _ = check_unchecked_catalogues(&cancel, &mut |_| {});
+                if let Ok(path) = default_dat_sources_config_path()
+                    && check_changed_verdicts(&path, &cancel)
+                {
+                    VERDICTS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                finish(&STARTUP_CHECK_DONE);
             });
+        if started.is_err() {
+            finish(&STARTUP_CHECK_DONE);
+        }
     });
+}
+
+/// Checks the unchecked catalogues of the list at `path`; whether that saved
+/// a verdict different from before. A catalogue that cannot be read is
+/// checked again at every start and fails the same way: that is no change,
+/// so the library is not read a second time for it.
+fn check_changed_verdicts(path: &std::path::Path, cancel: &std::sync::atomic::AtomicBool) -> bool {
+    let before = verdicts_of(path);
+    let saved = check_unchecked_catalogues_in(path, cancel, &mut |_| {})
+        .is_some_and(|checked| checked.checked_any() && !checked.not_saved);
+    saved && verdicts_of(path) != before
+}
+
+type Verdict = (
+    Option<archivefs_core::dat::sources::DatHealthState>,
+    Option<String>,
+    Option<u64>,
+    Option<u64>,
+);
+
+/// Every catalogue's verdict (not when it was given).
+fn verdicts_of(path: &std::path::Path) -> Option<std::collections::BTreeMap<String, Verdict>> {
+    let config = load_dat_sources_config_from(path).ok()?;
+    let (registry, _) = DatSourceRegistry::from_config(&config);
+    Some(
+        registry
+            .entries()
+            .iter()
+            .map(|entry| {
+                let health = &entry.health;
+                let verdict = (
+                    health.state,
+                    health.detail.clone(),
+                    health.entry_count,
+                    health.file_count,
+                );
+                (entry.id.clone(), verdict)
+            })
+            .collect(),
+    )
+}
+
+type DoneSignal = (std::sync::Mutex<bool>, std::sync::Condvar);
+
+static STARTUP_CHECK_DONE: DoneSignal = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// Goes up each time the start-up check gave catalogues a verdict, so a
+/// library read before then is read again (the same as after a check by hand).
+static VERDICTS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The longest the library load waits for the start-up check: long enough
+/// that a quick check is in the list it reads, never long enough to keep the
+/// library closed while thousands of catalogues or a silent drive are checked.
+pub(crate) const STARTUP_CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+fn finish(done: &DoneSignal) {
+    *done
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    done.1.notify_all();
+}
+
+/// Waits until `done` or for `limit`, whichever is first; whether it is done.
+fn wait_at_most(done: &DoneSignal, limit: std::time::Duration) -> bool {
+    let guard = done
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (guard, _) = done
+        .1
+        .wait_timeout_while(guard, limit, |finished| !*finished)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard
+}
+
+/// For the library load, on its worker thread: starts the start-up check of
+/// unchecked catalogues if nothing has, and gives it at most
+/// [`STARTUP_CHECK_WAIT`]. A check that takes longer changes
+/// [`startup_verdicts_generation`] when it saves, and the library is then
+/// read again.
+pub(crate) fn wait_for_startup_catalogue_check() {
+    check_unchecked_catalogues_at_startup();
+    wait_at_most(&STARTUP_CHECK_DONE, STARTUP_CHECK_WAIT);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_VERDICTS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`VERDICTS_CHANGED`]. Tests set their own value for their thread.
+pub(crate) fn startup_verdicts_generation() -> u64 {
+    #[cfg(test)]
+    if let Some(value) = TEST_VERDICTS.with(std::cell::Cell::get) {
+        return value;
+    }
+    VERDICTS_CHANGED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn set_startup_verdicts_generation_for_test(value: Option<u64>) {
+    TEST_VERDICTS.with(|cell| cell.set(value));
+}
+
+#[cfg(test)]
+mod startup_check_wait_tests {
+    use super::*;
+
+    /// A start-up check that never finishes (thousands of catalogues, a
+    /// drive that does not answer) holds the library load for the short
+    /// limit only.
+    #[test]
+    fn a_check_that_hangs_holds_the_load_for_the_short_limit_only() {
+        let never: DoneSignal = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let started = std::time::Instant::now();
+        assert!(!wait_at_most(&never, STARTUP_CHECK_WAIT));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(STARTUP_CHECK_WAIT <= std::time::Duration::from_millis(500));
+    }
+
+    fn list_of(files: &[(&str, &str)]) -> (tempfile::TempDir, std::path::PathBuf) {
+        use archivefs_core::dat::sources::{
+            DatSourceEntry, DatSourceKind, save_dat_sources_config_to, suggest_display_name,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = DatSourceRegistry::new();
+        for (name, body) in files {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let entry = DatSourceEntry::new(
+                registry.suggest_id(&path),
+                suggest_display_name(&path),
+                path,
+                DatSourceKind::File,
+            );
+            registry.add(entry).unwrap();
+        }
+        let config = dir.path().join("dat_sources.toml");
+        save_dat_sources_config_to(&config, &registry.to_config()).unwrap();
+        (dir, config)
+    }
+
+    const GOOD: &str = r#"<?xml version="1.0"?>
+<datafile><header><name>Fixture</name></header>
+<game name="A"><rom name="a.bin" size="1" crc="00000001"/></game></datafile>"#;
+
+    /// A first verdict is a change (the library is read again once); the
+    /// next start has nothing new, and a catalogue that cannot be read
+    /// fails the same way every time: no change, no second load.
+    #[test]
+    fn only_a_new_verdict_counts_as_a_change() {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (_good_dir, good) = list_of(&[("good.dat", GOOD)]);
+        assert!(check_changed_verdicts(&good, &cancel));
+        assert!(!check_changed_verdicts(&good, &cancel));
+        let (_broken_dir, broken) = list_of(&[("broken.dat", "this is not a catalogue")]);
+        let _first = check_changed_verdicts(&broken, &cancel);
+        assert!(
+            !check_changed_verdicts(&broken, &cancel),
+            "same failure again"
+        );
+        assert!(!check_changed_verdicts(&broken, &cancel), "and again");
+    }
+
+    /// A check that finishes within the limit ends the wait at once.
+    #[test]
+    fn a_finished_check_ends_the_wait_at_once() {
+        let done: DoneSignal = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        finish(&done);
+        let started = std::time::Instant::now();
+        assert!(wait_at_most(&done, std::time::Duration::from_secs(30)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
 }
 
 pub(crate) fn load_inventory_snapshot() -> archivefs_core::Result<CatalogueInventorySnapshot> {

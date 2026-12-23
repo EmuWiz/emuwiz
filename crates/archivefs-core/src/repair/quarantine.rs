@@ -247,6 +247,23 @@ pub fn quarantine_destination(
         return Err("the proof's content hash is not a safe directory name".to_string());
     }
     let disambiguator = Crc32::of(redundant_source.to_string_lossy().as_bytes());
+    // A 7z or RAR keeps its exact file name (owner decision 26 Nov 2026): it
+    // goes into a folder of its own named by the checksum, name unchanged.
+    // Records written by older versions (`<checksum>-<name>`) stay undoable:
+    // rollback never asks this function.
+    if crate::dat::rename_policy::name_policy_by_name(redundant_source)
+        == crate::dat::rename_policy::NamePolicy::KeepsItsName
+    {
+        let folder = disambiguator.to_string();
+        if !is_safe_basename(&folder) || !is_safe_basename(basename) {
+            return Err(format!("'{basename}' is not a safe quarantine name"));
+        }
+        return Ok(trusted_root
+            .join(QUARANTINE_DIRECTORY_NAME)
+            .join(content_bucket)
+            .join(folder)
+            .join(basename));
+    }
     let destination_basename = format!("{disambiguator}-{basename}");
     if !is_safe_basename(&destination_basename) {
         return Err(format!(
@@ -929,11 +946,23 @@ fn planned_quarantine_directories(
     let quarantine_root = trusted_root.join(QUARANTINE_DIRECTORY_NAME);
     let mut planned = vec![quarantine_root.clone()];
     for entry in &transaction.entries {
-        if let Some(parent) = entry.destination_path.parent()
-            && parent.parent() == Some(quarantine_root.as_path())
-            && !planned.contains(&parent.to_path_buf())
-        {
-            planned.push(parent.to_path_buf());
+        if let Some(parent) = entry.destination_path.parent() {
+            // A 7z or RAR sits one level deeper: bucket/<checksum>/<name>.
+            if let Some(bucket) = parent.parent()
+                && bucket.parent() == Some(quarantine_root.as_path())
+                && !planned.contains(&bucket.to_path_buf())
+            {
+                planned.push(bucket.to_path_buf());
+            }
+            if (parent.parent() == Some(quarantine_root.as_path())
+                || parent
+                    .parent()
+                    .and_then(Path::parent)
+                    .is_some_and(|root| root == quarantine_root.as_path()))
+                && !planned.contains(&parent.to_path_buf())
+            {
+                planned.push(parent.to_path_buf());
+            }
         }
     }
     planned
@@ -1018,11 +1047,17 @@ fn is_owned_quarantine_directory(directory: &Path, quarantine_root: &Path) -> bo
     if directory == quarantine_root {
         return true;
     }
-    directory.parent() == Some(quarantine_root)
-        && directory
+    let safe = |directory: &Path| {
+        directory
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(is_safe_basename)
+    };
+    // The content bucket, or (for a 7z or RAR) the checksum folder in it.
+    (directory.parent() == Some(quarantine_root) && safe(directory))
+        || (directory.parent().and_then(Path::parent) == Some(quarantine_root)
+            && safe(directory)
+            && directory.parent().is_some_and(safe))
 }
 
 #[cfg(test)]

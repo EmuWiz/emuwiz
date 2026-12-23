@@ -663,6 +663,16 @@ impl App {
                 if self.show_library_failure(ui) {
                     return;
                 }
+            } else if self.library_repair.takes_over_failure() {
+                // Said where the player is, not only on the Library pages.
+                // Bounded, so that the page below stays reachable; tall enough
+                // that the button is in view at 1280x720.
+                let height = ui.available_height() * 0.7;
+                egui::ScrollArea::vertical()
+                    .id_salt("v2_library_repair_elsewhere")
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.show_library_repair(ui));
             }
             // Browse & Play is an application layout: the shelf scrolls, the page
             // does not, so the selected game and its Play button stay in view.
@@ -1679,36 +1689,44 @@ impl App {
             .current(on_screen)
             .and_then(|id| library.game(id))
             .cloned();
+        // A game whose catalogue results are still being read gets no check
+        // yet: the card says Checking until they are in.
         let summary = if let Some(game) = &picked {
-            let id = game.archive.id;
-            let path = &game.archive.absolute_path;
-            let workflows = self.native_workflows.get_or_insert_with(|| {
-                Box::new(super::native_workflows::NativeWorkflows::new(
-                    ui.ctx().clone(),
-                ))
-            });
-            workflows.note_catalogue_row(&game.archive);
-            workflows.note_verified_system(game, game.dat_exact.is_some());
-            let (summary, _) = workflows.readiness_projection(
-                ui.ctx(),
-                id,
-                path,
-                game.archive.identity_report.as_ref(),
-                game.dat_exact.is_some(),
-                false,
-                &mut self.activity,
-            );
-            // Only this game's own answer is ever shown.
-            (workflows.selected_game_on_screen().as_ref() == Some(&(id, path.clone())))
-                .then_some((id, summary))
+            if game.checks_pending {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+                None
+            } else {
+                let id = game.archive.id;
+                let path = &game.archive.absolute_path;
+                let workflows = self.native_workflows.get_or_insert_with(|| {
+                    Box::new(super::native_workflows::NativeWorkflows::new(
+                        ui.ctx().clone(),
+                    ))
+                });
+                workflows.note_catalogue_row(&game.archive);
+                workflows.note_verified_system(game, game.dat_exact.is_some());
+                let (summary, _) = workflows.readiness_projection(
+                    ui.ctx(),
+                    id,
+                    path,
+                    game.archive.identity_report.as_ref(),
+                    game.dat_exact.is_some(),
+                    false,
+                    &mut self.activity,
+                );
+                // Only this game's own answer is ever shown.
+                (workflows.selected_game_on_screen().as_ref() == Some(&(id, path.clone())))
+                    .then_some((id, summary))
+            }
         } else {
             self.native_workflows
                 .as_ref()
                 .and_then(|workflows| workflows.selected_game_on_screen())
                 .filter(|(id, path)| {
-                    library
-                        .game(*id)
-                        .is_some_and(|game| game.archive.absolute_path == *path)
+                    library.game(*id).is_some_and(|game| {
+                        game.archive.absolute_path == *path && !game.checks_pending
+                    })
                 })
                 .and_then(|(id, path)| {
                     self.native_workflows
@@ -2527,6 +2545,13 @@ impl App {
                 "File check: {} missing · {} with a saved health warning",
                 result.missing, result.attention
             ));
+        } else if !self.library.settled() {
+            // Its answer depends on the catalogue results still being read.
+            ui.add_enabled(
+                false,
+                egui::Button::new("Also check that these files are still present"),
+            );
+            super::browse_play::pending_answer(ui);
         } else if ui
             .button("Also check that these files are still present")
             .clicked()
@@ -3284,15 +3309,32 @@ impl App {
                     .game_detail_facts
                     .discs_for(id, &self.library)
                     .map(|found| found.guidance.headline.as_str()),
+                // From the BIOS panel's worker; absent until it has answered,
+                // and then the row names the copy and says nothing about
+                // who chose it.
+                shown_copy: self
+                    .native_workflows
+                    .as_ref()
+                    .and_then(|workflows| workflows.shown_copy_for(id)),
             },
         );
         super::game_detail_facts::show(ui, game, &rows);
+        // Setting sections that used to be only in the Library's side panel
+        // (dropped in the compact layout): one shared drawing, same state.
+        self.game_setting_sections(ui, game);
     }
 
     /// The readiness card, which owns the single primary action.
     fn detail_readiness(&mut self, ui: &mut egui::Ui, game: &Game) {
         self.nkit_guidance(ui, game, false);
         let id = game.archive.id;
+        if game.checks_pending {
+            // The same answer as the Library card: no check without the
+            // catalogue results, Play remembered until they are in.
+            let width = ui.available_width().min(360.0);
+            Self::pending_play(self, ui, id, width);
+            return;
+        }
         // The readiness card owns the single primary action: Play
         // when the game is ready, otherwise the step that fixes it.
         let file_missing = self
@@ -3315,7 +3357,7 @@ impl App {
                 ))
             });
             workflows.note_catalogue_row(&game.archive);
-            workflows.note_verified_system(game, identity_verified);
+            workflows.note_detail_identity(game, identity.as_ref());
             workflows.show_readiness_summary(
                 ui,
                 id,
@@ -3334,8 +3376,13 @@ impl App {
             let summary = workflows.shown_readiness(id, &game.archive.absolute_path)?;
             Some(workflows.compact_of(summary))
         });
+        let mut remembered = None;
         if let Some(view) = shown {
             self.note_checked_readiness(game, &view);
+            remembered = Self::remembered_play_now(self, ui, id, &view);
+        }
+        if let Some(route) = remembered {
+            self.go(route);
         }
         let refused_route = self
             .native_workflows
@@ -3753,6 +3800,7 @@ impl App {
                     super::wiiu_disc::show(ui, game);
                     super::saturn_manifest::show(ui, game);
                 });
+            self.open_patched_copy(ui.ctx());
         }
         // Closed by default and last, so it never moves anything above it.
         self.show_game_doctor(ui, game);
@@ -3986,6 +4034,30 @@ impl App {
         if let Some(destination) = destination {
             self.go(destination);
         }
+        self.open_patched_copy(ui.ctx());
+    }
+
+    /// Goes to the patched copy the person asked for: its game page when the
+    /// library has it, otherwise the ordinary search of the game folders.
+    fn open_patched_copy(&mut self, ctx: &egui::Context) {
+        let Some(folder) = super::optical_patch_apply::take_open_request(ctx) else {
+            return;
+        };
+        let known = self
+            .library
+            .games
+            .iter()
+            .find(|game| game.archive.absolute_path.starts_with(&folder))
+            .map(|game| game.archive.id);
+        match known {
+            Some(id) => self.go(Route::Game(id)),
+            // The copy was just added: wait for the library that lists it.
+            None if self.load_job.is_some() || self.library_reload_wanted => {
+                super::optical_patch_apply::keep_open_request(ctx, folder);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            None => self.quick_target(super::quick_actions::QuickTarget::Rescan),
+        }
     }
 
     pub(super) fn launch(&mut self, ui: &mut egui::Ui, game_id: i64) {
@@ -4037,6 +4109,12 @@ impl App {
         super::kept_copies::launch_offer(self, ui, &game);
         super::computer_play::show(self, ui, &game);
         super::launch_readiness_summary::text_damage::show(self, ui, &game);
+        if game.checks_pending {
+            // The same answer as the Library card and the readiness card.
+            let width = ui.available_width().min(360.0);
+            Self::pending_play(self, ui, game_id, width);
+            return;
+        }
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
@@ -4053,7 +4131,13 @@ impl App {
         );
         let folder_confirm = workflows.take_folder_confirm();
         let folder_review = workflows.take_folder_review();
-        if let Some(route) = route {
+        // A Play pressed here while the catalogue results were read starts
+        // now by the usual rules, as on the Library card and Game details.
+        let shown = workflows
+            .shown_readiness(game_id, &game.archive.absolute_path)
+            .map(|summary| workflows.compact_of(summary));
+        let remembered = shown.and_then(|view| Self::remembered_play_now(self, ui, game_id, &view));
+        if let Some(route) = route.or(remembered) {
             self.go(route);
         }
         if let Some(wanted) = folder_confirm {
@@ -4493,7 +4577,7 @@ impl App {
                 });
                 metadata_changed = workflows.show_metadata_tools(
                     ui,
-                    Some((game_id, &game.archive.absolute_path)),
+                    Some((game_id, &game.archive, &game.title, game.screenscraper.as_ref())),
                     &mut self.activity,
                 );
             });

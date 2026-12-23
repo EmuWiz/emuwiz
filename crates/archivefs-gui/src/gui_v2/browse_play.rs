@@ -42,6 +42,121 @@ pub(super) const SELECT_FOR_ARTWORK_SHORT: &str = "Artwork";
 pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 games)";
 /// Shown while the artwork picker is open, so its purpose never depends on hover.
 /// Below this height the page keeps its rows for the games.
+/// Play while a game's saved catalogue results are still being read.
+pub(super) const PLAY_WAITS_FOR_CATALOGUE: &str =
+    "Checking this game's catalogue match. You can press Play now.";
+/// Where a page waits for the catalogue results and has no Play of its own.
+pub(super) const CHECKING_THIS_GAME: &str =
+    "Checking catalogue matches. This part is ready in a few seconds.";
+/// Play pressed while the catalogue match is checked.
+pub(super) const PLAY_AFTER_CHECKS: &str = "Checking this game, then it starts.";
+/// The check took long: ask again rather than start out of the blue.
+pub(super) const PLAY_AFTER_LONG_CHECK: &str = "Checked. Press Play to start it now.";
+/// Play pressed during the catalogue check (see `remembered_play_step`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RememberedPlay {
+    pub(super) game: i64,
+    pub(super) pressed: std::time::Instant,
+    /// The last frame its waiting card was in front (no dialog over it).
+    pub(super) seen_pass: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RememberedStep {
+    /// Still checking (or nothing remembered for this game).
+    Wait,
+    /// Start it, as a click on Play would.
+    Start,
+    /// Checked, but it was too long or the card was not in front: ask.
+    Ask,
+}
+
+/// Remembers Play pressed on `game` during the check. A second press keeps
+/// the first one: one game, started at most once.
+pub(super) fn remember_play(
+    memory: &mut Option<RememberedPlay>,
+    game: i64,
+    now: std::time::Instant,
+    pass: u64,
+) {
+    if memory.is_none_or(|held| held.game != game) {
+        *memory = Some(RememberedPlay {
+            game,
+            pressed: now,
+            seen_pass: pass,
+        });
+    }
+}
+
+/// What a remembered Play does now on `game`'s card. A final answer always
+/// takes the memory, so it starts at most once; it starts by itself only when
+/// Play is allowed, within [`PLAY_AFTER_CHECKS_AT_MOST`], and the card has
+/// stayed in front (no other page, no dialog over it).
+pub(super) fn remembered_play_step(
+    memory: &mut Option<RememberedPlay>,
+    game: i64,
+    answer_final: bool,
+    play_enabled: bool,
+    now: std::time::Instant,
+    pass: u64,
+    in_front: bool,
+) -> RememberedStep {
+    let Some(held) = memory.as_mut() else {
+        return RememberedStep::Wait;
+    };
+    if held.game != game {
+        *memory = None;
+        return RememberedStep::Wait;
+    }
+    let stayed = in_front && pass <= held.seen_pass + 2;
+    if !answer_final {
+        if stayed {
+            held.seen_pass = pass;
+        }
+        return RememberedStep::Wait;
+    }
+    let held = memory.take().expect("held above");
+    if !play_enabled {
+        RememberedStep::Wait
+    } else if stayed && now.duration_since(held.pressed) <= PLAY_AFTER_CHECKS_AT_MOST {
+        RememberedStep::Start
+    } else {
+        RememberedStep::Ask
+    }
+}
+
+/// The shared "still checking" line for a game whose catalogue results are
+/// being read, on every page that would otherwise show its readiness.
+pub(super) fn pending_answer(ui: &mut egui::Ui) {
+    pending_line(ui, CHECKING_THIS_GAME);
+}
+
+fn pending_line(ui: &mut egui::Ui, text: &str) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(text)
+                .size(theme::METADATA_SIZE)
+                .color(theme::SECONDARY_TEXT),
+        )
+        .wrap(),
+    );
+}
+
+/// Whether `ui`'s area is what the person sees: no modal dialog and no
+/// window over it.
+fn card_in_front(ui: &egui::Ui) -> bool {
+    let layer = ui.layer_id();
+    let point = ui.cursor().left_top();
+    ui.ctx().memory(|memory| memory.allows_interaction(layer))
+        && ui.ctx().layer_id_at(point).is_none_or(|top| top == layer)
+}
+
+/// A remembered Play whose catalogue check could not be read.
+pub(super) const PLAY_NOT_CHECKED: &str =
+    "Not started: this game's catalogue match could not be read. Press Play to try it anyway.";
+/// How long a remembered Play may wait and still start by itself.
+pub(super) const PLAY_AFTER_CHECKS_AT_MOST: std::time::Duration =
+    std::time::Duration::from_secs(10);
 const SHORT_WINDOW: f32 = 640.0;
 /// Below this height the view choices (All Games, One per Game, Options,
 /// Counts by system) are one "View" menu instead of a row of buttons, so the
@@ -191,12 +306,25 @@ pub(super) struct BrowsePlayState {
     /// Where the shelf's scrolling viewport was drawn last frame.
     pub(super) shelf_rect: Option<egui::Rect>,
     key: Option<FilterKey>,
-    indices: Arc<Vec<usize>>,
+    pub(super) indices: Arc<Vec<usize>>,
     applied_generation: Option<u64>,
     // Keep the allocation token alive so pointer-based keys cannot suffer ABA.
     library_token: std::sync::Weak<super::library::Library>,
     /// The shelf starts from the top again when the search or system changes.
     reset_scroll: bool,
+    /// The games shown before a reload nobody asked for: the shelf stays
+    /// where it was if the new list holds the same games, in the same order.
+    pub(super) place: Option<Vec<i64>>,
+    /// The catalogue results just completed the rows shown (same games, same
+    /// order): the shelf keeps drawing its list until the new filter answer,
+    /// never emptying in between.
+    pub(super) keep_list_until_answer: bool,
+    /// Play pressed on this game while its catalogue results were still being
+    /// read, and when: it starts once they are in, by the usual rules.
+    pub(super) play_after_checks: Option<RememberedPlay>,
+    /// A remembered Play that was not started by itself: "Checked. Press
+    /// Play…" stays under this game's card until another is selected.
+    pub(super) play_checked_note: Option<(i64, &'static str)>,
     /// Plain-language reason some covers are missing, taken from the covers
     /// drawn last frame, so it is said once instead of on every card.
     cover_note: Option<String>,
@@ -817,7 +945,9 @@ impl App {
             .on_hover_text(SELECT_FOR_ARTWORK_HINT);
             if ui
                 .add_enabled(
-                    self.batch_selection.len() > 0 || self.batch_state.active(),
+                    // Saved metadata is part of what is still being read.
+                    library.settled()
+                        && (self.batch_selection.len() > 0 || self.batch_state.active()),
                     egui::Button::new(if self.batch_state.active() {
                         "Resume batch"
                     } else {
@@ -867,9 +997,47 @@ impl App {
             .show(context, |ui| {
                 let workflows = self.native_workflows.get_or_insert_with(||
                     Box::new(super::native_workflows::NativeWorkflows::new(context.clone())));
-                if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply { archive_id, values, receipt }) =
-                    crate::screenscraper_batch_enrichment_page::show_blue(
-                        ui, &mut self.batch_state, &workflows.app.screenscraper_page)
+                let batch_action = crate::screenscraper_batch_enrichment_page::show_blue(
+                    ui, &mut self.batch_state, &workflows.app.screenscraper_page);
+                if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::UndoBatch { applied }) = &batch_action {
+                    // Each game is undone with the receipt its own batch Apply
+                    // returned, so a newer change is left alone. (Limit: this
+                    // small write still runs on the window thread, like Apply.)
+                    let job = self.activity.queue("Undoing metadata", self.router.current.clone(), false);
+                    self.activity.start(job);
+                    let results = archivefs_core::default_database_path()
+                        .and_then(archivefs_core::Database::open_existing)
+                        .map(|mut db| db.undo_screenscraper_enrichments(applied))
+                        .unwrap_or_else(|error| {
+                            let text = error.to_string();
+                            applied.iter().map(|(id, _)| (*id, Err(text.clone()))).collect()
+                        });
+                    self.batch_state.finish_undo(&results);
+                    let done = results.iter().filter(|(_, result)| result.is_ok()).count();
+                    let rows = archivefs_core::default_database_path()
+                        .and_then(|path| archivefs_core::Database::open_read_only(&path))
+                        .and_then(|db| db.load_screenscraper_enrichments());
+                    match rows {
+                        Ok(rows) => {
+                            for (id, result) in &results {
+                                if result.is_ok() {
+                                    let saved = rows.iter().find(|row| row.archive_id == *id).cloned();
+                                    self.set_batch_row_enrichment(*id, saved);
+                                }
+                            }
+                        }
+                        // Keep the rows as they are and say so, rather than
+                        // showing every game as without metadata.
+                        Err(_) => self.batch_state.note_undo(
+                            "The saved metadata could not be read again, so the game list may still show the old state until you reopen it.",
+                        ),
+                    }
+                    self.activity.finish(
+                        job,
+                        format!("Undone for {done} of {} games.", results.len()),
+                        (done < results.len()).then(|| format!("{} games were left as they are.", results.len() - done)),
+                    );
+                } else if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply { archive_id, values, receipt }) = batch_action
                 {
                     let result = self.batch_state.current_blue_write(archive_id)
                         .ok_or_else(|| "The reviewed game is no longer current.".to_string())
@@ -880,11 +1048,11 @@ impl App {
                                 .map_err(|error| error.to_string())
                         });
                     match result {
-                        Ok(()) => {
-                            self.batch_state.mark_applied(archive_id);
+                        Ok(stored) => {
+                            self.batch_state.mark_applied(archive_id, stored.clone());
                             self.cache_applied_batch_enrichment(
                                 archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment {
-                                    archive_id, values, receipt,
+                                    archive_id, values, receipt: stored,
                                 },
                             );
                         }
@@ -900,8 +1068,17 @@ impl App {
         &mut self,
         saved: archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment,
     ) {
-        if let Some(index) = self.library.by_id.get(&saved.archive_id).copied() {
-            Arc::make_mut(&mut self.library).games[index].screenscraper = Some(saved);
+        self.set_batch_row_enrichment(saved.archive_id, Some(saved));
+    }
+
+    /// The library row's saved metadata after an Apply or an Undo.
+    fn set_batch_row_enrichment(
+        &mut self,
+        archive_id: i64,
+        saved: Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+    ) {
+        if let Some(index) = self.library.by_id.get(&archive_id).copied() {
+            Arc::make_mut(&mut self.library).games[index].screenscraper = saved;
             // A resolved row may already contain the previous provider values.
             // reload also advances the generation when indexing is in flight, so
             // an older worker cannot publish its stale snapshot afterward.
@@ -936,7 +1113,16 @@ impl App {
                     && old.5.map(|(id, _, sort)| (id, sort))
                         == key.5.map(|(id, _, sort)| (id, sort))
             });
-            self.browse_play.reset_scroll |= !only_members_changed;
+            // Only the library was read again (same search, system and
+            // filters): keep the place until the new list says otherwise.
+            let only_library_changed = self.browse_play.place.is_some()
+                && self.browse_play.key.as_ref().is_some_and(|old| {
+                    (&old.0, &old.1, old.2, old.3, old.5) == (&key.0, &key.1, key.2, key.3, key.5)
+                });
+            if !only_library_changed {
+                self.browse_play.place = None;
+            }
+            self.browse_play.reset_scroll |= !only_members_changed && !only_library_changed;
             if self
                 .browse_play
                 .key
@@ -956,13 +1142,24 @@ impl App {
                     &self.filter,
                     self.collections.sort,
                 ));
+                self.browse_play_check_place();
                 // Classic shares the filter and reads the worker's list.
                 if !only_members_changed && self.library.games.len() > IMMEDIATE_FILTER_LIMIT {
                     self.change_filter();
                 }
             } else if self.library.games.len() <= IMMEDIATE_FILTER_LIMIT {
                 self.browse_play.indices = Arc::new(self.library.filter(&self.filter));
+                self.browse_play_check_place();
+            } else if only_library_changed
+                && self.browse_play.keep_list_until_answer
+                && (self.browse_play.indices.iter()).all(|&i| i < self.library.games.len())
+            {
+                // Same games in the same order: the list shown stays valid
+                // until the worker's answer replaces it.
+                self.browse_play.applied_generation = None;
+                self.change_filter();
             } else {
+                self.browse_play.keep_list_until_answer = false;
                 self.browse_play.indices = Arc::default();
                 self.browse_play.applied_generation = None;
                 self.change_filter();
@@ -976,6 +1173,8 @@ impl App {
         {
             self.browse_play.indices = Arc::new(self.indices.clone());
             self.browse_play.applied_generation = Some(self.filter_generation);
+            self.browse_play.keep_list_until_answer = false;
+            self.browse_play_check_place();
         }
         let base = self.browse_play.indices.clone();
         let filter = self.filter.readiness;
@@ -998,6 +1197,42 @@ impl App {
         ));
         self.browse_play.readiness_view = Some((token, version, filter, view.clone()));
         view
+    }
+
+    /// Before a reload nobody asked for: which games the shelf shows now.
+    /// The catalogue check that a remembered Play waited for will not come:
+    /// nothing starts, and the card says why.
+    pub(super) fn browse_play_drop_remembered_play(&mut self) {
+        if let Some(held) = self.browse_play.play_after_checks.take() {
+            self.browse_play.play_checked_note = Some((held.game, PLAY_NOT_CHECKED));
+        }
+    }
+
+    pub(super) fn browse_play_remember_place(&mut self) {
+        let shown = &self.browse_play.indices;
+        let games = &self.library.games;
+        self.browse_play.place = (!shown.is_empty()).then(|| {
+            shown
+                .iter()
+                .filter_map(|i| games.get(*i).map(|game| game.archive.id))
+                .collect()
+        });
+    }
+
+    /// The new list after such a reload: a different list starts at the top.
+    fn browse_play_check_place(&mut self) {
+        let Some(before) = self.browse_play.place.take() else {
+            return;
+        };
+        let games = &self.library.games;
+        let same = before.len() == self.browse_play.indices.len()
+            && self
+                .browse_play
+                .indices
+                .iter()
+                .zip(&before)
+                .all(|(i, id)| games.get(*i).is_some_and(|game| game.archive.id == *id));
+        self.browse_play.reset_scroll |= !same;
     }
 
     pub(super) fn browse_play_reset_scroll(&mut self) {
@@ -1045,7 +1280,7 @@ impl App {
         game: &Game,
         view: &super::launch_readiness_summary::CompactReadiness,
     ) {
-        if game.no_file_launch() {
+        if game.no_file_launch() || game.checks_pending {
             return;
         }
         self.sync_readiness_freshness();
@@ -1639,6 +1874,7 @@ impl App {
         if self.collections.scoped().is_none()
             && library.games.len() > IMMEDIATE_FILTER_LIMIT
             && (self.filter_dirty.is_some() || self.filter_inflight)
+            && !self.browse_play.keep_list_until_answer
         {
             ui.spinner();
             ui.label("Updating results…");
@@ -2414,66 +2650,7 @@ impl App {
                                     }
                                 });
                             }
-                            let style_target =
-                                (super::picture_style::applies_to_platform(&game.platform)
-                                    || super::picture_style::is_retroarch_style_system(
-                                        &game.platform,
-                                    )
-                                    || super::picture_style::is_mame_style_platform(
-                                        &game.platform,
-                                    ))
-                                .then(|| {
-                                    self.native_workflows.as_ref().and_then(|w| {
-                                        w.display_target(id, &game.archive.absolute_path)
-                                    })
-                                });
-                            if let Some(target) = style_target.filter(|target| {
-                                super::picture_style::offered_for(&game.platform, target.as_ref())
-                            }) {
-                                ui.add_space(theme::SPACE_SM);
-                                egui::CollapsingHeader::new("Picture style")
-                                    .id_salt(("v2_picture_style", id))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        super::picture_style::show(
-                                            ui,
-                                            &mut self.picture_style,
-                                            id,
-                                            target.as_ref(),
-                                        )
-                                    });
-                            }
-                            if super::enhancements_panel::applies_to_platform(&game.platform) {
-                                super::enhancements_panel::show(
-                                    ui,
-                                    &mut self.enhancements,
-                                    id,
-                                    &game.archive.absolute_path,
-                                    &game.title,
-                                );
-                            }
-                            if super::controller_panel::applies_to_platform(&game.platform) {
-                                super::controller_panel::show(
-                                    ui,
-                                    &mut self.pcsx2_controller,
-                                    id,
-                                );
-                            }
-                            if super::ps2_style::applies_to_platform(&game.platform) {
-                                ui.add_space(theme::SPACE_SM);
-                                egui::CollapsingHeader::new("Picture, performance and audio")
-                                    .id_salt(("v2_ps2_style", id))
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        super::ps2_style::show(
-                                            ui,
-                                            &mut self.ps2_style,
-                                            id,
-                                            &game.archive.absolute_path,
-                                            &game.title,
-                                        )
-                                    });
-                            }
+                            self.game_setting_sections(ui, game);
                             ui.add_space(theme::SPACE_SM);
                             ui.collapsing("Advanced details", |ui| {
                                 self.artwork_provider_details(ui, id);
@@ -2481,6 +2658,164 @@ impl App {
                         });
                 });
             });
+    }
+
+    /// The per-game setting sections that used to live only in the selected-game
+    /// panel: Picture style, the enhancements, the controller page and the
+    /// PS2 picture/performance/audio page. One place draws them, for the
+    /// Library's side panel and for Game details, so both show the same state.
+    pub(super) fn game_setting_sections(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let id = game.archive.id;
+        let style_target = (super::picture_style::applies_to_platform(&game.platform)
+            || super::picture_style::is_retroarch_style_system(&game.platform)
+            || super::picture_style::is_mame_style_platform(&game.platform))
+        .then(|| {
+            self.native_workflows
+                .as_ref()
+                .and_then(|w| w.display_target(id, &game.archive.absolute_path))
+        });
+        if let Some(target) = style_target
+            .filter(|target| super::picture_style::offered_for(&game.platform, target.as_ref()))
+        {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture style")
+                .id_salt(("v2_picture_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::picture_style::show(ui, &mut self.picture_style, id, target.as_ref())
+                });
+        }
+        if super::enhancements_panel::applies_to_platform(&game.platform) {
+            super::enhancements_panel::show(
+                ui,
+                &mut self.enhancements,
+                id,
+                &game.archive.absolute_path,
+                &game.title,
+            );
+        }
+        if let Some(target) = super::controller_panel::target_for_platform(&game.platform) {
+            let source = self
+                .native_workflows
+                .as_ref()
+                .map_or(super::native_workflows::PlaySource::Waiting, |workflows| {
+                    workflows.play_source(id, &game.archive.absolute_path)
+                });
+            match super::controller_panel::gate(target, &source) {
+                super::controller_panel::Gate::Show => {
+                    super::controller_panel::show(ui, &mut self.pcsx2_controller, id, target);
+                }
+                super::controller_panel::Gate::Say(line) => {
+                    ui.add_space(theme::SPACE_SM);
+                    ui.add(egui::Label::new(egui::RichText::new(&line).weak()).wrap());
+                    super::controller_panel::show_unavailable(
+                        ui,
+                        &mut self.pcsx2_controller,
+                        id,
+                        target,
+                        &line,
+                    );
+                }
+            }
+        }
+        if super::ps2_style::applies_to_platform(&game.platform) {
+            ui.add_space(theme::SPACE_SM);
+            egui::CollapsingHeader::new("Picture, performance and audio")
+                .id_salt(("v2_ps2_style", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    super::ps2_style::show(
+                        ui,
+                        &mut self.ps2_style,
+                        id,
+                        &game.archive.absolute_path,
+                        &game.title,
+                    )
+                });
+        }
+    }
+
+    /// The one answer for a game whose catalogue results are still being
+    /// read, wherever its Play is shown (Library card, Game details): Play
+    /// can be pressed now and is remembered; the usual rules decide once the
+    /// results are in. No readiness check starts without them.
+    pub(super) fn pending_play(this: &mut Self, ui: &mut egui::Ui, id: i64, width: f32) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        // Another game selected meanwhile drops its press; this one notes
+        // that its card is still in front.
+        remembered_play_step(
+            &mut this.browse_play.play_after_checks,
+            id,
+            false,
+            false,
+            std::time::Instant::now(),
+            pass,
+            card_in_front(ui),
+        );
+        if this.browse_play.play_after_checks.is_some() {
+            ui.horizontal(|ui| {
+                super::busy_symbol::show(ui);
+                ui.label(RichText::new(PLAY_AFTER_CHECKS).strong());
+            });
+            if ui
+                .add_sized([width, 34.0], egui::Button::new("Cancel"))
+                .clicked()
+            {
+                this.browse_play.play_after_checks = None;
+            }
+            return;
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Play").strong()).min_size(egui::vec2(width, 40.0)),
+            )
+            .clicked()
+        {
+            remember_play(
+                &mut this.browse_play.play_after_checks,
+                id,
+                std::time::Instant::now(),
+                pass,
+            );
+        }
+        pending_line(ui, PLAY_WAITS_FOR_CATALOGUE);
+    }
+
+    /// After the catalogue results: a Play remembered on this game starts
+    /// here, by the usual rules, or asks (see [`remembered_play_step`]).
+    /// The route to go to, if it starts.
+    pub(super) fn remembered_play_now(
+        this: &mut Self,
+        ui: &mut egui::Ui,
+        id: i64,
+        view: &super::launch_readiness_summary::CompactReadiness,
+    ) -> Option<Route> {
+        let step = remembered_play_step(
+            &mut this.browse_play.play_after_checks,
+            id,
+            !view.pending && !view.spinner,
+            view.play_enabled,
+            std::time::Instant::now(),
+            ui.ctx().cumulative_pass_nr(),
+            card_in_front(ui),
+        );
+        if step == RememberedStep::Ask {
+            this.browse_play.play_checked_note = Some((id, PLAY_AFTER_LONG_CHECK));
+        } else if (this.browse_play.play_checked_note).is_some_and(|(game, _)| game != id) {
+            this.browse_play.play_checked_note = None;
+        }
+        if let Some((_, note)) = this.browse_play.play_checked_note {
+            ui.label(RichText::new(note).strong());
+        }
+        (step == RememberedStep::Start)
+            .then(|| {
+                this.native_workflows.as_mut()?.readiness_action_route(
+                    ui.ctx(),
+                    super::launch_readiness_summary::ReadinessAction::Play,
+                    id,
+                )
+            })
+            .flatten()
     }
 
     /// The game's real launch readiness with its one primary button (Play
@@ -2496,6 +2831,8 @@ impl App {
     ) {
         use super::launch_readiness_summary::{self as readiness, CompactChoice};
         let id = game.archive.id;
+        // A remembered Play that may start now (see `play_after_checks`).
+        let mut start_remembered = None;
         let details = if game.is_preservation_only() {
             ui.add(
                 egui::Label::new(
@@ -2552,9 +2889,14 @@ impl App {
                         .on_hover_text(super::tool_pages::rpcs3_installed::RPCS3_MISSING_GUIDANCE)
                         .clicked()
                 {
+                    super::setup_target::request(ui.ctx(), "RPCS3");
                     this.go(Route::Section(Section::Emulators));
                 }
             }
+            ui.add_sized([width, 34.0], egui::Button::new("Game details"))
+                .clicked()
+        } else if game.checks_pending {
+            Self::pending_play(this, ui, id, width);
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else {
@@ -2592,6 +2934,32 @@ impl App {
                 let result = CheckedReadiness::from_compact(&view);
                 this.browse_play.readiness.record(game, result);
             }
+            // A Play remembered while the catalogue match was checked: once
+            // the answer is final, today's rules decide; after a long wait the
+            // person is asked instead.
+            let step = remembered_play_step(
+                &mut this.browse_play.play_after_checks,
+                id,
+                !view.pending && !view.spinner,
+                view.play_enabled,
+                std::time::Instant::now(),
+                ui.ctx().cumulative_pass_nr(),
+                card_in_front(ui),
+            );
+            if step == RememberedStep::Ask {
+                this.browse_play.play_checked_note = Some((id, PLAY_AFTER_LONG_CHECK));
+            } else if (this.browse_play.play_checked_note).is_some_and(|(game, _)| game != id) {
+                this.browse_play.play_checked_note = None;
+            }
+            if let Some((_, note)) = this.browse_play.play_checked_note {
+                ui.label(RichText::new(note).strong());
+            }
+            if step == RememberedStep::Start
+                && let Some(route) =
+                    workflows.readiness_action_route(ui.ctx(), readiness::ReadinessAction::Play, id)
+            {
+                start_remembered = Some(route);
+            }
             let rows = if tight { 2 } else { 3 };
             if let Some(note) = workflows.copies_changed_note(id) {
                 ui.colored_label(crate::ui::theme::warning(ui), note);
@@ -2599,6 +2967,9 @@ impl App {
             match readiness::show_compact(ui, &view, width, rows, Some("Game details")) {
                 Some(CompactChoice::Trailing) => true,
                 Some(CompactChoice::Action(action)) => {
+                    if action == readiness::ReadinessAction::Play {
+                        this.browse_play.play_checked_note = None;
+                    }
                     if let Some(route) = workflows.readiness_action_route(ui.ctx(), action, id) {
                         this.go(route);
                     }
@@ -2614,6 +2985,8 @@ impl App {
         };
         if details {
             this.go(Route::Game(id));
+        } else if let Some(route) = start_remembered {
+            this.go(route);
         }
         this.surprise_retry_offer(ui, game);
         if !game.no_file_launch() && !library_compact(ui.ctx()) && theme::blue_profile(ui) {

@@ -777,6 +777,7 @@ fn with_saved_record(
             archive_id: id,
             values,
             receipt: archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "ss-7".into(),
                 retrieved_at_unix_seconds: 1,
@@ -916,7 +917,7 @@ fn arcade_game_details_explain_missing_machine_and_controller_evidence_at_compac
 
 // ---- Batch 5: Setup & Doctor ----
 
-fn snapshot_with_sources() -> crate::gui_v2::environment::EnvironmentSnapshot {
+pub(super) fn snapshot_with_sources() -> crate::gui_v2::environment::EnvironmentSnapshot {
     crate::gui_v2::environment::EnvironmentSnapshot {
         config_present: true,
         database_present: true,
@@ -1065,7 +1066,7 @@ fn saves_opens_native_save_vault_without_starting_a_restore() {
     app.saves_states.inventory = Some(saves_inventory(Vec::new()));
     app.router.current = Route::Section(Section::Saves);
     let strings = shown(&context, &mut app, DESKTOP);
-    assert!(has(&strings, "Open PS2 Save Vault"));
+    assert!(has(&strings, "PS2 Save Vault"));
     assert!(
         strings
             .iter()
@@ -1075,12 +1076,7 @@ fn saves_opens_native_save_vault_without_starting_a_restore() {
     assert!(app.native_workflows.is_none());
     assert!(!has(&strings, "Replace existing save"));
 
-    let strings = text(&click_label(
-        &context,
-        &mut app,
-        DESKTOP,
-        "Open PS2 Save Vault",
-    ));
+    let strings = text(&click_label(&context, &mut app, DESKTOP, "PS2 Save Vault"));
     assert!(app.saves_states.vault_open);
     assert_eq!(app.router.current, Route::Section(Section::Saves));
     assert!(has(&strings, "Check PCSX2 Cards"));

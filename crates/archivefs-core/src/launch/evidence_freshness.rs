@@ -19,10 +19,12 @@ use super::planning::CanonicalIdentityStatus;
 use crate::ArchiveHealth;
 use crate::game_identity::GameIdentityReport;
 
-/// What a person is told. Never describes the file as damaged.
+/// What a person is told. The scan alone never proves the file is damaged, so
+/// that is only offered as the likely reason when a rescan does not help.
 pub const INSPECTION_INCOMPLETE_REASON: &str = "The last scan could not finish reading this \
-game's file, so what EmuWiz saved about it may be out of date. Rescan its source to try again; \
-nothing about the game or its file was changed.";
+game's file, so what EmuWiz saved about it may be out of date. Rescan its source to try again. \
+If this comes back, the file may be damaged or incomplete: replace it with a complete copy. \
+Nothing about the game or its file was changed.";
 
 /// Prefix of the content-reference provenance for an incomplete inspection,
 /// which the shared content blocker repeats instead of its generic wording.
@@ -108,6 +110,7 @@ mod tests {
     #[test]
     fn the_reason_blames_the_scan_not_the_file() {
         assert!(INSPECTION_INCOMPLETE_REASON.contains("Rescan"));
+        assert!(INSPECTION_INCOMPLETE_REASON.contains("If this comes back"));
         assert!(
             !INSPECTION_INCOMPLETE_REASON
                 .to_lowercase()

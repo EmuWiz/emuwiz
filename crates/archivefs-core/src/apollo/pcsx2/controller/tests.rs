@@ -707,7 +707,7 @@ fn undo_after_the_player_logged_out_keeps_their_logout_and_takes_back_the_button
 fn a_damaged_journal_leaves_no_backup_behind() {
     let original = keyboard_pad().replace("Cross = Keyboard/K\n", "");
     let f = fx(&original);
-    fs::write(journal_path(&f.stores), "not json").unwrap();
+    fs::write(journal_path(&PCSX2, &f.stores), "not json").unwrap();
     let changes = plan(&original, 0, Mode::FillMissing).unwrap();
     assert!(apply(&f.stores, &f.ini, &changes, CLOSED).is_err());
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
@@ -753,7 +753,7 @@ fn the_journal_never_holds_the_settings_file_and_backups_are_private() {
     let f = fx(&original);
     let changes = plan(&original, 0, Mode::FillMissing).unwrap();
     apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
-    let journal = fs::read_to_string(journal_path(&f.stores)).unwrap();
+    let journal = fs::read_to_string(journal_path(&PCSX2, &f.stores)).unwrap();
     assert!(!journal.contains("not-a-real-value-for-this-test"));
     assert!(!journal.contains("[Achievements]"));
     use std::os::unix::fs::PermissionsExt;
@@ -904,8 +904,8 @@ fn a_failed_write_with_a_full_journal_keeps_the_oldest_record_and_its_backup() {
     apply(&stores, &ini, &first, CLOSED).unwrap();
     // Fill the journal to its limit with records of the same file; the first
     // one keeps the real backup.
-    let jpath = journal_path(&stores);
-    let mut journal = load_journal(&jpath).unwrap();
+    let jpath = journal_path(&PCSX2, &stores);
+    let mut journal = load_journal(&PCSX2, &jpath).unwrap();
     let oldest = journal.entries[0].clone();
     let oldest_backup = oldest.backup.clone();
     journal.entries = vec![oldest; MAX_JOURNAL_ENTRIES];
@@ -923,9 +923,197 @@ fn a_failed_write_with_a_full_journal_keeps_the_oldest_record_and_its_backup() {
     let result = apply(&stores, &ini, &more, CLOSED);
     fs::set_permissions(&ini_dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.is_err());
-    let after = load_journal(&jpath).unwrap();
+    let after = load_journal(&PCSX2, &jpath).unwrap();
     assert_eq!(after.entries.len(), MAX_JOURNAL_ENTRIES);
     assert_eq!(after.entries[0].backup, oldest_backup);
     assert!(oldest_backup.exists(), "the oldest backup must still exist");
     assert_eq!(fs::read_to_string(&ini).unwrap(), now);
+}
+
+/// A pad with a controller binding on every button is "set up" even when the
+/// keyboard lines are still there, and says the keyboard is kept; a button
+/// with no controller binding is not.
+#[test]
+fn a_controller_on_every_button_is_set_up_even_with_keyboard_lines_kept() {
+    let text = no_pad();
+    let f = fx(&text);
+    let filled = plan(&text, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &filled, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    let s = analyze(Some(&after)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(!s.keyboard_kept);
+    // A keyboard line beside the controller one changes the note, not the verdict.
+    let with_keyboard = after.replacen("[Pad1]\n", "[Pad1]\nCross = Keyboard/X\n", 1);
+    let s = analyze(Some(&with_keyboard)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(s.keyboard_kept);
+    // One button with only a keyboard line is not set up.
+    let one_missing: String = after
+        .lines()
+        .map(|l| {
+            if l.starts_with("Triangle = ") {
+                "Triangle = Keyboard/S".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let s = analyze(Some(&one_missing)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Partial);
+}
+
+/// The default way: the controller is added BESIDE each keyboard button, the
+/// keyboard stays, the pad becomes "Controller", and Undo is byte-exact.
+#[test]
+fn beside_keyboard_adds_the_controller_next_to_the_keyboard_and_undo_is_exact() {
+    let original = keyboard_pad();
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::BesideKeyboard).unwrap();
+    assert!(!changes.is_empty());
+    assert!(changes.iter().any(|c| c.kind == ChangeKind::AddLine));
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert!(after.contains("Cross = Keyboard/K"));
+    assert!(after.contains("Cross = SDL-0/FaceSouth"));
+    let s = analyze(Some(&after)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(s.keyboard_kept);
+    // Nothing more to offer afterwards.
+    assert!(plan(&after, 0, Mode::BesideKeyboard).unwrap().is_empty());
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(u.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+fn apply_beside(text: &str) -> (Fx, String) {
+    let f = fx(text);
+    let changes = plan(text, 0, Mode::BesideKeyboard).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    (f, after)
+}
+
+/// R1: a button the player changed after Preview is refused, and an
+/// identical line is never added twice.
+#[test]
+fn a_button_changed_after_preview_is_refused_and_no_line_is_added_twice() {
+    let original = keyboard_pad();
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::BesideKeyboard).unwrap();
+    // The player re-binds Cross in the emulator after Preview.
+    let edited = original.replace("Cross = Keyboard/K\n", "Cross = Keyboard/Q\n");
+    fs::write(&f.ini, &edited).unwrap();
+    let err = apply(&f.stores, &f.ini, &changes, CLOSED).unwrap_err();
+    assert!(err.contains("changed since the preview"), "{err}");
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), edited);
+    // A second Apply on the applied file adds nothing.
+    let (_f2, after) = apply_beside(&original);
+    assert_eq!(after.matches("Cross = SDL-0/FaceSouth").count(), 1);
+    assert!(plan(&after, 0, Mode::BesideKeyboard).unwrap().is_empty());
+}
+
+/// R2: an empty `Cross =` line is set, not given a second line.
+#[test]
+fn an_empty_button_line_is_set_not_added() {
+    let text = keyboard_pad().replace("Cross = Keyboard/K\n", "Cross =\n");
+    let changes = plan(&text, 0, Mode::BesideKeyboard).unwrap();
+    let c = changes.iter().find(|c| c.key == "Cross").unwrap();
+    assert_eq!(c.kind, ChangeKind::Set);
+}
+
+/// R3: after Apply created a key and the player added a line beside ours,
+/// Undo takes back only our line.
+#[test]
+fn undo_takes_back_only_our_line_when_the_player_added_one_beside_it() {
+    let text = no_pad();
+    let f = fx(&text);
+    let filled = plan(&text, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &filled, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    let with_player = after.replacen(
+        "Cross = SDL-0/FaceSouth\n",
+        "Cross = SDL-0/FaceSouth\nCross = Keyboard/Z\n",
+        1,
+    );
+    assert_ne!(with_player, after);
+    fs::write(&f.ini, &with_player).unwrap();
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(!u.restored_exactly);
+    let now = fs::read_to_string(&f.ini).unwrap();
+    assert!(now.contains("Cross = Keyboard/Z"));
+    assert!(!now.contains("Cross = SDL-0/FaceSouth"));
+}
+
+/// R4: "Remove my keyboard buttons" works for a button with two lines: the
+/// keyboard lines go, the controller line stays, Undo brings them back.
+#[test]
+fn remove_keyboard_works_on_buttons_with_several_lines_and_undo_restores_them() {
+    let original = keyboard_pad();
+    let (f, beside) = apply_beside(&original);
+    let doubled = beside.replacen(
+        "Cross = Keyboard/K\n",
+        "Cross = Keyboard/K\nCross = Keyboard/Z\n",
+        1,
+    );
+    fs::write(&f.ini, &doubled).unwrap();
+    let changes = plan(&doubled, 0, Mode::ReplaceKeyboard).unwrap();
+    assert!(
+        changes
+            .iter()
+            .filter(|c| c.key == "Cross")
+            .all(|c| c.kind == ChangeKind::RemoveLine)
+    );
+    assert_eq!(changes.iter().filter(|c| c.key == "Cross").count(), 2);
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert!(!after.contains("Keyboard/K"));
+    assert!(!after.contains("Keyboard/Z"));
+    assert!(after.contains("Cross = SDL-0/FaceSouth"));
+    let s = analyze(Some(&after)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(!s.keyboard_kept);
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(u.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), doubled);
+}
+
+/// F3: a header or key written differently is refused, never doubled.
+#[test]
+fn odd_headers_and_key_cases_are_refused_instead_of_adding_a_second_section() {
+    for odd in [
+        keyboard_pad().replace("[Pad1]", "[pad1]"),
+        keyboard_pad().replace("[Pad1]", "[Pad1] ; mine"),
+        keyboard_pad().replace("Cross = Keyboard/K", "cross = Keyboard/K"),
+    ] {
+        assert!(plan(&odd, 0, Mode::BesideKeyboard).is_err(), "{odd}");
+    }
+}
+
+/// F4: another pad type with leftover bindings is never "Ready".
+#[test]
+fn another_pad_type_is_never_ready() {
+    let (_f, after) = apply_beside(&keyboard_pad());
+    let gun = after.replace("Type = DualShock2", "Type = GunCon2");
+    let s = analyze(Some(&gun)).unwrap();
+    assert_ne!(s.verdict, PadVerdict::Controller);
+    assert!(s.other_pad_type);
+}
+
+/// M1: if the controller line is removed in the emulator after Preview, the
+/// removal of the keyboard line is refused (the button would end up empty).
+#[test]
+fn removing_the_keyboard_line_is_refused_when_the_controller_line_went_after_preview() {
+    let original = keyboard_pad();
+    let (f, beside) = apply_beside(&original);
+    let changes = plan(&beside, 0, Mode::ReplaceKeyboard).unwrap();
+    assert!(changes.iter().any(|c| c.kind == ChangeKind::RemoveLine));
+    // After Preview the player deletes the controller line of Cross.
+    let edited = beside.replace("Cross = SDL-0/FaceSouth\n", "");
+    assert_ne!(edited, beside);
+    fs::write(&f.ini, &edited).unwrap();
+    let err = apply(&f.stores, &f.ini, &changes, CLOSED).unwrap_err();
+    assert!(err.contains("changed since the preview"), "{err}");
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), edited);
 }

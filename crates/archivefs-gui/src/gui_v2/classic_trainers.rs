@@ -243,8 +243,8 @@ fn render_option(ui: &mut egui::Ui, option: &ClassicTrainerOption) {
             (false, _) => emulator
                 .blocker
                 .as_ref()
-                .map_or("preview only".to_string(), |b| {
-                    format!("preview only ({b:?})")
+                .map_or("preview only".to_string(), |_| {
+                    "preview only: EmuWiz can't apply this yet".to_string()
                 }),
         };
         line(

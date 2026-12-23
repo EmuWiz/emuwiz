@@ -22,6 +22,68 @@ use eframe::egui;
 use crate::screenscraper_page::ScreenScraperPageState;
 use crate::ui::components as widgets;
 
+/// What a lookup needs to know about one game: where it is, its name, and the
+/// values it already has. Built from a live record, or from the library row
+/// when the window holds no live records (the Blue window never loads them).
+/// Nothing here is sent as it is: the request still carries only the title,
+/// region and file name.
+#[derive(Debug, Clone)]
+pub(crate) struct EnrichmentSubject {
+    pub(crate) path: PathBuf,
+    pub(crate) display_name: String,
+    pub(crate) metadata: ArchiveMetadata,
+}
+
+impl EnrichmentSubject {
+    pub(crate) fn from_record(record: &ArchiveRecord) -> Self {
+        Self {
+            path: record.mount_plan.archive.path.clone(),
+            display_name: record.identity.display_name.clone(),
+            metadata: record.metadata.clone(),
+        }
+    }
+
+    /// From a library row: its path and the name it shows. What the game
+    /// already has is only what the person accepted earlier (nothing else is
+    /// stored per game), so a provider value never silently replaces it.
+    pub(crate) fn from_library_row(
+        path: PathBuf,
+        title: &str,
+        existing: Option<
+            &archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment,
+        >,
+    ) -> Self {
+        // Only what was stored as accepted counts as "existing": the title a
+        // row shows may be a guess from the file name, and the receipt's
+        // "before" (what Undo restores) must never record a guess as stored.
+        // The name is still what the search uses (`lookup_for`).
+        let mut metadata = ArchiveMetadata::empty();
+        if let Some(existing) = existing {
+            let values = &existing.values;
+            metadata.synopsis = values.synopsis.clone();
+            metadata.developer = values.developer.clone();
+            metadata.publisher = values.publisher.clone();
+            metadata.genre = values.genre.clone();
+            metadata.players = values.players.clone();
+            metadata.region = values.region.clone();
+            metadata.languages = values.languages.clone();
+            metadata.release_year = values.release_year;
+            metadata.title = values.title.clone();
+        }
+        Self {
+            path,
+            display_name: title.to_owned(),
+            metadata,
+        }
+    }
+}
+
+/// A look that finds nothing ends here, with a way on.
+const NOTHING_FOUND: &str = "ScreenScraper found nothing for this game. The library is unchanged. Check the game's name in Details, or try again later.";
+
+// One short-lived UI message: boxing the receipt would only add `Box::new`
+// at each end of a value that is built and consumed in the same frame.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum ScreenScraperEnrichmentAction {
     Apply {
@@ -29,6 +91,26 @@ pub(crate) enum ScreenScraperEnrichmentAction {
         values: AcceptedScreenScraperMetadata,
         receipt: ScreenScraperEnrichmentReceipt,
     },
+    /// Put back what the last Apply for this game replaced.
+    /// Put back the change `receipt` (the one on screen) made.
+    Undo {
+        archive_id: i64,
+        receipt: ScreenScraperEnrichmentReceipt,
+    },
+    /// Put back the change each game's batch Apply made: every entry carries
+    /// the receipt that Apply returned, so a newer change is never taken back.
+    UndoBatch {
+        applied: Vec<(i64, ScreenScraperEnrichmentReceipt)>,
+    },
+}
+
+/// The game and its earlier accepted metadata as they were when the look-up
+/// started: the write is refused if either is no longer what the person saw.
+#[derive(Debug, Clone)]
+pub(crate) struct LookedUp {
+    pub(crate) archive: archivefs_core::PersistedArchive,
+    pub(crate) prior:
+        Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
 }
 
 #[derive(Debug)]
@@ -54,6 +136,7 @@ enum WorkflowView {
 pub(crate) struct ScreenScraperEnrichmentState {
     view: WorkflowView,
     reply: Option<Receiver<Result<LookupOutcome, ScreenScraperError>>>,
+    pub(crate) looked_up: Option<LookedUp>,
     pub(crate) batch: crate::screenscraper_batch_enrichment_page::ScreenScraperBatchState,
 }
 
@@ -62,6 +145,7 @@ impl Default for ScreenScraperEnrichmentState {
         Self {
             view: WorkflowView::Idle,
             reply: None,
+            looked_up: None,
             batch: Default::default(),
         }
     }
@@ -76,8 +160,42 @@ impl ScreenScraperEnrichmentState {
         self.view = WorkflowView::Applied;
     }
 
-    pub(crate) fn mark_applied_for(&mut self, archive_id: i64) {
-        if !self.batch.mark_applied(archive_id) {
+    /// A refused or failed write is told on the page itself, beside the button.
+    pub(crate) fn mark_failed_for(&mut self, message: String) {
+        self.view = WorkflowView::Error(message);
+    }
+
+    /// Back to the start after an Undo.
+    pub(crate) fn mark_undone(&mut self) {
+        self.view = WorkflowView::Idle;
+    }
+
+    fn start(
+        &mut self,
+        archive: Option<&archivefs_core::PersistedArchive>,
+        record: &EnrichmentSubject,
+        settings: &ScreenScraperPageState,
+        existing: Option<
+            &archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment,
+        >,
+    ) {
+        self.looked_up = archive.map(|archive| LookedUp {
+            archive: archive.clone(),
+            prior: existing.cloned(),
+        });
+        self.begin_search(
+            record,
+            settings.credentials(),
+            existing.map(|item| item.receipt.provider_record_id.as_str()),
+        );
+    }
+
+    pub(crate) fn mark_applied_for(
+        &mut self,
+        archive_id: i64,
+        stored: ScreenScraperEnrichmentReceipt,
+    ) {
+        if !self.batch.mark_applied(archive_id, stored) {
             self.mark_applied();
         }
     }
@@ -93,7 +211,7 @@ impl ScreenScraperEnrichmentState {
                     _ => return,
                 };
                 self.view = if candidates.is_empty() {
-                    WorkflowView::Error("ScreenScraper returned no metadata candidates.".into())
+                    WorkflowView::Error(NOTHING_FOUND.into())
                 } else {
                     WorkflowView::Candidates {
                         path,
@@ -103,9 +221,7 @@ impl ScreenScraperEnrichmentState {
                 };
             }
             Ok(Ok(LookupOutcome::NoResult { .. })) => {
-                self.view = WorkflowView::Error(
-                    "ScreenScraper found no metadata candidates. The library is unchanged.".into(),
-                );
+                self.view = WorkflowView::Error(NOTHING_FOUND.into());
             }
             Ok(Err(error)) => self.view = WorkflowView::Error(public_error(&error)),
             Err(TryRecvError::Empty) => self.reply = Some(reply),
@@ -117,7 +233,7 @@ impl ScreenScraperEnrichmentState {
 
     fn begin_search(
         &mut self,
-        record: &ArchiveRecord,
+        record: &EnrichmentSubject,
         credentials: Option<ScreenScraperCredentials>,
         provider_record_id: Option<&str>,
     ) {
@@ -128,7 +244,7 @@ impl ScreenScraperEnrichmentState {
             );
             return;
         };
-        let path = record.mount_plan.archive.path.clone();
+        let path = record.path.clone();
         // Nothing about a linked game outside the game folders is sent
         // unless its link is authorised for online lookups. Answered off
         // this thread (asked ahead when the page is shown).
@@ -136,16 +252,7 @@ impl ScreenScraperEnrichmentState {
             self.view = WorkflowView::Error(reason);
             return;
         }
-        let title = record
-            .metadata
-            .title
-            .clone()
-            .or_else(|| Some(record.identity.display_name.clone()));
-        let region = record.metadata.region.clone();
-        let rom_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned);
+        let lookup = lookup_for(record);
         let (sender, receiver) = mpsc::channel();
         self.view = WorkflowView::Searching { path };
         self.reply = Some(receiver);
@@ -163,17 +270,28 @@ impl ScreenScraperEnrichmentState {
                 Some(credentials),
                 UreqTransport::default(),
             );
-            let result = client.lookup(
-                lookup_kind,
-                &ScreenScraperLookup {
-                    title,
-                    region,
-                    rom_name,
-                    ..ScreenScraperLookup::default()
-                },
-            );
+            let result = client.lookup(lookup_kind, &lookup);
             let _ = sender.send(result);
         });
+    }
+}
+
+/// What leaves the computer: the title, the region and the file's own name.
+/// Never the folder it is in, never a path.
+pub(crate) fn lookup_for(subject: &EnrichmentSubject) -> ScreenScraperLookup {
+    ScreenScraperLookup {
+        title: subject
+            .metadata
+            .title
+            .clone()
+            .or_else(|| Some(subject.display_name.clone())),
+        region: subject.metadata.region.clone(),
+        rom_name: subject
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned),
+        ..ScreenScraperLookup::default()
     }
 }
 
@@ -181,13 +299,14 @@ pub(crate) fn show(
     ui: &mut egui::Ui,
     state: &mut ScreenScraperEnrichmentState,
     settings: &ScreenScraperPageState,
-    record: &ArchiveRecord,
+    record: &EnrichmentSubject,
     archive_id: i64,
+    archive: Option<&archivefs_core::PersistedArchive>,
     existing: Option<&archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
 ) -> Option<ScreenScraperEnrichmentAction> {
     state.poll();
     // Asked ahead, off this thread, so a click finds the answer ready.
-    let _ = crate::online_permission::online_answer(&record.mount_plan.archive.path);
+    let _ = crate::online_permission::online_answer(&record.path);
     let mut action = None;
     let mut next_view = None;
     ui.add_space(6.0);
@@ -206,11 +325,7 @@ pub(crate) fn show(
             )
             .clicked()
             {
-                state.begin_search(
-                    record,
-                    settings.credentials(),
-                    existing.map(|item| item.receipt.provider_record_id.as_str()),
-                );
+                state.start(archive, record, settings, existing);
             }
         }
         WorkflowView::Applied => {
@@ -228,11 +343,7 @@ pub(crate) fn show(
             )
             .clicked()
             {
-                state.begin_search(
-                    record,
-                    settings.credentials(),
-                    existing.map(|item| item.receipt.provider_record_id.as_str()),
-                );
+                state.start(archive, record, settings, existing);
             }
         }
         WorkflowView::Error(message) => {
@@ -250,11 +361,7 @@ pub(crate) fn show(
             )
             .clicked()
             {
-                state.begin_search(
-                    record,
-                    settings.credentials(),
-                    existing.map(|item| item.receipt.provider_record_id.as_str()),
-                );
+                state.start(archive, record, settings, existing);
             }
         }
         WorkflowView::Searching { .. } => {
@@ -326,21 +433,34 @@ pub(crate) fn show(
             ui.horizontal(|ui| {
                 if ui.button("Back to candidates").clicked() {
                     // Preserve a reviewable state without silently applying.
-                    next_view = Some(WorkflowView::Candidates { path: path.clone(), candidates: vec![candidate.as_ref().clone()], quota: None });
+                    next_view = Some(WorkflowView::Candidates {
+                        path: path.clone(),
+                        candidates: vec![candidate.as_ref().clone()],
+                        quota: None,
+                    });
                 }
-                if widgets::action_button(ui, "Apply selected fields", widgets::ActionStyle::Primary, true).clicked() {
-                    let values = selected_values(candidate, choices);
-                    let receipt = ScreenScraperEnrichmentReceipt {
-                        provider: "ScreenScraper".into(),
-                        provider_record_id: candidate.provider_game_id.clone(),
-                        retrieved_at_unix_seconds: candidate.title.as_ref().map(|field| field.provenance.retrieved_at_unix_seconds).unwrap_or(0),
-                        match_basis: candidate.title.as_ref().map(|field| field.provenance.match_basis.clone()).unwrap_or_else(|| "provider result".into()),
-                        before: archivefs_core::screenscraper_enrichment::AcceptedScreenScraperMetadata::from_existing(&record.metadata),
-                        accepted: values.clone(),
-                        media_reference_count: candidate.media_references.len(),
-                        field_sources: Default::default(),
-                    };
-                    action = Some(ScreenScraperEnrichmentAction::Apply { archive_id, values, receipt });
+                // Only ticked fields change; everything already stored stays,
+                // and with nothing ticked there is nothing to apply.
+                let prior = state
+                    .looked_up
+                    .as_ref()
+                    .map(|looked_up| looked_up.prior.as_ref())
+                    .unwrap_or(existing);
+                let proposal = build_apply(candidate, choices, prior, &record.metadata);
+                if widgets::action_button(
+                    ui,
+                    "Apply selected fields",
+                    widgets::ActionStyle::Primary,
+                    proposal.is_some(),
+                )
+                .clicked()
+                    && let Some((values, receipt)) = proposal
+                {
+                    action = Some(ScreenScraperEnrichmentAction::Apply {
+                        archive_id,
+                        values,
+                        receipt,
+                    });
                 }
             });
         }
@@ -352,7 +472,7 @@ pub(crate) fn show(
     // session identity; it also prevents a result for another selection from
     // being presented as this game.
     if let WorkflowView::Review { path, .. } | WorkflowView::Candidates { path, .. } = &state.view
-        && path != &record.mount_plan.archive.path
+        && path != &record.path
     {
         state.view = WorkflowView::Idle;
     }
@@ -361,8 +481,75 @@ pub(crate) fn show(
             "Last accepted ScreenScraper metadata: provider record {}.",
             existing.receipt.provider_record_id
         ));
+        let can_undo = existing.receipt.undo.is_some()
+            && archive_id != 0
+            && state.reply.is_none()
+            && matches!(
+                state.view,
+                WorkflowView::Idle | WorkflowView::Applied | WorkflowView::Error(_)
+            );
+        if can_undo
+            && widgets::action_button(
+                ui,
+                "Undo the last change",
+                widgets::ActionStyle::Secondary,
+                true,
+            )
+            .clicked()
+        {
+            action = Some(ScreenScraperEnrichmentAction::Undo {
+                archive_id,
+                receipt: existing.receipt.clone(),
+            });
+        }
+        if can_undo {
+            ui.weak("Undoes the last Apply only, one step.");
+        }
     }
     action
+}
+
+/// What Apply would store: the ticked provider fields merged into what is
+/// already stored (nothing already stored is dropped), with the receipt.
+/// `None` when no field is ticked.
+pub(crate) fn build_apply(
+    candidate: &ScreenScraperEnrichment,
+    choices: &[bool; 9],
+    prior: Option<&archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+    before: &ArchiveMetadata,
+) -> Option<(
+    AcceptedScreenScraperMetadata,
+    ScreenScraperEnrichmentReceipt,
+)> {
+    let accepted = selected_values(candidate, choices);
+    let provenance = EnrichmentField::ALL
+        .into_iter()
+        .find(|field| accepted.has_field(*field))
+        .and_then(|field| field_provenance(candidate, field))?;
+    let values = crate::screenscraper_batch_enrichment_page::merge_accepted(
+        prior.map(|item| &item.values),
+        &accepted,
+    );
+    let mut field_sources = archivefs_core::screenscraper_enrichment::retained_field_sources(
+        prior.map(|item| &item.values),
+        prior.map(|item| &item.receipt),
+        &accepted,
+    );
+    field_sources.extend(
+        crate::screenscraper_batch_enrichment_page::accepted_field_sources(candidate, &accepted),
+    );
+    let receipt = ScreenScraperEnrichmentReceipt {
+        undo: None,
+        provider: "ScreenScraper".into(),
+        provider_record_id: candidate.provider_game_id.clone(),
+        retrieved_at_unix_seconds: provenance.retrieved_at_unix_seconds,
+        match_basis: provenance.match_basis.clone(),
+        before: AcceptedScreenScraperMetadata::from_existing(before),
+        accepted,
+        media_reference_count: candidate.media_references.len(),
+        field_sources,
+    };
+    Some((values, receipt))
 }
 
 pub(crate) fn default_choices(
@@ -478,6 +665,86 @@ pub(crate) fn public_error(error: &ScreenScraperError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_row_stands_in_for_the_live_record() {
+        let subject = EnrichmentSubject::from_library_row(
+            PathBuf::from("/private/Alice/Games/Super Example (USA).sfc"),
+            "Super Example",
+            None,
+        );
+        assert_eq!(subject.display_name, "Super Example");
+        // The shown name is not "stored": the receipt's "before" stays empty.
+        assert_eq!(subject.metadata.title, None);
+        let before =
+            archivefs_core::screenscraper_enrichment::AcceptedScreenScraperMetadata::from_existing(
+                &subject.metadata,
+            );
+        assert_eq!(before, Default::default());
+    }
+
+    /// What was accepted before is what the game already has: a provider
+    /// value is not ticked over it, and the receipt's "before" holds it.
+    #[test]
+    fn what_was_accepted_before_is_kept_by_default() {
+        use archivefs_core::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, PersistedScreenScraperEnrichment,
+            ScreenScraperEnrichmentReceipt,
+        };
+        let values = AcceptedScreenScraperMetadata {
+            developer: Some("Earlier Dev".into()),
+            ..Default::default()
+        };
+        let existing = PersistedScreenScraperEnrichment {
+            archive_id: 3,
+            values: values.clone(),
+            receipt: ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: "1".into(),
+                retrieved_at_unix_seconds: 0,
+                match_basis: "test".into(),
+                before: Default::default(),
+                accepted: values,
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            },
+        };
+        let subject = EnrichmentSubject::from_library_row(
+            PathBuf::from("/x/Game.sfc"),
+            "Game",
+            Some(&existing),
+        );
+        assert_eq!(subject.metadata.developer.as_deref(), Some("Earlier Dev"));
+        let before = AcceptedScreenScraperMetadata::from_existing(&subject.metadata);
+        assert_eq!(before.developer.as_deref(), Some("Earlier Dev"));
+    }
+
+    /// The request carries the title, the region and the file's own name:
+    /// no path, and no folder name of the person.
+    #[test]
+    fn the_lookup_sends_no_path_and_no_folder_name() {
+        let subject = EnrichmentSubject::from_library_row(
+            PathBuf::from("/private/Alice/Games/Super Example (USA).sfc"),
+            "Super Example",
+            None,
+        );
+        let lookup = lookup_for(&subject);
+        let sent = format!("{lookup:?}");
+        assert!(
+            !sent.contains("Alice") && !sent.contains("/private"),
+            "{sent}"
+        );
+        assert_eq!(lookup.rom_name.as_deref(), Some("Super Example (USA).sfc"));
+        assert_eq!(lookup.title.as_deref(), Some("Super Example"));
+    }
+
+    /// A look that finds nothing ends in a sentence with a way on.
+    #[test]
+    fn nothing_found_says_what_to_do_next() {
+        assert!(NOTHING_FOUND.contains("try again") || NOTHING_FOUND.contains("Check"));
+        assert!(NOTHING_FOUND.contains("unchanged"));
+    }
     use archivefs_core::identity_source::screenscraper::{
         EnrichedField, IdentityContribution, MetadataProvenance,
     };
@@ -551,5 +818,69 @@ mod tests {
         let provenance = field_provenance(&candidate, EnrichmentField::Synopsis).unwrap();
         assert_eq!(provenance.retrieved_at_unix_seconds, 9);
         assert_eq!(provenance.match_basis, "search");
+    }
+
+    /// Applying a second time keeps what the first stored: only the ticked
+    /// field is added; with nothing ticked there is nothing to apply.
+    #[test]
+    fn a_second_apply_keeps_what_is_stored_and_needs_a_ticked_field() {
+        use archivefs_core::screenscraper_enrichment::{
+            PersistedScreenScraperEnrichment, ScreenScraperEnrichmentReceipt,
+        };
+        let stored = AcceptedScreenScraperMetadata {
+            developer: Some("Earlier Dev".into()),
+            genre: Some("Puzzle".into()),
+            synopsis: Some("Earlier text".into()),
+            ..Default::default()
+        };
+        let prior = PersistedScreenScraperEnrichment {
+            archive_id: 3,
+            values: stored.clone(),
+            receipt: ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: "1".into(),
+                retrieved_at_unix_seconds: 1,
+                match_basis: "old".into(),
+                before: Default::default(),
+                accepted: stored.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            },
+        };
+        let mut found = candidate();
+        found.players = Some(EnrichedField {
+            value: "2".into(),
+            provenance: MetadataProvenance {
+                provider: "ScreenScraper",
+                provider_record_id: "7".into(),
+                retrieved_at_unix_seconds: 9,
+                match_basis: "search".into(),
+            },
+        });
+        let before =
+            EnrichmentSubject::from_library_row(PathBuf::from("/x/G.sfc"), "G", Some(&prior))
+                .metadata;
+        let only_players = [false, false, false, false, false, true, false, false, false];
+        let (values, receipt) = build_apply(&found, &only_players, Some(&prior), &before).unwrap();
+        // What is stored after this Apply: the earlier three plus players.
+        assert_eq!(values.developer.as_deref(), Some("Earlier Dev"));
+        assert_eq!(values.genre.as_deref(), Some("Puzzle"));
+        assert_eq!(values.synopsis.as_deref(), Some("Earlier text"));
+        assert_eq!(values.players.as_deref(), Some("2"));
+        // The receipt names the new field's provider and keeps the old sources.
+        assert_eq!(receipt.accepted.players.as_deref(), Some("2"));
+        assert!(
+            receipt
+                .field_sources
+                .contains_key(&EnrichmentField::Developer)
+        );
+        assert!(
+            receipt
+                .field_sources
+                .contains_key(&EnrichmentField::Players)
+        );
+        // Nothing ticked: no Apply.
+        assert!(build_apply(&found, &[false; 9], Some(&prior), &before).is_none());
     }
 }

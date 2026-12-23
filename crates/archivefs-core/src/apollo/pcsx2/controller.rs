@@ -25,9 +25,43 @@ use serde::{Deserialize, Serialize};
 use super::patches::new_backup;
 use super::{IniText, Pcsx2Stores, current_text, now, read_text, write_atomic};
 
-const PAD: &str = "Pad1";
-const TYPE: &str = "Type";
-const PAD_TYPE: &str = "DualShock2";
+/// What differs between emulators that keep a pad in an INI file: the rest of
+/// this module (analysis, preview, Apply, journal, backup, Undo) is shared.
+pub struct PadSpec {
+    /// Plain-English name used in messages.
+    pub name: &'static str,
+    /// The section of pad 1.
+    pub pad: &'static str,
+    pub type_key: &'static str,
+    /// The `Type` value of the standard pad EmuWiz maps.
+    pub standard_type: &'static str,
+    /// What the emulator uses itself when the pad has no `Type` line. `None`:
+    /// no line means the pad is off (PCSX2). DuckStation uses its analog pad,
+    /// so a missing line there must not be read as "off" or turned digital.
+    pub type_when_missing: Option<&'static str>,
+    pub keys: &'static [PadKey],
+    /// A section that can hold the player's login: never copied into a backup,
+    /// put back from the live file by Undo.
+    pub private_section: &'static str,
+    /// The journal's file name, next to the emulator's other EmuWiz records.
+    pub journal_file: &'static str,
+    pub backup_prefix: &'static str,
+}
+
+/// PCSX2: pad 1 in `[Pad1]` of `PCSX2.ini`; the RetroAchievements login is in
+/// `[Achievements]`.
+pub const PCSX2: PadSpec = PadSpec {
+    name: "PCSX2",
+    pad: "Pad1",
+    type_key: "Type",
+    standard_type: "DualShock2",
+    type_when_missing: None,
+    keys: PAD_KEYS,
+    private_section: "Achievements",
+    journal_file: "pcsx2-controller-journal.json",
+    backup_prefix: "PCSX2.ini.pad",
+};
+
 const JOURNAL_VERSION: u32 = 1;
 const MAX_JOURNAL_ENTRIES: usize = 32;
 
@@ -103,15 +137,15 @@ pub fn pcsx2_run_state(program: Option<&Path>) -> RunState {
         .into()
 }
 
-fn require_closed(state: RunState) -> Result<(), String> {
+fn require_closed(spec: &PadSpec, state: RunState) -> Result<(), String> {
+    let name = spec.name;
     match state {
         RunState::Stopped => Ok(()),
-        RunState::Running => Err("PCSX2 is running. Close it and try again.".into()),
-        RunState::Unknown => Err(
-            "EmuWiz couldn't check whether PCSX2 is running, so it won't change its settings. \
-             Make sure PCSX2 is closed, then try again."
-                .into(),
-        ),
+        RunState::Running => Err(format!("{name} is running. Close it and try again.")),
+        RunState::Unknown => Err(format!(
+            "EmuWiz couldn't check whether {name} is running, so it won't change its settings. \
+             Make sure {name} is closed, then try again."
+        )),
     }
 }
 
@@ -124,7 +158,7 @@ pub enum BindingKind {
     Other,
 }
 
-fn kind_of(binding: &str) -> BindingKind {
+pub fn kind_of(binding: &str) -> BindingKind {
     // A combination (`Keyboard/Shift & SDL-0/FaceSouth`) that includes a
     // controller input is the player's own controller setup.
     let kinds: Vec<BindingKind> = binding
@@ -178,7 +212,8 @@ pub struct PadRow {
 pub enum PadVerdict {
     /// Pad 1 is off, or PCSX2 has no settings file yet.
     NotSetUp,
-    /// Every essential button is bound to a game controller.
+    /// Every essential button has a game-controller binding. Keyboard lines
+    /// may remain beside them ([`PadStatus::keyboard_kept`]).
     Controller,
     /// Every essential button is bound, all of them to the keyboard.
     Keyboard,
@@ -194,6 +229,10 @@ pub struct PadStatus {
     pub verdict: PadVerdict,
     /// Controller numbers the current bindings use (usually one).
     pub devices: Vec<u32>,
+    /// The verdict is `Controller` and keyboard lines are still there too.
+    pub keyboard_kept: bool,
+    /// Player 1 is set to a pad type EmuWiz does not map (guitar, mouse...).
+    pub other_pad_type: bool,
 }
 
 impl PadStatus {
@@ -215,15 +254,28 @@ impl PadStatus {
     }
 }
 
+/// The pad's type as the emulator will see it: the `Type` line, or the
+/// emulator's own default when there is none.
+fn effective_type(spec: &PadSpec, ini: &IniText) -> Result<Option<String>, String> {
+    let written = ini.get(spec.pad, spec.type_key)?.filter(|t| !t.is_empty());
+    Ok(written.or_else(|| spec.type_when_missing.map(str::to_string)))
+}
+
 /// Reads pad 1 from the text of `PCSX2.ini`.
 pub fn analyze(global: Option<&str>) -> Result<PadStatus, String> {
+    analyze_for(&PCSX2, global)
+}
+
+/// [`analyze`] for any emulator described by `spec`.
+pub fn analyze_for(spec: &PadSpec, global: Option<&str>) -> Result<PadStatus, String> {
+    let pad = spec.pad;
     let ini = IniText::parse(global.unwrap_or_default());
-    let pad_type = ini.get(PAD, TYPE)?.filter(|t| !t.is_empty());
+    let pad_type = effective_type(spec, &ini)?;
     let mut rows = Vec::new();
     let mut devices: Vec<u32> = Vec::new();
-    for k in PAD_KEYS {
+    for k in spec.keys {
         let bindings: Vec<String> = ini
-            .values(PAD, k.key)?
+            .values(pad, k.key)?
             .into_iter()
             .filter(|v| !v.is_empty())
             .collect();
@@ -251,20 +303,33 @@ pub fn analyze(global: Option<&str>) -> Result<PadStatus, String> {
         .iter()
         .flat_map(|r| r.bindings.iter().map(|b| kind_of(b)))
         .collect();
+    let every_button_has_a_controller = essential.iter().all(|r| {
+        r.bindings
+            .iter()
+            .any(|b| kind_of(b) == BindingKind::Controller)
+    });
+    // A guitar, a mouse or another pad type with leftover bindings is never
+    // "ready": EmuWiz maps only the standard pad.
+    let other_type = !off && pad_type.as_deref().is_some_and(|t| t != spec.standard_type);
     let verdict = if off || kinds.is_empty() {
         PadVerdict::NotSetUp
-    } else if all_bound && kinds.iter().all(|k| *k == BindingKind::Controller) {
+    } else if other_type {
+        PadVerdict::Partial
+    } else if all_bound && every_button_has_a_controller {
         PadVerdict::Controller
     } else if all_bound && kinds.iter().all(|k| *k == BindingKind::Keyboard) {
         PadVerdict::Keyboard
     } else {
         PadVerdict::Partial
     };
+    let keyboard_kept = verdict == PadVerdict::Controller && kinds.contains(&BindingKind::Keyboard);
     Ok(PadStatus {
         pad_type,
         rows,
         verdict,
         devices,
+        keyboard_kept,
+        other_pad_type: other_type,
     })
 }
 
@@ -278,6 +343,10 @@ pub enum Mode {
     /// Also replace buttons bound only to the keyboard. A button bound to a
     /// controller is never replaced.
     ReplaceKeyboard,
+    /// Add buttons with no binding, and add the controller as a second
+    /// binding beside a keyboard-only button: both keep working and nothing is
+    /// removed. Both emulators accept several bindings for one button.
+    BesideKeyboard,
 }
 
 /// How a change is made.
@@ -289,6 +358,10 @@ pub enum ChangeKind {
     /// One more line for a key that already has bindings. Nothing existing is
     /// changed; Undo removes exactly this line.
     AddLine,
+    /// One of several lines of a key is taken away (a keyboard line when the
+    /// player chose "remove my keyboard buttons"); `after` is the removed
+    /// value. Undo puts exactly this line back.
+    RemoveLine,
 }
 
 /// One line the mapping would write.
@@ -306,8 +379,19 @@ pub struct Change {
 /// The known-good game-controller mapping for controller number `device`,
 /// merged into what `global` already has.
 pub fn plan(global: &str, device: u32, mode: Mode) -> Result<Vec<Change>, String> {
+    plan_for(&PCSX2, global, device, mode)
+}
+
+/// [`plan`] for any emulator described by `spec`.
+pub fn plan_for(
+    spec: &PadSpec,
+    global: &str,
+    device: u32,
+    mode: Mode,
+) -> Result<Vec<Change>, String> {
+    let (pad, type_key, standard) = (spec.pad, spec.type_key, spec.standard_type);
     let ini = IniText::parse(global);
-    let users = other_pads_using(&ini, device);
+    let users = other_pads_using(spec, &ini, device);
     if !users.is_empty() {
         return Err(format!(
             "Controller number {device} is already used for {}. Using it for player 1 as well would let that one controller move both players. Choose another number.",
@@ -315,15 +399,18 @@ pub fn plan(global: &str, device: u32, mode: Mode) -> Result<Vec<Change>, String
         ));
     }
     let mut out = Vec::new();
-    match ini.get(PAD, TYPE)?.as_deref() {
+    match ini.get(pad, type_key)?.as_deref() {
+        // No line, and the emulator's own default is the standard pad: nothing
+        // to write.
+        None | Some("") if spec.type_when_missing == Some(standard) => {}
         None | Some("") | Some("None") => out.push(Change {
             kind: ChangeKind::Set,
-            key: TYPE.into(),
+            key: type_key.into(),
             label: "Pad 1 type".into(),
-            before: ini.get(PAD, TYPE)?,
-            after: PAD_TYPE.into(),
+            before: ini.get(pad, type_key)?,
+            after: standard.into(),
         }),
-        Some(t) if t == PAD_TYPE => {}
+        Some(t) if t == standard => {}
         // A guitar, a mouse or another pad type has its own buttons.
         Some(other) => {
             return Err(format!(
@@ -331,10 +418,55 @@ pub fn plan(global: &str, device: u32, mode: Mode) -> Result<Vec<Change>, String
             ));
         }
     }
-    for k in PAD_KEYS {
-        let values = ini.values(PAD, k.key)?;
+    for k in spec.keys {
+        let values = ini.values(pad, k.key)?;
         let current: Vec<&String> = values.iter().filter(|v| !v.is_empty()).collect();
         let after = format!("SDL-{device}/{}", k.binding);
+        // What Preview saw, so Apply can refuse a button changed meanwhile.
+        let seen = Some(values.join("\n"));
+        let keyboard: Vec<&&String> = current
+            .iter()
+            .filter(|v| kind_of(v) == BindingKind::Keyboard)
+            .collect();
+        let has_controller = current
+            .iter()
+            .any(|v| kind_of(v) == BindingKind::Controller);
+        if mode == Mode::BesideKeyboard && !current.is_empty() && keyboard.len() == current.len() {
+            out.push(Change {
+                kind: ChangeKind::AddLine,
+                key: k.key.into(),
+                label: k.label.into(),
+                before: seen,
+                after,
+            });
+            continue;
+        }
+        if mode == Mode::ReplaceKeyboard && current.len() >= 2 && !keyboard.is_empty() {
+            // Several lines: the keyboard ones go; a controller line stays, or
+            // is added first when there is none.
+            if !has_controller {
+                if keyboard.len() != current.len() {
+                    continue;
+                }
+                out.push(Change {
+                    kind: ChangeKind::AddLine,
+                    key: k.key.into(),
+                    label: k.label.into(),
+                    before: seen.clone(),
+                    after,
+                });
+            }
+            for v in keyboard {
+                out.push(Change {
+                    kind: ChangeKind::RemoveLine,
+                    key: k.key.into(),
+                    label: k.label.into(),
+                    before: seen.clone(),
+                    after: (*v).clone(),
+                });
+            }
+            continue;
+        }
         let replace = match current.as_slice() {
             [] => true,
             [one] => mode == Mode::ReplaceKeyboard && kind_of(one) == BindingKind::Keyboard,
@@ -356,12 +488,18 @@ pub fn plan(global: &str, device: u32, mode: Mode) -> Result<Vec<Change>, String
 /// Buttons with more than one binding, all of them keyboard: "Replace keyboard
 /// buttons" leaves them alone, and the panel says so.
 pub fn skipped_multi_keyboard(global: &str) -> Vec<&'static str> {
+    skipped_multi_keyboard_for(&PCSX2, global)
+}
+
+/// [`skipped_multi_keyboard`] for any emulator described by `spec`.
+pub fn skipped_multi_keyboard_for(spec: &PadSpec, global: &str) -> Vec<&'static str> {
+    let pad = spec.pad;
     let ini = IniText::parse(global);
-    PAD_KEYS
+    spec.keys
         .iter()
         .filter(|k| {
             let values: Vec<String> = ini
-                .values(PAD, k.key)
+                .values(pad, k.key)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|v| !v.is_empty())
@@ -379,6 +517,9 @@ pub fn preview_lines(changes: &[Change]) -> Vec<String> {
         .map(|c| match &c.before {
             _ if c.kind == ChangeKind::AddLine => {
                 format!("{}: also {}", c.label, c.after)
+            }
+            _ if c.kind == ChangeKind::RemoveLine => {
+                format!("{}: remove {}", c.label, c.after)
             }
             None => format!("{}: add {}", c.label, c.after),
             Some(b) if b.is_empty() => format!("{}: add {}", c.label, c.after),
@@ -400,12 +541,12 @@ fn split_sdl(binding: &str) -> Option<(u32, &str)> {
 }
 
 /// Pads 2 to 8 that already use controller number `device`.
-fn other_pads_using(ini: &IniText, device: u32) -> Vec<String> {
+fn other_pads_using(spec: &PadSpec, ini: &IniText, device: u32) -> Vec<String> {
     let prefix = format!("SDL-{device}/");
     let mut hit = Vec::new();
     for n in 2..=8 {
         let section = format!("Pad{n}");
-        let uses = PAD_KEYS.iter().any(|k| {
+        let uses = spec.keys.iter().any(|k| {
             ini.values(&section, k.key)
                 .unwrap_or_default()
                 .iter()
@@ -428,11 +569,21 @@ pub fn suggest_second_device(status: &PadStatus) -> u32 {
 /// as extra lines for controller number `device`. Nothing that is there is
 /// changed. `Err` is the plain-English reason there is nothing to offer.
 pub fn plan_second_pad(global: &str, device: u32) -> Result<Vec<Change>, String> {
+    plan_second_pad_for(&PCSX2, global, device)
+}
+
+/// [`plan_second_pad`] for any emulator described by `spec`.
+pub fn plan_second_pad_for(
+    spec: &PadSpec,
+    global: &str,
+    device: u32,
+) -> Result<Vec<Change>, String> {
+    let (pad, standard) = (spec.pad, spec.standard_type);
     let ini = IniText::parse(global);
-    if !matches!(ini.get(PAD, TYPE)?.as_deref(), Some(PAD_TYPE)) {
+    if effective_type(spec, &ini)?.as_deref() != Some(standard) {
         return Err("Player 1 isn't set up for a game controller yet. Set that up first, then add the streaming pad.".into());
     }
-    let users = other_pads_using(&ini, device);
+    let users = other_pads_using(spec, &ini, device);
     if !users.is_empty() {
         return Err(format!(
             "Controller number {device} is already used for {}. Adding it to player 1 would let that one controller move both players, so EmuWiz doesn't offer it.",
@@ -441,8 +592,8 @@ pub fn plan_second_pad(global: &str, device: u32) -> Result<Vec<Change>, String>
     }
     let mut out = Vec::new();
     let mut found_controller = false;
-    for k in PAD_KEYS {
-        let values = ini.values(PAD, k.key)?;
+    for k in spec.keys {
+        let values = ini.values(pad, k.key)?;
         let prefix = format!("SDL-{device}/");
         let Some((_, tail)) = values.iter().find_map(|v| split_sdl(v)) else {
             continue;
@@ -632,93 +783,31 @@ fn sha256_hex(text: &str) -> String {
         .collect()
 }
 
-const ACHIEVEMENTS: &str = "Achievements";
-
-/// The section a line opens, read the way PCSX2 does: spaces inside the
-/// brackets and a comment after `]` are allowed. A line that starts with `[`,
-/// mentions "achievements" and cannot be read as a header is an error, so
-/// nothing is written rather than risk a login landing in a backup.
-fn section_name(line: &str) -> Result<Option<&str>, String> {
-    let t = line.trim();
-    let Some(rest) = t.strip_prefix('[') else {
-        return Ok(None);
-    };
-    let unreadable = || {
-        Err("PCSX2's settings file has a section header EmuWiz can't read safely, so it changed nothing.".to_string())
-    };
-    let mentions = t.to_ascii_lowercase().contains("achievements");
-    let Some((inner, after)) = rest.split_once(']') else {
-        return if mentions { unreadable() } else { Ok(None) };
-    };
-    let after = after.trim();
-    if !after.is_empty() && !after.starts_with(';') && !after.starts_with('#') {
-        return if mentions {
-            unreadable()
-        } else {
-            Ok(Some(inner.trim()))
-        };
-    }
-    Ok(Some(inner.trim()))
+fn split_achievements(
+    spec: &PadSpec,
+    text: &str,
+) -> Result<(String, Option<(usize, String)>), String> {
+    crate::apollo::private_section::split_private(spec.name, spec.private_section, text)
 }
 
-/// `text` without its `[Achievements]` section, and that section's own bytes
-/// with the line it started on. Backups are kept without it: it can hold the
-/// player's RetroAchievements login, which would stay on disk after they log out.
-fn split_achievements(text: &str) -> Result<(String, Option<(usize, String)>), String> {
-    let mut kept = String::new();
-    let mut piece = String::new();
-    let mut at = None;
-    let mut inside = false;
-    for (i, line) in text.split_inclusive('\n').enumerate() {
-        match section_name(line)? {
-            Some(name) if name.eq_ignore_ascii_case(ACHIEVEMENTS) => {
-                if at.is_some() {
-                    return Err("PCSX2's settings file has two [Achievements] sections, so EmuWiz changed nothing.".into());
-                }
-                at = Some(i);
-                inside = true;
-            }
-            Some(_) => inside = false,
-            None => {}
-        }
-        if inside {
-            piece.push_str(line);
-        } else {
-            kept.push_str(line);
-        }
-    }
-    Ok((kept, at.map(|i| (i, piece))))
-}
-
-/// The inverse of [`split_achievements`].
 fn join_achievements(kept: &str, at: usize, piece: &str) -> String {
-    let mut out = String::new();
-    let mut lines = kept.split_inclusive('\n');
-    for _ in 0..at {
-        if let Some(l) = lines.next() {
-            out.push_str(l);
-        }
-    }
-    out.push_str(piece);
-    for l in lines {
-        out.push_str(l);
-    }
-    out
+    crate::apollo::private_section::join_private(kept, at, piece)
 }
 
-fn journal_path(stores: &Pcsx2Stores) -> PathBuf {
-    stores
-        .journal
-        .with_file_name("pcsx2-controller-journal.json")
+fn journal_path(spec: &PadSpec, stores: &Pcsx2Stores) -> PathBuf {
+    stores.journal.with_file_name(spec.journal_file)
 }
 
-fn load_journal(path: &Path) -> Result<Journal, String> {
+fn load_journal(spec: &PadSpec, path: &Path) -> Result<Journal, String> {
     match fs::symlink_metadata(path) {
         Ok(_) => {
             let j: Journal = serde_json::from_str(&read_text(path)?)
-                .map_err(|e| format!("PCSX2 controller journal: {e}"))?;
+                .map_err(|e| format!("{} controller journal: {e}", spec.name))?;
             if j.version != JOURNAL_VERSION {
-                return Err("PCSX2 controller journal is from a different EmuWiz version".into());
+                return Err(format!(
+                    "{} controller journal is from a different EmuWiz version",
+                    spec.name
+                ));
             }
             Ok(j)
         }
@@ -743,7 +832,12 @@ fn save_journal(path: &Path, j: &Journal) -> Result<(), String> {
 /// the player picks another PCSX2 in Emulator Setup, the earlier copy's change
 /// is still listed here so Undo can reach it.
 pub fn undoable_files(stores: &Pcsx2Stores) -> Vec<Undoable> {
-    let Ok(j) = load_journal(&journal_path(stores)) else {
+    undoable_files_for(&PCSX2, stores)
+}
+
+/// [`undoable_files`] for any emulator described by `spec`.
+pub fn undoable_files_for(spec: &PadSpec, stores: &Pcsx2Stores) -> Vec<Undoable> {
+    let Ok(j) = load_journal(spec, &journal_path(spec, stores)) else {
         return Vec::new();
     };
     let mut out: Vec<Undoable> = Vec::new();
@@ -767,7 +861,12 @@ pub struct Undoable {
 }
 
 pub fn can_undo(stores: &Pcsx2Stores, ini_path: &Path) -> bool {
-    load_journal(&journal_path(stores))
+    can_undo_for(&PCSX2, stores, ini_path)
+}
+
+/// [`can_undo`] for any emulator described by `spec`.
+pub fn can_undo_for(spec: &PadSpec, stores: &Pcsx2Stores, ini_path: &Path) -> bool {
+    load_journal(spec, &journal_path(spec, stores))
         .map(|j| j.entries.iter().any(|e| e.ini_path == ini_path))
         .unwrap_or(false)
 }
@@ -793,8 +892,6 @@ pub fn apply(
     apply_with_program(stores, ini_path, None, changes, run_state)
 }
 
-/// [`apply`], recording the program of the PCSX2 copy so a later Undo can run
-/// the right running check even after another copy was chosen.
 pub fn apply_with_program(
     stores: &Pcsx2Stores,
     ini_path: &Path,
@@ -802,22 +899,53 @@ pub fn apply_with_program(
     changes: &[Change],
     run_state: &dyn Fn() -> RunState,
 ) -> Result<ApplyReport, String> {
-    require_closed(run_state())?;
+    apply_with_program_for(&PCSX2, stores, ini_path, program, changes, run_state)
+}
+
+/// [`apply`], recording the program of the PCSX2 copy so a later Undo can run
+/// the right running check even after another copy was chosen.
+/// [`apply_with_program`] for any emulator described by `spec`.
+pub fn apply_with_program_for(
+    spec: &PadSpec,
+    stores: &Pcsx2Stores,
+    ini_path: &Path,
+    program: Option<&Path>,
+    changes: &[Change],
+    run_state: &dyn Fn() -> RunState,
+) -> Result<ApplyReport, String> {
+    let (pad, type_key, name) = (spec.pad, spec.type_key, spec.name);
+    require_closed(spec, run_state())?;
     if changes.is_empty() {
         return Err("There is nothing to change.".into());
     }
-    let original = current_text(ini_path)?
-        .ok_or("PCSX2 has no settings file yet. Start PCSX2 once, then try again.")?;
+    let original = current_text(ini_path)?.ok_or_else(|| {
+        format!("{name} has no settings file yet. Start {name} once, then try again.")
+    })?;
     let mut ini = IniText::parse(&original);
-    let section_existed = !ini.values(PAD, TYPE)?.is_empty()
-        || PAD_KEYS
+    let section_existed = !ini.values(pad, type_key)?.is_empty()
+        || spec
+            .keys
             .iter()
-            .any(|k| ini.values(PAD, k.key).is_ok_and(|v| !v.is_empty()));
+            .any(|k| ini.values(pad, k.key).is_ok_and(|v| !v.is_empty()));
+    // What Preview saw must still be what is there, for every key that gains
+    // or loses a line, checked once per key against the file as it is now,
+    // before anything is changed.
     for c in changes {
-        if !PAD_KEYS.iter().any(|k| k.key == c.key) && c.key != TYPE {
+        if matches!(c.kind, ChangeKind::AddLine | ChangeKind::RemoveLine)
+            && let Some(seen) = &c.before
+            && *seen != ini.values(pad, &c.key)?.join("\n")
+        {
+            return Err(format!(
+                "{} changed since the preview. Preview again.",
+                c.label
+            ));
+        }
+    }
+    for c in changes {
+        if !spec.keys.iter().any(|k| k.key == c.key) && c.key != type_key {
             return Err(format!("{} is not a pad setting EmuWiz writes", c.key));
         }
-        let now_values = ini.values(PAD, &c.key)?;
+        let now_values = ini.values(pad, &c.key)?;
         match c.kind {
             ChangeKind::Set => {
                 if now_values.len() > 1 || now_values.first() != c.before.as_ref() {
@@ -827,40 +955,64 @@ pub fn apply_with_program(
                     ));
                 }
                 if let Some((device, _)) = split_sdl(&c.after)
-                    && !other_pads_using(&ini, device).is_empty()
+                    && !other_pads_using(spec, &ini, device).is_empty()
                 {
                     return Err(format!(
                         "Controller number {device} is now used for another player. Preview again."
                     ));
                 }
-                ini.set(PAD, &c.key, &c.after)?;
+                ini.set(pad, &c.key, &c.after)?;
+            }
+            ChangeKind::RemoveLine => {
+                if !now_values.iter().any(|v| v == &c.after) {
+                    return Err(format!(
+                        "{} changed since the preview. Preview again.",
+                        c.label
+                    ));
+                }
+                ini.pop_value(pad, &c.key, &c.after)?;
             }
             ChangeKind::AddLine => {
-                if now_values.is_empty() || now_values.iter().any(|v| v == &c.after) {
+                // The buttons Preview saw must still be what is there; an
+                // identical line is never added twice.
+                let changed = c
+                    .before
+                    .as_ref()
+                    .is_some_and(|seen| *seen != now_values.join("\n"));
+                if changed || now_values.is_empty() || now_values.iter().any(|v| v == &c.after) {
                     return Err(format!(
                         "{} changed since the preview. Preview again.",
                         c.label
                     ));
                 }
                 if let Some((device, _)) = split_sdl(&c.after)
-                    && !other_pads_using(&ini, device).is_empty()
+                    && !other_pads_using(spec, &ini, device).is_empty()
                 {
                     return Err(format!(
                         "Controller number {device} is now used for another player. Preview again."
                     ));
                 }
-                ini.push_value(PAD, &c.key, &c.after)?;
+                ini.push_value(pad, &c.key, &c.after)?;
             }
+        }
+    }
+    for c in changes.iter().filter(|c| c.kind == ChangeKind::RemoveLine) {
+        let left = ini.values(pad, &c.key)?;
+        if !left.iter().any(|v| kind_of(v) == BindingKind::Controller) {
+            return Err(format!(
+                "{} would be left without a controller binding, so nothing was changed. Preview again.",
+                c.label
+            ));
         }
     }
     let text = ini.text();
     // The journal is read before any backup is made, so a damaged journal
     // leaves nothing behind.
-    let jpath = journal_path(stores);
-    let mut journal = load_journal(&jpath)?;
-    let (kept, achievements) = split_achievements(&original)?;
+    let jpath = journal_path(spec, stores);
+    let mut journal = load_journal(spec, &jpath)?;
+    let (kept, achievements) = split_achievements(spec, &original)?;
     private_dir(&stores.backups)?;
-    let backup = new_backup(&stores.backups, "PCSX2.ini.pad", &kept)?;
+    let backup = new_backup(&stores.backups, spec.backup_prefix, &kept)?;
     let journal_before = journal.entries.clone();
     // Every Apply keeps its own record and backup until it has been undone:
     // Undo takes them back newest first. Backups are whole settings files, so
@@ -886,23 +1038,25 @@ pub fn apply_with_program(
     }
     // Ask again just before the write, then read the file again: PCSX2 may
     // have started and saved in between.
-    let recheck = require_closed(run_state()).and_then(|()| {
+    let recheck = require_closed(spec, run_state()).and_then(|()| {
         if current_text(ini_path)?.as_deref() == Some(original.as_str()) {
             Ok(())
         } else {
-            Err("PCSX2's settings changed while EmuWiz was preparing. Preview again.".into())
+            Err(format!(
+                "{name}'s settings changed while EmuWiz was preparing. Preview again."
+            ))
         }
     });
     if let Err(e) = recheck {
-        let _ = restore_journal(&jpath, journal_before);
+        let _ = restore_journal(spec, &jpath, journal_before);
         let _ = fs::remove_file(&backup);
         return Err(e);
     }
     if let Err(e) = write_atomic(ini_path, &text) {
-        let _ = restore_journal(&jpath, journal_before);
+        let _ = restore_journal(spec, &jpath, journal_before);
         let _ = fs::remove_file(&backup);
         return Err(format!(
-            "EmuWiz couldn't write PCSX2's settings file, so nothing was changed ({e})."
+            "EmuWiz couldn't write {name}'s settings file, so nothing was changed ({e})."
         ));
     }
     for old in dropped {
@@ -916,8 +1070,8 @@ pub fn apply_with_program(
     })
 }
 
-fn restore_journal(jpath: &Path, entries: Vec<Record>) -> Result<(), String> {
-    let mut j = load_journal(jpath)?;
+fn restore_journal(spec: &PadSpec, jpath: &Path, entries: Vec<Record>) -> Result<(), String> {
+    let mut j = load_journal(spec, jpath)?;
     j.entries = entries;
     save_journal(jpath, &j)
 }
@@ -956,17 +1110,28 @@ pub fn undo(
     ini_path: &Path,
     run_state: &dyn Fn() -> RunState,
 ) -> Result<Option<UndoReport>, String> {
-    require_closed(run_state())?;
-    let jpath = journal_path(stores);
-    let mut journal = load_journal(&jpath)?;
+    undo_for(&PCSX2, stores, ini_path, run_state)
+}
+
+/// [`undo`] for any emulator described by `spec`.
+pub fn undo_for(
+    spec: &PadSpec,
+    stores: &Pcsx2Stores,
+    ini_path: &Path,
+    run_state: &dyn Fn() -> RunState,
+) -> Result<Option<UndoReport>, String> {
+    let (pad, name) = (spec.pad, spec.name);
+    require_closed(spec, run_state())?;
+    let jpath = journal_path(spec, stores);
+    let mut journal = load_journal(spec, &jpath)?;
     let Some(index) = journal.entries.iter().rposition(|e| e.ini_path == ini_path) else {
         return Ok(None);
     };
     let record = journal.entries[index].clone();
     // Ask again, then read the file: PCSX2 may have started in between.
-    require_closed(run_state())?;
-    let current =
-        current_text(ini_path)?.ok_or("PCSX2's settings file is gone; nothing to undo.")?;
+    require_closed(spec, run_state())?;
+    let current = current_text(ini_path)?
+        .ok_or_else(|| format!("{name}'s settings file is gone; nothing to undo."))?;
     let mut report = UndoReport {
         restored: Vec::new(),
         left: Vec::new(),
@@ -982,7 +1147,7 @@ pub fn undo(
                 // exactly the file Apply started from.
                 let whole = match record.achievements_at {
                     None => Some(backup),
-                    Some(at) => split_achievements(&current)
+                    Some(at) => split_achievements(spec, &current)
                         .ok()
                         .and_then(|(_, piece)| piece)
                         .map(|(_, piece)| join_achievements(&backup, at, &piece)),
@@ -1021,20 +1186,50 @@ pub fn undo(
     }
     if !put_back {
         let mut ini = IniText::parse(&current);
+        let mut emptied: Vec<String> = Vec::new();
         for c in record.changes.iter().rev() {
             if c.kind == ChangeKind::AddLine {
                 // Only the line Apply added, wherever PCSX2 has put it.
-                match ini.pop_value(PAD, &c.key, &c.after) {
-                    Ok(true) => report.restored.push(c.label.clone()),
+                match ini.pop_value(pad, &c.key, &c.after) {
+                    Ok(true) => {
+                        report.restored.push(c.label.clone());
+                        // The player removed the other line since: the button
+                        // is empty now, and the person is told.
+                        if ini.values(pad, &c.key).unwrap_or_default().is_empty() {
+                            emptied.push(c.label.clone());
+                        }
+                    }
                     _ => report.left.push(c.label.clone()),
                 }
                 continue;
             }
-            let holds = ini.values(PAD, &c.key).unwrap_or_default();
+            if c.kind == ChangeKind::RemoveLine {
+                // Put the removed line back unless it is there again.
+                let holds = ini.values(pad, &c.key).unwrap_or_default();
+                if holds.iter().any(|v| v == &c.after)
+                    || ini.push_value(pad, &c.key, &c.after).is_ok()
+                {
+                    report.restored.push(c.label.clone());
+                } else {
+                    report.left.push(c.label.clone());
+                }
+                continue;
+            }
+            let holds = ini.values(pad, &c.key).unwrap_or_default();
+            // A key EmuWiz created, and the player added a line beside it
+            // since: take back only our line.
+            if c.before.is_none()
+                && holds.len() > 1
+                && holds.iter().filter(|v| **v == c.after).count() == 1
+                && ini.pop_value(pad, &c.key, &c.after).unwrap_or(false)
+            {
+                report.restored.push(c.label.clone());
+                continue;
+            }
             if holds.len() == 1 && holds[0] == c.after {
                 let ok = match &c.before {
-                    Some(b) => ini.set(PAD, &c.key, b),
-                    None => ini.remove(PAD, &c.key),
+                    Some(b) => ini.set(pad, &c.key, b),
+                    None => ini.remove(pad, &c.key),
                 };
                 if ok.is_ok() {
                     report.restored.push(c.label.clone());
@@ -1044,7 +1239,22 @@ pub fn undo(
             report.left.push(c.label.clone());
         }
         if record.section_created {
-            let _ = ini.drop_section_if_empty(PAD);
+            let _ = ini.drop_section_if_empty(pad);
+        }
+        if !emptied.is_empty() {
+            let line = format!(
+                "{} had no other binding left (its other line was removed since), so {} empty now.",
+                emptied.join(", "),
+                if emptied.len() == 1 {
+                    "that button is"
+                } else {
+                    "those buttons are"
+                }
+            );
+            report.note = Some(match report.note.take() {
+                Some(n) => format!("{n} {line}"),
+                None => line,
+            });
         }
         write_atomic(ini_path, &ini.text())?;
     }

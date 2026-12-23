@@ -127,12 +127,30 @@ fn lock_launches(root: &Path) -> Result<LaunchWriter, String> {
         .mode(0o600)
         .open(folder.join(".writing.lock"))
         .map_err(|e| format!("{}: {e}", folder.display()))?;
-    file.lock()
-        .map_err(|e| format!("{}: {e}", folder.display()))?;
+    lock_or_carry_on(file.lock()).map_err(|e| format!("{}: {e}", folder.display()))?;
     Ok(LaunchWriter {
         _file: file,
         _thread: thread,
     })
+}
+
+/// A drive that does not support file locks (some network drives) leaves
+/// only the thread lock, as before file locks were taken; any other error
+/// stays an error. Returns whether the file lock is held.
+fn lock_or_carry_on(locked: std::io::Result<()>) -> std::io::Result<bool> {
+    match locked {
+        Ok(()) => Ok(true),
+        Err(error) if lock_unsupported(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn lock_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS)
+        )
 }
 
 /// The valid SHA-1 kept with `game_key`'s last launch, if any: a value that
@@ -225,6 +243,10 @@ pub fn link_game_sha1_in_background(
         .name("state-origin-game-sha1".into())
         .spawn(move || {
             let _release = Release(busy);
+            #[cfg(test)]
+            if content.file_name() == Some(std::ffi::OsStr::new(PANIC_IN_READ)) {
+                panic!("test: the SHA-1 read panics");
+            }
             if let Some(sha1) = game_sha1_of(&content, &key, launched) {
                 let _ = link_game_sha1(&root, &key, &sha1);
             }
@@ -234,6 +256,28 @@ pub fn link_game_sha1_in_background(
         return false;
     }
     true
+}
+
+/// Test seam: a launched file of this name makes the SHA-1 read panic.
+#[cfg(test)]
+pub(crate) const PANIC_IN_READ: &str = "panic-in-read.gb";
+
+/// What the recorder does with one ended run: its records first, without
+/// reading the game, and only when they were written, the SHA-1 read in its
+/// own thread ([`link_game_sha1_in_background`]). Returns the states
+/// recorded and whether a read was started.
+pub fn record_then_link(
+    root: &Path,
+    run: &RetroArchRun,
+    state_folder: &Path,
+    now_unix_seconds: u64,
+    busy: &'static std::sync::atomic::AtomicBool,
+) -> Result<(usize, bool), String> {
+    let recorded = record_retroarch_run(root, run, state_folder, now_unix_seconds)?;
+    Ok((
+        recorded,
+        link_game_sha1_in_background(root.to_path_buf(), run, busy),
+    ))
 }
 
 /// The SHA-1 of the launched file, read once with its SHA-256, when that
