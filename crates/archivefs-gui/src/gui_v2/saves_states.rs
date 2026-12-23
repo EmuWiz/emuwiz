@@ -77,6 +77,21 @@ pub(super) struct SavesStatesState {
     pub(super) kept_read:
         Option<std::sync::mpsc::Receiver<Option<super::save_centre_kept::KeptCheck>>>,
     pub(super) kept_tried: bool,
+    /// Commands changing saves that have not finished (restore, Undo, a
+    /// copy, a remembered choice): no check starts while one runs.
+    pub(super) changing: std::collections::BTreeSet<u64>,
+    /// Goes up when such a command starts and again when it ends, and when
+    /// a running check is stopped: a result asked for under another number
+    /// is never shown or kept.
+    pub(super) change_epoch: u64,
+    /// The list shown is from before a save changed; it is checked again,
+    /// and nothing on it can be acted on until that check is in.
+    pub(super) recheck_after_change: bool,
+    /// The change number the last check started under (one try per change,
+    /// so a failing check is not started again every frame).
+    pub(super) started_epoch: Option<u64>,
+    /// Stops the running check early (see `Command::PersistentStateInventory`).
+    pub(super) cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// What an unmatched save's own contents suggest, read by the worker.
     pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
@@ -94,6 +109,47 @@ pub(super) struct SavesStatesState {
 }
 
 impl SavesStatesState {
+    /// A command that changes saves is starting: a running check is stopped
+    /// and its result will not be used; the list is checked again after.
+    pub(super) fn change_started(&mut self, id: u64) {
+        self.changing.insert(id);
+        self.supersede_running_check();
+        self.recheck_after_change = true;
+    }
+
+    /// A command that changed saves has ended (whatever its outcome).
+    pub(super) fn change_finished(&mut self, id: u64) {
+        if self.changing.remove(&id) {
+            self.supersede_running_check();
+            self.recheck_after_change = true;
+        }
+    }
+
+    /// Whatever check runs now is from before: it stops at its next step
+    /// and its result is dropped by the change number.
+    pub(super) fn supersede_running_check(&mut self) {
+        self.change_epoch = self.change_epoch.wrapping_add(1);
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A finished check may be shown: asked for under the current change
+    /// number, with nothing changing saves now.
+    pub(super) fn accepts_check(&self, generation: u64, change_epoch: u64) -> bool {
+        generation == self.generation
+            && change_epoch == self.change_epoch
+            && self.changing.is_empty()
+    }
+
+    /// A save changed since the list was checked, and no check has been
+    /// started for that yet.
+    pub(super) fn wants_recheck(&self) -> bool {
+        self.recheck_after_change
+            && self.changing.is_empty()
+            && self.started_epoch != Some(self.change_epoch)
+    }
+
     /// Shows the kept last check while there is nothing newer: read once,
     /// off the page's thread, and only used if no fresh check arrived first.
     pub(super) fn take_kept_check(&mut self, library: &[Game]) {
@@ -775,6 +831,20 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 "These are your saves {}. EmuWiz is checking them again; buttons return when that is done.",
                 super::save_centre_kept::from_words(taken, now)
             ));
+        });
+        ui.add_enabled_ui(false, |ui| {
+            show_records(app, ui, &selected_game, &state_target);
+        });
+        return;
+    }
+    // A save changed after this list was checked (restore, Undo, a copy):
+    // it is from before, and is checked again before anything acts on it.
+    if app.saves_states.recheck_after_change && app.saves_states.changing.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if app.saves_states.loading {
+                ui.spinner();
+            }
+            ui.label("A save just changed. EmuWiz is checking the list again; buttons return when that is done.");
         });
         ui.add_enabled_ui(false, |ui| {
             show_records(app, ui, &selected_game, &state_target);

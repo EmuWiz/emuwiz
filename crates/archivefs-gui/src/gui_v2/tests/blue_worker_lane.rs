@@ -317,6 +317,8 @@ fn the_setup_check_runs_beside_the_queue_and_the_library_load_does_not() {
         snes9x_keys: Vec::new(),
         queued_at: std::time::Instant::now(),
         library_stamp: 1,
+        change_epoch: 0,
+        cancel: Arc::new(AtomicBool::new(false)),
         games: Vec::new(),
         titles: Default::default(),
         generation: 1,
@@ -970,4 +972,81 @@ fn review_identity_stops_after_a_failure_and_starts_afresh_for_a_new_library() {
         .unwrap();
     assert!(asked(&mut app).is_some_and(|third| third != second));
     assert_eq!(app.review.knowledge_for, None);
+}
+
+/// ORACLE 2026-12-23, point 1: the Save Centre check runs beside the queue,
+/// so a restore, Undo or copy can run at the same time. A check that began
+/// before such a change is stopped and never shown (nor kept): the change
+/// number goes up when the change starts and again when it ends. No check
+/// starts while it runs, and the list is checked again once after it.
+#[test]
+fn a_save_check_from_before_a_restore_is_never_taken_as_the_state_after_it() {
+    use std::sync::atomic::Ordering;
+    let mut saves = saves_states::SavesStatesState::default();
+    // A check is running, asked under change number 0.
+    let cancel = Arc::new(AtomicBool::new(false));
+    saves.cancel = Some(cancel.clone());
+    saves.started_epoch = Some(saves.change_epoch);
+    let asked = saves.change_epoch;
+    assert!(saves.accepts_check(saves.generation, asked));
+
+    saves.change_started(41);
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "the running check stops early"
+    );
+    assert!(!saves.accepts_check(saves.generation, asked));
+    assert!(!saves.wants_recheck(), "no check while the restore runs");
+    // A check asked during the restore would not be shown either.
+    assert!(!saves.accepts_check(saves.generation, saves.change_epoch));
+
+    saves.change_finished(41);
+    assert!(
+        !saves.accepts_check(saves.generation, asked),
+        "still from before"
+    );
+    assert!(
+        saves.recheck_after_change,
+        "the list shown is marked as from before"
+    );
+    assert!(
+        saves.wants_recheck(),
+        "checked again once the restore ended"
+    );
+    // The new check starts: it is the one that counts, and only once.
+    saves.started_epoch = Some(saves.change_epoch);
+    assert!(
+        !saves.wants_recheck(),
+        "a failing check is not retried every frame"
+    );
+    assert!(saves.accepts_check(saves.generation, saves.change_epoch));
+
+    // A finished command that was not a save change moves nothing.
+    let epoch = saves.change_epoch;
+    saves.change_finished(99);
+    assert_eq!(saves.change_epoch, epoch);
+}
+
+/// Point 2: a newer check (refresh, another library) supersedes the running
+/// one: it stops at its next step and its result is dropped.
+#[test]
+fn a_superseded_save_check_stops_and_is_not_shown() {
+    use std::sync::atomic::Ordering;
+    let mut saves = saves_states::SavesStatesState::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    saves.cancel = Some(cancel.clone());
+    let asked = saves.change_epoch;
+    saves.supersede_running_check();
+    assert!(cancel.load(Ordering::Relaxed));
+    assert!(saves.cancel.is_none());
+    assert!(!saves.accepts_check(saves.generation, asked));
+}
+
+/// Reading saves changes nothing; restoring, Undo and deleting do.
+#[test]
+fn only_commands_that_change_saves_hold_up_the_save_check() {
+    use super::backend::Command;
+    assert!(!Command::EnvironmentCheck.changes_saves());
+    assert!(!Command::XboxSaves(Box::new(xbox_saves::Job::Read)).changes_saves());
+    assert!(!Command::DatabaseFacts.changes_saves());
 }

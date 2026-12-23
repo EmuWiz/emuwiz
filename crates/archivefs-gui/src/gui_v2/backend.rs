@@ -357,6 +357,13 @@ pub(super) enum Command {
         /// page): archive member names read for it are kept and reused until
         /// another library is loaded.
         library_stamp: u64,
+        /// Which save change the page had seen when it asked (see
+        /// `SavesStatesState::change_epoch`): a result from before a restore,
+        /// Undo or copy is never taken as the state after it.
+        change_epoch: u64,
+        /// Set when a newer check or a save change makes this one pointless:
+        /// it stops at its next step.
+        cancel: Arc<AtomicBool>,
         /// The library's games, for states matched by file name.
         games: Vec<archivefs_core::save_library::state_names::Candidate>,
         /// Each game's title, for saves whose name reads like a game's.
@@ -476,6 +483,28 @@ impl Command {
             Command::Block(..) => "Block",
             #[cfg(test)]
             Command::PageBlock(..) => "PageBlock",
+        }
+    }
+
+    /// Changes a save, a memory card or what the Save Centre lists for one
+    /// (restore, Undo, a copy, a remembered choice). A save check that
+    /// overlaps one is dropped and made again after it (ORACLE 2026-12-23).
+    pub(super) fn changes_saves(&self) -> bool {
+        use super::card_restore::Job as Card;
+        use super::xbox_saves::Job as Xbox;
+        match self {
+            Command::SingleFileRestore(..)
+            | Command::SaveLocalCopy { .. }
+            | Command::SaveTracking(..) => true,
+            Command::CardRestore(job) => matches!(
+                **job,
+                Card::Panel(..) | Card::Prepare { .. } | Card::Apply { .. }
+            ),
+            Command::XboxSaves(job) => !matches!(
+                **job,
+                Xbox::Read | Xbox::Export { .. } | Xbox::Preview { .. }
+            ),
+            _ => false,
         }
     }
 
@@ -688,8 +717,12 @@ pub(super) enum Payload {
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
         modified: super::save_centre_rows::Modified,
+        change_epoch: u64,
         generation: u64,
     },
+    /// A save check stopped early: a newer one, or a save change, made it
+    /// pointless. Nothing is shown from it.
+    SaveCheckSuperseded,
     SaveTracking(Result<String, String>),
     SaveSnapshotHistory {
         report: super::save_snapshots::SnapshotReport,
@@ -1797,12 +1830,23 @@ pub(super) fn execute(
             snes9x_keys,
             queued_at,
             library_stamp,
+            change_epoch,
+            cancel,
             games,
             titles,
             generation,
         } => {
             #[allow(unused_mut)]
             let mut games = games;
+            // A newer check or a save change made this one pointless.
+            macro_rules! stop_if_superseded {
+                () => {
+                    if cancel.load(Ordering::Relaxed) {
+                        log::info!("save centre: an older check stopped early");
+                        return Ok(Payload::SaveCheckSuperseded);
+                    }
+                };
+            }
             log::info!(
                 "save centre: check waited {} ms in the queue",
                 queued_at.elapsed().as_millis()
@@ -1827,6 +1871,7 @@ pub(super) fn execute(
             let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
             roots.extend(card_roots);
             stage("memory cards found", roots.len());
+            stop_if_superseded!();
             let state_names = archivefs_core::save_library::state_names::default_path()
                 .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
                 .unwrap_or_default();
@@ -1836,6 +1881,7 @@ pub(super) fn execute(
             inventory.keep_cards_as_cards();
             inventory.warnings.extend(cards_unread);
             stage("saves read", inventory.records.len());
+            stop_if_superseded!();
             // States EmuWiz saw written while it ran a game are tied to it.
             #[cfg(not(test))]
             if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {
@@ -1845,6 +1891,7 @@ pub(super) fn execute(
                 );
             }
             stage("recorded games attached", inventory.records.len());
+            stop_if_superseded!();
             // Built once for this check: each save is then a lookup, not a
             // walk over every game in the library. Only when a save can be
             // matched by name: with none, neither is needed (~0.3 s + ~2 s).
@@ -1870,6 +1917,7 @@ pub(super) fn execute(
             let name_matches =
                 super::saves_states::name_matches(&inventory.records, &state_names, &index);
             stage("file-name matches", name_matches.len());
+            stop_if_superseded!();
             let suggestions =
                 super::saves_states::name_suggestions(&inventory.records, &games, &titles);
             stage("name suggestions", games.len());
@@ -1883,23 +1931,13 @@ pub(super) fn execute(
                 "save centre: whole check took {} ms",
                 started.elapsed().as_millis()
             );
-            // Kept for the next opening (shown as a past check, never acted on).
-            #[cfg(not(test))]
-            if let Some(path) = super::save_centre_kept::default_path() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
-                if let Err(error) = super::save_centre_kept::keep(&path, now, &inventory, &modified)
-                {
-                    log::debug!("save centre: the last check was not kept: {error}");
-                }
-            }
             Ok(Payload::PersistentStateInventory {
                 state_names,
                 name_matches,
                 suggestions,
                 content_hints,
                 modified,
+                change_epoch,
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                 adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
@@ -2010,22 +2048,23 @@ mod kept_member_names_tests {
     #[test]
     fn member_names_are_read_again_for_a_new_library_with_the_same_games() {
         let mut kept = KeptMemberNames::default();
-        let mut reads = 0;
-        let mut read = || {
-            reads += 1;
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
             Some(HashMap::new())
         };
-        assert!(kept.for_library(1, &mut read).is_some());
-        assert!(kept.for_library(1, &mut read).is_some());
-        assert_eq!(reads, 1, "the same library is not read twice");
-        assert!(kept.for_library(2, &mut read).is_some());
+        assert!(kept.for_library(1, read).is_some());
+        assert!(kept.for_library(1, read).is_some());
+        assert_eq!(reads.get(), 1, "the same library is not read twice");
+        assert!(kept.for_library(2, read).is_some());
         assert_eq!(
-            reads, 2,
+            reads.get(),
+            2,
             "a renamed library (same ids, new number) is read again"
         );
         assert!(kept.for_library(3, || None).is_none());
-        assert!(kept.for_library(3, &mut read).is_some());
-        assert_eq!(reads, 3, "a failed read is tried again");
+        assert!(kept.for_library(3, read).is_some());
+        assert_eq!(reads.get(), 3, "a failed read is tried again");
     }
 }
 

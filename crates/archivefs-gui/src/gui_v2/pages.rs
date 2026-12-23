@@ -985,12 +985,23 @@ impl App {
         self.vmu_entry(ui);
         let library = std::sync::Arc::as_ptr(&self.library) as usize;
         self.saves_states.take_kept_check(&self.library.games);
+        // Another library arrived while a check runs: that check stops early
+        // and the next frame starts one for the new library.
+        if self.saves_states.loading
+            && self
+                .saves_states
+                .matched_library
+                .is_some_and(|seen| seen != library)
+        {
+            self.saves_states.supersede_running_check();
+        }
         // Names need the game list: a check before it has loaded matched
         // nothing and was done again at once (cold start, 2026-12-23).
         if self.library_ready_for_saves()
             && !self.saves_states.loading
             && (self.saves_states.inventory.is_none()
                 || (self.saves_states.kept_from.is_some() && self.saves_states.error.is_none())
+                || self.saves_states.wants_recheck()
                 || self
                     .saves_states
                     .matched_library

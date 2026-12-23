@@ -45,6 +45,39 @@ pub(super) fn keep(
     archivefs_core::save_library::state_origin::save_json(path, &kept)
 }
 
+/// Keeps an accepted check on a short thread of its own. Checks are kept in
+/// the order they were accepted: a slower write of an older one never
+/// replaces a newer one.
+pub(super) fn keep_in_background(
+    inventory: PersistentStateInventory,
+    modified: super::save_centre_rows::Modified,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ACCEPTED: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    let number = ACCEPTED.fetch_add(1, Ordering::SeqCst) + 1;
+    let taken = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
+    let _ = std::thread::Builder::new()
+        .name("save-centre-keep".into())
+        .spawn(move || {
+            let mut written = WRITTEN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *written > number {
+                return;
+            }
+            if let Some(path) = default_path()
+                && let Err(error) = keep(&path, taken, &inventory, &modified)
+            {
+                log::debug!("save centre: the last check was not kept: {error}");
+                return;
+            }
+            *written = number;
+        });
+}
+
 /// The kept check, if there is a readable one of this format. A missing,
 /// linked, oversized or unreadable file is none. Never on the page's thread.
 pub(super) fn read(path: &Path) -> Option<KeptCheck> {

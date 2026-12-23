@@ -983,7 +983,14 @@ impl App {
         app
     }
     fn send(&mut self, id: u64, command: Command) -> bool {
+        let changes_saves = command.changes_saves();
+        if changes_saves {
+            self.saves_states.change_started(id);
+        }
         if let Err(error) = self.backend.send(id, command) {
+            if changes_saves {
+                self.saves_states.change_finished(id);
+            }
             self.activity.finish(
                 id,
                 "This action could not start. Reopen GUI v2 to retry.".into(),
@@ -1698,7 +1705,10 @@ impl App {
         self.loaded || self.library_failure.is_some()
     }
     fn start_saves_inventory(&mut self) {
-        if self.saves_states.loading || !self.library_ready_for_saves() {
+        if self.saves_states.loading
+            || !self.library_ready_for_saves()
+            || !self.saves_states.changing.is_empty()
+        {
             return;
         }
         self.saves_states.generation = self.saves_states.generation.wrapping_add(1);
@@ -1720,6 +1730,9 @@ impl App {
         // choices and matching states by file name all happen in the worker
         // (review of #780: no filesystem work on this thread).
         let library_stamp = self.saves_states.library_number(&self.library);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.saves_states.cancel = Some(cancel.clone());
+        self.saves_states.started_epoch = Some(self.saves_states.change_epoch);
         if !self.send(
             id,
             Command::PersistentStateInventory {
@@ -1727,6 +1740,8 @@ impl App {
                 snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
                 queued_at: std::time::Instant::now(),
                 library_stamp,
+                change_epoch: self.saves_states.change_epoch,
+                cancel,
                 games: saves_states::name_candidates(&self.library.games),
                 titles: self
                     .library
@@ -3052,6 +3067,7 @@ impl App {
                 Event::Started(id) => self.activity.start(id),
                 Event::Progress { id, progress } => self.activity.update_progress(id, progress),
                 Event::Finished { id, outcome } => {
+                    self.saves_states.change_finished(id);
                     let was_load_job = self.load_job == Some(id);
                     if was_load_job {
                         self.load_job = None;
@@ -3137,16 +3153,26 @@ impl App {
                                     suggestions,
                                     content_hints,
                                     modified,
+                                    change_epoch,
                                     generation,
                                 } => {
                                     if self.saves_states.job == Some(id) {
                                         self.saves_states.job = None;
                                         self.saves_states.loading = false;
+                                        self.saves_states.cancel = None;
                                     }
-                                    if generation == self.saves_states.generation {
+                                    if self.saves_states.accepts_check(generation, change_epoch) {
                                         // A fresh check replaces the kept one whole.
                                         self.saves_states.kept_from = None;
                                         self.saves_states.kept_read = None;
+                                        self.saves_states.recheck_after_change = false;
+                                        // Kept for the next opening: only a check
+                                        // that was shown, written off this thread.
+                                        #[cfg(not(test))]
+                                        save_centre_kept::keep_in_background(
+                                            inventory.clone(),
+                                            modified.clone(),
+                                        );
                                         self.saves_states.inventory = Some(inventory);
                                         self.saves_states.state_names = state_names;
                                         self.saves_states.name_matches = name_matches;
@@ -3175,6 +3201,18 @@ impl App {
                                     } else {
                                         self.activity.finish(id, "An older save inventory was discarded; refresh to check the current locations.".into(), None);
                                     }
+                                }
+                                Payload::SaveCheckSuperseded => {
+                                    if self.saves_states.job == Some(id) {
+                                        self.saves_states.job = None;
+                                        self.saves_states.loading = false;
+                                        self.saves_states.cancel = None;
+                                    }
+                                    self.activity.finish(
+                                        id,
+                                        "An older save check stopped; a newer one replaces it. No files were changed.".into(),
+                                        None,
+                                    );
                                 }
                                 Payload::SaveSnapshotHistory { report, generation } => {
                                     let panel = &mut self.saves_states.snapshots;
