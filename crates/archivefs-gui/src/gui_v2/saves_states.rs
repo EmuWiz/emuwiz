@@ -562,7 +562,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 HERO,
                 super::nav_groups::NavIcon::Card,
                 title,
-                "Your game saves, memory cards and save states in one place.",
+                subtitle,
                 |ui| {
                     if let Some([saves, cards, states]) = counts {
                         let name = |count: usize, one: &'static str, many: &'static str| {
