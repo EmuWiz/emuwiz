@@ -88,9 +88,11 @@ impl VerifiedSystem {
 
     /// For a game filed under `recorded`, matched by `saved` (a current row).
     /// Only a match strong enough to identify a system
-    /// ([`crate::dat::identity::identifies_system`]), from a catalogue of
-    /// exactly the recorded one, counts; a disc's other files are not covered
-    /// by the stamp, so disc sets never do.
+    /// ([`crate::dat::identity::identifies_system`]), or a raw X68000 disk
+    /// matched by its contents
+    /// ([`crate::dat::identity::confirms_x68000_by_dim_contents`]), from a
+    /// catalogue of exactly the recorded one, counts; a disc's other files are
+    /// not covered by the stamp, so disc sets never do.
     ///
     /// This part needs no file: the system such a match may stand for, or
     /// `None` when it cannot stand for one (then the file needs no stamp).
@@ -99,7 +101,8 @@ impl VerifiedSystem {
         recorded: Option<&str>,
     ) -> Option<&'static str> {
         let platform = recorded.and_then(crate::canonical_platform_for_alias)?;
-        (crate::dat::identity::identifies_system(saved)
+        ((crate::dat::identity::identifies_system(saved)
+            || crate::dat::identity::confirms_x68000_by_dim_contents(saved, Some(platform)))
             && saved.disc_members.is_empty()
             && names_system(saved, platform))
         .then_some(platform)
@@ -1510,9 +1513,10 @@ impl CatalogueSet {
             "catalogues": self.catalogues,
         });
         // Raw disks are compared with DIM images now: an answer saved before
-        // that is not the answer the same lists give today.
+        // that is not the answer the same lists give today. (2: nor is one
+        // from before libretro's lists could verify any.)
         if crate::dat::dim_contents::is_x68000(Some(&self.platform)) {
-            set["raw_disks_as_dim"] = true.into();
+            set["raw_disks_as_dim"] = 2.into();
         }
         serde_json::to_vec(&set).unwrap_or_default()
     }

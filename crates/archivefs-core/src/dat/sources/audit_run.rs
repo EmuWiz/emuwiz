@@ -322,6 +322,10 @@ pub struct DatAuditOutcome {
     /// text heuristic. `None` for a combined multi-source audit.
     #[serde(default)]
     pub catalogue_ecosystem: Option<DatEcosystem>,
+    /// Set for a TOSEC list of X68000 disks that EmuWiz itself downloaded,
+    /// going by its own record of that download.
+    #[serde(skip)]
+    pub downloaded_disks: Option<crate::dat::dim_contents::DownloadedDisks>,
     /// A No-Intro representation stated by the DAT header and classified by
     /// the existing importer. `None` means this is not a No-Intro catalogue;
     /// `Some(Unknown)` is an inspected No-Intro catalogue whose header did
@@ -1061,6 +1065,14 @@ pub fn run_dat_audit_with_targets(
         report.summary = combined_summary(&report.entries);
     }
 
+    let downloaded_disks = super::super::dim_contents::is_x68000(request.platform.as_deref())
+        .then(|| {
+            super::super::dim_contents::DownloadedDisks::recorded(
+                &request.dat_path,
+                catalogue_sha256.as_deref()?,
+            )
+        })
+        .flatten();
     let outcome = DatAuditOutcome {
         source_id: request.source_id.clone(),
         source_display_name: request.source_display_name.clone(),
@@ -1076,6 +1088,7 @@ pub fn run_dat_audit_with_targets(
         catalogue_author,
         catalogue_homepage,
         catalogue_ecosystem,
+        downloaded_disks,
         catalogue_variant,
         content: DatAuditContentOutcome {
             selection: content_selection,
@@ -1868,6 +1881,7 @@ pub fn run_combined_dat_audit_with_targets(
         catalogue_author: None,
         catalogue_homepage: None,
         catalogue_ecosystem: None,
+        downloaded_disks: None,
         catalogue_variant: None,
         content: DatAuditContentOutcome {
             selection: ContentSelectionPolicy::AllEntries,
@@ -2030,6 +2044,8 @@ struct LoadedCombinedCatalogue {
     /// evidence path.  This is only a performance gate; every positive match
     /// is still cryptographically checked by `merge_combined_evidence`.
     may_match_lha_slave: bool,
+    /// `(game, file)` where that one file is not, or may not be, the whole game.
+    not_whole: std::collections::HashSet<(String, String)>,
 }
 
 fn load_combined_catalogue(
@@ -2089,6 +2105,20 @@ fn load_combined_catalogue(
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("slave"))
     });
+    let not_whole = parsed
+        .games
+        .iter()
+        .filter(|game| {
+            game.unsupported_structure
+                || game.roms.len() > 1
+                || !game.disks.is_empty()
+                || !game.parts.is_empty()
+        })
+        .flat_map(|game| {
+            let files = game.roms.iter();
+            files.map(|rom| (game.name.clone(), rom.name.clone()))
+        })
+        .collect();
     Ok(LoadedCombinedCatalogue {
         source: source.clone(),
         entries: parsed.source.entry_count,
@@ -2099,6 +2129,7 @@ fn load_combined_catalogue(
         index: DatIndex::build(&parsed),
         names,
         may_match_lha_slave,
+        not_whole,
     })
 }
 
@@ -2568,7 +2599,18 @@ fn audit_combined_archives(
             members,
             combined_identity: None,
         };
-        archive.combined_identity = combined_archive_identity(&archive);
+        // One file is the whole game only where a catalogue that lists it says
+        // so. (A WHDLoad package is known by its slave, never by a disk.)
+        archive.combined_identity = combined_archive_identity(&archive).filter(|identity| {
+            archive.format == "lha"
+                || identity.evidence_sources.iter().any(|source| {
+                    let entry = (source.game_name.clone(), source.rom_name.clone());
+                    catalogues.iter().any(|catalogue| {
+                        catalogue.source.source_id == source.source_id
+                            && !catalogue.not_whole.contains(&entry)
+                    })
+                })
+        });
         archives.push(archive);
     }
     Ok((archives, bytes_hashed))

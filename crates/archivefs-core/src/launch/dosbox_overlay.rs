@@ -725,7 +725,8 @@ impl GameOverlay {
     }
 }
 
-/// The bytes in the files under `folder` (names and sizes only).
+/// The bytes in the files under `folder` (names and sizes only). A folder that
+/// cannot be read counts for nothing, so there may be more.
 #[must_use]
 pub fn bytes_in(folder: &Path) -> u64 {
     let mut total = 0u64;
@@ -740,6 +741,14 @@ pub fn bytes_in(folder: &Path) -> u64 {
         }
     }
     total
+}
+
+/// How much is left of a removal that did not end, for a sentence: a folder
+/// that could not be removed often cannot be read either, so this is the
+/// least it can be. `None` when nothing could be counted.
+#[must_use]
+pub fn least_left(bytes: u64) -> Option<String> {
+    (bytes > 0).then(|| format!("at least {}", super::dosbox_folder_copy::size_words(bytes)))
 }
 
 /// See [`GameOverlay::interrupted_use_again`].
@@ -758,10 +767,66 @@ const BRINGING_BACK: &str = "bringing back ";
 /// refusal of a removal deleted nothing.
 pub const PARTLY_REMOVED: &str = "part of it may already be gone";
 
+/// Deletes a `.removing` folder: what is in its folders first, its own files
+/// last, so that a record in it still says what it was if this is cut off.
+pub(super) fn delete_removed(removing: &Path) -> Result<(), String> {
+    let partly = |error: std::io::Error| partly_removed(removing, &error);
+    for entry in std::fs::read_dir(removing).map_err(partly)? {
+        let entry = entry.map_err(partly)?;
+        if entry.file_type().map_err(partly)?.is_dir() {
+            std::fs::remove_dir_all(entry.path()).map_err(partly)?;
+        }
+    }
+    std::fs::remove_dir_all(removing).map_err(partly)
+}
+
+/// The folders called `.<name>.removing` in `folder`, where `removes` knows
+/// `<name>` as one EmuWiz removes there.
+pub(super) fn unfinished_removals_in(folder: &Path, removes: fn(&str) -> bool) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(removing_name)
+                .is_some_and(removes)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Deletes what is left of exactly this one of [`unfinished_removals_in`],
+/// after writing it down. Returns `<name>` and the bytes freed.
+pub(super) fn finish_removal_in(
+    folder: &Path,
+    removing: &Path,
+    removes: fn(&str) -> bool,
+) -> Result<(String, u64), String> {
+    let name = unfinished_removals_in(folder, removes)
+        .iter()
+        .find(|found| *found == removing)
+        .and_then(|found| removing_name(found.file_name()?.to_str()?))
+        .ok_or("that unfinished removal is no longer there")?
+        .to_owned();
+    let bytes = bytes_in(removing);
+    journal(
+        folder,
+        &format!("removal finished by the player: {name} ({bytes} bytes were left)"),
+    )?;
+    delete_removed(removing)?;
+    Ok((name, bytes))
+}
+
 fn partly_removed(removing: &Path, error: &std::io::Error) -> String {
     format!(
-        "{PARTLY_REMOVED} ({error}). What is left ({}) is in {}",
-        super::dosbox_folder_copy::size_words(bytes_in(removing)),
+        "{PARTLY_REMOVED} ({error}). What is left{} is in {}",
+        least_left(bytes_in(removing)).map_or_else(String::new, |least| format!(" ({least})")),
         removing.display()
     )
 }
@@ -899,7 +964,7 @@ impl GameOverlay {
         ) {
             return Err(put_back(&removing, folder, &error));
         }
-        std::fs::remove_dir_all(&removing).map_err(|error| partly_removed(&removing, &error))?;
+        delete_removed(&removing)?;
         // The small note beside a moved-aside copy goes with it.
         let _ = std::fs::remove_file(aside_record(folder));
         Ok(bytes)
@@ -912,45 +977,21 @@ impl GameOverlay {
     /// deleted before the player asks for it.
     #[must_use]
     pub fn unfinished_removals(&self) -> Vec<PathBuf> {
-        let mut found: Vec<PathBuf> = std::fs::read_dir(&self.folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .and_then(removing_name)
-                    .is_some_and(|name| {
-                        name.starts_with(super::dosbox_folder_copy::PARTIAL_PREFIX)
-                            || set_aside_name(name, "upper").is_some()
-                            || set_aside_name(name, COPY_FOLDER).is_some()
-                    })
-                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            })
-            .map(|entry| entry.path())
-            .collect();
-        found.sort();
-        found
+        unfinished_removals_in(&self.folder, Self::removes)
+    }
+
+    /// Whether [`Self::remove_folder`] is ever given something of this name.
+    fn removes(name: &str) -> bool {
+        name.starts_with(super::dosbox_folder_copy::PARTIAL_PREFIX)
+            || set_aside_name(name, "upper").is_some()
+            || set_aside_name(name, COPY_FOLDER).is_some()
     }
 
     /// Deletes what is left of exactly this one of
     /// [`Self::unfinished_removals`], after the player confirmed it. Written
     /// down first. Returns the bytes freed.
     pub fn finish_removal(&self, removing: &Path) -> Result<u64, String> {
-        let name = self
-            .unfinished_removals()
-            .iter()
-            .find(|found| *found == removing)
-            .and_then(|found| removing_name(found.file_name()?.to_str()?))
-            .ok_or("that unfinished removal is no longer there")?
-            .to_owned();
-        let bytes = bytes_in(removing);
-        journal(
-            &self.folder,
-            &format!("removal finished by the player: {name} ({bytes} bytes were left)"),
-        )?;
-        std::fs::remove_dir_all(removing).map_err(|error| partly_removed(removing, &error))?;
+        let (name, bytes) = finish_removal_in(&self.folder, removing, Self::removes)?;
         let _ = std::fs::remove_file(aside_record(&self.folder.join(name)));
         Ok(bytes)
     }
