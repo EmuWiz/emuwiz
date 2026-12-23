@@ -1,4 +1,7 @@
-use super::{Action, How, SetupGame, emulator_panel, firmware_key, firmware_panel, rows};
+use super::{
+    Action, How, SetupGame, emulator_panel, firmware_key, firmware_panel, how_text,
+    launch_check_answer, rows,
+};
 use crate::gui_v2::tests::lifecycle_fixture;
 use archivefs_core::emulator_candidates::RetroArchCores;
 use archivefs_core::emulator_lifecycle::LifecycleState::InstalledCurrent;
