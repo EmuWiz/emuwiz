@@ -223,6 +223,17 @@ pub(super) enum Command {
     LibraryFolders {
         action: super::library_folders_page::FolderAction,
     },
+    /// The person's choice of title for a file whose exact bytes match
+    /// several entries, and its Undo.
+    ChooseTitle {
+        archive_id: i64,
+        source_id: String,
+        title: String,
+    },
+    UndoTitleChoice {
+        archive_id: i64,
+        source_id: String,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -397,6 +408,9 @@ pub(super) enum Command {
     /// can be observed deterministically.
     #[cfg(test)]
     Block(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
+    /// The same, among the page reads.
+    #[cfg(test)]
+    PageBlock(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>),
 }
 
 impl Command {
@@ -418,6 +432,8 @@ impl Command {
             Command::Verify { .. } => "Verify",
             Command::ScanDuplicates { .. } => "ScanDuplicates",
             Command::LoadIdentityKnowledge { .. } => "LoadIdentityKnowledge",
+            Command::ChooseTitle { .. } => "ChooseTitle",
+            Command::UndoTitleChoice { .. } => "UndoTitleChoice",
             Command::AssignSystem { .. } => "AssignSystem",
             Command::FolderSystems { .. } => "FolderSystems",
             Command::LibraryFolders { .. } => "LibraryFolders",
@@ -464,6 +480,53 @@ impl Command {
             Command::UntiedSaveCheck { .. } => "UntiedSaveCheck",
             #[cfg(test)]
             Command::Block(..) => "Block",
+            #[cfg(test)]
+            Command::PageBlock(..) => "PageBlock",
+        }
+    }
+
+    /// Only read, for the page being looked at: see [`super::page_reads`].
+    pub(super) fn is_page_read(&self) -> bool {
+        use super::{confirmed_folders_page as systems, library_folders_page as folders};
+        match self {
+            Command::Detail { .. }
+            | Command::DiscLookup { .. }
+            | Command::LoadIdentityKnowledge { .. }
+            | Command::BuildProblemSummary { .. } => true,
+            Command::FolderSystems { action } => matches!(
+                action,
+                systems::FolderAction::Load
+                    | systems::FolderAction::Review(..)
+                    | systems::FolderAction::Effect(..)
+            ),
+            Command::LibraryFolders { action } => matches!(action, folders::FolderAction::Load),
+            #[cfg(test)]
+            Command::PageBlock(..) => true,
+            _ => false,
+        }
+    }
+
+    /// The same page read once more, for those that open the database.
+    pub(super) fn read_again(&self) -> Option<Self> {
+        match self {
+            Command::Detail { game, generation } => Some(Command::Detail {
+                game: game.clone(),
+                generation: *generation,
+            }),
+            Command::LoadIdentityKnowledge { archive_id } => Some(Command::LoadIdentityKnowledge {
+                archive_id: *archive_id,
+            }),
+            Command::FolderSystems { action } if self.is_page_read() => {
+                Some(Command::FolderSystems {
+                    action: action.clone(),
+                })
+            }
+            Command::LibraryFolders { action } if self.is_page_read() => {
+                Some(Command::LibraryFolders {
+                    action: action.clone(),
+                })
+            }
+            _ => None,
         }
     }
 
@@ -535,6 +598,12 @@ pub(super) enum Payload {
         archive_id: i64,
     },
     SystemAssigned {
+        archive_id: i64,
+    },
+    TitleChosen {
+        archive_id: i64,
+    },
+    TitleChoiceUndone {
         archive_id: i64,
     },
     FolderSystems(super::confirmed_folders_page::FolderSystems),
@@ -683,6 +752,18 @@ pub(super) enum Event {
         id: u64,
         outcome: Result<Payload, String>,
     },
+    /// A library load's first part: every game, its catalogue results still
+    /// to come. The same load then finishes with the whole library.
+    FirstRows {
+        id: u64,
+        library: SharedLibrary,
+    },
+    /// The rest of that load failed: the same rows, no longer waiting and
+    /// verified by nothing. The load then finishes with its error.
+    RestFailed {
+        id: u64,
+        library: SharedLibrary,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -804,6 +885,9 @@ pub(super) struct Backend {
     list_answers: Option<Sender<Event>>,
     #[cfg_attr(not(test), allow(dead_code))]
     list_worker: Option<std::thread::JoinHandle<()>>,
+    page_reads: super::page_reads::PageReads,
+    /// `None` when it could not be started: the queue then reads the pages.
+    page_reader: Option<std::thread::JoinHandle<()>>,
     wake: Sender<()>,
     /// Test seam: a raw request channel standing in for the worker, so a
     /// test can read the exact command the App sent. Never set in production.
@@ -881,6 +965,7 @@ impl Drop for Backend {
     fn drop(&mut self) {
         super::installed_retry::RETRIER.close();
         self.close_list_lane();
+        self.page_reads.close();
     }
 }
 
@@ -892,10 +977,13 @@ impl Drop for Backend {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.close_list_lane();
-        if let Some(list_worker) = self.list_worker.take()
-            && !std::thread::panicking()
-        {
-            let _ = list_worker.join();
+        self.page_reads.close();
+        for lane in [self.list_worker.take(), self.page_reader.take()] {
+            if let Some(lane) = lane
+                && !std::thread::panicking()
+            {
+                let _ = lane.join();
+            }
         }
         let Some(worker) = self.worker.take() else {
             return;
@@ -922,6 +1010,13 @@ impl Drop for Backend {
     }
 }
 
+/// Runs `work` and contains a panic in it (a third-party decoder's, say) at
+/// the worker's edge.
+pub(super) fn contained(work: impl FnOnce() -> Result<Payload, String>) -> Result<Payload, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("The background operation stopped unexpectedly.".into()))
+}
+
 impl Backend {
     pub fn start(context: eframe::egui::Context) -> Self {
         let (wake, tokens) = mpsc::channel::<()>();
@@ -933,6 +1028,14 @@ impl Backend {
             std::thread::Builder::new()
                 .name("game-list".into())
                 .spawn_worker_thread(move || run_list_lane(lane, sent, repaint))
+                .ok()
+        };
+        let page_reads = super::page_reads::PageReads::default();
+        let page_reader = {
+            let (lane, sent, repaint) = (page_reads.clone(), answers.clone(), context.clone());
+            std::thread::Builder::new()
+                .name("page-reads".into())
+                .spawn_worker_thread(move || lane.run(sent, repaint))
                 .ok()
         };
         let list_answers = list_worker.is_some().then(|| answers.clone());
@@ -1005,6 +1108,8 @@ impl Backend {
             list_lane,
             list_answers,
             list_worker,
+            page_reads,
+            page_reader,
             wake,
             raw: None,
             rx,
@@ -1021,6 +1126,8 @@ impl Backend {
             list_lane: ListLane::default(),
             list_answers: None,
             list_worker: None,
+            page_reads: Default::default(),
+            page_reader: None,
             wake,
             raw: Some(requests),
             rx,
@@ -1038,6 +1145,8 @@ impl Backend {
             list_lane: ListLane::default(),
             list_answers: None,
             list_worker: None,
+            page_reads: Default::default(),
+            page_reader: None,
             wake,
             raw: None,
             rx,
@@ -1073,6 +1182,10 @@ impl Backend {
             {
                 let _ = answers.send(answer);
             }
+            return Ok(());
+        }
+        if self.page_reader.is_some() && command.is_page_read() {
+            self.page_reads.add(id, command);
             return Ok(());
         }
         self.queues
@@ -1111,7 +1224,11 @@ fn clear_unfinished_safety_copies(path: &std::path::Path) {
     });
 }
 
-fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload, String> {
+pub(super) fn execute(
+    id: u64,
+    command: Command,
+    answers: &Sender<Event>,
+) -> Result<Payload, String> {
     match command {
         Command::NativeRomm(work) => {
             super::native_workflows::native_romm::run(*work);
@@ -1325,12 +1442,48 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             // What RPCS3 has installed now, before the Library is read:
             // looked at off this thread and waited for a few seconds at most.
             super::installed_look::sync_installed_games(&path);
-            // The start-up catalogue check gets a short wait only; its later
-            // verdicts read the library again.
-            crate::dat_catalogue_picker::wait_for_startup_catalogue_check();
-            // Read before the list is: a verdict saved after this reloads.
-            let verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
-            let mut library = load_library(&path)?;
+            // The games first: the window can show them while their saved
+            // catalogue results are read.
+            let (first, rest) = library_first_rows(&path)?;
+            let mut verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
+            let mut library = match rest {
+                None => first,
+                Some(rest) => {
+                    let shown = Arc::new(first);
+                    let _ = answers.send(Event::FirstRows {
+                        id,
+                        library: shown.clone(),
+                    });
+                    // The start-up catalogue check gets a short wait only; its
+                    // later verdicts read the library again.
+                    crate::dat_catalogue_picker::wait_for_startup_catalogue_check();
+                    // Read before the evidence is: a verdict saved after this
+                    // reads the library again.
+                    verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
+                    let catalogues = archivefs_core::dat::sources::default_dat_sources_config_path(
+                    )
+                    .map(|path| {
+                        archivefs_core::dat::configured_catalogues::load_configured_catalogues(
+                            &path,
+                        )
+                    })
+                    .unwrap_or_default();
+                    // The window holds the first part: this read goes on with
+                    // its own copy, in the same order.
+                    let mut library = Arc::unwrap_or_clone(shown);
+                    if let Err(error) = library_add_the_rest(&mut library, rest, &path, &catalogues)
+                    {
+                        // The rows shown stay; they stop waiting, unverified.
+                        library.checks_failed();
+                        let _ = answers.send(Event::RestFailed {
+                            id,
+                            library: Arc::new(library),
+                        });
+                        return Err(error);
+                    }
+                    library
+                }
+            };
             library.catalogue_verdicts = verdicts;
             library.sources = sources;
             library.scan_warning = scan_warning;
@@ -1418,6 +1571,23 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::identity_review_page::assign_system_at(&path, &archive_path, &platform)?;
             Ok(Payload::SystemAssigned { archive_id })
+        }
+        Command::ChooseTitle {
+            archive_id,
+            source_id,
+            title,
+        } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            super::identity_review_page::choose_title_at(&path, archive_id, &source_id, &title)?;
+            Ok(Payload::TitleChosen { archive_id })
+        }
+        Command::UndoTitleChoice {
+            archive_id,
+            source_id,
+        } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            super::identity_review_page::undo_title_at(&path, archive_id, &source_id)?;
+            Ok(Payload::TitleChoiceUndone { archive_id })
         }
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;
@@ -1525,7 +1695,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             Ok(Payload::DuplicateApplied(Box::new(record)))
         }
         #[cfg(test)]
-        Command::Block(gate) => {
+        Command::Block(gate) | Command::PageBlock(gate) => {
             let (open, signal) = &*gate;
             let mut open = open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             while !*open {
@@ -2042,9 +2212,28 @@ pub(super) fn load_library_with_catalogues(
         archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
     >,
 ) -> Result<Library, String> {
+    let (mut library, rest) = library_first_rows(path)?;
+    if let Some(rest) = rest {
+        library_add_the_rest(&mut library, rest, path, sources)?;
+    }
+    Ok(library)
+}
+
+/// What the second part of a library read needs from the first.
+pub(super) struct LibraryRest {
+    database: Database,
+    gate: archivefs_core::bounded_paths::PathGate,
+    start: Instant,
+}
+
+/// The first part of a library read: every game row, ready to select,
+/// scroll, search and open, with its catalogue results still to come
+/// ([`Library::checks_pending`]). `None` for the rest when there is no
+/// library file (nothing more to read).
+pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<LibraryRest>), String> {
     let start = Instant::now();
     if !path.exists() {
-        return Ok(Library::default());
+        return Ok((Library::default(), None));
     }
     use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     // A library from the version before is read as it is; the app asks
@@ -2101,24 +2290,6 @@ pub(super) fn load_library_with_catalogues(
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
     let gate = archivefs_core::bounded_paths::PathGate::new();
-    // Saved sets are shown only while they still count. Reading them is
-    // never a reason for the library not to load.
-    let (mut saved_media_sets, saved_disc_files) =
-        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
-            &database, &archives, sources, &gate,
-        )
-        .unwrap_or_else(|error| {
-            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
-            Default::default()
-        });
-    // The player's own confirmed orders follow; a verified set always wins.
-    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
-        path,
-        &archives,
-        &saved_media_sets,
-        &gate,
-    );
-    saved_media_sets.extend(confirmed);
     let mut library =
         Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
             let file = path.to_path_buf();
@@ -2143,13 +2314,75 @@ pub(super) fn load_library_with_catalogues(
             .is_some_and(|row| row.last_check == archivefs_core::InstalledCheck::CouldNotBeChecked);
     }
     library.installed = installed;
-    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
-    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
-    library.confirmed_orders_problem = confirmed_orders_problem;
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,
     };
+    library.upgrade = upgrade;
+    library.mark_checks_pending();
+    library.verification = super::library::VerificationCounts::of(&library.games);
+    library.load_ms = start.elapsed().as_millis();
+    log::debug!(
+        "gui_v2 library: first rows, {} games, {} ms",
+        library.games.len(),
+        library.load_ms
+    );
+    Ok((
+        library,
+        Some(LibraryRest {
+            database,
+            gate,
+            start,
+        }),
+    ))
+}
+
+/// The rest of a library read, onto the first part: multi-disc sets and
+/// every saved catalogue result, judged as before. Games keep their order.
+pub(super) fn library_add_the_rest(
+    library: &mut Library,
+    rest: LibraryRest,
+    path: &Path,
+    sources: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+) -> Result<(), String> {
+    let LibraryRest {
+        database,
+        gate,
+        start,
+    } = rest;
+    // Every row the first part read (shown, older location, retired).
+    let archives: Vec<archivefs_core::PersistedArchive> = library
+        .games
+        .iter()
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .map(|game| game.archive.clone())
+        .collect();
+    // Saved sets are shown only while they still count. Reading them is
+    // never a reason for the library not to load.
+    let (mut saved_media_sets, saved_disc_files) =
+        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
+            &database, &archives, sources, &gate,
+        )
+        .unwrap_or_else(|error| {
+            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
+            Default::default()
+        });
+    // The player's own confirmed orders follow; a verified set always wins.
+    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
+        path,
+        &archives,
+        &saved_media_sets,
+        &gate,
+    );
+    drop(archives);
+    saved_media_sets.extend(confirmed);
+    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
+    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
+    library.confirmed_orders_problem = confirmed_orders_problem;
     let dat_evidence = database
         .current_library_dat_evidence_within(sources, &gate)
         .map_err(|error| error.to_string())?;
@@ -2206,7 +2439,7 @@ pub(super) fn load_library_with_catalogues(
             library.games[index].screenscraper = Some(enrichment);
         }
     }
-    library.upgrade = upgrade;
+    library.checks_done();
     library.verification = super::library::VerificationCounts::of(&library.games);
     library.load_ms = start.elapsed().as_millis();
     log::debug!(
@@ -2214,11 +2447,18 @@ pub(super) fn load_library_with_catalogues(
         library.games.len(),
         library.load_ms
     );
-    Ok(library)
+    Ok(())
 }
 
 fn load_detail(game: &Game) -> Result<Detail, String> {
-    let metadata = fs::metadata(&game.archive.absolute_path).ok();
+    // A mount that does not answer is given up after a few seconds (the file
+    // then counts as changed: no saved region), never holding the lane.
+    let path = game.archive.absolute_path.clone();
+    let metadata = archivefs_core::bounded_paths::PathGate::new()
+        .ask(&game.archive.absolute_path, move || {
+            fs::metadata(&path).ok()
+        })
+        .flatten();
     let unchanged = metadata.as_ref().is_some_and(|metadata| {
         Some(metadata.len()) == game.archive.size_bytes
             && metadata

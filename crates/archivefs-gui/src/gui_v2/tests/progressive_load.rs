@@ -1,0 +1,372 @@
+//! A library load shows every game first and completes their catalogue
+//! results in place. Until then nothing reads as verified, failed or "no
+//! match", and completing the rows keeps the person's place.
+use super::*;
+use crate::gui_v2::dat_exact_tests::{audit_and_save, catalogues, fixture as dat_fixture, names};
+use crate::gui_v2::library::{CHECKING, CHECKING_CATALOGUE, CHECKING_MATCHES};
+
+fn ids(library: &Library) -> Vec<i64> {
+    library.games.iter().map(|game| game.archive.id).collect()
+}
+
+#[test]
+fn first_rows_never_say_verified_and_the_rest_completes_them_in_the_same_order() {
+    let temp = dat_fixture(&names(5));
+    audit_and_save(&temp);
+    let whole = crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap();
+    assert!(whole.settled());
+    let verified: Vec<i64> = (whole.games.iter())
+        .filter(|game| game.dat_exact.is_some())
+        .map(|game| game.archive.id)
+        .collect();
+    assert!(!verified.is_empty(), "the fixture has verified games");
+
+    let (mut first, rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    assert_eq!(ids(&first), ids(&whole), "every game, in the final order");
+    assert!(first.checks_pending() && !first.settled());
+    for game in &first.games {
+        assert!(game.dat_exact.is_none());
+        assert_eq!(game.dat_identity_summary(), CHECKING);
+        assert_ne!(game.identity_summary(), "Verified");
+        assert_ne!(game.identity_summary(), "No catalogue match");
+        if !game.identified {
+            assert_eq!(game.status(), CHECKING_CATALOGUE);
+        }
+    }
+    assert_eq!(first.verification.text(), CHECKING_MATCHES);
+    let problems = super::problems::ProblemSummary::from_library(&first, None);
+    assert!(problems.checks_pending, "no Problems figure is final yet");
+
+    super::backend::library_add_the_rest(
+        &mut first,
+        rest.expect("more to read"),
+        &temp.db,
+        &catalogues(&temp.db).unwrap(),
+    )
+    .unwrap();
+    assert!(first.settled());
+    assert_eq!(ids(&first), ids(&whole));
+    for game in &first.games {
+        assert!(!game.checks_pending);
+        assert_eq!(
+            game.dat_exact.is_some(),
+            verified.contains(&game.archive.id),
+            "the same verdicts as a whole load"
+        );
+    }
+    assert_eq!(first.verification, whole.verification);
+}
+
+#[test]
+fn completing_the_first_rows_keeps_the_open_game_and_replaces_the_library_once() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(3));
+    audit_and_save(&temp);
+    let (first, rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let mut whole = first.clone();
+    super::backend::library_add_the_rest(
+        &mut whole,
+        rest.unwrap(),
+        &temp.db,
+        &catalogues(&temp.db).unwrap(),
+    )
+    .unwrap();
+
+    let mut app = fixture(&context);
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    let number = app.library_number;
+    app.first_rows_arrived(id, Arc::new(first));
+    assert_eq!(app.library_number, number + 1);
+    assert!(app.loaded && app.library.checks_pending());
+    let open = app.library.games[1].archive.id;
+    app.router.current = Route::Game(open);
+    app.browse_play.indices = Arc::new((0..app.library.games.len()).collect());
+
+    app.library_loaded(id, Arc::new(whole));
+    assert_eq!(app.library_number, number + 1, "completed in place");
+    assert_eq!(app.router.current, Route::Game(open), "Details stay open");
+    assert!(app.library.settled());
+    assert!(app.browse_play.place.is_some(), "the list position is kept");
+}
+
+#[test]
+fn a_press_on_find_duplicates_waits_for_the_catalogue_results() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(2));
+    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let mut app = fixture(&context);
+    app.first_rows_arrived(1, Arc::new(first));
+    app.start_duplicate_scan();
+    assert!(
+        app.duplicate_job.is_none(),
+        "nothing compared without hashes"
+    );
+    assert!(app.duplicates_after_checks);
+    // Problems are not counted from games still being checked.
+    app.start_problem_summary();
+    assert!(
+        app.problem_summary_job.is_none(),
+        "not started before the results"
+    );
+}
+
+#[test]
+fn first_rows_are_shown_only_for_the_current_load_and_never_over_a_shown_library() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(2));
+    audit_and_save(&temp);
+    let whole = crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap();
+    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let first = Arc::new(first);
+    let mut app = fixture(&context);
+    // A start: no library on screen yet (the fixture has one).
+    app.loaded = false;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+
+    // An older load's part is dropped.
+    app.load_job = Some(5);
+    sender
+        .send(super::backend::Event::FirstRows {
+            id: 4,
+            library: first.clone(),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(!app.loaded, "not the load the window waits for");
+
+    // A reload of a library on screen keeps its verdicts until it is whole.
+    app.library = Arc::new(whole);
+    app.loaded = true;
+    sender
+        .send(super::backend::Event::FirstRows {
+            id: 5,
+            library: first,
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.library.settled());
+    assert!(
+        app.library
+            .games
+            .iter()
+            .any(|game| game.dat_exact.is_some())
+    );
+}
+
+#[test]
+fn folder_pages_read_again_once_at_completion_not_for_the_first_rows() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(2));
+    audit_and_save(&temp);
+    let (first, rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let mut whole = first.clone();
+    super::backend::library_add_the_rest(
+        &mut whole,
+        rest.unwrap(),
+        &temp.db,
+        &catalogues(&temp.db).unwrap(),
+    )
+    .unwrap();
+    let mut app = fixture(&context);
+    // A start: no library on screen yet (the fixture has one).
+    app.loaded = false;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.load_job = Some(id);
+    app.folder_systems.loaded = true;
+    app.library_folders.loaded = true;
+    sender
+        .send(super::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(
+        app.loaded && app.library.checks_pending(),
+        "first rows shown"
+    );
+    assert!(
+        app.folder_systems.loaded && app.library_folders.loaded,
+        "not read again yet"
+    );
+    sender
+        .send(super::backend::Event::Finished {
+            id,
+            outcome: Ok(super::backend::Payload::Library(Arc::new(whole))),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.library.settled());
+    assert!(
+        !app.folder_systems.loaded && !app.library_folders.loaded,
+        "read again once"
+    );
+}
+
+#[test]
+fn when_the_rest_fails_the_shown_rows_stop_waiting_unverified_and_the_banner_says_part_loaded() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(3));
+    audit_and_save(&temp);
+    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let mut failed = first.clone();
+    failed.checks_failed();
+    let mut app = fixture(&context);
+    // A start: no library on screen yet (the fixture has one).
+    app.loaded = false;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.load_job = Some(id);
+    sender
+        .send(super::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    let pressed = app.library.games[0].archive.id;
+    crate::gui_v2::browse_play::remember_play(
+        &mut app.browse_play.play_after_checks,
+        pressed,
+        std::time::Instant::now(),
+        1,
+    );
+    sender
+        .send(super::backend::Event::RestFailed {
+            id,
+            library: Arc::new(failed),
+        })
+        .unwrap();
+    sender
+        .send(super::backend::Event::Finished {
+            id,
+            outcome: Err("database is locked".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.loaded && app.library_failure.is_some());
+    assert!(app.library.results_failed() && app.library.settled());
+    for game in &app.library.games {
+        assert!(!game.checks_pending, "no longer Checking…");
+        assert!(game.dat_exact.is_none(), "verified by nothing");
+        assert_ne!(game.dat_identity_summary(), "Verified");
+        assert_ne!(game.dat_identity_summary(), CHECKING);
+    }
+    assert_eq!(
+        app.library.verification.text(),
+        crate::gui_v2::library::MATCHES_NOT_READ
+    );
+    assert!(
+        app.browse_play.play_after_checks.is_none(),
+        "nothing starts"
+    );
+    assert_eq!(
+        app.browse_play.play_checked_note,
+        Some((pressed, crate::gui_v2::browse_play::PLAY_NOT_CHECKED))
+    );
+    // The banner names the partial load, with Retry.
+    app.router.current = Route::BrowsePlay;
+    frame(&context, &mut app, [1400.0, 900.0]);
+    let shown = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(
+        shown
+            .iter()
+            .any(|line| line == crate::gui_v2::library::PART_LOADED)
+    );
+    assert!(shown.iter().any(|line| line == "Retry"));
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("Showing the last game list"))
+    );
+}
+
+mod remembered_play {
+    use crate::gui_v2::browse_play::{
+        PLAY_AFTER_CHECKS_AT_MOST, RememberedStep as Step, remember_play, remembered_play_step,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_press_starts_once_when_the_answer_comes_in_time_and_the_card_stayed_in_front() {
+        let at = Instant::now();
+        let mut memory = None;
+        remember_play(&mut memory, 7, at, 10);
+        // A second quick press keeps the first: still one game.
+        remember_play(&mut memory, 7, at + Duration::from_millis(150), 11);
+        for pass in 12..20 {
+            let step = remembered_play_step(&mut memory, 7, false, false, at, pass, true);
+            assert_eq!(step, Step::Wait);
+        }
+        let done = at + Duration::from_secs(3);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, done, 20, true),
+            Step::Start
+        );
+        // The memory is used up: the next frame starts nothing.
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, done, 21, true),
+            Step::Wait
+        );
+    }
+
+    #[test]
+    fn a_dialog_or_another_page_meanwhile_asks_instead_of_starting_behind_it() {
+        let at = Instant::now();
+        // A dialog over the card while it was checked.
+        let mut memory = None;
+        remember_play(&mut memory, 7, at, 10);
+        remembered_play_step(&mut memory, 7, false, false, at, 11, false);
+        let done = at + Duration::from_secs(2);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, done, 12, false),
+            Step::Ask
+        );
+        // Another page: the card was not drawn for many frames.
+        let mut memory = None;
+        remember_play(&mut memory, 7, at, 10);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, done, 400, true),
+            Step::Ask
+        );
+    }
+
+    #[test]
+    fn a_long_check_asks_and_a_refused_play_or_another_game_starts_nothing() {
+        let at = Instant::now();
+        let mut memory = None;
+        remember_play(&mut memory, 7, at, 10);
+        let late = at + PLAY_AFTER_CHECKS_AT_MOST + Duration::from_secs(1);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, true, late, 11, true),
+            Step::Ask
+        );
+        // The usual rules refuse Play (a fix first): nothing starts.
+        remember_play(&mut memory, 7, at, 10);
+        assert_eq!(
+            remembered_play_step(&mut memory, 7, true, false, at, 11, true),
+            Step::Wait
+        );
+        assert!(memory.is_none());
+        // Another game selected drops the press.
+        remember_play(&mut memory, 7, at, 10);
+        remembered_play_step(&mut memory, 8, false, false, at, 11, true);
+        assert!(memory.is_none());
+    }
+}
