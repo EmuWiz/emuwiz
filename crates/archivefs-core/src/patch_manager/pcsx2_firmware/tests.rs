@@ -1958,3 +1958,102 @@ fn a_private_home_folder_is_never_opened_as_a_folder_for_a_bios() {
         );
     }
 }
+
+/// The two real isolated starts, rebuilt in a fixture: the arguments the code
+/// makes must be exactly what those starts were given (run-args.txt of the
+/// cases `ownerchoose` and `linkfiles`).
+#[test]
+fn the_arguments_equal_those_of_the_two_real_starts() {
+    let game = |root: &std::path::Path| root.join("games/ps2/Shadow/Shadow.iso");
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let render = |game: &std::path::Path, grants: &[PathBuf]| -> Vec<String> {
+        start_arguments(game, grants)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    };
+
+    // Case ownerchoose: 80 BIOS files in ps2/, every one a relative link to `..`.
+    let root = fixture_root("real-start-owner");
+    let bios = root.join("[BIOS]/bios");
+    let ps2 = bios.join("ps2");
+    fs::create_dir_all(&ps2).unwrap();
+    let mut records = Vec::new();
+    for n in 0..80u8 {
+        let bytes = big_bios(n);
+        write_bios(&bios, &format!("b{n}.bin"), &bytes);
+        symlink(format!("../b{n}.bin"), ps2.join(format!("b{n}.bin"))).unwrap();
+        if n < 2 {
+            records.push(record_for("x", &bytes));
+        }
+    }
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = ps2-0200ed-20040614.bin\n",
+            ps2.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &records);
+    assert!(selection.picks_itself, "{selection:?}");
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    let iso = game(&root);
+    let canonical = |p: &std::path::Path| fs::canonicalize(p).unwrap().display().to_string();
+    assert_eq!(
+        render(&iso, &grants),
+        vec![
+            "run".to_string(),
+            format!("--filesystem={}:ro", iso.parent().unwrap().display()),
+            format!("--filesystem={}:ro", lexical_normal(&ps2).display()),
+            format!("--filesystem={}:ro", canonical(&bios)),
+            "net.pcsx2.PCSX2".to_string(),
+            iso.display().to_string(),
+        ],
+        "ownerchoose: game folder, the ps2 folder, the folder the links lead to"
+    );
+    fs::remove_dir_all(&root).unwrap();
+
+    // Case linkfiles: three absolute links to files in one other folder.
+    let root = fixture_root("real-start-linkfiles");
+    let store = root.join("[BIOS]/bios");
+    let dir = root.join("biosdir");
+    fs::create_dir_all(&dir).unwrap();
+    let names = [
+        "ps2_scph50008.bin",
+        "ps2_scph75000.bin",
+        "ps2_scph90005_0220.bin",
+    ];
+    for (n, name) in names.iter().enumerate() {
+        write_bios(&store, name, &big_bios(100 + n as u8));
+        symlink(store.join(name), dir.join(name)).unwrap();
+    }
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = ps2-0200ed-20040614.bin\n",
+            dir.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[]);
+    assert!(selection.picks_itself, "{selection:?}");
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    let iso = game(&root);
+    let mut expected = vec![
+        "run".to_string(),
+        format!("--filesystem={}:ro", iso.parent().unwrap().display()),
+        format!("--filesystem={}:ro", lexical_normal(&dir).display()),
+    ];
+    for name in names {
+        expected.push(format!("--filesystem={}:ro", canonical(&store.join(name))));
+    }
+    expected.push("net.pcsx2.PCSX2".to_string());
+    expected.push(iso.display().to_string());
+    assert_eq!(
+        render(&iso, &grants),
+        expected,
+        "linkfiles: game folder, the folder, then the three real files"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
