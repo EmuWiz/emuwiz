@@ -13495,6 +13495,9 @@ fn set_up_for_a_missing_emulator_opens_where_its_program_is_chosen() {
     };
     assert!(seen("Cemu"), "its card is not in view");
     assert!(seen("WiiU"), "the card in view is not the one to set up");
+    // And what to do next is on the card itself.
+    assert!(seen("Look for it now"), "no way to look for the emulator");
+    assert!(seen("Official page"), "no way to get the emulator");
 }
 
 /// "Set up" on an emulator's tile opens Emulator Setup at that emulator's

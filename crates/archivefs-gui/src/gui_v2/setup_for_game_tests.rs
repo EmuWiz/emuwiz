@@ -43,6 +43,26 @@ fn with_retroarch_installed_a_missing_core_comes_from_the_core_downloader() {
     );
 }
 
+/// Wii U has no written order of preference, but EmuWiz starts Cemu for it.
+#[test]
+fn a_system_emuwiz_can_start_is_never_called_unknown() {
+    let found = rows("WiiU", &[], &RetroArchCores::default());
+    assert_eq!(found[0].name, "Cemu");
+    assert!(matches!(found[0].how, How::Official { url } if url.contains("cemu")));
+    let installed = [lifecycle_fixture("Cemu", InstalledCurrent, 1)];
+    let found = rows("WiiU", &installed, &RetroArchCores::default());
+    assert_eq!(found[0].how, How::Ready);
+    for system in archivefs_core::launch::LAUNCH_COMPATIBILITY {
+        let found = rows(system.platform_id, &[], &RetroArchCores::default());
+        assert!(!found.is_empty(), "{}", system.platform_id);
+        assert!(
+            found.iter().all(|row| row.name != "Supported emulator"),
+            "{}",
+            system.platform_id
+        );
+    }
+}
+
 #[test]
 fn an_emulator_without_a_known_download_is_a_plain_manual_install() {
     let found = rows("Atari2600", &[], &RetroArchCores::default());

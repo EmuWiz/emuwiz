@@ -134,7 +134,10 @@ pub(crate) enum EmulatorSetupAction {
     StartXeniaOnce(std::path::PathBuf),
 }
 
-fn adapter_name(adapter_id: &str) -> &'static str {
+/// An emulator nothing has looked for yet; its card has the button that does.
+const NOT_LOOKED_FOR: &str = "EmuWiz has not looked for it on this computer yet.";
+
+pub(crate) fn adapter_name(adapter_id: &str) -> &'static str {
     match adapter_id {
         "amiga_whdload" => "Amiga WHDLoad",
         "amiberry" => "Amiberry",
@@ -248,7 +251,7 @@ fn candidate_from_mapping(
             adapter_id,
             name,
             state: CandidateState::NotChecked,
-            reason: "Run an emulator check to inspect this candidate.".to_string(),
+            reason: NOT_LOOKED_FOR.to_string(),
             evidence: Vec::new(),
         };
     };
@@ -745,6 +748,30 @@ pub(crate) fn show(
                                 .open(focused.then_some(true))
                                 .show(ui, |ui| {
                             ui.label(&candidate.reason);
+                            if candidate.reason == NOT_LOOKED_FOR
+                                && ui
+                                    .add_enabled(
+                                        !checking,
+                                        egui::Button::new(if checking {
+                                            "Looking for it…"
+                                        } else {
+                                            "Look for it now"
+                                        }),
+                                    )
+                                    .clicked()
+                            {
+                                action = Some(EmulatorSetupAction::CheckEmulators);
+                            }
+                            if matches!(
+                                candidate.state,
+                                CandidateState::NotChecked | CandidateState::NeedsSetup
+                            ) && let Some(download) =
+                                archivefs_core::emulator_download::emulator_download_spec(
+                                    candidate.adapter_id,
+                                )
+                            {
+                                ui.hyperlink_to("Official page", download.project_url);
+                            }
                             if let Some(emulator) =
                                 OverridableEmulator::from_adapter_id(candidate.adapter_id)
                                 && let Some(remediation_action) = show_path_override_controls(

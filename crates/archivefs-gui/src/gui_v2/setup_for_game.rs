@@ -9,11 +9,12 @@
 //! emulator section keeps its own confirmation.
 
 use archivefs_core::emulator_candidates::{
-    RetroArchCores, candidates_for, core_only_in_other_retroarch,
+    RetroArchCores, candidates_for, core_only_in_other_retroarch, cores_of_used_retroarch,
 };
 use archivefs_core::emulator_download::{EmulatorDistribution, emulator_download_spec};
 use archivefs_core::emulator_lifecycle::EmulatorLifecycleProjection;
 use archivefs_core::emulator_recommendation::Choice;
+use archivefs_core::launch::LAUNCH_COMPATIBILITY;
 use eframe::egui;
 
 /// The game the player came from.
@@ -71,7 +72,10 @@ pub(super) fn rows(
     lifecycle: &[EmulatorLifecycleProjection],
     retroarch_cores: &RetroArchCores,
 ) -> Vec<Row> {
-    let candidates = candidates_for(platform, lifecycle, retroarch_cores);
+    let mut candidates = candidates_for(platform, lifecycle, retroarch_cores);
+    if candidates.is_empty() {
+        candidates = launchable(platform, lifecycle, retroarch_cores);
+    }
     let retroarch_installed = lifecycle
         .iter()
         .any(|p| p.emulator_id.eq_ignore_ascii_case("RetroArch") && !p.installations.is_empty());
@@ -85,6 +89,47 @@ pub(super) fn rows(
             row(choice, retroarch_installed, elsewhere)
         })
         .collect()
+}
+
+/// What EmuWiz can start for a system that has no written order of preference
+/// (Wii U: Cemu), so the panel never says that none is known.
+fn launchable(
+    platform: &str,
+    lifecycle: &[EmulatorLifecycleProjection],
+    retroarch_cores: &RetroArchCores,
+) -> Vec<Choice> {
+    let Some(system) = LAUNCH_COMPATIBILITY
+        .iter()
+        .find(|system| system.platform_id.eq_ignore_ascii_case(platform))
+    else {
+        return Vec::new();
+    };
+    let cores = cores_of_used_retroarch(lifecycle, retroarch_cores);
+    let choice = |emulator: &str, core: Option<&str>, installed| Choice {
+        emulator: emulator.to_string(),
+        core: core.map(str::to_string),
+        install_id: None,
+        installed,
+        needs_update: false,
+    };
+    let standalone = system.standalone_adapters.iter().map(|adapter| {
+        let name = match *adapter {
+            "mame_software" => "MAME",
+            adapter => crate::emulator_setup_page::adapter_name(adapter),
+        };
+        let installed = lifecycle.iter().any(|projection| {
+            !projection.installations.is_empty()
+                && [name, *adapter]
+                    .iter()
+                    .any(|id| projection.emulator_id.eq_ignore_ascii_case(id))
+        });
+        choice(name, None, installed)
+    });
+    let in_retroarch = system
+        .retroarch_core_hints
+        .iter()
+        .map(|core| choice("RetroArch", Some(core), cores.contains(*core)));
+    standalone.chain(in_retroarch).collect()
 }
 
 fn row(choice: &Choice, retroarch_installed: bool, elsewhere: Option<&'static str>) -> Row {
