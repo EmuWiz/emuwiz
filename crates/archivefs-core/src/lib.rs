@@ -3869,12 +3869,15 @@ pub fn review_source_rebind_default(target: &Path) -> Result<catalogue_health::S
 /// EmuWiz's own work in the background on other games. The folder is then
 /// reviewed once more, and only a review that says exactly the same (folder,
 /// drive, former drive, games known and found) counts as the one confirmed.
+///
+/// When the folder is proven to be on the same drive under another device
+/// number, the saved checks of its games stay valid; the answer says so.
 pub fn rebind_source_after_review_at(
     database_path: &Path,
     review: &catalogue_health::SourceRebindReview,
-) -> Result<()> {
+) -> Result<catalogue_health::SavedChecks> {
     let mut database = Database::open_or_create(database_path)?;
-    let refused = match database.confirm_source_rebind(review) {
+    let refused = match database.confirm_reviewed_storage(review) {
         Err(error)
             if error
                 .to_string()
@@ -3885,14 +3888,14 @@ pub fn rebind_source_after_review_at(
         done => return done,
     };
     match database.review_source_rebind(review.source_id) {
-        Ok(again) if again.says_the_same_as(review) => database.confirm_source_rebind(&again),
+        Ok(again) if again.says_the_same_as(review) => database.confirm_reviewed_storage(&again),
         _ => Err(refused),
     }
 }
 
 pub fn rebind_source_after_review_default(
     review: &catalogue_health::SourceRebindReview,
-) -> Result<()> {
+) -> Result<catalogue_health::SavedChecks> {
     rebind_source_after_review_at(&default_database_path()?, review)
 }
 

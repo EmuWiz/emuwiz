@@ -17,12 +17,12 @@ pub use nested_area::StableAreaIdentity;
 pub(crate) use nested_area::is_supported_area_filesystem;
 pub(crate) use nested_area::unescape_mount_field;
 pub(crate) use nested_area::{LiveArea, NestedBoundaryRecord, open_area, stable_identity};
-#[cfg(test)]
-pub(crate) use path_probe::test_mounts;
 pub(crate) use path_probe::{
     BoundRoot, LINKED_ROOT_BUDGET, NestedState, directory_filesystem_type, directory_mount,
     filesystem, mount_ids_are_unique,
 };
+#[cfg(test)]
+pub(crate) use path_probe::{TEST_FILESYSTEM_ID, test_mounts};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,6 +42,24 @@ pub struct SourceRootBinding {
     pub filesystem_type: i64,
     pub filesystem_id: Vec<u8>,
 }
+/// What became of the saved checks of a folder's games when the folder was
+/// confirmed on a drive with another device number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedChecks {
+    /// None named the old number, or it is the same number.
+    None,
+    /// So many games keep theirs: it is proven to be the same drive.
+    Kept(usize),
+    /// Nothing proves that it is the same drive.
+    DriveNotProven,
+    /// No space for the safety copy.
+    NoSpace,
+    /// The safety copy could not be made.
+    NotCopied,
+    /// The library could not read or change them; they are as they were.
+    NotUpdated,
+}
+
 /// The filesystem id Linux gives a filesystem without an identity of its own
 /// (FAT, exFAT, older XFS): the kernel's encoding of the device number.
 pub(crate) fn device_number_as_filesystem_id(device: u64) -> u64 {

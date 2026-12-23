@@ -1313,7 +1313,17 @@ pub fn rollback_organisation_transaction(
                 | crate::dat::rename_apply::model::EntryState::RollbackFailed
         )
     });
-    if !first_save.keep.is_empty()
+    // A file an interrupted Undo was moving is settled first, even when every
+    // other game is held back.
+    let in_flight = transaction.entries.iter().any(|entry| {
+        matches!(
+            entry.state,
+            crate::dat::rename_apply::model::EntryState::Applying
+                | crate::dat::rename_apply::model::EntryState::RollingBack
+        )
+    });
+    if !in_flight
+        && !first_save.keep.is_empty()
         && still
             .clone()
             .all(|entry| first_save.keep.contains(&entry.destination_path))
@@ -1498,6 +1508,7 @@ fn carry_newer_saves_into_journal(
             .collect();
         first_save.refresh.clear();
         let entries = transaction.entries.clone();
+        let groups = super::game_groups::GameGroups::new(&entries);
         for game in games {
             if let Some(entry) = entries.iter().find(|entry| entry.source_path == game) {
                 let name = entry
@@ -1507,7 +1518,7 @@ fn carry_newer_saves_into_journal(
                     .unwrap_or_default();
                 super::game_rename::hold_game(
                     first_save,
-                    &entries,
+                    &groups,
                     entry,
                     format!(
                         "{name} keeps its new name or place with its saves: {why} Nothing is overwritten, and this stays in History."
@@ -1683,6 +1694,7 @@ fn refuse_to_separate_a_game_from_its_saves(
     }
     #[cfg(unix)]
     let transaction = &*crate::dat::rename_apply::drive_number::with_numbers_now(transaction);
+    let groups = super::game_groups::GameGroups::new(&transaction.entries);
     for entry in &transaction.entries {
         if entry.state != EntryState::Applied || kept.contains(&entry.destination_path) {
             continue;
@@ -1692,13 +1704,11 @@ fn refuse_to_separate_a_game_from_its_saves(
         let with_saves = entry
             .unknown
             .contains_key(crate::database::organisation_paths::SAVE_KEY)
-            || super::game_rename::game_group(&transaction.entries, entry)
-                .iter()
-                .any(|member| {
-                    member
-                        .unknown
-                        .contains_key(crate::database::organisation_paths::SAVE_KEY)
-                });
+            || groups.of(entry).iter().any(|member| {
+                member
+                    .unknown
+                    .contains_key(crate::database::organisation_paths::SAVE_KEY)
+            });
         if !with_saves {
             continue;
         }
@@ -1714,7 +1724,7 @@ fn refuse_to_separate_a_game_from_its_saves(
             ));
         }
         if !current.is_ok_and(|current| identity_matches(&entry.identity, &current)) {
-            let group = super::game_rename::game_group(&transaction.entries, entry);
+            let group = groups.of(entry);
             return Err(format!(
                 "{} has changed since the rename (a save changes when the game is played), so Undo would separate the game from its saves. Nothing was undone: the game and its saves keep the new name together. {}",
                 entry.destination_path.display(),

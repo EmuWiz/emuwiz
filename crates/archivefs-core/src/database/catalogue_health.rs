@@ -1,9 +1,10 @@
 //! Coverage proofs and explicit presence-only reconciliation. No cleanup or relink.
+use super::checks_follow_drive::DriveRenumbered;
 use super::*;
 use crate::catalogue_health::{
     BoundRoot, CatalogueHealthReport, NestedBoundaryObservation, NestedState, REBIND_REVIEW_AGAIN,
-    RebindReason, ScanCoverageState, SourceHealth, SourceHealthState, SourceRebindReview,
-    SourceRootBinding, SourceScanCoverage, source_root_identity,
+    RebindReason, SavedChecks, ScanCoverageState, SourceHealth, SourceHealthState,
+    SourceRebindReview, SourceRootBinding, SourceScanCoverage, source_root_identity,
 };
 
 impl Database {
@@ -694,15 +695,26 @@ impl Database {
     /// was reviewed, and the folder is still on the reviewed storage. Anything
     /// else refuses with [`REBIND_REVIEW_AGAIN`].
     ///
-    /// Writes only `source_scan_bindings`. It never edits archives, identity,
-    /// observations, coverage or Missing evidence, and it records no scan: a new
-    /// complete scan is still required before anything can be marked Missing.
+    /// Writes only `source_scan_bindings`, and in the saved checks of a proven
+    /// drive its new number. It never edits archives, observations, coverage or
+    /// Missing evidence, and it records no scan: a new complete scan is still required before anything can be marked Missing.
     pub fn confirm_source_rebind(&mut self, review: &SourceRebindReview) -> Result<()> {
+        self.confirm_reviewed_storage(review).map(|_| ())
+    }
+
+    /// [`Self::confirm_source_rebind`], and what became of the saved checks of
+    /// the folder's games when its drive has another number (see
+    /// [`super::checks_follow_drive`]). Never fails for the checks' sake.
+    pub(crate) fn confirm_reviewed_storage(
+        &mut self,
+        review: &SourceRebindReview,
+    ) -> Result<SavedChecks> {
         let stale = || ArchiveFsError::Database(REBIND_REVIEW_AGAIN.into());
         if SourceRootBinding::inspect(&review.path).as_ref() != Some(&review.current) {
             return Err(stale());
         }
-        let tx = self
+        let library = self.path.clone();
+        let mut tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| db_error("begin reviewed source rebind", e))?;
@@ -763,8 +775,34 @@ impl Database {
         {
             return Err(stale());
         }
+        let checks = {
+            let checks = tx
+                .savepoint()
+                .map_err(|e| db_error("begin keeping the saved checks", e))?;
+            let kept = DriveRenumbered::find(
+                &checks,
+                review.source_id,
+                &review.path,
+                review.recorded.as_ref(),
+                &review.current,
+            )
+            .and_then(|drive| {
+                drive.map_or(Ok(SavedChecks::None), |drive| drive.keep(&checks, &library))
+            });
+            match kept {
+                Ok(kept) => {
+                    checks
+                        .commit()
+                        .map_err(|e| db_error("keep the saved checks", e))?;
+                    kept
+                }
+                // Dropping the savepoint takes back what was changed in it.
+                Err(_) => SavedChecks::NotUpdated,
+            }
+        };
         tx.commit()
-            .map_err(|e| db_error("commit reviewed source rebind", e))
+            .map_err(|e| db_error("commit reviewed source rebind", e))?;
+        Ok(checks)
     }
 
     /// Source-level catalogue state for every configured, active source, from
