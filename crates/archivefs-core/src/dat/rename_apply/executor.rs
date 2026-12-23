@@ -1221,7 +1221,9 @@ pub(crate) fn apply_mutation_in(
         Ok(_) => {
             return Err((
                 EntryState::ApplyFailed,
-                "the source changed after review; it was not moved".to_string(),
+                "the source changed after review, or its drive has another number now; it was not \
+                 moved. Make a new preview to rename it"
+                    .to_string(),
             ));
         }
         Err(error) => {
