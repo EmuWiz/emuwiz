@@ -1938,6 +1938,17 @@ pub(super) fn spawn_with_style(
     command: RetroArchCommand,
     style: Option<crate::apollo::retroarch::PendingStyleWriteback>,
 ) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
+    let mut style = style;
+    if let Some(style) = style.as_mut() {
+        // The RetroArch program itself; the Flatpak launcher names every
+        // Flatpak app, so then the launch folder alone tells.
+        let program = Some(command.executable.clone())
+            .filter(|program| program.file_name().is_none_or(|name| name != "flatpak"));
+        style.record(
+            program.as_deref(),
+            crate::cheat_finder::running_guard::LaunchMoment::now(),
+        );
+    }
     match spawn_retroarch(command) {
         Ok(process) => {
             if let Some(style) = style {
@@ -2026,6 +2037,13 @@ pub(super) fn add_picture_style(
         &mut command.arguments,
     )
     .and_then(|applied| applied.writeback)
+    .map(|style| {
+        let game = request
+            .selected_content_path
+            .file_stem()
+            .map_or_else(|| "this game".into(), |stem| stem.to_string_lossy());
+        style.for_game(&game)
+    })
 }
 
 /// The shader preset of the picture style [`add_picture_style`] would use,

@@ -780,7 +780,7 @@ pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
 
 /// Whether the recorded owner is still the same live process. Unknown is
 /// treated as alive: an uncertain owner is never swept.
-fn owner_is_alive(pid: u32, recorded_ticks: Option<u64>) -> bool {
+pub(crate) fn owner_is_alive(pid: u32, recorded_ticks: Option<u64>) -> bool {
     if !proc_alive(pid) {
         return false;
     }

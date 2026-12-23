@@ -61,11 +61,19 @@ fn backups(data: &Path) -> PathBuf {
     data.join("retroarch-settings-backups")
 }
 
-/// `Ok` only while no RetroArch is open on the player's own settings.
+/// `Ok` only while no RetroArch is open on the player's own settings (one
+/// on a launch's or a style's own copy does not count).
 fn own_settings_free(launch_roots: Vec<PathBuf>) -> impl Fn(&Path) -> Result<(), String> {
     move |real| {
         archivefs_core::cheat_finder::running_guard::retroarch_on_own_settings(real, &launch_roots)
     }
+}
+
+/// The launch folders and the picture-style folder.
+fn with_styles(launch_roots: &[PathBuf], data: &Path) -> Vec<PathBuf> {
+    let mut roots = launch_roots.to_vec();
+    roots.push(data.join("apollo"));
+    roots
 }
 
 impl WaitingSettings {
@@ -85,7 +93,7 @@ impl WaitingSettings {
         self.job = Some(receiver);
         let context = context.clone();
         super::backend::spawn_worker(move || {
-            let items = resume_waiting_settings(&launch_roots);
+            let items = resume_waiting_settings(&launch_roots, &[data.join("apollo")]);
             let kept = kept_aside::list(&data.join(kept_aside::KEPT_DIR));
             let _ = sender.send(Answer { items, kept });
             context.request_repaint_after(EVERY);
@@ -194,7 +202,7 @@ impl WaitingSettings {
                                     match kept_aside::use_the_games(
                                         &kept.file,
                                         &backups(&data),
-                                        &own_settings_free(launch_roots.clone()),
+                                        &own_settings_free(with_styles(&launch_roots, &data)),
                                     ) {
                                         Ok(()) => format!(
                                             "The values from {} are in your RetroArch settings. \
@@ -230,7 +238,7 @@ impl WaitingSettings {
                                 match kept_aside::undo(
                                     &kept.file,
                                     &backups(&data),
-                                    &own_settings_free(launch_roots.clone()),
+                                    &own_settings_free(with_styles(&launch_roots, &data)),
                                 ) {
                                     Ok(()) => "Undone; you can choose again.".into(),
                                     Err(why) => format!("Not undone: {why}."),

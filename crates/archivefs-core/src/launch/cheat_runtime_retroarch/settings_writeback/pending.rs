@@ -34,7 +34,8 @@ use crate::cheat_finder::running_guard::{
     LaunchMoment, boot_id, launch_retroarch_running_now, retroarch_on_own_settings,
 };
 use crate::launch::cheat_runtime::{
-    WORKSPACE_DIR_PREFIX, journal_owner_alive, read_journal, update_settings_waiting,
+    WORKSPACE_DIR_PREFIX, journal_owner_alive, owner_is_alive, read_journal, start_ticks,
+    update_settings_waiting,
 };
 
 /// The settings as launched, in the launch folder (private).
@@ -115,7 +116,17 @@ pub(crate) fn record(
         .ok_or("the launch folder has no parent")?;
     private_new(&w.launch_root.join(AT_LAUNCH_FILE), w.launched.as_bytes())
         .map_err(|e| e.to_string())?;
-    let part = SettingsWaiting {
+    let part = part_for(w, program, launched_at);
+    update_settings_waiting(approved, &w.launch_root, |slot| *slot = Some(part))
+        .map_err(|e| e.to_string())
+}
+
+fn part_for(
+    w: &SettingsWriteback,
+    program: Option<&Path>,
+    launched_at: Option<LaunchMoment>,
+) -> SettingsWaiting {
+    SettingsWaiting {
         game: w.game.clone(),
         copy: w.copy.clone(),
         real: w.real.clone(),
@@ -131,9 +142,186 @@ pub(crate) fn record(
         handed_over: false,
         reason: None,
         kept_file: None,
+    }
+}
+
+/// A picture-style launch's (APOLLO) journal, beside its settings copy in
+/// its own private folder under EmuWiz's data folder: the same settings
+/// part, and the EmuWiz that started it.
+pub const STYLE_JOURNAL: &str = ".emuwiz-settings-waiting.json";
+const STYLE_PREFIX: &str = "session-";
+
+#[derive(Serialize, Deserialize)]
+struct StyleJournal {
+    owner_pid: u32,
+    owner_start_ticks: Option<u64>,
+    created_unix: u64,
+    settings_waiting: Option<SettingsWaiting>,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A style folder is read only when it is provably one: directly in the
+/// style folder, named as APOLLO names it, a real folder (never a link),
+/// this user's and private.
+fn style_folder_ours(style_root: &Path, root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    root.parent() == Some(style_root)
+        && root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(STYLE_PREFIX))
+        && fs::symlink_metadata(root).is_ok_and(|m| {
+            m.file_type().is_dir()
+                // SAFETY: geteuid has no preconditions.
+                && m.uid() == unsafe { libc::geteuid() }
+                && m.mode() & 0o077 == 0
+        })
+}
+
+fn read_style(style_root: &Path, root: &Path) -> Option<StyleJournal> {
+    if !style_folder_ours(style_root, root) {
+        return None;
+    }
+    let bytes = read_regular(&root.join(STYLE_JOURNAL)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Atomic: a new private file, then renamed over the journal.
+fn write_style(root: &Path, journal: &StyleJournal) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(journal).map_err(std::io::Error::other)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp = root.join(format!(
+        "{STYLE_JOURNAL}.{}-{nanos}.tmp",
+        std::process::id()
+    ));
+    private_new(&temp, &bytes)?;
+    fs::rename(&temp, root.join(STYLE_JOURNAL)).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
+}
+
+/// Before RetroArch starts with a picture style: the settings as launched
+/// and the journal, in the style's private folder. An error leaves nothing
+/// promised (the launch still keeps changes while EmuWiz runs).
+pub fn record_style(
+    w: &SettingsWriteback,
+    program: Option<&Path>,
+    launched_at: Option<LaunchMoment>,
+) -> Result<(), String> {
+    private_new(&w.launch_root.join(AT_LAUNCH_FILE), w.launched.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let me = std::process::id();
+    write_style(
+        &w.launch_root,
+        &StyleJournal {
+            owner_pid: me,
+            owner_start_ticks: start_ticks(me),
+            created_unix: now_unix(),
+            settings_waiting: Some(part_for(w, program, launched_at)),
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The style launch's own EmuWiz, after its write-back: `true` when it is
+/// finished and its folder may go; otherwise it waits, handed over to the
+/// next look (also after a restart), and everything is kept.
+pub fn finish_style_in_session(root: &Path, outcome: &Writeback) -> bool {
+    let Some(style_root) = root.parent() else {
+        return false;
     };
-    update_settings_waiting(approved, &w.launch_root, |slot| *slot = Some(part))
-        .map_err(|e| e.to_string())
+    let (state, reason, kept) = state_of(outcome);
+    let result = Place::Style(style_root.to_path_buf()).update(root, |slot| {
+        if let Some(part) = slot.as_mut() {
+            part.state = state;
+            part.reason.clone_from(&reason);
+            part.kept_file.clone_from(&kept);
+            part.handed_over = part.waiting();
+        }
+    });
+    if let Err(error) = result {
+        log::warn!("APOLLO: the settings journal could not be updated: {error}");
+        return false;
+    }
+    state != WaitingState::Waiting
+}
+
+/// Where a launch's settings journal is.
+#[derive(Clone)]
+enum Place {
+    /// A cheat launch folder in this approved root (its marker).
+    Cheat(PathBuf),
+    /// A picture-style folder in this style root (its own journal file).
+    Style(PathBuf),
+}
+
+struct Found {
+    created_unix: u64,
+    owner_alive: bool,
+    part: Option<SettingsWaiting>,
+}
+
+impl Place {
+    fn root(&self) -> &Path {
+        match self {
+            Self::Cheat(root) | Self::Style(root) => root,
+        }
+    }
+
+    fn names_a_launch(&self, name: &str) -> bool {
+        match self {
+            Self::Cheat(_) => name.starts_with(WORKSPACE_DIR_PREFIX),
+            Self::Style(_) => name.starts_with(STYLE_PREFIX),
+        }
+    }
+
+    fn read(&self, root: &Path) -> Option<Found> {
+        match self {
+            Self::Cheat(approved) => read_journal(approved, root).ok().map(|marker| Found {
+                created_unix: marker.created_unix,
+                owner_alive: journal_owner_alive(&marker),
+                part: marker.settings_waiting,
+            }),
+            Self::Style(style_root) => read_style(style_root, root).map(|journal| Found {
+                created_unix: journal.created_unix,
+                owner_alive: owner_is_alive(journal.owner_pid, journal.owner_start_ticks),
+                part: journal.settings_waiting,
+            }),
+        }
+    }
+
+    fn update(
+        &self,
+        root: &Path,
+        change: impl FnOnce(&mut Option<SettingsWaiting>),
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Cheat(approved) => update_settings_waiting(approved, root, change),
+            Self::Style(style_root) => {
+                let mut journal = read_style(style_root, root)
+                    .ok_or_else(|| std::io::Error::other("not a picture-style folder"))?;
+                change(&mut journal.settings_waiting);
+                write_style(root, &journal)
+            }
+        }
+    }
+
+    /// After a proven, verified result: a style folder has done its work
+    /// (a cheat launch folder stays for its own lifecycle).
+    fn finished(&self, root: &Path) {
+        if let Self::Style(style_root) = self
+            && style_folder_ours(style_root, root)
+        {
+            let _ = fs::remove_dir_all(root);
+        }
+    }
 }
 
 /// The state an outcome leaves, and why it still waits.
@@ -274,25 +462,38 @@ pub(crate) fn proven_closed_with(
 }
 
 /// Finishes every launch whose settings wait, in play order, where it can;
-/// returns those still waiting and those finished in this look. Never on
-/// the window thread.
+/// returns those still waiting and those finished in this look: cheat
+/// launches in `approved_roots`, picture-style launches in `style_roots`.
+/// Never on the window thread.
 #[must_use]
-pub fn resume_waiting_settings(approved_roots: &[PathBuf]) -> Vec<WaitingItem> {
+pub fn resume_waiting_settings(
+    approved_roots: &[PathBuf],
+    style_roots: &[PathBuf],
+) -> Vec<WaitingItem> {
+    let mut launch_roots = approved_roots.to_vec();
+    launch_roots.extend_from_slice(style_roots);
     resume_with(
         approved_roots,
-        &|real| retroarch_on_own_settings(real, approved_roots),
+        style_roots,
+        &|real| retroarch_on_own_settings(real, &launch_roots),
         &|part| proven_closed(part),
     )
 }
 
 pub(crate) fn resume_with(
     approved_roots: &[PathBuf],
+    style_roots: &[PathBuf],
     own_settings_free: &dyn Fn(&Path) -> Result<(), String>,
     closed: &dyn Fn(&SettingsWaiting) -> Result<(), &'static str>,
 ) -> Vec<WaitingItem> {
+    let places = approved_roots
+        .iter()
+        .cloned()
+        .map(Place::Cheat)
+        .chain(style_roots.iter().cloned().map(Place::Style));
     let mut launches = Vec::new();
-    for approved in approved_roots {
-        let Ok(entries) = fs::read_dir(approved) else {
+    for place in places {
+        let Ok(entries) = fs::read_dir(place.root()) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
@@ -300,43 +501,35 @@ pub(crate) fn resume_with(
             if !root
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(WORKSPACE_DIR_PREFIX))
+                .is_some_and(|n| place.names_a_launch(n))
             {
                 continue;
             }
             // Only a launch folder provably EmuWiz's, with a settings part
             // still waiting (an older journal has none: nothing promised).
-            let Ok(marker) = read_journal(approved, &root) else {
+            let Some(found) = place.read(&root) else {
                 continue;
             };
-            if marker
-                .settings_waiting
-                .as_ref()
-                .is_some_and(SettingsWaiting::waiting)
-            {
-                launches.push((marker.created_unix, approved.clone(), root));
+            if found.part.as_ref().is_some_and(SettingsWaiting::waiting) {
+                launches.push((found.created_unix, root, place.clone()));
             }
         }
     }
-    launches.sort();
+    launches.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut out = Vec::new();
-    for (created_unix, approved, root) in launches {
-        let Some(_hold) = hold(&root) else {
+    for (created_unix, root, place) in launches {
+        let Some(hold) = hold(&root) else {
             continue;
         };
         // Read again under the hold: another EmuWiz may have finished it.
-        let Ok(marker) = read_journal(&approved, &root) else {
+        let Some(found) = place.read(&root) else {
             continue;
         };
-        let Some(part) = marker
-            .settings_waiting
-            .clone()
-            .filter(SettingsWaiting::waiting)
-        else {
+        let Some(part) = found.part.clone().filter(SettingsWaiting::waiting) else {
             continue;
         };
         // A running EmuWiz finishes its own launch unless it handed it over.
-        if journal_owner_alive(&marker) && !part.handed_over {
+        if found.owner_alive && !part.handed_over {
             continue;
         }
         let item = |state, reason: Option<String>, kept_file, closed_proven_now| WaitingItem {
@@ -349,12 +542,32 @@ pub(crate) fn resume_with(
             closed_proven_now,
         };
         let wait = |why: String, proven: bool| {
-            let _ = update_settings_waiting(&approved, &root, |slot| {
+            let _ = place.update(&root, |slot| {
                 if let Some(p) = slot.as_mut() {
                     p.reason = Some(why.clone());
                 }
             });
             item(WaitingState::Waiting, Some(why), None, proven)
+        };
+        // Records the result; a finished style folder then goes (after
+        // the hold is let go, so its lock file goes with it).
+        let finish = |hold: Hold, state, reason: Option<String>, kept: Option<PathBuf>| {
+            let recorded = place.update(&root, |slot| {
+                if let Some(p) = slot.as_mut() {
+                    p.state = state;
+                    p.reason.clone_from(&reason);
+                    p.kept_file.clone_from(&kept);
+                }
+            });
+            drop(hold);
+            match recorded {
+                Err(error) => {
+                    log::warn!("RetroArch settings: the journal could not be updated: {error}");
+                }
+                Ok(()) if state != WaitingState::Waiting => place.finished(&root),
+                Ok(()) => {}
+            }
+            item(state, reason, kept, true)
         };
         if let Err(why) = closed(&part) {
             out.push(wait(why.into(), false));
@@ -366,13 +579,7 @@ pub(crate) fn resume_with(
         }
         if fs::symlink_metadata(&part.copy).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
         {
-            let _ = update_settings_waiting(&approved, &root, |slot| {
-                if let Some(p) = slot.as_mut() {
-                    p.state = WaitingState::CopyGone;
-                    p.reason = None;
-                }
-            });
-            out.push(item(WaitingState::CopyGone, None, None, true));
+            out.push(finish(hold, WaitingState::CopyGone, None, None));
             continue;
         }
         let launched = match read_regular(&root.join(AT_LAUNCH_FILE))
@@ -401,17 +608,7 @@ pub(crate) fn resume_with(
         };
         let outcome = write_back(&w);
         let (state, reason, kept) = state_of(&outcome);
-        let recorded = update_settings_waiting(&approved, &root, |slot| {
-            if let Some(p) = slot.as_mut() {
-                p.state = state;
-                p.reason.clone_from(&reason);
-                p.kept_file.clone_from(&kept);
-            }
-        });
-        if let Err(error) = recorded {
-            log::warn!("Cheat launch: the settings journal could not be updated: {error}");
-        }
-        out.push(item(state, reason, kept, true));
+        out.push(finish(hold, state, reason, kept));
     }
     out
 }

@@ -135,7 +135,7 @@ fn settings_from_play_are_saved_at_the_next_start_once_retroarch_has_closed() {
     let l = launch(d.path(), "a", 10, (gone_pid(), None));
     played(&l, &[("video_fullscreen", "true")]);
     // Still running at the next start: nothing written, everything kept.
-    let first = resume_with(std::slice::from_ref(&l.approved), &free, &running);
+    let first = resume_with(std::slice::from_ref(&l.approved), &[], &free, &running);
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].state, WaitingState::Waiting);
     assert!(!first[0].closed_proven_now);
@@ -156,7 +156,7 @@ fn settings_from_play_are_saved_at_the_next_start_once_retroarch_has_closed() {
     );
     assert!(l.root.exists());
     // Closed now.
-    let second = resume_with(std::slice::from_ref(&l.approved), &free, &closed);
+    let second = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
     assert_eq!(second[0].state, WaitingState::Saved);
     assert!(second[0].closed_proven_now);
     assert_eq!(second[0].words(), "Settings from Game a were saved.");
@@ -168,7 +168,7 @@ fn settings_from_play_are_saved_at_the_next_start_once_retroarch_has_closed() {
     assert_eq!(state(&l).state, WaitingState::Saved);
     // Running it again changes nothing and says nothing.
     let after = fs::read(&l.real).unwrap();
-    assert!(resume_with(std::slice::from_ref(&l.approved), &free, &closed).is_empty());
+    assert!(resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed).is_empty());
     assert_eq!(fs::read(&l.real).unwrap(), after);
 }
 
@@ -224,7 +224,7 @@ fn a_reused_process_number_is_not_the_launchs_emuwiz_and_a_live_one_is_left_alon
     let reused = launch(d.path(), "reused", 20, (me, ticks.map(|t| t + 1)));
     played(&mine, &[("video_fullscreen", "true")]);
     played(&reused, &[("audio_volume", "-3.000000")]);
-    let done = resume_with(std::slice::from_ref(&mine.approved), &free, &closed);
+    let done = resume_with(std::slice::from_ref(&mine.approved), &[], &free, &closed);
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].launch_root, reused.root);
     assert!(state(&mine).waiting(), "left to the EmuWiz that runs it");
@@ -236,7 +236,7 @@ fn a_reused_process_number_is_not_the_launchs_emuwiz_and_a_live_one_is_left_alon
         slot.as_mut().unwrap().handed_over = true;
     })
     .unwrap();
-    let done = resume_with(std::slice::from_ref(&mine.approved), &free, &closed);
+    let done = resume_with(std::slice::from_ref(&mine.approved), &[], &free, &closed);
     assert_eq!(done[0].state, WaitingState::Saved);
 }
 
@@ -250,7 +250,7 @@ fn nothing_is_written_while_retroarch_is_open_on_the_players_own_settings() {
     let busy = |_: &Path| -> Result<(), String> {
         Err(crate::cheat_finder::running_guard::OWN_SETTINGS_IN_USE.into())
     };
-    let r = resume_with(std::slice::from_ref(&l.approved), &busy, &closed);
+    let r = resume_with(std::slice::from_ref(&l.approved), &[], &busy, &closed);
     assert_eq!(r[0].state, WaitingState::Waiting);
     assert!(
         r[0].reason
@@ -273,7 +273,7 @@ fn a_setting_changed_meanwhile_is_kept_aside_not_overwritten() {
         &[("audio_volume", "-3.000000"), ("video_fullscreen", "true")],
     );
     fs::write(&l.real, REAL.replace("0.000000", "-9.000000")).unwrap();
-    let r = resume_with(std::slice::from_ref(&l.approved), &free, &closed);
+    let r = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
     assert_eq!(r[0].state, WaitingState::KeptAside);
     let now = fs::read_to_string(&l.real).unwrap();
     assert!(now.contains("audio_volume = \"-9.000000\""));
@@ -308,7 +308,7 @@ fn a_failed_write_keeps_everything_and_is_tried_again() {
     fs::create_dir_all(l.data.join("backups")).unwrap();
     fs::create_dir_all(l.data.join("kept")).unwrap();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
-    let r = resume_with(std::slice::from_ref(&l.approved), &free, &closed);
+    let r = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
     fs::set_permissions(&parent, fs::Permissions::from_mode(kept_mode)).unwrap();
     if r[0].state == WaitingState::Saved {
         // Run with rights that ignore folder permissions: nothing to prove.
@@ -323,7 +323,7 @@ fn a_failed_write_keeps_everything_and_is_tried_again() {
     );
     assert_eq!(fs::read_to_string(&l.real).unwrap(), REAL);
     assert!(l.root.join("profile/retroarch.cfg").exists());
-    let again = resume_with(std::slice::from_ref(&l.approved), &free, &closed);
+    let again = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
     assert_eq!(again[0].state, WaitingState::Saved);
 }
 
@@ -336,7 +336,7 @@ fn a_crash_after_the_write_is_finished_without_writing_again() {
     played(&l, &[("video_fullscreen", "true")]);
     let written = REAL.replace("\"false\"", "\"true\"");
     fs::write(&l.real, &written).unwrap();
-    let r = resume_with(std::slice::from_ref(&l.approved), &free, &closed);
+    let r = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
     assert_eq!(r[0].state, WaitingState::NothingChanged);
     assert_eq!(fs::read_to_string(&l.real).unwrap(), written);
     assert!(
@@ -358,7 +358,7 @@ fn two_waiting_launches_are_finished_in_the_order_they_were_played() {
         &second,
         &[("audio_volume", "-6.000000"), ("video_fullscreen", "true")],
     );
-    let r = resume_with(std::slice::from_ref(&first.approved), &free, &closed);
+    let r = resume_with(std::slice::from_ref(&first.approved), &[], &free, &closed);
     let order: Vec<_> = r.iter().map(|i| i.game.as_str()).collect();
     assert_eq!(order, ["Game first", "Game second"]);
     assert_eq!(r[0].state, WaitingState::Saved);
@@ -389,7 +389,7 @@ fn an_older_journal_without_a_settings_part_is_left_alone() {
     .unwrap();
     played(&l, &[("video_fullscreen", "true")]);
     assert!(read_journal(&l.approved, &l.root).is_ok(), "still read");
-    assert!(resume_with(std::slice::from_ref(&l.approved), &free, &closed).is_empty());
+    assert!(resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed).is_empty());
     assert_eq!(fs::read_to_string(&l.real).unwrap(), REAL);
 }
 
@@ -429,5 +429,120 @@ fn the_journal_holds_no_value_and_the_copies_are_private() {
         fs::read_to_string(at_launch)
             .unwrap()
             .contains("player-name")
+    );
+}
+
+/// A picture-style start (APOLLO) as it is left when EmuWiz closes while
+/// RetroArch runs: its own private folder with the copy and the journal.
+fn style_launch(base: &Path, name: &str) -> (PathBuf, PathBuf, SettingsWriteback) {
+    let style_root = base.join("apollo");
+    fs::create_dir_all(&style_root).unwrap();
+    let root = style_root.join(format!("session-{name}"));
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let real = base.join("retroarch.cfg");
+    fs::write(&real, REAL).unwrap();
+    fs::write(root.join("retroarch.cfg"), REAL).unwrap();
+    let w = SettingsWriteback {
+        copy: root.join("retroarch.cfg"),
+        real: real.clone(),
+        launched: REAL.into(),
+        real_sha256: [0; 32],
+        owned: vec!["video_shader".into()],
+        launch_root: root.clone(),
+        backup_dir: base.join("data/retroarch-settings-backups"),
+        home: None,
+        kept_dir: base.join("data/retroarch-settings-kept"),
+        game: format!("Style {name}"),
+    };
+    record_style(&w, None, None).unwrap();
+    (style_root, root, w)
+}
+
+/// The journal names an EmuWiz that is gone (as after it was closed).
+fn owner_gone(root: &Path) {
+    let path = root.join(STYLE_JOURNAL);
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal["owner_pid"] = gone_pid().into();
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+}
+
+/// EmuWiz closed during a picture-style start: the settings are saved at
+/// the next start once RetroArch is proven closed, and the style folder
+/// goes only then.
+#[test]
+fn a_picture_style_start_also_survives_an_emuwiz_restart() {
+    let d = tempfile::tempdir().unwrap();
+    let (style_root, root, w) = style_launch(d.path(), "1");
+    assert_eq!(
+        fs::metadata(root.join(STYLE_JOURNAL))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let styles = std::slice::from_ref(&style_root);
+    // Its own EmuWiz still runs: it finishes the start itself.
+    assert!(resume_with(&[], styles, &free, &closed).is_empty());
+    owner_gone(&root);
+    fs::write(&w.copy, REAL.replace("\"false\"", "\"true\"")).unwrap();
+    // Still running: nothing written, everything kept.
+    let r = resume_with(&[], styles, &free, &running);
+    assert_eq!(r[0].state, WaitingState::Waiting);
+    assert_eq!(r[0].game, "Style 1");
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), REAL);
+    assert!(root.join("retroarch.cfg").exists());
+    // Closed: saved, and the folder has done its work.
+    let r = resume_with(&[], styles, &free, &closed);
+    assert_eq!(r[0].state, WaitingState::Saved);
+    assert!(
+        fs::read_to_string(&w.real)
+            .unwrap()
+            .contains("video_fullscreen = \"true\"")
+    );
+    assert!(!root.exists());
+    assert!(resume_with(&[], styles, &free, &closed).is_empty());
+}
+
+/// The style start's own EmuWiz could not save: everything stays, handed
+/// over to the next look, which finishes it.
+#[test]
+fn a_picture_style_save_that_fails_in_session_is_kept_and_finished_later() {
+    let d = tempfile::tempdir().unwrap();
+    let (style_root, root, w) = style_launch(d.path(), "2");
+    fs::write(&w.copy, REAL.replace("\"false\"", "\"true\"")).unwrap();
+    assert!(!finish_style_in_session(
+        &root,
+        &Writeback::NotSaved("the file could not be written".into())
+    ));
+    assert!(root.join(AT_LAUNCH_FILE).exists());
+    let r = resume_with(&[], std::slice::from_ref(&style_root), &free, &closed);
+    assert_eq!(r[0].state, WaitingState::Saved);
+    assert!(!root.exists());
+    // A finished one in session: the folder may go.
+    let (_, root, _) = style_launch(d.path(), "3");
+    assert!(finish_style_in_session(&root, &Writeback::NothingChanged));
+}
+
+/// Only a style folder provably EmuWiz's is read: never a link, never one
+/// others can write to.
+#[test]
+fn a_style_folder_that_is_not_provably_ours_is_left_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let (style_root, root, w) = style_launch(d.path(), "4");
+    owner_gone(&root);
+    fs::write(&w.copy, REAL.replace("\"false\"", "\"true\"")).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(resume_with(&[], std::slice::from_ref(&style_root), &free, &closed).is_empty());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = style_root.join("session-link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let r = resume_with(&[], std::slice::from_ref(&style_root), &free, &closed);
+    assert_eq!(r.len(), 1, "the real folder only, never through the link");
+    assert_eq!(r[0].launch_root, root);
+    assert_eq!(
+        fs::read_to_string(&w.real).unwrap(),
+        REAL.replace("\"false\"", "\"true\"")
     );
 }

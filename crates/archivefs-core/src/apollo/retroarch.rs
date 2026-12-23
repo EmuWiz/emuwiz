@@ -293,6 +293,9 @@ pub struct AppliedStyle {
 pub struct PendingStyleWriteback {
     pub(crate) writeback: SettingsWriteback,
     scratch_dir: PathBuf,
+    /// The settings journal was written before RetroArch started, so a
+    /// save that cannot finish now waits (also after a restart).
+    recorded: bool,
 }
 
 /// Keys the style sets itself: never written back to the person's file.
@@ -466,6 +469,7 @@ fn prepare_copy(
             game: "this game".into(),
         },
         scratch_dir,
+        recorded: false,
     })
 }
 
@@ -479,6 +483,29 @@ fn process_start_time(pid: u32) -> Option<String> {
 }
 
 impl PendingStyleWriteback {
+    /// The game's name, as the player is told about its settings.
+    #[must_use]
+    pub fn for_game(mut self, game: &str) -> Self {
+        game.clone_into(&mut self.writeback.game);
+        self
+    }
+
+    /// Just before RetroArch starts: the settings journal, so what is
+    /// changed during play is kept even when EmuWiz is closed first.
+    /// Never blocks Play: without it, changes are kept while EmuWiz runs.
+    pub fn record(
+        &mut self,
+        program: Option<&Path>,
+        launched_at: Option<crate::cheat_finder::running_guard::LaunchMoment>,
+    ) {
+        match settings_writeback::pending::record_style(&self.writeback, program, launched_at) {
+            Ok(()) => self.recorded = true,
+            Err(error) => log::warn!(
+                "APOLLO: settings changed during play are kept only while EmuWiz runs: {error}"
+            ),
+        }
+    }
+
     /// Removes the launch's private copy (also when the launch never started).
     pub fn discard(self) {
         self.cleanup();
@@ -514,7 +541,16 @@ impl PendingStyleWriteback {
                 }
                 let result = settings_writeback::write_back(&self.writeback);
                 log::info!("APOLLO: {}", result.words());
-                self.cleanup();
+                // Not finished: the copy and the journal stay, and the next
+                // look (also after a restart) tries again.
+                if !self.recorded
+                    || settings_writeback::pending::finish_style_in_session(
+                        &self.scratch_dir,
+                        &result,
+                    )
+                {
+                    self.cleanup();
+                }
             });
         if let Err(error) = spawned {
             // The copy is left in place: RetroArch is using it.

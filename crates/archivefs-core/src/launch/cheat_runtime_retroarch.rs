@@ -770,6 +770,9 @@ pub fn preflight_and_launch_retroarch_with_cheats(
     // proven closed keeps waiting and never holds this launch up.
     let _ = settings_writeback::pending::resume_waiting_settings(
         &super::retroarch_resource_projection::approved_retroarch_launch_roots(),
+        &crate::app_dirs::data_path("apollo")
+            .into_iter()
+            .collect::<Vec<_>>(),
     );
     // EmuWiz's data folder, which a computer restart does not empty: the
     // copy RetroArch saves the player's changed settings in must outlive
