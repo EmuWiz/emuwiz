@@ -144,11 +144,6 @@ pub fn user_dirs_from(text: &str, home: &Path) -> std::collections::HashMap<Stri
             None if value.starts_with('/') => PathBuf::from(value),
             None => continue,
         };
-        // A folder that is the home folder itself says nothing: it would make
-        // the whole home "Documents".
-        if path == home {
-            continue;
-        }
         dirs.insert(name.to_ascii_lowercase().replace('_', "-"), path);
     }
     dirs
@@ -185,12 +180,13 @@ fn xdg_base(
         "xdg-data" => return Some(home.join(".local/share")),
         _ => return None,
     };
-    Some(
-        user_dirs
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| home.join(default)),
-    )
+    // A user folder that IS the home folder: the entry counts for nothing (as
+    // Flatpak does; recalled from its source, not proven by its manual).
+    match user_dirs.get(key) {
+        Some(dir) if dir.as_path() == home => None,
+        Some(dir) => Some(dir.clone()),
+        None => Some(home.join(default)),
+    }
 }
 
 /// Looks a path up as it really is (links followed), or `None` when it cannot
@@ -749,10 +745,12 @@ mod link_tests {
     fn real_links_through_the_checker() {
         use std::os::unix::fs::symlink;
         let shm = Path::new("/dev/shm");
-        if !shm.is_dir() {
-            eprintln!("no /dev/shm here: the real-links check cannot run");
-            return;
-        }
+        // Fails loudly rather than passing without running: this check needs a
+        // real disk that is not under /tmp.
+        assert!(
+            shm.is_dir(),
+            "no /dev/shm here: the real-links check cannot run"
+        );
         let root = shm.join(format!("archivefs-n3-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("games/bios")).unwrap();

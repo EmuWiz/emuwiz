@@ -1386,10 +1386,16 @@ impl ReadinessSources<'_> {
         // the card's note below.
         let mut pcsx2_choice_words: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
-        let is_ps2_game = matches!(
+        // The same system the card shows: a resolved identity, the report's
+        // platform, or the system the folder or catalogue says ("worked out
+        // from the file's location").
+        let is_ps2_game = is_ps2_game(
             &identity_status,
-            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity)
-                if identity.platform_id == "PS2"
+            selected_game_identity_report.map(|report| report.platform),
+            focused
+                .and_then(|path| (self.platform_hint)(path))
+                .as_deref(),
+            focused_record.and_then(|r| r.mount_plan.archive.identity.platform.as_deref()),
         );
         let pcsx2_standalone_profiles: Vec<archivefs_core::launch::StandaloneProfileInput> =
             pcsx2_context
@@ -3613,9 +3619,30 @@ mod xemu_profile_input_tests {
     }
 }
 
+/// Whether the game's system is PS2, from what the card itself goes by.
+pub(crate) fn is_ps2_game(
+    identity: &archivefs_core::launch::CanonicalIdentityStatus,
+    report_platform: Option<archivefs_core::game_identity::IdentityPlatform>,
+    hint: Option<&str>,
+    record_platform: Option<&str>,
+) -> bool {
+    use archivefs_core::game_identity::IdentityPlatform;
+    matches!(
+        identity,
+        archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved)
+            if resolved.platform_id == "PS2"
+    ) || report_platform == Some(IdentityPlatform::PlayStation2)
+        || IdentityPlatform::from_catalogue(hint) == IdentityPlatform::PlayStation2
+        || IdentityPlatform::from_catalogue(record_platform) == IdentityPlatform::PlayStation2
+}
+
 #[cfg(test)]
 #[path = "readiness_input_arcade_tests.rs"]
 mod arcade_check_tests;
+
+#[cfg(test)]
+#[path = "readiness_input_ps2_tests.rs"]
+mod ps2_look_tests;
 
 #[cfg(test)]
 mod xemu_choice_tests {

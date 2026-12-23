@@ -747,7 +747,7 @@ fn select_in_folder_with(
     });
     let resolved = answered.unwrap_or_else(|| Resolved {
         outcome: Pcsx2BiosVerificationOutcome::Unreadable {
-            detail: "the storage holding the BIOS folder did not answer in time".to_string(),
+            detail: "a drive did not answer in time, so EmuWiz could not check the BIOS; it will look again in a moment".to_string(),
         },
         fallback: false,
         picks_itself: false,
