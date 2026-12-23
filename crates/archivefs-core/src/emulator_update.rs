@@ -16,7 +16,7 @@ pub use safety::FileIdentity;
 
 use crate::emulator_inventory::{
     BuildChannel, EmulatorInstallation, InstallationType, InventoryEmulator, SaveStateRisk,
-    UpdateCapability, VersionSource,
+    VersionSource,
 };
 
 pub const MAX_METADATA_BYTES: usize = 64 * 1024;
@@ -2431,8 +2431,8 @@ fn unknown_version_matches_release(
     digests: &[String],
 ) -> Option<bool> {
     use std::os::unix::fs::MetadataExt;
-    static MEMO: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64, u64, i64), String>>> =
-        std::sync::Mutex::new(None);
+    type Memo = std::collections::HashMap<(u64, u64, u64, i64), String>;
+    static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
     if digests.is_empty() {
         return None;
     }
@@ -2730,6 +2730,7 @@ pub fn upstream_release_url(emulator: InventoryEmulator) -> Option<&'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emulator_inventory::UpdateCapability;
     use crate::emulator_inventory::{InventoryCandidate, VersionConfidence, VersionSource};
     use std::fs;
     fn stopped() -> QuiescenceEvidence {

@@ -169,9 +169,7 @@ pub fn file_blocker(path: &std::path::Path) -> Option<String> {
     if meta.uid() != unsafe { libc::geteuid() } {
         return Some("This file belongs to another user, so EmuWiz will not replace it.".into());
     }
-    let Some(parent) = real.parent() else {
-        return None;
-    };
+    let parent = real.parent()?;
     let writable = std::ffi::CString::new(parent.as_os_str().as_bytes()).is_ok_and(|c| {
         // SAFETY: c is a valid NUL-terminated path.
         unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
