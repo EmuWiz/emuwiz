@@ -14,7 +14,7 @@ fn pressed_on(card: launch_readiness_page::LaunchReadinessInput) -> NativeWorkfl
 
 #[test]
 fn a_verified_card_stays_verified_for_the_press_after_the_card_changes_to_chooses() {
-    let (verified, chooses) =
+    let (verified, chooses, _folder) =
         launch_readiness_page::tests::verified_and_choosing_inputs("c2-route");
     // The card is what the memo drew; Play is pressed on it.
     let mut workflows = pressed_on(verified);
@@ -41,7 +41,8 @@ fn a_verified_card_stays_verified_for_the_press_after_the_card_changes_to_choose
 
 #[test]
 fn play_once_takes_the_card_state_for_its_route_too() {
-    let (verified, _) = launch_readiness_page::tests::verified_and_choosing_inputs("c2-once");
+    let (verified, _, _folder) =
+        launch_readiness_page::tests::verified_and_choosing_inputs("c2-once");
     let mut workflows = pressed_on(verified);
     workflows.take_shown_firmware(7);
     assert_eq!(workflows.play_shown_firmware, Some((7, Expected::Verified)));

@@ -4999,7 +4999,11 @@ fn a_verified_bios_the_card_showed_stays_verified_in_a_request_built_after_the_p
 /// after the BIOS is gone and PCSX2 would choose one itself.
 pub(crate) fn verified_and_choosing_inputs(
     label: &str,
-) -> (LaunchReadinessInput, LaunchReadinessInput) {
+) -> (
+    LaunchReadinessInput,
+    LaunchReadinessInput,
+    Box<dyn std::any::Any>,
+) {
     let ready = build_ready_pcsx2_fixture(label);
     let verified = pcsx2_candidate(&ready.profile_id, &ready.content_path);
     let mut chooses = verified.clone();
@@ -5009,8 +5013,11 @@ pub(crate) fn verified_and_choosing_inputs(
         LaunchWarningKind::Pcsx2ChoosesBios,
         "PCSX2 will choose a BIOS itself",
     )];
+    // The folder with the program, the profile and the game must outlive the
+    // cards: a card built from a deleted folder offers no Play.
     (
         pcsx2_plan_input(pcsx2_plan_with(vec![verified]), ready.context.clone()),
-        pcsx2_plan_input(pcsx2_plan_with(vec![chooses]), ready.context),
+        pcsx2_plan_input(pcsx2_plan_with(vec![chooses]), ready.context.clone()),
+        Box::new(ready),
     )
 }
