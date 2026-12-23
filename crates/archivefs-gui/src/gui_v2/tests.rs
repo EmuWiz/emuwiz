@@ -126,6 +126,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter_dirty: None,
         detail: None,
         detail_pending: None,
+        detail_job: None,
+        library_number: 0,
         detail_generation: 0,
         detail_failed: None,
         activity: Activity::default(),

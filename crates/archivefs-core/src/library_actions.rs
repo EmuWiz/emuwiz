@@ -201,7 +201,13 @@ pub fn manage_folders(
     database_path: &Path,
     availability: &SourceProber,
 ) -> Result<Vec<FolderOverview>> {
-    let database = Database::open_read_only(database_path).ok();
+    // Only a library that is not there yet has no figures. One that cannot be
+    // read now (another task is saving to it) is an error, never "not scanned".
+    let database = if database_path.exists() {
+        Some(Database::open_read_only(database_path)?)
+    } else {
+        None
+    };
     let records = match &database {
         Some(database) => database.list_source_folders()?,
         None => Vec::new(),
@@ -246,6 +252,21 @@ mod tests {
             enabled: true,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn a_busy_library_is_said_and_only_a_missing_one_has_no_figures() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("library.db");
+        let sources = [source("/nowhere/games")];
+        let read = || manage_folders(&sources, &path, &SourceProber::live());
+        assert_eq!(read().unwrap()[0].games, None);
+        drop(Database::open_or_create(&path).unwrap());
+        assert_eq!(read().unwrap().len(), 1);
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let error = read().unwrap_err().to_string();
+        assert!(crate::says_library_is_busy(&error), "{error}");
     }
 
     #[test]

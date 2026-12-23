@@ -795,6 +795,34 @@ pub(super) fn before_second_look(folder: &Path) {
     }
 }
 
+/// The lease is on the old file: another program could be writing the new one,
+/// and what was recorded about the old one would not describe it.
+#[test]
+fn a_file_replaced_by_one_of_the_same_size_stops_the_move() {
+    let _serial = staging_serial();
+    let game = game(&[0x73; 4096]);
+    let kept = game.played(b"first");
+    let disk = kept.disk.clone();
+    SECOND_LOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |folder: &Path| {
+            let new = folder.with_file_name("new.tmp");
+            fs::write(&new, b"other").unwrap();
+            fs::rename(&new, &disk).unwrap();
+        }));
+    });
+
+    let refused = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap_err();
+
+    assert!(refused.contains("changed while"), "{refused}");
+    assert_eq!(fs::read(&kept.disk).unwrap(), b"other");
+    let key = kept.folder.file_name().unwrap().to_str().unwrap();
+    assert!(earlier(&game.root, key).is_empty());
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    // What is recorded now describes the file that was moved.
+    let new = sha256(b"other");
+    assert!(aside.record.files.iter().any(|file| file.sha256 == new));
+}
+
 #[test]
 fn a_file_added_while_waiting_stops_the_move_and_nothing_is_changed() {
     let _serial = staging_serial();

@@ -635,6 +635,14 @@ impl super::App {
                     ),
                 };
                 route = show_one_problem(ui, headline, &sentence, button);
+                // A read of what is recorded that failed: said, and read again
+                // only when asked (otherwise this card stays without an answer).
+                if self.review.knowledge_failed == Some(game.archive.id) {
+                    ui.label("EmuWiz could not read what it has recorded for this game.");
+                    if ui.button("Read again").clicked() {
+                        self.read_identity_again(game.archive.id);
+                    }
+                }
                 ui.collapsing("More for this game", |ui| {
                     more = show(ui, &guidance, one_game);
                 });

@@ -4814,6 +4814,12 @@ fn busy_message(context: &str, error: &rusqlite::Error) -> Option<String> {
         })
 }
 
+/// Whether `message` is the sentence of [`busy_message`]: another task is
+/// saving, and the same read works again in a moment.
+pub fn says_library_is_busy(message: &str) -> bool {
+    message.contains("your library is busy right now") || message.contains("database is locked")
+}
+
 fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
     if let Some(message) = busy_message(context, &error) {
         return ArchiveFsError::Database(message);

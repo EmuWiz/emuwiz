@@ -120,6 +120,7 @@ mod media_sets;
 mod museum_copies;
 mod museum_explore;
 mod museum_library;
+mod page_reads;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
@@ -556,6 +557,9 @@ struct CanonicalOrganisationJob {
     input_fingerprint: String,
 }
 
+/// The Activity entry of the read behind Game Details.
+const READING_A_GAME: &str = "Checking this game's saved information and installed emulators";
+
 pub(super) struct App {
     router: Router,
     backend: Backend,
@@ -587,6 +591,10 @@ pub(super) struct App {
     filter_dirty: Option<Instant>,
     detail: Option<Detail>,
     detail_pending: Option<i64>,
+    /// The job reading it, and the [`Self::library_number`] it reads for.
+    detail_job: Option<(u64, u64)>,
+    /// Counts the libraries shown: a new one takes the place of the last.
+    library_number: u64,
     detail_generation: u64,
     detail_failed: Option<i64>,
     activity: Activity,
@@ -808,6 +816,8 @@ impl App {
             filter_dirty: None,
             detail: None,
             detail_pending: None,
+            detail_job: None,
+            library_number: 0,
             detail_generation: 0,
             detail_failed: None,
             activity: Activity::default(),
@@ -1117,6 +1127,20 @@ impl App {
             }
         }
     }
+    /// Shows `library` in place of the one shown. What was being read about
+    /// the old one is not shown for the new one, but read again.
+    fn replace_library(&mut self, library: SharedLibrary) {
+        // The old list is freed elsewhere: this frame still holds a copy, and
+        // freeing it here could hold the window for seconds.
+        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
+        self.library_number += 1;
+        self.detail = None;
+        if let Some(summary) = self.problem_summary.take() {
+            free_later::free_shared(summary);
+        }
+        self.problem_summary_job = None;
+        self.review.invalidate();
+    }
     /// Applies a finished library load or scan: the catalogue, the
     /// routes that name games, and the one Activity outcome for the job.
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
@@ -1152,9 +1176,7 @@ impl App {
         if std::mem::take(&mut self.quiet_reload) {
             self.browse_play_remember_place();
         }
-        // The old list is freed elsewhere: this frame still holds a copy, and
-        // freeing it here could hold the window for seconds.
-        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
+        self.replace_library(library);
         // Play asks this library which discs make one game: the launch side
         // holds no library snapshot of its own until a scan loads one.
         self.library.publish_launch_media();
@@ -3218,6 +3240,10 @@ impl App {
                                     // this change: it is read again when it ends.
                                     self.folder_systems.library_changed_during_read =
                                         self.folder_systems.job.is_some();
+                                    // The same for the list of game folders.
+                                    self.library_folders.loaded = false;
+                                    self.library_folders.library_changed_during_read =
+                                        self.library_folders.job.is_some();
                                 }
                                 Payload::Filter {
                                     indices,
@@ -3237,8 +3263,16 @@ impl App {
                                     }
                                 }
                                 Payload::Detail { detail, generation } => {
-                                    self.detail_pending = None;
-                                    if generation == self.detail_generation {
+                                    let read = self.detail_job.filter(|(job, _)| *job == id);
+                                    if read.is_some() {
+                                        self.detail_job = None;
+                                        self.detail_pending = None;
+                                    }
+                                    if generation == self.detail_generation
+                                        && read.is_some_and(|(_, number)| {
+                                            number == self.library_number
+                                        })
+                                    {
                                         self.detail = Some(detail);
                                     }
                                 }
@@ -3397,12 +3431,13 @@ impl App {
                                     archive_id,
                                     knowledge,
                                 } => {
+                                    // One begun before a change is read again.
                                     if self.review.knowledge_job == Some(id) {
                                         self.review.knowledge_job = None;
+                                        self.review.knowledge = knowledge;
+                                        self.review.knowledge_for = Some(archive_id);
+                                        self.review.knowledge_failed = None;
                                     }
-                                    self.review.knowledge = knowledge;
-                                    self.review.knowledge_for = Some(archive_id);
-                                    self.review.knowledge_failed_for = None;
                                     self.activity.settle(
                                         id,
                                         "Read what EmuWiz has recorded. Nothing was changed."
@@ -3482,7 +3517,9 @@ impl App {
                             if self.review.knowledge_job == Some(id) {
                                 self.review.knowledge_job = None;
                                 self.review.knowledge_for = None;
-                                self.review.knowledge_failed_for = self.review.knowledge_requested;
+                                // The game this read was for, wherever it was started
+                                // (Game Details too), not the page open now.
+                                self.review.knowledge_failed = self.review.knowledge_requested;
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;
@@ -3589,15 +3626,19 @@ impl App {
                                 self.romm_library.refresh_baseline = None;
                                 self.romm_library.operation_error = Some(error.clone());
                             }
-                            // The ZIP check runs beside the other commands: its end says
-                            // nothing about a detail or a filter still on its way.
-                            if !self
-                                .activity
-                                .jobs
-                                .get(&id)
-                                .is_some_and(|job| zip_loose_duplicates::runs_beside(&job.title))
+                            // Commands run beside each other: the end of one says
+                            // nothing about a detail still on its way.
+                            let mut outdated = false;
+                            if let Some((_, number)) =
+                                self.detail_job.take_if(|(job, _)| *job == id)
                             {
-                                self.detail_failed = self.detail_pending.take();
+                                let game = self.detail_pending.take();
+                                // It failed for the library shown before: the
+                                // game is read again for this one.
+                                outdated = number != self.library_number;
+                                if !outdated {
+                                    self.detail_failed = game;
+                                }
                             }
                             // Only the list's own failure ends its wait: it
                             // runs on its own lane, so nothing else's does.
@@ -3606,7 +3647,17 @@ impl App {
                                 self.filter_sent = None;
                             }
                             let title = self.activity.jobs.get(&id).map(|job| job.title.clone());
-                            if error == activity::CANCELLED {
+                            let left = title.as_deref() == Some(READING_A_GAME)
+                                && self.activity.jobs.get(&id).is_some_and(|job| !job.active());
+                            if left || outdated {
+                                // Nobody waits for that answer any more.
+                                self.activity.settle(
+                                    id,
+                                    "Not needed any more: the library was read again.".into(),
+                                    activity::Settled::Done,
+                                );
+                                log::debug!("Details that are not needed any more: {error}");
+                            } else if error == activity::CANCELLED {
                                 // The worker stopped on request: say so, with no error banner.
                                 self.activity.settle(
                                     id,
@@ -3696,17 +3747,22 @@ impl App {
             self.send(0, Command::DiscLookup { library, game: id });
         }
         if let Some(id) = self.router.current.game()
-            && self.detail_pending.is_none()
+            && self.detail_pending != Some(id)
             && self.detail_failed != Some(id)
             && self.detail.as_ref().is_none_or(|detail| detail.game != id)
             && let Some(game) = self.library.game(id).cloned()
         {
-            let job = self.activity.queue(
-                "Checking this game's saved information and installed emulators",
-                Route::Game(id),
-                false,
-            );
+            // The game looked at before gives up its place.
+            if let Some((left, _)) = self.detail_job.take() {
+                self.activity.settle(
+                    left,
+                    "Not needed any more: another game was opened.".into(),
+                    activity::Settled::Done,
+                );
+            }
+            let job = self.activity.queue(READING_A_GAME, Route::Game(id), false);
             self.detail_pending = Some(id);
+            self.detail_job = Some((job, self.library_number));
             self.send(
                 job,
                 Command::Detail {

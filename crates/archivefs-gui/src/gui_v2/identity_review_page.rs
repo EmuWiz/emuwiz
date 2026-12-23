@@ -112,10 +112,10 @@ pub(super) struct ReviewUi {
     pub knowledge: Option<DatKnowledge>,
     pub knowledge_for: Option<i64>,
     pub knowledge_job: Option<u64>,
-    /// The game the running read is for, and the one a read last failed for:
-    /// a failed read is not queued again every frame.
+    /// The game the running read is for (a read can start from Game Details).
     pub knowledge_requested: Option<i64>,
-    pub knowledge_failed_for: Option<i64>,
+    /// Reading it failed for this game: said, and read again when asked.
+    pub knowledge_failed: Option<i64>,
     pub choosing: Option<SystemChoice>,
     pub assign_job: Option<(u64, i64)>,
     /// The system choices History lists (its page state is taken while it draws).
@@ -133,6 +133,9 @@ impl ReviewUi {
     pub(super) fn invalidate(&mut self) {
         self.knowledge = None;
         self.knowledge_for = None;
+        self.knowledge_job = None;
+        self.knowledge_requested = None;
+        self.knowledge_failed = None;
     }
 }
 
@@ -338,7 +341,7 @@ impl App {
     pub(super) fn ensure_identity_knowledge(&mut self, id: i64) {
         if self.review.knowledge_for != Some(id)
             && self.review.knowledge_job.is_none()
-            && self.review.knowledge_failed_for != Some(id)
+            && self.review.knowledge_failed != Some(id)
         {
             self.review.knowledge_requested = Some(id);
             let job = self.activity.queue_with(
@@ -349,6 +352,15 @@ impl App {
             self.review.knowledge_job = Some(job);
             self.send(job, Command::LoadIdentityKnowledge { archive_id: id });
         }
+    }
+
+    /// "Read again" after a failed read, wherever the read was started: forgets
+    /// the failure for this game and starts exactly one new read.
+    pub(super) fn read_identity_again(&mut self, id: i64) {
+        if self.review.knowledge_failed == Some(id) {
+            self.review.knowledge_failed = None;
+        }
+        self.ensure_identity_knowledge(id);
     }
 
     pub(super) fn review_identity(&mut self, ui: &mut egui::Ui, id: i64) {
@@ -362,6 +374,7 @@ impl App {
             return;
         };
         self.ensure_identity_knowledge(id);
+        let failed = self.review.knowledge_failed == Some(id);
         let loaded = self.review.knowledge_for == Some(id);
         let knowledge = loaded.then(|| self.review.knowledge.clone()).flatten();
         let review =
@@ -411,7 +424,12 @@ impl App {
                     route = Some(Route::Game(id));
                 }
                 ui.add_space(8.0);
-                if !loaded {
+                if failed && !loaded {
+                    ui.label("What EmuWiz has recorded for this game could not be read. Your game has not been changed.");
+                    if ui.button("Try again").clicked() {
+                        self.review.knowledge_failed = None;
+                    }
+                } else if !loaded {
                     ui.label("Checking what EmuWiz has recorded for this game…");
                 }
                 if loaded {
