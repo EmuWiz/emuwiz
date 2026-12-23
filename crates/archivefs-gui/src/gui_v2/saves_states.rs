@@ -532,6 +532,9 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 .count(),
         ]
     });
+    // Nothing listed (not looked yet, or looked and none found): the way to look
+    // is a button with words, not a small icon.
+    let nothing_listed = counts.is_none_or(|counts| counts.iter().sum::<usize>() == 0);
     let mut refresh = false;
     {
         use crate::ui::page_kit;
@@ -662,7 +665,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 // One line of small icon buttons; refresh is the small one at the right.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-                    if icon_button(ui, NavIcon::Pencil, "Save Editor", has_inventory).clicked() {
+                    if icon_button(ui, NavIcon::Pencil, "Save Editor", !nothing_listed).clicked() {
                         app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
                     }
                     if icon_button(ui, NavIcon::Card, "Memory Cards", false).clicked() {
@@ -687,7 +690,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                         // Nothing listed yet: a bright button with words, so
                         // there is something to press. Afterwards the small
                         // refresh icon is enough.
-                        let clicked = if has_inventory {
+                        let clicked = if !nothing_listed {
                             icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
                                 .clicked()
                         } else {
