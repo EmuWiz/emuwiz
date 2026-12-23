@@ -375,6 +375,7 @@ mod tests {
             expected_executable: "/usr/bin/flatpak".into(),
             expected_user_directory_mode:
                 archivefs_core::patch_manager::Pcsx2UserDirectoryMode::FlatpakSandbox,
+            expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware::Verified,
             expected_installation:
                 archivefs_core::launch::installation::LaunchInstallation::Flatpak {
                     app_id: "net.pcsx2.PCSX2".into(),

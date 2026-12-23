@@ -214,6 +214,7 @@ fn build_ready_fixture(label: &str) -> ReadyFixture {
         profile_id,
         expected_executable: executable,
         expected_user_directory_mode: Pcsx2UserDirectoryMode::DefaultNative,
+        expected_firmware: crate::launch::pcsx2_execution::Pcsx2ExpectedFirmware::Verified,
         expected_installation: crate::launch::installation::LaunchInstallation::Native,
     };
     ReadyFixture {
@@ -485,6 +486,7 @@ fn unsupported_install_type_is_rejected() {
         profile_id,
         expected_executable: executable,
         expected_user_directory_mode: Pcsx2UserDirectoryMode::DefaultNative,
+        expected_firmware: crate::launch::pcsx2_execution::Pcsx2ExpectedFirmware::Verified,
         expected_installation: crate::launch::installation::LaunchInstallation::Native,
     };
     let error = preflight_pcsx2_launch(&request, &roots, &[]).unwrap_err();
@@ -669,4 +671,35 @@ fn spawn_failure_is_reported() {
     command.executable = ready.fixture.path("bin/does-not-exist");
     let result = spawn_pcsx2(command);
     assert!(matches!(result, Err(Pcsx2LaunchSpawnError::Spawn(_))));
+}
+
+// --- the card said "verified", the BIOS is now one PCSX2 picks itself --------
+
+#[test]
+fn a_bios_that_was_verified_and_is_now_chosen_by_pcsx2_asks_again() {
+    let mut ready = build_ready_fixture("verified-then-chosen");
+    // The set file is gone and two BIOS-sized files remain: PCSX2 would pick one.
+    fs::write(
+        ready.profile_root.join("PCSX2.ini"),
+        b"[Filenames]\nBIOS = gone.bin\n",
+    )
+    .unwrap();
+    fs::remove_file(ready.profile_root.join("bios/scph-70012.bin")).unwrap();
+    for (name, fill) in [("a.bin", 1u8), ("b.bin", 2u8)] {
+        let mut bytes = vec![fill; 4 * 1024 * 1024 + 16];
+        bytes[0x100..0x106].copy_from_slice(b"ROMDIR");
+        bytes[0x200..0x206].copy_from_slice(b"ROMVER");
+        fs::write(ready.profile_root.join("bios").join(name), bytes).unwrap();
+    }
+    // Pressed when the card said "verified": refused, with its own kind.
+    let error =
+        preflight(&ready).expect_err("a verified card must not start on a BIOS PCSX2 picks");
+    assert_eq!(
+        error.kind,
+        Pcsx2LaunchPreflightErrorKind::FirmwareChanged,
+        "{error:?}"
+    );
+    // Pressed when the card already said "PCSX2 will choose": it goes on.
+    ready.request.expected_firmware = Pcsx2ExpectedFirmware::EmulatorChooses;
+    preflight(&ready).expect("a card that said PCSX2 chooses may start");
 }

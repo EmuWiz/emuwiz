@@ -261,6 +261,34 @@ fn configured_bios_filename(global_config: &Pcsx2Config) -> Option<&str> {
 const PCSX2_MIN_BIOS_BYTES: u64 = 4 * 1024 * 1024;
 const PCSX2_MAX_BIOS_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_FALLBACK_ENTRIES: usize = 2048;
+/// How many BIOS-sized files are read for the PS2 BIOS marker; the rest are
+/// taken by size only (as before) rather than reading gigabytes.
+const MARKER_LOOK_LIMIT: usize = 16;
+
+/// Whether a file's content has what a PS2 BIOS ROM has: the table of its
+/// parts (`ROMDIR`) and its version entry (`ROMVER`). A file of the right size
+/// without them is not a BIOS PCSX2 can use. Reads at most 8 MiB.
+fn has_ps2_bios_marker(path: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(PCSX2_MAX_BIOS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+    has(b"ROMDIR") && has(b"ROMVER")
+}
 fn fallback_choice(
     bios_root: &Path,
     evidence: &[FirmwareIdentityRecord],
@@ -290,6 +318,7 @@ fn fallback_choice_inner(
     let mut candidates = Vec::new();
     let mut seen: Vec<Option<(u64, u64)>> = Vec::new();
     let mut looked = 0usize;
+    let mut marker_looks = 0usize;
     for entry in entries.flatten() {
         looked += 1;
         if looked > MAX_FALLBACK_ENTRIES {
@@ -317,6 +346,11 @@ fn fallback_choice_inner(
             continue;
         };
         if (PCSX2_MIN_BIOS_BYTES..=PCSX2_MAX_BIOS_BYTES).contains(&size) {
+            // Right size, but is it a BIOS? Looked at for the first few only.
+            marker_looks += 1;
+            if marker_looks <= MARKER_LOOK_LIMIT && !has_ps2_bios_marker(&path) {
+                continue;
+            }
             // A file and a link to it are one BIOS, not two.
             let same = fs::metadata(&path).ok().map(|m| {
                 use std::os::unix::fs::MetadataExt;

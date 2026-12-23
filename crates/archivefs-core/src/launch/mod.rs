@@ -526,10 +526,10 @@ pub use pcsx2_command::{
     build_pcsx2_command_plan,
 };
 pub use pcsx2_execution::{
-    LaunchedPcsx2Process, Pcsx2LaunchCommandFacts, Pcsx2LaunchExecutionError,
-    Pcsx2LaunchExitReport, Pcsx2LaunchPreflightError, Pcsx2LaunchPreflightErrorKind,
-    Pcsx2LaunchRequest, Pcsx2LaunchSpawnError, preflight_and_launch_pcsx2, preflight_pcsx2_launch,
-    spawn_pcsx2,
+    LaunchedPcsx2Process, Pcsx2ExpectedFirmware, Pcsx2LaunchCommandFacts,
+    Pcsx2LaunchExecutionError, Pcsx2LaunchExitReport, Pcsx2LaunchPreflightError,
+    Pcsx2LaunchPreflightErrorKind, Pcsx2LaunchRequest, Pcsx2LaunchSpawnError,
+    preflight_and_launch_pcsx2, preflight_pcsx2_launch, spawn_pcsx2,
 };
 pub use planning::{
     CandidatePreference, CanonicalIdentityStatus, LaunchCandidate, LaunchContainerKind,

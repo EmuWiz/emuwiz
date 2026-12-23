@@ -716,9 +716,13 @@ fn bios_only_verification_matches_the_full_inspection() {
 /// A synthetic "BIOS" of the size PCSX2's own search accepts (4 MiB), made of
 /// bytes this test invents.
 fn big_bios(tag: u8) -> Vec<u8> {
-    (0..4 * 1024 * 1024u32)
+    let mut bytes: Vec<u8> = (0..4 * 1024 * 1024u32)
         .map(|i| (i as u8).wrapping_add(tag))
-        .collect()
+        .collect();
+    // What a PS2 BIOS ROM has: its table of parts and its version entry.
+    bytes[0x100..0x106].copy_from_slice(b"ROMDIR");
+    bytes[0x200..0x206].copy_from_slice(b"ROMVER");
+    bytes
 }
 
 fn write_ini(root: &std::path::Path, text: &str) {
@@ -2231,5 +2235,32 @@ fn details_name_how_many_odd_links_are_not_opened_one_by_one() {
         details.contains("1 of them has a name a sandbox grant cannot carry"),
         "{details}"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_file_of_the_right_size_without_the_bios_marker_is_not_a_bios_pcsx2_can_pick() {
+    let root = fixture_root("no-marker");
+    let folder = root.join("bios");
+    // Right size, no ROMDIR/ROMVER: not a BIOS.
+    write_bios(&folder, "photo.bin", &vec![7u8; 4 * 1024 * 1024]);
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[]);
+    assert!(
+        matches!(selection.outcome, Pcsx2BiosVerificationOutcome::Missing),
+        "{selection:?}"
+    );
+    assert!(!selection.picks_itself);
+    // The same size WITH the marker is what PCSX2 may pick, unverified.
+    write_bios(&folder, "photo.bin", &big_bios(3));
+    let selection = answer(&profile, &[]);
+    assert!(selection.picks_itself, "{selection:?}");
     fs::remove_dir_all(root).unwrap();
 }

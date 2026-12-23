@@ -107,6 +107,19 @@ pub struct Pcsx2LaunchRequest {
     pub expected_user_directory_mode: Pcsx2UserDirectoryMode,
     /// Native, AppImage or Flatpak, as shown at readiness time.
     pub expected_installation: crate::launch::installation::LaunchInstallation,
+    /// What the card said about the BIOS when Play was pressed. A BIOS that was
+    /// verified and now is one PCSX2 would choose itself is never started on
+    /// silently: the player is asked again.
+    pub expected_firmware: Pcsx2ExpectedFirmware,
+}
+
+/// The BIOS state a launch request was made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pcsx2ExpectedFirmware {
+    /// The BIOS was verified against the catalogue.
+    Verified,
+    /// PCSX2 was going to choose a BIOS itself, as the card said.
+    EmulatorChooses,
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +181,8 @@ pub enum Pcsx2LaunchPreflightErrorKind {
     /// [`LaunchReadiness::Ready`] - covers both `ReadyWithWarnings` and
     /// `Blocked`.
     CandidateNotReady,
+    /// The card showed a verified BIOS, but now PCSX2 would choose one itself.
+    FirmwareChanged,
     /// The matched candidate's content is not the narrow, direct,
     /// non-mounted plain-file shape this phase supports, even though its
     /// readiness reported `Ready` - defense in depth against a future
@@ -410,6 +425,12 @@ pub fn preflight_pcsx2_launch(
         && candidate.warnings.iter().all(|warning| {
             warning.kind == crate::launch::readiness::LaunchWarningKind::Pcsx2ChoosesBios
         });
+    if pcsx2_chooses_bios && request.expected_firmware == Pcsx2ExpectedFirmware::Verified {
+        return Err(preflight_error(
+            Pcsx2LaunchPreflightErrorKind::FirmwareChanged,
+            "the BIOS was verified when Play was pressed, but PCSX2 would now choose one itself",
+        ));
+    }
     if candidate.readiness != LaunchReadiness::Ready && !pcsx2_chooses_bios {
         return Err(preflight_error(
             Pcsx2LaunchPreflightErrorKind::CandidateNotReady,

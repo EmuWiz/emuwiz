@@ -153,7 +153,8 @@ use archivefs_core::launch::{
     LaunchPreflightErrorKind, LaunchReadiness, LaunchSpawnError, LaunchTarget, LaunchWarning,
     LaunchWarningKind, LaunchedDolphinProcess, LaunchedPcsx2Process, LaunchedRetroArchProcess,
     MameCommandPlan, MameLaunchRequest, PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2LaunchExecutionError,
-    Pcsx2LaunchExitReport, Pcsx2LaunchPreflightErrorKind, Pcsx2LaunchRequest,
+    Pcsx2ExpectedFirmware, Pcsx2LaunchExitReport, Pcsx2LaunchPreflightErrorKind,
+    Pcsx2LaunchRequest,
     Pcsx2LaunchSpawnError, RetroArchLaunchRequest, preflight_and_launch_dolphin,
     preflight_and_launch_pcsx2, preflight_mame_launch,
 };
@@ -4935,6 +4936,11 @@ fn pcsx2_launch_request(
         expected_executable: binding.executable,
         expected_user_directory_mode: binding.user_directory_mode,
         expected_installation: binding.installation,
+        expected_firmware: if chooses {
+            Pcsx2ExpectedFirmware::EmulatorChooses
+        } else {
+            Pcsx2ExpectedFirmware::Verified
+        },
     })
 }
 
@@ -4974,6 +4980,9 @@ fn pcsx2_launch_error_message(error: &Pcsx2LaunchExecutionError) -> (&'static st
                 | Pcsx2LaunchPreflightErrorKind::BindingUnavailable
                 | Pcsx2LaunchPreflightErrorKind::BindingDrift => {
                     "PCSX2 installation changed; refresh readiness."
+                }
+                Pcsx2LaunchPreflightErrorKind::FirmwareChanged => {
+                    "The PS2 BIOS changed since you looked: PCSX2 would now choose one itself. Check the BIOS, then press Play again."
                 }
                 Pcsx2LaunchPreflightErrorKind::RequestedCandidateNotFound
                 | Pcsx2LaunchPreflightErrorKind::CandidateNotReady
