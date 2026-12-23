@@ -197,6 +197,9 @@ pub(super) struct BrowsePlayState {
     library_token: std::sync::Weak<super::library::Library>,
     /// The shelf starts from the top again when the search or system changes.
     reset_scroll: bool,
+    /// The games shown before a reload nobody asked for: the shelf stays
+    /// where it was if the new list holds the same games, in the same order.
+    place: Option<Vec<i64>>,
     /// Plain-language reason some covers are missing, taken from the covers
     /// drawn last frame, so it is said once instead of on every card.
     cover_note: Option<String>,
@@ -936,7 +939,16 @@ impl App {
                     && old.5.map(|(id, _, sort)| (id, sort))
                         == key.5.map(|(id, _, sort)| (id, sort))
             });
-            self.browse_play.reset_scroll |= !only_members_changed;
+            // Only the library was read again (same search, system and
+            // filters): keep the place until the new list says otherwise.
+            let only_library_changed = self.browse_play.place.is_some()
+                && self.browse_play.key.as_ref().is_some_and(|old| {
+                    (&old.0, &old.1, old.2, old.3, old.5) == (&key.0, &key.1, key.2, key.3, key.5)
+                });
+            if !only_library_changed {
+                self.browse_play.place = None;
+            }
+            self.browse_play.reset_scroll |= !only_members_changed && !only_library_changed;
             if self
                 .browse_play
                 .key
@@ -956,12 +968,14 @@ impl App {
                     &self.filter,
                     self.collections.sort,
                 ));
+                self.browse_play_check_place();
                 // Classic shares the filter and reads the worker's list.
                 if !only_members_changed && self.library.games.len() > IMMEDIATE_FILTER_LIMIT {
                     self.change_filter();
                 }
             } else if self.library.games.len() <= IMMEDIATE_FILTER_LIMIT {
                 self.browse_play.indices = Arc::new(self.library.filter(&self.filter));
+                self.browse_play_check_place();
             } else {
                 self.browse_play.indices = Arc::default();
                 self.browse_play.applied_generation = None;
@@ -976,6 +990,7 @@ impl App {
         {
             self.browse_play.indices = Arc::new(self.indices.clone());
             self.browse_play.applied_generation = Some(self.filter_generation);
+            self.browse_play_check_place();
         }
         let base = self.browse_play.indices.clone();
         let filter = self.filter.readiness;
@@ -998,6 +1013,34 @@ impl App {
         ));
         self.browse_play.readiness_view = Some((token, version, filter, view.clone()));
         view
+    }
+
+    /// Before a reload nobody asked for: which games the shelf shows now.
+    pub(super) fn browse_play_remember_place(&mut self) {
+        let shown = &self.browse_play.indices;
+        let games = &self.library.games;
+        self.browse_play.place = (!shown.is_empty()).then(|| {
+            shown
+                .iter()
+                .filter_map(|i| games.get(*i).map(|game| game.archive.id))
+                .collect()
+        });
+    }
+
+    /// The new list after such a reload: a different list starts at the top.
+    fn browse_play_check_place(&mut self) {
+        let Some(before) = self.browse_play.place.take() else {
+            return;
+        };
+        let games = &self.library.games;
+        let same = before.len() == self.browse_play.indices.len()
+            && self
+                .browse_play
+                .indices
+                .iter()
+                .zip(&before)
+                .all(|(i, id)| games.get(*i).is_some_and(|game| game.archive.id == *id));
+        self.browse_play.reset_scroll |= !same;
     }
 
     pub(super) fn browse_play_reset_scroll(&mut self) {

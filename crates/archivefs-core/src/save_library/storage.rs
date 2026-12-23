@@ -132,6 +132,32 @@ pub struct Mounts {
     mounts: Vec<Mount>,
 }
 
+/// A place, the path as resolved so far, and how many links were followed.
+type Followed = (Place, PathBuf, usize);
+
+const UNKNOWN_PLACE: Place = Place {
+    storage: Storage::Unknown,
+    mount_id: None,
+    absent: false,
+    through_link: false,
+};
+
+/// What folders resolved to, for [`Mounts::place_remembering`]. Keep one
+/// only as long as the mount table it was filled from.
+#[derive(Debug, Default)]
+pub struct FolderMemo(std::collections::HashMap<PathBuf, Followed>);
+
+impl FolderMemo {
+    /// How many folders are remembered (tests).
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl Mounts {
     /// An unreadable table knows no mounts: everything is then unknown.
     pub fn live() -> Self {
@@ -216,18 +242,51 @@ impl Mounts {
     }
 
     fn follow(&self, path: &Path) -> (Place, PathBuf) {
-        let mut place = Place {
-            storage: Storage::Unknown,
-            mount_id: None,
-            absent: false,
-            through_link: false,
+        if !path.is_absolute() {
+            return (UNKNOWN_PLACE, path.to_path_buf());
+        }
+        let (place, resolved, _) = self.walk(PathBuf::from("/"), names(path), 0);
+        (place, resolved)
+    }
+
+    /// As [`place`](Self::place), remembering in `folders` what each folder
+    /// resolved to, so the games of one folder cost one look at their own
+    /// file instead of one at every folder above it. Only for a look that
+    /// decides nothing about writing: [`Guard`] always asks afresh.
+    pub fn place_remembering(&self, path: &Path, folders: &mut FolderMemo) -> Place {
+        self.follow_remembering(path, folders).0
+    }
+
+    fn follow_remembering(&self, path: &Path, folders: &mut FolderMemo) -> Followed {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            let (place, resolved) = self.follow(path);
+            return (place, resolved, 0);
         };
         if !path.is_absolute() {
-            return (place, path.to_path_buf());
+            return (UNKNOWN_PLACE, path.to_path_buf(), 0);
         }
-        let mut at = PathBuf::from("/");
-        let mut left: Vec<OsString> = names(path);
-        let mut links = 0;
+        let (above, resolved, links) = match folders.0.get(parent) {
+            Some(known) => known.clone(),
+            None => {
+                let found = self.follow_remembering(parent, folders);
+                folders.0.insert(parent.to_path_buf(), found.clone());
+                found
+            }
+        };
+        // Only a folder that resolved to local storage all the way is walked
+        // on from; for any other the walk had already stopped above, at the
+        // same place, with the rest of the path spelt as it is.
+        if above.storage == Storage::Local {
+            self.walk(resolved, vec![name.to_os_string()], links)
+        } else {
+            (above, resolved.join(name), links)
+        }
+    }
+
+    /// The walk from `at` through `left` (names in reverse order), with
+    /// `links` links followed already.
+    fn walk(&self, mut at: PathBuf, mut left: Vec<OsString>, mut links: usize) -> Followed {
+        let mut place = UNKNOWN_PLACE;
         // How many of the names left are from a link's target.
         let mut from_link = 0;
         let whole = |at: &Path, left: &[OsString]| {
@@ -237,11 +296,11 @@ impl Mounts {
         };
         loop {
             match self.on(&at) {
-                None => return (place, whole(&at, &left)),
+                None => return (place, whole(&at, &left), links),
                 Some(mount) if mount.storage != Storage::Local => {
                     place.storage = mount.storage;
                     place.mount_id = Some(mount.id);
-                    return (place, whole(&at, &left));
+                    return (place, whole(&at, &left), links);
                 }
                 Some(_) => {}
             }
@@ -278,16 +337,16 @@ impl Mounts {
                     from_link += target.len();
                     left.extend(target);
                 }
-                Ok(Some(_)) => return (place, whole(&next, &left)),
+                Ok(Some(_)) => return (place, whole(&next, &left), links),
                 Err(error) => {
                     place.absent = error.kind() == std::io::ErrorKind::NotFound;
                     place.through_link = place.absent && led_here;
-                    return (place, whole(&next, &left));
+                    return (place, whole(&next, &left), links);
                 }
             }
         }
         place.storage = Storage::Local;
-        (place, at)
+        (place, at, links)
     }
 }
 
@@ -545,6 +604,80 @@ mod tests {
                 .place(&root.join("plain name/x.chd"))
                 .storage,
             Storage::Local
+        );
+    }
+}
+
+#[cfg(test)]
+mod folder_memo_tests {
+    use super::*;
+
+    /// Remembering what folders resolved to gives every path exactly the
+    /// place and resolution the full walk gives: local files, a missing file,
+    /// a missing folder, a folder reached through a link, a link to a file,
+    /// and files on a mount that is not local. Each folder is walked once.
+    #[test]
+    fn remembered_folders_give_the_same_places_as_walking_each_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let games = root.join("games");
+        fs::create_dir_all(games.join("nes")).unwrap();
+        fs::create_dir_all(games.join("snes")).unwrap();
+        fs::create_dir_all(root.join("elsewhere")).unwrap();
+        fs::write(root.join("elsewhere/real.sfc"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), games.join("linked")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/real.sfc"), games.join("snes/link.sfc"))
+            .unwrap();
+        let remote = root.join("remote");
+        fs::create_dir_all(&remote).unwrap();
+        let mut paths = Vec::new();
+        for n in 0..50 {
+            let file = games.join("nes").join(format!("game {n}.nes"));
+            fs::write(&file, b"x").unwrap();
+            paths.push(file);
+            paths.push(remote.join("sub").join(format!("game {n}.iso")));
+        }
+        paths.extend([
+            games.join("nes/not here.nes"),
+            games.join("gone/folder/game.nes"),
+            games.join("linked/real.sfc"),
+            games.join("linked/not here.sfc"),
+            games.join("snes/link.sfc"),
+            games.clone(),
+        ]);
+        let table = format!(
+            "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / {} rw - fuse.rclone remote:x rw\n",
+            remote.display()
+        );
+        let mounts = Mounts::parse(table.as_bytes());
+        let mut folders = FolderMemo::default();
+        for path in &paths {
+            let walked = mounts.follow(path);
+            let remembered = mounts.follow_remembering(path, &mut folders);
+            assert_eq!(
+                (walked.0, walked.1.clone()),
+                (remembered.0, remembered.1),
+                "{}",
+                path.display()
+            );
+        }
+        let remote_place = mounts.place_remembering(&remote.join("sub/game 1.iso"), &mut folders);
+        assert_ne!(remote_place.storage, Storage::Local);
+        assert!(
+            mounts
+                .place_remembering(&games.join("nes/not here.nes"), &mut folders)
+                .absent
+        );
+        // Every folder once, not once per game.
+        let distinct: std::collections::HashSet<&Path> = paths
+            .iter()
+            .flat_map(|path| path.ancestors().skip(1))
+            .collect();
+        assert!(
+            folders.len() <= distinct.len(),
+            "{} > {}",
+            folders.len(),
+            distinct.len()
         );
     }
 }

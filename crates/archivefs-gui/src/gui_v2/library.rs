@@ -721,6 +721,9 @@ pub(super) struct HistoricalLink {
 
 #[derive(Clone, Default)]
 pub(super) struct Library {
+    /// The start-up catalogue check's verdicts this was read with (see
+    /// `dat_catalogue_picker::startup_verdicts_generation`).
+    pub catalogue_verdicts: u64,
     /// Current catalogue rows only. A row that a current row confidently
     /// replaces is kept in [`Self::historical`], never listed as a second game.
     pub games: Vec<Game>,
