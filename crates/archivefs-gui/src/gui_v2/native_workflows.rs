@@ -2183,6 +2183,16 @@ impl NativeWorkflows {
         let launchable = |route: &archivefs_core::launch::LaunchCandidate| {
             launch_readiness_page::launchable_once(&shown.input, route)
         };
+        // A held xemu card: "Play once using <the xemu found>". The program is
+        // passed explicitly (never saved); the next plan and the start use it.
+        if let Some(program) = launch_readiness_summary::xemu_once_program(plan) {
+            self.app.emulator_readiness.xemu_once =
+                Some(archivefs_core::patch_manager::XemuOnce::Program(program));
+            // Plan and start are built again with the one-time program.
+            self.launch_input_memo.forget();
+            self.play_once_for = Some(game_id);
+            return true;
+        }
         let Some(once) = launch_readiness_summary::play_once_choice(plan, &launchable) else {
             return false;
         };
@@ -2199,6 +2209,7 @@ impl NativeWorkflows {
     fn end_play_once(&mut self) {
         if self.play_once_for.take().is_some() {
             self.app.emulator_readiness.launch_choices.once = None;
+            self.app.emulator_readiness.xemu_once = None;
         }
     }
 
@@ -2221,6 +2232,8 @@ impl NativeWorkflows {
         self.app.launch_standalone.start_disc_zip(
             launch_readiness_page::disc_zip::DiscZipRequest::new(zip, roots),
         );
+        // A one-time xemu was in the roots of this one start: gone with it.
+        self.end_play_once();
     }
 
     /// Stage B: Play once without the cheats turned on in Game Details

@@ -305,6 +305,7 @@ mod tests {
             eligible,
             blockers: Vec::new(),
             executable_candidates: Vec::new(),
+            once: None,
         };
         let (own, flatpak) = (one(Native, "own", true), one(FlatpakUser, "flat", true));
         let both = [flatpak.clone(), own.clone()];
@@ -343,6 +344,7 @@ mod tests {
             eligible: true,
             blockers: Vec::new(),
             executable_candidates: Vec::new(),
+            once: None,
         };
         let (own, flatpak) = (one(Native, "own"), one(FlatpakUser, "flat"));
         let both = || vec![own.clone(), flatpak.clone()];
@@ -408,6 +410,7 @@ mod tests {
                     path: path.into(),
                 })
                 .collect(),
+            once: None,
         };
         let kvm = Ok(PathBuf::from("/b/xemu-kvm"));
         let (plain, own) = (("/b/xemu", Native), ("/b/xemu-kvm", Explicit));

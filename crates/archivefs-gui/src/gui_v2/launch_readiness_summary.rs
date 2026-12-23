@@ -273,6 +273,25 @@ pub(crate) fn play_once_route<'plan>(
     })
 }
 
+/// The xemu program "Play once" offers on a held xemu card: the one other
+/// copy the chosen copy's refusal names. Used for this start only.
+#[must_use]
+pub(crate) fn xemu_once_program(plan: &LaunchPlan) -> Option<std::path::PathBuf> {
+    use crate::emulator_setup::chosen_copy;
+    plan.candidates.iter().find_map(|candidate| {
+        let LaunchTarget::Standalone { adapter_id, .. } = &candidate.target else {
+            return None;
+        };
+        if adapter_id != "xemu" {
+            return None;
+        }
+        candidate.blockers.iter().find_map(|blocker| {
+            let (choice_id, program) = chosen_copy::offered_copy(&blocker.detail)?;
+            (choice_id == "xemu").then_some(program)
+        })
+    })
+}
+
 /// The one-time choice "Play once using …" makes: kept in memory for the
 /// next launch of this game only, never saved (no default, no installation
 /// choice, no remembered profile). `launchable` as in [`play_once_route`].
@@ -412,6 +431,16 @@ pub(crate) fn held_choice_gated(
     if let Some(own) = own {
         line.push_str(&format!(" {display_name}'s own check: {own}."));
     }
+    // A held xemu: "Play once using <the other xemu>" (named by its place),
+    // starting that one for this game once and saving nothing.
+    let play_once = play_once.or_else(|| {
+        xemu_once_program(plan).map(|program| {
+            (
+                format!("Play once using xemu at {}", program.display()),
+                format!("xemu-once:{}", program.display()),
+            )
+        })
+    });
     Some(HeldChoice {
         line,
         fixes,

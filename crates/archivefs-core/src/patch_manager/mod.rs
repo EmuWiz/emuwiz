@@ -1239,7 +1239,7 @@ pub use xemu_local::set_flatpak_launcher_for_test as set_xemu_flatpak_launcher_f
 pub use xemu_local::{
     XEMU_MAX_CONFIG_BYTES, XEMU_MAX_PROFILES, XemuConfig, XemuDiscoveryError, XemuExecutable,
     XemuGameIdMapping, XemuGameInspection, XemuGameRequest, XemuHealth, XemuInstallationType,
-    XemuLaunchBlocker, XemuLaunchBlockerKind, XemuNativeLaunchBinding, XemuProfile,
+    XemuLaunchBlocker, XemuLaunchBlockerKind, XemuNativeLaunchBinding, XemuOnce, XemuProfile,
     XemuProfileBlocker, XemuProfileBlockerKind, XemuProfileDiscovery, XemuProfileDiscoveryRoots,
     XemuProfileScope, XemuSystemFile, XemuSystemFileKind, XemuSystemFileState, XemuWarning,
     XemuWarningKind, discover_xemu_profiles, inspect_xemu_game, parse_xemu_version,

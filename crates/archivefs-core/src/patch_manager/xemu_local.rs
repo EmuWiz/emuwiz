@@ -103,6 +103,8 @@ pub struct XemuProfile {
     pub eligible: bool,
     pub blockers: Vec<XemuProfileBlocker>,
     pub executable_candidates: Vec<XemuExecutable>,
+    /// The one-time choice this discovery was made for ([`XemuProfileDiscoveryRoots::once`]).
+    pub once: Option<XemuOnce>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +112,15 @@ pub struct XemuProfileDiscovery {
     pub profiles: Vec<XemuProfile>,
     pub warnings: Vec<XemuProfileBlocker>,
     pub complete: bool,
+}
+
+/// The xemu one start uses instead of the chosen one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XemuOnce {
+    /// This program, with the settings folder it belongs to.
+    Program(PathBuf),
+    /// The Xemu Flatpak.
+    Flatpak,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +134,11 @@ pub struct XemuProfileDiscoveryRoots {
     /// Programs EmuWiz may start but the person never chose (a copy EmuWiz
     /// downloaded): one candidate more, never "the chosen xemu".
     pub candidate_executables: Vec<PathBuf>,
+    /// Owner rule (2026-12-22): "Play once" with another xemu. Used for this
+    /// one start only and never saved; passed explicitly through the plan, the
+    /// launch request and the preflight, never a hidden flag. With it the
+    /// saved choice and older setting are not consulted for this start.
+    pub once: Option<XemuOnce>,
     pub known_version_outputs: BTreeMap<PathBuf, String>,
     pub appimage_directory: Option<PathBuf>,
     /// Optional controlled PATH directories for deterministic callers and
@@ -152,6 +168,7 @@ impl XemuProfileDiscoveryRoots {
             portable_configuration_roots: Vec::new(),
             explicit_executables: crate::emulator_install_choice::chosen_programs("xemu"),
             candidate_executables: Vec::new(),
+            once: None,
             known_version_outputs: BTreeMap::new(),
             appimage_directory,
             path_override: None,
@@ -345,7 +362,11 @@ pub fn discover_xemu_profiles(roots: &XemuProfileDiscoveryRoots) -> XemuProfileD
         if !candidate.path.exists() && candidate.scope == XemuProfileScope::User {
             continue;
         }
-        profiles.push(validate_profile(candidate, &executables));
+        profiles.push(validate_profile(
+            candidate,
+            &executables,
+            roots.once.clone(),
+        ));
     }
     XemuProfileDiscovery {
         profiles,
@@ -446,7 +467,12 @@ pub fn resolve_xemu_native_launch_binding(
             // Never when another copy is chosen in Emulator Setup, or the
             // saved choices cannot be read: Play starts no copy but the
             // chosen one.
-            if !crate::emulator_install_choice::allows_flatpak("xemu", FLATPAK_APP_ID) {
+            let allowed = match &profile.once {
+                Some(XemuOnce::Flatpak) => true,
+                Some(XemuOnce::Program(_)) => false,
+                None => crate::emulator_install_choice::allows_flatpak("xemu", FLATPAK_APP_ID),
+            };
+            if !allowed {
                 return Err(launch_blocker(
                     XemuLaunchBlockerKind::UnsupportedInstallationType,
                     "another xemu is chosen in Emulator Setup",
@@ -669,7 +695,11 @@ pub fn inspect_xemu_game(profile: &XemuProfile, request: &XemuGameRequest) -> Xe
     }
 }
 
-fn validate_profile(candidate: Candidate, executables: &[XemuExecutable]) -> XemuProfile {
+fn validate_profile(
+    candidate: Candidate,
+    executables: &[XemuExecutable],
+    once: Option<XemuOnce>,
+) -> XemuProfile {
     let config_path = candidate.path.join("xemu.toml");
     let mut blockers = Vec::new();
     let eligible = if !candidate.path.is_absolute() {
@@ -735,10 +765,31 @@ fn validate_profile(candidate: Candidate, executables: &[XemuExecutable]) -> Xem
         eligible,
         blockers,
         executable_candidates: executables.to_vec(),
+        once,
     }
 }
 
 fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable> {
+    // One-time choice: exactly that program (a Flatpak has none), whatever is
+    // saved or found elsewhere.
+    match &roots.once {
+        Some(XemuOnce::Flatpak) => return Vec::new(),
+        Some(XemuOnce::Program(path)) => {
+            return if is_regular_file(path) && !is_flatpak_wrapper_script(path) {
+                vec![XemuExecutable {
+                    installation_type: XemuInstallationType::Explicit,
+                    version: roots
+                        .known_version_outputs
+                        .get(path)
+                        .and_then(|text| parse_xemu_version(text)),
+                    path: path.clone(),
+                }]
+            } else {
+                Vec::new()
+            };
+        }
+        None => {}
+    }
     let mut paths = roots.explicit_executables.clone();
     paths.extend(roots.candidate_executables.iter().cloned());
     // A program the person chose (the saved choice or the older program
@@ -1182,6 +1233,7 @@ mod tests {
             portable_configuration_roots: Vec::new(),
             explicit_executables: Vec::new(),
             candidate_executables: Vec::new(),
+            once: None,
             known_version_outputs: BTreeMap::new(),
             appimage_directory: None,
             path_override: Some(Vec::new()),
@@ -1591,6 +1643,7 @@ mod flatpak_contract_tests {
             eligible: true,
             blockers: Vec::new(),
             executable_candidates: Vec::new(),
+            once: None,
         }
     }
 

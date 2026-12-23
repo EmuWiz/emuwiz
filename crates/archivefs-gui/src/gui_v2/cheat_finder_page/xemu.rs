@@ -375,6 +375,7 @@ mod tests {
             eligible: true,
             blockers: Vec::new(),
             executable_candidates: Vec::new(),
+            once: None,
         };
         let mut flatpak = install("flat", true);
         flatpak.flatpak = true;
@@ -601,6 +602,7 @@ mod tests {
             eligible: true,
             blockers: Vec::new(),
             executable_candidates: Vec::new(),
+            once: None,
         };
         let mut broken = usable.clone();
         broken.profile_id = "p2".into();

@@ -699,6 +699,15 @@ pub fn xemu_for_disc(
             })
         })
         .collect();
+    // A one-time choice names the xemu for this start alone: the one it can
+    // start, whatever is saved or remembered (nothing is changed).
+    if roots.once.is_some() {
+        let mut found = found;
+        return match (found.pop(), found.is_empty()) {
+            (Some(one), true) => Ok((one.profile_id, one.executable)),
+            _ => Err("the xemu you picked for this start can't be started".into()),
+        };
+    }
     // Nothing chosen or remembered: "the only one" only when no other xemu
     // setup exists that could be meant (a program that cannot be bound, or an
     // AppImage known by its name only); otherwise the person is asked.
@@ -770,6 +779,67 @@ fn pick_xemu(
     };
     let one = found.swap_remove(index);
     Ok((one.profile_id, one.executable))
+}
+
+#[cfg(test)]
+mod once_tests {
+    use super::*;
+    use crate::patch_manager::XemuOnce;
+
+    fn roots_in(home: &std::path::Path) -> XemuProfileDiscoveryRoots {
+        XemuProfileDiscoveryRoots {
+            home: home.to_path_buf(),
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            candidate_executables: Vec::new(),
+            once: None,
+            known_version_outputs: Default::default(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        }
+    }
+
+    /// Owner rule: Play once never changes what is saved, and the saved
+    /// choice does not decide that start. The saved choices file is byte for
+    /// byte the same afterwards; the one-time program is the one started.
+    #[test]
+    fn a_one_time_xemu_is_used_for_that_start_and_nothing_is_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let profile = home.join(".local/share/xemu/xemu");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("xemu.toml"), b"[sys]\n").unwrap();
+        let once = temp.path().join("other/xemu-kvm");
+        std::fs::create_dir_all(once.parent().unwrap()).unwrap();
+        std::fs::write(&once, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&once, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The saved choice names another program that is gone.
+        let gone = temp.path().join("gone/xemu-kvm");
+        crate::emulator_install_choice::set_in_memory_for_test(
+            "xemu",
+            Some(crate::emulator_install_choice::Choice::Path { path: gone.clone() }),
+        );
+        let mut roots = roots_in(&home);
+        roots.explicit_executables = vec![gone];
+        assert!(
+            xemu_for_disc(&roots, None).is_err(),
+            "the chosen one is gone"
+        );
+        let before = format!("{:?}", crate::emulator_install_choice::get("xemu"));
+        roots.once = Some(XemuOnce::Program(once.clone()));
+        let (_, started) = xemu_for_disc(&roots, None).expect("the one-time xemu starts");
+        assert_eq!(started, once);
+        assert_eq!(
+            before,
+            format!("{:?}", crate::emulator_install_choice::get("xemu")),
+            "nothing saved or changed"
+        );
+        crate::emulator_install_choice::set_in_memory_for_test("xemu", None);
+    }
 }
 
 #[cfg(test)]
