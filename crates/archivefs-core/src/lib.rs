@@ -230,6 +230,7 @@ pub use database::database_restore_fault_injection;
 pub use database::library_titles;
 pub use database::list_new_folder_at;
 pub use database::remove_unfinished_library_backups;
+pub use database::says_library_is_busy;
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
