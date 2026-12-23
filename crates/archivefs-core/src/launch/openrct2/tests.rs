@@ -14,7 +14,15 @@ fn elf(dir: &Path, which: &str) -> PathBuf {
         .expect("system true/false");
     let path = dir.join("openrct2");
     let _ = fs::remove_file(&path);
-    fs::copy(source, &path).unwrap();
+    // Another test thread can fork while this process has the copy open for
+    // writing, and running it then fails with "Text file busy". So a separate
+    // `cp` writes it and this process never holds it open.
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(&path)
+        .status()
+        .expect("run cp");
+    assert!(copied.success(), "copy {}: {copied}", source.display());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
