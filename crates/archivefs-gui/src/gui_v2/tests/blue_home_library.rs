@@ -1066,7 +1066,7 @@ fn saves_opens_native_save_vault_without_starting_a_restore() {
     app.saves_states.inventory = Some(saves_inventory(Vec::new()));
     app.router.current = Route::Section(Section::Saves);
     let strings = shown(&context, &mut app, DESKTOP);
-    assert!(has(&strings, "Open PS2 Save Vault"));
+    assert!(has(&strings, "PS2 Save Vault"));
     assert!(
         strings
             .iter()
@@ -1076,12 +1076,7 @@ fn saves_opens_native_save_vault_without_starting_a_restore() {
     assert!(app.native_workflows.is_none());
     assert!(!has(&strings, "Replace existing save"));
 
-    let strings = text(&click_label(
-        &context,
-        &mut app,
-        DESKTOP,
-        "Open PS2 Save Vault",
-    ));
+    let strings = text(&click_label(&context, &mut app, DESKTOP, "PS2 Save Vault"));
     assert!(app.saves_states.vault_open);
     assert_eq!(app.router.current, Route::Section(Section::Saves));
     assert!(has(&strings, "Check PCSX2 Cards"));
