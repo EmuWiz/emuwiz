@@ -2,7 +2,8 @@
 //!
 //! One card per launch, newest first: the game's cover, its name, the
 //! emulator, when it was played and for how long, and a Replay button.
-//! Launches where no emulator ever started are kept apart ("Did not start"),
+//! Launches where no emulator ever started, or where it gave up with an error
+//! at once, are kept apart ("Did not start"),
 //! so they are never mistaken for games that were really played.
 //!
 //! Everything comes from the existing session journal through
@@ -20,7 +21,7 @@ use super::routes::{Route, Section, ToolPage};
 use super::save_continuity_page::{ShownSession, ran_for};
 use crate::ui::components::{self as widgets};
 use crate::ui::page_kit::{self, Chip};
-use archivefs_core::save_continuity::session::SessionState;
+use archivefs_core::save_continuity::session::{ObservedStatus, SessionRecord, SessionState};
 
 const COVER: egui::Vec2 = egui::vec2(96.0, 128.0);
 
@@ -51,9 +52,31 @@ impl Filter {
     }
 }
 
-/// No emulator process was ever started for this launch.
-pub(super) fn did_not_start(session: &ShownSession) -> bool {
-    session.record.state == SessionState::NeverStarted
+/// An emulator that ends with an error this soon never got to the game. A
+/// crash after that is a play, too.
+const GAVE_UP_SECONDS: i64 = 5;
+
+/// No emulator process was ever started for this launch, or it gave up with
+/// an error at once.
+pub(super) fn did_not_start(record: &SessionRecord) -> bool {
+    match record.state {
+        SessionState::NeverStarted => true,
+        SessionState::Ended => {
+            record
+                .observed_status
+                .is_some_and(|status| status != ObservedStatus::ExitCode { code: 0 })
+                && !record.forced_by_emuwiz()
+                && record
+                    .duration_seconds()
+                    .is_some_and(|seconds| seconds < GAVE_UP_SECONDS)
+        }
+        _ => false,
+    }
+}
+
+/// When a launch began, as far as it was seen.
+pub(super) fn played_at(record: &SessionRecord) -> i64 {
+    record.started_unix.unwrap_or(record.requested_unix)
 }
 
 /// The name shown for a launch: the Library's title for the game, else the
@@ -99,11 +122,10 @@ pub(super) fn when_local(unix: i64) -> String {
 }
 
 fn played_words(session: &ShownSession) -> String {
-    let at = session
-        .record
-        .started_unix
-        .unwrap_or(session.record.requested_unix);
-    let mut words = when_local(at);
+    let mut words = when_local(played_at(&session.record));
+    if did_not_start(session) {
+        return words;
+    }
     if let Some(ran) = ran_for(&session.record) {
         words.push_str(&format!(" · played for {ran}"));
     } else if session.record.state == SessionState::Started {
