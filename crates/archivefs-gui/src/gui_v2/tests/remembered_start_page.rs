@@ -89,7 +89,7 @@ fn remembered_cards_show_at_once_on_the_shelf_only_and_hand_over_to_the_first_ro
     );
     app.load_job = Some(id);
     sender
-        .send(super::backend::Event::StartPage {
+        .send(crate::gui_v2::backend::Event::StartPage {
             id,
             page: Box::new(page),
         })
@@ -128,9 +128,9 @@ fn remembered_cards_show_at_once_on_the_shelf_only_and_hand_over_to_the_first_ro
 
     // The real first rows: the cards are dropped, the same games stay in
     // the same order until the filter answers.
-    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let (first, _rest) = crate::gui_v2::backend::library_first_rows(&temp.db).unwrap();
     sender
-        .send(super::backend::Event::FirstRows {
+        .send(crate::gui_v2::backend::Event::FirstRows {
             id,
             library: Arc::new(first),
         })
@@ -159,7 +159,7 @@ fn cards_for_another_view_or_an_older_start_are_never_shown() {
     app.load_job = Some(7);
     // An older load's cards.
     sender
-        .send(super::backend::Event::StartPage {
+        .send(crate::gui_v2::backend::Event::StartPage {
             id: 6,
             page: Box::new(start_page::for_start(&temp.db).unwrap()),
         })
@@ -169,7 +169,7 @@ fn cards_for_another_view_or_an_older_start_are_never_shown() {
     // The shelf opens with a search: the cards were for all games.
     app.filter.search = "mario".into();
     sender
-        .send(super::backend::Event::StartPage {
+        .send(crate::gui_v2::backend::Event::StartPage {
             id: 7,
             page: Box::new(start_page::for_start(&temp.db).unwrap()),
         })
@@ -226,7 +226,7 @@ fn without_a_remembered_page_the_first_cards_come_live_in_title_order_never_veri
 #[test]
 fn storage_never_holds_back_the_first_rows_and_unanswered_storage_is_never_missing() {
     let temp = dat_fixture(&names(3));
-    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let (first, _rest) = crate::gui_v2::backend::library_first_rows(&temp.db).unwrap();
     // The first rows looked at no storage at all: every row waits for it.
     for game in &first.games {
         assert!(game.storage_pending);
@@ -247,4 +247,40 @@ fn storage_never_holds_back_the_first_rows_and_unanswered_storage_is_never_missi
         assert!(!game.known_missing(), "a Missing mark nobody could confirm");
         assert_ne!(game.not_here(), Some("Missing file"));
     }
+}
+
+#[test]
+fn only_a_start_page_says_games_are_still_arriving_every_library_with_all_rows_does_not() {
+    let _scope = archivefs_core::test_environment::isolate_test_data();
+    let temp = dat_fixture(&names(4));
+    audit_and_save(&temp);
+    // A live first page and a remembered one hold only some rows.
+    let live = start_page::live(&temp.db).expect("a live first page");
+    assert!(live.library.still_loading());
+    let whole = load_library(&temp.db).unwrap();
+    remember(
+        &temp.db,
+        whole.games.iter().map(|g| g.archive.id).collect(),
+        whole.games.len(),
+    );
+    let remembered = start_page::for_start(&temp.db).expect("the remembered page");
+    assert!(remembered.library.still_loading());
+    // The first rows hold every row; so do a completed and a failed load.
+    let (first, rest) = crate::gui_v2::backend::library_first_rows(&temp.db).unwrap();
+    assert!(!first.still_loading());
+    let mut failed = first.clone();
+    failed.checks_failed();
+    assert!(!failed.still_loading(), "a load whose second part failed");
+    let mut done = first.clone();
+    if let Some(rest) = rest {
+        crate::gui_v2::backend::library_add_the_rest(
+            &mut done,
+            rest,
+            &temp.db,
+            &Default::default(),
+        )
+        .unwrap();
+    }
+    assert!(!done.still_loading());
+    assert!(!whole.still_loading());
 }
