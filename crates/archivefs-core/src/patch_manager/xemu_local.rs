@@ -836,6 +836,7 @@ fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable
         if let Some(path_directories) = path_directories {
             for directory in path_directories.into_iter().take(128) {
                 paths.push(directory.join("xemu"));
+                paths.push(directory.join("xemu-kvm"));
             }
         }
     }

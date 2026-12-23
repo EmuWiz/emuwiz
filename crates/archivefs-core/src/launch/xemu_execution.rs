@@ -678,6 +678,282 @@ pub fn preflight_and_launch_xemu(
     Ok(spawn_xemu(command)?)
 }
 
+/// What every route (Play, Play from ZIP, the card, saves and drive pages,
+/// Cheat Finder, Mr Wizzy) is told about which xemu starts: ONE answer
+/// worked out in one place ([`decide_xemu`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XemuDecision {
+    /// Start exactly this xemu setup with exactly this program.
+    Start {
+        profile_id: String,
+        program: PathBuf,
+    },
+    /// More than one xemu and none chosen: the person is asked. The words
+    /// name every xemu, xemu-kvm first and "(Recommended)".
+    Ask(String),
+    /// The xemu that was chosen (or the only one) cannot start. Nothing else
+    /// is started in its place; `others` are the xemus that could, offered
+    /// only as "Play once".
+    CannotStart {
+        reason: String,
+        others: Vec<crate::patch_manager::XemuOnce>,
+    },
+}
+
+/// What [`decide_xemu`] reads besides `roots` (the older program setting is
+/// in `roots.explicit_executables`, managed copies in
+/// `roots.candidate_executables`, a one-time choice in `roots.once`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XemuDecisionInputs<'a> {
+    /// The settings folder named by the player's emulator choice for this
+    /// game or its system ("standalone/xemu/<profile>").
+    pub choice_profile: Option<&'a str>,
+    /// The setup Play remembers for xemu.
+    pub remembered: Option<&'a str>,
+}
+
+/// One xemu setup that can start (its program and settings were checked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XemuSetupFact {
+    pub profile_id: String,
+    pub program: PathBuf,
+}
+
+/// Everything [`decide_xemu_from`] needs, looked up beforehand (off the
+/// window thread): the decision itself touches no disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XemuFacts {
+    /// Play once: this xemu for this start alone.
+    pub once: bool,
+    /// The setup named by the choice for this game or system.
+    pub game_choice: Option<String>,
+    /// A choice of installation, the older program setting, or choices that
+    /// cannot be read: something was chosen in Emulator Setup.
+    pub chosen: bool,
+    /// The remembered setup.
+    pub remembered: Option<String>,
+    /// The setups that can start, narrowed to the chosen program if any.
+    pub setups: Vec<XemuSetupFact>,
+    /// Every xemu program found, once each, whatever is chosen.
+    pub programs: Vec<PathBuf>,
+    /// Whether the Flatpak can start.
+    pub flatpak: bool,
+    /// Why the chosen copy cannot start (checked on disk beforehand).
+    pub chosen_problem: Option<crate::emulator_install_choice::ChosenCopyProblem>,
+    /// The program that is chosen, for leaving it out of `others`.
+    pub chosen_program: Option<PathBuf>,
+    /// Whether the chosen copy is the Flatpak.
+    pub chosen_flatpak: bool,
+    /// The other xemus that could start once, each proved alone.
+    pub others: Vec<crate::patch_manager::XemuOnce>,
+}
+
+/// Every xemu that can be found, once each, by real path: programs found
+/// anywhere (`xemu` and `xemu-kvm` on PATH, the home folders, managed copies)
+/// and whether the Flatpak can start. Settings folders alone never count (an
+/// xemu-kvm never opened has none). Whatever is chosen is ignored here.
+#[must_use]
+pub fn xemu_everything_found(roots: &XemuProfileDiscoveryRoots) -> (Vec<PathBuf>, bool) {
+    let mut open = roots.clone();
+    open.explicit_executables.clear();
+    open.once = None;
+    // The candidates (managed copies) stay: they are found, never chosen.
+    let programs = crate::emulator_install_choice::without_choice(|| {
+        crate::patch_manager::xemu_programs_found(&open)
+    });
+    let mut flatpak = open;
+    flatpak.once = Some(crate::patch_manager::XemuOnce::Flatpak);
+    (programs, can_start(&flatpak))
+}
+
+/// Whether `roots` (with their one-time xemu) can start something.
+#[must_use]
+pub fn can_start(roots: &XemuProfileDiscoveryRoots) -> bool {
+    discover_xemu_profiles(roots)
+        .profiles
+        .iter()
+        .any(|profile| {
+            profile.eligible
+                && crate::patch_manager::resolve_xemu_native_launch_binding(profile).is_ok()
+        })
+}
+
+/// The xemus other than `chosen_program` (and the Flatpak, when it is the
+/// chosen one) that can start a game once, each proved by a discovery with
+/// that one alone. Programs first, the Flatpak last.
+#[must_use]
+pub fn xemu_other_startables(
+    roots: &XemuProfileDiscoveryRoots,
+    chosen_program: Option<&std::path::Path>,
+    chosen_flatpak: bool,
+) -> Vec<crate::patch_manager::XemuOnce> {
+    use crate::patch_manager::XemuOnce;
+    let (programs, _) = xemu_everything_found(roots);
+    let mut base = roots.clone();
+    base.explicit_executables.clear();
+    let mut found = Vec::new();
+    for program in programs {
+        if chosen_program
+            .is_some_and(|chosen| crate::emulator_install_choice::same_program(chosen, &program))
+        {
+            continue;
+        }
+        let mut once = base.clone();
+        once.once = Some(XemuOnce::Program(program.clone()));
+        if can_start(&once) {
+            found.push(XemuOnce::Program(program));
+        }
+    }
+    if !chosen_flatpak {
+        let mut once = base;
+        once.once = Some(XemuOnce::Flatpak);
+        if can_start(&once) {
+            found.push(XemuOnce::Flatpak);
+        }
+    }
+    found
+}
+
+/// Looks everything up on disk. Blocking: never on the window thread.
+#[must_use]
+pub fn xemu_facts(roots: &XemuProfileDiscoveryRoots, inputs: XemuDecisionInputs<'_>) -> XemuFacts {
+    use crate::emulator_install_choice::{Choice, chosen_copy_problem, get};
+    let setups = discover_xemu_profiles(roots)
+        .profiles
+        .iter()
+        .filter_map(|profile| {
+            let binding = crate::patch_manager::resolve_xemu_native_launch_binding(profile).ok()?;
+            Some(XemuSetupFact {
+                profile_id: profile.profile_id.clone(),
+                program: binding.executable,
+            })
+        })
+        .collect();
+    let saved = get("xemu");
+    let chosen_flatpak = matches!(saved, Some(Choice::Flatpak { .. }));
+    let chosen_program = match &saved {
+        Some(Choice::Path { path }) => Some(path.clone()),
+        _ => roots.explicit_executables.first().cloned(),
+    };
+    let chosen = chosen_program.is_some()
+        || chosen_flatpak
+        || crate::emulator_install_choice::choices_unreadable().is_some();
+    let chosen_problem =
+        if saved.is_some() || crate::emulator_install_choice::choices_unreadable().is_some() {
+            chosen_copy_problem("xemu")
+        } else {
+            chosen_program
+                .as_deref()
+                .map(crate::emulator_install_choice::program_problem)
+        };
+    let (programs, flatpak) = xemu_everything_found(roots);
+    XemuFacts {
+        once: roots.once.is_some(),
+        game_choice: inputs.choice_profile.map(str::to_owned),
+        chosen,
+        remembered: inputs.remembered.map(str::to_owned),
+        setups,
+        programs,
+        flatpak,
+        chosen_problem,
+        others: xemu_other_startables(roots, chosen_program.as_deref(), chosen_flatpak),
+        chosen_program,
+        chosen_flatpak,
+    }
+}
+
+/// Why a chosen copy cannot start, in the cards' words: a drive that does
+/// not answer is "isn't available", never "gone".
+fn chosen_problem_words(
+    problem: Option<&crate::emulator_install_choice::ChosenCopyProblem>,
+) -> String {
+    use crate::emulator_install_choice::ChosenCopyProblem;
+    match problem {
+        Some(ChosenCopyProblem::PlaceUnavailable { folder }) => format!(
+            "the xemu you chose is in {}, which isn't available",
+            folder.display()
+        ),
+        Some(ChosenCopyProblem::NotReady) => "the xemu you chose isn't ready to play yet".into(),
+        Some(ChosenCopyProblem::Gone) => "the xemu you chose can't be found".into(),
+        _ => CHOSEN_XEMU_CANNOT_START.into(),
+    }
+}
+
+/// THE decision, from facts already looked up. Order: Play once, the choice
+/// for the game or system, the choice of installation, the older program
+/// setting, the remembered setup, else the only xemu there is; with more than
+/// one and nothing chosen: ask. A choice that cannot start STOPS there with
+/// its reason; a lower one never takes its place. Touches no disk.
+#[must_use]
+pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
+    let start = |one: &XemuSetupFact| XemuDecision::Start {
+        profile_id: one.profile_id.clone(),
+        program: one.program.clone(),
+    };
+    let cannot = |reason: String| XemuDecision::CannotStart {
+        reason,
+        others: facts.others.clone(),
+    };
+    // 1. Play once.
+    if facts.once {
+        return match facts.setups.as_slice() {
+            [one] => start(one),
+            _ => XemuDecision::CannotStart {
+                reason: "the xemu you picked for this start can't be started".into(),
+                others: Vec::new(),
+            },
+        };
+    }
+    // 2. The choice for this game or its system.
+    if let Some(id) = &facts.game_choice {
+        return match facts.setups.iter().find(|one| &one.profile_id == id) {
+            Some(one) => start(one),
+            None => cannot("the xemu you chose for this game can't be started".into()),
+        };
+    }
+    // 3./4. The installation chosen in Emulator Setup, or the older program
+    // setting: the finder narrowed `setups` to that program alone.
+    if facts.chosen {
+        let here = facts
+            .remembered
+            .as_ref()
+            .and_then(|id| facts.setups.iter().find(|one| &one.profile_id == id))
+            .or_else(|| facts.setups.first());
+        return match here {
+            Some(one) => start(one),
+            None => cannot(chosen_problem_words(facts.chosen_problem.as_ref())),
+        };
+    }
+    // 5. The remembered setup.
+    if let Some(id) = &facts.remembered {
+        return match facts.setups.iter().find(|one| &one.profile_id == id) {
+            Some(one) => start(one),
+            None => cannot(
+                "the xemu you chose to use cannot be started; choose again in Emulator Setup"
+                    .into(),
+            ),
+        };
+    }
+    // 6. Nothing chosen: the only xemu there is, else ask.
+    match facts.programs.len() + usize::from(facts.flatpak) {
+        0 => cannot("no xemu that can be started was found; set it up in Emulator Setup".into()),
+        1 => match facts.setups.first() {
+            Some(one) => start(one),
+            None => cannot("the only xemu found isn't ready to play yet".into()),
+        },
+        _ => XemuDecision::Ask(which_xemu_question_for(&facts.programs, facts.flatpak)),
+    }
+}
+
+/// [`xemu_facts`] then [`decide_xemu_from`]. Blocking: off the window thread.
+#[must_use]
+pub fn decide_xemu(
+    roots: &XemuProfileDiscoveryRoots,
+    inputs: XemuDecisionInputs<'_>,
+) -> XemuDecision {
+    decide_xemu_from(&xemu_facts(roots, inputs))
+}
+
 /// The xemu that Play from ZIP would start. It has to be the one ordinary
 /// Play uses: each xemu setup has its own virtual hard drive, and Xbox saves
 /// are inside it. Asked before a disc is unpacked, so a missing or unclear
@@ -686,58 +962,20 @@ pub fn xemu_for_disc(
     roots: &XemuProfileDiscoveryRoots,
     remembered: Option<&str>,
 ) -> Result<(String, PathBuf), String> {
-    let discovery = discover_xemu_profiles(roots);
-    let eligible = discovery.profiles.iter().filter(|p| p.eligible).count();
-    let found: Vec<Startable> = discovery
-        .profiles
-        .iter()
-        .filter_map(|profile| {
-            let binding = crate::patch_manager::resolve_xemu_native_launch_binding(profile).ok()?;
-            Some(Startable {
-                profile_id: profile.profile_id.clone(),
-                executable: binding.executable,
-            })
-        })
-        .collect();
-    // A one-time choice names the xemu for this start alone: the one it can
-    // start, whatever is saved or remembered (nothing is changed).
-    if roots.once.is_some() {
-        let mut found = found;
-        return match (found.pop(), found.is_empty()) {
-            (Some(one), true) => Ok((one.profile_id, one.executable)),
-            _ => Err("the xemu you picked for this start can't be started".into()),
-        };
+    match decide_xemu(
+        roots,
+        XemuDecisionInputs {
+            choice_profile: None,
+            remembered,
+        },
+    ) {
+        XemuDecision::Start {
+            profile_id,
+            program,
+        } => Ok((profile_id, program)),
+        XemuDecision::Ask(words) => Err(words),
+        XemuDecision::CannotStart { reason, .. } => Err(reason),
     }
-    // Nothing chosen or remembered: "the only one" only when no other xemu
-    // exists at all, counting PROGRAMS (an xemu-kvm that has never been opened
-    // has no settings folder yet) and the Flatpak; otherwise the person is
-    // asked, with every xemu named (owner rule 2026-12-22).
-    let nothing_chosen = remembered.is_none()
-        && roots.explicit_executables.is_empty()
-        && crate::emulator_install_choice::get("xemu").is_none()
-        && crate::emulator_install_choice::choices_unreadable().is_none();
-    if nothing_chosen {
-        let programs = crate::patch_manager::xemu_programs_found(roots);
-        let flatpak = found.iter().any(|one| is_flatpak_launcher(&one.executable));
-        let everything = programs.len() + usize::from(flatpak);
-        if everything > 1 || (eligible > 1 && found.len() <= 1 && !found.is_empty()) {
-            return Err(which_xemu_question_for(&programs, flatpak));
-        }
-    }
-    pick_xemu(found, remembered, &roots.explicit_executables)
-}
-
-/// The question when there is more than one xemu and none is chosen: every
-/// one by its name and place, xemu-kvm first and marked "Recommended"
-/// (owner's preference); nothing is chosen or saved by this.
-fn which_xemu_question(found: &[Startable]) -> String {
-    let programs: Vec<PathBuf> = found
-        .iter()
-        .filter(|one| !is_flatpak_launcher(&one.executable))
-        .map(|one| one.executable.clone())
-        .collect();
-    let flatpak = found.iter().any(|one| is_flatpak_launcher(&one.executable));
-    which_xemu_question_for(&programs, flatpak)
 }
 
 fn is_flatpak_launcher(executable: &std::path::Path) -> bool {
@@ -807,46 +1045,6 @@ struct Startable {
 const CHOSEN_XEMU_CANNOT_START: &str = "the xemu you chose cannot be started, so EmuWiz did not \
      start another one: each xemu has its own virtual hard drive and saves. Fix it, or choose \
      another in Emulator Setup";
-
-/// The remembered xemu for this game, else the chosen one (a program in
-/// `chosen`, or the saved choice, which the finder has already narrowed
-/// `found` to), else the only one there is. With a choice that cannot be
-/// started: a refusal, never another copy. With none chosen and more than one
-/// xemu: no guess (and no preference for the Flatpak): the player picks.
-fn pick_xemu(
-    mut found: Vec<Startable>,
-    remembered: Option<&str>,
-    chosen: &[PathBuf],
-) -> Result<(String, PathBuf), String> {
-    let has_choice = !chosen.is_empty()
-        || crate::emulator_install_choice::get("xemu").is_some()
-        || crate::emulator_install_choice::choices_unreadable().is_some();
-    let index = match remembered {
-        Some(id) => found
-            .iter()
-            .position(|one| one.profile_id == id)
-            .ok_or("the xemu you chose to use cannot be started; choose again in Emulator Setup")?,
-        None => match found
-            .iter()
-            .position(|one| chosen.contains(&one.executable))
-        {
-            Some(index) => index,
-            None if has_choice && found.len() != 1 => {
-                return Err(CHOSEN_XEMU_CANNOT_START.into());
-            }
-            None if !chosen.is_empty() => return Err(CHOSEN_XEMU_CANNOT_START.into()),
-            None if found.is_empty() => {
-                return Err(
-                    "no xemu that can be started was found; set it up in Emulator Setup".into(),
-                );
-            }
-            None if found.len() == 1 => 0,
-            None => return Err(which_xemu_question(&found)),
-        },
-    };
-    let one = found.swap_remove(index);
-    Ok((one.profile_id, one.executable))
-}
 
 #[cfg(test)]
 mod once_tests {
@@ -972,202 +1170,400 @@ mod once_tests {
 }
 
 #[cfg(test)]
-mod disc_choice_tests {
+mod decision_table_tests {
     use super::*;
+    use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
+    use crate::patch_manager::XemuOnce;
+    use std::os::unix::fs::PermissionsExt;
 
-    fn two() -> Vec<Startable> {
-        [
-            ("native", "/a/xemu-kvm", false),
-            ("flatpak", "/usr/bin/flatpak", true),
-        ]
-        .map(|(id, executable, _flatpak)| Startable {
-            profile_id: id.into(),
-            executable: executable.into(),
-        })
-        .into()
+    #[derive(Default)]
+    struct Machine {
+        /// Programs, relative to the home folder.
+        programs: Vec<&'static str>,
+        /// A `xemu` and a `xemu-kvm` in a directory on PATH.
+        on_path: Vec<&'static str>,
+        /// A settings folder for the native xemu.
+        native_settings: bool,
+        /// The Flatpak: launcher, install folder and settings.
+        flatpak: bool,
+        /// Settings of a Flatpak that is not installed.
+        flatpak_settings_only: bool,
+        /// An EmuWiz-managed copy.
+        managed: Option<&'static str>,
+        /// The older program setting.
+        older: Option<&'static str>,
+        /// The installation chosen in Emulator Setup.
+        saved: Option<&'static str>,
     }
 
-    /// Owner rule (2026-12-22, point 8): never a silent switch to another
-    /// installation, and no preference for the Flatpak. Before this change the
-    /// Flatpak was taken when nothing was chosen and when the chosen program
-    /// was missing; a ZIP then used a different drive from the player's own xemu.
-    #[test]
-    fn a_zip_never_switches_xemu_and_never_prefers_the_flatpak() {
-        crate::emulator_install_choice::set_in_memory_for_test("xemu", None);
-        // Nothing chosen and two xemus: ask, do not take the Flatpak.
-        let asked = pick_xemu(two(), None, &[]).unwrap_err();
-        assert!(asked.contains("more than one xemu"), "{asked}");
-        // Every xemu by name and place, xemu-kvm first and "Recommended",
-        // nothing chosen by the question itself.
-        let kvm_first = which_xemu_question(&[
-            Startable {
-                profile_id: "flatpak".into(),
-                executable: "/usr/bin/flatpak".into(),
-            },
-            Startable {
-                profile_id: "native".into(),
-                executable: "/home/p/Applications/xemu-kvm".into(),
-            },
-        ]);
-        let kvm_at = kvm_first
-            .find("/home/p/Applications/xemu-kvm (Recommended)")
-            .unwrap();
-        let flatpak_at = kvm_first.find("the xemu Flatpak (app.xemu.xemu)").unwrap();
-        assert!(kvm_at < flatpak_at, "{kvm_first}");
-        assert!(!kvm_first.contains("xemu Flatpak (app.xemu.xemu) (Recommended)"));
-        // Exactly one: that one, Flatpak or not.
-        let only_flatpak = two()
-            .into_iter()
-            .filter(|one| one.profile_id == "flatpak")
-            .collect();
-        assert_eq!(pick_xemu(only_flatpak, None, &[]).unwrap().0, "flatpak");
-        let only_native = two()
-            .into_iter()
-            .filter(|one| one.profile_id != "flatpak")
-            .collect();
-        assert_eq!(pick_xemu(only_native, None, &[]).unwrap().0, "native");
-        // A remembered one is kept; a remembered one that is gone is a refusal.
-        assert_eq!(pick_xemu(two(), Some("native"), &[]).unwrap().0, "native");
-        assert!(pick_xemu(two(), Some("gone"), &[]).is_err());
-        // A chosen program wins; a chosen program that is not startable is a
-        // refusal that names no other xemu, even with a Flatpak beside it.
-        let chosen = [PathBuf::from("/a/xemu-kvm")];
-        assert_eq!(pick_xemu(two(), None, &chosen).unwrap().0, "native");
-        let missing = [PathBuf::from("/gone/xemu-kvm")];
-        let refused = pick_xemu(two(), None, &missing).unwrap_err();
-        assert!(refused.contains("did not start another one"), "{refused}");
-        let only_flatpak = two()
-            .into_iter()
-            .filter(|one| one.profile_id == "flatpak")
-            .collect();
-        assert!(pick_xemu(only_flatpak, None, &missing).is_err());
-        // Nothing found at all.
-        assert!(pick_xemu(Vec::new(), None, &[]).is_err());
+    fn program_at(base: &std::path::Path, relative: &str) -> PathBuf {
+        let path = base.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
     }
 
-    /// A saved choice (a program or a Flatpak) that finds nothing is a
-    /// refusal in the same words; a saved Flatpak choice counts as a choice.
-    #[test]
-    fn a_saved_choice_that_cannot_start_is_a_refusal_not_another_xemu() {
-        use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
-        set_in_memory_for_test(
-            "xemu",
-            Some(Choice::Flatpak {
-                app_id: "app.xemu.xemu".into(),
-            }),
-        );
-        // The finder has kept only the Flatpak, so it is the one.
-        let only_flatpak = two()
-            .into_iter()
-            .filter(|one| one.profile_id == "flatpak")
-            .collect();
-        let picked = pick_xemu(only_flatpak, None, &[]);
-        let nothing = pick_xemu(Vec::new(), None, &[]);
-        set_in_memory_for_test("xemu", None);
-        assert_eq!(picked.unwrap().0, "flatpak");
-        assert!(nothing.unwrap_err().contains("did not start another one"));
+    fn settings(folder: PathBuf) {
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("xemu.toml"), b"[sys]\n").unwrap();
     }
-}
 
-/// The xemu that Play would start and the virtual hard drive named in its
-/// settings, which is where its Xbox saves are.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct XemuChoice {
-    pub profile_id: String,
-    pub program: PathBuf,
-    pub drive: Option<PathBuf>,
-}
+    struct Built {
+        _temp: tempfile::TempDir,
+        home: PathBuf,
+        roots: XemuProfileDiscoveryRoots,
+    }
 
-/// One xemu settings folder, with the virtual hard drive named in its own
-/// settings (where its Xbox saves are) and the programs that use it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct XemuInstall {
-    pub profile_id: String,
-    /// The program that starts it when exactly one does; otherwise every
-    /// program found for it (none: no program found). Shown only: starting
-    /// and binding keep their exactly-one rule.
-    pub programs: Vec<PathBuf>,
-    pub flatpak: bool,
-    pub drive: Option<PathBuf>,
-    /// The console identity file (EEPROM) named in its settings. Saves the
-    /// console signed are tied to it.
-    pub eeprom: Option<PathBuf>,
-}
-
-/// Every xemu that could be started from `roots`, each with its own drive,
-/// the one in use (`in_use`, a profile id) first. Reads settings files only.
-///
-/// Every copy is listed whatever is chosen in Emulator Setup, so the saves
-/// on a copy Play does not use are still shown; a copy is listed with the
-/// program Play starts it with when it is the chosen one. A settings folder
-/// with a drive is listed even when no single program starts it (two
-/// programs, or none left), so its saves are never hidden.
-pub fn xemu_installs(roots: &XemuProfileDiscoveryRoots, in_use: Option<&str>) -> Vec<XemuInstall> {
-    use crate::emulator_install_choice::without_choice;
-    use crate::patch_manager::{XemuInstallationType, resolve_xemu_native_launch_binding};
-    let chosen = discover_xemu_profiles(roots);
-    let discovered = without_choice(|| discover_xemu_profiles(roots));
-    let mut installs: Vec<XemuInstall> = discovered
-        .profiles
-        .iter()
-        .filter_map(|profile| {
-            let binding = chosen
-                .profiles
-                .iter()
-                .find(|own| own.profile_id == profile.profile_id)
-                .and_then(|own| resolve_xemu_native_launch_binding(own).ok())
-                .or_else(|| without_choice(|| resolve_xemu_native_launch_binding(profile).ok()));
-            let bound = binding.is_some();
-            let programs: Vec<PathBuf> = match binding {
-                Some(binding) => vec![binding.executable],
-                // Every program that could use this folder, for the label.
-                None => profile
-                    .executable_candidates
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.installation_type == profile.installation_type
-                            || (profile.installation_type == XemuInstallationType::Native
-                                && candidate.installation_type == XemuInstallationType::Explicit)
-                    })
-                    .map(|candidate| candidate.path.clone())
-                    .collect(),
-            };
-            let files = crate::patch_manager::inspect_xemu_game(
-                profile,
-                &crate::patch_manager::XemuGameRequest::default(),
-            )
-            .config
-            .system_files;
-            let path_of = |kind| {
-                files
-                    .iter()
-                    .find(|file| file.kind == kind)
-                    .and_then(|file| file.configured_path.clone())
-            };
-            let drive = path_of(crate::patch_manager::XemuSystemFileKind::HddImage);
-            let eeprom = path_of(crate::patch_manager::XemuSystemFileKind::Eeprom);
-            // Listed when a program really starts it, or its settings name a
-            // drive.
-            if !bound && drive.is_none() {
-                return None;
+    fn build(m: &Machine) -> Built {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for program in &m.programs {
+            program_at(&home, program);
+        }
+        let mut path_dirs = Vec::new();
+        if !m.on_path.is_empty() {
+            for name in &m.on_path {
+                program_at(temp.path(), &format!("pathdir/{name}"));
             }
-            Some(XemuInstall {
-                profile_id: profile.profile_id.clone(),
-                programs,
-                flatpak: profile.installation_type
-                    == crate::patch_manager::XemuInstallationType::FlatpakUser,
-                drive,
-                eeprom,
-            })
-        })
-        .collect();
-    in_use_first(&mut installs, in_use);
-    installs
-}
+            path_dirs.push(temp.path().join("pathdir"));
+        }
+        if m.native_settings {
+            settings(home.join(".local/share/xemu/xemu"));
+        }
+        if m.flatpak {
+            settings(home.join(".var/app/app.xemu.xemu/data/xemu/xemu"));
+            std::fs::create_dir_all(home.join(".local/share/flatpak/app/app.xemu.xemu")).unwrap();
+            crate::patch_manager::set_xemu_flatpak_launcher_for_test(Some(program_at(
+                temp.path(),
+                "bin/flatpak",
+            )));
+        } else {
+            crate::patch_manager::set_xemu_flatpak_launcher_for_test(None);
+            if m.flatpak_settings_only {
+                settings(home.join(".var/app/app.xemu.xemu/data/xemu/xemu"));
+            }
+        }
+        let managed = m.managed.map(|name| program_at(&home, name));
+        let older = m.older.map(|name| home.join(name));
+        let saved = m.saved.map(|name| home.join(name));
+        set_in_memory_for_test("xemu", saved.map(|path| Choice::Path { path }));
+        let roots = XemuProfileDiscoveryRoots {
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            home: home.clone(),
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: older.into_iter().collect(),
+            candidate_executables: managed.into_iter().collect(),
+            once: None,
+            known_version_outputs: Default::default(),
+            appimage_directory: None,
+            path_override: Some(path_dirs),
+        };
+        Built {
+            _temp: temp,
+            home,
+            roots,
+        }
+    }
 
-/// Puts the xemu in use first; the rest keep their order.
-fn in_use_first(installs: &mut [XemuInstall], in_use: Option<&str>) {
-    installs.sort_by_key(|install| Some(install.profile_id.as_str()) != in_use);
+    fn decide(m: &Machine) -> (Built, XemuDecision) {
+        let built = build(m);
+        let decision = decide_xemu(&built.roots, XemuDecisionInputs::default());
+        (built, decision)
+    }
+
+    fn started(decision: &XemuDecision) -> String {
+        match decision {
+            XemuDecision::Start { program, .. } => program.display().to_string(),
+            other => panic!("expected a start, got {other:?}"),
+        }
+    }
+
+    fn asked(decision: &XemuDecision) -> String {
+        match decision {
+            XemuDecision::Ask(words) => words.clone(),
+            other => panic!("expected the question, got {other:?}"),
+        }
+    }
+
+    fn cannot(decision: &XemuDecision) -> (String, Vec<XemuOnce>) {
+        match decision {
+            XemuDecision::CannotStart { reason, others } => (reason.clone(), others.clone()),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn setup(id: &str, program: &str) -> XemuSetupFact {
+        XemuSetupFact {
+            profile_id: id.into(),
+            program: program.into(),
+        }
+    }
+
+    /// Order rules over facts alone (no disk): a chosen copy whose drive does
+    /// not answer is "isn't available", never "gone", never the next one; an
+    /// invalid choice higher in the order stops with its reason.
+    #[test]
+    fn an_invalid_choice_stops_and_a_missing_drive_says_so() {
+        use crate::emulator_install_choice::ChosenCopyProblem;
+        let kvm = setup("native", "/home/p/Applications/xemu-kvm");
+        let other = setup("other", "/usr/bin/xemu");
+        // (1) the drive does not answer.
+        let drive = XemuFacts {
+            chosen: true,
+            chosen_problem: Some(ChosenCopyProblem::PlaceUnavailable {
+                folder: "/mnt/usb".into(),
+            }),
+            setups: Vec::new(),
+            programs: vec!["/mnt/usb/xemu-kvm".into(), "/usr/bin/xemu".into()],
+            others: vec![XemuOnce::Program("/usr/bin/xemu".into())],
+            remembered: Some("other".into()),
+            ..XemuFacts::default()
+        };
+        let XemuDecision::CannotStart { reason, others } = decide_xemu_from(&drive) else {
+            panic!("a chosen copy on an absent drive cannot start");
+        };
+        assert!(
+            reason.contains("/mnt/usb") && reason.contains("isn't available"),
+            "{reason}"
+        );
+        assert!(!reason.contains("can't be found"), "{reason}");
+        assert_eq!(others, vec![XemuOnce::Program("/usr/bin/xemu".into())]);
+        // (2) a game choice that cannot start does not fall to the installation
+        // choice or the remembered setup.
+        let stuck = XemuFacts {
+            game_choice: Some("gone".into()),
+            chosen: true,
+            remembered: Some("other".into()),
+            setups: vec![kvm.clone(), other.clone()],
+            ..XemuFacts::default()
+        };
+        assert!(matches!(
+            decide_xemu_from(&stuck),
+            XemuDecision::CannotStart { .. }
+        ));
+        // ... and one that can start wins over everything below it.
+        let wins = XemuFacts {
+            game_choice: Some("other".into()),
+            chosen: true,
+            remembered: Some("native".into()),
+            setups: vec![kvm.clone(), other.clone()],
+            ..XemuFacts::default()
+        };
+        assert_eq!(
+            decide_xemu_from(&wins),
+            XemuDecision::Start {
+                profile_id: "other".into(),
+                program: "/usr/bin/xemu".into()
+            }
+        );
+        // (3) the owner's setup, xemu-kvm: set as the older program, another
+        // xemu on PATH, one settings folder: xemu-kvm starts.
+        let owners = XemuFacts {
+            chosen: true,
+            setups: vec![kvm.clone()],
+            programs: vec![kvm.program.clone(), "/usr/bin/xemu".into()],
+            chosen_program: Some(kvm.program.clone()),
+            ..XemuFacts::default()
+        };
+        assert_eq!(
+            decide_xemu_from(&owners),
+            XemuDecision::Start {
+                profile_id: "native".into(),
+                program: "/home/p/Applications/xemu-kvm".into()
+            }
+        );
+    }
+
+    /// One table over the one decision: reviewer A's cases A to G, the owner's
+    /// own setup, only the Flatpak, only xemu-kvm and nothing installed.
+    #[test]
+    fn the_one_decision_answers_every_case() {
+        let _guard = crate::emulator_install_choice::test_guard();
+
+        // Nothing installed: nothing to start, nothing offered.
+        let (_, d) = decide(&Machine::default());
+        let (reason, others) = cannot(&d);
+        assert!(reason.contains("no xemu"), "{reason}");
+        assert!(others.is_empty());
+
+        // Only xemu-kvm (with its settings): it starts.
+        let (_, d) = decide(&Machine {
+            programs: vec!["Applications/xemu-kvm"],
+            native_settings: true,
+            ..Machine::default()
+        });
+        assert!(started(&d).ends_with("Applications/xemu-kvm"));
+
+        // Only the Flatpak: it starts (the only xemu there is).
+        let (_, d) = decide(&Machine {
+            flatpak: true,
+            ..Machine::default()
+        });
+        assert!(matches!(d, XemuDecision::Start { .. }), "{d:?}");
+
+        // C: exactly ONE working xemu, with the settings of a Flatpak that is
+        // not installed lying about: a working setup keeps working, no question.
+        let (_, d) = decide(&Machine {
+            programs: vec!["Applications/xemu-kvm"],
+            native_settings: true,
+            flatpak_settings_only: true,
+            ..Machine::default()
+        });
+        assert!(started(&d).ends_with("Applications/xemu-kvm"));
+
+        // A never-opened xemu-kvm beside a Flatpak with settings: asked, both
+        // named, xemu-kvm first and Recommended, the Flatpak not taken.
+        let (b, d) = decide(&Machine {
+            programs: vec!["Applications/xemu-kvm"],
+            flatpak: true,
+            ..Machine::default()
+        });
+        let words = asked(&d);
+        let kvm = b.home.join("Applications/xemu-kvm");
+        assert!(
+            words.contains(&format!("{} (Recommended)", kvm.display())),
+            "{words}"
+        );
+        assert!(
+            words.contains("the xemu Flatpak (app.xemu.xemu)"),
+            "{words}"
+        );
+        assert!(words.find("(Recommended)") < words.find("the xemu Flatpak"));
+
+        // G: xemu-kvm on PATH beside the Flatpak: seen, asked, never silent.
+        let (_, d) = decide(&Machine {
+            on_path: vec!["xemu-kvm"],
+            flatpak: true,
+            ..Machine::default()
+        });
+        assert!(asked(&d).contains("xemu-kvm (Recommended)"));
+
+        // Two native programs, one settings folder: asked, both named.
+        let (_, d) = decide(&Machine {
+            programs: vec!["Applications/xemu-kvm", ".local/bin/xemu"],
+            native_settings: true,
+            ..Machine::default()
+        });
+        let words = asked(&d);
+        assert!(words.contains(".local/bin/xemu") && words.contains("xemu-kvm (Recommended)"));
+
+        // F: nothing chosen, an xemu on PATH and an EmuWiz-managed copy: asked,
+        // the managed copy is never started by itself.
+        let (_, d) = decide(&Machine {
+            on_path: vec!["xemu"],
+            managed: Some("Managed/xemu.AppImage"),
+            native_settings: true,
+            ..Machine::default()
+        });
+        assert!(asked(&d).contains("Managed/xemu.AppImage"));
+
+        // The owner's setup: the older setting names xemu-kvm, another xemu is
+        // on PATH, one settings folder: xemu-kvm starts, no question.
+        let (_, d) = decide(&Machine {
+            programs: vec!["Applications/xemu-kvm"],
+            on_path: vec!["xemu"],
+            native_settings: true,
+            older: Some("Applications/xemu-kvm"),
+            ..Machine::default()
+        });
+        assert!(started(&d).ends_with("Applications/xemu-kvm"));
+
+        // A: the chosen program is gone; the xemu on PATH and the Flatpak are
+        // offered for a single start, nothing is started by itself.
+        let (b, d) = decide(&Machine {
+            on_path: vec!["xemu"],
+            flatpak: true,
+            native_settings: true,
+            older: Some("Gone/xemu-kvm"),
+            ..Machine::default()
+        });
+        let (_, others) = cannot(&d);
+        assert!(
+            others
+                .iter()
+                .any(|o| matches!(o, XemuOnce::Program(p) if p.ends_with("pathdir/xemu"))),
+            "{others:?}"
+        );
+        assert!(others.contains(&XemuOnce::Flatpak));
+        drop(b);
+
+        // The saved installation choice is gone: refusal, the one other
+        // xemu offered by name.
+        let (b, d) = decide(&Machine {
+            programs: vec!["Applications/xemu-kvm"],
+            native_settings: true,
+            saved: Some("Gone/xemu-kvm"),
+            ..Machine::default()
+        });
+        let (_, others) = cannot(&d);
+        assert_eq!(
+            others,
+            vec![XemuOnce::Program(b.home.join("Applications/xemu-kvm"))]
+        );
+
+        // D: the choice for this game or system names a setup: it starts, with
+        // two xemus found and nothing else chosen.
+        let (b, d) = decide(&Machine {
+            programs: vec!["Applications/xemu-kvm"],
+            native_settings: true,
+            flatpak: true,
+            ..Machine::default()
+        });
+        assert!(matches!(d, XemuDecision::Ask(_)));
+        let native = discover_xemu_profiles(&b.roots)
+            .profiles
+            .into_iter()
+            .find(|p| {
+                p.installation_type != crate::patch_manager::XemuInstallationType::FlatpakUser
+            })
+            .expect("a native setup")
+            .profile_id;
+        let chosen = decide_xemu(
+            &b.roots,
+            XemuDecisionInputs {
+                choice_profile: Some(&native),
+                remembered: None,
+            },
+        );
+        assert!(started(&chosen).ends_with("Applications/xemu-kvm"));
+        // A remembered setup counts the same way when nothing else is chosen;
+        // one that is gone is a refusal that names the others.
+        let kept = decide_xemu(
+            &b.roots,
+            XemuDecisionInputs {
+                choice_profile: None,
+                remembered: Some(&native),
+            },
+        );
+        assert!(started(&kept).ends_with("Applications/xemu-kvm"));
+        let lost = decide_xemu(
+            &b.roots,
+            XemuDecisionInputs {
+                choice_profile: None,
+                remembered: Some("xemu:gone"),
+            },
+        );
+        assert!(!cannot(&lost).1.is_empty());
+
+        // Play once beats everything saved: this one, for this start.
+        let (b, _) = decide(&Machine {
+            programs: vec!["Applications/xemu-kvm"],
+            native_settings: true,
+            saved: Some("Gone/xemu-kvm"),
+            ..Machine::default()
+        });
+        let mut once = b.roots.clone();
+        once.once = Some(XemuOnce::Program(b.home.join("Applications/xemu-kvm")));
+        let d = decide_xemu(&once, XemuDecisionInputs::default());
+        assert!(started(&d).ends_with("Applications/xemu-kvm"));
+
+        set_in_memory_for_test("xemu", None);
+        crate::patch_manager::set_xemu_flatpak_launcher_for_test(None);
+    }
 }
 
 #[cfg(test)]
