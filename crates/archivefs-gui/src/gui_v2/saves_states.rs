@@ -906,19 +906,6 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |after| i64::try_from(after.as_secs()).unwrap_or(0));
-                    record_card(
-                        ui,
-                        record,
-                        RowContext {
-                            game: app.saves_states.row_games.get(&record.path),
-                            hint: app.saves_states.content_hints.get(&record.path),
-                            modified: &app.saves_states.modified,
-                            now,
-                            imagery: &mut app.imagery,
-                            artwork: &mut app.artwork,
-                        },
-                    );
-                    super::save_state_guidance::show(ui, record, state_target.as_ref());
                     let association = selected_game.as_ref().and_then(|game| {
                         game_association_listed(
                             record,
@@ -928,6 +915,20 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             &app.saves_states.name_matches,
                         )
                     });
+                    record_card(
+                        ui,
+                        record,
+                        RowContext {
+                            listed_as: association,
+                            game: app.saves_states.row_games.get(&record.path),
+                            hint: app.saves_states.content_hints.get(&record.path),
+                            modified: &app.saves_states.modified,
+                            now,
+                            imagery: &mut app.imagery,
+                            artwork: &mut app.artwork,
+                        },
+                    );
+                    super::save_state_guidance::show(ui, record, state_target.as_ref());
                     if association == Some(GameAssociation::MatchedBySaveSerial) {
                         serial_match_note(ui);
                     } else if let Some(
@@ -988,6 +989,18 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
     }
 }
 
+/// Whether a card says "Not matched to a game yet": never for a save tied to
+/// a game, confirmed by the player, or listed on this game's page by its
+/// contents, file name or serial (the note below the card says how; real
+/// run 2026-12-22 showed both lines at once, contradicting each other).
+fn shows_not_matched(
+    tied: bool,
+    confirmed_by_player: bool,
+    listed_as: Option<GameAssociation>,
+) -> bool {
+    !tied && !confirmed_by_player && listed_as.is_none()
+}
+
 /// A state listed by its file name: says so, and lets the person correct it.
 fn filename_match_note(
     ui: &mut egui::Ui,
@@ -999,11 +1012,11 @@ fn filename_match_note(
     let (label, hover) = match (kind == GameAssociation::SameGameContents, state) {
         (true, true) => (
             SAME_GAME_CONTENTS,
-            "Made while EmuWiz ran a copy of this game with the same contents under another file name. Not verified: its restore is Try restore, with your current state backed up first and Undo.",
+            "Made while EmuWiz ran a game with exactly these contents: this file or a copy of it. Not verified: its restore is Try restore, with your current state backed up first and Undo.",
         ),
         (true, false) => (
             SAME_GAME_CONTENTS,
-            "Made while EmuWiz ran a copy of this game with the same contents under another file name. Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save.",
+            "Made while EmuWiz ran a game with exactly these contents: this file or a copy of it. Not verified, so EmuWiz keeps no backups of it and offers no restore until it is tracked as this game's save.",
         ),
         (false, true) => (
             MATCHED_BY_FILENAME,
@@ -1516,7 +1529,7 @@ pub(super) enum GameAssociation {
     /// identity: backups and restores of it are always Try restore.
     MatchedByFilename,
     /// A save state written while EmuWiz ran a game with this game's
-    /// verified contents, under another file name. Treated exactly as
+    /// verified contents (the same file or a copy). Treated exactly as
     /// `MatchedByFilename` (Try restore only); only its label differs.
     SameGameContents,
 }
@@ -1985,8 +1998,7 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                     .sram_origin
                     .as_ref()
                     .is_some_and(|origin| origin.adopted.is_some());
-                if row.game.is_none()
-                    && !confirmed_by_player
+                if shows_not_matched(row.game.is_some(), confirmed_by_player, row.listed_as)
                     && matches!(kind, SaveKind::GameSave | SaveKind::SaveState)
                 {
                     ui.colored_label(
@@ -2097,6 +2109,8 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
 /// What a row needs besides the record: the game it was matched to, when it
 /// last changed, "now", and the picture caches.
 pub(super) struct RowContext<'a> {
+    /// How the open game's page lists this save, when it is a game's page.
+    pub listed_as: Option<GameAssociation>,
     pub game: Option<&'a super::save_centre_rows::RowGame>,
     pub hint: Option<&'a super::save_content_hints::ContentHint>,
     pub modified: &'a super::save_centre_rows::Modified,
@@ -2411,6 +2425,24 @@ mod tests {
             None,
             "the game's own SHA-256 decides when it has one"
         );
+    }
+
+    /// Real run 2026-12-22: a state listed on Zelda's page as "Same game
+    /// contents" also said "Not matched to a game yet". A card listed on a
+    /// game's page by contents, file name or serial, tied to a game or
+    /// confirmed by the player never says it; an untied card elsewhere does.
+    #[test]
+    fn a_card_listed_on_a_games_page_never_says_not_matched() {
+        for listed in [
+            GameAssociation::SameGameContents,
+            GameAssociation::MatchedByFilename,
+            GameAssociation::MatchedBySaveSerial,
+        ] {
+            assert!(!shows_not_matched(false, false, Some(listed)), "{listed:?}");
+        }
+        assert!(!shows_not_matched(true, false, None));
+        assert!(!shows_not_matched(false, true, None));
+        assert!(shows_not_matched(false, false, None));
     }
 
     /// Review of B (F2): the "play once" hint only where one Play can read
