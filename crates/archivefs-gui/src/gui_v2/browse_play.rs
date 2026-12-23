@@ -869,25 +869,44 @@ impl App {
                     Box::new(super::native_workflows::NativeWorkflows::new(context.clone())));
                 let batch_action = crate::screenscraper_batch_enrichment_page::show_blue(
                     ui, &mut self.batch_state, &workflows.app.screenscraper_page);
-                if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::UndoBatch { archive_ids }) = &batch_action {
+                if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::UndoBatch { applied }) = &batch_action {
+                    // Each game is undone with the receipt its own batch Apply
+                    // returned, so a newer change is left alone. (Limit: this
+                    // small write still runs on the window thread, like Apply.)
+                    let job = self.activity.queue("Undoing metadata", self.router.current.clone(), false);
+                    self.activity.start(job);
                     let results = archivefs_core::default_database_path()
                         .and_then(archivefs_core::Database::open_existing)
-                        .map(|mut db| db.undo_screenscraper_enrichments(archive_ids))
+                        .map(|mut db| db.undo_screenscraper_enrichments(applied))
                         .unwrap_or_else(|error| {
                             let text = error.to_string();
-                            archive_ids.iter().map(|id| (*id, Err(text.clone()))).collect()
+                            applied.iter().map(|(id, _)| (*id, Err(text.clone()))).collect()
                         });
                     self.batch_state.finish_undo(&results);
+                    let done = results.iter().filter(|(_, result)| result.is_ok()).count();
                     let rows = archivefs_core::default_database_path()
                         .and_then(|path| archivefs_core::Database::open_read_only(&path))
-                        .and_then(|db| db.load_screenscraper_enrichments())
-                        .unwrap_or_default();
-                    for (id, result) in &results {
-                        if result.is_ok() {
-                            let saved = rows.iter().find(|row| row.archive_id == *id).cloned();
-                            self.set_batch_row_enrichment(*id, saved);
+                        .and_then(|db| db.load_screenscraper_enrichments());
+                    match rows {
+                        Ok(rows) => {
+                            for (id, result) in &results {
+                                if result.is_ok() {
+                                    let saved = rows.iter().find(|row| row.archive_id == *id).cloned();
+                                    self.set_batch_row_enrichment(*id, saved);
+                                }
+                            }
                         }
+                        // Keep the rows as they are and say so, rather than
+                        // showing every game as without metadata.
+                        Err(_) => self.batch_state.note_undo(
+                            "The saved metadata could not be read again, so the game list may still show the old state until you reopen it.",
+                        ),
                     }
+                    self.activity.finish(
+                        job,
+                        format!("Undone for {done} of {} games.", results.len()),
+                        (done < results.len()).then(|| format!("{} games were left as they are.", results.len() - done)),
+                    );
                 } else if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply { archive_id, values, receipt }) = batch_action
                 {
                     let result = self.batch_state.current_blue_write(archive_id)
@@ -900,7 +919,7 @@ impl App {
                         });
                     match result {
                         Ok(stored) => {
-                            self.batch_state.mark_applied(archive_id);
+                            self.batch_state.mark_applied(archive_id, stored.clone());
                             self.cache_applied_batch_enrichment(
                                 archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment {
                                     archive_id, values, receipt: stored,

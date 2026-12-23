@@ -4642,11 +4642,15 @@ impl NativeWorkflows {
                                 context, expected, prior, values, receipt,
                             );
                         }
-                        Act::Undo { archive_id } => {
-                            self.app.undo_screenscraper_enrichment(context, archive_id);
+                        Act::Undo {
+                            archive_id,
+                            receipt,
+                        } => {
+                            self.app
+                                .undo_screenscraper_enrichment(context, archive_id, &receipt);
                         }
-                        Act::UndoBatch { archive_ids } => {
-                            self.app.undo_screenscraper_batch(context, &archive_ids);
+                        Act::UndoBatch { applied } => {
+                            self.app.undo_screenscraper_batch(context, &applied);
                         }
                     }
                     let feedback = self.app.feedback.as_ref();

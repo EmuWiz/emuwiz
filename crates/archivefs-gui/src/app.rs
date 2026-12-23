@@ -866,15 +866,13 @@ impl ArchiveFsApp {
         let result = archivefs_core::default_database_path()
             .and_then(archivefs_core::Database::open_or_create)
             .and_then(|mut database| {
-                database
-                    .apply_screenscraper_enrichment_if_current(
-                        expected,
-                        prior.map(|item| &item.values),
-                        prior.map(|item| &item.receipt),
-                        &values,
-                        &receipt,
-                    )
-                    .map(|_| ())
+                database.apply_screenscraper_enrichment_if_current(
+                    expected,
+                    prior.map(|item| &item.values),
+                    prior.map(|item| &item.receipt),
+                    &values,
+                    &receipt,
+                )
             });
         self.finish_screenscraper_enrichment(context, expected.id, &receipt, result);
     }
@@ -884,11 +882,14 @@ impl ArchiveFsApp {
         context: egui::Context,
         archive_id: i64,
         receipt: &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-        result: archivefs_core::Result<()>,
+        result: archivefs_core::Result<
+            archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+        >,
     ) {
         match result {
-            Ok(()) => {
-                self.screenscraper_enrichment.mark_applied_for(archive_id);
+            Ok(stored) => {
+                self.screenscraper_enrichment
+                    .mark_applied_for(archive_id, stored);
                 self.feedback = Some(ActionFeedback {
                     succeeded: true,
                     message:
@@ -928,15 +929,22 @@ impl ArchiveFsApp {
 
     /// "Undo this batch": each game's last change is put back; a game that
     /// cannot be is left as it is and named on the batch page.
-    pub(crate) fn undo_screenscraper_batch(&mut self, context: egui::Context, archive_ids: &[i64]) {
+    pub(crate) fn undo_screenscraper_batch(
+        &mut self,
+        context: egui::Context,
+        applied: &[(
+            i64,
+            archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+        )],
+    ) {
         let results = archivefs_core::default_database_path()
             .and_then(archivefs_core::Database::open_existing)
-            .map(|mut database| database.undo_screenscraper_enrichments(archive_ids))
+            .map(|mut database| database.undo_screenscraper_enrichments(applied))
             .unwrap_or_else(|error| {
                 let text = error.to_string();
-                archive_ids
+                applied
                     .iter()
-                    .map(|id| (*id, Err(text.clone())))
+                    .map(|(id, _)| (*id, Err(text.clone())))
                     .collect()
             });
         self.screenscraper_enrichment.batch.finish_undo(&results);
@@ -960,10 +968,11 @@ impl ArchiveFsApp {
         &mut self,
         context: egui::Context,
         archive_id: i64,
+        receipt: &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
     ) {
         let result = archivefs_core::default_database_path()
             .and_then(archivefs_core::Database::open_existing)
-            .and_then(|mut database| database.undo_screenscraper_enrichment(archive_id));
+            .and_then(|mut database| database.undo_screenscraper_enrichment(archive_id, receipt));
         match result {
             Ok(()) => {
                 self.screenscraper_enrichment.mark_undone();

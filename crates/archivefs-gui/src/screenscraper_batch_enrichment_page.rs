@@ -90,6 +90,8 @@ struct BatchSession {
     message: Option<String>,
     /// What the last "Undo this batch" did, by number and by name.
     undo_message: Option<String>,
+    /// What each game's batch Apply returned: Undo is checked against these.
+    applied_receipts: std::collections::HashMap<i64, ScreenScraperEnrichmentReceipt>,
 }
 
 const QUOTA_PREFLIGHT_MAX_AGE: Duration = Duration::from_secs(60);
@@ -125,17 +127,34 @@ pub(crate) struct ScreenScraperBatchState {
 }
 
 impl ScreenScraperBatchState {
-    /// The games of this batch whose last change is still applied.
-    fn applied_ids(&self) -> Vec<i64> {
+    /// The games of this batch whose change is still applied, each with the
+    /// receipt its Apply returned.
+    fn applied_items(&self) -> Vec<(i64, ScreenScraperEnrichmentReceipt)> {
         self.session.as_ref().map_or_else(Vec::new, |session| {
             session
                 .items
                 .iter()
                 .zip(&session.states)
                 .filter(|(_, state)| **state == BatchItemState::Applied)
-                .map(|(item, _)| item.archive_id)
+                .filter_map(|(item, _)| {
+                    session
+                        .applied_receipts
+                        .get(&item.archive_id)
+                        .map(|receipt| (item.archive_id, receipt.clone()))
+                })
                 .collect()
         })
+    }
+
+    /// Adds a sentence to what the last Undo said.
+    pub(crate) fn note_undo(&mut self, text: &str) {
+        if let Some(session) = self.session.as_mut() {
+            let note = session.undo_message.get_or_insert_with(String::new);
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str(text);
+        }
     }
 
     /// Records the outcome of "Undo this batch": a partly done undo says how
@@ -157,7 +176,11 @@ impl ScreenScraperBatchState {
         session.undo_message = Some(undo_summary(results.len(), &refused));
     }
 
-    pub(crate) fn mark_applied(&mut self, archive_id: i64) -> bool {
+    pub(crate) fn mark_applied(
+        &mut self,
+        archive_id: i64,
+        stored: ScreenScraperEnrichmentReceipt,
+    ) -> bool {
         let Some(session) = self.session.as_mut() else {
             return false;
         };
@@ -171,6 +194,7 @@ impl ScreenScraperBatchState {
             return false;
         }
         session.states[session.current] = BatchItemState::Applied;
+        session.applied_receipts.insert(archive_id, stored);
         session.current += 1;
         session.candidate = None;
         session.reply = None;
@@ -233,6 +257,7 @@ impl ScreenScraperBatchState {
             requests_used: 0,
             message: None,
             undo_message: None,
+            applied_receipts: Default::default(),
         }));
         Ok(())
     }
@@ -287,6 +312,7 @@ impl ScreenScraperBatchState {
             requests_used: 0,
             message: None,
             undo_message: None,
+            applied_receipts: Default::default(),
         }));
         Ok(())
     }
@@ -668,7 +694,7 @@ pub(crate) fn show(
                 if ui.button(format!("Undo this batch ({applied})")).clicked() {
                     undo_batch = true;
                 }
-                ui.weak("Puts back each game's last change. A game changed since is left as it is and named.");
+                ui.weak("Puts back what this batch applied. A game changed since is left as it is and named. After closing the batch, each game has its own \"Undo the last change\".");
             });
         }
         if session.current >= total {
@@ -846,9 +872,9 @@ pub(crate) fn show(
         state.session = None;
     }
     if undo_batch {
-        let archive_ids = state.applied_ids();
-        if !archive_ids.is_empty() {
-            action = Some(single::ScreenScraperEnrichmentAction::UndoBatch { archive_ids });
+        let applied = state.applied_items();
+        if !applied.is_empty() {
+            action = Some(single::ScreenScraperEnrichmentAction::UndoBatch { applied });
         }
     }
     action
@@ -950,6 +976,7 @@ mod tests {
             requests_used: 1,
             message: None,
             undo_message: None,
+            applied_receipts: Default::default(),
         }
     }
 
@@ -1006,7 +1033,20 @@ mod tests {
             session.states,
             vec![BatchItemState::LookingUp, BatchItemState::Pending]
         );
-        assert!(!state.mark_applied(1));
+        assert!(!state.mark_applied(
+            1,
+            archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: "1".into(),
+                retrieved_at_unix_seconds: 0,
+                match_basis: "test".into(),
+                before: Default::default(),
+                accepted: Default::default(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            }
+        ));
         assert_eq!(state.session.as_ref().unwrap().current, 0);
     }
 
@@ -1174,5 +1214,58 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Game B"));
+    }
+
+    /// The batch keeps each game's own receipt; after an Undo that restored one
+    /// game and refused the other (a newer change), the counts, the states and
+    /// the sentence say exactly that, by number and by name.
+    #[test]
+    fn batch_undo_outcome_is_kept_per_game_with_the_receipts() {
+        let receipt =
+            |id: &str| archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 0,
+                match_basis: "test".into(),
+                before: Default::default(),
+                accepted: Default::default(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let mut state = ScreenScraperBatchState {
+            session: Some(Box::new(two_game_session())),
+        };
+        {
+            let session = state.session.as_mut().unwrap();
+            session.states = vec![BatchItemState::Pending, BatchItemState::Pending];
+            session.current = 0;
+        }
+        assert!(state.mark_applied(1, receipt("a")));
+        assert!(state.mark_applied(2, receipt("b")));
+        let applied = state.applied_items();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[1].1.provider_record_id, "b");
+        // Game 1 restored, game 2 refused because a newer change exists.
+        state.finish_undo(&[
+            (1, Ok(())),
+            (
+                2,
+                Err("This is no longer the change you are undoing.".into()),
+            ),
+        ]);
+        let session = state.session.as_ref().unwrap();
+        assert_eq!(session.states[0], BatchItemState::Undone);
+        assert_eq!(session.states[1], BatchItemState::Applied);
+        let note = session.undo_message.as_deref().unwrap();
+        assert!(
+            note.starts_with("Undone for 1 of 2 games. 1 left as they are: "),
+            "{note}"
+        );
+        assert!(note.contains("no longer the change"), "{note}");
+        // Only the refused game is still offered for Undo.
+        let left = state.applied_items();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, 2);
     }
 }

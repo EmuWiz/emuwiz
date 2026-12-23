@@ -92,9 +92,16 @@ pub(crate) enum ScreenScraperEnrichmentAction {
         receipt: ScreenScraperEnrichmentReceipt,
     },
     /// Put back what the last Apply for this game replaced.
-    Undo { archive_id: i64 },
-    /// Put back the last change of every game of the batch still applied.
-    UndoBatch { archive_ids: Vec<i64> },
+    /// Put back the change `receipt` (the one on screen) made.
+    Undo {
+        archive_id: i64,
+        receipt: ScreenScraperEnrichmentReceipt,
+    },
+    /// Put back the change each game's batch Apply made: every entry carries
+    /// the receipt that Apply returned, so a newer change is never taken back.
+    UndoBatch {
+        applied: Vec<(i64, ScreenScraperEnrichmentReceipt)>,
+    },
 }
 
 /// The game and its earlier accepted metadata as they were when the look-up
@@ -183,8 +190,12 @@ impl ScreenScraperEnrichmentState {
         );
     }
 
-    pub(crate) fn mark_applied_for(&mut self, archive_id: i64) {
-        if !self.batch.mark_applied(archive_id) {
+    pub(crate) fn mark_applied_for(
+        &mut self,
+        archive_id: i64,
+        stored: ScreenScraperEnrichmentReceipt,
+    ) {
+        if !self.batch.mark_applied(archive_id, stored) {
             self.mark_applied();
         }
     }
@@ -486,7 +497,10 @@ pub(crate) fn show(
             )
             .clicked()
         {
-            action = Some(ScreenScraperEnrichmentAction::Undo { archive_id });
+            action = Some(ScreenScraperEnrichmentAction::Undo {
+                archive_id,
+                receipt: existing.receipt.clone(),
+            });
         }
         if can_undo {
             ui.weak("Undoes the last Apply only, one step.");

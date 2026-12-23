@@ -9088,9 +9088,8 @@ impl Database {
         archive_id: i64,
         values: &crate::screenscraper_enrichment::AcceptedScreenScraperMetadata,
         receipt: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
-    ) -> Result<()> {
+    ) -> Result<crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt> {
         self.apply_screenscraper_enrichment_checked(archive_id, None, None, values, receipt)
-            .map(|_| ())
     }
 
     /// Blue batch writes must still target the same saved game and the same
@@ -9270,29 +9269,44 @@ impl Database {
     /// Undo for several games (one batch): each game is its own transaction, so
     /// a game that cannot be undone is refused with its sentence and the rest
     /// still are. Returns one result per id, in order.
+    ///
+    /// Each entry carries the receipt its Apply returned: a game whose stored
+    /// receipt is any other (a newer Apply, or an Undo, happened since) is left
+    /// exactly as it is.
     pub fn undo_screenscraper_enrichments(
         &mut self,
-        archive_ids: &[i64],
+        applied: &[(
+            i64,
+            crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+        )],
     ) -> Vec<(i64, std::result::Result<(), String>)> {
-        archive_ids
+        applied
             .iter()
-            .map(|id| {
-                let result = self.undo_screenscraper_enrichment(*id).map_err(|error| {
-                    let text = error.to_string();
-                    text.strip_prefix("database error: ")
-                        .unwrap_or(&text)
-                        .to_string()
-                });
+            .map(|(id, receipt)| {
+                let result = self
+                    .undo_screenscraper_enrichment(*id, receipt)
+                    .map_err(|error| {
+                        let text = error.to_string();
+                        text.strip_prefix("database error: ")
+                            .unwrap_or(&text)
+                            .to_string()
+                    });
                 (*id, result)
             })
             .collect()
     }
 
-    /// Puts back, exactly, what the last Apply for this game replaced. Refused
-    /// with a plain sentence when that Apply cannot be undone or the stored
-    /// metadata is no longer what it wrote. Works after a restart: it reads
-    /// only the stored row.
-    pub fn undo_screenscraper_enrichment(&mut self, archive_id: i64) -> Result<()> {
+    /// Puts back, exactly, what the Apply that produced `expected` replaced.
+    /// `expected` is the receipt that Apply returned (or the one on screen):
+    /// refused with a plain sentence, in the same transaction, when the stored
+    /// receipt is any other, when that Apply cannot be undone, or when the
+    /// stored metadata is no longer what it wrote. Works after a restart: it
+    /// reads only the stored row.
+    pub fn undo_screenscraper_enrichment(
+        &mut self,
+        archive_id: i64,
+        expected: &crate::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+    ) -> Result<()> {
         use crate::screenscraper_enrichment::{
             AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
         };
@@ -9311,7 +9325,15 @@ impl Database {
         let refuse = |text: &str| ArchiveFsError::Database(text.to_string());
         let Some((values_json, receipt_json)) = current else {
             return Err(refuse(
-                "There is no applied metadata to undo for this game.",
+                "There is no earlier step to go back to for this game.",
+            ));
+        };
+        let expected_json = serde_json::to_vec(expected).map_err(|error| {
+            ArchiveFsError::Database(format!("failed to encode receipt: {error}"))
+        })?;
+        if expected_json != receipt_json {
+            return Err(refuse(
+                "This is no longer the change you are undoing (it was undone, or a newer change was made), so nothing was undone.",
             ));
         };
         let values: AcceptedScreenScraperMetadata = serde_json::from_slice(&values_json)
@@ -22346,6 +22368,21 @@ echo "$out"
             .0
     }
 
+    /// Undo with the receipt the stored row carries now (the "on screen" case).
+    fn undo_latest(database: &mut Database, archive_id: i64) -> Result<()> {
+        match database
+            .load_screenscraper_enrichments()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.archive_id == archive_id)
+        {
+            Some(row) => database.undo_screenscraper_enrichment(archive_id, &row.receipt),
+            None => Err(ArchiveFsError::Database(
+                "There is no earlier step to go back to for this game.".into(),
+            )),
+        }
+    }
+
     fn unknown_archive_database(name: &str) -> (PathBuf, Database, i64) {
         let root = temp_dir(name);
         let source = root.join("source");
@@ -22418,14 +22455,14 @@ echo "$out"
             .apply_screenscraper_enrichment(archive_id, &first, &receipt_for("1", &first))
             .unwrap();
         // The first apply had no row before it: Undo removes the row again.
-        database.undo_screenscraper_enrichment(archive_id).unwrap();
+        undo_latest(&mut database, archive_id).unwrap();
         assert!(
             database
                 .load_screenscraper_enrichments()
                 .unwrap()
                 .is_empty()
         );
-        assert!(database.undo_screenscraper_enrichment(archive_id).is_err());
+        assert!(undo_latest(&mut database, archive_id).is_err());
 
         database
             .apply_screenscraper_enrichment(archive_id, &first, &receipt_for("1", &first))
@@ -22444,7 +22481,7 @@ echo "$out"
             second
         );
         // Undo restores the first row's values and its provider record.
-        database.undo_screenscraper_enrichment(archive_id).unwrap();
+        undo_latest(&mut database, archive_id).unwrap();
         let restored = database.load_screenscraper_enrichments().unwrap();
         assert_eq!(restored[0].values, first);
         assert_eq!(restored[0].receipt.provider_record_id, "1");
@@ -22466,8 +22503,7 @@ echo "$out"
                 params![archive_id, tampered],
             )
             .unwrap();
-        let refusal = database
-            .undo_screenscraper_enrichment(archive_id)
+        let refusal = undo_latest(&mut database, archive_id)
             .unwrap_err()
             .to_string();
         assert!(refusal.contains("changed since"), "{refusal}");
@@ -22486,8 +22522,7 @@ echo "$out"
                 params![archive_id, second_json, old_json],
             )
             .unwrap();
-        let refusal = database
-            .undo_screenscraper_enrichment(archive_id)
+        let refusal = undo_latest(&mut database, archive_id)
             .unwrap_err()
             .to_string();
         assert!(refusal.contains("before Undo existed"), "{refusal}");
@@ -22554,9 +22589,93 @@ echo "$out"
         assert_eq!(after.values.synopsis.as_deref(), Some("Earlier text"));
         assert_eq!(after.values.players.as_deref(), Some("2"));
         // And Undo returns to exactly the first row's values.
-        database.undo_screenscraper_enrichment(archive_id).unwrap();
+        undo_latest(&mut database, archive_id).unwrap();
         let undone = database.load_screenscraper_enrichments().unwrap().remove(0);
         assert_eq!(undone.values, first);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A batch is undone with the receipts its own Applies returned: a game
+    /// that got a newer change on its own page afterwards keeps that change,
+    /// byte for byte, and is refused; the other game is restored.
+    #[test]
+    fn screenscraper_batch_undo_leaves_a_game_with_a_newer_change_alone() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let root = temp_dir("screenscraper-batch-undo");
+        let source = root.join("source");
+        let mount = root.join("mount");
+        write_archive_file(&source, "Alpha.zip", b"alpha bytes");
+        write_archive_file(&source, "Beta.zip", b"beta bytes");
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config_for(&source, &mount), "test").unwrap();
+        let archives = database.load_archives().unwrap();
+        let alpha = find_archive(&archives, "Alpha.zip").id;
+        let beta = find_archive(&archives, "Beta.zip").id;
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let batch = AcceptedScreenScraperMetadata {
+            genre: Some("Batch genre".into()),
+            ..Default::default()
+        };
+        let stored_alpha = database
+            .apply_screenscraper_enrichment(alpha, &batch, &receipt_for("1", &batch))
+            .unwrap();
+        let stored_beta = database
+            .apply_screenscraper_enrichment(beta, &batch, &receipt_for("2", &batch))
+            .unwrap();
+        // Later, on Alpha's own page, a normal Apply.
+        let newer = AcceptedScreenScraperMetadata {
+            genre: Some("Batch genre".into()),
+            players: Some("4".into()),
+            ..Default::default()
+        };
+        database
+            .apply_screenscraper_enrichment(alpha, &newer, &receipt_for("3", &newer))
+            .unwrap();
+        let raw = |database: &Database, id: i64| -> (Vec<u8>, Vec<u8>) {
+            database
+                .connection
+                .query_row(
+                    "SELECT values_json, receipt_json FROM screenscraper_enrichments WHERE archive_id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let alpha_before = raw(&database, alpha);
+
+        let results =
+            database.undo_screenscraper_enrichments(&[(alpha, stored_alpha), (beta, stored_beta)]);
+        assert!(results[0].1.is_err(), "Alpha has a newer change");
+        assert!(
+            results[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .contains("no longer the change")
+        );
+        assert!(results[1].1.is_ok(), "Beta is restored");
+        // Alpha is byte for byte as it was; Beta's row is gone (nothing before).
+        assert_eq!(raw(&database, alpha), alpha_before);
+        let rows = database.load_screenscraper_enrichments().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].archive_id, alpha);
+        assert_eq!(rows[0].values.players.as_deref(), Some("4"));
+        // The one already undone says so, not "before Undo existed".
+        let again = database.undo_screenscraper_enrichments(&[(beta, receipt_for("2", &batch))]);
+        assert!(again[0].1.as_ref().unwrap_err().contains("no earlier step"));
         let _ = fs::remove_dir_all(root);
     }
 
