@@ -684,6 +684,7 @@ fn a_record_written_before_with_a_checksum_prefixed_name_still_goes_back() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
+    crate::dat::rename_apply::journal::write_journal(&fx.journal_dir, &tx).unwrap();
     let outcome =
         rollback_quarantine_transaction(&mut tx, &fx.journal_dir, &no_cancel(), fx.root()).unwrap();
     assert_eq!(

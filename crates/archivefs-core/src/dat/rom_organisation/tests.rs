@@ -2849,8 +2849,10 @@ fn a_7z_is_never_given_another_name_by_the_planner_or_the_builder() {
         kept_file_names(&plan, &approved),
         vec![lies.source_path.clone()]
     );
-    let tx = build_organisation_transaction(&plan, &approved, plan.generation).unwrap();
-    assert!(tx.entries.is_empty(), "nothing is renamed");
+    // Nothing else is approved, so the builder says nothing is left to rename
+    // (the window shows the kept reason in its place); nothing is renamed.
+    let error = build_organisation_transaction(&plan, &approved, plan.generation).unwrap_err();
+    assert_eq!(error, NO_APPROVED_ENTRIES);
     assert!(lies.source_path.exists());
 }
 

@@ -34,6 +34,11 @@ struct Lib {
 
 impl Lib {
     fn new(file: &str, platform: Option<&str>) -> Self {
+        Self::try_new(file, platform).unwrap()
+    }
+
+    /// `None` for a file name the library does not take in as an archive.
+    fn try_new(file: &str, platform: Option<&str>) -> Option<Self> {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("games");
         std::fs::create_dir_all(root.join("nes")).unwrap();
@@ -43,7 +48,7 @@ impl Lib {
         db.register_source_folders(std::slice::from_ref(&root))
             .unwrap();
         let folder = db.list_source_folders().unwrap()[0].id;
-        let archive = crate::Archive::from_path_in_root(&game, &root).unwrap();
+        let archive = crate::Archive::from_path_in_root(&game, &root)?;
         let id = db
             .upsert_archive(folder, &root, &archive)
             .unwrap()
@@ -51,13 +56,13 @@ impl Lib {
         if let Some(platform) = platform {
             db.set_manual_platform(id, platform).unwrap();
         }
-        Self {
+        Some(Self {
             temp,
             db,
             root,
             game,
             id,
-        }
+        })
     }
     fn journal(&self) -> PathBuf {
         self.temp.path().join("journal")
@@ -3590,7 +3595,15 @@ fn a_7z_or_rar_or_a_part_of_one_keeps_its_file_name_in_a_typed_rename() {
         "Old.r00",
         "Old.7z.001",
     ] {
-        let lib = Lib::new(file, Some("nes"));
+        // A part the library never takes in as an archive is covered by the
+        // name rule alone.
+        let Some(lib) = Lib::try_new(file, Some("nes")) else {
+            assert!(
+                crate::dat::rename_policy::keeps_its_name_by_name(Path::new(file)).is_some(),
+                "{file}"
+            );
+            continue;
+        };
         let error = preview_game_rename(&lib.db, &lib.game, "New Name (USA)", 1, &none())
             .map(|_| ())
             .unwrap_err();

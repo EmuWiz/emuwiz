@@ -5242,6 +5242,8 @@ fn a_journal_that_renamed_a_7z_in_an_earlier_version_still_rolls_back() {
         entry.original_basename = "bad_old_name.7z".into();
         entry.proposed_basename = "Golden Axe (Europe).7z".into();
     }
+    // The journal on disk is what an earlier version wrote: the same names.
+    super::journal::write_journal(&journal, &tx).unwrap();
     let rollback = rollback_transaction(&mut tx, &journal, &cancel).unwrap();
     assert_eq!(rollback.result, RollbackResult::FullyRolledBack);
     assert!(
