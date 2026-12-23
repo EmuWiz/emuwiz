@@ -242,6 +242,7 @@ mod source_impact;
 mod sources_providers;
 #[cfg(test)]
 mod stale_inspection_tests;
+mod status_words;
 mod storage_recompress;
 mod storage_review;
 mod surprise_me;

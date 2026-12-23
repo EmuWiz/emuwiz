@@ -8717,6 +8717,11 @@ fn absent_rows_of_a_removed_source_are_retired_not_listed_and_not_organised() {
     assert_eq!(library.retired.len(), 2, "kept, not deleted");
     let (note, detail) = super::browse_play::retired_note(&library).expect("a note");
     assert!(note.starts_with("2 older records not listed"), "{note}");
+    assert_eq!(note, "2 older records not listed", "short on the page");
+    assert!(
+        detail.contains("library location was removed"),
+        "the reason is in the tip: {detail}"
+    );
     assert!(
         detail.contains("not deleted")
             && detail.contains("1 have a file with the same name")
