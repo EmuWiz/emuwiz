@@ -318,6 +318,12 @@ pub struct RetroArchSaveLocations {
     /// RetroArch was running when this was read: it may be playing the game
     /// and write its save under the old name, so saves are not renamed then.
     pub retroarch_running: bool,
+    /// What a running RetroArch names on its command line or holds open,
+    /// read once with `retroarch_running` (a batch never scans per game).
+    pub retroarch_open: Vec<PathBuf>,
+    /// A RetroArch profile may write a game's first battery save beside the
+    /// game (see [`first_save_lands_beside`]).
+    pub first_save_beside: bool,
 }
 
 impl RetroArchSaveLocations {
@@ -330,6 +336,9 @@ impl RetroArchSaveLocations {
             ),
         );
         locations.retroarch_running = crate::retroarch_playlist_relink::retroarch_is_running();
+        if locations.retroarch_running {
+            locations.retroarch_open = crate::retroarch_playlist_relink::retroarch_open_paths().1;
+        }
         locations
     }
 
@@ -347,11 +356,15 @@ impl RetroArchSaveLocations {
                 return Self {
                     directories: Vec::new(),
                     uncheckable: vec![format!("RetroArch settings could not be read ({error})")],
-                    retroarch_running: false,
+                    first_save_beside: true,
+                    ..Self::default()
                 };
             }
         };
-        let mut locations = Self::default();
+        let mut locations = Self {
+            first_save_beside: first_save_lands_beside(&report),
+            ..Self::default()
+        };
         for profile in &report.profiles {
             // A settings file that exists but was not read completely could
             // name a save folder this check never sees.
@@ -402,6 +415,915 @@ impl RetroArchSaveLocations {
         locations
     }
 }
+
+impl RetroArchSaveLocations {
+    /// [`RetroArchHas`](crate::retroarch_playlist_relink::RetroArchHas) for
+    /// `games`, from what was read with `retroarch_running` (no new scan).
+    pub fn retroarch_has(&self, games: &[&Path]) -> crate::retroarch_playlist_relink::RetroArchHas {
+        crate::retroarch_playlist_relink::retroarch_has_among(
+            self.retroarch_running,
+            &self.retroarch_open,
+            games,
+        )
+    }
+}
+
+/// Whether a RetroArch profile could write a game's first battery save
+/// beside the game: per profile, from `savefile_directory` alone (unset,
+/// missing or not a folder: beside), or `savefiles_in_content_dir`. Any doubt
+/// (settings not fully read, an unresolved or unusable folder, a per-core
+/// override that cannot be ruled out) counts as beside.
+fn first_save_lands_beside(
+    report: &crate::emulator_environment::retroarch::RetroArchEnvironmentReport,
+) -> bool {
+    use crate::emulator_environment::FsProbe;
+    use crate::emulator_environment::retroarch::{ConfigReadOutcome, SaveDirectoryStatus};
+    report.profiles.iter().all(|profile| {
+        profile.config_file.probe == FsProbe::Missing
+            && profile.config_directory.probe == FsProbe::Missing
+    }) || report.profiles.iter().any(|profile| {
+        let file = &profile.config_file;
+        // A place discovery looks at where RetroArch has never been:
+        // nothing of it decides anything.
+        if file.probe == FsProbe::Missing && profile.config_directory.probe == FsProbe::Missing {
+            return false;
+        }
+        if file.probe == FsProbe::Missing {
+            return true;
+        }
+        if !matches!(file.read, ConfigReadOutcome::Parsed { complete: true, .. }) || file.path.lossy
+        {
+            return true;
+        }
+        let in_content_dir = match std::fs::read(&file.path.display) {
+            Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .rfind(|(name, _)| name.trim() == "savefiles_in_content_dir")
+                .is_some_and(|(_, value)| value.trim().trim_matches('"') == "true"),
+            _ => true,
+        };
+        if in_content_dir {
+            return true;
+        }
+        let mut set_here = false;
+        for finding in profile
+            .save_directories
+            .iter()
+            .filter(|finding| finding.config_key == "savefile_directory")
+        {
+            match (&finding.directory, finding.status) {
+                (
+                    Some(directory),
+                    SaveDirectoryStatus::Usable | SaveDirectoryStatus::NotWritable,
+                ) if !directory.lossy => {
+                    if finding.core_name.is_none() {
+                        set_here = true;
+                    }
+                }
+                _ => return true,
+            }
+        }
+        !set_here
+    })
+}
+
+/// Rename refusal (O8): RetroArch names saves after the game file, so a
+/// first save of a game it has loaded would keep the old name.
+pub(crate) const FIRST_SAVE_RENAME: &str = "RetroArch has this game open and it has no save yet: RetroArch names saves after the game file, so a first save it writes when you quit would keep the old name and not be found under the new one. Quit the game in RetroArch first. Nothing was changed.";
+
+/// Rename notice (O8): RetroArch is open, and EmuWiz cannot tell which game.
+pub(crate) const FIRST_SAVE_RENAME_MAYBE: &str = "RetroArch was open. If you were playing this game, quit it in RetroArch, then check that its save has the game's new name.";
+
+/// O8 for a game with no RetroArch save yet whose file is renamed or moved:
+/// `Err` when RetroArch has it loaded and a first save would be left under
+/// the old name or in the old folder; a notice when RetroArch is open and
+/// cannot be read. A renamed game is at risk wherever RetroArch keeps saves
+/// (it finds them by the game's file name); a game that only moves, only
+/// where a first save lands beside the game.
+pub(crate) fn first_save_check(
+    game: &Path,
+    destination: &Path,
+    locations: &RetroArchSaveLocations,
+) -> Result<Option<&'static str>, String> {
+    use crate::retroarch_playlist_relink::RetroArchHas;
+    if !locations.retroarch_running {
+        return Ok(None);
+    }
+    let renamed = game.file_name() != destination.file_name();
+    let moved = game.parent() != destination.parent();
+    if !(renamed || (moved && locations.first_save_beside)) {
+        return Ok(None);
+    }
+    match locations.retroarch_has(&[game]) {
+        RetroArchHas::Loaded if renamed => Err(FIRST_SAVE_RENAME.into()),
+        RetroArchHas::Loaded => Err(format!(
+            "{} Nothing was changed.",
+            crate::transform::plan::FIRST_SAVE_LOADED
+        )),
+        RetroArchHas::CannotTell => Ok(Some(FIRST_SAVE_RENAME_MAYBE)),
+        RetroArchHas::NotRunning => Ok(None),
+    }
+}
+
+/// What an Undo of a rename or move must leave alone because of RetroArch
+/// or a newer save, what it carries back, and what it should say.
+#[derive(Debug, Default)]
+pub(crate) struct UndoFirstSave {
+    /// Destinations of the entries to leave as they are (whole disc sets).
+    pub keep: std::collections::BTreeSet<PathBuf>,
+    /// The games left as they are, each with why (one per game).
+    pub held: Vec<HeldGame>,
+    /// RetroArch was open and EmuWiz cannot tell which game it has.
+    pub notice: Option<&'static str>,
+    /// Saves made under the new name or at the new place since the change,
+    /// certainly the game's: journalled entries (already `Applied`, from the
+    /// old name to the new) that the Undo reverses with the game.
+    pub carry: Vec<crate::dat::rename_apply::model::TransactionEntry>,
+    /// Saves renamed with their game that playing has changed since: each
+    /// goes back with its game under its fresh identity, which is written to
+    /// the journal before anything moves (destination, identity, game).
+    pub refresh: Vec<(
+        PathBuf,
+        crate::dat::rename_apply::model::ObjectIdentity,
+        PathBuf,
+    )>,
+}
+
+/// A game an Undo leaves as it is, and why. A list, one per game, so every
+/// page can name each game, its reason and the file in its way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldGame {
+    /// The game where it is now (its new name or place).
+    pub game: PathBuf,
+    /// One plain sentence: why, and what to do.
+    pub reason: String,
+    /// The save at the old name that the game's newer save would replace.
+    pub in_the_way: Option<PathBuf>,
+}
+
+/// Why `carry_newer_saves` keeps a game.
+struct Kept {
+    reason: String,
+    in_the_way: Option<PathBuf>,
+}
+
+impl From<String> for Kept {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            in_the_way: None,
+        }
+    }
+}
+
+/// Undo notice (O8): RetroArch is open, and EmuWiz cannot tell which game.
+pub const FIRST_SAVE_UNDO_MAYBE: &str = "RetroArch was open. If you were playing one of these games, quit it in RetroArch, then check that its save has the game's old name.";
+
+/// Marks a save entry that an Undo added to carry a newer save back.
+pub(crate) const CARRIED_ON_UNDO: &str = "carried_on_undo";
+
+/// Whether `entry` is a save made since a rename that its Undo carried back.
+pub fn is_carried_on_undo(entry: &crate::dat::rename_apply::model::TransactionEntry) -> bool {
+    entry
+        .unknown
+        .get(SAVE_ENTRY_KEY)
+        .and_then(|value| value.get(CARRIED_ON_UNDO))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Heading of an Undo held back because an older save is where the game's
+/// newer save would go back. Calm: nothing is wrong and nothing changed.
+pub const UNDO_SAVE_IN_THE_WAY: &str = "Not undone yet: an older save is in the way.";
+
+/// What an Undo of `transaction` would do with saves made since, read now
+/// and read-only (for the preview; the Undo checks again when it runs).
+#[derive(Debug, Default, Clone)]
+pub struct UndoSaveOutlook {
+    /// Every game the Undo would put back (its old file name), with how many
+    /// newer saves come back with it. Held games are not here.
+    pub games: Vec<(String, usize)>,
+    /// Games that stay as they are, each with why.
+    pub held: Vec<HeldGame>,
+    /// RetroArch is open and EmuWiz cannot tell which game.
+    pub notice: Option<&'static str>,
+}
+
+/// [`UndoSaveOutlook`] for `transaction`. `Err` when Undo would be refused
+/// outright (RetroArch running while saves would go back). Reads RetroArch's
+/// settings, the process list and the library: run it off the window thread.
+pub fn undo_save_outlook(
+    transaction: &crate::dat::rename_apply::RenameTransaction,
+) -> Result<UndoSaveOutlook, String> {
+    use crate::dat::rename_apply::model::EntryState;
+    // Each file's identity is read once for this preview, as for Undo.
+    let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
+    // As Undo itself begins: with the numbers the drives have now.
+    #[cfg(unix)]
+    let transaction = &*crate::dat::rename_apply::with_numbers_now(transaction);
+    let found = first_save_on_undo(transaction, &live_save_locations())?;
+    // Saves made since, and saves renamed with the game that playing has
+    // changed: both go back with it.
+    let saves_of = |game: &Path| {
+        found
+            .carry
+            .iter()
+            .filter(|save| save_game_of(save).is_some_and(|recorded| recorded == game))
+            .count()
+            + found
+                .refresh
+                .iter()
+                .filter(|(_, _, owner)| owner == game)
+                .count()
+    };
+    let games = transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollbackFailed
+            ) && is_game_entry(entry)
+                && !found.keep.contains(&entry.destination_path)
+        })
+        .map(|entry| {
+            (
+                file_name_of(&entry.source_path),
+                saves_of(&entry.source_path),
+            )
+        })
+        .collect();
+    Ok(UndoSaveOutlook {
+        games,
+        held: found.held,
+        notice: found.notice,
+    })
+}
+
+/// O8 and the owner's Undo rule (2026-12-22) for an Undo of a rename or
+/// move: an Undo that takes saves back is refused while RetroArch runs
+/// (`Err`, nothing undone). Saved progress made since under the game's new
+/// name or at its new place goes back with the game when RetroArch is closed
+/// and the save is certainly this game's (no other library game could own it
+/// under either name); every part of it, or none. Otherwise that game keeps
+/// its new name or place, with the reason, both files are kept and Undo
+/// stays in History for it: a newer save is never overwritten, lost or left
+/// behind. A game RetroArch has loaded is kept the same way.
+pub(crate) fn first_save_on_undo(
+    transaction: &crate::dat::rename_apply::RenameTransaction,
+    locations: &RetroArchSaveLocations,
+) -> Result<UndoFirstSave, String> {
+    use crate::dat::rename_apply::model::{EntryState, TransactionOperation};
+    use crate::database::organisation_paths::SAVE_KEY;
+    let applied: Vec<_> = transaction
+        .entries
+        .iter()
+        // A retry after a failed Undo puts these back too: it looks again.
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollbackFailed
+            ) && matches!(entry.operation, TransactionOperation::RenameMove)
+        })
+        .collect();
+    let mut out = UndoFirstSave::default();
+    if locations.retroarch_running
+        && applied
+            .iter()
+            .any(|entry| entry.unknown.contains_key(SAVE_KEY))
+    {
+        return Err("RetroArch is running and may be writing these saves, so Undo would not put them back safely. Close RetroArch, then press Undo again. Nothing was undone.".into());
+    }
+    let known: Vec<&Path> = transaction
+        .entries
+        .iter()
+        .flat_map(|entry| {
+            [
+                entry.source_path.as_path(),
+                entry.destination_path.as_path(),
+            ]
+        })
+        .collect();
+    let mut index = SaveSearchIndex::default();
+    let mut libraries: std::collections::BTreeMap<PathBuf, Option<crate::Database>> =
+        Default::default();
+    // Every file saves can be named after, a disc of a set moved by Folder
+    // platform check included; only a real track (named by a cue or gdi) is
+    // left out. is_game_entry is for counting games, not for this search.
+    for entry in applied.iter().filter(|entry| {
+        !entry.unknown.contains_key(SAVE_KEY)
+            && can_own_saves(&transaction.entries, entry)
+            && !is_sheet_track(&transaction.entries, entry)
+    }) {
+        // Already held with its group (another disc of the same set).
+        if out.keep.contains(&entry.destination_path) {
+            continue;
+        }
+        let (now, before) = (
+            entry.destination_path.as_path(),
+            entry.source_path.as_path(),
+        );
+        // The game's own files as the rename left them. A save renamed with
+        // it and changed by playing goes back with it, under the same checks
+        // as a save made since; any other change keeps the whole game.
+        // The library of any file of the game (a playlist may have no row).
+        let bound = game_group(&transaction.entries, entry)
+            .into_iter()
+            .find_map(crate::database::organisation_paths::entry_database);
+        if let Some(path) = &bound {
+            libraries
+                .entry(path.clone())
+                .or_insert_with(|| crate::Database::open_read_only(path).ok());
+        }
+        let library = bound
+            .as_ref()
+            .and_then(|path| libraries.get(path)?.as_ref());
+        match changed_saves(&transaction.entries, entry, locations, library) {
+            // Each changed save once, however many discs share it.
+            Ok(changed) => {
+                for save in changed {
+                    if !out.refresh.iter().any(|known| known.0 == save.0) {
+                        out.refresh.push(save);
+                    }
+                }
+            }
+            Err(why) => {
+                hold(&mut out, &transaction.entries, entry, why);
+                continue;
+            }
+        }
+        // Saves that could not be searched for are never assumed absent: the
+        // game stays, with why, so no save made since is left behind.
+        let since: Vec<PathBuf> = match find_retroarch_saves_with(now, locations, &mut index) {
+            Ok(found) => found
+                .into_iter()
+                .filter(|save| !known.contains(&save.as_path()))
+                .collect(),
+            Err(error) => {
+                hold(
+                    &mut out,
+                    &transaction.entries,
+                    entry,
+                    Kept::from(format!(
+                        "{} keeps its new name or place: EmuWiz could not look for saves made since ({error}), so none is left behind. Nothing was changed for it, and this stays in History: press Try Undo again once that is fixed.",
+                        file_name_of(now)
+                    )),
+                );
+                continue;
+            }
+        };
+        let reason: Option<Kept> = if since.is_empty() {
+            match first_save_check(now, before, locations) {
+                Err(_) => Some(Kept::from(format!(
+                    "RetroArch has {} open, so it keeps its new name or place (a save it writes when you quit would be left behind). Quit the game in RetroArch, then press Undo again.",
+                    file_name_of(now)
+                ))),
+                Ok(notice) => {
+                    out.notice = out.notice.or(notice.map(|_| FIRST_SAVE_UNDO_MAYBE));
+                    None
+                }
+            }
+        } else {
+            let library = bound
+                .as_ref()
+                .and_then(|path| libraries.get(path)?.as_ref());
+            match carry_newer_saves(entry, &since, locations, library) {
+                Ok(entries) => {
+                    for save in entries {
+                        if !out
+                            .carry
+                            .iter()
+                            .any(|known| known.destination_path == save.destination_path)
+                        {
+                            out.carry.push(save);
+                        }
+                    }
+                    None
+                }
+                Err(why) => Some(why),
+            }
+        };
+        let Some(reason) = reason else { continue };
+        hold(&mut out, &transaction.entries, entry, reason);
+    }
+    Ok(out)
+}
+
+/// Whether `entry` is a game of its rename (counted once): not a save, not a
+/// file of a disc set other than its lead, and not a companion (a track, a
+/// set member moved by Folder platform check) of another file.
+pub(crate) fn is_game_entry(entry: &crate::dat::rename_apply::model::TransactionEntry) -> bool {
+    use crate::dat::rename_apply::model::TransactionOperation;
+    use crate::database::organisation_paths::disc_set_of;
+    let own = |lead: &str| Path::new(lead) == entry.source_path.as_path();
+    matches!(entry.operation, TransactionOperation::RenameMove)
+        && !entry.unknown.contains_key(SAVE_ENTRY_KEY)
+        && match disc_set_of(entry) {
+            Some(lead) => own(&lead),
+            None => entry
+                .unknown
+                .get(crate::database::organisation_paths::COMPANION_KEY)
+                .and_then(|value| value.get("lead"))
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(own),
+        }
+}
+
+/// Whether saves can be named after `entry`'s file: a sheet (playlist, cue,
+/// gdi) always; any other file unless a sheet of the same rename in its
+/// folder has its name (a track of that sheet).
+fn can_own_saves(
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+) -> bool {
+    if super::disc_sets::sheet_kind(&entry.source_path).is_some() {
+        return true;
+    }
+    let stem_of = |path: &Path| {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let stem = stem_of(&entry.source_path);
+    !entries.iter().any(|other| {
+        other.source_path != entry.source_path
+            && other.source_path.parent() == entry.source_path.parent()
+            && super::disc_sets::sheet_kind(&other.source_path).is_some()
+            && stem_of(&other.source_path) == stem
+    })
+}
+
+/// Whether `entry` is a track a cue or gdi of the same rename in its folder
+/// names (read where the sheet is now). An unreadable sheet names nothing, so
+/// the file is searched (a search finds nothing for a real track).
+fn is_sheet_track(
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+) -> bool {
+    use super::disc_sets::{SheetKind, read_references, sheet_kind};
+    if sheet_kind(&entry.source_path).is_some() {
+        return false;
+    }
+    let names = [&entry.original_basename, &entry.proposed_basename];
+    entries.iter().any(|sheet| {
+        let Some(kind @ (SheetKind::Cue | SheetKind::Gdi)) = sheet_kind(&sheet.source_path) else {
+            return false;
+        };
+        if sheet.source_path.parent() != entry.source_path.parent() {
+            return false;
+        }
+        let at = if sheet.destination_path.exists() {
+            &sheet.destination_path
+        } else {
+            &sheet.source_path
+        };
+        read_references(at, kind)
+            .unwrap_or_default()
+            .iter()
+            .any(|reference| {
+                Path::new(reference)
+                    .file_name()
+                    .map(|name| name.to_string_lossy())
+                    .is_some_and(|name| names.iter().any(|own| own.eq_ignore_ascii_case(&name)))
+            })
+    })
+}
+
+/// The game a save entry was renamed with (or carried back with).
+fn save_game_of(entry: &crate::dat::rename_apply::model::TransactionEntry) -> Option<&Path> {
+    entry
+        .unknown
+        .get(SAVE_ENTRY_KEY)?
+        .get("game")?
+        .as_str()
+        .map(Path::new)
+}
+
+/// Every journal entry of the game `entry` belongs to: each disc of its set,
+/// their companion files (tracks, sheets), the saves renamed with them and
+/// any saves an Undo carried. Held, all of them stay together.
+pub(crate) fn game_group<'a>(
+    entries: &'a [crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+) -> Vec<&'a crate::dat::rename_apply::model::TransactionEntry> {
+    use crate::database::organisation_paths::disc_set_of;
+    fn companion_of(other: &crate::dat::rename_apply::model::TransactionEntry) -> Option<&Path> {
+        other
+            .unknown
+            .get(crate::database::organisation_paths::COMPANION_KEY)
+            .and_then(|value| value.get("lead"))
+            .and_then(serde_json::Value::as_str)
+            .map(Path::new)
+    }
+    let lead = disc_set_of(entry);
+    // A file moved as a member of a set (Folder platform check) belongs to
+    // the set's lead, with every other member of it.
+    let companion_lead = companion_of(entry);
+    let games: std::collections::BTreeSet<&Path> = entries
+        .iter()
+        .filter(|other| {
+            !other.unknown.contains_key(SAVE_ENTRY_KEY)
+                && (other.source_path == entry.source_path
+                    || (lead.is_some() && disc_set_of(other) == lead)
+                    || companion_lead.is_some_and(|own| other.source_path == own))
+        })
+        .map(|other| other.source_path.as_path())
+        .chain([entry.source_path.as_path()])
+        .chain(companion_lead)
+        .collect();
+    entries
+        .iter()
+        .filter(|other| {
+            games.contains(other.source_path.as_path())
+                || companion_of(other).is_some_and(|lead| games.contains(lead))
+                || save_game_of(other).is_some_and(|game| games.contains(game))
+        })
+        .collect()
+}
+
+/// The saves renamed with the game `entry` (or carried back by an earlier
+/// Undo) that playing has changed since, each with its fresh identity, when
+/// all of them can go back with it: RetroArch closed, no other library game
+/// could own them, nothing at their old names. `Err` keeps the whole game:
+/// one of its own files changed or is missing, or a changed save cannot be
+/// proven to be only this game's.
+fn changed_saves(
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+    locations: &RetroArchSaveLocations,
+    library: Option<&crate::Database>,
+) -> Result<
+    Vec<(
+        PathBuf,
+        crate::dat::rename_apply::model::ObjectIdentity,
+        PathBuf,
+    )>,
+    Kept,
+> {
+    use crate::dat::rename_apply::identity::{capture_identity, identity_matches};
+    use crate::dat::rename_apply::model::EntryState;
+    let group = game_group(entries, entry);
+    // A rename without saves is judged by the engine file by file.
+    if !group
+        .iter()
+        .any(|member| member.unknown.contains_key(SAVE_ENTRY_KEY))
+    {
+        return Ok(Vec::new());
+    }
+    let game = file_name_of(&entry.destination_path);
+    // A 7z or RAR is never renamed by hand, so it is not advised.
+    let keeps_its_name = group.iter().any(|member| {
+        !member.unknown.contains_key(SAVE_ENTRY_KEY)
+            && crate::dat::rename_policy::name_policy(&member.destination_path)
+                == crate::dat::rename_policy::NamePolicy::KeepsItsName
+    });
+    let advice = if keeps_its_name {
+        "Undo stays available for it in History: press Undo again once this is resolved. (A 7z or RAR file keeps its name, so it cannot be renamed back by hand.)"
+    } else {
+        "To give it its old name now, rename the game again; its saves go with it."
+    };
+    let kept = |why: String| {
+        Kept::from(format!(
+            "{game} keeps its new name or place with its saves: {why} Nothing was changed for it, and this stays in History. {advice}"
+        ))
+    };
+    let mut changed = Vec::new();
+    for member in group.iter().filter(|member| {
+        matches!(
+            member.state,
+            EntryState::Applied | EntryState::RollbackFailed
+        )
+    }) {
+        let name = file_name_of(&member.destination_path);
+        let current = capture_identity(&member.destination_path)
+            .map_err(|error| kept(format!("{name} is not where the rename left it ({error}).")))?;
+        if identity_matches(&member.identity, &current) {
+            continue;
+        }
+        #[cfg(unix)]
+        if !member.unknown.contains_key(SAVE_ENTRY_KEY)
+            && crate::dat::rename_apply::drive_number::only_number_differs(
+                &member.identity,
+                &current,
+            )
+        {
+            return Err(Kept::from(format!(
+                "{game} keeps its new name or place with its saves: {}. Nothing was changed for it, and this stays in History.",
+                crate::dat::rename_apply::drive_number::unproven(&member.destination_path)
+            )));
+        }
+        if !member.unknown.contains_key(SAVE_ENTRY_KEY) {
+            return Err(kept(format!(
+                "{name} has changed since the rename, so Undo leaves the game and its saves as they are."
+            )));
+        }
+        if !current_is_plain_file(&member.destination_path) {
+            return Err(kept(format!("{name} is not a plain file.")));
+        }
+        changed.push((member, current));
+    }
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = changed
+        .iter()
+        .map(|(member, _)| file_name_of(&member.destination_path))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let played = |why: String| {
+        Kept::from(format!(
+            "{game} keeps its new name or place: {why} Its save ({names}) changed since the rename (it was played) and stays with it; nothing is overwritten, and this stays in History. {advice}"
+        ))
+    };
+    if locations.retroarch_running {
+        return Err(played(
+            "RetroArch is running, so its saves cannot be moved safely. Close RetroArch, then press Undo again.".into(),
+        ));
+    }
+    let Some(library) = library else {
+        return Err(played(
+            "EmuWiz cannot check that no other game could own these saves.".into(),
+        ));
+    };
+    let stem = |path: &Path| {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    for name in [stem(&entry.destination_path), stem(&entry.source_path)] {
+        if let Some((other, _)) = other_library_stems(library, &entry.destination_path, &name)
+            .map_err(|error| {
+                played(format!(
+                    "EmuWiz could not check which games could own these saves ({error})."
+                ))
+            })?
+            .into_iter()
+            .next()
+        {
+            return Err(played(format!(
+                "{} could also own saves by that name, so they are not certainly this game's.",
+                file_name_of(&other)
+            )));
+        }
+    }
+    let mut out = Vec::new();
+    for (member, current) in changed {
+        if std::fs::symlink_metadata(&member.source_path).is_ok() {
+            return Err(in_the_way(
+                &member.source_path,
+                &game,
+                &member.destination_path,
+            ));
+        }
+        out.push((
+            member.destination_path.clone(),
+            current,
+            save_game_of(member)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| entry.source_path.clone()),
+        ));
+    }
+    Ok(out)
+}
+
+fn current_is_plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+/// Keeps the game `entry` belongs to as it is, with why: every file of its
+/// group (each disc, companion files, the saves renamed with it and any an
+/// Undo carried), and drops what this Undo would have carried or refreshed
+/// for it. A disc set is one game with one reason.
+fn hold(
+    out: &mut UndoFirstSave,
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+    why: Kept,
+) {
+    use crate::database::organisation_paths::disc_set_of;
+    let group = game_group(entries, entry);
+    let shown = disc_set_of(entry)
+        .and_then(|lead| {
+            group
+                .iter()
+                .find(|member| member.source_path.as_path() == Path::new(&lead))
+        })
+        .map_or(&entry.destination_path, |lead| &lead.destination_path);
+    let sources: std::collections::BTreeSet<&Path> = group
+        .iter()
+        .map(|member| member.source_path.as_path())
+        .collect();
+    let destinations: std::collections::BTreeSet<&Path> = group
+        .iter()
+        .map(|member| member.destination_path.as_path())
+        .collect();
+    if !out
+        .held
+        .iter()
+        .any(|held| destinations.contains(held.game.as_path()))
+    {
+        out.held.push(HeldGame {
+            game: shown.clone(),
+            reason: why.reason,
+            in_the_way: why.in_the_way,
+        });
+    }
+    out.keep
+        .extend(group.iter().map(|member| member.destination_path.clone()));
+    out.carry
+        .retain(|save| !save_game_of(save).is_some_and(|game| sources.contains(game)));
+    out.refresh
+        .retain(|(save, _, _)| !destinations.contains(save.as_path()));
+}
+
+/// [`hold`] with a plain reason, for the journal step that finds RetroArch
+/// started or a journal that cannot take saves.
+pub(crate) fn hold_game(
+    out: &mut UndoFirstSave,
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+    reason: String,
+) {
+    hold(out, entries, entry, Kept::from(reason));
+}
+
+/// The held-back reason when a save is already where the game's newer save
+/// would go back. Both are named with when they were saved; "older" only
+/// when the times show it. The advice is about the save in the way, never
+/// the newer one. Calm: nothing is wrong and nothing changed.
+fn in_the_way(existing: &Path, game: &str, newer: &Path) -> Kept {
+    let saved = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_secs() as i64)
+    };
+    let (then, now) = (saved(existing), saved(newer));
+    let when = |at: Option<i64>| {
+        at.map(|at| {
+            let text = crate::database::format_unix_timestamp_utc(at);
+            format!(", saved {} {} UTC", &text[..10], &text[11..16])
+        })
+        .unwrap_or_default()
+    };
+    let older = matches!((then, now), (Some(then), Some(now)) if then < now);
+    Kept {
+        reason: format!(
+            "{} {} ({}{}) is already where {game}'s newer save ({}{}) would go back, so {game} stays as it is for now and nothing was changed. Move or rename {}, then press Try Undo again.",
+            if older {
+                UNDO_SAVE_IN_THE_WAY
+            } else {
+                UNDO_ANOTHER_SAVE_IN_THE_WAY
+            },
+            if older {
+                "The older save"
+            } else {
+                "Another save"
+            },
+            file_name_of(existing),
+            when(then),
+            file_name_of(newer),
+            when(now),
+            file_name_of(existing),
+        ),
+        in_the_way: Some(existing.to_path_buf()),
+    }
+}
+
+/// The same hold when the times do not show which save is older.
+pub const UNDO_ANOTHER_SAVE_IN_THE_WAY: &str = "Not undone yet: another save is in the way.";
+
+/// Whether `reason` is a hold because a save is in the way (either heading).
+pub fn is_save_in_the_way(reason: &str) -> bool {
+    reason.starts_with(UNDO_SAVE_IN_THE_WAY) || reason.starts_with(UNDO_ANOTHER_SAVE_IN_THE_WAY)
+}
+
+/// The journal entries that carry `saves` (made since under the game's new
+/// name or at its new place) back with the game `entry`, or why they cannot
+/// be carried safely: RetroArch running, another library game that could
+/// own the save under either name (or no library to ask), an older save
+/// already at the old name or place. All of the game's saves, or none.
+fn carry_newer_saves(
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+    saves: &[PathBuf],
+    locations: &RetroArchSaveLocations,
+    library: Option<&crate::Database>,
+) -> Result<Vec<crate::dat::rename_apply::model::TransactionEntry>, Kept> {
+    use crate::dat::rename_apply::model::{EntryState, TransactionEntry, TransactionOperation};
+    let (now, before) = (
+        entry.destination_path.as_path(),
+        entry.source_path.as_path(),
+    );
+    let names = saves
+        .iter()
+        .map(|save| file_name_of(save))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let kept = |why: String| {
+        Kept::from(format!(
+            "{} keeps its new name or place: {why} Saved progress made since ({names}) is kept where it is, nothing is overwritten, and this stays in History.",
+            file_name_of(now)
+        ))
+    };
+    if locations.retroarch_running {
+        return Err(kept(
+            "RetroArch is running, so its saves made since cannot be moved safely. Close RetroArch, then press Undo again.".into(),
+        ));
+    }
+    let stem = |path: &Path| {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let (new_stem, old_stem) = (stem(now), stem(before));
+    let Some(library) = library else {
+        return Err(kept(
+            "EmuWiz cannot check that no other game could own these saves.".into(),
+        ));
+    };
+    for name in [&new_stem, &old_stem] {
+        if let Some((other, _)) = other_library_stems(library, now, name)
+            .map_err(|error| {
+                kept(format!(
+                    "EmuWiz could not check which games could own these saves ({error})."
+                ))
+            })?
+            .into_iter()
+            .next()
+        {
+            return Err(kept(format!(
+                "{} could also own saves by that name, so they are not certainly this game's.",
+                file_name_of(&other)
+            )));
+        }
+    }
+    let mut carried = Vec::new();
+    for save in saves {
+        let name = file_name_of(save);
+        let Some(rest) = name.strip_prefix(new_stem.as_str()) else {
+            return Err(kept(format!("{name} is not named after the game.")));
+        };
+        let folder = if save.parent() == now.parent() {
+            before.parent()
+        } else {
+            save.parent()
+        };
+        let Some(folder) = folder else {
+            return Err(kept(format!("{name} has no folder.")));
+        };
+        let target = folder.join(format!("{old_stem}{rest}"));
+        if target == *save {
+            continue;
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(in_the_way(&target, &file_name_of(now), save));
+        }
+        let metadata =
+            std::fs::symlink_metadata(save).map_err(|error| kept(unreadable(save, error)))?;
+        if !metadata.is_file() {
+            return Err(kept(format!("{name} is not a plain file.")));
+        }
+        let identity = crate::dat::rename_apply::identity::capture_identity(save)
+            .map_err(|error| kept(unreadable(save, error)))?;
+        carried.push(TransactionEntry {
+            source_path: target.clone(),
+            destination_path: save.clone(),
+            original_basename: file_name_of(&target),
+            proposed_basename: name,
+            identity,
+            operation: TransactionOperation::RenameMove,
+            preflight_passed: true,
+            preflight_failures: Vec::new(),
+            state: EntryState::Applied,
+            failure_reason: None,
+            applied_at_unix: None,
+            rolled_back_at_unix: None,
+            unknown: std::collections::BTreeMap::from([(
+                crate::database::organisation_paths::SAVE_KEY.to_string(),
+                serde_json::json!({
+                    "game": before.to_string_lossy(),
+                    CARRIED_ON_UNDO: true,
+                }),
+            )]),
+        });
+    }
+    Ok(carried)
+}
+
+/// Where RetroArch keeps saves and what it has open, read now (unit tests
+/// never read this machine's RetroArch).
+pub(crate) fn live_save_locations() -> RetroArchSaveLocations {
+    #[cfg(test)]
+    return TEST_LIVE_LOCATIONS.with(|l| l.borrow().clone());
+    #[cfg(not(test))]
+    RetroArchSaveLocations::discover()
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static TEST_LIVE_LOCATIONS: std::cell::RefCell<RetroArchSaveLocations> =
+    std::cell::RefCell::new(RetroArchSaveLocations::default()));
 
 /// Turns what the person typed into the full new file name. The file keeps its
 /// own extension: typing it is optional, typing a different one is refused,
@@ -546,6 +1468,14 @@ fn preview_game_rename_with(
     if current == new_file_name {
         return Err("That is already the game's file name.".into());
     }
+    // A 7z or RAR keeps the file name it has, typed names included (owner
+    // decision 26 Nov 2026). One game: its name, and its first bytes too.
+    if let Some(why) = crate::dat::rename_policy::keeps_its_name(source) {
+        return Err(format!(
+            "{}: {why}. Nothing was changed.",
+            crate::dat::rename_policy::KEEPS_ITS_NAME
+        ));
+    }
     let registered = database
         .find_archive_id_by_absolute_path(source)
         .map_err(|error| format!("could not read the library: {error}"))?
@@ -564,6 +1494,16 @@ fn preview_game_rename_with(
         ));
     }
     let found = find_retroarch_saves(source, save_locations)?;
+    // O8: no save yet, but RetroArch may be playing it.
+    let mut first_save_notice = if found.is_empty() {
+        first_save_check(
+            source,
+            &source.with_file_name(&new_file_name),
+            save_locations,
+        )?
+    } else {
+        None
+    };
     let saves = plan_save_renames(
         database,
         source,
@@ -635,6 +1575,10 @@ fn preview_game_rename_with(
             // sheet's name and rides with the sheet.
             if owners.contains(&old) {
                 let found = find_retroarch_saves(old, save_locations)?;
+                if found.is_empty() {
+                    first_save_notice =
+                        first_save_check(old, new, save_locations)?.or(first_save_notice);
+                }
                 let new_name = file_name_of(new);
                 saves.extend(plan_save_renames(
                     database,
@@ -650,6 +1594,19 @@ fn preview_game_rename_with(
         None
     };
     prepare_organisation_catalogue(&mut plan, database)?;
+    if let Some(entry) = plan
+        .entries
+        .first()
+        .filter(|entry| entry.status != OrganisationStatus::Suggested)
+    {
+        return Err(format!(
+            "{}. Nothing was changed.",
+            entry
+                .reason
+                .clone()
+                .unwrap_or_else(|| { "This rename cannot be done".to_string() })
+        ));
+    }
     let mut notes = vec![
         match &folder {
             Some(folder) => format!(
@@ -673,6 +1630,9 @@ fn preview_game_rename_with(
     ];
     if saves.is_empty() {
         notes.push("No RetroArch saves or save states were found for this game.".into());
+    }
+    if let Some(notice) = first_save_notice {
+        notes.push(notice.into());
     }
     for save in &saves {
         notes.push(format!(
@@ -881,6 +1841,13 @@ fn recheck_preview(
     if !preview.saves.is_empty() && save_locations.retroarch_running {
         return Err(RETROARCH_RUNNING.into());
     }
+    // O8: a game with no save yet that RetroArch loaded since the preview.
+    if preview.saves.is_empty()
+        && save_locations.retroarch_has(&owners)
+            == crate::retroarch_playlist_relink::RetroArchHas::Loaded
+    {
+        return Err(FIRST_SAVE_RENAME.into());
+    }
     for save in &preview.saves {
         if std::fs::symlink_metadata(&save.destination).is_ok() {
             return Err(format!(
@@ -973,12 +1940,42 @@ pub fn apply_game_rename_batch_in_group(
 ) -> Result<ApplyOutcome, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
-    let Some(first) = previews.first() else {
+    if previews.is_empty() {
         return Err("There is nothing to rename. Nothing was changed.".into());
-    };
+    }
     // Before anything is read or changed: the go-ahead must be for exactly
     // these previews, fresh, unused, with a History record writable.
     consume_approval(approval, previews, journal_dir)?;
+    // A 7z or RAR keeps its file name (owner decision 26 Nov 2026), whatever
+    // an old preview says: checked again here, by name and by content, on the
+    // apply side only (undo and recovery never come through here). The other
+    // games of the batch go through; a kept game's saves stay with it.
+    let kept = previews
+        .iter()
+        .filter(|preview| {
+            crate::dat::rename_policy::name_policy(&preview.source)
+                == crate::dat::rename_policy::NamePolicy::KeepsItsName
+        })
+        .count();
+    let allowed: Vec<&GameRenamePreview> = previews
+        .iter()
+        .copied()
+        .filter(|preview| {
+            crate::dat::rename_policy::name_policy(&preview.source)
+                == crate::dat::rename_policy::NamePolicy::MayRename
+        })
+        .collect();
+    let previews_all = previews;
+    let previews = allowed.as_slice();
+    let Some(first) = previews.first() else {
+        let why = previews_all
+            .iter()
+            .find_map(|preview| crate::dat::rename_policy::keeps_its_name(&preview.source))
+            .unwrap_or(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY);
+        return Err(format!(
+            "{kept} game(s) keep their file name: {why}. Nothing was changed."
+        ));
+    };
     let mut plan = first.plan.clone();
     let mut approved = BTreeSet::new();
     let mut roots = vec![first.source_root.clone()];
@@ -1190,6 +2187,26 @@ pub fn undo_rename_by_id(
     transaction_id: &str,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    undo_rename_by_id_with_held(journal_dir, transaction_id, cancel).0
+}
+
+/// [`undo_rename_by_id`], and the games it left as they are, each with why.
+pub fn undo_rename_by_id_with_held(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+) -> (Result<String, String>, Vec<HeldGame>) {
+    let mut held = Vec::new();
+    let result = undo_one(journal_dir, transaction_id, cancel, &mut held);
+    (result, held)
+}
+
+fn undo_one(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+    held_out: &mut Vec<HeldGame>,
+) -> Result<String, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
@@ -1207,16 +2224,78 @@ pub fn undo_rename_by_id(
     super::playlist_follow::mark_follow_pending(journal_dir, &opened.transaction_id);
     let done = super::rollback_organisation_transaction(&mut opened, journal_dir, cancel, &root)
         .map_err(|error| error.to_string())?;
-    if done.rollback.result == crate::dat::rename_apply::RollbackResult::FullyRolledBack {
-        Ok(if folder_put_back {
-            "Undone: every name, save and sheet is back as it was, the game's old folder was put back and the renamed folder it left empty was removed."
-        } else {
-            "Undone: every name, save and sheet is back as it was."
-        }
-        .into())
+    held_out.extend(done.kept_for_retroarch.iter().cloned());
+    let notice = done
+        .retroarch_notice
+        .map(|notice| format!(" {notice}"))
+        .unwrap_or_default();
+    // Undone only when the engine and the journal agree and no game was held.
+    if done.rollback.result == crate::dat::rename_apply::RollbackResult::FullyRolledBack
+        && done.kept_for_retroarch.is_empty()
+        && opened.is_fully_rolled_back()
+    {
+        Ok(format!(
+            "{}{notice}",
+            if folder_put_back {
+                "Undone: every name, save and sheet is back as it was, the game's old folder was put back and the renamed folder it left empty was removed."
+            } else {
+                "Undone: every name, save and sheet is back as it was."
+            }
+        ))
+    } else if !done.kept_for_retroarch.is_empty()
+        && opened.entries.iter().all(|entry| match entry.state {
+            // A retry of a failed Undo may hold the same game again.
+            crate::dat::rename_apply::model::EntryState::Applied
+            | crate::dat::rename_apply::model::EntryState::RollbackFailed => {
+                done.kept_paths.contains(&entry.destination_path)
+            }
+            crate::dat::rename_apply::model::EntryState::RollingBack
+            | crate::dat::rename_apply::model::EntryState::Applying => false,
+            _ => true,
+        })
+    {
+        // Only the held games are left: name each with why, and that Undo
+        // still covers them.
+        Err(held_message(&opened, &done.kept_for_retroarch, &notice))
     } else {
         Err(files_left_renamed_message(&opened))
     }
+}
+
+/// Games in `transaction` (a disc set counts once, its saves not at all):
+/// how many are back under their old names, and how many there are.
+pub fn games_back(transaction: &RenameTransaction) -> (usize, usize) {
+    use crate::dat::rename_apply::model::EntryState;
+    let games = transaction
+        .entries
+        .iter()
+        .filter(|entry| is_game_entry(entry));
+    let back = games
+        .clone()
+        .filter(|entry| entry.state == EntryState::RolledBack)
+        .count();
+    (back, games.count())
+}
+
+/// "Partly undone: 4 of 5 games are back. Not undone yet: …" (or "Not
+/// undone yet: …" when none is), each held game with its own reason.
+pub fn held_message(transaction: &RenameTransaction, held: &[HeldGame], notice: &str) -> String {
+    let (back, total) = games_back(transaction);
+    let reasons = held
+        .iter()
+        .map(|held| held.reason.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let head = if back == 0 {
+        String::new()
+    } else {
+        format!(
+            "Partly undone: {back} of {total} game{} {} back. ",
+            if total == 1 { "" } else { "s" },
+            if back == 1 { "is" } else { "are" }
+        )
+    };
+    format!("{head}{reasons} The rest stays in History.{notice}")
 }
 
 /// Which files an unfinished Undo left under their new names, why, and what to
@@ -1267,6 +2346,27 @@ pub fn undo_rename_group(
     transaction_id: &str,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    undo_rename_group_with_held(journal_dir, transaction_id, cancel).0
+}
+
+/// [`undo_rename_group`], and the games it left as they are, each with why,
+/// from every step.
+pub fn undo_rename_group_with_held(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+) -> (Result<String, String>, Vec<HeldGame>) {
+    let mut held = Vec::new();
+    let result = undo_group(journal_dir, transaction_id, cancel, &mut held);
+    (result, held)
+}
+
+fn undo_group(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+    held: &mut Vec<HeldGame>,
+) -> Result<String, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
@@ -1277,7 +2377,7 @@ pub fn undo_rename_group(
         return Err("That rename is no longer in History. Nothing was changed.".into());
     };
     let Some(group) = rename_group_of(found) else {
-        return undo_rename_by_id(journal_dir, transaction_id, cancel);
+        return undo_one(journal_dir, transaction_id, cancel, held);
     };
     let mut steps: Vec<(usize, String, bool)> = journals
         .iter()
@@ -1303,11 +2403,8 @@ pub fn undo_rename_group(
             failures.push(format!("Step {step} of {} was not started.", group.of));
             continue;
         }
-        if let Err(why) = undo_rename_by_id(journal_dir, id, cancel) {
-            failures.push(format!(
-                "Step {step} of {} could not be undone: {why}",
-                group.of
-            ));
+        if let Err(why) = undo_one(journal_dir, id, cancel, held) {
+            failures.push(format!("Step {step} of {}: {why}", group.of));
         }
     }
     if !failures.is_empty() {
@@ -1354,6 +2451,8 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -
         .iter()
         .filter(|journal| rename_group_of(journal).is_some_and(|g| g.id == group))
         .flat_map(|journal| &journal.entries)
+        // Games, not their saves or the other files of a set.
+        .filter(|entry| is_game_entry(entry))
     {
         match entry.state {
             EntryState::RolledBack => back += 1,
@@ -1363,11 +2462,12 @@ fn partly_undone_message(journal_dir: &Path, group: &str, failures: &[String]) -
         }
     }
     let mut message = format!(
-        "This bulk rename is only partly undone: {back} file(s) are back under their old names and {still} are still renamed."
+        "Partly undone: {back} of {} games of this bulk rename are back under their old names; {still} are still renamed and stay in History, so Undo again does only the rest.",
+        back + still + unsure
     );
     if unsure > 0 {
         message.push_str(&format!(
-            " {unsure} file(s) were interrupted mid-rename and need checking."
+            " {unsure} game(s) were interrupted mid-rename and need checking."
         ));
     }
     for failure in failures.iter().take(3) {
@@ -1573,9 +2673,36 @@ pub fn earlier_paths_from_history(journal_dir: &Path, path: &Path) -> Result<Vec
 /// one of its saves not (recovery proved that save's rename never ran).
 /// Undo of that History entry puts the game and its saves back.
 pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
-    use crate::dat::rename_apply::model::EntryState;
-    if transaction.state.needs_recovery() {
-        return true;
+    unfinished_rename_paths(transaction).is_some()
+}
+
+/// The paths of what is unfinished in `transaction`, or `None` when it is
+/// finished. Interrupted (an entry renaming or being put back, or a state
+/// recovery must settle), or sheets not rewritten: every path of it. After
+/// an Undo that did not finish, judged per game: a game whose files are not
+/// all in one place (a failed Undo leaves its file under the new name) is
+/// unfinished, with its own paths only; a game wholly back or wholly still
+/// renamed is finished, so it can be renamed again by hand.
+pub fn unfinished_rename_paths(transaction: &RenameTransaction) -> Option<Vec<PathBuf>> {
+    use crate::dat::rename_apply::model::{EntryState, TransactionState};
+    let every = || {
+        Some(
+            transaction
+                .entries
+                .iter()
+                .flat_map(|entry| [entry.source_path.clone(), entry.destination_path.clone()])
+                .collect::<Vec<_>>(),
+        )
+    };
+    if transaction.state != TransactionState::RollbackFailed && transaction.state.needs_recovery() {
+        return every();
+    }
+    if transaction
+        .entries
+        .iter()
+        .any(|entry| matches!(entry.state, EntryState::Applying | EntryState::RollingBack))
+    {
+        return every();
     }
     // Renamed, but a disc sheet still has the old text: the rename was cut
     // short before the sheets were rewritten (Undo puts everything back).
@@ -1592,19 +2719,28 @@ pub fn is_unfinished_rename(transaction: &RenameTransaction) -> bool {
                 })
     });
     if sheet_pending {
-        return true;
+        return every();
     }
-    let has_saves = transaction.entries.iter().any(|entry| {
-        entry
-            .unknown
-            .contains_key(crate::database::organisation_paths::SAVE_KEY)
-    });
-    let applied = transaction
+    // A game split: some of its files still under the new name (renamed, or
+    // an Undo that failed for them) and others not.
+    let at_new =
+        |state: EntryState| matches!(state, EntryState::Applied | EntryState::RollbackFailed);
+    let mut paths = Vec::new();
+    for entry in transaction
         .entries
         .iter()
-        .filter(|entry| entry.state == EntryState::Applied)
-        .count();
-    has_saves && applied > 0 && applied < transaction.entries.len()
+        .filter(|entry| !entry.unknown.contains_key(SAVE_ENTRY_KEY))
+    {
+        let group = game_group(&transaction.entries, entry);
+        let new = group.iter().filter(|member| at_new(member.state)).count();
+        if new > 0 && new < group.len() {
+            for member in group {
+                paths.push(member.source_path.clone());
+                paths.push(member.destination_path.clone());
+            }
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
 }
 
 /// Refuses while an earlier rename of this game (or of one of its saves)
@@ -1623,12 +2759,13 @@ pub fn refuse_if_unfinished_rename(
     }
     let listed = super::run_cache::journals(journal_dir);
     let (journals, problems) = (&listed.0, &listed.1);
+    // Only the game that is unfinished refuses, not every game of its batch.
     if let Some(transaction) = journals.iter().find(|transaction| {
-        is_unfinished_rename(transaction)
-            && transaction.entries.iter().any(|entry| {
-                paths.contains(&entry.source_path.as_path())
-                    || paths.contains(&entry.destination_path.as_path())
-            })
+        unfinished_rename_paths(transaction).is_some_and(|unfinished| {
+            unfinished
+                .iter()
+                .any(|path| paths.contains(&path.as_path()))
+        })
     }) {
         return Err(format!(
             "An earlier rename of this game did not finish (History: {}). Open History and Undo it first; it puts the game and its saves back. Nothing was changed.",
@@ -1827,6 +2964,9 @@ pub struct RenameCounts {
     pub sheets: usize,
     /// Game folders renamed with their games.
     pub folders: usize,
+    /// Saves made since the rename that its Undo brought back with the game
+    /// (owner 2026-12-22): not counted in `saves`, which the rename took.
+    pub carried_on_undo: usize,
 }
 
 impl RenameCounts {
@@ -1841,6 +2981,10 @@ pub fn rename_counts(transaction: &RenameTransaction) -> RenameCounts {
     use crate::database::organisation_paths::disc_set_of;
     let mut counts = RenameCounts::default();
     for entry in &transaction.entries {
+        if is_carried_on_undo(entry) {
+            counts.carried_on_undo += 1;
+            continue;
+        }
         if entry.unknown.contains_key(SAVE_ENTRY_KEY) {
             counts.saves += 1;
         } else if disc_set_of(entry)

@@ -3328,7 +3328,7 @@ impl App {
                 ))
             });
             workflows.note_catalogue_row(&game.archive);
-            workflows.note_verified_system(game, identity_verified);
+            workflows.note_detail_identity(game, identity.as_ref());
             workflows.show_readiness_summary(
                 ui,
                 id,
@@ -4075,6 +4075,16 @@ impl App {
         super::kept_copies::launch_offer(self, ui, &game);
         super::computer_play::show(self, ui, &game);
         super::launch_readiness_summary::text_damage::show(self, ui, &game);
+        if game.checks_pending {
+            // Its saved catalogue results are still being read: launch waits
+            // for them rather than deciding without them.
+            ui.add_enabled(
+                false,
+                egui::Button::new(egui::RichText::new("Play").strong()),
+            );
+            ui.label(super::browse_play::PLAY_WAITS_FOR_CATALOGUE);
+            return;
+        }
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
@@ -4531,7 +4541,7 @@ impl App {
                 });
                 metadata_changed = workflows.show_metadata_tools(
                     ui,
-                    Some((game_id, &game.archive.absolute_path)),
+                    Some((game_id, &game.archive, &game.title, game.screenscraper.as_ref())),
                     &mut self.activity,
                 );
             });

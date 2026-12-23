@@ -3544,6 +3544,7 @@ fn clicking_pcsx2_uses_a_facts_only_request_never_argv_or_shell() {
         expected_executable: _,
         expected_user_directory_mode: _,
         expected_installation: _,
+        expected_firmware: _,
     } = request;
 }
 
@@ -3644,6 +3645,7 @@ fn pcsx2_preflight_failure_and_stale_selection_are_isolated_honestly() {
         profile_id: ready.profile_id.clone(),
         expected_executable: ready.executable.clone(),
         expected_user_directory_mode: Pcsx2UserDirectoryMode::DefaultNative,
+        expected_firmware: archivefs_core::launch::Pcsx2ExpectedFirmware::Verified,
         expected_installation: archivefs_core::launch::installation::LaunchInstallation::Native,
     };
     let key = Pcsx2LaunchKey::from_request(&request);
@@ -4959,4 +4961,63 @@ fn an_emulator_that_cannot_start_the_game_says_why_on_its_launch_card() {
         &format!("Can't start this game: {REASON}")
     ));
     assert!(choice_action.is_none());
+}
+
+#[test]
+fn a_verified_bios_the_card_showed_stays_verified_in_a_request_built_after_the_press() {
+    use archivefs_core::launch::Pcsx2ExpectedFirmware as Expected;
+    let ready = build_ready_pcsx2_fixture("shown-firmware");
+    let make = |expected_firmware| Pcsx2LaunchRequest {
+        selected_content_path: PathBuf::from("/nonexistent/shown.iso"),
+        expected_platform_id: PCSX2_SUPPORTED_PLATFORM_ID.to_string(),
+        expected_game_key: PS2_SERIAL.to_string(),
+        expected_ps2_serial: PS2_SERIAL.to_string(),
+        profile_id: ready.profile_id.clone(),
+        expected_executable: ready.executable.clone(),
+        expected_user_directory_mode: Pcsx2UserDirectoryMode::DefaultNative,
+        expected_firmware,
+        expected_installation: archivefs_core::launch::installation::LaunchInstallation::Native,
+    };
+    // The fresh plan after the press says "PCSX2 chooses"; the card said verified.
+    let mut fresh = TypedLaunchRequest::Pcsx2(make(Expected::EmulatorChooses), Vec::new());
+    keep_shown_firmware(&mut fresh, Some(Expected::Verified));
+    let TypedLaunchRequest::Pcsx2(request, _) = &fresh else {
+        panic!("not a PCSX2 request");
+    };
+    assert_eq!(request.expected_firmware, Expected::Verified);
+    // A card that showed "chooses", or nothing, changes nothing.
+    let mut same = TypedLaunchRequest::Pcsx2(make(Expected::EmulatorChooses), Vec::new());
+    keep_shown_firmware(&mut same, Some(Expected::EmulatorChooses));
+    keep_shown_firmware(&mut same, None);
+    let TypedLaunchRequest::Pcsx2(request, _) = &same else {
+        panic!("not a PCSX2 request");
+    };
+    assert_eq!(request.expected_firmware, Expected::EmulatorChooses);
+}
+
+/// The card as a PS2 game shows it with a verified BIOS, and the same card
+/// after the BIOS is gone and PCSX2 would choose one itself.
+pub(crate) fn verified_and_choosing_inputs(
+    label: &str,
+) -> (
+    LaunchReadinessInput,
+    LaunchReadinessInput,
+    Box<dyn std::any::Any>,
+) {
+    let ready = build_ready_pcsx2_fixture(label);
+    let verified = pcsx2_candidate(&ready.profile_id, &ready.content_path);
+    let mut chooses = verified.clone();
+    chooses.firmware = FirmwareReadiness::EmulatorChooses;
+    chooses.readiness = LaunchReadiness::ReadyWithWarnings;
+    chooses.warnings = vec![LaunchWarning::new(
+        LaunchWarningKind::Pcsx2ChoosesBios,
+        "PCSX2 will choose a BIOS itself",
+    )];
+    // The folder with the program, the profile and the game must outlive the
+    // cards: a card built from a deleted folder offers no Play.
+    (
+        pcsx2_plan_input(pcsx2_plan_with(vec![verified]), ready.context.clone()),
+        pcsx2_plan_input(pcsx2_plan_with(vec![chooses]), ready.context.clone()),
+        Box::new(ready),
+    )
 }

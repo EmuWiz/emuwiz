@@ -57,6 +57,7 @@ pub mod seal;
 pub mod sheet_text;
 pub mod writer_gate;
 
+#[cfg(unix)]
 pub use drive_number::{unproven_drive, with_numbers_now};
 pub use exact_resume::{
     ExactResumeError, ExactResumeExecution, ExactResumeInspection, ExactResumeOutcome,
@@ -66,7 +67,7 @@ pub use exact_resume::{
 pub use executor::{
     ApplyError, ApplyExecution, ApplyOutcome, BuiltEntries, ChangedSource, HardConflictMode,
     SourceChangeReason, apply_transaction, build_transaction, build_transaction_entries,
-    is_approved,
+    build_transaction_reporting_kept, is_approved,
 };
 pub use history::{
     RECOVERY_HISTORY_STATE_FILE, RecoveryCleanupClassification, RecoveryHistoryState,

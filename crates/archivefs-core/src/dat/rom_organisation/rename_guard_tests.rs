@@ -1440,3 +1440,206 @@ fn bulk_rename_still_refuses_saves_the_one_game_rename_refuses() {
         "{reason}"
     );
 }
+
+/// O8 (reviewer C B1): Bulk Rename holds back only the game RetroArch has
+/// loaded without a save yet, with the reason, and carries on with the rest.
+#[test]
+fn bulk_rename_holds_back_only_the_game_retroarch_has_loaded() {
+    let mut lib = Lib::new();
+    let loaded = lib.game("nes", "Quest.nes", "nes");
+    let free = lib.game("nes", "Other.nes", "nes");
+    let locations = RetroArchSaveLocations {
+        retroarch_running: true,
+        retroarch_open: vec![loaded.clone()],
+        ..Default::default()
+    };
+    let mut plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&loaded, "Quest (USA).nes"), (&free, "Other (USA).nes")],
+    );
+    assert_eq!(guard_bulk_rename_plan(&lib.db, &mut plan, &locations), 1);
+    let rows = statuses(&plan);
+    assert_eq!(rows["Quest.nes"].0, OrganisationStatus::Blocked);
+    assert!(rows["Quest.nes"].1.contains("RetroArch has this game open"));
+    assert_eq!(rows["Other.nes"].0, OrganisationStatus::Suggested);
+}
+
+/// O8 (ORACLE): a game RetroArch loads during a long Bulk Rename, with no
+/// save yet, is held back with the reason when its turn comes; the rest are
+/// renamed. What RetroArch has open is read again only after the interval
+/// (one scan for the run, never one per game).
+#[test]
+fn a_game_loaded_during_a_bulk_rename_is_held_back_and_the_rest_carry_on() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let mut lib = Lib::new();
+    let first = lib.game("nes", "First.nes", "nes");
+    let loaded = lib.game("nes", "Quest.nes", "nes");
+    let mut plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&first, "First (USA).nes"), (&loaded, "Quest (USA).nes")],
+    );
+    guard_bulk_rename_plan(&lib.db, &mut plan, &no_saves());
+    prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+    let approved = approved_suggested(&plan);
+    assert_eq!(approved.len(), 2, "nothing was open at the preview");
+    let mut transaction =
+        build_organisation_transaction(&plan, &approved, plan.generation).unwrap();
+
+    // The scan, counted: RetroArch now has Quest loaded.
+    let scans = Rc::new(Cell::new(0));
+    let counted = scans.clone();
+    let now_open = loaded.clone();
+    let mut gate = super::rename_guard::first_save_gate_with(
+        no_saves(),
+        BTreeSet::new(),
+        std::time::Duration::ZERO,
+        Box::new(move || {
+            counted.set(counted.get() + 1);
+            (true, vec![now_open.clone()])
+        }),
+    );
+    // Within the interval the earlier answer is reused: no scan.
+    let mut idle = super::rename_guard::first_save_gate_with(
+        no_saves(),
+        BTreeSet::new(),
+        std::time::Duration::from_secs(3600),
+        Box::new(|| panic!("scanned inside the interval")),
+    );
+    for entry in &transaction.entries {
+        assert_eq!(idle(entry), None);
+    }
+    // Clone-free hand-over to the executor through the hold-back hook.
+    let _hold =
+        crate::dat::rename_apply::executor::HoldBack::enter(Box::new(move |entry| gate(entry)));
+    std::fs::create_dir_all(lib.journal()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let outcome = apply_organisation_transaction(
+        &mut transaction,
+        &approved,
+        plan.generation,
+        crate::safe_read::TrustedRoots::from_paths(vec![lib.root.clone()]),
+        &lib.journal(),
+        &cancel,
+        OrganisationMode::RenameInPlace,
+        &lib.root,
+        &lib.db,
+    )
+    .unwrap();
+    assert!(lib.root.join("nes").join("First (USA).nes").exists() && !first.exists());
+    assert!(loaded.exists(), "the loaded game is not renamed");
+    assert!(!lib.root.join("nes").join("Quest (USA).nes").exists());
+    let held = outcome
+        .transaction
+        .entries
+        .iter()
+        .find(|entry| entry.source_path == loaded)
+        .unwrap();
+    assert_eq!(
+        held.state,
+        crate::dat::rename_apply::model::EntryState::Skipped
+    );
+    assert!(
+        held.failure_reason
+            .as_deref()
+            .is_some_and(|why| why.contains("RetroArch has this game open")),
+        "{held:?}"
+    );
+    assert!(scans.get() >= 1);
+}
+
+/// O8 (reviewer C): during a long Bulk Rename, what RetroArch has open is
+/// read again at most every interval (one scan, not one per game), and a game
+/// it loads meanwhile, with no save yet, is held back alone.
+#[test]
+fn the_bulk_rename_gate_rereads_retroarch_at_most_every_interval() {
+    use crate::dat::rename_apply::model::TransactionEntry;
+    let mut lib = Lib::new();
+    let quest = lib.game("nes", "Quest.nes", "nes");
+    let other = lib.game("nes", "Other.nes", "nes");
+    let plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&quest, "Quest (USA).nes"), (&other, "Other (USA).nes")],
+    );
+    let entry = |source: &Path| -> TransactionEntry {
+        let row = plan
+            .entries
+            .iter()
+            .find(|e| e.source_path == source)
+            .unwrap();
+        crate::dat::rom_organisation::game_rename::save_entry(
+            &row.source_path,
+            &crate::dat::rom_organisation::game_rename::SaveRename {
+                source: row.source_path.clone(),
+                destination: row.destination_path.clone(),
+                identity: crate::dat::rename_apply::identity::capture_identity(&row.source_path)
+                    .unwrap(),
+            },
+        )
+    };
+    let scans = std::rc::Rc::new(std::cell::Cell::new(0));
+    let loaded = std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+    let (count, open) = (scans.clone(), loaded.clone());
+    let mut gate = super::rename_guard::first_save_gate_with(
+        RetroArchSaveLocations::default(),
+        BTreeSet::new(),
+        std::time::Duration::from_millis(200),
+        Box::new(move || {
+            count.set(count.get() + 1);
+            (true, open.borrow().clone())
+        }),
+    );
+    // RetroArch was not running when the run started.
+    for _ in 0..50 {
+        assert_eq!(gate(&entry(&quest)), None);
+    }
+    assert_eq!(scans.get(), 0, "no scan before the interval");
+    // The player loads Quest; within one interval it is held back alone.
+    loaded.borrow_mut().push(quest.clone());
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let why = gate(&entry(&quest)).expect("held back after the next read");
+    assert!(why.contains("RetroArch has this game open"), "{why}");
+    assert_eq!(gate(&entry(&other)), None);
+    assert_eq!(scans.get(), 1, "one scan for the whole interval");
+}
+
+/// A game that is really a 7z (the name says nothing) keeps its file name at
+/// Apply, so its saves keep theirs: saves follow only games that are renamed.
+#[test]
+fn the_saves_of_a_game_that_keeps_its_file_name_are_not_renamed() {
+    let mut lib = Lib::new();
+    let hero = lib.game("snes", "hero_final v2.sfc", "snes");
+    let plain = lib.game("snes", "plain.sfc", "snes");
+    // The "game" is a 7z under a plain name.
+    std::fs::write(&hero, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0]).unwrap();
+    let saves = lib.temp.path().join("saves");
+    std::fs::create_dir_all(saves.join("Snes9x")).unwrap();
+    std::fs::write(saves.join("Snes9x").join("hero_final v2.srm"), b"progress").unwrap();
+    std::fs::write(saves.join("Snes9x").join("plain.srm"), b"plain progress").unwrap();
+    let locations = RetroArchSaveLocations {
+        directories: vec![saves.clone()],
+        ..Default::default()
+    };
+    let plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&hero, "Hero (USA).sfc"), (&plain, "Plain (USA).sfc")],
+    );
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    assert_eq!(
+        extra.entries.len(),
+        1,
+        "only the renamed game's save follows"
+    );
+    assert!(
+        extra
+            .entries
+            .iter()
+            .all(|entry| entry.source_path.to_string_lossy().contains("plain.srm"))
+    );
+    assert_eq!(
+        super::kept_file_names(&plan, &approved),
+        vec![hero.clone()],
+        "the kept game is named"
+    );
+}

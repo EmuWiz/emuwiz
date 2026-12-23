@@ -410,6 +410,465 @@ fn a_zipped_pc8801_disk_set_plays_from_its_kept_copy() {
     run(3, None);
 }
 
+const VERIFIED_CHILD: &str =
+    "gui_v2::retroarch_journey_tests::working_copy::verified_x68000_child_entry";
+const VERIFIED: &str = "EMUWIZ_VERIFIED_X68000";
+const X68000_GAME: &str = "collection/x68000/Game.zip";
+
+fn zip_of_disk(path: &Path, disk: &[u8]) {
+    use std::io::Write;
+    let mut writer = zip::ZipWriter::new(fs::File::create(path).unwrap());
+    writer
+        .start_file("Game.hdm", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(disk).unwrap();
+    writer.finish().unwrap();
+}
+
+fn x68000_disk() -> Vec<u8> {
+    (0..1_261_568u32).map(|at| (at / 1024) as u8).collect()
+}
+
+/// A zipped raw X68000 disk in a folder named `x68000`, checked by the real
+/// check against a list of DIM images, and Blue showing it.
+fn verified_x68000(scenario: &str) {
+    use archivefs_core::dat::sources as dats;
+    use sha1::Digest;
+    let owned = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(owned.path()).unwrap().join("profile");
+    let fixture = VerifiedGameFixture::build_at(&root).unwrap();
+    let zip = root.join(X68000_GAME);
+    let collection = root.join("collection");
+    fs::create_dir_all(zip.parent().unwrap()).unwrap();
+    let disk = x68000_disk();
+    zip_of_disk(&zip, &disk);
+    archivefs_core::add_source_folder_at(&fixture.config_path, &fixture.database_path, &collection)
+        .unwrap();
+    archivefs_core::scan_source_folder_at(
+        &fixture.config_path,
+        &fixture.database_path,
+        &collection,
+        "verified-x68000",
+    )
+    .unwrap();
+
+    // The listed image: a 256-byte DIM header, then the same disk.
+    let mut dim = vec![0u8; 256];
+    dim[1..155].fill(1);
+    dim[0xab..0xb8].copy_from_slice(b"DIFC HEADER  ");
+    dim[0xfe] = 0x16;
+    dim.extend_from_slice(&disk);
+    let mut crc = archivefs_core::identity_source::hashing::Crc32::new();
+    crc.update(&dim);
+    let sha1: String = sha1::Sha1::digest(&dim)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let name = "Sharp X68000 - Games - [DIM]";
+    let list = root.join("catalogue/x68000.dat");
+    fs::write(&list, format!(
+        "<datafile><header><name>{name}</name><description>{name}</description><version>1</version><author>TOSEC</author></header>\
+         <game name=\"Game (1990)(Maker)\"><rom name=\"Game (1990)(Maker).dim\" size=\"{}\" crc=\"{}\" sha1=\"{sha1}\"/></game></datafile>",
+        dim.len(),
+        crc.finish_hex(),
+    ))
+    .unwrap();
+    let sources = fixture.config_dir.join("dat_sources.toml");
+    let (mut registry, _) = dats::DatSourceRegistry::from_config(
+        &dats::load_dat_sources_config_from(&sources).unwrap(),
+    );
+    // Added, checked and given its system, as the catalogue page leaves one.
+    let mut entry = dats::DatSourceEntry::new(
+        "x68000".into(),
+        "Fixture X68000".into(),
+        list.clone(),
+        dats::DatSourceKind::File,
+    );
+    entry.set_platform_by_person(Some("Sharp X68000".into()));
+    entry.health = dats::validate_dat_source(&entry, Default::default())
+        .0
+        .to_health(&list, dats::DatSourceKind::File);
+    registry.add(entry).unwrap();
+    dats::save_dat_sources_config_to(&sources, &registry.to_config()).unwrap();
+    let managed_root = root.join("managed-dats");
+    let catalogue = archivefs_core::dat::catalogue_selection::resolve_catalogue(
+        &archivefs_core::dat::catalogue_selection::CatalogueRef::local("x68000"),
+        archivefs_core::dat::catalogue_selection::CatalogueInventoryInputs {
+            local_registry: &registry,
+            managed_sources: &Default::default(),
+            managed_root: &managed_root,
+            limits: Default::default(),
+        },
+    )
+    .unwrap();
+    let totals = archivefs_core::dat::library_verification::preview_library_verification(
+        catalogue,
+        fixture.database_path.clone(),
+        "Sharp X68000".into(),
+        None,
+    )
+    .unwrap()
+    .execute(
+        &archivefs_core::safe_read::TrustedRoots::none(),
+        &std::sync::atomic::AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(totals.verified, 1);
+
+    let fake = fixture.fake_retroarch("mGBA").unwrap();
+    let case = &CASES[2];
+    if scenario != "no-core" {
+        let core = fake.cores_dir.join("px68k_libretro.so");
+        archivefs_core::verified_game_fixture::compile_stub_core(&core, case.core_name).unwrap();
+        // The system files the real core's own description asks for.
+        let info = format!(
+            "{}firmware_count = 2\nfirmware0_path = \"keropi/iplrom.dat\"\nfirmware0_opt = \"false\"\n\
+             firmware1_path = \"keropi/cgrom.dat\"\nfirmware1_opt = \"false\"\n",
+            case.info
+        );
+        fs::write(fake.root.join("info/px68k.info"), info).unwrap();
+        let system = fake.root.join("system/keropi");
+        fs::create_dir_all(&system).unwrap();
+        let mut settings = fs::read_to_string(&fake.config).unwrap();
+        settings.push_str(&format!(
+            "system_directory = \"{}\"\n",
+            fake.root.join("system").display()
+        ));
+        fs::write(&fake.config, settings).unwrap();
+        fs::write(system.join("cgrom.dat"), b"synthetic stand-in").unwrap();
+        if scenario != "no-system-file" {
+            fs::write(system.join("iplrom.dat"), b"synthetic stand-in").unwrap();
+        }
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", VERIFIED_CHILD, "--nocapture", "--test-threads=1"])
+        .env_clear()
+        .envs(fixture.child_environment())
+        .env("EMUWIZ_TEST_REAL_ENVIRONMENT", "1")
+        .env("RUST_MIN_STACK", "8388608")
+        .env("XDG_CONFIG_HOME", root.join("retroarch/config"))
+        .env("PATH", root.join("retroarch/bin"))
+        .env(ROOT, &root)
+        .env(VERIFIED, scenario)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success() && text.contains("journey verified-x68000: ok"),
+        // The reason first and on one line: CI keeps only the first lines.
+        "{scenario}: {}\n{text}",
+        String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .replace('\n', " | ")
+    );
+}
+
+#[test]
+fn a_verified_zipped_x68000_disk_is_played_without_asking_for_its_system() {
+    verified_x68000("play");
+}
+
+#[test]
+fn a_verified_x68000_disk_that_changed_is_said_to_have_changed_and_not_started() {
+    verified_x68000("changed");
+}
+
+#[test]
+fn a_verified_x68000_disk_replaced_after_play_was_offered_is_not_started() {
+    verified_x68000("changed-at-play");
+}
+
+#[test]
+fn a_verified_x68000_disk_with_no_core_says_what_would_start_it() {
+    verified_x68000("no-core");
+}
+
+#[test]
+fn a_verified_x68000_disk_without_the_system_files_names_the_missing_one() {
+    verified_x68000("no-system-file");
+}
+
+/// The file's stamp has not been looked at yet: "Checking", never "a guess".
+#[test]
+fn a_verified_x68000_disk_not_looked_at_yet_is_being_checked_not_a_guess() {
+    verified_x68000("late-answer");
+}
+
+/// The look at the file never comes back: said, and then as not verified.
+#[test]
+fn a_verified_x68000_disk_that_cannot_be_looked_at_says_so() {
+    verified_x68000("no-answer");
+}
+
+/// Game Details while its own check of the saved match is still running.
+#[test]
+fn a_verified_x68000_disk_whose_match_is_being_confirmed_is_not_a_guess() {
+    verified_x68000("match-pending");
+}
+
+/// Draws as if the game's storage delivers it, but nothing asked about the
+/// file since has been answered.
+fn unanswered(zip: &Path, work: impl FnOnce()) {
+    use archivefs_core::save_library::storage::Storage;
+    use archivefs_core::source_availability::{Availability, ProbeResult};
+    crate::storage_gate::on_silent_remote_storage(|| {
+        crate::storage_gate::watch().note_probe(
+            zip,
+            &ProbeResult {
+                availability: Availability::Available,
+                storage: Storage::Remote,
+                elapsed: Duration::ZERO,
+                bytes_read: 1,
+                reader_ended: true,
+                detail: String::new(),
+            },
+        );
+        work();
+    });
+}
+
+/// Draws for three seconds, long enough for every remembered answer to be
+/// built again, and forgets what the first second said.
+fn draw_a_while(blue: &mut Blue) {
+    for frame in 0..30 {
+        blue.paint();
+        if frame == 10 {
+            blue.seen.clear();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+const GUESSES: [&str; 3] = [
+    "Try once as Sharp X68000",
+    "only a guess from the folder",
+    "System taken from the folder name",
+];
+
+#[test]
+fn verified_x68000_child_entry() {
+    let Some(scenario) = std::env::var(VERIFIED).ok() else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+    let fixture = VerifiedGameFixture::reopen(&root).unwrap();
+    let zip = root.join(X68000_GAME);
+    let recorded = root.join("retroarch/record/args.txt");
+    let original = fs::read(&zip).unwrap();
+    let mut other = x68000_disk();
+    other[500_000] ^= 1;
+    let mut blue = open(&fixture, &zip);
+    let try_once = "Try once as Sharp X68000";
+    match scenario.as_str() {
+        "play" => {
+            blue.wait_until(|b| b.shown(PLAY) || b.shown(try_once), 60);
+            assert!(blue.shown(PLAY) && !blue.saw(try_once), "{:?}", blue.last);
+            // The game's own pages say the same, and where the system is from.
+            let launch = blue.app.router.current.clone();
+            for page in [Route::Game(blue.game), Route::ReviewIdentity(blue.game)] {
+                blue.app.router.current = page;
+                blue.wait_until(
+                    |b| {
+                        b.shown("Confirmed by an exact match in TOSEC")
+                            && !b.shown("Recheck needed")
+                    },
+                    60,
+                );
+                assert!(!blue.shown("Taken from the folder name"), "{:?}", blue.last);
+            }
+            blue.app.router.current = launch;
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            blue.guard_executables(&root);
+            blue.click(PLAY);
+            let args = blue.wait_for_exit(recorded.parent().unwrap()).join("\n");
+            assert!(args.contains("px68k"), "{args}");
+            // One disk is started from a private list: the kept copy of it,
+            // then an empty disk the game can save on.
+            let list = args.lines().find(|line| line.ends_with("/Game.m3u"));
+            let list = PathBuf::from(list.unwrap_or_else(|| panic!("{args}")));
+            assert!(list.starts_with(&root), "{args}");
+            let text = fs::read_to_string(&list).unwrap();
+            let disks: Vec<PathBuf> = text
+                .lines()
+                .map(|disk| list.parent().unwrap().join(disk))
+                .collect();
+            assert!(disks.len() == 2 && disks[0].ends_with("Game.hdm"), "{text}");
+            assert!(
+                fs::read(&disks[0]).unwrap() == x68000_disk(),
+                "not the verified disk"
+            );
+            assert!(fs::read(&zip).unwrap() == original, "the archive changed");
+        }
+        "changed" => {
+            zip_of_disk(&zip, &other);
+            blue.wait_until(|b| b.shown("changed since it was verified"), 60);
+            assert!(!blue.shown(PLAY), "{:?}", blue.last);
+        }
+        "changed-at-play" => {
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            blue.guard_executables(&root);
+            // Pressed where Play stood, whether the page has noticed or not.
+            let play = bounds(&blue.paint(), PLAY)[0].center();
+            zip_of_disk(&zip, &other);
+            blue.click_at(play);
+            // It says why: the page's own reason, or the launch's refusal.
+            blue.wait_until(
+                |b| {
+                    b.shown("This file has changed since it was verified")
+                        || b.shown("The game file changed")
+                },
+                45,
+            );
+            for _ in 0..20 {
+                blue.paint();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!recorded.exists(), "a changed file was started");
+        }
+        "late-answer" => {
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            for (page, checking) in [
+                (
+                    blue.app.router.current.clone(),
+                    "is checking this game's file",
+                ),
+                (
+                    Route::Game(blue.game),
+                    "Checking whether this game is ready",
+                ),
+            ] {
+                blue.app.router.current = page;
+                unanswered(&zip, || {
+                    draw_a_while(&mut blue);
+                    assert!(blue.shown(checking), "{:?}", blue.last);
+                    // By now it also says what it is waiting for.
+                    blue.wait_until(|b| b.shown("Still waiting for the "), 10);
+                    assert!(!blue.saw(PLAY), "{:?}", blue.last);
+                    for guess in GUESSES {
+                        assert!(!blue.saw(guess), "{guess}: {:?}", blue.last);
+                    }
+                });
+                // The answer comes.
+                blue.wait_until(|b| !b.shown(checking), 60);
+                for guess in GUESSES {
+                    assert!(!blue.saw(guess), "{guess}: {:?}", blue.last);
+                }
+            }
+            blue.app.router.current = Route::Task {
+                section: Section::Launch,
+                game: blue.game,
+            };
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            // Once answered, it stays answered: over redraws for longer than
+            // an answer is held before it is asked again, and over visits.
+            let launch = blue.app.router.current.clone();
+            crate::storage_gate::on_answering_remote_storage(|| {
+                draw_a_while(&mut blue);
+                blue.wait_until(|b| b.shown(PLAY), 60);
+                blue.seen.clear();
+                for page in [&Route::ReviewIdentity(blue.game), &launch, &launch] {
+                    blue.app.router.current = page.clone();
+                    for frame in 0..40 {
+                        blue.paint();
+                        let laid_out = frame > 2 && page == &launch;
+                        assert!(!laid_out || blue.shown(PLAY), "{:?}", blue.last);
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                assert!(!blue.saw("is checking this game's file"), "{:?}", blue.last);
+            });
+        }
+        "match-pending" => {
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            blue.app.router.current = Route::Game(blue.game);
+            // No worker runs, so the answer stays out for as long as drawn.
+            super::super::tests::panel_pending(&mut blue.app, blue.game);
+            draw_a_while(&mut blue);
+            let checking = "Checking whether this game is ready";
+            assert!(blue.shown(checking), "{:?}", blue.last);
+            // It is the check that is awaited, not the drive.
+            blue.wait_until(|b| b.shown("Still checking this game against"), 10);
+            assert!(!blue.saw("Still waiting for the"), "{:?}", blue.last);
+            for guess in GUESSES {
+                assert!(!blue.saw(guess), "{guess}: {:?}", blue.last);
+            }
+            crate::storage_gate::waited_too_long();
+            let unfinished = "The check has not finished yet";
+            blue.wait_until(|b| b.shown(unfinished) && b.shown("Try anyway"), 10);
+            assert!(!blue.saw("could not look at this file"), "{:?}", blue.last);
+            blue.app.review.verification_guidance.invalidate();
+            let confirmed = |b: &Blue| {
+                b.app
+                    .review
+                    .verification_guidance
+                    .result_for(b.game)
+                    .is_some()
+            };
+            blue.wait_until(
+                |b| confirmed(b) && !b.shown(checking) && !b.shown(unfinished),
+                60,
+            );
+            // The next visit confirms the same match again, without taking
+            // Play away meanwhile.
+            blue.seen.clear();
+            super::super::tests::panel_pending(&mut blue.app, blue.game);
+            draw_a_while(&mut blue);
+            assert!(!blue.saw(checking), "{:?}", blue.last);
+            assert!(!blue.saw(unfinished), "{:?}", blue.last);
+            for guess in GUESSES {
+                assert!(!blue.saw(guess), "{guess}: {:?}", blue.last);
+            }
+            // An answer that does not confirm it: as any game that is not
+            // verified, and the earlier confirmation no longer counts.
+            blue.app.review.verification_guidance.set_for_test(
+                blue.game,
+                None,
+                Some(super::super::game_verification_guidance::Guidance {
+                    reason: "Verification status unavailable",
+                    explanation: String::new(),
+                    action: super::super::game_verification_guidance::Action::Review,
+                }),
+            );
+            blue.wait_until(|b| b.shown("only a guess from the folder"), 30);
+            blue.seen.clear();
+            super::super::tests::panel_pending(&mut blue.app, blue.game);
+            blue.wait_until(|b| b.shown(checking), 30);
+        }
+        "no-answer" => {
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            unanswered(&zip, || {
+                draw_a_while(&mut blue);
+                crate::storage_gate::waited_too_long();
+                draw_a_while(&mut blue);
+                // Said at the one limit, without a second wait for what could
+                // be tried instead.
+                assert!(
+                    blue.shown("could not look at this file just now"),
+                    "{:?}",
+                    blue.last
+                );
+                assert!(!blue.saw(PLAY), "{:?}", blue.last);
+                assert!(!blue.saw("folder guess"), "{:?}", blue.last);
+            });
+            blue.wait_until(|b| b.shown(PLAY) && !b.shown(try_once), 60);
+        }
+        "no-core" | "no-system-file" => {
+            blue.app.router.current = Route::Game(blue.game);
+            let wanted = if scenario == "no-core" {
+                "RetroArch with its PX68k core can"
+            } else {
+                "keropi/iplrom.dat"
+            };
+            blue.wait_until(|b| b.shown(wanted), 60);
+            assert!(!blue.shown("Recheck needed"), "{:?}", blue.last);
+            assert!(!blue.shown("keropi/cgrom.dat"), "{:?}", blue.last);
+        }
+        other => panic!("{other}"),
+    }
+    println!("journey verified-x68000: ok");
+}
+
 /// Opt-in: `EMUWIZ_REAL_PLAY=<game.zip>`, `EMUWIZ_WORKING_COPY_CASE=<n>`,
 /// key scripts and a private X display.
 #[test]

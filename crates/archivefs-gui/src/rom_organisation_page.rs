@@ -86,6 +86,14 @@ pub(crate) struct RomOrganisationPageState {
     /// False when the last apply/rollback was not fully resolved (failed, pending
     /// or in-flight entries): the banner must not look like success.
     result_complete: bool,
+    /// Games the last Undo left as they are, with why, and how many games are
+    /// back of how many (History shows them; empty otherwise).
+    last_held: Option<(
+        String,
+        usize,
+        usize,
+        Vec<archivefs_core::dat::rom_organisation::game_rename::HeldGame>,
+    )>,
     /// The journal receipt of the last Undo proven complete, for History.
     last_rollback: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
     /// An Undo handle whose journal no longer matched this session's record.
@@ -289,6 +297,7 @@ impl RomOrganisationPageState {
             applied_journal_unavailable: applied_journal_unavailable.clone(),
             result_message: None,
             result_complete: true,
+            last_held: None,
             last_rollback: None,
             quarantined_undo: None,
             error_after_changes: false,
@@ -379,6 +388,19 @@ impl RomOrganisationPageState {
         self.result_complete
     }
 
+    /// What the last Undo held back: (transaction, games back, games, each
+    /// held game with why).
+    pub(crate) fn last_held(
+        &self,
+    ) -> Option<&(
+        String,
+        usize,
+        usize,
+        Vec<archivefs_core::dat::rom_organisation::game_rename::HeldGame>,
+    )> {
+        self.last_held.as_ref()
+    }
+
     pub(crate) fn result_message(&self) -> Option<&str> {
         self.result_message.as_deref()
     }
@@ -467,6 +489,7 @@ impl RomOrganisationPageState {
         self.undo_not_ready = None;
         self.result_message = None;
         self.result_complete = false;
+        self.last_held = None;
         self.last_rollback = None;
         self.stopped = false;
         self.pending_undo = false;
@@ -1225,6 +1248,9 @@ impl RomOrganisationPageState {
             return;
         }
         let mut approved = self.approved.clone();
+        // 7z and RAR archives keep their file names: named here, never counted
+        // as renamed, and nothing that follows a rename (saves) moves for them.
+        let kept = archivefs_core::dat::rom_organisation::kept_file_names(plan, &approved);
         // Each game's RetroArch saves are renamed with it, in this same
         // journalled transaction, so one Undo puts everything back.
         let saves = match bulk_guard::bulk_save_entries(&database, plan, &approved, &save_locations)
@@ -1252,7 +1278,7 @@ impl RomOrganisationPageState {
                 Ok(transaction) => transaction,
                 Err(error) => {
                     self.stopped = error == archivefs_core::dat::rom_organisation::BUILD_CANCELLED;
-                    self.error = Some(error);
+                    self.error = Some(bulk_build_error(error, &kept, self.stopped));
                     return;
                 }
             };
@@ -1270,6 +1296,16 @@ impl RomOrganisationPageState {
             return;
         }
         transaction.entries.extend(saves.entries);
+        // O8: a game RetroArch loads during a long run, with no save yet, is
+        // held back with the reason; the rest carry on.
+        let _first_save = bulk_guard::mode_changes_real_files(self.mode).then(|| {
+            archivefs_core::dat::rename_apply::executor::HoldBack::enter(
+                bulk_guard::first_save_gate(
+                    save_locations.clone(),
+                    saves.approved.iter().cloned().collect(),
+                ),
+            )
+        });
         approved.extend(saves.approved);
         let journal = self.applied_journal.clone();
         std::fs::create_dir_all(&journal).ok();
@@ -1294,6 +1330,13 @@ impl RomOrganisationPageState {
             &database,
         );
         self.record_apply_result(result, transaction);
+        if !kept.is_empty() {
+            let line = kept_names_line(&kept);
+            self.result_message = Some(match self.result_message.take() {
+                Some(message) => format!("{message} {line}"),
+                None => line,
+            });
+        }
     }
 
     /// Records one Apply outcome: complete only for a fully resolved batch,
@@ -1562,6 +1605,18 @@ impl RomOrganisationPageState {
                     archivefs_core::dat::rename_apply::RollbackResult::FullyRolledBack
                 ) && transaction.is_fully_rolled_back();
                 self.result_complete = fully;
+                self.last_held = (!outcome.kept_for_retroarch.is_empty()).then(|| {
+                    let (back, total) =
+                        archivefs_core::dat::rom_organisation::game_rename::games_back(
+                            &transaction,
+                        );
+                    (
+                        transaction.transaction_id.clone(),
+                        back,
+                        total,
+                        outcome.kept_for_retroarch.clone(),
+                    )
+                });
                 // Undo moved things back (fully or in part): list them again.
                 self.scan_sources();
                 let kept = &outcome.tombstones.kept;
@@ -1602,7 +1657,20 @@ impl RomOrganisationPageState {
                          ({dirs} empty platform director(ies) removed)."
                     )
                 });
-                if !fully && self.mode == OrganisationMode::RenameInPlace {
+                if !fully && !outcome.kept_for_retroarch.is_empty() {
+                    // Games held back (a save in the way, RetroArch): each
+                    // named with why; the rest are back. Never "complete".
+                    self.result_message = Some(
+                        archivefs_core::dat::rom_organisation::game_rename::held_message(
+                            &transaction,
+                            &outcome.kept_for_retroarch,
+                            &outcome
+                                .retroarch_notice
+                                .map(|notice| format!(" {notice}"))
+                                .unwrap_or_default(),
+                        ),
+                    );
+                } else if !fully && self.mode == OrganisationMode::RenameInPlace {
                     self.result_message = Some(format!(
                         "Undo is NOT complete. {}",
                         archivefs_core::dat::rom_organisation::game_rename::files_left_renamed_message(
@@ -1661,7 +1729,7 @@ impl RomOrganisationPageState {
     ) {
         use archivefs_core::dat::rename_apply::journal::list_journals;
         use archivefs_core::dat::rom_organisation::game_rename::{
-            never_changed, rename_group_of, undo_rename_group,
+            games_back, never_changed, rename_group_of, undo_rename_group_with_held,
         };
         use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         let journal = self.applied_journal.clone();
@@ -1672,12 +1740,17 @@ impl RomOrganisationPageState {
             steps
         };
         let before = steps();
-        let result = undo_rename_group(
+        let (result, held) = undo_rename_group_with_held(
             &journal,
             &transaction.transaction_id,
             &std::sync::atomic::AtomicBool::new(false),
         );
         let after = steps();
+        // Games across every step: how many are back, of how many.
+        let (back_games, all_games) = after
+            .iter()
+            .map(games_back)
+            .fold((0, 0), |(b, t), (back, total)| (b + back, t + total));
         let mut back = std::collections::BTreeMap::new();
         for was in &before {
             if let Some(now) = after
@@ -1726,6 +1799,14 @@ impl RomOrganisationPageState {
                         )
                     })
                     .or(Some(transaction));
+                // The games held back, each with why, for History's row
+                // (opened on the same step as Undo here).
+                if !held.is_empty()
+                    && let Some(step) = &self.applied
+                {
+                    self.last_held =
+                        Some((step.transaction_id.clone(), back_games, all_games, held));
+                }
                 self.error = Some(format!("{why}{playlists}"));
                 self.error_after_changes = true;
             }
@@ -2609,6 +2690,87 @@ pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
     }
 }
 
+/// What the person reads when building the batch failed: the real error first;
+/// the kept-files line only replaces "nothing approved left" (a batch of only
+/// files that keep their name), and is appended to any other error.
+fn bulk_build_error(error: String, kept: &[std::path::PathBuf], stopped: bool) -> String {
+    if stopped || kept.is_empty() {
+        return error;
+    }
+    let line = kept_names_line(kept);
+    if error == archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES {
+        format!("{line} Nothing was renamed.")
+    } else {
+        format!("{error}. {line}")
+    }
+}
+
+#[cfg(test)]
+mod bulk_build_error_tests {
+    use super::bulk_build_error;
+
+    fn kept() -> Vec<std::path::PathBuf> {
+        vec![std::path::PathBuf::from("/nonexistent/Game.7z")]
+    }
+
+    /// Only files that keep their name: the kept reason, not "nothing approved".
+    #[test]
+    fn only_kept_files_say_why_nothing_was_renamed() {
+        let said = bulk_build_error(
+            archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES.to_string(),
+            &kept(),
+            false,
+        );
+        assert!(said.contains("1 kept their file name"), "{said}");
+        assert!(said.contains("Nothing was renamed."), "{said}");
+        assert!(!said.contains("no approved"), "{said}");
+    }
+
+    /// Any other build error stays first: a changed ZIP is named, the kept
+    /// line only follows it.
+    #[test]
+    fn a_changed_zip_in_a_mixed_batch_is_still_named() {
+        let error = "source identity changed since preview: /roms/Changed.zip; regenerate the plan";
+        let said = bulk_build_error(error.to_string(), &kept(), false);
+        assert!(said.starts_with(error), "{said}");
+        assert!(said.contains("regenerate the plan"), "{said}");
+        assert!(said.contains("1 kept their file name"), "{said}");
+        assert_eq!(bulk_build_error(error.to_string(), &[], false), error);
+    }
+}
+
+/// "2 kept their file name" for the 7z and RAR archives of a batch, which are
+/// never renamed (only their library titles can change).
+fn kept_names_line(kept: &[std::path::PathBuf]) -> String {
+    let names: Vec<String> = kept
+        .iter()
+        .take(3)
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let more = kept.len().saturating_sub(names.len());
+    let mut reasons: Vec<&'static str> = kept
+        .iter()
+        .filter_map(|path| archivefs_core::dat::rename_policy::keeps_its_name(path))
+        .collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let why = match reasons.as_slice() {
+        [one] => format!(" ({one})"),
+        _ => String::new(),
+    };
+    format!(
+        "{} kept their file name{why}: {}{}.",
+        kept.len(),
+        names.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    )
+}
+
 /// A file name that is itself an archive (a nested container).
 fn is_container_name(path: &Path) -> bool {
     matches!(
@@ -2643,6 +2805,24 @@ pub(crate) fn choose_name(
     source: &Path,
 ) -> NameChoice {
     use archivefs_core::VerifiedDatName as V;
+    // Owner decision (26 Nov 2026, restored 23 Dec 2026): a 7z or RAR archive
+    // keeps the file name it has, whatever the catalogue or RomM say; only its
+    // library title can change (as a title only, from a verified name).
+    // Decided by name alone: no file is opened while previewing.
+    if archivefs_core::dat::rename_policy::name_policy_by_name(source)
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+    {
+        return NameChoice {
+            name: None,
+            source: NameSource::Original,
+            note: Some(format!(
+                "{}: {}",
+                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME,
+                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY
+            )),
+            skipped_archive: true,
+        };
+    }
     let extension = |p: &Path| {
         p.extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -5784,7 +5964,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("RomM suggests"))
         );
-        // A 7z keeps its name; RomM is its fallback as before.
+        // A 7z keeps its name, whatever the catalogue or RomM say.
         let seven = Path::new("/roms/amiga/lemmings.7z");
         let choice = choose_name(member(), None, seven);
         assert_eq!((choice.name, choice.source), (None, NameSource::Original));
@@ -5792,13 +5972,13 @@ mod tests {
             choice
                 .note
                 .as_deref()
-                .is_some_and(|n| n.contains("file inside this archive"))
+                .is_some_and(|n| n.contains("the file keeps its name"))
         );
         assert!(choice.skipped_archive);
         let with_romm = choose_name(member(), Some("Lemmings.7z".into()), seven);
         assert_eq!(
-            (with_romm.name.as_deref(), with_romm.source),
-            (Some("Lemmings.7z"), NameSource::Romm)
+            (with_romm.name, with_romm.source),
+            (None, NameSource::Original)
         );
         // Even an inner .zip never renames the outer .zip.
         let inner_zip = V::Usable {

@@ -1082,6 +1082,9 @@ impl Run<'_, '_, '_> {
             } => {
                 super::undo::forward_still_undoable(self.ctx, of_txn, of_complete_sum, &p.txn_id)
                     .map_err(StepError::Refused)?;
+                // A save made at the new place since the move, or a first
+                // save RetroArch could still write there (O8).
+                super::plan::no_progress_made_since_move(p).map_err(StepError::Refused)?;
                 for (i, m) in p.members().enumerate() {
                     let published = self.expected(Expect::Published, i)?;
                     let current = capture_identity(m.destination_path)?;
@@ -1455,6 +1458,12 @@ impl Run<'_, '_, '_> {
                     return unsafe_(format!("the catalogue row cannot be located: {e}"), vec![]);
                 }
             }
+        }
+        // An interrupted Undo resumed later: a save made at the new place
+        // meanwhile would be left behind (O8), as at its start. Checked
+        // before the catalogue's write lock is taken.
+        if !compensating && !towards_destination && matches!(p.kind, PlanKind::Undo { .. }) {
+            super::plan::no_progress_made_since_move(p).map_err(StepError::Refused)?;
         }
         // Read in full before the catalogue's write lock is taken.
         let landed = self.landed(member, towards_destination);

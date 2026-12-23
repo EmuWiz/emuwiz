@@ -95,6 +95,7 @@ mod job_card;
 mod kept_cheat_files;
 mod known_discoveries_view;
 mod research_coverage;
+mod setup_target;
 mod untested_leads_view;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
 pub(crate) mod launch_readiness_summary;
@@ -120,6 +121,7 @@ mod media_sets;
 mod museum_copies;
 mod museum_explore;
 mod museum_library;
+mod page_reads;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
@@ -556,6 +558,9 @@ struct CanonicalOrganisationJob {
     input_fingerprint: String,
 }
 
+/// The Activity entry of the read behind Game Details.
+const READING_A_GAME: &str = "Checking this game's saved information and installed emulators";
+
 pub(super) struct App {
     router: Router,
     backend: Backend,
@@ -582,11 +587,20 @@ pub(super) struct App {
     environment_shown: u64,
     /// The next load is the start-up check's reload, not the person's.
     quiet_reload: bool,
+    /// The load whose first rows are shown: its finish completes them in
+    /// place instead of replacing the library a second time.
+    first_rows_of: Option<u64>,
+    /// "Find duplicates" was pressed while catalogue results were being read.
+    duplicates_after_checks: bool,
     big_picture: Option<Box<big_picture::BigPicture>>,
     pad_shell: Option<Box<pad_shell::PadShell>>,
     filter_dirty: Option<Instant>,
     detail: Option<Detail>,
     detail_pending: Option<i64>,
+    /// The job reading it, and the [`Self::library_number`] it reads for.
+    detail_job: Option<(u64, u64)>,
+    /// Counts the libraries shown: a new one takes the place of the last.
+    library_number: u64,
     detail_generation: u64,
     detail_failed: Option<i64>,
     activity: Activity,
@@ -689,6 +703,8 @@ pub(super) struct App {
     canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState,
     canonical_organisation_job: Option<CanonicalOrganisationJob>,
     history_view: history_view::HistoryViewState,
+    /// Background Undo checks by job, for clearing "Checking…" on failure.
+    undo_checks: std::collections::BTreeMap<u64, String>,
     discovery_import_history: history_discovery_import::State,
     database_recovery: database_recovery::State,
     /// Cheat-launch files left in the temporary folder, looked for at start.
@@ -803,11 +819,15 @@ impl App {
             catalogue_verdicts_seen: crate::dat_catalogue_picker::startup_verdicts_generation(),
             environment_shown: 0,
             quiet_reload: false,
+            first_rows_of: None,
+            duplicates_after_checks: false,
             big_picture: None,
             pad_shell: None,
             filter_dirty: None,
             detail: None,
             detail_pending: None,
+            detail_job: None,
+            library_number: 0,
             detail_generation: 0,
             detail_failed: None,
             activity: Activity::default(),
@@ -892,6 +912,7 @@ impl App {
                 crate::rom_organisation_page::RomOrganisationPageState::load_deferred(),
             canonical_organisation_job: None,
             history_view: Default::default(),
+            undo_checks: Default::default(),
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
             kept_cheat_files: Default::default(),
@@ -1117,6 +1138,100 @@ impl App {
             }
         }
     }
+    /// Shows `library` in place of the one shown. What was being read about
+    /// the old one is not shown for the new one, but read again.
+    fn replace_library(&mut self, library: SharedLibrary) {
+        // The old list is freed elsewhere: this frame still holds a copy, and
+        // freeing it here could hold the window for seconds.
+        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
+        self.library_number += 1;
+        self.detail = None;
+        if let Some(summary) = self.problem_summary.take() {
+            free_later::free_shared(summary);
+        }
+        self.problem_summary_job = None;
+        self.review.invalidate();
+    }
+    /// A load's first part: every game, ready to select, scroll, search and
+    /// open, with its catalogue results still to come. This is the one real
+    /// replacement for the load (the library number rises once); the repair
+    /// state, the Activity outcome and everything else that needs the whole
+    /// library wait for the load to finish ([`Self::library_loaded`]).
+    fn first_rows_arrived(&mut self, id: u64, library: SharedLibrary) {
+        if self.quiet_reload {
+            self.browse_play_remember_place();
+        }
+        self.replace_library(library);
+        self.first_rows_of = Some(id);
+        self.library.publish_launch_media();
+        self.forget_duplicate_results();
+        if let Some(cancel) = self
+            .repair_job
+            .and_then(|id| self.activity.jobs.get(&id))
+            .and_then(|job| job.cancel.as_ref())
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.collections.library_changed(&self.library);
+        self.recording_integrity.clear();
+        self.game_enhancements.clear();
+        let before = self.router.current.game();
+        self.router.remap_games(|id| self.library.resolve(id));
+        self.mods.remap_finder_game(|id| self.library.resolve(id));
+        let after = self.router.current.game();
+        self.moved_game = (before != after).then_some(after).flatten();
+        self.library_failure = None;
+        self.missing.plan = None;
+        self.loaded = true;
+        self.indices.clear();
+        self.refilter();
+        self.review.verification_guidance.invalidate();
+        self.detail_failed = None;
+        if let Some(index) = self.artwork.index.take() {
+            free_later::free_shared_large(index);
+        }
+        self.artwork.index_loading = false;
+        self.index_job = None;
+    }
+
+    /// The rest of the load failed: the rows stay where they are, no longer
+    /// "Checking…" and verified by nothing; the banner says only part loaded.
+    fn first_rows_failed(&mut self, library: SharedLibrary) {
+        self.first_rows_of = None;
+        self.browse_play_remember_place();
+        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
+        self.duplicates_after_checks = false;
+        self.browse_play_drop_remembered_play();
+        self.review.invalidate();
+        self.refilter();
+        self.review.verification_guidance.invalidate();
+    }
+
+    /// The same load finished: its catalogue results complete the rows already
+    /// shown. Same games, same order: the place in the list, the selection and
+    /// open Details stay, and the library number does not rise again.
+    fn first_rows_completed(&mut self, library: SharedLibrary) {
+        self.browse_play_remember_place();
+        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
+        // Multi-disc sets are in now: a disc lookup is asked again.
+        self.library.publish_launch_media();
+        self.game_detail_facts = game_detail_facts::State::default();
+        self.forget_duplicate_results();
+        self.collections.library_changed(&self.library);
+        // Counted again with the identity results.
+        if let Some(summary) = self.problem_summary.take() {
+            free_later::free_shared(summary);
+        }
+        self.problem_summary_job = None;
+        // What the review pages knew came from the rows without results.
+        self.review.invalidate();
+        self.refilter();
+        self.review.verification_guidance.invalidate();
+        if std::mem::take(&mut self.duplicates_after_checks) {
+            self.start_duplicate_scan();
+        }
+    }
+
     /// Applies a finished library load or scan: the catalogue, the
     /// routes that name games, and the one Activity outcome for the job.
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
@@ -1148,13 +1263,19 @@ impl App {
         }
         // Verdicts this library was read with need no second load.
         self.catalogue_verdicts_seen = self.catalogue_verdicts_seen.max(library.catalogue_verdicts);
+        if self.first_rows_of.take() == Some(id) {
+            // Its rows are shown already: completed in place, and only now
+            // has the load really opened the library.
+            self.quiet_reload = false;
+            self.first_rows_completed(library);
+            self.library_repair.library_loaded();
+            return;
+        }
         // A reload nobody asked for keeps the list where the person left it.
         if std::mem::take(&mut self.quiet_reload) {
             self.browse_play_remember_place();
         }
-        // The old list is freed elsewhere: this frame still holds a copy, and
-        // freeing it here could hold the window for seconds.
-        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
+        self.replace_library(library);
         // Play asks this library which discs make one game: the launch side
         // holds no library snapshot of its own until a scan loads one.
         self.library.publish_launch_media();
@@ -1661,6 +1782,39 @@ impl App {
             self.saves_states.snapshots.untied.job = None;
         }
     }
+    /// Starts, off the window thread, each requested Undo check: the safety
+    /// check and what happens to saves made since (History shows both).
+    fn start_undo_checks(&mut self) {
+        for (txn, number) in std::mem::take(&mut self.history_view.check_requests) {
+            let Some(entry) = self
+                .history_view
+                .entries
+                .iter()
+                .find(|entry| entry.transaction_id == txn)
+            else {
+                self.history_view.check_failed(&txn);
+                continue;
+            };
+            let entry = Box::new(entry.clone());
+            let id = self.activity.queue(
+                "Checking what Undo would do",
+                Route::Section(Section::History),
+                false,
+            );
+            self.undo_checks.insert(id, txn.clone());
+            if !self.send(
+                id,
+                Command::UndoCheck {
+                    id: txn.clone(),
+                    number,
+                    entry,
+                },
+            ) {
+                self.undo_checks.remove(&id);
+                self.history_view.check_failed(&txn);
+            }
+        }
+    }
     fn settle_save_step(&mut self, id: u64, message: String, ok: bool) {
         if ok {
             self.activity.finish(id, message, None);
@@ -2104,6 +2258,13 @@ impl App {
         if self.duplicate_job.is_some() {
             return;
         }
+        // Saved hashes are part of the catalogue results: compare once they
+        // are in (started by `first_rows_completed`).
+        if !self.library.settled() {
+            self.duplicates_after_checks = true;
+            return;
+        }
+        self.duplicates_after_checks = false;
         let id = self.activity.queue_with(
             DUPLICATE_SCAN_TITLE,
             Route::Section(Section::Duplicates),
@@ -2129,7 +2290,9 @@ impl App {
             .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)))
     }
     fn start_problem_summary(&mut self) {
-        if self.problem_summary_job.is_some() {
+        // Identity problems need the catalogue results: counted once, after
+        // they are in (Home and Problems say "Checking…" until then).
+        if self.problem_summary_job.is_some() || !self.library.settled() {
             return;
         }
         let id = self.activity.queue(
@@ -2369,6 +2532,7 @@ impl App {
         let stopped = state.was_stopped();
         let complete = state.result_complete();
         let result_message = state.result_message().map(str::to_owned);
+        let held = state.last_held().cloned();
         let transaction = state.applied().cloned();
         let rolled_back = state.last_rollback().cloned();
         self.canonical_organisation = *state;
@@ -2412,6 +2576,15 @@ impl App {
                 None => {}
             }
         }
+        // Games an Undo held back are listed on their History row, whichever
+        // route the Undo took (one operation, or a bulk rename's steps).
+        if kind == CanonicalOrganisationJobKind::Rollback
+            && let Some((txn, back, total, games)) = held.clone()
+        {
+            self.history_view
+                .held
+                .insert(txn, history_view::HeldAfterUndo { back, total, games });
+        }
         if error.is_some() && stopped {
             // The executor honoured Cancel at one of its own safe checkpoints.
             self.activity.settle(
@@ -2435,6 +2608,9 @@ impl App {
                     CanonicalOrganisationJobKind::Apply => {
                         "The organisation stopped safely. Review the details before trying again."
                     }
+                    CanonicalOrganisationJobKind::Rollback if held.is_some() => {
+                        "Undo put back what it could; the games it left as they are are listed in History with why."
+                    }
                     CanonicalOrganisationJobKind::Rollback
                         if archivefs_core::dat::rename_apply::is_journal_integrity_loss(&error) =>
                     {
@@ -2447,6 +2623,13 @@ impl App {
                         if crate::library_busy::is_busy(&error) =>
                     {
                         "Undo paused because your library was busy loading and could not note every change yet. Your game files are safe and nothing is lost. Open History, choose Open Undo in Rename Games on this entry, then press Undo this rename to finish it."
+                    }
+                    CanonicalOrganisationJobKind::Rollback
+                        if archivefs_core::dat::rom_organisation::game_rename::is_save_in_the_way(
+                            &error,
+                        ) =>
+                    {
+                        "Not undone yet: a save is in the way. History says which and what to do."
                     }
                     CanonicalOrganisationJobKind::Rollback => {
                         "Undo could not finish safely. The operation needs review."
@@ -2477,6 +2660,9 @@ impl App {
                 );
             }
         } else if complete {
+            if let Some(id) = previous_transaction_id.as_deref() {
+                self.history_view.held.remove(id);
+            }
             // Undoing one game's rename puts its old name back: its catalogue
             // result is tied to the name, so that game is checked again.
             if kind == CanonicalOrganisationJobKind::Rollback
@@ -2510,6 +2696,27 @@ impl App {
                 .into(),
                 None,
             );
+        } else if kind == CanonicalOrganisationJobKind::Rollback
+            && let Some((_, back, total, games)) = held
+        {
+            // Games held back on purpose (a save in the way, RetroArch): a
+            // calm result naming how many are back; History lists each.
+            let summary = if back == 0 {
+                if games.len() == 1 {
+                    "Not undone yet: the game stays as it is. History says why.".to_string()
+                } else {
+                    format!(
+                        "Not undone yet: {} games stay as they are. History says why.",
+                        games.len()
+                    )
+                }
+            } else {
+                format!(
+                    "Partly undone: {back} of {total} games {} back. History says why the rest stay.",
+                    if back == 1 { "is" } else { "are" }
+                )
+            };
+            self.activity.finish(job.id, summary, result_message);
         } else {
             self.activity.finish(
                 job.id,
@@ -2976,6 +3183,8 @@ impl App {
     }
 
     fn poll(&mut self, context: &egui::Context) {
+        // History's Undo checks, sent off the window thread as soon as asked.
+        self.start_undo_checks();
         kept_copies::poll(self);
         launch_readiness_summary::text_damage::poll(self, context);
         self.installed_twins_poll(context);
@@ -3020,6 +3229,20 @@ impl App {
             match event {
                 Event::Started(id) => self.activity.start(id),
                 Event::Progress { id, progress } => self.activity.update_progress(id, progress),
+                // Only for the load still wanted (an older load's part is
+                // dropped), and only while no library is shown: a reload keeps
+                // the rows and verdicts on screen until the whole one is read,
+                // never turning verified games back into "Checking…".
+                Event::FirstRows { id, library } => {
+                    if self.load_job == Some(id) && !self.loaded {
+                        self.first_rows_arrived(id, library);
+                    }
+                }
+                Event::RestFailed { id, library } => {
+                    if self.load_job == Some(id) && self.first_rows_of == Some(id) {
+                        self.first_rows_failed(library);
+                    }
+                }
                 Event::Finished { id, outcome } => {
                     let was_load_job = self.load_job == Some(id);
                     if was_load_job {
@@ -3167,6 +3390,17 @@ impl App {
                                         single_file_restore::receive(self, id, *outcome);
                                     self.settle_save_step(id, message, ok);
                                 }
+                                Payload::UndoCheck {
+                                    id: txn,
+                                    number,
+                                    preview,
+                                    outlook,
+                                } => {
+                                    self.undo_checks.remove(&id);
+                                    self.history_view
+                                        .check_received(txn, number, *preview, outlook);
+                                    self.activity.finish(id, "Checked".into(), None);
+                                }
                                 Payload::UntiedSaveCheck { checked, key } => {
                                     save_snapshots::untied_received(self, id, key, checked);
                                     self.activity.finish(id, "Checked".into(), None);
@@ -3218,6 +3452,10 @@ impl App {
                                     // this change: it is read again when it ends.
                                     self.folder_systems.library_changed_during_read =
                                         self.folder_systems.job.is_some();
+                                    // The same for the list of game folders.
+                                    self.library_folders.loaded = false;
+                                    self.library_folders.library_changed_during_read =
+                                        self.library_folders.job.is_some();
                                 }
                                 Payload::Filter {
                                     indices,
@@ -3237,8 +3475,16 @@ impl App {
                                     }
                                 }
                                 Payload::Detail { detail, generation } => {
-                                    self.detail_pending = None;
-                                    if generation == self.detail_generation {
+                                    let read = self.detail_job.filter(|(job, _)| *job == id);
+                                    if read.is_some() {
+                                        self.detail_job = None;
+                                        self.detail_pending = None;
+                                    }
+                                    if generation == self.detail_generation
+                                        && read.is_some_and(|(_, number)| {
+                                            number == self.library_number
+                                        })
+                                    {
                                         self.detail = Some(detail);
                                     }
                                 }
@@ -3397,11 +3643,13 @@ impl App {
                                     archive_id,
                                     knowledge,
                                 } => {
+                                    // One begun before a change is read again.
                                     if self.review.knowledge_job == Some(id) {
                                         self.review.knowledge_job = None;
+                                        self.review.knowledge = knowledge;
+                                        self.review.knowledge_for = Some(archive_id);
+                                        self.review.knowledge_failed = None;
                                     }
-                                    self.review.knowledge = knowledge;
-                                    self.review.knowledge_for = Some(archive_id);
                                     self.activity.settle(
                                         id,
                                         "Read what EmuWiz has recorded. Nothing was changed."
@@ -3440,6 +3688,24 @@ impl App {
                                     self.activity.settle(id, note, activity::Settled::Done);
                                     self.finish_library_folders(Ok(found));
                                 }
+                                Payload::TitleChosen { archive_id } => {
+                                    self.activity.settle(
+                                        id,
+                                        "Your choice of title was saved as yours. Your game file was not changed."
+                                            .into(),
+                                        activity::Settled::Done,
+                                    );
+                                    self.finish_system_assignment(archive_id);
+                                }
+                                Payload::TitleChoiceUndone { archive_id } => {
+                                    self.activity.settle(
+                                        id,
+                                        "Your choice of title was undone. Your game file was not changed."
+                                            .into(),
+                                        activity::Settled::Done,
+                                    );
+                                    self.finish_system_assignment(archive_id);
+                                }
                                 Payload::SystemAssigned { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -3457,12 +3723,19 @@ impl App {
                             );
                         }
                         Err(error) => {
+                            // A check that failed must not leave "Checking…".
+                            if let Some(txn) = self.undo_checks.remove(&id) {
+                                self.history_view.check_failed(&txn);
+                            }
                             if self.duplicate_job == Some(id) {
                                 self.duplicate_job = None;
                             }
                             if self.review.knowledge_job == Some(id) {
                                 self.review.knowledge_job = None;
                                 self.review.knowledge_for = None;
+                                // The game this read was for, wherever it was started
+                                // (Game Details too), not the page open now.
+                                self.review.knowledge_failed = self.review.knowledge_requested;
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;
@@ -3474,6 +3747,9 @@ impl App {
                                 self.finish_library_folders(Err(error.clone()));
                             }
                             if was_load_job {
+                                // Rows already shown stay as last loaded,
+                                // not complete (their checks stay "Checking…").
+                                self.first_rows_of = None;
                                 self.scan_pause.scan_failed();
                                 self.library_load_failed(&error);
                             }
@@ -3569,15 +3845,19 @@ impl App {
                                 self.romm_library.refresh_baseline = None;
                                 self.romm_library.operation_error = Some(error.clone());
                             }
-                            // The ZIP check runs beside the other commands: its end says
-                            // nothing about a detail or a filter still on its way.
-                            if !self
-                                .activity
-                                .jobs
-                                .get(&id)
-                                .is_some_and(|job| zip_loose_duplicates::runs_beside(&job.title))
+                            // Commands run beside each other: the end of one says
+                            // nothing about a detail still on its way.
+                            let mut outdated = false;
+                            if let Some((_, number)) =
+                                self.detail_job.take_if(|(job, _)| *job == id)
                             {
-                                self.detail_failed = self.detail_pending.take();
+                                let game = self.detail_pending.take();
+                                // It failed for the library shown before: the
+                                // game is read again for this one.
+                                outdated = number != self.library_number;
+                                if !outdated {
+                                    self.detail_failed = game;
+                                }
                             }
                             // Only the list's own failure ends its wait: it
                             // runs on its own lane, so nothing else's does.
@@ -3586,7 +3866,17 @@ impl App {
                                 self.filter_sent = None;
                             }
                             let title = self.activity.jobs.get(&id).map(|job| job.title.clone());
-                            if error == activity::CANCELLED {
+                            let left = title.as_deref() == Some(READING_A_GAME)
+                                && self.activity.jobs.get(&id).is_some_and(|job| !job.active());
+                            if left || outdated {
+                                // Nobody waits for that answer any more.
+                                self.activity.settle(
+                                    id,
+                                    "Not needed any more: the library was read again.".into(),
+                                    activity::Settled::Done,
+                                );
+                                log::debug!("Details that are not needed any more: {error}");
+                            } else if error == activity::CANCELLED {
                                 // The worker stopped on request: say so, with no error banner.
                                 self.activity.settle(
                                     id,
@@ -3679,17 +3969,22 @@ impl App {
             self.send(0, Command::DiscLookup { library, game: id });
         }
         if let Some(id) = self.router.current.game()
-            && self.detail_pending.is_none()
+            && self.detail_pending != Some(id)
             && self.detail_failed != Some(id)
             && self.detail.as_ref().is_none_or(|detail| detail.game != id)
             && let Some(game) = self.library.game(id).cloned()
         {
-            let job = self.activity.queue(
-                "Checking this game's saved information and installed emulators",
-                Route::Game(id),
-                false,
-            );
+            // The game looked at before gives up its place.
+            if let Some((left, _)) = self.detail_job.take() {
+                self.activity.settle(
+                    left,
+                    "Not needed any more: another game was opened.".into(),
+                    activity::Settled::Done,
+                );
+            }
+            let job = self.activity.queue(READING_A_GAME, Route::Game(id), false);
             self.detail_pending = Some(id);
+            self.detail_job = Some((job, self.library_number));
             self.send(
                 job,
                 Command::Detail {
@@ -3824,6 +4119,7 @@ impl eframe::App for App {
         if std::mem::take(&mut self.pcsx2_controller.open_setup)
             | std::mem::take(&mut self.ps2_style.open_setup)
         {
+            setup_target::request(ui.ctx(), "PCSX2");
             self.go(Route::Section(Section::Emulators));
         }
         self.hold_exit_during_apt(ui.ctx());

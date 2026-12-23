@@ -1716,6 +1716,8 @@ enum Seen {
     Ambiguous,
     /// Some of the game's disks match, and which; not the whole game.
     Partly(String),
+    /// Exact matches only, but maybe not the whole game.
+    NotWhole,
     /// A definitive "not in this catalogue", with its proof.
     NoMatch(Box<PersistedLibraryDatIdentity>),
     /// The catalogue was usable and the game was read, or its format is not
@@ -1746,9 +1748,11 @@ impl Seen {
 
     fn of_reason(reason: &str) -> Self {
         use super::library_verification::{
-            MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+            EXACT_NOT_WHOLE, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
         };
-        if [
+        if reason == EXACT_NOT_WHOLE {
+            Self::NotWhole
+        } else if [
             NOT_IN_CATALOGUE_FORMATS,
             MEMBERS_WITHOUT_RESULT,
             NO_DEFINITIVE_RESULT,
@@ -1796,9 +1800,10 @@ pub enum PriorAttempt {
 /// reason is retried (at most daily), never given up on.
 fn reason_is_definitive(reason: &str) -> bool {
     use super::library_verification::{
-        MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+        EXACT_NOT_WHOLE, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
     };
     [
+        EXACT_NOT_WHOLE,
         NOT_IN_CATALOGUE_FORMATS,
         MEMBERS_WITHOUT_RESULT,
         NO_DEFINITIVE_RESULT,
@@ -1981,6 +1986,10 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     }
     if let Some(index) = seen.iter().position(|s| matches!(s, Seen::Ambiguous)) {
         return Settled::Ambiguous(format!("{}{LISTED_MORE_THAN_ONCE}", names[index]));
+    }
+    // Like the above, another list's match does not settle it.
+    if seen.iter().any(|s| matches!(s, Seen::NotWhole)) {
+        return Settled::Ambiguous(super::library_verification::EXACT_NOT_WHOLE.into());
     }
     let named: Vec<(usize, &Option<String>)> = seen
         .iter()
@@ -2289,10 +2298,10 @@ fn screen_pool(
                 // archive as a whole got no result (a member listed twice,
                 // one disk of several, say): that is evidence about the game,
                 // never "not listed".
-                let seen = if screened.member_hits.contains(&exclusion.path) {
-                    Seen::Ambiguous
-                } else {
-                    Seen::of_reason(&exclusion.reason)
+                let seen = match Seen::of_reason(&exclusion.reason) {
+                    Seen::NotWhole => Seen::NotWhole,
+                    _ if screened.member_hits.contains(&exclusion.path) => Seen::Ambiguous,
+                    seen => seen,
                 };
                 this.insert(*id, seen);
             }
@@ -2663,6 +2672,18 @@ pub fn run_reaudit_in_background(
     )
 }
 
+/// Whether the saved result for this game and catalogue is one the person
+/// chose a title for (kept by the save when the same bytes are found again).
+fn holds_a_persons_choice(database_path: &Path, archive_id: i64, source_id: &str) -> bool {
+    Database::open_read_only(database_path)
+        .and_then(|db| db.library_dat_identities_for_item(archive_id))
+        .map(|rows| {
+            rows.iter()
+                .any(|row| row.source.source_id == source_id && row.person_choice.is_some())
+        })
+        .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_locked(
     database_path: &Path,
@@ -2743,6 +2764,19 @@ fn run_locked(
                         && item.saved_verdict == "verified_single_match"
                         && finding.kind != VerificationFindingKind::Verified
                     {
+                        // Same bytes under the entries the person chose from:
+                        // their choice still holds, so this is neither a
+                        // contradiction nor a game that needs a choice.
+                        if finding.kind == VerificationFindingKind::Ambiguous
+                            && holds_a_persons_choice(
+                                database_path,
+                                item.archive_id,
+                                &group.source_id,
+                            )
+                        {
+                            report.ambiguous = report.ambiguous.saturating_sub(1);
+                            continue;
+                        }
                         report.contradictions.push(ReauditContradiction {
                             archive_id: item.archive_id,
                             source_id: group.source_id.clone(),

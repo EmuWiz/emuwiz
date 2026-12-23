@@ -16,9 +16,33 @@ use super::model::{ObjectIdentity, RenameTransaction, TransactionEntry, Transact
 use crate::database::organisation_paths;
 
 /// Said when only the number differs and nothing recorded proves the drive.
-pub(crate) const UNPROVEN: &str = "the drive this file is on has another number than at the \
-    rename, and the record of the rename does not prove that it is the same drive, so EmuWiz \
-    leaves the file where it is. To go back to the old name, rename it again";
+macro_rules! drive_unproven {
+    ($advice:literal) => {
+        concat!(
+            "the drive this file is on has another number than at the rename, and the record of \
+             the rename does not prove that it is the same drive, so EmuWiz leaves the file \
+             where it is. ",
+            $advice
+        )
+    };
+}
+/// The part every such refusal has, whatever it advises.
+#[cfg(test)]
+pub(crate) const UNPROVEN: &str = drive_unproven!("");
+
+/// Why the file at `path` is left where it is, and what can be done. A 7z or
+/// RAR file is never renamed by hand, so that is not advised.
+pub(crate) fn unproven(path: &std::path::Path) -> &'static str {
+    use crate::dat::rename_policy::{NamePolicy, name_policy};
+    match name_policy(path) {
+        NamePolicy::KeepsItsName => {
+            drive_unproven!("A 7z or RAR file keeps its name, so it cannot be renamed back by hand")
+        }
+        NamePolicy::MayRename => {
+            drive_unproven!("To go back to the old name, rename it again")
+        }
+    }
+}
 
 /// The numbers the drives recorded in one transaction have now.
 pub(crate) struct DriveNumbers(BTreeMap<u64, u64>);
@@ -50,7 +74,7 @@ impl DriveNumbers {
         self.0.get(&recorded).copied().unwrap_or(recorded)
     }
 
-    fn changed(&self) -> bool {
+    pub(crate) fn changed(&self) -> bool {
         self.0.iter().any(|(recorded, now)| recorded != now)
     }
 
@@ -112,7 +136,7 @@ pub(crate) fn only_number_differs(recorded: &ObjectIdentity, current: &ObjectIde
 /// Why Undo leaves the file of `entry` where it is although only the drive's
 /// number differs, for a look at a transaction from [`with_numbers_now`].
 pub fn unproven_drive(entry: &TransactionEntry) -> Option<&'static str> {
-    (is_move(entry) && seems_only_renumbered(entry)).then_some(UNPROVEN)
+    (is_move(entry) && seems_only_renumbered(entry)).then(|| unproven(&entry.destination_path))
 }
 
 /// As [`only_number_differs`] for the file at its new place, from metadata.

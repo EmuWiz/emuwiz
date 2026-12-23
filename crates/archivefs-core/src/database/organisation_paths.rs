@@ -1465,6 +1465,11 @@ pub(crate) fn begin(
     Ok(Some(opened))
 }
 
+/// The library an entry's catalogue binding names, if it has one.
+pub(crate) fn entry_database(entry: &TransactionEntry) -> Option<PathBuf> {
+    bound_database(entry.unknown.get(KEY)?).ok()
+}
+
 /// [`begin`] for an Undo whose caller seals [`CatalogueMove::exchange`] into
 /// its journal before the file moves.
 pub(crate) fn begin_undo(

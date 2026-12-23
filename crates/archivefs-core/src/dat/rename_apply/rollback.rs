@@ -259,6 +259,11 @@ pub fn rollback_disc_sets(
 /// its RetroArch saves is one group with them.
 pub(crate) fn undo_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {
     if is_game_with_saves(transaction) {
+        // Each game with its own saves (and its disc set): all or none for
+        // that game, never one game's saves held by another's.
+        if let Some(groups) = per_game_groups(transaction) {
+            return groups;
+        }
         let lead = transaction
             .entries
             .iter()
@@ -268,6 +273,43 @@ pub(crate) fn undo_groups(transaction: &RenameTransaction) -> Vec<Option<String>
         return vec![Some(lead); transaction.entries.len()];
     }
     set_groups(transaction)
+}
+
+/// Every save grouped with the game its entry names, every game with its
+/// disc set (or alone); `None` when a save names no game of this
+/// transaction (the whole transaction is then one group, as before).
+fn per_game_groups(transaction: &RenameTransaction) -> Option<Vec<Option<String>>> {
+    let sets = set_groups(transaction);
+    let game_group = |entry: &super::model::TransactionEntry, set: &Option<String>| {
+        set.clone()
+            .unwrap_or_else(|| entry.source_path.to_string_lossy().into_owned())
+    };
+    let group_of_game = |game: &str| {
+        transaction
+            .entries
+            .iter()
+            .zip(&sets)
+            .find(|(entry, _)| !is_save(entry) && entry.source_path.to_string_lossy() == game)
+            .map(|(entry, set)| game_group(entry, set))
+    };
+    transaction
+        .entries
+        .iter()
+        .zip(&sets)
+        .map(|(entry, set)| {
+            if is_save(entry) {
+                entry
+                    .unknown
+                    .get(crate::database::organisation_paths::SAVE_KEY)?
+                    .get("game")?
+                    .as_str()
+                    .and_then(group_of_game)
+                    .map(Some)
+            } else {
+                Some(Some(game_group(entry, set)))
+            }
+        })
+        .collect()
 }
 
 fn set_groups(transaction: &RenameTransaction) -> Vec<Option<String>> {
@@ -406,7 +448,7 @@ fn disc_sets_to_keep_by(
             let path = entry.destination_path.display();
             let reason = format!(
                 "kept with its {what} ({lead}): {path}: {}. Nothing of this set was changed",
-                super::drive_number::UNPROVEN
+                super::drive_number::unproven(&entry.destination_path)
             );
             held.insert(lead, reason);
             continue;
@@ -728,6 +770,42 @@ pub fn split_disc_set_reports(transaction: &RenameTransaction) -> Vec<(String, S
         ));
     }
     reports
+}
+
+/// The first step of an Undo that looks at saves before the engine runs: puts
+/// the numbers the drives have now on record, in the sealed journal, before
+/// anything judges a file by them. The caller holds the transaction's Undo
+/// lock. Changes nothing when no drive got another number, and leaves every
+/// refusal to [`rollback_transaction`], which checks the same things again.
+#[cfg(unix)]
+pub(crate) fn put_drive_numbers_on_record(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+) -> Result<(), String> {
+    let settled =
+        transaction.state.undo_surrendered() || transaction.state == TransactionState::RolledBack;
+    if settled || !super::drive_number::DriveNumbers::of(transaction).changed() {
+        return Ok(());
+    }
+    // A compact journal is written only through its own checkpoints.
+    #[cfg(target_os = "linux")]
+    if super::compact_recovery::is_enrolled(journal_dir, &transaction.transaction_id) {
+        return Ok(());
+    }
+    crate::launch::es_de_publish::operation::require_independent(journal_dir, transaction)?;
+    super::writer_gate::protect(journal_dir);
+    super::writer_gate::protect(Path::new(&transaction.source_scan_root));
+    super::writer_gate::check()?;
+    // Takes the journal's word: another Undo may have finished meanwhile.
+    let mut fence = JournalFence::validate(transaction, journal_dir)?;
+    if fence.is_some()
+        && transaction.state != TransactionState::RolledBack
+        && !transaction.state.undo_surrendered()
+        && super::drive_number::take_numbers_now(transaction)
+    {
+        persist(journal_dir, transaction, &mut fence)?;
+    }
+    Ok(())
 }
 
 /// How many plain renames one journal write may put in flight together on Undo.
@@ -1463,10 +1541,34 @@ fn rollback_transaction_inner(
             ) && keep.contains(&entry.destination_path)
         })
     });
-    transaction.state = if entries_kept && fully_rolled_back {
+    // A kept entry an earlier attempt marked failed was not touched by this
+    // one: when its file is still where the change left it (and nothing is
+    // at its old name), it is applied again, so the next Undo offers it.
+    let mut kept_settled = true;
+    if entries_kept && fully_rolled_back {
+        // Renamed files only: a kept link keeps its recorded state.
+        for entry in transaction.entries.iter_mut().filter(|entry| {
+            entry.state == EntryState::RollbackFailed
+                && matches!(entry.operation, TransactionOperation::RenameMove)
+                && keep.is_some_and(|keep| keep.contains(&entry.destination_path))
+        }) {
+            let in_place = std::fs::symlink_metadata(&entry.destination_path).is_ok()
+                && std::fs::symlink_metadata(&entry.source_path).is_err();
+            if in_place {
+                entry.state = EntryState::Applied;
+                entry.failure_reason = None;
+            } else {
+                kept_settled = false;
+            }
+        }
+    }
+    transaction.state = if entries_kept && fully_rolled_back && kept_settled {
         // Everything else was put back; the kept links are still in place,
         // so the export is still applied and a later Undo covers them.
         TransactionState::Applied
+    } else if entries_kept && fully_rolled_back {
+        // A kept entry is not where it should be: still needs attention.
+        TransactionState::RollbackFailed
     } else if only_sets.is_some() && fully_rolled_back {
         // Only the named sets were put back: the transaction keeps its state
         // (the other entries are untouched and a normal Undo still covers them).
@@ -1628,7 +1730,7 @@ fn guarded_move_retry(entry: &super::model::TransactionEntry) -> Result<(), Stri
         .map_err(|_| "the moved file at its recorded location cannot be identified".to_string())?;
     #[cfg(unix)]
     if super::drive_number::only_number_differs(&entry.identity, &current) {
-        return Err(super::drive_number::UNPROVEN.into());
+        return Err(super::drive_number::unproven(&entry.destination_path).into());
     }
     if !identity_matches(&entry.identity, &current) {
         return Err(
@@ -2194,7 +2296,7 @@ fn rollback_mutation(
         Ok(current) if super::drive_number::only_number_differs(&entry.identity, &current) => {
             return Err(format!(
                 "rollback refused: {}",
-                super::drive_number::UNPROVEN
+                super::drive_number::unproven(&entry.destination_path)
             ));
         }
         Ok(current)
