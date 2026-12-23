@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 
 use super::backup_ownership::UpgradeLock;
 use super::journal_state::{self, RollbackJournalState};
+use super::library_file::{LibraryFile, LibraryReplacement, names};
 use super::{Database, MIGRATIONS, latest_known_version, now_utc_string};
 use crate::{ArchiveFsError, Result};
 
@@ -46,6 +47,10 @@ pub const RECOVERY_NEEDS_ROOM: &str = "preparing a recovery needs about";
 /// Starts the refusal of an undo that found too little free space. Nothing
 /// was copied or changed then.
 pub const UNDO_NEEDS_ROOM: &str = "undoing the recovery needs about";
+/// Starts the refusal of an undo whose safety copy is missing or changed.
+/// Nothing was changed then.
+pub const UNDO_COPY_DAMAGED: &str =
+    "the safety copy in the recovery folder no longer matches its receipt";
 /// Kept free beside the copies when a person asked for them.
 const RESERVE: u64 = 64 * 1024 * 1024;
 /// Kept free at least when the copies are made without anyone asking.
@@ -112,6 +117,10 @@ pub struct JournalRecoveryUndo {
     /// be opened without its journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_database: Option<PlacedFile>,
+    /// The library file from before the undo and the one put in its place, so
+    /// that renames recorded in the first can still be undone in the second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<Box<LibraryReplacement>>,
 }
 
 /// One file on the library's drive, recognised without reading it. Without
@@ -820,6 +829,7 @@ pub(crate) fn mark_half_undone(database_path: &Path) -> PathBuf {
             set_aside_journal: None,
             changed_since_recovery: false,
             placed_database: Some(stamp(database_path).unwrap().into()),
+            replacement: None,
         }),
     })
     .unwrap();
@@ -1376,6 +1386,18 @@ pub fn journal_recoveries(database_path: &Path) -> Vec<JournalRecoveryReceipt> {
     receipts
 }
 
+/// The library files that finished undos put in another's place.
+pub(super) fn replacements(library: &Path) -> Vec<LibraryReplacement> {
+    recovery_folders(library)
+        .iter()
+        .filter_map(|folder| read_journal_recovery_receipt(folder).ok())
+        .filter(|receipt| {
+            receipt.state == JournalRecoveryState::Undone && names(&receipt.database_path, library)
+        })
+        .filter_map(|receipt| Some(*receipt.undo?.replacement?))
+        .collect()
+}
+
 /// This user's processes, other than this one, whose open files cannot be
 /// looked at, so that [`library_database_open_by`] cannot speak for them.
 /// Processes of other users are not counted. Those in another PID namespace
@@ -1653,13 +1675,14 @@ pub fn undo_journal_recovery(
     let original_dir = recovery_dir.join("original");
     let original_database = original_dir.join(&file_name);
     let original_journal = original_dir.join(&journal_name);
-    if hash_file(&original_database)? != receipt.database
-        || hash_file(&original_journal)? != receipt.journal
+    let whole = |path: &Path, expected: &PreservedFile| {
+        hash_file(path).is_ok_and(|found| &found == expected)
+    };
+    if !whole(&original_database, &receipt.database) || !whole(&original_journal, &receipt.journal)
     {
-        return Err(refuse(
-            "the safety copy in the recovery folder no longer matches its receipt, so it cannot \
-             be put back. Nothing was changed.",
-        ));
+        return Err(refuse(format!(
+            "{UNDO_COPY_DAMAGED}, so it cannot be put back. Nothing was changed."
+        )));
     }
     let live_stamps = || -> Result<_> {
         let journal = match fs::symlink_metadata(&journal_path) {
@@ -1760,6 +1783,7 @@ pub fn undo_journal_recovery(
             set_aside_database,
             set_aside_journal,
             placed_database: None,
+            replacement: None,
         });
     } else {
         // An undo that was cut off: the live database is either what it set
@@ -1814,8 +1838,26 @@ pub fn undo_journal_recovery(
         undo: None,
         ..receipt.clone()
     });
+    let library_file = |path: &Path| {
+        LibraryFile::at(path).map_err(|error| {
+            refuse(format!(
+                "could not inspect {}: {error}. Nothing was changed.",
+                path.display()
+            ))
+        })
+    };
+    let live = library_file(database_path)?;
+    let after = if database_missing {
+        library_file(&staged_database)?
+    } else {
+        live.clone()
+    };
     if let Some(undo) = receipt.undo.as_mut() {
         undo.placed_database = Some(placed.into());
+        // Finishing an undo that was cut off: the first file is the one the
+        // library was, not the one the cut-off undo may have put there.
+        let before = undo.replacement.take().map_or(live, |step| step.before);
+        undo.replacement = Some(Box::new(LibraryReplacement { before, after }));
     }
     receipt.state = JournalRecoveryState::Undoing;
     write_receipt(&receipt)?;

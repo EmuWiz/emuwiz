@@ -185,16 +185,18 @@ mod journal_recovery;
 #[path = "database/journal_recovery_tests.rs"]
 mod journal_recovery_tests;
 mod journal_state;
+mod library_file;
 #[cfg(test)]
 pub(crate) use journal_recovery::mark_half_undone;
 pub use journal_recovery::{
     InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
-    JournalRecoveryUndo, PlacedFile, PreservedFile, RECOVERY_NEEDS_ROOM, UNDO_NEEDS_ROOM,
-    UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery, changed_since_journal_recovery,
-    check_journal_recovery, cut_off_journal_recovery, interrupted_write, journal_recoveries,
-    library_database_open_by, own_processes_not_inspectable, prepare_journal_recovery,
-    read_journal_recovery_receipt, undo_journal_recovery,
+    JournalRecoveryUndo, PlacedFile, PreservedFile, RECOVERY_NEEDS_ROOM, UNDO_COPY_DAMAGED,
+    UNDO_NEEDS_ROOM, UNDO_REFUSED_CHANGED_SINCE_REPAIR, apply_journal_recovery,
+    changed_since_journal_recovery, check_journal_recovery, cut_off_journal_recovery,
+    interrupted_write, journal_recoveries, library_database_open_by, own_processes_not_inspectable,
+    prepare_journal_recovery, read_journal_recovery_receipt, undo_journal_recovery,
 };
+pub use library_file::{LibraryFile, LibraryFilesystem, LibraryReplacement};
 #[cfg(test)]
 #[path = "database/migration_protection_tests.rs"]
 mod migration_protection_tests;

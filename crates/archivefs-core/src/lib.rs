@@ -255,10 +255,10 @@ pub use database::{
     RECOVERY_NEEDS_ROOM, ROMM_PLATFORM_SOURCE, RecentScanAdditions, RegisteredSourceFolder,
     RommPlatformSuggestion, SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow,
     SavedDatEvidenceStatus, ScanPersistSummary, ScanRunCounts, ScummVmScanReport,
-    SourceFolderRecord, SourceRole, SourceScanStatus, TopologyPersistOutcome, UNDO_NEEDS_ROOM,
-    UNDO_REFUSED_CHANGED_SINCE_REPAIR, UpgradeBackupInspection, UpgradeBackupState,
-    VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence, VerifiedDatName, VerifiedSystem,
-    WeakStorageMatch, WeakStorageOutcome, WhenSomeChanged, apply_journal_recovery,
+    SourceFolderRecord, SourceRole, SourceScanStatus, TopologyPersistOutcome, UNDO_COPY_DAMAGED,
+    UNDO_NEEDS_ROOM, UNDO_REFUSED_CHANGED_SINCE_REPAIR, UpgradeBackupInspection,
+    UpgradeBackupState, VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence, VerifiedDatName,
+    VerifiedSystem, WeakStorageMatch, WeakStorageOutcome, WhenSomeChanged, apply_journal_recovery,
     changed_since_journal_recovery, check_database_health, check_journal_recovery,
     cut_off_journal_recovery, default_database_path, diagnose_database, format_unix_timestamp_utc,
     inspect_upgrade_backup_evidence, inspect_upgrade_backups, interrupted_write,
@@ -282,10 +282,10 @@ pub use database::{
     PreservationFreshness, validate_collection_name,
 };
 pub use database::{
-    FileIdentity, InterruptedRestoreAssessment, InterruptedRestoreOutcome,
-    assess_interrupted_restore, database_restore_receipt_path, finalise_interrupted_restore,
-    interrupted_restore_receipts, preview_interrupted_restore, read_database_restore_receipt,
-    review_database_rollback,
+    FileIdentity, InterruptedRestoreAssessment, InterruptedRestoreOutcome, LibraryFile,
+    LibraryFilesystem, LibraryReplacement, assess_interrupted_restore,
+    database_restore_receipt_path, finalise_interrupted_restore, interrupted_restore_receipts,
+    preview_interrupted_restore, read_database_restore_receipt, review_database_rollback,
 };
 pub use database::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,

@@ -1179,6 +1179,7 @@ fn an_undo_cut_off_anywhere_never_leaves_a_half_saved_library_that_opens() {
     ] {
         let temp = tempfile::tempdir().unwrap();
         let (database, originals, folder) = repaired(temp.path());
+        let repaired_file = super::LibraryFile::at(&database).unwrap();
         // What a kill during an earlier undo leaves is no obstacle.
         fs::write(folder.join("undo-ready-database"), b"part").unwrap();
         UNDO_STOP.set(Some(stop));
@@ -1200,7 +1201,12 @@ fn an_undo_cut_off_anywhere_never_leaves_a_half_saved_library_that_opens() {
                 folder
             );
         }
-        undo_journal_recovery(&database, &folder).unwrap();
+        let undone = undo_journal_recovery(&database, &folder).unwrap();
+        // Also after a cut-off, the receipt names the first and the last file.
+        let step = undone.undo.unwrap().replacement.unwrap();
+        assert_eq!(step.before, repaired_file, "{stop:?}");
+        assert_eq!(step.after, super::LibraryFile::at(&database).unwrap());
+        assert_ne!(step.before, step.after);
         assert_eq!(library_files(temp.path()), originals, "{stop:?}");
         assert!(!folder.join("undo-ready-database").exists());
         assert!(!folder.join("undo-ready-journal").exists());
