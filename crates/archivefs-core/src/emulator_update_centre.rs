@@ -113,6 +113,31 @@ fn arch() -> &'static str {
     }
 }
 
+/// Why EmuWiz cannot fetch and check this emulator's update itself, with what
+/// the person can do instead: the official page. `None` when it can.
+fn cannot_prepare(emulator: InventoryEmulator) -> Option<String> {
+    let page = download_page(emulator);
+    let where_to = page.map_or_else(
+        || "from the emulator's own website".to_string(),
+        |page| format!("from its official page, {page}"),
+    );
+    if emulator == InventoryEmulator::Mgba {
+        return Some(format!(
+            "mGBA publishes no checksum EmuWiz could check a download against, so EmuWiz will not replace it. Get a newer version {where_to}."
+        ));
+    }
+    let can_fetch =
+        emulator_download_spec(&emulator.label().to_ascii_lowercase()).is_some_and(|spec| {
+            spec.distribution == crate::emulator_download::EmulatorDistribution::GithubAppImage
+        });
+    (!can_fetch).then(|| {
+        format!(
+            "EmuWiz does not download {} itself, so there is nothing for it to replace. Get a newer version {where_to}.",
+            emulator.label()
+        )
+    })
+}
+
 fn download_page(emulator: InventoryEmulator) -> Option<&'static str> {
     emulator_download_spec(&emulator.label().to_ascii_lowercase()).map(|spec| spec.project_url)
 }
@@ -278,12 +303,8 @@ pub fn auto_unavailable_reason(installation: &EmulatorInstallation) -> Option<St
                      tell which file to fetch.",
                     installation.emulator.label()
                 ))
-            } else if download_page(installation.emulator).is_none() {
-                Some(format!(
-                    "EmuWiz can see {}'s newest release but has no verified recipe for \
-                     installing it yet, so it will not replace the program itself.",
-                    installation.emulator.label()
-                ))
+            } else if let Some(why) = cannot_prepare(installation.emulator) {
+                Some(why)
             } else if InstallMethod::of(installation) == InstallMethod::Custom
                 && installation.channel == BuildChannel::Custom
             {

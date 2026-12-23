@@ -1156,9 +1156,11 @@ pub fn select_x86_64_asset(
             asset.name.starts_with(prefix)
                 && (lower.ends_with(".appimage") || lower.ends_with(".appimage.x86_64"))
                 && (lower.contains("x86_64") || lower.contains("x64"))
-                && !["arm", "aarch64", "debug", "zsync", "checksum", "sha256"]
-                    .iter()
-                    .any(|bad| lower.contains(bad))
+                && ![
+                    "arm", "aarch64", "debug", "dbg", "zsync", "checksum", "sha256",
+                ]
+                .iter()
+                .any(|bad| lower.contains(bad))
         })
         .cloned()
         .collect();

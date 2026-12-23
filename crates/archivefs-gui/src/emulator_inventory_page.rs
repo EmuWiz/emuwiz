@@ -670,7 +670,12 @@ fn update_artifact(
     let Some(version) = update.available_version.clone() else {
         return Err("Available version is unknown; update was not prepared.".into());
     };
-    if resolved.release_tag.trim_start_matches('v') != version || resolved.expected_sha256.is_none()
+    // The same reading of tag and title the row used (`build-<sha>` is its title's version).
+    if archivefs_core::emulator_update::release_version(
+        &resolved.release_tag,
+        resolved.release_name.as_deref(),
+    ) != version
+        || resolved.expected_sha256.is_none()
     {
         return Err("The reviewed update artifact is stale or lacks a published checksum.".into());
     }

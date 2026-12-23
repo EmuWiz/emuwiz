@@ -184,6 +184,36 @@ pub(super) fn move_entry(source: &Path, destination: &Path) -> Result<(), Update
     a.sync().and_then(|_| b.sync()).map_err(|e| UpdateExecutionError::NeedsReconciliation(format!("entry moved but directory durability is uncertain ({e}); inspect/recover the recorded operation")))
 }
 
+/// Swaps two entries in ONE kernel step (`RENAME_EXCHANGE`): at no moment is
+/// either name missing. `Ok(true)` when swapped; `Ok(false)` when the file
+/// system cannot do it, with nothing changed.
+pub(super) fn exchange_entries(a: &Path, b: &Path) -> Result<bool, UpdateExecutionError> {
+    let first = Slot::open(a)?;
+    let second = Slot::open(b)?;
+    let from = CString::new(first.name.as_bytes()).map_err(io_err)?;
+    let to = CString::new(second.name.as_bytes()).map_err(io_err)?;
+    // SAFETY: both names are single components, and both directory FDs stay live.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            first.parent.as_raw_fd(),
+            from.as_ptr(),
+            second.parent.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
+            _ => Err(io_err(error)),
+        };
+    }
+    first.sync().and_then(|_| second.sync()).map_err(|e| UpdateExecutionError::NeedsReconciliation(format!("entries swapped but directory durability is uncertain ({e}); inspect/recover the recorded operation")))?;
+    Ok(true)
+}
+
 /// Exclusion for one installation directory, held by the kernel.
 ///
 /// The lock is an advisory `flock` on the **pinned installation directory's own

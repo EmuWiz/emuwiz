@@ -25,10 +25,16 @@ use crate::emulator_inventory::{
 };
 
 pub const MAX_METADATA_BYTES: usize = 64 * 1024;
+/// A release's own listing (every file it offers, e.g. Amiberry's) is bigger than a record.
+const MAX_RELEASE_BYTES: usize = 2 * 1024 * 1024;
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// A large AppImage on a slow line must not be cut off after a minute: asking
+/// and answering stay quick (30 s each), while the whole download has a long ceiling.
+const DOWNLOAD_CEILING: Duration = Duration::from_secs(20 * 60);
+const DOWNLOAD_ANSWER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum UpdateStatus {
@@ -289,7 +295,9 @@ impl UpdateDownloader for HttpsUpdateDownloader {
                 .https_only(true)
                 .max_redirects(0)
                 .http_status_as_error(false)
-                .timeout_global(Some(UPDATE_TIMEOUT))
+                .timeout_global(Some(DOWNLOAD_CEILING))
+                .timeout_connect(Some(DOWNLOAD_ANSWER))
+                .timeout_recv_response(Some(DOWNLOAD_ANSWER))
         })
         .new_agent();
         let mut current = url.to_string();
@@ -655,6 +663,8 @@ enum Fault {
     Crash(UpdateTransactionState),
     FailPublishRename,
     FailRestoreRename,
+    /// Tests only: take the one-step swap (the other tests exercise the fallback).
+    UseExchange,
     CrashBoundary(MutationBoundary),
 }
 
@@ -1137,90 +1147,144 @@ where
     crashed(UpdateTransactionState::Applying)?;
     lock.check()?;
     paths.check()?;
-    if let Err(error) = move_noreplace(&plan.target_path, &plan.rollback_path) {
-        if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
-            return Err(error);
-        }
-        return Err(fail_before_publication(&mut journal, &staging, error));
-    }
-    crashed_boundary(MutationBoundary::OriginalMoved)?;
-    // The preserved copy must be exactly the file that was reviewed.
-    match observe(&plan.rollback_path) {
-        Ok(Observed::Hash(ref backup))
-            if *backup == plan.target_sha256
-                && file_identity(&plan.rollback_path).ok() == journal.original_identity => {}
-        other => {
-            // The target changed between the check and the move: what we
-            // moved is someone else's file.  Give it back untouched.
-            let cause = UpdateExecutionError::Stale;
-            let note = format!(
-                "preserved copy did not match the reviewed file ({})",
-                other
-                    .as_ref()
-                    .map(describe)
-                    .unwrap_or_else(|e| e.to_string())
-            );
-            journal.failure = Some(note);
-            return match move_noreplace(&plan.rollback_path, &plan.target_path) {
-                Ok(()) => Err(fail_before_publication(&mut journal, &staging, cause)),
-                Err(error) => {
-                    let message = format!(
-                        "target changed during update and could not be restored ({error}); it is preserved at {}",
-                        plan.rollback_path.display()
-                    );
-                    mark_failed(
-                        &mut journal,
-                        UpdateTransactionState::NeedsReconciliation,
-                        &message,
-                    );
-                    Err(UpdateExecutionError::NeedsReconciliation(message))
-                }
-            };
-        }
-    }
-    journal.state = UpdateTransactionState::BackupMoved;
-    if let Err(error) = persist_journal(&journal) {
-        return Err(compensate(
-            &mut journal,
-            &staging,
-            error,
-            paths,
-            lock,
-            quiescence,
-        ));
-    }
-    crashed(UpdateTransactionState::BackupMoved)?;
-    if let Err(cause) = lock.check().and_then(|_| paths.check()) {
-        return Err(partial_failure(&mut journal, "Update", &cause));
-    }
-    // Download ownership and bytes must still match immediately before publication.
-    if !matches_file(&staging, &journal.published_sha256, journal.staged_identity)? {
-        return Err(compensate(
-            &mut journal,
-            &staging,
-            UpdateExecutionError::Stale,
-            paths,
-            lock,
-            quiescence,
-        ));
-    }
-    let published = if fault_hit(Fault::FailPublishRename) {
-        Err(io_err("injected publish failure"))
+    // One kernel step swaps the new program into place: at no moment is there
+    // no program at the install path. Where the file system cannot, the old way
+    // (move the original aside, then the new one in) is used below.
+    let swapped = if cfg!(test) && !fault_hit(Fault::UseExchange) {
+        false
     } else {
-        move_noreplace(&staging, &plan.target_path)
-    };
-    if let Err(error) = published {
-        if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
-            return Err(error);
+        match safety::exchange_entries(&staging, &plan.target_path) {
+            Ok(done) => done,
+            Err(error) => {
+                if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
+                    return Err(error);
+                }
+                return Err(fail_before_publication(&mut journal, &staging, error));
+            }
         }
-        return Err(compensate(
-            &mut journal,
-            &staging,
-            error,
-            paths,
-            lock,
-            quiescence,
-        ));
+    };
+    if swapped {
+        crashed_boundary(MutationBoundary::OriginalMoved)?;
+        // The staging name now holds the original: keep it where Undo looks.
+        if let Err(error) = move_noreplace(&staging, &plan.rollback_path) {
+            let message = format!(
+                "the new program is in place, but the old one could not be moved to {} ({error}); it is still at {}. Run recovery",
+                plan.rollback_path.display(),
+                staging.display()
+            );
+            mark_failed(
+                &mut journal,
+                UpdateTransactionState::NeedsReconciliation,
+                &message,
+            );
+            return Err(UpdateExecutionError::NeedsReconciliation(message));
+        }
+        let kept_is_the_original = matches!(observe(&plan.rollback_path), Ok(Observed::Hash(ref h)) if *h == plan.target_sha256)
+            && file_identity(&plan.rollback_path).ok() == journal.original_identity;
+        if !kept_is_the_original {
+            let message = format!(
+                "the kept copy at {} is not the file that was reviewed; both files were preserved",
+                plan.rollback_path.display()
+            );
+            mark_failed(
+                &mut journal,
+                UpdateTransactionState::NeedsReconciliation,
+                &message,
+            );
+            return Err(UpdateExecutionError::NeedsReconciliation(message));
+        }
+        journal.state = UpdateTransactionState::BackupMoved;
+        if let Err(error) = persist_journal(&journal) {
+            return Err(UpdateExecutionError::NeedsReconciliation(format!(
+                "the update was swapped in but its record could not be saved ({error}); run recovery"
+            )));
+        }
+    } else {
+        if let Err(error) = move_noreplace(&plan.target_path, &plan.rollback_path) {
+            if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
+                return Err(error);
+            }
+            return Err(fail_before_publication(&mut journal, &staging, error));
+        }
+        crashed_boundary(MutationBoundary::OriginalMoved)?;
+        // The preserved copy must be exactly the file that was reviewed.
+        match observe(&plan.rollback_path) {
+            Ok(Observed::Hash(ref backup))
+                if *backup == plan.target_sha256
+                    && file_identity(&plan.rollback_path).ok() == journal.original_identity => {}
+            other => {
+                // The target changed between the check and the move: what we
+                // moved is someone else's file.  Give it back untouched.
+                let cause = UpdateExecutionError::Stale;
+                let note = format!(
+                    "preserved copy did not match the reviewed file ({})",
+                    other
+                        .as_ref()
+                        .map(describe)
+                        .unwrap_or_else(|e| e.to_string())
+                );
+                journal.failure = Some(note);
+                return match move_noreplace(&plan.rollback_path, &plan.target_path) {
+                    Ok(()) => Err(fail_before_publication(&mut journal, &staging, cause)),
+                    Err(error) => {
+                        let message = format!(
+                            "target changed during update and could not be restored ({error}); it is preserved at {}",
+                            plan.rollback_path.display()
+                        );
+                        mark_failed(
+                            &mut journal,
+                            UpdateTransactionState::NeedsReconciliation,
+                            &message,
+                        );
+                        Err(UpdateExecutionError::NeedsReconciliation(message))
+                    }
+                };
+            }
+        }
+        journal.state = UpdateTransactionState::BackupMoved;
+        if let Err(error) = persist_journal(&journal) {
+            return Err(compensate(
+                &mut journal,
+                &staging,
+                error,
+                paths,
+                lock,
+                quiescence,
+            ));
+        }
+        crashed(UpdateTransactionState::BackupMoved)?;
+        if let Err(cause) = lock.check().and_then(|_| paths.check()) {
+            return Err(partial_failure(&mut journal, "Update", &cause));
+        }
+        // Download ownership and bytes must still match immediately before publication.
+        if !matches_file(&staging, &journal.published_sha256, journal.staged_identity)? {
+            return Err(compensate(
+                &mut journal,
+                &staging,
+                UpdateExecutionError::Stale,
+                paths,
+                lock,
+                quiescence,
+            ));
+        }
+        let published = if fault_hit(Fault::FailPublishRename) {
+            Err(io_err("injected publish failure"))
+        } else {
+            move_noreplace(&staging, &plan.target_path)
+        };
+        if let Err(error) = published {
+            if matches!(error, UpdateExecutionError::NeedsReconciliation(_)) {
+                return Err(error);
+            }
+            return Err(compensate(
+                &mut journal,
+                &staging,
+                error,
+                paths,
+                lock,
+                quiescence,
+            ));
+        }
     }
     crashed_boundary(MutationBoundary::PublishedMoved)?;
     if let Some(parent) = plan.target_path.parent() {
@@ -1843,6 +1907,24 @@ where
                 journal.staged_path = None;
                 persist_verified_terminal(&journal)?;
                 return Ok(journal);
+            } else if journal.state == S::Applying
+                && target == published
+                && backup == Observed::Missing
+                && let Some(stage) = journal.staged_path.clone()
+                && matches_file(&stage, &journal.original_sha256, journal.original_identity)?
+                && matches_file(
+                    &paths.target,
+                    &journal.published_sha256,
+                    journal.staged_identity,
+                )?
+            {
+                // The one-step swap happened and the process stopped before the
+                // old program was moved to its kept place: finish that move.
+                move_noreplace(&stage, &paths.backup)?;
+                journal.state = S::Published;
+                journal.staged_path = None;
+                persist_verified_terminal(&journal)?;
+                return Ok(journal);
             } else if !(target == original
                 && backup == Observed::Missing
                 && matches_file(
@@ -2035,10 +2117,10 @@ impl OfficialMetadataProvider {
         response
             .body_mut()
             .as_reader()
-            .take((MAX_METADATA_BYTES + 1) as u64)
+            .take((MAX_RELEASE_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|e| MetadataError::Offline(e.to_string()))?;
-        if bytes.len() > MAX_METADATA_BYTES {
+        if bytes.len() > MAX_RELEASE_BYTES {
             return Err(MetadataError::Malformed(
                 "metadata response exceeded size limit".into(),
             ));
@@ -3587,6 +3669,41 @@ mod tests {
             .eligibility,
             UpdateExecutionEligibility::UnsupportedInstallType
         );
+    }
+
+    #[test]
+    fn the_one_step_swap_applies_and_undoes() {
+        let f = fixture();
+        let journal = with_fault(Fault::UseExchange, || run(&f, stopped).unwrap());
+        assert_eq!(journal.state, UpdateTransactionState::Published);
+        assert_eq!(target(&f), NEW);
+        assert_eq!(fs::read(&f.plan.rollback_path).unwrap(), OLD);
+        no_leftovers(&f);
+        rollback_staged_update(&journal, stopped).unwrap();
+        assert_eq!(target(&f), OLD);
+    }
+
+    #[test]
+    fn a_stop_right_after_the_swap_is_finished_by_recovery_with_no_gap_in_between() {
+        let f = fixture();
+        let err = with_faults(
+            &[
+                Fault::UseExchange,
+                Fault::CrashBoundary(MutationBoundary::OriginalMoved),
+            ],
+            || run(&f, stopped).unwrap_err(),
+        );
+        assert!(matches!(err, UpdateExecutionError::Io(_)), "{err:?}");
+        // At every moment of the stop a program was at the install path.
+        assert_eq!(target(&f), NEW);
+        let records = discover_update_records(&f.installation.installation_root);
+        assert_eq!(records.len(), 1);
+        let recovered = recover_update(&records[0].path, stopped).unwrap();
+        assert_eq!(recovered.state, UpdateTransactionState::Published);
+        assert_eq!(target(&f), NEW);
+        assert_eq!(fs::read(&f.plan.rollback_path).unwrap(), OLD);
+        rollback_staged_update(&recovered, stopped).unwrap();
+        assert_eq!(target(&f), OLD);
     }
 
     #[test]
