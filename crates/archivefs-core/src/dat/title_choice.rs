@@ -164,6 +164,9 @@ pub enum NoChoiceKind {
     /// The only catalogue records for the file's exact contents are ones the
     /// catalogue itself marks `baddump` or `nodump`.
     BadDump,
+    /// Only `nodump` records match: the catalogue has no good dump of this
+    /// content to compare with.
+    NoDump,
     /// A disc whose first track matches a catalogue disc but whose other
     /// tracks do not, or whose catalogue entry marks a track as a bad dump.
     PartOfDisc,
@@ -178,7 +181,15 @@ pub fn no_choice_kind(identity: &PersistedLibraryDatIdentity) -> Option<NoChoice
         return None;
     };
     Some(if detail.contains(super::audit::UNVERIFIABLE_MARK) {
-        NoChoiceKind::BadDump
+        // Each matched record ends with its own status label, from the
+        // catalogue's `status` field (never from the name).
+        let bad = format!("({})", super::audit::DumpStatus::BadDump.label());
+        let no = format!("({})", super::audit::DumpStatus::NoDump.label());
+        if detail.contains(&no) && !detail.contains(&bad) {
+            NoChoiceKind::NoDump
+        } else {
+            NoChoiceKind::BadDump
+        }
     } else if detail == super::chd_track_audit::FIRST_TRACK_ONLY
         || detail == super::chd_track_audit::TRACK_BAD_DUMP
     {
@@ -194,6 +205,7 @@ pub fn no_choice_kind(identity: &PersistedLibraryDatIdentity) -> Option<NoChoice
 pub fn no_choice_sentence(identity: &PersistedLibraryDatIdentity) -> Option<String> {
     Some(match no_choice_kind(identity)? {
         NoChoiceKind::BadDump => "The catalogue knows this exact file, but lists it as a bad dump, so EmuWiz does not mark it as verified. You can still play it.".to_string(),
+        NoChoiceKind::NoDump => "The catalogue lists this file only as a placeholder: it has no good dump to compare with, so EmuWiz does not mark it as verified. You can still play it.".to_string(),
         NoChoiceKind::PartOfDisc => "Only the first track matches the disc in the catalogue; the others differ, so the disc is not verified. It may be another version of the game or an incomplete copy.".to_string(),
         NoChoiceKind::Other => match &identity.verification_state {
             DatVerificationState::Conflicting { detail } => {

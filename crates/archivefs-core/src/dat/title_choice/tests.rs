@@ -203,3 +203,23 @@ fn a_bad_dump_or_a_part_of_a_disc_offers_no_choice_and_says_why() {
     assert_eq!(no_choice_kind(&same_bytes()), None);
     assert!(match_case(&bad, "x.gba").is_none());
 }
+
+#[test]
+fn results_saved_by_dev_10_5_are_recognised_and_nodump_gets_its_own_sentence() {
+    // A detail text exactly as dev.10.5 saved it (taken from a real library).
+    let saved = "the only catalogue record(s) matching this file's cryptographic hash are marked unverifiable: Advanced Music Player (USA) (Unl) [b] / Advanced Music Player (USA) (Unl) [b].gba (baddump); a bad dump or a missing dump is never a verified identity";
+    assert_eq!(
+        no_choice_kind(&conflicting(saved)),
+        Some(NoChoiceKind::BadDump)
+    );
+    let placeholder = saved.replace("(baddump)", "(nodump)");
+    let kind = no_choice_kind(&conflicting(&placeholder));
+    assert_eq!(kind, Some(NoChoiceKind::NoDump));
+    let sentence = no_choice_sentence(&conflicting(&placeholder)).unwrap();
+    assert!(!sentence.contains("bad dump") && sentence.contains("placeholder"));
+    let disc = "The first track matches a catalogue disc, but the disc's other tracks do not";
+    assert_eq!(
+        no_choice_kind(&conflicting(disc)),
+        Some(NoChoiceKind::PartOfDisc)
+    );
+}
