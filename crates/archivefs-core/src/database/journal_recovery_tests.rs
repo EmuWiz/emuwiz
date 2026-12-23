@@ -8,8 +8,8 @@ use rusqlite::Connection;
 
 use super::Database;
 use super::journal_recovery::{
-    JournalRecoveryState, apply_journal_recovery, prepare_journal_recovery,
-    read_journal_recovery_receipt,
+    JournalRecoveryCheck, JournalRecoveryState, apply_journal_recovery, check_journal_recovery,
+    journal_recoveries, prepare_journal_recovery, read_journal_recovery_receipt,
 };
 
 const ROWS: usize = 400;
@@ -845,4 +845,94 @@ fn an_undo_cut_off_after_the_journal_went_back_is_finished_by_undoing_again() {
     assert_eq!(finished.state, JournalRecoveryState::Undone);
     assert!(!finished.undo.unwrap().changed_since_recovery);
     assert_eq!(library_files(temp.path()), originals);
+}
+
+fn recovery_folder_count(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains(".journal-recovery-")
+        })
+        .count()
+}
+
+/// The check runs by itself at every start: it must not copy the library
+/// again each time, and what it gives back must still repair the library.
+#[test]
+fn a_repeated_check_reuses_the_checked_copy_and_changes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let before = library_files(temp.path());
+    let JournalRecoveryCheck::Ready(first) = check_journal_recovery(&database).unwrap() else {
+        panic!("the copy recovers");
+    };
+    let JournalRecoveryCheck::Ready(second) = check_journal_recovery(&database).unwrap() else {
+        panic!("the copy recovers");
+    };
+    assert_eq!(first, second);
+    assert_eq!(recovery_folder_count(temp.path()), 1);
+    assert_eq!(library_files(temp.path()), before);
+    let applied = apply_journal_recovery(&database, &second.recovery_dir).unwrap();
+    assert_eq!(applied.state, JournalRecoveryState::Applied);
+    assert_eq!(committed_rows(&database), ROWS as i64);
+}
+
+#[test]
+fn a_checked_copy_that_no_longer_matches_is_not_reused() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    let JournalRecoveryCheck::Ready(first) = check_journal_recovery(&database).unwrap() else {
+        panic!("the copy recovers");
+    };
+    let kept = first.recovery_dir.join("recovered/library.sqlite3");
+    let mut bytes = fs::read(&kept).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&kept, bytes).unwrap();
+    let JournalRecoveryCheck::Ready(second) = check_journal_recovery(&database).unwrap() else {
+        panic!("the copy recovers");
+    };
+    assert_ne!(first.recovery_dir, second.recovery_dir);
+    assert!(first.recovery_dir.exists(), "nothing is deleted");
+    assert_eq!(journal_recoveries(&database).len(), 2);
+}
+
+/// A copy that does not recover is said once, found again without another
+/// copy, and never becomes something that can be applied.
+#[test]
+fn a_copy_that_does_not_recover_is_remembered_and_cannot_be_applied() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = interrupted_library(temp.path(), true);
+    // Everything after the first page is damaged, and the journal does not
+    // hold those pages: it is cut to its header.
+    let mut bytes = fs::read(&database).unwrap();
+    for byte in &mut bytes[4096..] {
+        *byte = 0x5a;
+    }
+    fs::write(&database, bytes).unwrap();
+    let journal = fs::read(journal_of(&database)).unwrap();
+    fs::write(journal_of(&database), &journal[..512]).unwrap();
+    let before = library_files(temp.path());
+    let JournalRecoveryCheck::CopyFailed {
+        recovery_dir,
+        reason,
+    } = check_journal_recovery(&database).unwrap()
+    else {
+        panic!("a damaged copy must not pass");
+    };
+    assert_eq!(
+        check_journal_recovery(&database).unwrap(),
+        JournalRecoveryCheck::CopyFailed {
+            recovery_dir: recovery_dir.clone(),
+            reason,
+        }
+    );
+    assert_eq!(recovery_folder_count(temp.path()), 1);
+    assert!(journal_recoveries(&database).is_empty());
+    assert!(apply_journal_recovery(&database, &recovery_dir).is_err());
+    assert_eq!(library_files(temp.path()), before);
 }

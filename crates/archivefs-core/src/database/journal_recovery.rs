@@ -42,6 +42,8 @@ use crate::{ArchiveFsError, Result};
 
 const RECEIPT_FORMAT: u32 = 1;
 const RECEIPT_NAME: &str = "receipt.json";
+/// Written instead of a receipt when the recovered copy did not pass.
+const CHECK_FAILED_NAME: &str = "check-failed.json";
 /// A lock released a moment ago can still look held for a few milliseconds
 /// (a process being spawned elsewhere briefly shares the descriptor).
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -93,6 +95,29 @@ pub struct JournalRecoveryUndo {
     pub set_aside_journal: Option<PreservedFile>,
     /// Whether the library had changed since the recovery was applied.
     pub changed_since_recovery: bool,
+}
+
+/// The preserved pair whose recovered copy did not pass its check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FailedCheck {
+    format: u32,
+    database_path: PathBuf,
+    database: PreservedFile,
+    journal: PreservedFile,
+    reason: String,
+}
+
+/// What [`check_journal_recovery`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalRecoveryCheck {
+    /// A checked recovery is ready to be applied.
+    Ready(Box<JournalRecoveryReceipt>),
+    /// The copy did not recover cleanly, so applying is not offered. The
+    /// library was not changed; the preserved pair is in `recovery_dir`.
+    CopyFailed {
+        recovery_dir: PathBuf,
+        reason: String,
+    },
 }
 
 /// The durable record of one recovery, kept beside the preserved files.
@@ -598,6 +623,84 @@ fn sqlite_rollback_and_check(database: &Path) -> Result<(i64, BTreeMap<String, u
 /// read. Creates one recovery folder beside the database.
 pub fn prepare_journal_recovery(database_path: &Path) -> Result<JournalRecoveryReceipt> {
     let _lock = UpgradeLock::acquire_waiting(database_path, LOCK_WAIT)?;
+    match prepare_locked(database_path)? {
+        JournalRecoveryCheck::Ready(receipt) => Ok(*receipt),
+        JournalRecoveryCheck::CopyFailed { reason, .. } => Err(refuse(reason)),
+    }
+}
+
+/// [`prepare_journal_recovery`] for a check that runs by itself, so perhaps
+/// at every start: when the library and its journal are still byte for byte
+/// a pair that was checked before, that result is given again and nothing is
+/// copied. Changes nothing in the library.
+pub fn check_journal_recovery(database_path: &Path) -> Result<JournalRecoveryCheck> {
+    let _lock = UpgradeLock::acquire_waiting(database_path, LOCK_WAIT)?;
+    require_recoverable_state(database_path)?;
+    let prepared: Vec<_> = journal_recoveries(database_path)
+        .into_iter()
+        .filter(|receipt| receipt.state == JournalRecoveryState::Prepared)
+        .collect();
+    let failed = failed_checks(database_path);
+    if !prepared.is_empty() || !failed.is_empty() {
+        let live = (
+            hash_file(database_path)?,
+            hash_file(&sidecar(database_path, "-journal"))?,
+        );
+        for receipt in prepared.into_iter().rev() {
+            if (&receipt.database, &receipt.journal) == (&live.0, &live.1)
+                && preserved_as_recorded(&receipt)
+            {
+                return Ok(JournalRecoveryCheck::Ready(Box::new(receipt)));
+            }
+        }
+        for (recovery_dir, check) in failed {
+            if (&check.database, &check.journal) == (&live.0, &live.1) {
+                return Ok(JournalRecoveryCheck::CopyFailed {
+                    recovery_dir,
+                    reason: check.reason,
+                });
+            }
+        }
+    }
+    prepare_locked(database_path)
+}
+
+/// Whether the preserved pair and the checked copy still are what `receipt`
+/// says. Applying verifies the same again.
+fn preserved_as_recorded(receipt: &JournalRecoveryReceipt) -> bool {
+    let Some(name) = receipt.database_path.file_name() else {
+        return false;
+    };
+    let original = receipt.recovery_dir.join("original").join(name);
+    let recovered = receipt.recovery_dir.join("recovered").join(name);
+    let is = |path: &Path, expected: &PreservedFile| {
+        hash_file(path).is_ok_and(|found| &found == expected)
+    };
+    is(&original, &receipt.database)
+        && is(&sidecar(&original, "-journal"), &receipt.journal)
+        && is(&recovered, &receipt.recovered)
+}
+
+/// Recovery folders of `database_path` whose copy did not pass its check.
+fn failed_checks(database_path: &Path) -> Vec<(PathBuf, FailedCheck)> {
+    recovery_folders(database_path)
+        .into_iter()
+        .filter_map(|folder| {
+            let mut bytes = Vec::new();
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(folder.join(CHECK_FAILED_NAME))
+                .and_then(|file| file.take(1024 * 1024).read_to_end(&mut bytes))
+                .ok()?;
+            let check: FailedCheck = serde_json::from_slice(&bytes).ok()?;
+            (check.format == RECEIPT_FORMAT && check.database_path == database_path)
+                .then_some((folder, check))
+        })
+        .collect()
+}
+
+fn prepare_locked(database_path: &Path) -> Result<JournalRecoveryCheck> {
     if !database_path.is_absolute() || database_path.to_str().is_none() {
         return Err(refuse(
             "the library database path must be absolute and valid UTF-8 for a recovery receipt \
@@ -720,17 +823,42 @@ pub fn prepare_journal_recovery(database_path: &Path) -> Result<JournalRecoveryR
         ));
     }
     sync_dir(&recovered_dir)?;
-    let (schema_version, saved_dat_rows) = sqlite_rollback_and_check(&work)?;
-    if journal_state::rollback_journal_state(&work)?
-        == (RollbackJournalState::LiveHeader {
-            bytes: journal.bytes,
-        })
-    {
-        return Err(refuse(
-            "SQLite did not treat the journal as an interrupted write on the copy. Follow \
-             docs/DATABASE_RECOVERY.md. Nothing was changed.",
-        ));
-    }
+    let checked = sqlite_rollback_and_check(&work).and_then(|found| {
+        if journal_state::rollback_journal_state(&work)?
+            == (RollbackJournalState::LiveHeader {
+                bytes: journal.bytes,
+            })
+        {
+            return Err(refuse(
+                "SQLite did not treat the journal as an interrupted write on the copy. Follow \
+                 docs/DATABASE_RECOVERY.md. Nothing was changed.",
+            ));
+        }
+        Ok(found)
+    });
+    let (schema_version, saved_dat_rows) = match checked {
+        Ok(found) => found,
+        Err(error) => {
+            // Remembered, so that the same pair is not copied and checked
+            // again at every start. Not being able to write it changes
+            // nothing about the answer.
+            let reason = error.to_string();
+            let failed = FailedCheck {
+                format: RECEIPT_FORMAT,
+                database_path: database_path.to_path_buf(),
+                database,
+                journal,
+                reason: reason.clone(),
+            };
+            if let Err(error) = write_failed_check(&recovery_dir, &failed) {
+                log::warn!("library recovery: the failed check was not recorded: {error}");
+            }
+            return Ok(JournalRecoveryCheck::CopyFailed {
+                recovery_dir,
+                reason,
+            });
+        }
+    };
     let recovered = hash_file(&work)?;
     let opens_as_current_library = schema_version == latest_known_version(MIGRATIONS)
         && Database::open_read_only(&work)
@@ -756,7 +884,18 @@ pub fn prepare_journal_recovery(database_path: &Path) -> Result<JournalRecoveryR
         undo: None,
     };
     write_receipt(&receipt)?;
-    Ok(receipt)
+    Ok(JournalRecoveryCheck::Ready(Box::new(receipt)))
+}
+
+fn write_failed_check(recovery_dir: &Path, failed: &FailedCheck) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(recovery_dir.join(CHECK_FAILED_NAME))?;
+    file.write_all(&serde_json::to_vec_pretty(failed)?)?;
+    file.sync_all()
 }
 
 /// Lets SQLite roll the journal back on the live database, after proving
@@ -939,22 +1078,9 @@ pub fn library_database_open_by(database_path: &Path) -> Result<Vec<u32>> {
 /// Every recovery folder beside `database_path` whose receipt names it,
 /// oldest first. Unreadable folders are skipped. Reads only receipts.
 pub fn journal_recoveries(database_path: &Path) -> Vec<JournalRecoveryReceipt> {
-    let (Some(parent), Some(file_name)) = (database_path.parent(), database_path.file_name())
-    else {
-        return Vec::new();
-    };
-    let mut prefix = file_name.to_os_string();
-    prefix.push(".journal-recovery-");
-    let prefix = prefix.to_string_lossy().into_owned();
-    let Ok(entries) = fs::read_dir(parent) else {
-        return Vec::new();
-    };
-    let mut receipts: Vec<JournalRecoveryReceipt> = entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| {
-            let folder = entry.path();
+    let mut receipts: Vec<JournalRecoveryReceipt> = recovery_folders(database_path)
+        .into_iter()
+        .filter_map(|folder| {
             read_journal_recovery_receipt(&folder)
                 .ok()
                 .filter(|receipt| {
@@ -968,6 +1094,60 @@ pub fn journal_recoveries(database_path: &Path) -> Vec<JournalRecoveryReceipt> {
             .then_with(|| a.recovery_dir.cmp(&b.recovery_dir))
     });
     receipts
+}
+
+/// This user's processes, other than this one, whose open files cannot be
+/// looked at, so that [`library_database_open_by`] cannot speak for them.
+/// Processes of other users are not counted. Those in another PID namespace
+/// are not visible at all.
+pub fn own_processes_not_inspectable() -> usize {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    processes
+        .flatten()
+        .filter(|process| {
+            let name = process.file_name();
+            let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+                return false;
+            };
+            pid != std::process::id()
+                && fs::read_dir(process.path().join("fd"))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+                // The folder's owner is root for a process that forbids being
+                // looked at, so the real user is read from its status.
+                && fs::read_to_string(process.path().join("status")).is_ok_and(|status| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Uid:"))
+                        .and_then(|ids| ids.split_whitespace().next())
+                        .and_then(|id| id.parse::<u32>().ok())
+                        == Some(me)
+                })
+        })
+        .count()
+}
+
+/// Folders beside `database_path` with the name of a recovery of it.
+fn recovery_folders(database_path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(file_name)) = (database_path.parent(), database_path.file_name())
+    else {
+        return Vec::new();
+    };
+    let mut prefix = file_name.to_os_string();
+    prefix.push(".journal-recovery-");
+    let prefix = prefix.to_string_lossy().into_owned();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 #[cfg(test)]

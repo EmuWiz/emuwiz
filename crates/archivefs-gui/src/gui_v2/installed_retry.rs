@@ -43,7 +43,7 @@ pub(super) const PAUSES: [Duration; 4] = [
 ];
 
 /// The one sentence shown when every try failed.
-pub(super) const GAVE_UP: &str = "Some newly installed games could not be added to your library yet; they will appear the next time it loads.";
+pub(super) const GAVE_UP: &str = "EmuWiz could not update your installed games in the library just now; it tries again the next time the library loads.";
 
 /// How a retrier ended, for the window to pick up once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +91,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The shared retrier of the running app.
 pub(super) static RETRIER: LazyLock<Arc<Retrier>> = LazyLock::new(|| Arc::new(Retrier::new()));
+
+/// Whether a change to the library was cut off, so that it opens again only
+/// after its repair. Trying again is no use until then, and there is nothing
+/// to say about installed games: the load after the repair looks again.
+/// Reads only the journal's header and the lock table.
+pub(super) fn needs_repair(path: &Path) -> bool {
+    matches!(
+        archivefs_core::interrupted_write(path),
+        Ok(archivefs_core::InterruptedWrite::NeedsRecovery)
+    )
+}
 
 /// One write of a look's result. `Ok(true)` when it changed the library.
 pub(super) fn write(path: &Path, reports: &[InstalledFolderReport]) -> Result<bool, String> {
@@ -265,6 +276,11 @@ impl Retrier {
                 }
                 Some(Err(error)) => {
                     log::debug!("gui_v2 installed games: retry did not go through: {error}");
+                    if needs_repair(&(job.1).0) {
+                        // Dropped without a word; see `needs_repair`.
+                        self.gave_up_for(job.0);
+                        return;
+                    }
                 }
             }
         }
@@ -279,6 +295,26 @@ impl Retrier {
             );
             self.finish(End::GaveUp);
         }
+    }
+}
+
+/// Puts a rollback journal with a live header beside `path`, as a writer that
+/// was cut off leaves it.
+#[cfg(test)]
+pub(super) fn leave_cut_off_journal(path: &Path) {
+    let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    journal.resize(4096, 1);
+    let mut name = path.as_os_str().to_owned();
+    name.push("-journal");
+    std::fs::write(name, journal).unwrap();
+}
+
+#[cfg(test)]
+impl Retrier {
+    pub(super) fn waits_for(&self, path: &Path) -> bool {
+        lock(&self.pending)
+            .as_ref()
+            .is_some_and(|waiting| (waiting.1).0 == path)
     }
 }
 
@@ -375,6 +411,25 @@ mod tests {
         assert_eq!(wait_for(&retrier), End::GaveUp);
         assert_eq!(retrier.take_end(), None);
         assert!(!retrier.running.load(Ordering::Acquire));
+    }
+
+    /// A library beside the journal of a change that was cut off.
+    #[test]
+    fn a_library_that_needs_repair_is_not_retried_and_nothing_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = library(dir.path());
+        leave_cut_off_journal(&path);
+        assert!(needs_repair(&path));
+        let retrier = Arc::new(Retrier::new());
+        retrier.start(&path, report("NPEB00747"), &FAST);
+        let until = Instant::now() + Duration::from_secs(30);
+        while retrier.running.load(Ordering::Acquire) {
+            assert!(Instant::now() < until, "the retrier kept running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(retrier.take_end(), None, "no message about installed games");
+        assert!(lock(&retrier.pending).is_none());
+        assert!(needs_repair(&path), "the journal is left for the repair");
     }
 
     #[test]

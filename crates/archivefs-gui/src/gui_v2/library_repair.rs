@@ -2,10 +2,16 @@
 //! change to it was cut off (a crash, power loss or forced exit while it was
 //! being saved: a SQLite rollback journal with a live header).
 //!
+//! Everything that changes nothing in the library runs by itself: finding the
+//! cut-off change, the safety copy, and the repair of a second copy with its
+//! check. Only when that worked is the repair offered, in one message with
+//! one button, and only that button changes the library.
+//!
 //! Core does all of the work and every check: `interrupted_write` tells an
-//! interrupted change from a writer still at work, `prepare_journal_recovery`
+//! interrupted change from a writer still at work, `check_journal_recovery`
 //! copies the library file and its journal into a new folder and checks a
-//! recovered copy, `apply_journal_recovery` lets SQLite roll the journal back
+//! recovered copy (or finds the one it made before),
+//! `apply_journal_recovery` lets SQLite roll the journal back
 //! on the library itself and proves the result is the checked copy, and
 //! `undo_journal_recovery` puts the preserved pair back. This module only
 //! decides what to offer, says it in plain words, and runs those calls on a
@@ -65,7 +71,7 @@ impl Step {
     fn label(self) -> &'static str {
         match self {
             Self::Checking => "Checking that nothing else is using your library…",
-            Self::SafetyCopy => "Making a safety copy of your library and checking it…",
+            Self::SafetyCopy => "Checking the safety copy of your library…",
             Self::Repairing => "Undoing the half-finished change…",
             Self::CheckingResult => "Checking your repaired library…",
             Self::Undoing => "Putting your library back as it was before the repair…",
@@ -87,6 +93,8 @@ pub(super) struct Failure {
     /// Undo was refused because the library has changed since the repair
     /// (it would drop those changes).
     pub changed_since_repair: bool,
+    /// The repair did not work on the copy, so it is not offered.
+    pub copy_failed: bool,
     pub technical: String,
 }
 
@@ -105,7 +113,6 @@ pub(super) enum Phase {
     /// Another EmuWiz or program is still saving to the library.
     StillSaving(Option<Holder>),
     Needed(Offer),
-    Confirming(Offer),
     Working(Step),
     Stopped(Failure),
     Repaired(Repaired),
@@ -121,7 +128,9 @@ pub(super) enum Finished {
 
 enum Message {
     Step(Step),
-    Checked(Phase),
+    /// What the check found, and whether some of this person's programs
+    /// could not be looked at.
+    Checked(Phase, bool),
     Repaired(Result<Option<Repaired>, Failure>),
     Undone(Result<Box<JournalRecoveryReceipt>, Failure>),
 }
@@ -136,6 +145,9 @@ pub(super) struct LibraryRepair {
     phase: Option<Phase>,
     /// A sentence shown above the next panel (what an undo did).
     notice: Option<String>,
+    /// Some of this person's programs could not be looked at, so one may
+    /// have the library open unseen.
+    unseen_programs: bool,
     job: Option<Receiver<Message>>,
 }
 
@@ -194,8 +206,9 @@ impl LibraryRepair {
         if self.context.is_none() || self.working() {
             return;
         }
-        if matches!(self.phase(), Phase::Stopped(_) | Phase::Confirming(_)) {
-            // Keep what the person is reading; Retry on it checks again.
+        if matches!(self.phase(), Phase::Stopped(_) | Phase::Needed(_)) {
+            // Keep what the person is reading; Retry on it checks again, and
+            // the repair itself checks everything once more.
             return;
         }
         let Some(database) = self.database() else {
@@ -203,7 +216,10 @@ impl LibraryRepair {
         };
         self.phase = Some(Phase::Checking);
         self.start(move |tx| {
-            let _ = tx.send(Message::Checked(check(&database)));
+            let phase = check(&database);
+            let unseen = matches!(phase, Phase::Needed(_))
+                && archivefs_core::own_processes_not_inspectable() > 0;
+            let _ = tx.send(Message::Checked(phase, unseen));
         });
     }
 
@@ -219,23 +235,16 @@ impl LibraryRepair {
         }
     }
 
-    pub(super) fn ask(&mut self) {
-        if let Phase::Needed(offer) = self.phase().clone() {
-            self.phase = Some(Phase::Confirming(offer));
+    pub(super) fn cancel_undo(&mut self) {
+        if let Phase::ConfirmUndo(repaired) = self.phase().clone() {
+            self.phase = Some(Phase::Repaired(repaired));
         }
     }
 
-    pub(super) fn cancel(&mut self) {
-        match self.phase().clone() {
-            Phase::Confirming(offer) => self.phase = Some(Phase::Needed(offer)),
-            Phase::ConfirmUndo(repaired) => self.phase = Some(Phase::Repaired(repaired)),
-            _ => {}
-        }
-    }
-
-    /// Runs the confirmed repair (or finishes a cut-off one).
-    pub(super) fn confirm(&mut self) {
-        let Phase::Confirming(offer) = self.phase().clone() else {
+    /// The person pressed the one repair button: runs the offered repair (or
+    /// finishes a cut-off one).
+    pub(super) fn repair(&mut self) {
+        let Phase::Needed(offer) = self.phase().clone() else {
             return;
         };
         let Some(database) = self.database() else {
@@ -311,6 +320,7 @@ impl LibraryRepair {
                             folder: None,
                             next: None,
                             changed_since_repair: false,
+                            copy_failed: false,
                             technical: "The repair worker stopped before reporting.".into(),
                         }));
                     }
@@ -319,8 +329,9 @@ impl LibraryRepair {
             };
             match message {
                 Message::Step(step) => self.phase = Some(Phase::Working(step)),
-                Message::Checked(phase) => {
+                Message::Checked(phase, unseen) => {
                     self.job = None;
+                    self.unseen_programs = unseen;
                     self.phase = Some(phase);
                 }
                 Message::Repaired(result) => {
@@ -371,17 +382,64 @@ fn unfinished(database: &Path) -> Option<Offer> {
     }
 }
 
-/// Reads only the journal's header, the lock table and recovery receipts.
+/// How long a check waits for this window's own reads of the library to end.
+const OWN_READS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Finds out what is wrong and tries the repair on a copy. Changes nothing
+/// in the library.
 fn check(database: &Path) -> Phase {
     match archivefs_core::interrupted_write(database) {
         Ok(InterruptedWrite::NeedsRecovery) => {
-            Phase::Needed(unfinished(database).unwrap_or(Offer::Repair))
+            if let Some(offer) = unfinished(database) {
+                return Phase::Needed(offer);
+            }
+            // Another page may just be reading the library file.
+            let until = std::time::Instant::now() + OWN_READS_WAIT;
+            loop {
+                match require_nobody_holds(database) {
+                    Ok(()) => break,
+                    Err(failure)
+                        if failure.holder == Some(Holder::ThisWindow)
+                            && std::time::Instant::now() < until =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    Err(failure) => return Phase::Stopped(failure),
+                }
+            }
+            match checked_copy(database) {
+                Ok(_) => Phase::Needed(Offer::Repair),
+                Err(failure) => Phase::Stopped(failure),
+            }
         }
         Ok(InterruptedWrite::WriterActive) => {
             Phase::StillSaving(crate::library_busy::write_lock_holder(database).map(Holder::of))
         }
         // Not ours: the plain load-failure panel speaks.
         Ok(InterruptedWrite::None) | Err(_) => Phase::Idle,
+    }
+}
+
+/// The recovery whose copy was repaired and checked: the one made before when
+/// the library is still exactly the same, otherwise a new one.
+fn checked_copy(database: &Path) -> Result<PathBuf, Failure> {
+    use archivefs_core::JournalRecoveryCheck;
+    let stopped = |folder, copy_failed, technical| Failure {
+        holder: None,
+        unchanged: true,
+        folder,
+        next: None,
+        changed_since_repair: false,
+        copy_failed,
+        technical,
+    };
+    match archivefs_core::check_journal_recovery(database) {
+        Ok(JournalRecoveryCheck::Ready(receipt)) => Ok(receipt.recovery_dir),
+        Ok(JournalRecoveryCheck::CopyFailed {
+            recovery_dir,
+            reason,
+        }) => Err(stopped(Some(recovery_dir), true, reason)),
+        Err(error) => Err(stopped(None, false, error.to_string())),
     }
 }
 
@@ -393,6 +451,7 @@ fn require_nobody_holds(database: &Path) -> Result<(), Failure> {
         folder: None,
         next: None,
         changed_since_repair: false,
+        copy_failed: false,
         technical,
     };
     match archivefs_core::interrupted_write(database) {
@@ -446,18 +505,7 @@ pub(super) fn run_repair(
     report(Step::SafetyCopy);
     let folder = match offer {
         Offer::FinishRepair(folder) => folder.clone(),
-        _ => {
-            archivefs_core::prepare_journal_recovery(database)
-                .map_err(|error| Failure {
-                    holder: None,
-                    unchanged: true,
-                    folder: None,
-                    next: None,
-                    changed_since_repair: false,
-                    technical: error.to_string(),
-                })?
-                .recovery_dir
-        }
+        _ => checked_copy(database)?,
     };
     report(Step::Repairing);
     let receipt = archivefs_core::apply_journal_recovery(database, &folder).map_err(|error| {
@@ -474,6 +522,7 @@ pub(super) fn run_repair(
                 Offer::Repair
             }),
             changed_since_repair: false,
+            copy_failed: false,
             technical: error.to_string(),
         }
     })?;
@@ -503,6 +552,7 @@ pub(super) fn run_undo(
                 folder: Some(folder.to_path_buf()),
                 next: None,
                 changed_since_repair: false,
+                copy_failed: false,
                 technical: format!("The library database is open in process {}.", holders[0]),
             });
         }
@@ -520,6 +570,7 @@ pub(super) fn run_undo(
             folder: Some(folder.to_path_buf()),
             next: None,
             changed_since_repair: true,
+            copy_failed: false,
             technical: archivefs_core::UNDO_REFUSED_CHANGED_SINCE_REPAIR.into(),
         });
     }
@@ -539,6 +590,7 @@ pub(super) fn run_undo(
                 changed_since_repair: error
                     .to_string()
                     .contains(archivefs_core::UNDO_REFUSED_CHANGED_SINCE_REPAIR),
+                copy_failed: false,
                 technical: error.to_string(),
             }
         })
@@ -547,8 +599,11 @@ pub(super) fn run_undo(
 // ---- Words -----------------------------------------------------------------
 
 pub(super) const NEEDED_HEADING: &str = "Your library needs a quick repair";
-pub(super) const NEEDED: &str = "EmuWiz was closed while it was saving a change to your library, so the change was left half-finished and EmuWiz cannot open your library until it is repaired. The repair undoes that half-finished change, which puts your library back exactly as it was last saved. Your game files are not touched.";
-pub(super) const SAFETY_FIRST: &str = "Before anything is changed, EmuWiz makes a safety copy of your library and checks it. The copy is kept.";
+pub(super) const NEEDED: &str = "EmuWiz was closed while it was saving a change to your library, so the change was left half-finished and EmuWiz cannot open your library until it is repaired. The repair undoes that half-finished change, which puts your library back exactly as it was last saved. Your games and saves are not affected.";
+pub(super) const SAFETY_FIRST: &str = "EmuWiz has already made a safety copy and tried the repair on a second copy, which worked. You can undo the repair afterwards. If EmuWiz was scanning when it closed, scan again afterwards to pick up what that scan had not saved.";
+pub(super) const UNSEEN: &str = "If another EmuWiz window is open, close it first.";
+pub(super) const COPY_FAILED_HEADING: &str = "Your library could not be repaired automatically";
+pub(super) const COPY_FAILED: &str = "EmuWiz tried the repair on a copy of your library, and the copy did not pass its check. So EmuWiz has not repaired your library, and nothing in it was changed. Your games and saves are not affected.";
 pub(super) const REPAIR: &str = "Repair my library";
 pub(super) const FINISH_REPAIR_HEADING: &str = "Your library repair was interrupted";
 pub(super) const FINISH_REPAIR: &str = "A repair of your library started but did not finish. Finishing it completes the same repair from the safety copy that was already made and checked. Your game files are not touched.";
@@ -556,10 +611,7 @@ pub(super) const FINISH_REPAIR_ACTION: &str = "Finish the repair";
 pub(super) const FINISH_UNDO_HEADING: &str = "Undoing the repair was interrupted";
 pub(super) const FINISH_UNDO: &str = "EmuWiz was putting your library back as it was before a repair, and that did not finish. Finishing it completes the undo from the safety copy. Your library as it was after the repair is kept too.";
 pub(super) const FINISH_UNDO_ACTION: &str = "Finish undoing";
-pub(super) const CONFIRM_HEADING: &str = "Repair your library?";
-pub(super) const CONFIRM: &str = "EmuWiz will:\n1. make a safety copy of your library and check it,\n2. undo the half-finished change,\n3. check your repaired library.\nThe half-finished change is not kept. If EmuWiz was scanning your game folders when it closed, scan again afterwards to pick up what that scan had not saved. Close any other EmuWiz windows first.";
-pub(super) const CONFIRM_ACTION: &str = "Repair";
-pub(super) const CHECKING: &str = "Checking your library…";
+pub(super) const CHECKING: &str = "EmuWiz is checking your library. If a repair is needed, it makes a safety copy and tries the repair on a second copy first…";
 pub(super) const WORKING_HEADING: &str = "Repairing your library";
 pub(super) const WORKING_NOTE: &str =
     "You can keep using EmuWiz while this runs. Please do not close it.";
@@ -595,15 +647,9 @@ pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
         Phase::Checking => (CHECKING, String::new()),
         // The load-failure panel's own words (#770) cover a writer at work.
         Phase::StillSaving(_) => return None,
-        Phase::Needed(Offer::Repair) | Phase::Confirming(Offer::Repair) => {
-            (NEEDED_HEADING, format!("{NEEDED}\n\n{SAFETY_FIRST}"))
-        }
-        Phase::Needed(Offer::FinishRepair(_)) | Phase::Confirming(Offer::FinishRepair(_)) => {
-            (FINISH_REPAIR_HEADING, FINISH_REPAIR.into())
-        }
-        Phase::Needed(Offer::FinishUndo(_)) | Phase::Confirming(Offer::FinishUndo(_)) => {
-            (FINISH_UNDO_HEADING, FINISH_UNDO.into())
-        }
+        Phase::Needed(Offer::Repair) => (NEEDED_HEADING, format!("{NEEDED}\n\n{SAFETY_FIRST}")),
+        Phase::Needed(Offer::FinishRepair(_)) => (FINISH_REPAIR_HEADING, FINISH_REPAIR.into()),
+        Phase::Needed(Offer::FinishUndo(_)) => (FINISH_UNDO_HEADING, FINISH_UNDO.into()),
         Phase::Working(Step::Undoing) => (UNDO_WORKING_HEADING, WORKING_NOTE.into()),
         Phase::Working(_) => (WORKING_HEADING, WORKING_NOTE.into()),
         Phase::Stopped(failure) => match &failure.holder {
@@ -612,12 +658,27 @@ pub(super) fn words(phase: &Phase) -> Option<(&'static str, String)> {
                 format!("{} Nothing was changed.", holder_sentence(holder)),
             ),
             None if failure.changed_since_repair => (UNDO_REFUSED_HEADING, UNDO_REFUSED.into()),
+            None if failure.copy_failed => (COPY_FAILED_HEADING, copy_failed_text(failure)),
             None => (STOPPED_HEADING, stopped_text(failure)),
         },
         Phase::Repaired(repaired) | Phase::ConfirmUndo(repaired) => {
             (REPAIRED_HEADING, repaired_text(repaired))
         }
     })
+}
+
+fn copy_failed_text(failure: &Failure) -> String {
+    let mut text = String::from(COPY_FAILED);
+    if let Some(folder) = &failure.folder {
+        text.push_str(&format!(
+            " A safety copy of your library is kept in {}.",
+            folder.display()
+        ));
+    }
+    text.push_str(
+        " The manual recovery steps are in the EmuWiz documentation (DATABASE_RECOVERY.md).",
+    );
+    text
 }
 
 fn stopped_text(failure: &Failure) -> String {
@@ -699,20 +760,22 @@ fn technical_of(phase: &Phase) -> Option<String> {
 
 /// The one button on a stopped card. A refused Undo (the library changed
 /// since the repair) is not retried: trying again would be refused again,
-/// so it closes the card and the library stays as it is.
-fn stopped_action(failure: &Failure) -> (&'static str, Choice) {
+/// so it closes the card and the library stays as it is. A repair that did
+/// not work on the copy has no button: the same copy would fail again.
+fn stopped_action(failure: &Failure) -> Option<(&'static str, Choice)> {
     if failure.changed_since_repair {
-        (DONE, Choice::Dismiss)
+        Some((DONE, Choice::Dismiss))
+    } else if failure.copy_failed {
+        None
     } else {
-        ("Try again", Choice::Retry)
+        Some(("Try again", Choice::Retry))
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Choice {
-    Ask,
-    Confirm,
-    Cancel,
+    Repair,
+    CancelUndo,
     Retry,
     AskUndo,
     ConfirmUndo,
@@ -762,10 +825,8 @@ impl App {
             ui.heading(heading);
             ui.label(&text);
             match &phase {
-                Phase::Confirming(_) => {
-                    ui.add_space(6.0);
-                    ui.strong(CONFIRM_HEADING);
-                    ui.label(CONFIRM);
+                Phase::Needed(_) if self.library_repair.unseen_programs => {
+                    ui.label(UNSEEN);
                 }
                 Phase::ConfirmUndo(_) => {
                     ui.add_space(6.0);
@@ -782,28 +843,13 @@ impl App {
                         Offer::FinishUndo(_) => FINISH_UNDO_ACTION,
                     };
                     if primary(ui, label) {
-                        choice = Some(Choice::Ask);
-                    }
-                    if ui.button("Retry").clicked() {
-                        choice = Some(Choice::Retry);
-                    }
-                }
-                Phase::Confirming(offer) => {
-                    let label = match offer {
-                        Offer::Repair => CONFIRM_ACTION,
-                        Offer::FinishRepair(_) => FINISH_REPAIR_ACTION,
-                        Offer::FinishUndo(_) => FINISH_UNDO_ACTION,
-                    };
-                    if primary(ui, label) {
-                        choice = Some(Choice::Confirm);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        choice = Some(Choice::Cancel);
+                        choice = Some(Choice::Repair);
                     }
                 }
                 Phase::Stopped(failure) => {
-                    let (label, chosen) = stopped_action(failure);
-                    if primary(ui, label) {
+                    if let Some((label, chosen)) = stopped_action(failure)
+                        && primary(ui, label)
+                    {
                         choice = Some(chosen);
                     }
                 }
@@ -820,7 +866,7 @@ impl App {
                         choice = Some(Choice::ConfirmUndo);
                     }
                     if ui.button("Cancel").clicked() {
-                        choice = Some(Choice::Cancel);
+                        choice = Some(Choice::CancelUndo);
                     }
                 }
                 Phase::Idle | Phase::StillSaving(_) | Phase::Checking | Phase::Working(_) => {}
@@ -834,9 +880,8 @@ impl App {
             }
         });
         match choice {
-            Some(Choice::Ask) => self.library_repair.ask(),
-            Some(Choice::Confirm) => self.library_repair.confirm(),
-            Some(Choice::Cancel) => self.library_repair.cancel(),
+            Some(Choice::Repair) => self.library_repair.repair(),
+            Some(Choice::CancelUndo) => self.library_repair.cancel_undo(),
             Some(Choice::Retry) => {
                 // A library that has become readable simply loads.
                 self.library_repair.retry();

@@ -191,9 +191,11 @@ fn a_library_left_by_a_killed_writer_is_repaired_undone_and_repaired_again_in_bl
     repair.library_unavailable();
     settle(&mut repair);
     assert_eq!(repair.phase(), &Phase::Needed(Offer::Repair));
-    repair.ask();
-    assert_eq!(repair.phase(), &Phase::Confirming(Offer::Repair));
-    repair.confirm();
+    // The safety copy and the tried repair are there; the library is not
+    // changed until the button is pressed.
+    assert_eq!(library_files(&database), interrupted);
+    assert_eq!(archivefs_core::journal_recoveries(&database).len(), 1);
+    repair.repair();
     assert!(repair.working());
     assert_eq!(settle(&mut repair), Some(Finished::Reload));
     let Phase::Repaired(repaired) = repair.phase().clone() else {
@@ -239,8 +241,7 @@ fn a_library_left_by_a_killed_writer_is_repaired_undone_and_repaired_again_in_bl
     settle(&mut repair);
     assert_eq!(repair.phase(), &Phase::Needed(Offer::Repair));
     assert!(repair.notice().is_some());
-    repair.ask();
-    repair.confirm();
+    repair.repair();
     assert_eq!(settle(&mut repair), Some(Finished::Reload));
     assert!(matches!(repair.phase(), Phase::Repaired(_)));
     assert_eq!(committed_games(&database), GAMES);
@@ -261,9 +262,6 @@ fn a_repair_that_fails_leaves_the_library_byte_for_byte_and_says_so() {
     let mut repair = LibraryRepair::pinned(&context, database.clone());
     repair.library_unavailable();
     settle(&mut repair);
-    repair.ask();
-    repair.confirm();
-    settle(&mut repair);
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
     let Phase::Stopped(failure) = repair.phase().clone() else {
         panic!("{:?}", repair.phase());
@@ -280,8 +278,7 @@ fn a_repair_that_fails_leaves_the_library_byte_for_byte_and_says_so() {
     // The app's reload fails again and asks for a fresh check.
     repair.library_unavailable();
     settle(&mut repair);
-    repair.ask();
-    repair.confirm();
+    repair.repair();
     settle(&mut repair);
     assert!(
         matches!(repair.phase(), Phase::Repaired(_)),
@@ -327,8 +324,7 @@ fn a_repair_cut_off_during_its_last_step_is_finished_not_restarted() {
         &Phase::Needed(Offer::FinishRepair(prepared.recovery_dir.clone()))
     );
     assert_eq!(words(repair.phase()).unwrap().0, FINISH_REPAIR_HEADING);
-    repair.ask();
-    repair.confirm();
+    repair.repair();
     settle(&mut repair);
     let Phase::Repaired(repaired) = repair.phase().clone() else {
         panic!("{:?}", repair.phase());
@@ -350,8 +346,7 @@ fn undo_after_the_library_changed_since_the_repair_is_refused_and_says_why() {
     let mut repair = LibraryRepair::pinned(&context, database.clone());
     repair.library_unavailable();
     settle(&mut repair);
-    repair.ask();
-    repair.confirm();
+    repair.repair();
     assert_eq!(settle(&mut repair), Some(Finished::Reload));
     let Phase::Repaired(repaired) = repair.phase().clone() else {
         panic!("{:?}", repair.phase());
@@ -382,7 +377,7 @@ fn undo_after_the_library_changed_since_the_repair_is_refused_and_says_why() {
     );
     assert!(said.contains("Nothing was changed"), "{said}");
     // Its button closes the card: trying again would only be refused again.
-    assert_eq!(stopped_action(&failure), (DONE, Choice::Dismiss));
+    assert_eq!(stopped_action(&failure), Some((DONE, Choice::Dismiss)));
     repair.dismiss();
     assert_eq!(repair.phase(), &Phase::Idle);
     assert_eq!(library_files(&database), changed);
@@ -412,12 +407,16 @@ fn what_the_player_reads_never_names_the_journal_or_a_command() {
         folder: Some(folder.clone()),
         next,
         changed_since_repair: false,
+        copy_failed: false,
         technical: "rollback journal".into(),
     };
     let phases = [
         Phase::Checking,
         Phase::Needed(Offer::Repair),
-        Phase::Confirming(Offer::Repair),
+        Phase::Stopped(Failure {
+            copy_failed: true,
+            ..failure(None, true, None)
+        }),
         Phase::Needed(Offer::FinishRepair(folder.clone())),
         Phase::Needed(Offer::FinishUndo(folder.clone())),
         Phase::Working(Step::SafetyCopy),
@@ -440,7 +439,7 @@ fn what_the_player_reads_never_names_the_journal_or_a_command() {
     ];
     for phase in &phases {
         let (heading, text) = words(phase).unwrap();
-        for said in [heading, text.as_str(), CONFIRM, CONFIRM_UNDO] {
+        for said in [heading, text.as_str(), UNSEEN, CONFIRM_UNDO] {
             let lower = said.to_lowercase();
             assert!(!lower.contains("journal"), "{phase:?}: {said}");
             assert!(!lower.contains("emuwiz-cli"), "{phase:?}: {said}");
@@ -483,13 +482,16 @@ fn blue_shows_the_repair_in_place_of_the_load_failure_and_holds_loads_while_it_r
     assert!(!has("could not be loaded"), "{shown:?}");
     assert!(!has("emuwiz-cli"), "{shown:?}");
 
-    app.library_repair.ask();
+    assert!(has("Your games and saves are not affected."), "{shown:?}");
+    // The same message where the player is, not only on the Library pages.
+    app.router.current = Route::Home;
     let shown = text(&frame(&context, &mut app, [1280.0, 720.0]));
-    assert!(
-        shown.iter().any(|line| line.contains(CONFIRM_HEADING)),
-        "{shown:?}"
-    );
-    app.library_repair.confirm();
+    let has = |needle: &str| shown.iter().any(|line| line.contains(needle));
+    assert!(has(NEEDED_HEADING), "{shown:?}");
+    assert!(has(REPAIR), "{shown:?}");
+    app.router.current = Route::BrowsePlay;
+    // One press: no further question.
+    app.library_repair.repair();
     // No library load starts beside the repair.
     app.retry_library_load();
     assert!(app.load_job.is_none());
@@ -501,4 +503,47 @@ fn blue_shows_the_repair_in_place_of_the_load_failure_and_holds_loads_while_it_r
     );
     assert!(shown.iter().any(|line| line.contains(UNDO)), "{shown:?}");
     assert_eq!(committed_games(&database), GAMES);
+}
+
+/// The check runs at every start: the same library is not copied again.
+#[test]
+fn checking_again_at_the_next_start_makes_no_second_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let context = egui::Context::default();
+    for _ in 0..2 {
+        let mut repair = LibraryRepair::pinned(&context, database.clone());
+        repair.library_unavailable();
+        settle(&mut repair);
+        assert_eq!(repair.phase(), &Phase::Needed(Offer::Repair));
+    }
+    assert_eq!(archivefs_core::journal_recoveries(&database).len(), 1);
+}
+
+/// A repair that does not work on the copy is said plainly and not offered.
+#[test]
+fn a_repair_that_fails_on_the_copy_is_not_offered() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = killed_mid_write(temp.path());
+    let mut bytes = fs::read(&database).unwrap();
+    for byte in &mut bytes[4096..] {
+        *byte = 0x5a;
+    }
+    fs::write(&database, bytes).unwrap();
+    let journal = fs::read(journal_of(&database)).unwrap();
+    fs::write(journal_of(&database), &journal[..512]).unwrap();
+    let before = library_files(&database);
+    let context = egui::Context::default();
+    let mut repair = LibraryRepair::pinned(&context, database.clone());
+    repair.library_unavailable();
+    settle(&mut repair);
+    let Phase::Stopped(failure) = repair.phase().clone() else {
+        panic!("{:?}", repair.phase());
+    };
+    assert!(failure.copy_failed);
+    assert_eq!(stopped_action(&failure), None);
+    let (heading, said) = words(repair.phase()).unwrap();
+    assert_eq!(heading, COPY_FAILED_HEADING);
+    assert!(said.contains("nothing in it was changed"), "{said}");
+    assert_eq!(library_files(&database), before);
 }

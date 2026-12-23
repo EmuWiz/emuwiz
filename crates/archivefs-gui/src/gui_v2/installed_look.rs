@@ -113,6 +113,10 @@ pub(super) fn record_look(path: &Path, reports: Option<Vec<InstalledFolderReport
     // makes a waiting older result stale, and keeps the others out of the way
     // while it writes.
     let newest = answered.then(|| super::installed_retry::RETRIER.begin_look());
+    if super::installed_retry::needs_repair(path) {
+        log::info!("gui_v2 installed games: not recorded, the library needs its repair first");
+        return;
+    }
     // Nothing installed and nothing known: the database is not opened for
     // writing at all.
     let nothing_found = reports.iter().all(|report| report.records.is_empty());
@@ -218,6 +222,18 @@ mod tests {
             }]
         });
         assert_eq!(found.map(|reports| reports.len()), Some(1));
+    }
+
+    /// The load after the repair looks again, so nothing waits and nothing is
+    /// said about installed games meanwhile.
+    #[test]
+    fn a_library_that_needs_repair_leaves_no_retry_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        drop(Database::open_or_create(&path).unwrap());
+        crate::gui_v2::installed_retry::leave_cut_off_journal(&path);
+        record_look(&path, Some(Vec::new()));
+        assert!(!crate::gui_v2::installed_retry::RETRIER.waits_for(&path));
     }
 
     #[test]
