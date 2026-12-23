@@ -7313,6 +7313,8 @@ fn gui_v2_library_more_row_hides_rare_controls_and_marks_active_ones() {
     let size = [1920.0, 1080.0];
     let context = egui::Context::default();
     let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.loaded = true;
     app.library = Arc::new(Library::new(
         (1..=40)
             .map(|id| archive(id, &format!("Game {id}"), Some("SNES")))

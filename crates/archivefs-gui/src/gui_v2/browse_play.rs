@@ -1270,9 +1270,7 @@ impl App {
             0.0
         };
         let available = ui.available_width();
-        // Measured text runs a little narrower than the drawn buttons: keep
-        // some width free so "Not checked" never runs under Big Picture.
-        let room = available - switch - clear - attention - gap - 24.0;
+        let room = available - switch - clear - attention - gap;
         let search = room.min(300.0);
         let stacked = search < SEARCH_MIN_WIDTH;
         // On one row a longer artwork label may take width from the search,
@@ -1291,7 +1289,11 @@ impl App {
             let menu = measure("View") + gap;
             (available - clear - menu - gap).clamp(SEARCH_MIN_WIDTH.min(available), 300.0)
         } else {
-            search
+            // Measured text runs a little narrower than the drawn buttons:
+            // the search gives up a few points so "Not checked" never runs
+            // under Big Picture (seen at 1280 wide). The labels above were
+            // chosen from the unreduced room, as before.
+            (search - 8.0).max(SEARCH_MIN_WIDTH.min(search))
         };
         let attention_filter = |this: &mut Self, ui: &mut egui::Ui| {
             if !blue {
