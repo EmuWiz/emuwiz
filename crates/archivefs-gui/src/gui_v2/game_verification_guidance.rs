@@ -561,11 +561,16 @@ pub(super) fn explain(
             "A saved audit found no match in the catalogue applicable to this game's system. This does not prove the file is corrupt. Re-check with the appropriate catalogue.",
             Action::Recheck,
         ),
+        // The catalogue already knows this exact file, and only as a bad dump:
+        // another check would find the same, so the person is shown the
+        // evidence, never sent to check again.
+        Some(LibraryDatState::KnownBadDump) => guidance(
+            archivefs_core::dat::title_choice::KNOWN_BAD_DUMP,
+            archivefs_core::dat::title_choice::KNOWN_BAD_DUMP_SENTENCE,
+            Action::Review,
+        ),
         Some(
-            LibraryDatState::Verified
-            | LibraryDatState::Probable
-            | LibraryDatState::Ambiguous
-            | LibraryDatState::KnownBadDump,
+            LibraryDatState::Verified | LibraryDatState::Probable | LibraryDatState::Ambiguous,
         ) => guidance(
             "Audit needs review",
             "The saved evidence is weak, ambiguous or conflicting; it does not establish one exact game identity. Review the evidence before choosing the next audit.",
