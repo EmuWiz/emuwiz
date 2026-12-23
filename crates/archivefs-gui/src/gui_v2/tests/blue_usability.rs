@@ -564,6 +564,13 @@ fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
     );
     assert_eq!(seen(&output, ROW), None);
 
+    // Its games are found to have a catalogue now, so the others are no longer
+    // asked about: a long list becomes one row, which stays where it was.
+    app.auto_identify.games_wait_for_a_catalogue_for_test(&[]);
+    let output = settled(&context, &mut app);
+    let alone = seen(&output, CHOSEN).unwrap_or_else(|| panic!("{:#?}", text(&output)));
+    assert!((alone.min.y - line.min.y).abs() < 1.0, "{line:?} {alone:?}");
+
     // Another change starts to wait while the pointer is on Undo: that adds
     // lines above the list, and the button stays under the pointer.
     let undo = below(&output, line.min.y - 10.0, "Undo").unwrap();

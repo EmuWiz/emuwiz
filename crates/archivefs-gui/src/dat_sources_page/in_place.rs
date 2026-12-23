@@ -4,6 +4,10 @@
 //! The part of the page under the pointer is remembered with its place on the
 //! page, not in the window, so scrolling is never taken for a move. When it is
 //! at another place in the next picture, the page scrolls by as much.
+//!
+//! A part that was pressed is held until the person aims anew. What became of
+//! the press is read there, and it may be lower than before, so that the
+//! pointer is on the next part by then; that one can even leave the list.
 
 use super::egui;
 
@@ -16,6 +20,10 @@ pub(crate) struct InPlace {
     page_top: f32,
     before: Option<Held>,
     now: Option<Held>,
+    /// `before` was pressed, and nobody has aimed anew since.
+    keep: bool,
+    /// The same of `now`.
+    pressed: bool,
 }
 
 fn page_top_id() -> egui::Id {
@@ -36,6 +44,16 @@ impl InPlace {
         let known = noted.filter(|(pass, _)| *pass == ui.ctx().cumulative_pass_nr());
         self.page_top = known.map_or(ui.max_rect().top(), |(_, top)| top);
         self.before = self.now.take().filter(|_| !jumps);
+        self.keep = std::mem::take(&mut self.pressed)
+            && ui.input(|input| {
+                input.pointer.delta() == egui::Vec2::ZERO
+                    && !input.pointer.any_pressed()
+                    && input.smooth_scroll_delta() == egui::Vec2::ZERO
+                    && !input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Key { .. }))
+            });
     }
 
     /// Draws one part. `pressed` says of its answer that it was used, also by
@@ -49,7 +67,9 @@ impl InPlace {
     ) -> R {
         let start = ui.cursor().min;
         let place = start.y - self.page_top;
-        if let Some((_, before)) = self.before.take_if(|(held, _)| held == name)
+        let held = self.before.take_if(|(held, _)| held == name);
+        let still_held = self.keep && held.is_some();
+        if let Some((_, before)) = held
             && (place - before).abs() > 0.5
         {
             ui.scroll_with_delta_animation(
@@ -61,7 +81,11 @@ impl InPlace {
         let answer = draw(ui);
         let end = egui::pos2(ui.max_rect().right(), ui.cursor().min.y);
         let under_pointer = ui.rect_contains_pointer(egui::Rect::from_min_max(start, end));
-        if pressed(&answer) || under_pointer && self.now.is_none() {
+        let pressed = pressed(&answer);
+        if pressed || still_held {
+            self.pressed = true;
+            self.now = Some((name.to_string(), place));
+        } else if under_pointer && self.now.is_none() {
             self.now = Some((name.to_string(), place));
         }
         answer
