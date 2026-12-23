@@ -274,12 +274,138 @@ fn the_person_confirming_a_folder_set_by_name_makes_it_theirs() {
 }
 
 #[test]
-fn nothing_left_to_do_costs_one_small_read() {
+fn nothing_left_to_do_costs_one_query_and_a_later_folder_is_settled_too() {
     let mut lib = Lib::new();
     lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
     auto(&mut lib).unwrap();
-    // Even a folder that appears later waits for the next list version.
-    lib.game("c64/Pac.d64", Some(("Commodore 64", "folder_alias")));
     assert_eq!(auto(&mut lib), None);
+    // A scan that adds an obvious folder later: settled at the next look.
+    lib.game("c64/Pac.d64", Some(("Commodore 64", "folder_alias")));
+    assert_eq!(auto(&mut lib).unwrap().folders, 1);
+    assert_eq!(
+        lib.system_of("c64/Pac.d64").unwrap().1,
+        crate::database::FOLDER_NAME_AUTO_SOURCE
+    );
+}
+
+fn id_of(lib: &Lib, relative: &str) -> i64 {
+    let path = lib.root.join(relative);
+    lib.db
+        .all_folder_games()
+        .unwrap()
+        .into_iter()
+        .find(|game| game.path == path)
+        .unwrap()
+        .archive_id
+}
+
+#[test]
+fn what_a_person_set_is_never_replaced_by_a_folder_name() {
+    use crate::database::{CUSTOM_FOLDER_ALIAS_SOURCE, SOURCE_PLATFORM_ASSIGNMENT_SOURCE};
+    // A source's system, the person's own folder name, and a confirmed folder.
+    for source in [
+        SOURCE_PLATFORM_ASSIGNMENT_SOURCE,
+        CUSTOM_FOLDER_ALIAS_SOURCE,
+        crate::database::CONFIRMED_FOLDER_SOURCE,
+    ] {
+        let mut lib = Lib::new();
+        lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+        lib.game("amiga/Mine.adf", Some(("Commodore 64", source)));
+        auto(&mut lib);
+        assert_eq!(
+            lib.system_of("amiga/Mine.adf"),
+            Some(("Commodore 64".into(), source.into())),
+            "{source} must win over the name"
+        );
+        // And a rescan applying the rules again leaves it.
+        folders::apply(&mut lib.db, &lib.store).unwrap();
+        assert_eq!(
+            lib.system_of("amiga/Mine.adf"),
+            Some(("Commodore 64".into(), source.into())),
+            "{source} after a rescan"
+        );
+    }
+}
+
+#[test]
+fn a_source_set_after_the_automatic_pass_wins_and_stays() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    auto(&mut lib).unwrap();
+    let id = id_of(&lib, "amiga/Ants.adf");
+    lib.db
+        .assign_platform(
+            id,
+            Some("Commodore 64"),
+            crate::database::SOURCE_PLATFORM_ASSIGNMENT_SOURCE,
+        )
+        .unwrap();
+    folders::apply(&mut lib.db, &lib.store).unwrap();
+    assert_eq!(lib.system_of("amiga/Ants.adf").unwrap().0, "Commodore 64");
+}
+
+#[test]
+fn undo_leaves_a_folder_the_person_confirmed_afterwards() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    lib.game("c64/Pac.d64", Some(("Commodore 64", "folder_alias")));
+    auto(&mut lib).unwrap();
+    let folder = lib.root.join("amiga");
+    folders::confirm(&mut lib.db, &lib.store, &[(folder, "Amiga".into())]).unwrap();
+    undo(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    // The person's confirmation stays; the automatic one is taken back.
+    assert_eq!(
+        lib.system_of("amiga/Ants.adf").unwrap().1,
+        "confirmed_folder"
+    );
     assert_eq!(lib.system_of("c64/Pac.d64"), folder_alias("Commodore 64"));
+}
+
+#[test]
+fn a_folder_that_disagrees_with_one_above_or_inside_still_asks() {
+    let mut lib = Lib::new();
+    // The folder above names another system.
+    lib.game("amiga/Arcade/Game.zip", Some(("Arcade", "folder_alias")));
+    // A system folder inside holds games of another system.
+    lib.game("psx/Ants.bin", Some(("PSX", "folder_alias")));
+    lib.game(
+        "psx/Saturn/Rings.bin",
+        Some(("Sega Saturn", "folder_alias")),
+    );
+    assert_eq!(auto(&mut lib), None);
+    assert_eq!(
+        lib.system_of("amiga/Arcade/Game.zip"),
+        folder_alias("Arcade")
+    );
+}
+
+#[test]
+fn the_iigs_and_pc_folders_stay_out_of_the_automatic_pass() {
+    let mut lib = Lib::new();
+    lib.game("apple-iigs/Game.2mg", Some(("Apple II", "folder_alias")));
+    lib.game("pc/Game.exe", Some(("PC", "folder_alias")));
+    assert_eq!(auto(&mut lib), None);
+}
+
+#[test]
+fn an_unreadable_record_does_nothing_instead_of_starting_again() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    std::fs::write(record_path(&lib.db_path), b"{ not json").unwrap();
+    assert!(confirm_named_folders(&mut lib.db, &lib.db_path, &lib.store).is_err());
+    assert!(look_again_if_due(&mut lib.db, &lib.db_path, &lib.store).is_err());
+    assert_eq!(lib.system_of("amiga/Ants.adf"), folder_alias("Amiga"));
+}
+
+#[test]
+fn automatic_rules_are_kept_apart_from_the_persons_file() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    auto(&mut lib).unwrap();
+    // The file an older version reads has no automatic rule in it.
+    let persons = std::fs::read_to_string(&lib.store).unwrap_or_default();
+    assert!(!persons.contains("amiga"), "{persons}");
+    let rules = folders::load(&lib.store).unwrap();
+    assert!(rules.rules.iter().all(|rule| rule.by_name));
+    assert_eq!(rules.rules.len(), 1);
 }

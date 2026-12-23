@@ -4965,14 +4965,18 @@ pub const ARCHIVE_MEMBER_PLATFORM_SOURCE: &str = "archive_member_structure";
 fn provenance_priority(source: &str) -> u8 {
     match source {
         "folder_alias" => 0,
-        CUSTOM_FOLDER_ALIAS_SOURCE => 2,
-        ARCHIVE_MEMBER_PLATFORM_SOURCE => 2,
-        SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 3,
-        CONFIRMED_FOLDER_SOURCE | FOLDER_NAME_AUTO_SOURCE => 4,
-        "header_identity" => 5,
-        ROMM_PLATFORM_SOURCE => 6,
-        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 7,
-        MANUAL_PLATFORM_SOURCE => 8,
+        // The automatic folder-name confirmation sits above the generic
+        // guesses and below every setting a person made (their own folder
+        // name, a source's system, a confirmed folder, a choice per game).
+        FOLDER_NAME_AUTO_SOURCE => 2,
+        CUSTOM_FOLDER_ALIAS_SOURCE => 3,
+        ARCHIVE_MEMBER_PLATFORM_SOURCE => 3,
+        SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 4,
+        CONFIRMED_FOLDER_SOURCE => 5,
+        "header_identity" => 6,
+        ROMM_PLATFORM_SOURCE => 7,
+        VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 8,
+        MANUAL_PLATFORM_SOURCE => 9,
         _ => 1,
     }
 }

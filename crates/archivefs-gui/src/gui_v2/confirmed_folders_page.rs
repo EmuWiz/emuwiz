@@ -165,7 +165,9 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         });
     }
     let note = match action {
-        FolderAction::Load => look_again_note(database_path, &store),
+        // Opening the page only reads: the look at folder names is its own
+        // queued job (`look_at_folder_names`).
+        FolderAction::Load => None,
         FolderAction::UndoFolderNames => {
             let mut database = archivefs_core::Database::open_or_create(database_path)
                 .map_err(|error| error.to_string())?;
@@ -360,7 +362,7 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
     }
     match redetect::confirm_named_folders(&mut database, database_path, store) {
         Ok(Some(done)) => parts.push(format!(
-            "{} folder{} named for their system ({} game{}) were confirmed for you.",
+            "{} folder{} named for their system ({} game{}) were set from their names.",
             done.folders,
             plural(done.folders),
             done.games,
@@ -930,7 +932,7 @@ impl App {
                 if let Some(next) = unsystemed_section(ui, state, busy) {
                     action = Some(next);
                 }
-                page_kit::section_title(ui, "Folders you confirmed");
+                page_kit::section_title(ui, "Folders you confirmed and folders recognised by their name");
                 if state.rules.is_empty() {
                     ui.label("None yet.");
                 }
@@ -944,6 +946,9 @@ impl App {
                     )
                     .on_hover_text(rule.folder.display().to_string());
                     ui.label(archivefs_core::platform::display_name_for(&rule.platform));
+                    if rule.by_name {
+                        ui.label("From the folder's name. You did not confirm this.");
+                    }
                     let tone = if *rule_state == RuleState::Active {
                         Chip::Good
                     } else {
@@ -952,7 +957,10 @@ impl App {
                     page_kit::status_chip(ui, state_text(*rule_state), tone);
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(!busy, egui::Button::new("Undo"))
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(if rule.by_name { "Change" } else { "Undo" }),
+                            )
                             .on_hover_text("Removes this confirmation. Each game gets back the system EmuWiz had before; a system you chose for one game stays.")
                             .clicked()
                         {

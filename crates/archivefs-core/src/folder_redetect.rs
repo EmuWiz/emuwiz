@@ -48,10 +48,10 @@ struct Record {
     /// once, so a folder the person takes back is never confirmed again.
     #[serde(default)]
     auto_seen: Vec<PathBuf>,
-    /// The table version the folder confirmations last ran for: when it is
-    /// the current one, opening the app costs one small file read.
+    /// The list version and number of games the folder confirmations last ran
+    /// for: when both are as now, opening the app costs one small query.
     #[serde(default)]
-    confirmed_for_table: String,
+    confirmed_for: String,
 }
 
 fn record_path(database_path: &Path) -> PathBuf {
@@ -78,11 +78,61 @@ pub fn table_version() -> String {
     format!("{hash:016x}")
 }
 
-fn load(path: &Path) -> Record {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+/// The record, or nothing yet. A record that exists but cannot be read is an
+/// error: nothing is done then, never started again from empty.
+fn load(path: &Path) -> crate::Result<Record> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            crate::ArchiveFsError::Database(format!(
+                "the folder-name record ({}) cannot be read: {error}",
+                path.display()
+            ))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Record::default()),
+        Err(error) => Err(crate::ArchiveFsError::Database(format!(
+            "the folder-name record ({}) cannot be read: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// The list version with the number of games: a look runs again when either
+/// changed (a new list, or a scan that added games), and costs one query when
+/// neither did.
+fn fingerprint(database: &Database) -> crate::Result<String> {
+    Ok(format!(
+        "{}:{}",
+        table_version(),
+        database.count_present_archives()?
+    ))
+}
+
+/// Whether a folder name is one of the Apple IIGS's: until it is a system of
+/// its own, those stay out of the automatic passes.
+fn names_the_iigs(name: &str) -> bool {
+    let text: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    text.contains("iigs") || text.contains("apple2gs")
+}
+
+fn path_names_the_iigs(path: &Path) -> bool {
+    path.components()
+        .any(|part| names_the_iigs(&part.as_os_str().to_string_lossy()))
+}
+
+/// Whether a folder above `folder` is named for another system than
+/// `platform`: the two disagree, so a person is asked.
+fn above_names_another(folder: &Path, platform: &str) -> bool {
+    folder.ancestors().skip(1).any(|above| {
+        above
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .and_then(|name| crate::platform::detect::platform_for_folder_name(&name))
+            .is_some_and(|other| other.id != platform)
+    })
 }
 
 fn save(path: &Path, record: &Record) -> crate::Result<()> {
@@ -133,8 +183,8 @@ pub fn look_again_if_due(
     store: &Path,
 ) -> crate::Result<Option<Looked>> {
     let path = record_path(database_path);
-    let mut record = load(&path);
-    let version = table_version();
+    let mut record = load(&path)?;
+    let version = fingerprint(database)?;
     if record.table == version {
         return Ok(None);
     }
@@ -170,7 +220,7 @@ pub fn look_again_if_due(
 /// Systems whose discs share a format with another system (Xbox and Xbox 360
 /// both use XDVDFS), where a confirmed folder would vouch for a disc's
 /// identity. A folder name never does that on its own: these always ask.
-const NEVER_BY_NAME: &[&str] = &["Xbox", "Xbox360"];
+const NEVER_BY_NAME: &[&str] = &["Xbox", "Xbox360", "PC"];
 
 /// What confirming the folders whose own name is the system's did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -192,56 +242,65 @@ pub fn confirm_named_folders(
     store: &Path,
 ) -> crate::Result<Option<AutoConfirmed>> {
     let path = record_path(database_path);
-    let mut record = load(&path);
-    if record.confirmed_for_table == table_version() {
+    let mut record = load(&path)?;
+    let version = fingerprint(database)?;
+    if record.confirmed_for == version {
         return Ok(None);
     }
-    let candidates = folders::preview(database, store)?;
-    let mut done: Vec<(PathBuf, String)> = Vec::new();
-    let mut games = 0;
-    for candidate in candidates {
+    let mut wanted: Vec<(PathBuf, String)> = Vec::new();
+    for candidate in folders::preview(database, store)? {
         let named_by_itself = candidate
             .folder
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .and_then(|name| crate::platform::detect::platform_for_folder_name(&name))
             .is_some_and(|platform| platform.id == candidate.platform);
+        let iigs = candidate.platform == "Apple II" && path_names_the_iigs(&candidate.folder);
         if !named_by_itself
+            || iigs
             || candidate.games == 0
             || candidate.mixed > 0
+            || candidate.own_folder > 0
             || candidate.replaced > 0
             || NEVER_BY_NAME.contains(&candidate.platform.as_str())
             || candidate.already_confirmed
             || !candidate.reachable()
             || record.auto_seen.contains(&candidate.folder)
+            || above_names_another(&candidate.folder, &candidate.platform)
         {
             continue;
         }
-        match folders::confirm_by_name(
-            database,
-            store,
-            &[(candidate.folder.clone(), candidate.platform.clone())],
-        ) {
-            Ok(applied) if applied.inactive.is_empty() && !applied.cancelled => {
-                games += applied.confirmed;
-                record.auto_seen.push(candidate.folder.clone());
-                done.push((candidate.folder, candidate.platform));
-            }
-            Ok(_) => {}
-            Err(error) => log::warn!("a folder named for its system was not confirmed: {error}"),
-        }
+        wanted.push((candidate.folder, candidate.platform));
     }
-    record.confirmed_for_table = table_version();
+    if wanted.is_empty() {
+        record.confirmed_for = version;
+        save(&path, &record)?;
+        return Ok(None);
+    }
+    // One write for all of them, in batches.
+    let applied = folders::confirm_by_name(database, store, &wanted)?;
+    if applied.cancelled {
+        return Ok(None);
+    }
+    // A folder that was away is not done: it is looked at again later.
+    let done: Vec<(PathBuf, String)> = wanted
+        .into_iter()
+        .filter(|(folder, _)| !applied.inactive.iter().any(|(away, _)| away == folder))
+        .collect();
+    record.confirmed_for = version;
+    record
+        .auto_seen
+        .extend(done.iter().map(|(folder, _)| folder.clone()));
     if done.is_empty() {
         save(&path, &record)?;
         return Ok(None);
     }
     let result = AutoConfirmed {
         folders: done.len(),
-        games,
+        games: applied.confirmed,
     };
     record.last.folders = done;
-    record.last.folder_games = games;
+    record.last.folder_games = applied.confirmed;
     save(&path, &record)?;
     Ok(Some(result))
 }
@@ -249,8 +308,10 @@ pub fn confirm_named_folders(
 /// How many games the last look and the last folder confirmations set, which
 /// [`undo`] can still take back.
 pub fn undoable(database_path: &Path) -> usize {
-    let last = load(&record_path(database_path)).last;
-    last.items.len() + last.folder_games
+    let Ok(record) = load(&record_path(database_path)) else {
+        return 0;
+    };
+    record.last.items.len() + record.last.folder_games
 }
 
 /// Takes the last look back, and the folders confirmed by themselves. A game
@@ -258,15 +319,23 @@ pub fn undoable(database_path: &Path) -> usize {
 /// how many went back.
 pub fn undo(database: &mut Database, database_path: &Path, store: &Path) -> crate::Result<usize> {
     let path = record_path(database_path);
-    let mut record = load(&path);
+    let mut record = load(&path)?;
     let mut restored = 0;
-    if !record.last.folders.is_empty() {
-        let names: Vec<PathBuf> = record
-            .last
-            .folders
-            .iter()
-            .map(|(folder, _)| folder.clone())
-            .collect();
+    // Only folders still confirmed by name for the same system: one the
+    // person has confirmed or taken back since is theirs, and stays.
+    let rules = folders::load(store)?.rules;
+    let names: Vec<PathBuf> = record
+        .last
+        .folders
+        .iter()
+        .filter(|(folder, platform)| {
+            rules
+                .iter()
+                .any(|rule| &rule.folder == folder && rule.by_name && &rule.platform == platform)
+        })
+        .map(|(folder, _)| folder.clone())
+        .collect();
+    if !names.is_empty() {
         restored += folders::undo(database, store, &names)?;
     }
     let items: Vec<crate::database::confirmed_folders::FolderNameChange> = record

@@ -766,7 +766,8 @@ pub(super) struct App {
     storage: storage_review::StorageState,
     reconcile: library_reconciliation::ReconcileState,
     folder_systems: confirmed_folders_page::State,
-    folder_names_looked: bool,
+    /// The look at folder names is running now.
+    folder_names_running: bool,
     library_folders: library_folders_page::State,
     identify_games: identify_games_page::State,
     multi: media_sets::MultiDiscState,
@@ -952,7 +953,7 @@ impl App {
             storage: Default::default(),
             reconcile: Default::default(),
             folder_systems: Default::default(),
-            folder_names_looked: false,
+            folder_names_running: false,
             library_folders: Default::default(),
             identify_games: Default::default(),
             multi: Default::default(),
@@ -1121,14 +1122,22 @@ impl App {
     }
     /// Applies a finished library load or scan: the catalogue, the
     /// routes that name games, and the one Activity outcome for the job.
-    /// Once per run, after the library first opens: games with no system take
-    /// the one their folder's name gives, in the background, with one line in
-    /// Activity and one Undo in Detect Systems.
-    fn look_at_folder_names_once(&mut self) {
-        if self.folder_names_looked || self.library.games.is_empty() {
+    /// After the complete library is shown (at the start and after each scan):
+    /// games with no system take the one their folder's name gives, in the
+    /// background below other work, with one line in Activity when something
+    /// changed and one Undo in Detect Systems. When nothing is due it costs
+    /// one small query and leaves no trace.
+    fn look_at_folder_names_if_due(&mut self) {
+        if self.folder_names_running
+            || self.library.games.is_empty()
+            || self.load_job.is_some()
+            || self.catalogue_being_changed()
+            || self.library_upgrade.running()
+            || self.library_repair.working()
+        {
             return;
         }
-        self.folder_names_looked = true;
+        self.folder_names_running = true;
         let job = self.activity.queue_with(
             "Setting systems from folder names",
             Route::FolderSystems,
@@ -1198,7 +1207,7 @@ impl App {
         self.moved_game = (before != after).then_some(after).flatten();
         self.library_failure = None;
         self.library_repair.library_loaded();
-        self.look_at_folder_names_once();
+        self.look_at_folder_names_if_due();
         self.problem_summary = None;
         self.missing.plan = None;
         self.loaded = true;
@@ -3450,14 +3459,19 @@ impl App {
                                 }
                                 Payload::FolderNamesLooked(note) => match note {
                                     Some(summary) => {
+                                        self.folder_names_running = false;
                                         self.activity.settle(
                                             id,
                                             summary.clone(),
                                             activity::Settled::Done,
                                         );
                                         self.folder_systems.loaded = false;
+                                        // Shown at once: the library is read
+                                        // again quietly.
+                                        self.library_reload_wanted = true;
                                     }
                                     None => {
+                                        self.folder_names_running = false;
                                         self.activity.settle(
                                             id,
                                             String::new(),

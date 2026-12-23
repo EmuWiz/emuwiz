@@ -138,7 +138,7 @@ pub(crate) fn warning_text_with_header(
             "Game not identified: you chose {name} for this file, and EmuWiz could not confirm which game it is. It will still play; your choice is not catalogue (DAT) verification."
         ),
         SystemBasis::ConfirmedFolder => format!(
-            "Game not identified: you confirmed {name} for the folder this game is in, and EmuWiz could not confirm which game it is. It will still play; your confirmation is not catalogue (DAT) verification."
+            "Game not identified: the folder this game is in is set to {name}, and EmuWiz could not confirm which game it is. It will still play; a folder's system (yours, or taken from its name) is not catalogue (DAT) verification."
         ),
         SystemBasis::Remembered => format!(
             "System not confirmed: you chose to remember {name} as the launch choice for this unchanged file. Neither the system nor the game was confirmed from the file; your choice is not identification, and it stops applying if the file changes."

@@ -162,6 +162,17 @@ impl Database {
         }
     }
 
+    /// How many games are present (not marked missing): one cheap query.
+    pub fn count_present_archives(&self) -> Result<i64> {
+        self.connection
+            .query_row(
+                "SELECT COUNT(*) FROM archives WHERE last_verified_missing_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| db_error("failed to count the games", error))
+    }
+
     /// Gives each game the system its folder name names, when it has none or
     /// only a guess from its path. Reads no game file. Returns what each game
     /// had before, so [`Self::restore_before_folder_names`] can put it back.
@@ -257,6 +268,20 @@ impl Database {
             }
             // Another folder's confirmation is replaced: only the nearest
             // confirmed folder is applied to a game.
+            // A confirmation from a folder's name only replaces what a name or
+            // a guess gave: never a system a person set (their own folder
+            // name, a source's system, a confirmed folder, a choice) nor
+            // evidence about the game itself.
+            if by_name && !name_may_replace(source) {
+                return Ok(if current_platform == platform {
+                    ConfirmOutcome::Already
+                } else {
+                    ConfirmOutcome::Conflict {
+                        platform: current_platform.clone(),
+                        source: source.clone(),
+                    }
+                });
+            }
             // The person's confirmation is never weakened to one by name; a
             // name's is made the person's when they confirm the folder.
             let same_kind =
@@ -330,6 +355,16 @@ impl Database {
             .map_err(|error| db_error("failed to commit unconfirm", error))?;
         Ok(was_confirmed)
     }
+}
+
+/// Whether a confirmation from a folder's name (not the person's) may replace
+/// a game's current system: only a folder-name or path guess, or an earlier
+/// confirmation by name.
+pub(crate) fn name_may_replace(source: &str) -> bool {
+    source == "folder_alias"
+        || source == "heuristic-path-detector"
+        || source == crate::unsystemed_folders::GUESS_SOURCE
+        || source == FOLDER_NAME_AUTO_SOURCE
 }
 
 /// The one rule for a game that already has a system when its folder is
