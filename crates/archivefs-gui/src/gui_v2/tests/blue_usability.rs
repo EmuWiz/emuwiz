@@ -554,6 +554,10 @@ fn a_system_chosen_far_down_is_confirmed_where_the_row_was() {
         let events = vec![egui::Event::PointerMoved(middle), down];
         input(&context, &mut app, DAT_WINDOW, events);
     };
+    // Go there first, press then: a pointer that is far away and presses in one
+    // picture drags the page by the way it came.
+    let there = vec![egui::Event::PointerMoved(button.center())];
+    input(&context, &mut app, DAT_WINDOW, there);
     click(&context, &mut app, DAT_WINDOW, button.center());
     let output = settled(&context, &mut app);
     let line = seen(&output, CHOSEN).unwrap_or_else(|| panic!("{:#?}", text(&output)));

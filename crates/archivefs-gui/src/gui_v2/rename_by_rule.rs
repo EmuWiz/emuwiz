@@ -24,6 +24,11 @@ pub const APPLY_CHUNK: usize = 250;
 
 /// The result of a game whose batch the person stopped before it began.
 const NOT_STARTED: &str = "Stopped before this batch; left as it was.";
+/// A 7z or RAR found at Apply (by name or content): never renamed.
+const KEPT_NAME: &str = "Kept its file name.";
+/// The result of a kept game carries its reason after this marker, read once
+/// in the worker: the window never opens a file to say why.
+const KEPT_MARK: &str = "\u{1f}kept:";
 
 /// The journalled transactions of `ids`, as they are now.
 fn journals_of(
@@ -62,6 +67,41 @@ fn follow_renamed(
         follow::FollowKind::Follow,
         &moves,
     )
+}
+
+/// "N kept their file name: <why>": the reason was read once, in the worker,
+/// and travels with the result (a 7z or RAR, or a file that could not be read
+/// right now).
+fn kept_files_line(kept: &[(std::path::PathBuf, String)]) -> String {
+    let mut reasons: Vec<&str> = kept
+        .iter()
+        .map(|(_, reason)| reason.as_str())
+        .filter(|reason| !reason.is_empty())
+        .collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let why = match reasons.as_slice() {
+        [one] => format!(": {one}"),
+        [] => String::new(),
+        _ => ": 7z and RAR archives keep the file name they have, and some files could not be read right now".to_string(),
+    };
+    format!("{} kept their file name{why}.", kept.len())
+}
+
+/// The result text with the "N kept their file name" line: appended, never
+/// replacing what was said about failures or games not started. Only when
+/// nothing else is to be said does it stand alone.
+fn with_kept_line(
+    message: String,
+    kept: &[(std::path::PathBuf, String)],
+    nothing_else: bool,
+) -> String {
+    let line = kept_files_line(kept);
+    if nothing_else {
+        format!("{line} Nothing was renamed.")
+    } else {
+        format!("{message} {line}")
+    }
 }
 
 /// What the person is told when an Apply ends: files, games, saves and sheet
@@ -531,6 +571,28 @@ impl RuleState {
                             }
                             continue;
                         }
+                        // 7z and RAR archives keep their file names: named, never
+                        // counted as renamed, and the rest of the batch goes on.
+                        let (kept, batch): (Vec<_>, Vec<_>) = batch.iter().partition(|preview| {
+                            archivefs_core::dat::rename_policy::name_policy(&preview.source)
+                                == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+                        });
+                        for preview in &kept {
+                            let why =
+                                archivefs_core::dat::rename_policy::keeps_its_name(&preview.source)
+                                    .unwrap_or(
+                                        archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY,
+                                    );
+                            done.push((
+                                preview.source.clone(),
+                                Err(format!("{KEPT_NAME}{KEPT_MARK}{why}")),
+                            ));
+                        }
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        let batch: Vec<_> = batch.into_iter().cloned().collect();
+                        let batch = batch.as_slice();
                         let refs: Vec<_> = batch.iter().collect();
                         let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
                         let group = (steps > 1).then(|| {
@@ -737,6 +799,7 @@ impl RuleState {
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
+        let mut kept_paths: Vec<(std::path::PathBuf, String)> = Vec::new();
         let mut not_started_files = 0usize;
         let mut not_started_games = 0usize;
         let mut failed: Vec<String> = Vec::new();
@@ -750,6 +813,10 @@ impl RuleState {
                     done_counts.sheets += counts.sheets;
                     done_counts.folders += counts.folders;
                 }
+                Err(why) if why.starts_with(KEPT_NAME) => {
+                    let reason = why.split_once(KEPT_MARK).map_or("", |(_, r)| r).to_string();
+                    kept_paths.push((path.clone(), reason));
+                }
                 Err(why) if why == NOT_STARTED => {
                     not_started_games += 1;
                     not_started_files += counts.files().max(1);
@@ -760,6 +827,13 @@ impl RuleState {
         self.apply_ended = (!failed.is_empty() || done.is_empty(), not_started_games > 0);
         let mut message =
             apply_message(&done_counts, not_started_games, not_started_files, &failed);
+        if !kept_paths.is_empty() {
+            message = with_kept_line(
+                message,
+                &kept_paths,
+                done_counts.games == 0 && failed.is_empty() && not_started_games == 0,
+            );
+        }
         if let Some(line) = self.apply_follow.get() {
             message = format!("{message} {line}");
         }
@@ -1249,6 +1323,27 @@ mod tests {
     use super::*;
     use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
 
+    /// Reviewer B D3: the kept line is appended to failures and "not started",
+    /// never replacing them.
+    #[test]
+    fn the_kept_line_is_appended_and_never_swallows_failures() {
+        let kept = vec![(
+            std::path::PathBuf::from("/nonexistent/Game.7z"),
+            String::new(),
+        )];
+        let said = with_kept_line(
+            "Renamed 0 games (0 files). 1 could not be renamed.".into(),
+            &kept,
+            false,
+        );
+        assert!(said.starts_with("Renamed 0 games"), "{said}");
+        assert!(said.contains("could not be renamed"), "{said}");
+        assert!(said.contains("1 kept their file name"), "{said}");
+        let alone = with_kept_line("ignored".into(), &kept, true);
+        assert!(alone.contains("Nothing was renamed."), "{alone}");
+        assert!(!alone.contains("ignored"), "{alone}");
+    }
+
     /// Find and replace previews and renames games with no catalogue match
     /// and no master ROM root, on the worker, and reports the outcome.
     #[test]
@@ -1449,6 +1544,71 @@ mod tests {
         let receipts = title_receipts(&f.temp.path().join("title-changes"));
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].state, TitleState::Applied);
+    }
+
+    /// Owner decision 26 Nov 2026: a 7z or RAR keeps its file name in Rename
+    /// by rule; its title (only) changes, with its own Undo. A loose file of
+    /// the same rule is still renamed.
+    #[test]
+    fn a_7z_and_a_rar_keep_their_file_names_and_only_their_titles_change() {
+        use archivefs_core::library_titles::{TitleState, title_receipts};
+        let (f, games) = fixture(&[
+            ("", "Old_FINAL.7z"),
+            ("", "Other_FINAL.rar"),
+            ("", "Plain_FINAL.nes"),
+        ]);
+        let seven = games[0].path.clone();
+        let rar = games[1].path.clone();
+        let plain = games[2].path.clone();
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_FINAL".into();
+        state.replace = "".into();
+        state.start_preview(games);
+        wait(&mut state);
+        for archive in [&seven, &rar] {
+            let row = state.rows.iter().find(|r| &r.source == archive).unwrap();
+            assert_eq!(
+                row.preview.as_ref().err().map(String::as_str),
+                Some(archivefs_core::dat::rom_organisation::name_sources::KEEPS_ITS_NAME_ROW),
+                "no file rename is offered for {archive:?}"
+            );
+        }
+        assert_eq!(state.ready_count(), 1, "only the loose file is renamed");
+        let pending = titles::pending(&state.rows, &state.excluded, state.kind, &state.titles);
+        assert_eq!(pending.len(), 2, "both archives are offered a new title");
+
+        state.start_title_changes();
+        for _ in 0..2400 {
+            state.poll();
+            if !state.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(seven.exists() && rar.exists(), "the file names stay");
+        let receipts_dir = f.temp.path().join("title-changes");
+        let receipts = title_receipts(&receipts_dir);
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].state, TitleState::Applied);
+        let title_of = |path: &std::path::Path| {
+            archivefs_core::Database::open_read_only(&f.database)
+                .unwrap()
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .find(|a| a.absolute_path == path)
+                .unwrap()
+                .display_name
+        };
+        assert_eq!(title_of(&seven), "Old");
+        // Undo puts the titles back; the files never moved.
+        let mut db = archivefs_core::Database::open_or_create(&f.database).unwrap();
+        db.undo_title_changes(&receipts_dir, &receipts[0].id)
+            .unwrap();
+        drop(db);
+        assert_eq!(title_of(&seven), "Old_FINAL");
+        assert!(seven.exists() && rar.exists() && plain.exists());
     }
 
     fn state_for(f: &Fixture) -> RuleState {
@@ -2196,6 +2356,24 @@ mod tests {
             candidates,
             preview: Err("Not renamed in this synthetic list.".into()),
         }
+    }
+
+    /// A 7z or RAR never gets a file name, but what is still asked of the
+    /// person (check it, or choose between names) stays to be read.
+    #[test]
+    fn a_7z_whose_name_is_open_still_asks_for_the_choice() {
+        use archivefs_core::dat::rom_organisation::name_sources as names;
+        let shown = |why: &str| {
+            let mut row = synthetic_row(1, Vec::new());
+            row.source = "/library/game 1.7z".into();
+            row.preview = Err(why.into());
+            titles::hold_back_file_rename(&mut row);
+            row.preview.unwrap_err()
+        };
+        let open = format!("{} (two names)", names::NAME_OPEN);
+        assert_eq!(shown(&open), open);
+        assert_eq!(shown(names::NO_VERIFIED_NAME), names::NO_VERIFIED_NAME);
+        assert_eq!(shown("anything else"), names::KEEPS_ITS_NAME_ROW);
     }
 
     /// Games with no catalogue name yet get the check right above the list, not

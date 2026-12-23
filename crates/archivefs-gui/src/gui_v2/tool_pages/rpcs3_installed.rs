@@ -918,6 +918,7 @@ impl App {
         if rpcs3_missing {
             ui.label(RPCS3_MISSING_GUIDANCE);
             if ui.button(SET_UP_RPCS3).clicked() {
+                super::super::setup_target::request(ui.ctx(), "RPCS3");
                 self.go(Route::Section(Section::Emulators));
             }
         }

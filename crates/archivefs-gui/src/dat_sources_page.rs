@@ -1646,6 +1646,10 @@ pub(crate) struct ApplyReviewView {
     pub(crate) transaction: archivefs_core::dat::rename_apply::RenameTransaction,
     /// The exact old → new pairs, in plan order.
     pub(crate) rows: Vec<ApplyReviewRow>,
+    /// Approved files that keep their file name (7z and RAR, or a file that
+    /// cannot be read right now): their name and the reason. Not renames, so
+    /// never counted in `rows`.
+    pub(crate) kept: Vec<(String, &'static str)>,
     /// The trusted root the renames must stay inside, when configured.
     pub(crate) trusted_root: Option<String>,
     /// The exact phrase that must be typed to confirm, when required
@@ -3956,6 +3960,9 @@ pub(crate) struct DatSourcesPageState {
     journal_dir_unavailable: Option<String>,
     /// The transaction built at review time, awaiting confirmation.
     apply_review: Option<archivefs_core::dat::rename_apply::RenameTransaction>,
+    /// 7z and RAR archives among the approved rows: they keep their file name,
+    /// so they are not in the review's transaction; shown as rows saying so.
+    apply_kept: Vec<(String, &'static str)>,
     /// The approved source paths the review was built from.
     apply_approved: std::collections::BTreeSet<String>,
     /// The last apply outcome (worker result).
@@ -4309,6 +4316,7 @@ impl DatSourcesPageState {
             transaction_dir,
             journal_dir_unavailable: journal_dir_unavailable.clone(),
             apply_review: None,
+            apply_kept: Vec::new(),
             apply_approved: std::collections::BTreeSet::new(),
             apply_outcome: None,
             // Shown as soon as the page opens, not only when an action is
@@ -5831,10 +5839,27 @@ impl DatSourcesPageState {
             );
             return;
         }
-        match archivefs_core::dat::rename_apply::build_transaction(plan, &approved, plan.generation)
-        {
-            Ok(transaction) => {
+        match archivefs_core::dat::rename_apply::build_transaction_reporting_kept(
+            plan,
+            &approved,
+            plan.generation,
+        ) {
+            Ok((transaction, kept)) => {
                 self.apply_approved = approved;
+                // The reason per file is read here, once, with the build: the
+                // window never opens a file to say why while drawing.
+                self.apply_kept = kept
+                    .iter()
+                    .map(|path| {
+                        (
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            archivefs_core::dat::rename_policy::keeps_its_name(path)
+                                .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY),
+                        )
+                    })
+                    .collect();
                 self.apply_review = Some(transaction);
                 self.apply_error = None;
                 self.subset_available = false;
@@ -9378,6 +9403,7 @@ impl DatSourcesPageState {
                         proposed_basename: entry.proposed_basename.clone(),
                     })
                     .collect(),
+                kept: self.apply_kept.clone(),
                 trusted_root: self
                     .trusted
                     .roots()
@@ -16214,6 +16240,38 @@ fn show_rename_apply_section(
     action
 }
 
+/// "N kept their file name: <why> (names)": approved files that are not
+/// renamed, named and never counted as renames.
+fn kept_review_line(review: &ApplyReviewView) -> Option<String> {
+    if review.kept.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = review
+        .kept
+        .iter()
+        .take(3)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let more = review.kept.len().saturating_sub(names.len());
+    let mut reasons: Vec<&str> = review.kept.iter().map(|(_, why)| *why).collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let why = match reasons.as_slice() {
+        [one] => format!(": {one}"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "{} kept their file name{why} ({}{}).",
+        review.kept.len(),
+        names.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    ))
+}
+
 /// The review/confirm/outcome/rollback body of the apply section, without
 /// the recovery-transaction cards above it - split out so Quick Rename's
 /// simple path can show its own recovery split (see `show_quick_rename_page`)
@@ -16257,6 +16315,10 @@ fn show_rename_apply_review_and_outcome(
                         });
                     }
                 });
+            if let Some(line) = kept_review_line(review) {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(line).color(theme::muted(ui)));
+            }
             ui.add_space(6.0);
             if let Some(phrase) = &review.required_phrase {
                 ui.label(
@@ -16468,6 +16530,9 @@ fn show_quick_rename_confirmation(
             .strong(),
         );
         ui.add_space(4.0);
+        if let Some(line) = kept_review_line(review) {
+            ui.label(line);
+        }
         if unsupported > 0 {
             ui.label(format!(
                 "{unsupported} unsupported file{} will remain unchanged.",
