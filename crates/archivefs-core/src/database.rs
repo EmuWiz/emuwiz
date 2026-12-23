@@ -9328,18 +9328,17 @@ impl Database {
                 "There is no earlier step to go back to for this game.",
             ));
         };
-        let expected_json = serde_json::to_vec(expected).map_err(|error| {
-            ArchiveFsError::Database(format!("failed to encode receipt: {error}"))
-        })?;
-        if expected_json != receipt_json {
-            return Err(refuse(
-                "This is no longer the change you are undoing (it was undone, or a newer change was made), so nothing was undone.",
-            ));
-        };
         let values: AcceptedScreenScraperMetadata = serde_json::from_slice(&values_json)
             .map_err(|_| refuse("The stored metadata could not be read, so nothing was undone."))?;
         let receipt: ScreenScraperEnrichmentReceipt = serde_json::from_slice(&receipt_json)
             .map_err(|_| refuse("The stored metadata could not be read, so nothing was undone."))?;
+        // Compared decoded, not as bytes: a row written by an older version, or
+        // read and encoded again, is the same receipt when nothing changed.
+        if receipt != *expected {
+            return Err(refuse(
+                "This is no longer the change you are undoing (it was undone, or a newer change was made), so nothing was undone.",
+            ));
+        }
         let Some(undo) = receipt.undo else {
             return Err(refuse(
                 "This metadata was applied before Undo existed, so it cannot be undone here.",
@@ -22676,6 +22675,64 @@ echo "$out"
         // The one already undone says so, not "before Undo existed".
         let again = database.undo_screenscraper_enrichments(&[(beta, receipt_for("2", &batch))]);
         assert!(again[0].1.as_ref().unwrap_err().contains("no earlier step"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A row written in an older form (other spacing and key order, no `undo`
+    /// key) counts as unchanged: Undo compares the decoded receipt, and the
+    /// earlier row comes back exactly.
+    #[test]
+    fn screenscraper_undo_compares_decoded_receipts_not_bytes() {
+        use crate::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, ScreenScraperEnrichmentReceipt,
+        };
+        let (root, mut database, archive_id) = unknown_archive_database("screenscraper-decoded");
+        let receipt_for =
+            |id: &str, values: &AcceptedScreenScraperMetadata| ScreenScraperEnrichmentReceipt {
+                undo: None,
+                provider: "ScreenScraper".into(),
+                provider_record_id: id.into(),
+                retrieved_at_unix_seconds: 10,
+                match_basis: "search".into(),
+                before: Default::default(),
+                accepted: values.clone(),
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            };
+        let old_values = AcceptedScreenScraperMetadata {
+            genre: Some("Puzzle".into()),
+            ..Default::default()
+        };
+        let old_receipt = receipt_for("1", &old_values);
+        // The old form: pretty-printed (other spacing), no `undo` key.
+        let old_values_json = serde_json::to_vec_pretty(&old_values).unwrap();
+        let old_receipt_json = serde_json::to_vec_pretty(&old_receipt).unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO screenscraper_enrichments (archive_id, values_json, receipt_json, updated_at) VALUES (?1, ?2, ?3, 'then')",
+                params![archive_id, old_values_json, old_receipt_json],
+            )
+            .unwrap();
+        // The new version applies once over that row.
+        let loaded = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(loaded.receipt, old_receipt);
+        let new_values = AcceptedScreenScraperMetadata {
+            genre: Some("Puzzle".into()),
+            players: Some("2".into()),
+            ..Default::default()
+        };
+        let stored = database
+            .apply_screenscraper_enrichment(archive_id, &new_values, &receipt_for("2", &new_values))
+            .unwrap();
+        // Undo with the receipt that Apply returned: not "changed", and the old
+        // row is back, as the same values and the same receipt.
+        database
+            .undo_screenscraper_enrichment(archive_id, &stored)
+            .unwrap();
+        let back = database.load_screenscraper_enrichments().unwrap().remove(0);
+        assert_eq!(back.values, old_values);
+        assert_eq!(back.receipt, old_receipt);
         let _ = fs::remove_dir_all(root);
     }
 
