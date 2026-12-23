@@ -3772,10 +3772,22 @@ mod xemu_choice_tests {
     /// has no preference. With exactly one startable xemu it is the default.
     #[test]
     fn with_nothing_chosen_two_xemus_ask_and_one_is_used() {
-        let (_temp, roots, kvm) = machine();
+        let (temp, roots, kvm) = machine();
         set_in_memory_for_test("xemu", None);
+        // A Flatpak launcher that can start (set for this test, so every
+        // computer gives the same answer): two xemus can start.
+        let launcher = temp.path().join("bin/flatpak");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(Some(launcher));
+        std::fs::create_dir_all(roots.home.join(".local/share/flatpak/app/app.xemu.xemu")).unwrap();
         let (inputs, default) = xemu_profile_inputs(&roots, None);
         let eligible = inputs.iter().filter(|input| input.eligible).count();
+        archivefs_core::patch_manager::set_xemu_flatpak_launcher_for_test(None);
         assert!(eligible >= 2, "{inputs:?}");
         assert_eq!(default, None, "no default between two xemus");
         // One startable copy only: take it, say nothing else.

@@ -424,18 +424,18 @@ mod tests {
         let said = choose_kvm(&xbox, Some(flatpak), true);
         assert!(said.starts_with(&honest), "flatpak chosen: {said}");
         assert!(!said.contains("stay where they were"), "{said}");
-        // Nothing chosen and no program setting: the drive before is the one
-        // Play itself used then, noted first or read from the program
-        // setting. Play's rule (`pick_xemu`, unchanged since dev.10.4)
-        // prefers the Flatpak when it can start, so with a Flatpak launcher
-        // the Flatpak's drive is named; without one xemu-kvm is the only
-        // copy and its drive stays. Both on every computer: the launcher is
-        // set for this test.
+        // Nothing chosen and two xemus that can start: Play used to prefer the
+        // Flatpak; it now asks (owner rule 2026-12-22), so there was no drive
+        // Play itself used before. The honest words say so and never claim
+        // the saves stay, and never name the Flatpak's drive as "before".
         for note in [true, false] {
             let said = choose_kvm(&xbox, None, note);
             assert!(
-                said.starts_with(&honest),
-                "nothing chosen, Flatpak can start, noted {note}: {said}"
+                said.starts_with(&format!(
+                    "This changed where Xbox saves are kept. Before: no drive that could be read. Now: {}.",
+                    xbox.kvm_drive.display()
+                )),
+                "nothing chosen, two xemus, noted {note}: {said}"
             );
             assert!(!said.contains("stay where they were"), "{said}");
         }
