@@ -741,6 +741,38 @@ fn attach_duckstation_resolver_notices(
     }
 }
 
+/// For a Sharp X68000 game, exactly what is missing: the one emulator core
+/// that starts it, or the computer's own system files that core did not find.
+fn name_what_x68000_misses(findings: &mut [diagnosis::Finding], plan: &LaunchPlan) {
+    use diagnosis::Cause;
+    if plan.platform_id.as_deref() != Some(archivefs_core::dat::dim_contents::PLATFORM) {
+        return;
+    }
+    let files = plan
+        .candidates
+        .iter()
+        .flat_map(|candidate| &candidate.blockers)
+        .filter(|blocker| blocker.kind == LaunchBlockerKind::RequiredFirmwareMissing)
+        .find_map(|blocker| blocker.detail.split_once("missing: "))
+        .map(|(_, files)| files);
+    for finding in findings {
+        match (finding.cause, files) {
+            (Cause::EmulatorMissing, _) => {
+                finding.missing = Some(
+                    "Nothing installed here starts Sharp X68000 games; RetroArch with its PX68k core can"
+                        .into(),
+                );
+            }
+            (Cause::FirmwareMissing, Some(files)) => {
+                finding.missing = Some(format!(
+                    "Missing from RetroArch's system folder: {files}. EmuWiz does not supply these files"
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Adds the full list of blockers to a not-ready summary and points the
 /// primary action at the most actionable one.
 fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
@@ -799,6 +831,9 @@ fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessIn
         }
         _ => Vec::new(),
     };
+    if let LaunchReadinessInput::Plan { plan, .. } = input {
+        name_what_x68000_misses(&mut findings, plan);
+    }
     // The named disc refusal already explains the missing/unsafe companion.
     // Do not replace its recheck with a misleading missing-drive finding;
     // unrelated firmware or emulator findings remain visible.
@@ -2213,10 +2248,9 @@ fn short_words(summary: &GameReadinessSummary) -> Option<&'static str> {
             Some("Try anyway starts it once, with a warning. Nothing is saved as your choice.")
         }
         (ReadinessPresentationState::NeedsEmulator, Some(ReadinessAction::SetUpEmulator))
-            if summary
-                .findings
-                .iter()
-                .all(|finding| finding.title == diagnosis::NO_EMULATOR) =>
+            if summary.findings.iter().all(|finding| {
+                finding.title == diagnosis::NO_EMULATOR && finding.missing.is_none()
+            }) =>
         {
             Some(
                 "Set up emulator shows what plays this game and how to get it. Already have one? Choose it there.",
@@ -3239,6 +3273,57 @@ pub(crate) mod tests {
         );
         assert_eq!(summary.status, ReadinessPresentationState::NeedsFirmware);
         assert_eq!(summary.primary_action, Some(ReadinessAction::CheckFirmware));
+    }
+
+    #[test]
+    fn an_x68000_game_names_the_core_or_the_system_file_it_lacks() {
+        let said = |platform: &str, kind, detail: &str, firmware| {
+            let mut input = plan(vec![candidate(
+                LaunchReadiness::Blocked,
+                firmware,
+                vec![LaunchBlocker {
+                    kind,
+                    detail: detail.into(),
+                }],
+                vec![],
+                CandidatePreference::SoleEligible,
+                Some("/game.zip"),
+            )]);
+            if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
+                plan.platform_id = Some(platform.into());
+            }
+            let summary = project(&input, ReadinessFreshness::Current);
+            assert_ne!(summary.primary_action, Some(ReadinessAction::Play));
+            (
+                summary.findings[0].missing.clone(),
+                short_words(&summary).is_some(),
+                compact(&summary, false).reason,
+            )
+        };
+        let none = LaunchBlockerKind::NoInstallationCandidate;
+        let (missing, short, reason) =
+            said("Sharp X68000", none, "nothing", FirmwareReadiness::Unknown);
+        assert!(
+            missing
+                .unwrap()
+                .contains("RetroArch with its PX68k core can")
+        );
+        assert!(!short, "the short line would hide it");
+        assert!(reason.contains("PX68k core"), "{reason}");
+
+        let file = LaunchBlockerKind::RequiredFirmwareMissing;
+        let detail = "required firmware/BIOS is missing: keropi/iplrom.dat";
+        let (missing, _, reason) = said("Sharp X68000", file, detail, FirmwareReadiness::Missing);
+        assert!(
+            missing
+                .unwrap()
+                .contains("system folder: keropi/iplrom.dat")
+        );
+        assert!(reason.contains("keropi/iplrom.dat"), "{reason}");
+
+        // Other systems keep their words.
+        let (missing, short, _) = said("PSX", none, "nothing", FirmwareReadiness::Unknown);
+        assert!(missing.is_none() && short);
     }
 
     #[test]

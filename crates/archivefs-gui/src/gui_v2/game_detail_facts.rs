@@ -216,7 +216,7 @@ fn disc_links(neighbours: &[&Game], game: i64, guidance: &DiscGuidance) -> Vec<(
 
 pub(super) fn facts(game: &Game, sources: Sources<'_>) -> Vec<Fact> {
     let mut rows = vec![
-        system(game),
+        system(game, sources),
         region(game, sources),
         format(game),
         size(game),
@@ -240,7 +240,11 @@ fn plain(label: &'static str, value: String, note: Option<String>) -> Fact {
     }
 }
 
-fn system(game: &Game) -> Fact {
+fn system(game: &Game, sources: Sources<'_>) -> Fact {
+    let confirmed = game.system_confirmed_note().filter(|_| sources.dat_current);
+    if confirmed.is_some() {
+        return plain("System", game.platform.clone(), confirmed);
+    }
     let note = game.archive.platform_source.as_deref().map(|source| {
         if source == MANUAL_PLATFORM_SOURCE {
             "Set by you".to_string()

@@ -492,6 +492,33 @@ pub const ARCADE_MACHINE_SYSTEMS: &[&str] = &["Arcade", "NeoGeo", "NeoGeo64"];
 pub fn identifies_system(
     persisted: &super::library_identity_summary::PersistedLibraryDatIdentity,
 ) -> bool {
+    one_game_matched_by(persisted, identifies_by_strong_hash)
+}
+
+/// Whether a saved result confirms that a game filed under Sharp X68000 is
+/// one: a raw disk whose contents are exactly those of the DIM image a Sharp
+/// X68000 catalogue lists ([`super::dim_contents`]). It confirms the recorded
+/// system and never gives a game another one, so it is no part of
+/// [`identifies_system`]; the other conditions are the same.
+pub fn confirms_x68000_by_dim_contents(
+    persisted: &super::library_identity_summary::PersistedLibraryDatIdentity,
+    recorded: Option<&str>,
+) -> bool {
+    use super::dim_contents::{ALGORITHM, PLATFORM, is_x68000};
+    is_x68000(recorded)
+        && matches!(
+            catalogue_systems(&persisted.source),
+            CatalogueSystems::One(system) if system == PLATFORM
+        )
+        && one_game_matched_by(persisted, |algorithm| algorithm == ALGORITHM)
+}
+
+/// One verified catalogue game, matched in a way `strong_enough` accepts,
+/// with no other candidate, from a complete run.
+fn one_game_matched_by(
+    persisted: &super::library_identity_summary::PersistedLibraryDatIdentity,
+    strong_enough: impl Fn(&str) -> bool,
+) -> bool {
     use super::library_identity_summary::{DatAuditCompleteness, DatVerificationState as State};
     let State::VerifiedSingleMatch { algorithm } = &persisted.verification_state else {
         return false;
@@ -503,7 +530,7 @@ pub fn identifies_system(
     let one_game = games
         .next()
         .is_some_and(|first| games.all(|other| other == first));
-    identifies_by_strong_hash(algorithm)
+    strong_enough(algorithm)
         && one_game
         && persisted.ambiguous_candidates.is_empty()
         && persisted.completeness == DatAuditCompleteness::Exhaustive

@@ -1014,6 +1014,47 @@ fn a_game_matched_exactly_by_two_systems_catalogues_is_ambiguous() {
     assert_eq!(lib.state(), before);
 }
 
+/// A game filed under Sharp X68000 whose raw disk has exactly the contents of
+/// a listed DIM image is not offered to another system by that system's list.
+#[test]
+fn an_x68000_disk_matched_by_its_contents_stops_a_move_to_another_system() {
+    let blocked_by = |label: &str| {
+        let mut lib = Library::new();
+        let game = lib.game(1, "Sharp X68000", "folder_alias");
+        save_other_system_result(&lib, 1, &game, "Sharp X68000 - Games - [DIM]", "x68000");
+        let changed = lib
+            .db
+            .connection
+            .execute(
+                "UPDATE library_dat_identities SET facts_json = CAST(replace(CAST(facts_json AS TEXT),\
+                 '\"algorithm\":\"SHA-1\"', '\"algorithm\":\"' || ?1 || '\"') AS BLOB) WHERE dat_source_id = 'x68000'",
+                [label],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let facts: String = lib
+            .db
+            .connection
+            .query_row(
+                "SELECT CAST(facts_json AS TEXT) FROM library_dat_identities WHERE dat_source_id = 'x68000'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            facts.contains(&format!("\"algorithm\":\"{label}\"")),
+            "{facts}"
+        );
+        group_of(&lib.preview(vec![exact(&game, "SHA-1")]), 1)
+    };
+    assert_eq!(
+        blocked_by("SHA-1 with DIM header"),
+        Some(PlatformCorrectionGroup::Ambiguous)
+    );
+    // A match too weak to say so stops nothing, as before.
+    assert_eq!(blocked_by("MD5"), Some(PlatformCorrectionGroup::Ready));
+}
+
 /// M2: results or facts saved for the game on its corrected system after the
 /// correction would be left on the wrong system by Undo: refused.
 #[test]

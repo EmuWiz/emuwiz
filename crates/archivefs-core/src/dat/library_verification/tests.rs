@@ -2353,6 +2353,87 @@ fn an_x68000_disk_listed_for_two_games_is_ambiguous() {
 }
 
 /// Adds a second file to the first game a catalogue lists.
+#[test]
+fn an_exact_raw_x68000_disk_states_its_system_only_while_unchanged() {
+    use crate::dat::dim_contents::PLATFORM;
+    let disk = raw_disk(3);
+    let system = |f: &Fixture| f.evidence().verified_systems.get(&1).cloned();
+
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    f.check_disks(&[("Game.hdm", &disk)]);
+    let path = f.root.join("game.zip");
+    let held = system(&f).expect("the match states the system");
+    assert_eq!(held.current_for(&path), Some(PLATFORM));
+    // One byte of the disk changes.
+    let mut changed = disk.clone();
+    changed[500_000] ^= 1;
+    f.zip_members("game.zip", &[("Game.hdm", &changed)]);
+    assert_eq!(held.current_for(&path), None);
+    assert_eq!(held.changed_since_verified(&path), Some(PLATFORM));
+    assert!(system(&f).is_none());
+
+    // Likely only: the CRC32 agrees, the SHA-1 does not.
+    let mut likely = as_dim(ONE_DISK, &disk);
+    likely.4 = sha1_hex(b"something else");
+    let f = Fixture::x68000(&[likely]);
+    f.check_disks(&[("Game.hdm", &disk)]);
+    assert!(system(&f).is_none());
+
+    // One disk of two, and one disk listed for two games.
+    let (one, two) = (raw_disk(3), raw_disk(4));
+    let f = Fixture::x68000(&[as_dim(DISK_1, &one), as_dim(DISK_2, &two)]);
+    f.check_disks(&[("a.hdm", &one)]);
+    assert!(system(&f).is_none());
+    let f = Fixture::x68000(&[
+        as_dim(ONE_DISK, &disk),
+        as_dim("Other Game (1991)(Maker)", &disk),
+    ]);
+    f.check_disks(&[("a.hdm", &disk)]);
+    assert!(system(&f).is_none());
+}
+
+#[test]
+fn a_match_by_disk_contents_confirms_only_an_x68000_game_from_an_x68000_list() {
+    use crate::dat::dim_contents::PLATFORM;
+    use crate::dat::identity::{confirms_x68000_by_dim_contents, identifies_system};
+    use crate::dat::library_identity_summary::{DatVerificationState, PersistedLibraryDatIdentity};
+    let disk = raw_disk(3);
+    let f = Fixture::x68000(&[as_dim(ONE_DISK, &disk)]);
+    f.check_disks(&[("Game.hdm", &disk)]);
+    let saved: PersistedLibraryDatIdentity = serde_json::from_value(f.facts(1)).unwrap();
+    assert!(confirms_x68000_by_dim_contents(&saved, Some(PLATFORM)));
+    assert!(!identifies_system(&saved), "it never gives a game a system");
+    for recorded in [None, Some("NEC PC-9801"), Some("Unknown")] {
+        assert!(!confirms_x68000_by_dim_contents(&saved, recorded));
+    }
+
+    let refused = |change: &dyn Fn(&mut PersistedLibraryDatIdentity)| {
+        let mut other = saved.clone();
+        change(&mut other);
+        !confirms_x68000_by_dim_contents(&other, Some(PLATFORM))
+    };
+    assert!(refused(&|other| {
+        other.source.configured_platform = Some("NEC PC-9801".into());
+        other.source.catalogue_names = vec!["NEC PC-9801 - Games".into()];
+    }));
+    assert!(refused(&|other| {
+        other.verification_state = DatVerificationState::VerifiedSingleMatch {
+            algorithm: "MD5".into(),
+        };
+    }));
+    assert!(refused(&|other| {
+        other.completeness = crate::dat::library_identity_summary::DatAuditCompleteness::Partial;
+    }));
+    assert!(refused(&|other| {
+        other.ambiguous_candidates = vec!["Another Game".into()];
+    }));
+    assert!(refused(&|other| {
+        let mut second = other.matched_entries[0].clone();
+        second.game_name = "Another Game".into();
+        other.matched_entries.push(second);
+    }));
+}
+
 fn list_another_file(f: &Fixture, (name, ext, size, crc, sha1): Listed) {
     let dat = std::fs::read_to_string(&f.dat).unwrap();
     let rom = format!(

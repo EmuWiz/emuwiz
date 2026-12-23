@@ -263,6 +263,17 @@ fn review_with_current_knowledge(
     review_for(&current, context, knowledge)
 }
 
+/// What the page says about the game's system: the catalogue that confirms it
+/// while the match is current, otherwise where it was recorded from.
+pub(super) fn current_system_note(game: &Game, state: &ReviewState) -> String {
+    game.system_confirmed_note()
+        .filter(|_| matches!(state, ReviewState::Verified(facts) if !facts.by_file_evidence))
+        .map_or_else(
+            || system_source_note(game.archive.platform_source.as_deref()).to_string(),
+            |note| format!("{note}."),
+        )
+}
+
 /// Where the recorded system came from, in words.
 pub(super) fn system_source_note(source: Option<&str>) -> &'static str {
     match source {
@@ -371,7 +382,7 @@ impl App {
                 if game.platform != super::library::UNKNOWN_PLATFORM {
                     let manual = game.archive.platform_source.as_deref()
                         == Some(archivefs_core::MANUAL_PLATFORM_SOURCE);
-                    ui.small(system_source_note(game.archive.platform_source.as_deref()));
+                    ui.small(current_system_note(game, &review.state));
                     ui.horizontal(|ui| {
                         if ui
                             .button(super::native_workflows::CHANGE_SYSTEM_PERMANENTLY)
