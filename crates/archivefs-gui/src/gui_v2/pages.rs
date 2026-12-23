@@ -2420,11 +2420,18 @@ impl App {
         }
         if self.check_platform.is_none() {
             self.identify_games_header(ui);
+            if let Some(listed) = self.identify_games.listed {
+                self.identify_list(ui, listed);
+                return;
+            }
             self.identify_wizzy(ui);
+            self.identify_what_is_left(ui);
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
-            self.saved_recheck.show(ui);
+            if self.saved_recheck.show(ui) {
+                self.go(Route::Section(Section::Home));
+            }
             self.identify_read_only_note(ui);
             // The systems come first where there is little height: the
             // optional online step must not push them all below the window.
@@ -2441,67 +2448,51 @@ impl App {
         }
         let platform = self.check_platform.clone().unwrap_or_default();
         ui.label(theme::card_title(format!("{platform} games")));
-        let summary = self.check_summary(&platform);
+        let tally = self.system_tally(&platform);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let count = |n: usize| super::job_card::count(n as u64);
             ui.label(
-                egui::RichText::new(super::identify_games_page::plain_result(
-                    summary.verified + summary.matched,
-                    summary.need_choice + summary.no_match,
-                    summary.not_checked + summary.no_data,
-                ))
-                .size(theme::BODY_SIZE)
-                .strong(),
+                egui::RichText::new(super::identify_games_page::plain_result(&tally))
+                    .size(theme::BODY_SIZE)
+                    .strong(),
             );
             // One big action. Whether the games still need checking or the
             // identification data must be set up first, the next page walks
             // through it; the person never has to pick a catalogue here.
-            if (summary.not_checked > 0 || summary.no_data > 0)
+            if (!tally.counted || tally.not_checked > 0 || tally.no_catalogue > 0)
                 && primary(ui, super::identify_games_page::IDENTIFY)
             {
                 self.go(Route::PlatformCheck(platform.clone()));
             }
-            ui.label(format!("{} verified", count(summary.verified)));
             crate::ui::page_kit::advanced_section(ui, ("identify-counts", &platform), |ui| {
-                if summary.matched > 0 {
-                    ui.label(format!("{} matched to reference data", count(summary.matched)));
-                }
-                for (n, text) in [
-                    (summary.not_checked, "ready to verify (not checked yet)"),
-                    (summary.no_data, "waiting for identification data"),
-                    (summary.no_match, "no match found"),
-                    (summary.need_choice, "need your choice"),
-                ] {
-                    if n > 0 {
-                        ui.label(format!("{} {text}", count(n)));
-                    }
-                }
-                ui.label("Verified requires an exact content fingerprint match in trusted catalogue data.");
+                ui.label(
+                    "Identified means an exact content fingerprint matched trusted catalogue data.",
+                );
             });
         });
-        let help = summary.rows.len();
-        if help == 0 {
-            ui.label("Every game here is verified or matched. Nothing needs your help.");
+        let rows = self.system_rows(&platform);
+        if !tally.counted {
+            ui.label("Checking\u{2026} The games that are not identified are listed here when they are counted.");
+        } else if rows.is_empty() {
+            ui.label("Every game here is identified. Nothing needs your help.");
         } else {
             ui.add_space(6.0);
             ui.strong(format!(
-                "Review {help} game{}",
-                if help == 1 { "" } else { "s" }
+                "Not identified ({})",
+                super::job_card::count(rows.len() as u64)
             ));
             let mut open = None;
             egui::ScrollArea::vertical()
                 .id_salt(("v2_check_rows", &platform))
                 .max_height(360.0)
-                .show_rows(ui, 30.0, help, |ui, range| {
-                    for index in range {
-                        let (id, label) = summary.rows[index];
-                        if let Some(game) = self.library.game(id) {
+                .show_rows(ui, 30.0, rows.len(), |ui, range| {
+                    for (id, label) in &rows[range] {
+                        if let Some(game) = self.library.game(*id) {
                             ui.horizontal(|ui| {
                                 if ui.link(&game.title).clicked() {
-                                    open = Some(id);
+                                    open = Some(*id);
                                 }
-                                ui.label(label);
+                                ui.label(*label);
                             });
                         }
                     }
@@ -4683,7 +4674,9 @@ impl App {
                 self.preferences_dirty = Some(now);
             }
             Some(Ask::Step(Step::ReadAgain)) => self.auto_identify.count_again(),
-            Some(Ask::Step(Step::ChooseMatches)) => self.go(Route::Section(Section::Check)),
+            Some(Ask::Step(Step::ChooseMatches)) => {
+                self.open_identify_list(super::identify_games_page::Listed::Titles);
+            }
             Some(Ask::Step(Step::ChooseSystems | Step::ShowUnused) | Ask::FindCatalogue(_)) => {
                 self.go(Route::Section(Section::Dat));
             }

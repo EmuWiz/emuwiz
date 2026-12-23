@@ -88,6 +88,7 @@ pub mod model;
 /// over the existing `set`/`dependency` engine plus MAME ROM-region role
 /// evidence. See that module's own doc for the reuse contract.
 pub mod neogeo_set;
+pub mod open_decisions;
 pub mod pack_detect;
 pub mod parser;
 pub mod parsers;

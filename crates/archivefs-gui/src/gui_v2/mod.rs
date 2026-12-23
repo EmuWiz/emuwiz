@@ -1202,6 +1202,9 @@ impl App {
         self.moved_game = (before != after).then_some(after).flatten();
         self.library_failure = None;
         self.library_repair.library_loaded();
+        if self.saved_recheck.waits_for_library() {
+            self.saved_recheck.list();
+        }
         self.problem_summary = None;
         self.missing.plan = None;
         self.loaded = true;
@@ -3485,6 +3488,15 @@ impl App {
                                     );
                                     self.finish_system_assignment(archive_id);
                                 }
+                                Payload::TitlesSaved(saved) => {
+                                    let settled = if saved.stayed.is_empty() {
+                                        activity::Settled::Done
+                                    } else {
+                                        activity::Settled::Failed(saved.sentence())
+                                    };
+                                    self.activity.settle(id, saved.sentence(), settled);
+                                    self.finish_titles(saved);
+                                }
                                 Payload::TitleChoiceUndone { archive_id } => {
                                     self.activity.settle(
                                         id,
@@ -3523,6 +3535,9 @@ impl App {
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;
+                            }
+                            if self.identify_games.titles_job == Some(id) {
+                                self.identify_games.titles_job = None;
                             }
                             if self.folder_systems.job == Some(id) {
                                 self.finish_folder_systems(Err(error.clone()));

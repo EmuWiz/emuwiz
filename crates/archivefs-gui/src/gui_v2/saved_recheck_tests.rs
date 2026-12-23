@@ -95,7 +95,9 @@ fn render(state: &mut State) -> String {
     let context = egui::Context::default();
     crate::gui_v2::readable_style(&context);
     let output = context.run(egui::RawInput::default(), |context| {
-        egui::CentralPanel::default().show(context, |ui| state.show(ui));
+        egui::CentralPanel::default().show(context, |ui| {
+            state.show(ui);
+        });
     });
     fn gather(shape: &egui::Shape, out: &mut String) {
         match shape {
@@ -557,4 +559,22 @@ fn a_profile_that_has_not_scanned_has_nothing_to_check_and_no_error() {
     // A library that may have existed is not waved through.
     std::fs::write(dir.path().join("library.sqlite3-wal"), b"x").unwrap();
     assert_eq!(plan_when_never_scanned(&database), None);
+}
+
+#[test]
+fn a_library_that_cannot_be_read_is_said_plainly_and_listed_again_when_it_loads() {
+    let mut state = State::default();
+    state.list_with(|| Err("database error: failed to read schema version: x".into()));
+    settle(&mut state);
+    let text = render(&mut state);
+    assert!(
+        text.contains("Your library cannot be read right now"),
+        "{text}"
+    );
+    assert!(text.contains("Open Home"), "{text}");
+    assert!(
+        !text.contains("schema version"),
+        "only under Details: {text}"
+    );
+    assert!(state.waits_for_library());
 }

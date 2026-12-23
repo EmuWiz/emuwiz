@@ -234,6 +234,11 @@ pub(super) enum Command {
         archive_id: i64,
         source_id: String,
     },
+    /// Several suggested titles at once, or their Undo.
+    TitleChoices {
+        choices: Vec<super::identify_games_page::TitleToSave>,
+        undo: bool,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -438,6 +443,7 @@ impl Command {
             Command::FolderSystems { .. } => "FolderSystems",
             Command::LibraryFolders { .. } => "LibraryFolders",
             Command::ClearSystem { .. } => "ClearSystem",
+            Command::TitleChoices { .. } => "TitleChoices",
             Command::PrepareDuplicateRepair { .. } => "PrepareDuplicateRepair",
             Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
@@ -606,6 +612,7 @@ pub(super) enum Payload {
     TitleChoiceUndone {
         archive_id: i64,
     },
+    TitlesSaved(super::identify_games_page::TitlesSaved),
     FolderSystems(super::confirmed_folders_page::FolderSystems),
     LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
@@ -1540,6 +1547,12 @@ pub(super) fn execute(
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::identity_review_page::undo_title_at(&path, archive_id, &source_id)?;
             Ok(Payload::TitleChoiceUndone { archive_id })
+        }
+        Command::TitleChoices { choices, undo } => {
+            let path = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::TitlesSaved(
+                super::identify_games_page::save_titles_at(&path, choices, undo),
+            ))
         }
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;

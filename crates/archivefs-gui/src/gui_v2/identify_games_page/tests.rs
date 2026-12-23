@@ -1,0 +1,325 @@
+use super::lists::{families_missing, suggested, unlisted_help, what_is_left};
+use super::*;
+use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+use archivefs_core::dat::model::DatEcosystem;
+use archivefs_core::dat::open_decisions::{FolderSystem, OpenDecisions, OpenTitle, UnknownFolder};
+
+fn card(platform: &str, not_checked: usize) -> Card {
+    Card {
+        platform: platform.into(),
+        tally: Tally {
+            games: 10,
+            identified: 10 - not_checked,
+            not_checked,
+            counted: true,
+            ..Default::default()
+        },
+    }
+}
+
+fn open_title(archive_id: i64, suggested: Option<&str>) -> OpenTitle {
+    OpenTitle {
+        archive_id,
+        source_id: "list".into(),
+        suggested: suggested.map(Into::into),
+    }
+}
+
+/// Six titles, one folder that asks and one named for its system, and games
+/// that are a result: in no catalogue, not confirmed, or gone.
+fn counts() -> CollectionCounts {
+    let part = Buckets {
+        current_games: 7_150,
+        verified: 40,
+        needs_choice: 6,
+        checked_no_match: 7_042,
+        checked_unsettled: 14,
+        file_moved: 48,
+        ..Default::default()
+    };
+    let folder = |name: &str, system, games| UnknownFolder {
+        folder: name.into(),
+        system,
+        games,
+    };
+    CollectionCounts {
+        all: part.clone(),
+        by_system: [("NDS".to_string(), part)].into(),
+        decisions: OpenDecisions {
+            titles: (1..=6).map(|id| open_title(id, None)).collect(),
+            folders: vec![
+                folder("/g/ipf", FolderSystem::Ask("No name.".into()), vec![8, 9]),
+                folder(
+                    "/g/dreamcast",
+                    FolderSystem::Named("Dreamcast".into()),
+                    vec![7],
+                ),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn only_titles_and_unnamed_folders_are_decisions() {
+    let points = what_is_left(&counts(), 6);
+    let decisions: Vec<_> = points.iter().filter(|point| point.decision).collect();
+    assert_eq!(decisions.len(), 2);
+    assert_eq!(decisions[0].listed, Listed::Titles);
+    assert!(decisions[0].words.starts_with("6 games are listed"));
+    assert_eq!(decisions[1].listed, Listed::Folders);
+    assert_eq!(decisions[1].words, "1 folder has no system yet (2 games)");
+    let results: Vec<_> = points.iter().filter(|point| !point.decision).collect();
+    assert_eq!(results.len(), 2);
+    assert!(results[0].words.starts_with("7,042 games checked"));
+    assert!(results[1].words.starts_with("14 games checked"));
+    assert!(what_is_left(&CollectionCounts::default(), 0).is_empty());
+}
+
+#[test]
+fn a_card_counts_present_games_only_and_each_once() {
+    let systems = tallies(&counts());
+    let tally = systems.values().next().unwrap();
+    assert_eq!(tally.games, 7_150 - 48);
+    assert_eq!(
+        tally.identified + tally.choose + tally.not_listed + tally.not_confirmed,
+        tally.games
+    );
+    // Games without a system are folders, not a system's card.
+    let part = Buckets {
+        current_games: 1,
+        ..Default::default()
+    };
+    let none = CollectionCounts {
+        by_system: [("(no system)".to_string(), part)].into(),
+        ..Default::default()
+    };
+    assert!(tallies(&none).is_empty());
+}
+
+#[test]
+fn wizzy_says_what_needs_the_person_then_what_is_unchecked() {
+    let cards = [card("PSX", 0), card("Dreamcast", 4)];
+    let first = advice(&cards, Some((6, 1, 2))).unwrap();
+    assert!(
+        first.words.starts_with(
+            "6 games need you to say which title is yours, and 1 folder needs a system (2 games)."
+        ),
+        "{}",
+        first.words
+    );
+    assert_eq!(first.opens, Some(Opens::List(Listed::Titles)));
+    let folders = advice(&cards, Some((0, 1, 2))).unwrap();
+    assert_eq!(folders.opens, Some(Opens::List(Listed::Folders)));
+    let unchecked = advice(&cards, Some((0, 0, 0))).unwrap();
+    assert!(unchecked.words.starts_with("4 games have not been checked"));
+    assert_eq!(unchecked.opens, Some(Opens::System("Dreamcast".into())));
+    let done = advice(&[card("PSX", 0)], Some((0, 0, 0))).unwrap();
+    assert_eq!(done.opens, None);
+    assert!(advice(&[], None).is_none());
+}
+
+#[test]
+fn before_the_count_nothing_is_called_final() {
+    let counting = advice(&[card("PSX", 1)], None).unwrap();
+    assert!(counting.words.contains("still counting"));
+    let tally = Tally::before_the_count(
+        5,
+        &CheckSummary {
+            verified: 2,
+            no_match: 3,
+            ..Default::default()
+        },
+    );
+    assert_eq!((tally.not_listed, tally.choose), (0, 0));
+    assert!(plain_result(&tally).starts_with("Checking"));
+}
+
+#[test]
+fn results_read_as_plain_sentences() {
+    let tally = |games, identified, choose, not_checked, not_listed| Tally {
+        games,
+        identified,
+        choose,
+        not_checked,
+        not_listed,
+        counted: true,
+        ..Default::default()
+    };
+    assert_eq!(plain_result(&tally(0, 0, 0, 0, 0)), "No games here yet.");
+    assert_eq!(
+        plain_result(&tally(1, 1, 0, 0, 0)),
+        "All 1 game identified."
+    );
+    assert!(plain_result(&tally(7, 0, 0, 7, 0)).contains("Identify these games"));
+    // A game in no catalogue is a result; no decision is asked for.
+    assert_eq!(
+        plain_result(&tally(43, 40, 0, 0, 3)),
+        "40 games identified, 3 in none of your catalogues."
+    );
+}
+
+#[test]
+fn a_game_whose_file_is_gone_is_in_no_list() {
+    let label = |why| row_label(&GameCheck { why });
+    assert_eq!(label(CheckWhy::FileMoved), None);
+    let choice = label(CheckWhy::NeedsChoice).unwrap();
+    let unlisted = label(CheckWhy::NoMatch).unwrap();
+    assert!(choice.0 < unlisted.0, "what needs the person comes first");
+}
+
+#[test]
+fn only_titles_the_file_name_points_at_are_chosen_together() {
+    let titles = [open_title(1, Some("A (Japan)")), open_title(2, None)];
+    let ready = suggested(&titles);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(
+        (ready[0].archive_id, ready[0].title.as_str()),
+        (1, "A (Japan)")
+    );
+}
+
+#[test]
+fn a_game_in_no_catalogue_is_told_which_catalogue_was_not_used() {
+    let mut counts = counts();
+    let expected = families_missing(&counts, "NES");
+    assert!(!expected.is_empty(), "a system with known catalogues");
+    counts
+        .families_used
+        .insert("NES".into(), expected.iter().copied().collect());
+    assert!(families_missing(&counts, "NES").is_empty());
+    let help = unlisted_help(&[DatEcosystem::NoIntro], &[DatEcosystem::Tosec]);
+    assert!(help.starts_with("Checked with No-Intro. Not used here yet: TOSEC."));
+    assert!(unlisted_help(&[], &[]).contains("No other catalogue is known"));
+}
+
+#[test]
+fn a_title_that_stayed_is_counted_apart_from_the_saved_ones() {
+    let title = |archive_id| TitleToSave {
+        archive_id,
+        source_id: "list".into(),
+        title: "A".into(),
+    };
+    let saved = TitlesSaved {
+        done: vec![title(1)],
+        stayed: vec![(title(2), "it was changed again".into())],
+        undone: true,
+    };
+    assert_eq!(
+        saved.sentence(),
+        "1 title taken back. No game file was changed. 1 title stayed as it was."
+    );
+}
+
+#[test]
+fn page_cards_activity_and_wizzy_say_the_same_number() {
+    let counts = counts();
+    let titles = counts.all.needs_choice;
+    assert_eq!(counts.decisions.titles.len(), titles);
+    assert!(
+        what_is_left(&counts, titles)[0]
+            .words
+            .starts_with("6 games ")
+    );
+    let cards: usize = tallies(&counts).values().map(|tally| tally.choose).sum();
+    assert_eq!(cards, titles);
+    assert!(super::super::auto_identify::counts_text(&counts).contains("6 need your choice"));
+    let wizzy = counts.decisions.sentence().unwrap();
+    assert!(wizzy.starts_with("6 games need you"), "{wizzy}");
+    let page = advice(&[], Some((titles, 1, 2))).unwrap();
+    assert!(page.words.starts_with(&wizzy), "{} / {wizzy}", page.words);
+}
+
+/// Undo takes back exactly the titles chosen together. One the person changed
+/// again meanwhile keeps its newer answer, and is named as the one that stayed.
+#[test]
+fn undo_takes_back_the_chosen_titles_and_keeps_one_changed_since() {
+    use crate::gui_v2::dat_exact_tests;
+    use archivefs_core::Database;
+    use archivefs_core::dat::library_identity_summary::DatVerificationState;
+    let names = [
+        "Synthetic Game (USA)".to_string(),
+        "Second Game (USA)".into(),
+    ];
+    let fixture = dat_exact_tests::fixture(&names);
+    dat_exact_tests::audit_and_save(&fixture);
+    let rows: Vec<_> = {
+        let database = Database::open_read_only(&fixture.db).unwrap();
+        [1, 2]
+            .map(|id| {
+                database
+                    .library_dat_identities_for_item(id)
+                    .unwrap()
+                    .remove(0)
+            })
+            .into()
+    };
+    rusqlite::Connection::open(&fixture.db)
+        .unwrap()
+        .execute("DELETE FROM library_dat_identities", [])
+        .unwrap();
+    let mut together = Vec::new();
+    {
+        let mut database = Database::open_or_create(&fixture.db).unwrap();
+        for (id, mut row) in [1_i64, 2].into_iter().zip(rows) {
+            row.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            row.hash_evidence.matched_algorithm = Some("SHA-1".into());
+            row.hash_evidence.matched_value = Some("ab".repeat(20));
+            row.canonical = Default::default();
+            let mut other = row.matched_entries[0].clone();
+            other.game_name = "Other Title".into();
+            row.matched_entries.push(other);
+            row.ambiguous_candidates = row
+                .matched_entries
+                .iter()
+                .map(|entry| entry.game_name.clone())
+                .collect();
+            database.persist_library_dat_identity(id, &row).unwrap();
+            together.push(TitleToSave {
+                archive_id: id,
+                source_id: row.source.source_id.clone(),
+                title: row.ambiguous_candidates[0].clone(),
+            });
+        }
+    }
+    let chosen = |id: i64| {
+        Database::open_read_only(&fixture.db)
+            .unwrap()
+            .library_dat_identities_for_item(id)
+            .unwrap()
+            .remove(0)
+            .person_choice
+            .map(|choice| choice.title)
+    };
+    let saved = save_titles_at(&fixture.db, together.clone(), false);
+    assert_eq!((saved.done.len(), saved.stayed.len()), (2, 0), "{saved:?}");
+    assert_eq!(chosen(1), Some(together[0].title.clone()));
+
+    // The person changes the second one to its other title.
+    let second = TitleToSave {
+        title: "Other Title".into(),
+        ..together[1].clone()
+    };
+    assert_eq!(
+        save_titles_at(&fixture.db, vec![together[1].clone()], true)
+            .done
+            .len(),
+        1
+    );
+    assert_eq!(
+        save_titles_at(&fixture.db, vec![second], false).done.len(),
+        1
+    );
+
+    let undone = save_titles_at(&fixture.db, together.clone(), true);
+    assert_eq!(undone.done, vec![together[0].clone()]);
+    assert_eq!(undone.stayed.len(), 1);
+    assert_eq!(undone.stayed[0].0, together[1]);
+    assert!(undone.stayed[0].1.contains("changed again"));
+    assert_eq!(chosen(1), None);
+    assert_eq!(chosen(2).as_deref(), Some("Other Title"));
+}

@@ -10013,23 +10013,150 @@ fn check_games_leads_with_what_verified_automatically_and_lists_only_the_rest() 
         ],
     );
     Arc::make_mut(&mut app.library).games[0].mark_dat_exact(Some("No-Intro"));
+    app.auto_identify.counts = Some({
+        use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+        use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+        CollectionCounts {
+            by_system: [(
+                "SNES".to_string(),
+                Buckets {
+                    current_games: 2,
+                    verified: 1,
+                    ready_to_check: 1,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            by_game: [(
+                2,
+                GameCheck {
+                    why: CheckWhy::Ready,
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+    });
     app.check_platform = Some("SNES".into());
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
-    assert!(shows(&strings, "1 game identified"), "{strings:?}");
+    assert!(
+        shows(&strings, "1 game identified, 1 not checked yet"),
+        "{strings:?}"
+    );
     assert!(
         shows(&strings, "Identify these games"),
         "one real next action, in plain words"
     );
-    // The counts and the verification rule are one click away, not in the way.
-    assert!(!shows(&strings, "1 ready to verify (not checked yet)"));
     assert!(!shows(&strings, "Can be matched"));
-    assert!(shows(&strings, "Review 1 game"));
+    assert!(shows(&strings, "Not identified (1)"));
     assert!(
         shows(&strings, "Needs help") && !shows(&strings, "Good"),
         "only failures are listed"
     );
     assert!(!shows(&strings, "Manage DAT sources") && !shows(&strings, "Unknown:"));
+}
+
+/// The list a number opens holds exactly the games it counted, and a game in
+/// no catalogue is never called a decision.
+#[test]
+fn identify_games_opens_exactly_the_titles_it_counts() {
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    use archivefs_core::dat::open_decisions::{OpenDecisions, OpenTitle};
+    let context = egui::Context::default();
+    let mut app = review_app(
+        &context,
+        vec![(1, "Two titles", "SNES"), (2, "In no list", "SNES")],
+    );
+    let part = Buckets {
+        current_games: 2,
+        needs_choice: 1,
+        checked_no_match: 1,
+        ..Default::default()
+    };
+    app.auto_identify.counts = Some(CollectionCounts {
+        all: part.clone(),
+        by_system: [("SNES".to_string(), part)].into(),
+        decisions: OpenDecisions {
+            titles: vec![OpenTitle {
+                archive_id: 1,
+                source_id: "list".into(),
+                suggested: Some("Two Titles (Japan)".into()),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    app.router.current = Route::Section(Section::Check);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(shows(
+        &strings,
+        "1 game needs you to say which title is yours"
+    ));
+    assert!(shows(
+        &strings,
+        "1 game checked, in none of your catalogues"
+    ));
+    assert!(!shows(&strings, "need your decision"), "{strings:?}");
+    app.identify_games.listed = Some(super::identify_games_page::Listed::Titles);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(shows(&strings, "Two titles") && !shows(&strings, "In no list"));
+    assert!(shows(&strings, "This is mine"), "{strings:?}");
+}
+
+/// No list on Identify Games holds a game whose file is gone, and none offers
+/// to rename a file (a 7z or RAR keeps its name).
+#[test]
+fn identify_games_lists_no_missing_file_and_offers_no_rename() {
+    use super::identify_games_page::Listed;
+    use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts};
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    use archivefs_core::dat::open_decisions::{OpenDecisions, OpenTitle};
+    let context = egui::Context::default();
+    let mut app = review_app(
+        &context,
+        vec![(1, "Packed", "SNES"), (2, "Gone away", "SNES")],
+    );
+    let part = Buckets {
+        current_games: 2,
+        needs_choice: 1,
+        file_moved: 1,
+        ..Default::default()
+    };
+    let why = |why| GameCheck { why };
+    app.auto_identify.counts = Some(CollectionCounts {
+        all: part.clone(),
+        by_system: [("SNES".to_string(), part)].into(),
+        by_game: [
+            (1, why(CheckWhy::NeedsChoice)),
+            (2, why(CheckWhy::FileMoved)),
+        ]
+        .into(),
+        decisions: OpenDecisions {
+            titles: vec![OpenTitle {
+                archive_id: 1,
+                source_id: "list".into(),
+                suggested: Some("Packed (Japan)".into()),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(app.system_rows("SNES").len(), 1);
+    assert_eq!(app.system_tally("SNES").games, 1);
+    for listed in [
+        Listed::Titles,
+        Listed::Folders,
+        Listed::NotListed,
+        Listed::NotConfirmed,
+    ] {
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| app.identify_list(ui, listed));
+        });
+        let strings = text(&output);
+        assert!(!shows(&strings, "Gone away"), "{listed:?}: {strings:?}");
+        assert!(!shows(&strings, "Rename"), "{listed:?}: {strings:?}");
+    }
 }
 
 /// An older library flag cannot outvote the current per-game lookup: stale or
@@ -10565,11 +10692,15 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
         !shows(&strings, "We need to identify this game"),
         "{strings:?}"
     );
-    // Check Games counts it
+    // Identify Games counts it, from the one count of the collection
+    app.auto_identify.counts = Some(super::dat_exact_tests::counts(&temp.db).unwrap());
     app.check_platform = Some(platform);
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
-    assert!(shows(&strings, &format!("{count} verified")), "{strings:?}");
+    assert!(
+        shows(&strings, &format!("{count} games identified")),
+        "{strings:?}"
+    );
     // Launch: unchanged policy, but never a contradictory "not confirmed"
     use super::launch_readiness_summary::{ReadinessFreshness, note_catalogue_verified, project};
     let input = crate::launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
