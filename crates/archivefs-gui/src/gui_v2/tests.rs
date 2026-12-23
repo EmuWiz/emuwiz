@@ -13661,7 +13661,7 @@ fn gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280() {
     );
     // The search keeps a usable width: its hint is whole.
     assert!(
-        !text_bounds(&output, "Search by title or system").is_empty(),
+        !text_bounds(&output, "Search games").is_empty(),
         "the search hint is shown whole"
     );
 }

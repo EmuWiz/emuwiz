@@ -115,7 +115,7 @@ const BIG_PICTURE: &str = "Big Picture";
 /// List/Grid switch moves to its own row.
 const SEARCH_MIN_WIDTH: f32 = 140.0;
 /// Width the search leaves free in the toolbar row for what the estimate misses.
-const TOOLBAR_RESERVE: f32 = 36.0;
+const TOOLBAR_RESERVE: f32 = 12.0;
 /// The search width the artwork label may not take away.
 const SEARCH_COMFORT_WIDTH: f32 = 200.0;
 /// The button at the end of the systems row that opens the Surprise Me picker.
@@ -1247,7 +1247,13 @@ impl App {
         let measure = |text: &str| super::title_fit::text_width(ui, text, &font) + pad;
         // The artwork toggle is laid out at its narrowest labels; a longer
         // one is shown only where the row has room left for it.
-        let toggle = measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT));
+        // Counted at the label it really shows: "Done selecting" only while
+        // the picker is open, otherwise the short one.
+        let toggle = if self.batch_selecting {
+            measure("Done selecting").max(measure(SELECT_FOR_ARTWORK_SHORT))
+        } else {
+            measure(SELECT_FOR_ARTWORK_SHORT)
+        };
         let full_extra = (measure(SELECT_FOR_ARTWORK) - toggle).max(0.0);
         let medium_extra = (measure(SELECT_FOR_ARTWORK_MEDIUM) - toggle).max(0.0);
         let switch = measure("List") + measure("Grid") + toggle + measure(BIG_PICTURE) + 3.0 * gap;
@@ -1347,12 +1353,14 @@ impl App {
             view_toggle(ui, &mut this.filter.list, true, "List");
         };
         ui.horizontal(|ui| {
-            let field = ui.add_sized(
-                [search, 34.0],
-                egui::TextEdit::singleline(&mut self.filter.search)
-                    .hint_text("Search by title or system")
-                    .desired_width(search),
-            );
+            let field = ui
+                .add_sized(
+                    [search, 34.0],
+                    egui::TextEdit::singleline(&mut self.filter.search)
+                        .hint_text("Search games")
+                        .desired_width(search),
+                )
+                .on_hover_text("Search by title or system name.");
             super::pad_shell::mark_suggestions(&field);
             if !self.filter.search.is_empty() && ui.button("Clear").clicked() {
                 self.filter.search.clear();
