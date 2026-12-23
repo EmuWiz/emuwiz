@@ -194,6 +194,7 @@ pub type Resolver<'a> = &'a dyn Fn(&Path) -> Option<PathBuf>;
 /// Access the entries (in the order Flatpak applies them) give to `path`, an
 /// absolute, normalised path. A later entry overrides an earlier one: a `!`
 /// entry takes access away, `!host:reset` takes all of it away.
+#[cfg(test)]
 pub fn access_from_entries(entries: &[String], path: &Path, home: Option<&Path>) -> FlatpakAccess {
     access_from_entries_resolving(entries, path, home, &Default::default(), &|_| None)
 }
