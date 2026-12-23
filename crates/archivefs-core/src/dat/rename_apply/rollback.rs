@@ -1488,8 +1488,10 @@ fn rollback_transaction_inner(
     // at its old name), it is applied again, so the next Undo offers it.
     let mut kept_settled = true;
     if entries_kept && fully_rolled_back {
+        // Renamed files only: a kept link keeps its recorded state.
         for entry in transaction.entries.iter_mut().filter(|entry| {
             entry.state == EntryState::RollbackFailed
+                && matches!(entry.operation, TransactionOperation::RenameMove)
                 && keep.is_some_and(|keep| keep.contains(&entry.destination_path))
         }) {
             let in_place = std::fs::symlink_metadata(&entry.destination_path).is_ok()

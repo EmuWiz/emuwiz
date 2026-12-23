@@ -4172,6 +4172,10 @@ fn a_disc_set_with_one_blocked_disc_stays_whole_with_its_saves() {
 fn a_game_held_on_a_retry_keeps_its_undo() {
     use crate::dat::rename_apply::model::{EntryState, TransactionState};
     use std::os::unix::fs::PermissionsExt;
+    // Root ignores a read-only folder, so the first Undo would not fail.
+    if nix_is_root() {
+        return;
+    }
     let mut lib = Lib::new("Quest_X.nes", Some("nes"));
     let nes = lib.root.join("nes");
     std::fs::write(nes.join("Quest_X.srm"), b"own save").unwrap();
@@ -4262,6 +4266,138 @@ fn an_interrupted_undo_with_an_own_and_a_newer_save_ends_together() {
         );
     }
     assert!(stops >= 2, "the Undo writes its journal: {stops}");
+}
+
+/// Reviewer C on 618cbec1, B1/B2: a disc set whose playlist has no library
+/// row is one game, and a save made since under its new name goes back
+/// with it (or the set stays whole); never left behind behind "Undone".
+#[test]
+fn a_set_with_an_unregistered_playlist_brings_its_newer_save_back() {
+    use super::game_rename::TEST_LIVE_LOCATIONS;
+    let mut lib = Lib::new("other.nes", Some("nes"));
+    let dir = lib.root.join("nes");
+    // Two library discs; the playlist is only a file.
+    for disc in [1, 2] {
+        add_disc_file(
+            &mut lib,
+            &format!("Final (Disc {disc}).cue"),
+            &format!(
+                "FILE \"Final (Disc {disc}).bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+            ),
+            Some("psx"),
+        );
+        std::fs::write(
+            dir.join(format!("Final (Disc {disc}).bin")),
+            format!("track {disc}"),
+        )
+        .unwrap();
+    }
+    let m3u = dir.join("Final.m3u");
+    std::fs::write(&m3u, "#EXTM3U\nFinal (Disc 1).cue\nFinal (Disc 2).cue\n").unwrap();
+    assert_eq!(lib.id_at(&m3u), None, "the playlist has no library row");
+    let saves_dir = lib.temp.path().join("saves");
+    std::fs::create_dir_all(&saves_dir).unwrap();
+    let locations = RetroArchSaveLocations {
+        directories: vec![saves_dir.clone()],
+        ..Default::default()
+    };
+    let preview = preview_disc_set_rename(&lib.db, &m3u, "Final Fantasy", 1, &locations).unwrap();
+    let id = apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations)
+        .unwrap()
+        .transaction
+        .transaction_id;
+    // The player starts the playlist: RetroArch saves under its new name.
+    std::fs::write(saves_dir.join("Final Fantasy.srm"), b"since").unwrap();
+    std::fs::write(saves_dir.join("Final Fantasy.state1"), b"state since").unwrap();
+    TEST_LIVE_LOCATIONS.with(|l| *l.borrow_mut() = locations.clone());
+    let tx = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap(),
+    )
+    .unwrap();
+    let outlook = super::game_rename::undo_save_outlook(&tx);
+    let (back, total) = super::game_rename::games_back(&tx);
+    let said = super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    TEST_LIVE_LOCATIONS.with(|l| *l.borrow_mut() = Default::default());
+    assert_eq!((back, total), (0, 1), "one game, the set");
+    let outlook = outlook.unwrap();
+    assert_eq!(
+        outlook.games,
+        vec![("Final.m3u".to_string(), 2)],
+        "{outlook:?}"
+    );
+    let said = said.unwrap();
+    assert!(said.starts_with("Undone"), "{said}");
+    assert!(m3u.exists() && !dir.join("Final Fantasy.m3u").exists());
+    assert_eq!(
+        std::fs::read(saves_dir.join("Final.srm")).unwrap(),
+        b"since"
+    );
+    assert_eq!(
+        std::fs::read(saves_dir.join("Final.state1")).unwrap(),
+        b"state since"
+    );
+    assert!(!saves_dir.join("Final Fantasy.srm").exists());
+    assert!(!saves_dir.join("Final Fantasy.state1").exists());
+}
+
+/// Reviewer C on 618cbec1, B3: a changed game WITHOUT saves is refused on
+/// its own; the game with a save in the same batch still goes back with it.
+#[test]
+fn a_changed_game_without_saves_does_not_hold_back_one_with_saves() {
+    let mut lib = Lib::new("Quest_X.nes", Some("nes"));
+    let nes = lib.root.join("nes");
+    std::fs::write(nes.join("Quest_X.srm"), b"own save").unwrap();
+    let id = two_games_step(&mut lib);
+    std::fs::write(nes.join("Hero.nes"), b"patched since, longer").unwrap();
+    let said = super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel());
+    assert!(lib.game.exists(), "{said:?}");
+    assert_eq!(std::fs::read(nes.join("Quest_X.srm")).unwrap(), b"own save");
+    assert!(!nes.join("Quest.nes").exists() && !nes.join("Quest.srm").exists());
+    assert_eq!(
+        std::fs::read(nes.join("Hero.nes")).unwrap(),
+        b"patched since, longer",
+        "the changed game stays as it is"
+    );
+    let said = said.unwrap_err();
+    assert!(!said.contains("separate the game from its saves"), "{said}");
+}
+
+/// Reviewer C on 618cbec1, B4: a game an Undo keeps holding is never a dead
+/// end. The reason says how to give it its old name now, and renaming it
+/// again is allowed (its played save goes with it).
+#[test]
+fn a_held_game_can_still_be_renamed_back() {
+    let mut lib = Lib::new("Quest_X.nes", Some("nes"));
+    let nes = lib.root.join("nes");
+    std::fs::write(nes.join("Quest_X.srm"), b"own save").unwrap();
+    let id = two_games_step(&mut lib);
+    // Quest's ROM was patched since: Undo holds it, Hero goes back.
+    std::fs::write(nes.join("Quest.nes"), b"patched since, longer").unwrap();
+    let why = super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+    assert!(why.contains("1 of 2 games is back"), "{why}");
+    assert!(why.contains("rename the game again"), "{why}");
+    assert!(nes.join("Hero_X.nes").exists());
+    let found = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &id).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !super::game_rename::is_unfinished_rename(&found),
+        "not a dead end"
+    );
+    // The library notices the patched file (as a refresh does).
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    let archive = crate::Archive::from_path_in_root(&nes.join("Quest.nes"), &lib.root).unwrap();
+    lib.db.upsert_archive(folder, &lib.root, &archive).unwrap();
+    let preview =
+        preview_game_rename(&lib.db, &nes.join("Quest.nes"), "Quest_X", 1, &none()).unwrap();
+    super::game_rename::refuse_if_unfinished_rename(&preview, &lib.journal()).unwrap();
+    apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    assert_eq!(
+        std::fs::read(nes.join("Quest_X.nes")).unwrap(),
+        b"patched since, longer"
+    );
+    assert_eq!(std::fs::read(nes.join("Quest_X.srm")).unwrap(), b"own save");
 }
 
 /// Reviewer C B3: when the search for saves made since fails, Undo never

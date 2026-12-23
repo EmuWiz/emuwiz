@@ -102,6 +102,13 @@ pub(super) enum Outcome {
         back: usize,
         still: usize,
     },
+    /// An Undo that did not finish and that games cannot describe (no game
+    /// back yet, every game back but other files left, or links and copies):
+    /// counted in files.
+    UndoUnfinished {
+        back: usize,
+        still: usize,
+    },
     /// Interrupted, or an undo that did not finish; recovery state is recorded.
     NeedsAttention,
 }
@@ -120,6 +127,12 @@ impl Outcome {
             }
             Self::PartlyPutBack { back, still } => {
                 format!("Partly undone ({back} of {} games back)", back + still)
+            }
+            Self::UndoUnfinished { back, still } => {
+                format!(
+                    "Undo did not finish ({still} of {} files still to put back)",
+                    back + still
+                )
             }
             Self::NeedsAttention => "Needs attention".into(),
         }
@@ -280,10 +293,16 @@ fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
         // A rename whose Undo left games behind says how many, and is retried.
         TransactionState::RollbackFailed if source == Source::CanonicalOrganisation => {
             partly_put_back(transaction).unwrap_or_else(|| {
-                let (_, total) = games_back(transaction);
-                Outcome::PartlyPutBack {
-                    back: 0,
-                    still: total,
+                let count = |wanted: &[EntryState]| {
+                    transaction
+                        .entries
+                        .iter()
+                        .filter(|entry| wanted.contains(&entry.state))
+                        .count()
+                };
+                Outcome::UndoUnfinished {
+                    back: count(&[EntryState::RolledBack]),
+                    still: count(&[EntryState::Applied, EntryState::RollbackFailed]),
                 }
             })
         }
@@ -1464,6 +1483,7 @@ pub(super) fn filter_entries<'a>(
                 Outcome::Failed
                     | Outcome::StoppedPartway { .. }
                     | Outcome::PartlyPutBack { .. }
+                    | Outcome::UndoUnfinished { .. }
                     | Outcome::NeedsAttention
             ),
         })

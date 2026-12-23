@@ -1626,6 +1626,21 @@ fn refuse_to_separate_a_game_from_its_saves(
         if entry.state != EntryState::Applied || kept.contains(&entry.destination_path) {
             continue;
         }
+        // Only a game with saves can be separated from them; a changed game
+        // without saves is the engine's to refuse, on its own.
+        let with_saves = entry
+            .unknown
+            .contains_key(crate::database::organisation_paths::SAVE_KEY)
+            || super::game_rename::game_group(&transaction.entries, entry)
+                .iter()
+                .any(|member| {
+                    member
+                        .unknown
+                        .contains_key(crate::database::organisation_paths::SAVE_KEY)
+                });
+        if !with_saves {
+            continue;
+        }
         let unchanged = capture_identity(&entry.destination_path)
             .is_ok_and(|current| identity_matches(&entry.identity, &current));
         if !unchanged {

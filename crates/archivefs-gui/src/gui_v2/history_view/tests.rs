@@ -1511,3 +1511,35 @@ fn a_partly_undone_rename_reads_so_after_a_restart() {
     );
     assert_eq!(entries[0].undo, UndoStatus::Available);
 }
+
+/// Reviewer C on 618cbec1, B5: an Undo that did not finish never reads
+/// "Partly undone (0 of …)": with no game back yet it counts files.
+#[test]
+fn an_unfinished_undo_with_no_game_back_counts_files() {
+    let nothing_back = [tx(
+        "n",
+        TransactionState::RollbackFailed,
+        vec![
+            item("/g/A_X.nes", "/g/A.nes", EntryState::RollbackFailed),
+            item("/g/B_X.nes", "/g/B.nes", EntryState::Applied),
+        ],
+    )];
+    let entries = build_entries(&sources(&nothing_back, &[]), None);
+    assert_eq!(
+        entries[0].outcome.label(),
+        "Undo did not finish (2 of 2 files still to put back)"
+    );
+    let some_back = [tx(
+        "s",
+        TransactionState::RollbackFailed,
+        vec![
+            item("/g/A_X.nes", "/g/A.nes", EntryState::RolledBack),
+            item("/g/B_X.nes", "/g/B.nes", EntryState::RollbackFailed),
+        ],
+    )];
+    let entries = build_entries(&sources(&some_back, &[]), None);
+    assert_eq!(
+        entries[0].outcome.label(),
+        "Partly undone (1 of 2 games back)"
+    );
+}
