@@ -136,6 +136,26 @@ pub(crate) enum EmulatorSetupAction {
 
 /// An emulator nothing has looked for yet; its card has the button that does.
 const NOT_LOOKED_FOR: &str = "EmuWiz has not looked for it on this computer yet.";
+const NOT_FOUND: &str =
+    "EmuWiz looked for it on this computer and did not find it. Install it, then look again.";
+
+/// The whole finding is that the emulator is not here: nothing is wrong with
+/// an installation.
+fn says_not_found(explanation: &str) -> bool {
+    [
+        " executable/profile was not found",
+        " executable was not found",
+    ]
+    .iter()
+    .any(|end| {
+        explanation
+            .strip_suffix(end)
+            .is_some_and(|name| !name.contains([';', '.', '\n']) && name.len() < 40)
+    })
+}
+
+/// Room for an opened card, so that its buttons are in view too.
+const OPENED_CARD_HEIGHT: f32 = 380.0;
 
 pub(crate) fn adapter_name(adapter_id: &str) -> &'static str {
     match adapter_id {
@@ -261,10 +281,20 @@ fn candidate_from_mapping(
             adapter_id,
             name,
             state: CandidateState::NeedsSetup,
-            reason: "No installation or readiness evidence was found.".to_string(),
+            reason: NOT_FOUND.to_string(),
             evidence: Vec::new(),
         };
     };
+    if says_not_found(&finding.explanation) {
+        return EmulatorSetupCandidate {
+            platform_id: mapping.platform_id,
+            adapter_id,
+            name,
+            state: CandidateState::NeedsSetup,
+            reason: NOT_FOUND.to_string(),
+            evidence: finding.evidence.clone(),
+        };
+    }
     let state = if finding.severity.is_blocking() {
         CandidateState::Blocked
     } else if finding.severity == DoctorSeverity::Warning {
@@ -727,7 +757,13 @@ pub(crate) fn show(
                                 || focus.eq_ignore_ascii_case(candidate.adapter_id)
                         });
                         if focused {
-                            ui.scroll_to_cursor(Some(egui::Align::Center));
+                            ui.scroll_to_rect(
+                                egui::Rect::from_min_size(
+                                    ui.cursor().min,
+                                    egui::vec2(grid.card_width, OPENED_CARD_HEIGHT),
+                                ),
+                                Some(egui::Align::Center),
+                            );
                         }
                         widgets::aligned_card(ui, grid.card_width, row_height, |ui| {
                             let natural = ui.scope(|ui| {
@@ -748,12 +784,14 @@ pub(crate) fn show(
                                 .open(focused.then_some(true))
                                 .show(ui, |ui| {
                             ui.label(&candidate.reason);
-                            if candidate.reason == NOT_LOOKED_FOR
+                            if (candidate.reason == NOT_LOOKED_FOR || candidate.reason == NOT_FOUND)
                                 && ui
                                     .add_enabled(
                                         !checking,
                                         egui::Button::new(if checking {
                                             "Looking for it…"
+                                        } else if candidate.reason == NOT_FOUND {
+                                            "Look again"
                                         } else {
                                             "Look for it now"
                                         }),
@@ -1002,6 +1040,30 @@ mod tests {
             repair: None,
             measurements: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// An emulator that is simply not here is "Needs setup" with a way on,
+    /// not a warning in the checker's own words; a real finding is kept.
+    #[test]
+    fn an_emulator_that_was_not_found_says_so_plainly() {
+        let state_and_reason = |explanation: &str| {
+            let mut cemu = finding("Cemu", DoctorSeverity::Warning, "Cemu readiness");
+            cemu.explanation = explanation.to_string();
+            build_candidates(Some(&[cemu]), RetroArchSetupStatus::NotChecked, None, "")
+                .into_iter()
+                .find(|c| c.adapter_id == "cemu")
+                .map(|c| (c.state, c.reason))
+                .expect("the Cemu card")
+        };
+        assert_eq!(
+            state_and_reason("Cemu executable/profile was not found"),
+            (CandidateState::NeedsSetup, NOT_FOUND.to_string())
+        );
+        let other = "Cemu MLC is missing; its executable was not found";
+        assert_eq!(
+            state_and_reason(other),
+            (CandidateState::Warnings, other.to_string())
+        );
     }
 
     #[test]
