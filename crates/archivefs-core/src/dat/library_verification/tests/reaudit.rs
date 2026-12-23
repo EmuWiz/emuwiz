@@ -3975,3 +3975,46 @@ mod bulk;
 mod counts;
 #[path = "reaudit/remote.rs"]
 mod remote;
+
+/// A person chose a title for bytes that fit two entries. A later re-check that
+/// finds the same bytes under the same entries again is not a contradiction of
+/// the saved match, and the game does not "need a choice": the choice stands.
+#[test]
+fn a_kept_title_choice_is_neither_a_contradiction_nor_a_game_needing_a_choice() {
+    let f = Fixture::legacy_library(2);
+    // The same bytes as game 0 are now also listed under a second title.
+    let dat = std::fs::read_to_string(&f.dat).unwrap();
+    let sha1: String = Sha1::digest(body(0))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let second = format!(
+        "<game name=\"Game 0000 (Rev 1)\"><rom name=\"Game 0000 (Rev 1).tap\" size=\"{}\" sha1=\"{sha1}\"/></game></datafile>",
+        body(0).len()
+    );
+    std::fs::write(&f.dat, dat.replace("</datafile>", &second)).unwrap();
+    // The saved match for game 0 is the person's choice of the first title.
+    let choice = r#"{"title":"Game 0000","offered":["Game 0000","Game 0000 (Rev 1)"],"chosen_at":"2026-12-23"}"#;
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE library_dat_identities \
+             SET facts_json = CAST(json_set(CAST(facts_json AS TEXT), '$.person_choice', json(?1)) AS BLOB) \
+             WHERE archive_id = 1",
+            [choice],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(conn);
+
+    let report = f.reaudit(2);
+    assert_eq!(
+        report.contradictions.len(),
+        0,
+        "{:?}",
+        report.contradictions
+    );
+    assert_eq!(report.ambiguous, 0);
+    // And the choice is still what is saved for that game.
+    assert_eq!(f.facts(1)["person_choice"]["title"], "Game 0000");
+}
