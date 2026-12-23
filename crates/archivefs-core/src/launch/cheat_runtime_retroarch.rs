@@ -1240,7 +1240,12 @@ pub fn launch_prepared_command(
     let live = finish_connection(&mut session, bank1, live, used);
     // Only a real hand-off is a launch. Anything else is reported as the
     // failure it is, with the receipt, never as "launched with cheats".
-    match session.receipt().handoff.clone() {
+    let handoff = session.receipt().handoff.clone();
+    if handoff != HandoffOutcome::PassedToEmulator {
+        // RetroArch never started: no settings can have changed.
+        settings_writeback::pending::discard_cheat_settings(&launch_root);
+    }
+    match handoff {
         HandoffOutcome::PassedToEmulator => Ok(RetroArchCheatLaunch::WithCheats {
             session: Box::new(session),
             seeded_settings: seeded,

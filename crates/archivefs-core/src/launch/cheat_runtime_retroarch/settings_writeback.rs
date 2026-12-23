@@ -270,10 +270,64 @@ fn decide(w: &SettingsWriteback, key: &str, after_play: &str, real: &str) -> Dec
 /// replacing it, before the step is left for the next try.
 const ATTEMPTS: usize = 3;
 
+/// One exclusive lock per settings FILE (not per launch): two waiting
+/// launches, two windows, the in-session write-back and the Home choice all
+/// change the same file, so each whole pass (read, decide, write) runs under
+/// it. Released when dropped or when the process ends.
+pub(crate) struct SettingsLock {
+    _file: fs::File,
+}
+
+/// Takes the lock for `real` (the player's settings file); the lock files
+/// live in EmuWiz's own data folder `data_dir`. Waits a short while for
+/// another pass; `Err` says why it could not be taken (nothing is written).
+pub(crate) fn lock_settings_file(data_dir: &Path, real: &Path) -> Result<SettingsLock, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = data_dir.join("settings-locks");
+    fs::create_dir_all(&dir).map_err(|e| format!("the settings lock folder: {e}"))?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let digest = Sha256::digest(real.as_os_str().as_bytes());
+    let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(format!("{name}.lock")))
+        .map_err(|e| format!("the settings lock file: {e}"))?;
+    for _ in 0..100 {
+        // SAFETY: a valid open descriptor; flock has no other preconditions.
+        let held = unsafe {
+            libc::flock(
+                std::os::unix::io::AsRawFd::as_raw_fd(&file),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        } == 0;
+        if held {
+            return Ok(SettingsLock { _file: file });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err("another save of these settings is in progress".into())
+}
+
 /// Runs the write-back once (after this launch's RetroArch is proven
 /// closed, and no RetroArch is open on the person's own settings). Running
 /// it again after it finished changes nothing.
 pub fn write_back(w: &SettingsWriteback) -> Writeback {
+    let Some(data_dir) = w.kept_dir.parent() else {
+        return Writeback::NotSaved("EmuWiz's data folder could not be found".into());
+    };
+    let _lock = match lock_settings_file(data_dir, &w.real) {
+        Ok(lock) => lock,
+        Err(why) => return Writeback::NotSaved(why),
+    };
+    write_back_locked(w)
+}
+
+fn write_back_locked(w: &SettingsWriteback) -> Writeback {
     let copy_now = match read_regular(&w.copy) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(why) => {
@@ -434,7 +488,15 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mode = fs::symlink_metadata(path)
         .map(|m| m.permissions().mode() & 0o7777)
         .unwrap_or(0o600);
-    let temp = dir.join(format!(".{name}.emuwiz-{}", std::process::id()));
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp = dir.join(format!(
+        ".{name}.emuwiz-{}-{nanos}-{unique}",
+        std::process::id()
+    ));
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)

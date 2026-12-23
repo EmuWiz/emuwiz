@@ -110,11 +110,23 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// kept once: asked again, its existing file is the answer.
 pub(super) fn keep_aside(w: &SettingsWriteback, kept: Vec<KeptValue>) -> Result<PathBuf, String> {
     private_dir(&w.kept_dir)?;
-    if let Some(existing) = list_records(&w.kept_dir)
+    if let Some((file, mut record)) = list_records(&w.kept_dir)
         .into_iter()
-        .find(|(_, record)| record.launch == w.launch_root)
+        .find(|(_, record)| record.launch == w.launch_root && record.choice.is_none())
     {
-        return Ok(existing.0);
+        // Asked again for the same launch (an earlier write failed and
+        // another setting changed meanwhile): the settings not kept yet are
+        // added to the record, none is lost.
+        let before = record.keys.len();
+        for value in kept {
+            if !record.keys.iter().any(|have| have.key == value.key) {
+                record.keys.push(value);
+            }
+        }
+        if record.keys.len() != before {
+            save_record(&file, &record)?;
+        }
+        return Ok(file);
     }
     let record = KeptRecord {
         game: w.game.clone(),
@@ -186,6 +198,16 @@ pub fn list(dir: &Path) -> Vec<KeptSummary> {
     out
 }
 
+/// The settings-file lock for a kept record: its lock files are in EmuWiz's
+/// data folder, the parent of the kept folder.
+fn lock_for(kept_file: &Path, settings: &Path) -> Result<super::SettingsLock, String> {
+    let data_dir = kept_file
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("EmuWiz's data folder could not be found")?;
+    super::lock_settings_file(data_dir, settings)
+}
+
 /// "Use the values from <game>". `own_settings_free`: `Ok` only while no
 /// RetroArch is open on the person's own settings.
 pub fn use_the_games(
@@ -198,6 +220,7 @@ pub fn use_the_games(
         return Err("a choice was already made for these settings".into());
     }
     own_settings_free(&record.settings_file)?;
+    let _lock = lock_for(file, &record.settings_file)?;
     let real_bytes = read_regular(&record.settings_file)?;
     let real = String::from_utf8(real_bytes.clone())
         .map_err(|_| "your settings file is not text".to_string())?;
@@ -252,6 +275,7 @@ pub fn undo(
             written_sha256,
         }) => {
             own_settings_free(&record.settings_file)?;
+            let _lock = lock_for(file, &record.settings_file)?;
             let now = read_regular(&record.settings_file)?;
             if hex(&now) != written_sha256 {
                 return Err(

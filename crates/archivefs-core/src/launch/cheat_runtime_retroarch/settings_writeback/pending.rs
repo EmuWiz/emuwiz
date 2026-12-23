@@ -253,6 +253,36 @@ pub fn finish_style_in_session(root: &Path, outcome: &Writeback) -> bool {
     state != WaitingState::Waiting
 }
 
+/// The picture-style launch's own EmuWiz saw the started process end. That
+/// is not proof RetroArch closed (an AppImage launcher ends first; the
+/// player's own RetroArch may be open), so nothing is written here: the
+/// launch is handed over and the look that finishes launches (which checks
+/// both, under the settings lock) saves the settings and removes the folder.
+/// `Err`: the journal could not be updated; everything is kept as it is.
+pub fn hand_over_style(root: &Path) -> std::io::Result<()> {
+    let style_root = root
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no style root"))?;
+    Place::Style(style_root.to_path_buf()).update(root, |slot| {
+        if let Some(part) = slot.as_mut() {
+            part.handed_over = part.waiting();
+        }
+    })
+}
+
+/// The launch never reached RetroArch (the start failed or was not made):
+/// nothing was changed during play, so the journal's settings part is
+/// removed. Left in place it would refuse the clean-up, add a second error,
+/// and later report settings saved for a game that never ran.
+pub(crate) fn discard_cheat_settings(launch_root: &Path) {
+    let Some(approved) = launch_root.parent() else {
+        return;
+    };
+    if let Err(error) = update_settings_waiting(approved, launch_root, |slot| *slot = None) {
+        log::warn!("Cheat launch: the settings journal could not be cleared: {error}");
+    }
+}
+
 /// Where a launch's settings journal is.
 #[derive(Clone)]
 enum Place {
@@ -313,13 +343,19 @@ impl Place {
         }
     }
 
-    /// After a proven, verified result: a style folder has done its work
-    /// (a cheat launch folder stays for its own lifecycle).
+    /// After a proven, verified result: a style folder has done its work; a
+    /// cheat launch folder stays for its own lifecycle, but the copy of the
+    /// settings as launched goes (it can hold account data and nothing
+    /// needs it once the result is recorded).
     fn finished(&self, root: &Path) {
-        if let Self::Style(style_root) = self
-            && style_folder_ours(style_root, root)
-        {
-            let _ = fs::remove_dir_all(root);
+        match self {
+            Self::Style(style_root) if style_folder_ours(style_root, root) => {
+                let _ = fs::remove_dir_all(root);
+            }
+            Self::Style(_) => {}
+            Self::Cheat(_) => {
+                let _ = fs::remove_file(root.join(AT_LAUNCH_FILE));
+            }
         }
     }
 }
@@ -391,9 +427,11 @@ impl WaitingItem {
                     .as_deref()
                     .unwrap_or("EmuWiz saves them once RetroArch has closed")
             ),
-            WaitingState::Saved | WaitingState::NothingChanged => {
-                format!("Settings from {} were saved.", self.game)
-            }
+            WaitingState::Saved => format!("Settings from {} were saved.", self.game),
+            WaitingState::NothingChanged => format!(
+                "You changed no settings while playing {}, so nothing needed saving.",
+                self.game
+            ),
             WaitingState::KeptAside => format!(
                 "Settings from {} were saved where your RetroArch settings had not changed \
                  since. Where they had, your newer value stayed and the one from the game is kept \

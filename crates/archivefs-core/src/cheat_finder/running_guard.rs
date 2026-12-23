@@ -71,29 +71,30 @@ pub fn retroarch_on_own_settings(
 
 pub(crate) fn own_settings_in(
     proc_root: &Path,
-    real_settings: &Path,
+    _real_settings: &Path,
     launch_roots: &[PathBuf],
 ) -> Result<(), String> {
-    let anchor = real_settings
-        .ancestors()
-        .find(|p| p.exists())
-        .unwrap_or(Path::new("/"));
-    let report = ProcScanQuiescence::with_root(proc_root.to_path_buf())
-        .report(&closure_binding(StateEmulator::RetroArch, anchor));
-    if report.listing_unavailable {
-        return Err("it could not be checked whether RetroArch is open".into());
-    }
+    use crate::save_snapshots::tree_restore::safety::EmulatorQuiescence;
+    let root = proc_root.to_path_buf();
     let on_a_copy = |pid: u32| {
-        another_users(proc_root, pid)
-            || is_finder_session(proc_root, pid)
+        another_users(&root, pid)
+            || is_finder_session(&root, pid)
             || launch_roots
                 .iter()
-                .any(|root| workspace_use(proc_root, pid, root) == WorkspaceUse::Names)
+                .any(|launch| workspace_use(&root, pid, launch) == WorkspaceUse::Names)
     };
-    if report.emulator_processes.iter().all(|pid| on_a_copy(*pid)) {
-        Ok(())
-    } else {
-        Err(OWN_SETTINGS_IN_USE.into())
+    // The running check: on its own worker with a time limit, and a process
+    // that cannot be read counts as possibly using the settings. Only a
+    // proven `Closed` lets a write go ahead.
+    let check = ProcScanQuiescence::with_root(root.clone()).running_check("RetroArch", &on_a_copy);
+    match check.state {
+        EmulatorQuiescence::Closed => Ok(()),
+        EmulatorQuiescence::Running | EmulatorQuiescence::CardInUse => {
+            Err(OWN_SETTINGS_IN_USE.into())
+        }
+        EmulatorQuiescence::Unknown => Err(check
+            .message
+            .unwrap_or_else(|| "it could not be checked whether RetroArch is open".into())),
     }
 }
 

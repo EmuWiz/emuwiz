@@ -42,8 +42,27 @@ pub(super) struct WaitingSettings {
     kept: Vec<KeptSummary>,
     /// A choice's answer, said under the list.
     said: Option<String>,
+    /// A choice being made on a worker (process scan, file work and sync
+    /// never run on the window thread).
+    choice_job: Option<Receiver<String>>,
     /// Test seam: look in these roots and this data folder.
     roots: Option<(Vec<PathBuf>, PathBuf)>,
+}
+
+/// Settled choices stay on Home this long, then leave (they stay in the
+/// kept folder and in Activity).
+const SETTLED_STAYS: u64 = 24 * 60 * 60;
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What a choice does, on a worker.
+enum Choice {
+    UseTheirs,
+    Undo,
 }
 
 fn roots() -> Option<(Vec<PathBuf>, PathBuf)> {
@@ -102,6 +121,24 @@ impl WaitingSettings {
 
     /// Non-blocking. Says what changed, once per launch.
     pub(super) fn poll(&mut self, notice: &mut Option<Notice>, activity: &mut Activity) {
+        if let Some(receiver) = &self.choice_job {
+            match receiver.try_recv() {
+                Ok(said) => {
+                    self.said = Some(said);
+                    self.choice_job = None;
+                    // Look again at once: the kept list changed.
+                    self.next = None;
+                    if let Some((_, data)) = self.where_to_look() {
+                        self.refresh(&data);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.said = Some("Nothing was changed: the choice could not be made.".into());
+                    self.choice_job = None;
+                }
+            }
+        }
         let Some(receiver) = self.job.as_ref() else {
             return;
         };
@@ -117,6 +154,12 @@ impl WaitingSettings {
         self.next = Some(Instant::now() + EVERY);
         self.kept = answer.kept;
         let mut proven = false;
+        let still_waiting: Vec<PathBuf> = answer
+            .items
+            .iter()
+            .filter(|item| item.state == WaitingState::Waiting)
+            .map(|item| item.launch_root.clone())
+            .collect();
         for item in answer.items {
             proven |= item.closed_proven_now;
             let words = item.words();
@@ -163,21 +206,81 @@ impl WaitingSettings {
                 },
             );
         }
+        // A launch that no longer waits on disk (another window finished
+        // it, or its folder is gone) must not stay "running" here.
+        let gone: Vec<PathBuf> = self
+            .shown
+            .keys()
+            .filter(|root| !still_waiting.contains(root))
+            .cloned()
+            .collect();
+        for root in gone {
+            if let Some(id) = self.shown.remove(&root) {
+                activity.finish_minor(
+                    id,
+                    "Settings from your game",
+                    "These settings were finished by another EmuWiz window or are no longer \
+                     waiting."
+                        .into(),
+                    String::new(),
+                );
+            }
+        }
         if proven {
             // CHRONOS: kept_copies::finish_unproven_sessions(root) is called
             // here once it exists (a game's run proven closed in this look).
         }
     }
 
-    /// Values from a game that met a newer one: the player's choice, on Home.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
-        let open: Vec<KeptSummary> = self.kept.clone();
-        if open.is_empty() && self.said.is_none() {
+    /// A choice, on a worker: the process scan, the file work and the sync
+    /// never run on the window thread.
+    fn choose(&mut self, what: Choice, file: PathBuf, game: String, context: &egui::Context) {
+        if self.choice_job.is_some() {
             return;
         }
         let Some((launch_roots, data)) = self.where_to_look() else {
             return;
         };
+        let (sender, receiver) = mpsc::channel();
+        self.choice_job = Some(receiver);
+        let context = context.clone();
+        super::backend::spawn_worker(move || {
+            let free = own_settings_free(with_styles(&launch_roots, &data));
+            let said = match what {
+                Choice::UseTheirs => match kept_aside::use_the_games(&file, &backups(&data), &free)
+                {
+                    Ok(()) => format!(
+                        "The values from {game} are in your RetroArch settings. Undo puts them \
+                         back as they were."
+                    ),
+                    Err(why) => format!("Nothing was changed: {why}."),
+                },
+                Choice::Undo => match kept_aside::undo(&file, &backups(&data), &free) {
+                    Ok(()) => "Undone; you can choose again.".into(),
+                    Err(why) => format!("Not undone: {why}."),
+                },
+            };
+            let _ = sender.send(said);
+            context.request_repaint();
+        });
+    }
+
+    /// Values from a game that met a newer one: the player's choice, on Home.
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+        let now = now_unix();
+        // Settled choices leave after a while (an open one never does).
+        let open: Vec<KeptSummary> = self
+            .kept
+            .iter()
+            .filter(|kept| {
+                kept.choice.is_none() || now.saturating_sub(kept.created_unix) < SETTLED_STAYS
+            })
+            .cloned()
+            .collect();
+        if open.is_empty() && self.said.is_none() {
+            return;
+        }
+        let busy = self.choice_job.is_some();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(crate::ui::theme::card_title(
@@ -189,37 +292,38 @@ impl WaitingSettings {
                 match &kept.choice {
                     None => {
                         ui.label(format!(
-                            "While {} was played, your RetroArch settings got a newer value for: \
-                             {names}. Your newer value is in use.",
+                            "While {} was played, a setting in your RetroArch settings got a \
+                             newer value than the game's: {names}. The newer value is in use \
+                             and the game's value is kept for you to choose.",
                             kept.game
                         ));
                         ui.horizontal(|ui| {
                             if ui
-                                .button(format!("Use the values from {}", kept.game))
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(format!("Use the values from {}", kept.game)),
+                                )
                                 .clicked()
                             {
-                                self.said = Some(
-                                    match kept_aside::use_the_games(
-                                        &kept.file,
-                                        &backups(&data),
-                                        &own_settings_free(with_styles(&launch_roots, &data)),
-                                    ) {
-                                        Ok(()) => format!(
-                                            "The values from {} are in your RetroArch settings. \
-                                             Undo puts them back as they were.",
-                                            kept.game
-                                        ),
-                                        Err(why) => format!("Nothing was changed: {why}."),
-                                    },
+                                self.choose(
+                                    Choice::UseTheirs,
+                                    kept.file.clone(),
+                                    kept.game.clone(),
+                                    ui.ctx(),
                                 );
-                                self.refresh(&data);
                             }
-                            if ui.button("Keep the current ones").clicked() {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new("Keep the current ones"))
+                                .clicked()
+                            {
+                                // One small file write: no process scan.
                                 self.said = Some(match kept_aside::keep_the_current(&kept.file) {
                                     Ok(()) => "Your current RetroArch settings are kept.".into(),
                                     Err(why) => format!("Nothing was changed: {why}."),
                                 });
-                                self.refresh(&data);
+                                if let Some((_, data)) = self.where_to_look() {
+                                    self.refresh(&data);
+                                }
                             }
                         });
                     }
@@ -233,18 +337,13 @@ impl WaitingSettings {
                                 format!("{}: your current values are kept ({names}).", kept.game)
                             }
                         });
-                        if ui.button("Undo").clicked() {
-                            self.said = Some(
-                                match kept_aside::undo(
-                                    &kept.file,
-                                    &backups(&data),
-                                    &own_settings_free(with_styles(&launch_roots, &data)),
-                                ) {
-                                    Ok(()) => "Undone; you can choose again.".into(),
-                                    Err(why) => format!("Not undone: {why}."),
-                                },
+                        if ui.add_enabled(!busy, egui::Button::new("Undo")).clicked() {
+                            self.choose(
+                                Choice::Undo,
+                                kept.file.clone(),
+                                kept.game.clone(),
+                                ui.ctx(),
                             );
-                            self.refresh(&data);
                         }
                     }
                 }

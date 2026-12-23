@@ -1,4 +1,4 @@
-use super::super::kept_aside;
+use super::super::{kept_aside, lock_settings_file};
 use super::*;
 use crate::launch::cheat_runtime::{
     MARKER_SCHEMA_VERSION, MarkerState, WORKSPACE_MARKER_NAME, WorkspaceMarker, start_ticks,
@@ -545,4 +545,141 @@ fn a_style_folder_that_is_not_provably_ours_is_left_alone() {
         fs::read_to_string(&w.real).unwrap(),
         REAL.replace("\"false\"", "\"true\"")
     );
+}
+
+/// The start failed (RetroArch never ran): no settings can have changed, so
+/// the journal's settings part goes, and nothing is ever reported saved for
+/// a game that did not run.
+#[test]
+fn a_failed_start_clears_the_waiting_settings() {
+    let d = tempfile::tempdir().unwrap();
+    let l = launch(d.path(), "s2", 10, (gone_pid(), None));
+    assert!(state(&l).waiting());
+    discard_cheat_settings(&l.root);
+    let journal = read_journal(&l.approved, &l.root).unwrap();
+    assert!(journal.settings_waiting.is_none());
+    assert!(resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed).is_empty());
+}
+
+/// A picture-style launcher (the AppImage runtime) ends before RetroArch:
+/// its own EmuWiz writes nothing and removes nothing, the launch is handed
+/// over, and only the look that proves RetroArch closed (and the player's
+/// own one is not open) saves the settings and removes the folder.
+#[test]
+fn a_style_launcher_ending_before_retroarch_writes_and_removes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let (style_root, root, w) = style_launch(d.path(), "s1");
+    fs::write(&w.copy, REAL.replace("\"false\"", "\"true\"")).unwrap();
+    hand_over_style(&root).unwrap();
+    // Nothing written, nothing removed.
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), REAL);
+    assert!(root.join("retroarch.cfg").exists());
+    let styles = std::slice::from_ref(&style_root);
+    // RetroArch still open on this launch's copy: it waits.
+    let r = resume_with(&[], styles, &free, &running);
+    assert_eq!(r[0].state, WaitingState::Waiting);
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), REAL);
+    assert!(root.exists());
+    // Closed, but the player's own RetroArch is open: still waits.
+    let own_open = |_: &Path| Err("RetroArch is open with your own settings".to_string());
+    let r = resume_with(&[], styles, &own_open, &closed);
+    assert_eq!(r[0].state, WaitingState::Waiting);
+    assert_eq!(fs::read_to_string(&w.real).unwrap(), REAL);
+    assert!(root.exists());
+    // Both proven: saved, the folder goes.
+    let r = resume_with(&[], styles, &free, &closed);
+    assert_eq!(r[0].state, WaitingState::Saved);
+    assert!(
+        fs::read_to_string(&w.real)
+            .unwrap()
+            .contains("video_fullscreen = \"true\"")
+    );
+    assert!(!root.exists());
+}
+
+/// One lock per settings file: while another pass holds it, a write waits
+/// and changes nothing; once released it completes. Two passes on the same
+/// file at once lose neither change.
+#[test]
+fn two_passes_on_one_settings_file_never_overlap() {
+    let d = tempfile::tempdir().unwrap();
+    let (_, _, w) = style_launch(d.path(), "lock");
+    fs::write(&w.copy, REAL.replace("\"false\"", "\"true\"")).unwrap();
+    let data = d.path().join("data");
+    let held = lock_settings_file(&data, &w.real).unwrap();
+    let writer = {
+        let w = w.clone();
+        std::thread::spawn(move || write_back(&w))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert_eq!(
+        fs::read_to_string(&w.real).unwrap(),
+        REAL,
+        "nothing is written while another pass holds the file"
+    );
+    drop(held);
+    let outcome = writer.join().unwrap();
+    assert!(matches!(outcome, Writeback::Saved { .. }), "{outcome:?}");
+
+    // Two launches changing different settings of the same file, at once.
+    let a = launch(d.path(), "pa", 10, (gone_pid(), None));
+    let b = launch(d.path(), "pb", 11, (gone_pid(), None));
+    fs::write(&a.real, REAL).unwrap();
+    for l in [&a, &b] {
+        fs::write(l.root.join(AT_LAUNCH_FILE), REAL).unwrap();
+    }
+    played(&a, &[("video_fullscreen", "true")]);
+    played(&b, &[("audio_volume", "0.500000")]);
+    let approved = a.approved.clone();
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let approved = approved.clone();
+            std::thread::spawn(move || resume_with(&[approved], &[], &free, &closed))
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let text = fs::read_to_string(&a.real).unwrap();
+    assert!(text.contains("video_fullscreen = \"true\""), "{text}");
+    assert!(text.contains("audio_volume = \"0.500000\""), "{text}");
+}
+
+/// A value kept aside, a write that fails, another setting changed before
+/// the next try: the second is added to the launch's record, not lost.
+#[test]
+fn a_second_kept_value_is_added_to_the_launchs_record() {
+    let d = tempfile::tempdir().unwrap();
+    let (_, _, w) = style_launch(d.path(), "kept2");
+    let value = |key: &str| kept_aside::KeptValue {
+        key: key.into(),
+        value_from_game: "x".into(),
+        value_at_launch: "y".into(),
+    };
+    let first = kept_aside::keep_aside(&w, vec![value("audio_volume")]).unwrap();
+    let second =
+        kept_aside::keep_aside(&w, vec![value("audio_volume"), value("video_vsync")]).unwrap();
+    assert_eq!(first, second, "one record per launch");
+    let kept = kept_aside::list(&w.kept_dir);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].settings.len(), 2);
+    assert!(kept[0].settings.contains(&"video_vsync".to_string()));
+}
+
+/// "Nothing changed" is said in its own words, and a settled cheat launch
+/// no longer keeps the copy of the settings as launched.
+#[test]
+fn nothing_changed_has_its_own_words_and_the_launch_copy_goes_once_settled() {
+    let d = tempfile::tempdir().unwrap();
+    let l = launch(d.path(), "w", 10, (gone_pid(), None));
+    // Nothing changed during play.
+    let r = resume_with(std::slice::from_ref(&l.approved), &[], &free, &closed);
+    assert_eq!(r[0].state, WaitingState::NothingChanged);
+    assert!(
+        r[0].words().contains("changed no settings"),
+        "{}",
+        r[0].words()
+    );
+    assert!(!r[0].words().contains("were saved"));
+    assert!(!l.root.join(AT_LAUNCH_FILE).exists());
 }
