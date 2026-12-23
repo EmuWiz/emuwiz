@@ -9,7 +9,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::flatpak_access::access_from_entries;
+use super::flatpak_access::{access_from_entries, access_from_entries_resolving};
 use super::*;
 use crate::dat::firmware_evidence::FirmwareSystem;
 use crate::dat::model::DatEcosystem;
@@ -1020,7 +1020,9 @@ fn links_in_the_folder_are_opened_as_files_when_few_and_as_folders_when_many() {
     let (_, details) = selection.choice_words().unwrap();
     assert!(
         details.contains("2 of the BIOS files there are links to files in 1 other folder")
-            && details.contains("those files are opened read-only"),
+            && details.contains(
+                "EmuWiz opens some of those files or their folders read-only for this start"
+            ),
         "{details}"
     );
     // Many links: the folders holding most are opened (at most three), and the
@@ -1038,16 +1040,31 @@ fn links_in_the_folder_are_opened_as_files_when_few_and_as_folders_when_many() {
     }
     let selection = answer(&profile, &evidence);
     let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
-    let stores = (0..4)
-        .filter(|i| grants.contains(&fs::canonicalize(root.join(format!("store{i}"))).unwrap()))
-        .count();
-    assert_eq!(stores, 3, "{grants:?}");
-    assert!(
-        !grants
+    // 14 links in five places: three stores are opened as folders, the rest
+    // (the fourth store's three and the two in `bios`) are given singly.
+    let store_dir = |i: usize| fs::canonicalize(root.join(format!("store{i}"))).unwrap();
+    let opened: Vec<usize> = (0..4).filter(|i| grants.contains(&store_dir(*i))).collect();
+    assert_eq!(opened.len(), 3, "{grants:?}");
+    let single_files: Vec<&PathBuf> = grants
+        .iter()
+        .filter(|g| g.extension().is_some_and(|e| e == "bin"))
+        .collect();
+    for i in &opened {
+        assert!(
+            !single_files.iter().any(|g| g.starts_with(store_dir(*i))),
+            "an opened store has no single files: {grants:?}"
+        );
+    }
+    let closed = (0..4).find(|i| !opened.contains(i)).unwrap();
+    assert_eq!(
+        single_files
             .iter()
-            .any(|g| g.file_name().is_some_and(|n| n == "x0.bin")),
-        "folders, not files, above eight links: {grants:?}"
+            .filter(|g| g.starts_with(store_dir(closed)))
+            .count(),
+        3,
+        "the store left as a folder gives its 3 files singly: {grants:?}"
     );
+    assert!(single_files.len() <= LINK_FILE_GRANT_LIMIT, "{grants:?}");
     // One folder that can never be opened (too close to the top of the disk)
     // is left out and named; the others still are given.
     let loose = PathBuf::from(format!("/tmp/pcsx2-loose-{}.bin", std::process::id()));
@@ -1942,7 +1959,12 @@ fn a_private_home_folder_is_never_opened_as_a_folder_for_a_bios() {
         "/home/someone/Downloads",
     ] {
         assert!(
-            home_private_folder(std::path::Path::new(private), home),
+            home_private_folder(
+                std::path::Path::new(private),
+                home,
+                &Default::default(),
+                &|_| None
+            ),
             "{private}"
         );
     }
@@ -1953,7 +1975,12 @@ fn a_private_home_folder_is_never_opened_as_a_folder_for_a_bios() {
         "/home/other/.config",
     ] {
         assert!(
-            !home_private_folder(std::path::Path::new(fine), home),
+            !home_private_folder(
+                std::path::Path::new(fine),
+                home,
+                &Default::default(),
+                &|_| None
+            ),
             "{fine}"
         );
     }
@@ -2056,4 +2083,111 @@ fn the_arguments_equal_those_of_the_two_real_starts() {
         "linkfiles: game folder, the folder, then the three real files"
     );
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// A folder PCSX2 can already write, said in a way the plain text comparison
+/// misses: never a `:ro` grant and no read-only note.
+fn assert_writable_folder_is_left_alone(
+    root: &std::path::Path,
+    folder: &std::path::Path,
+    home: &std::path::Path,
+    entries: &[String],
+) {
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    write_bios(folder, "x.bin", BIOS_BYTES);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let selection = selected(&profile, &[record_for("synthetic", BIOS_BYTES)]);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    let home = home.to_path_buf();
+    let entries = entries.to_vec();
+    let access = move |path: &std::path::Path| {
+        access_from_entries_resolving(&entries, path, Some(&home), &Default::default(), &|p| {
+            fs::canonicalize(p).ok()
+        })
+    };
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &access).unwrap();
+    assert!(
+        grants.is_empty(),
+        "never a read-only grant for a writable folder: {grants:?}"
+    );
+    assert!(pcsx2_bios_read_only_note_with(&profile, &selection, &access).is_none());
+}
+
+#[test]
+fn a_permission_written_through_a_link_never_turns_a_writable_folder_read_only() {
+    let root = fixture_root("w1-link");
+    let folder = root.join("shared-bios");
+    fs::create_dir_all(&folder).unwrap();
+    symlink(&folder, root.join("shortcut")).unwrap();
+    let entry = format!("{}:rw", root.join("shortcut").display());
+    assert_writable_folder_is_left_alone(&root, &folder, &root.join("nohome"), &[entry]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_linked_home_folder_never_turns_a_writable_folder_read_only() {
+    let root = fixture_root("w1-home");
+    fs::create_dir_all(root.join("data/u")).unwrap();
+    symlink(root.join("data"), root.join("homelink")).unwrap();
+    let folder = root.join("data/u/bios");
+    assert_writable_folder_is_left_alone(
+        &root,
+        &folder,
+        &root.join("homelink/u"),
+        &["home".to_string()],
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_xdg_documents_name_never_turns_a_writable_folder_read_only() {
+    let root = fixture_root("w1-xdg");
+    let home = root.join("home");
+    let folder = home.join("Documents/bios");
+    assert_writable_folder_is_left_alone(&root, &folder, &home, &["xdg-documents".to_string()]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn details_name_how_many_odd_links_are_not_opened_one_by_one() {
+    let root = fixture_root("f9-odd");
+    let a = big_bios(5);
+    let folder = root.join("bios/ps2");
+    fs::create_dir_all(&folder).unwrap();
+    let odd = write_bios(&root.join("store"), "odd:name.bin", &big_bios(8));
+    let fine = write_bios(&root.join("store"), "fine.bin", &big_bios(9));
+    symlink(&odd, folder.join("odd.bin")).unwrap();
+    symlink(&fine, folder.join("fine.bin")).unwrap();
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let mut selection = answer(&profile, &[record_for("a", &a)]);
+    selection.count_links();
+    let (_, details) = selection.choice_words().unwrap();
+    assert!(
+        details.contains(
+            "EmuWiz opens some of those files or their folders read-only for this start."
+        ),
+        "{details}"
+    );
+    assert!(
+        details.contains("1 of them has a name a sandbox grant cannot carry"),
+        "{details}"
+    );
+    fs::remove_dir_all(root).unwrap();
 }

@@ -447,6 +447,8 @@ pub struct Pcsx2BiosSelection {
     pub link_folders: usize,
     /// How many BIOS-sized files in the folder are links to files elsewhere.
     pub link_files: usize,
+    /// How many of those have a name a sandbox grant cannot carry.
+    pub link_left_out: usize,
 }
 
 /// What was found where EmuWiz looked, for a screen to word its own way.
@@ -536,14 +538,20 @@ impl Pcsx2BiosSelection {
             .unwrap_or(folder);
         if let Some(links) = resolve_link_targets(&gate, &real) {
             self.link_files = links.files.len();
+            self.link_left_out = links
+                .files
+                .iter()
+                .filter(|file| !grant_text_is_plain(file))
+                .count();
             self.link_folders = links.folders();
         }
     }
 
     /// When PCSX2 chooses a BIOS itself: the short sentences a Game Details
     /// page shows (which file is set, that PCSX2 picks another, how to choose)
-    /// and, apart, the details (folder, how many files, where a file of that
-    /// name is, what EmuWiz did not verify). Nothing is said twice.
+    /// and, apart, the details (folder, how many files, how many are links and
+    /// what is opened for them, the read-only note, what EmuWiz did not
+    /// verify). Nothing is said twice.
     pub fn choice_words(&self) -> Option<(String, String)> {
         if !self.picks_itself {
             return None;
@@ -566,17 +574,21 @@ impl Pcsx2BiosSelection {
             _ => {}
         }
         if self.link_files > 0 {
-            let how = if self.link_files <= LINK_FILE_GRANT_LIMIT {
-                "those files are opened read-only for this start"
-            } else {
-                "their folders are opened read-only for this start (the first few only)"
-            };
-            details.push(format!(
-                "{} of the BIOS files there are links to files in {} other folder{}; where the sandbox cannot already see them, {how}.",
+            let mut line = format!(
+                "{} of the BIOS files there are links to files in {} other folder{}. Where the sandbox cannot already see them, EmuWiz opens some of those files or their folders read-only for this start.",
                 self.link_files,
                 self.link_folders,
                 if self.link_folders == 1 { "" } else { "s" }
-            ));
+            );
+            if self.link_left_out > 0 {
+                line.push_str(&format!(
+                    " {} of them {} a name a sandbox grant cannot carry, so {} not opened one by one.",
+                    self.link_left_out,
+                    if self.link_left_out == 1 { "has" } else { "have" },
+                    if self.link_left_out == 1 { "it is" } else { "they are" }
+                ));
+            }
+            details.push(line);
         }
         if let Some(note) = &self.read_only_note {
             details.push(note.clone());
@@ -688,9 +700,13 @@ impl Pcsx2BiosSelection {
             ),
             Pcsx2BiosVerificationOutcome::Ambiguous { detail } => format!("{detail}. {fix_choose}"),
         };
+        // The note is about a BIOS that will be used: a verified one, or one
+        // PCSX2 picks itself; not about a missing or unusable one.
+        let used =
+            matches!(self.outcome, Pcsx2BiosVerificationOutcome::Verified(_)) || self.picks_itself;
         match &self.read_only_note {
-            Some(note) => format!("{set_to} {found} {note}"),
-            None => format!("{set_to} {found}"),
+            Some(note) if used => format!("{set_to} {found} {note}"),
+            _ => format!("{set_to} {found}"),
         }
     }
 }
@@ -743,6 +759,7 @@ fn select_in_folder_with(
         picks_itself: resolved.picks_itself,
         link_folders: 0,
         link_files: 0,
+        link_left_out: 0,
     }
 }
 
@@ -983,26 +1000,57 @@ fn grant_text_is_plain(path: &Path) -> bool {
 }
 
 /// Folders under the home folder that hold a person's own things: hidden ones
-/// (`.config`, `.ssh`, `.local`, `.gnupg`, ...) and Documents, Desktop and
-/// Downloads. Such a folder is never opened as a whole for a BIOS.
-fn home_private_folder(folder: &Path, home: &Path) -> bool {
-    let Ok(rest) = folder.strip_prefix(home) else {
-        return false;
+/// (`.config`, `.ssh`, `.local`, `.gnupg`, ...), Documents, Desktop and
+/// Downloads, and the folders the person's `user-dirs.dirs` names (translated
+/// ones). Compared as written and as they really are (`resolve`, which may be
+/// a linked Documents). Such a folder is never opened as a whole for a BIOS.
+fn home_private_folder(
+    folder: &Path,
+    home: &Path,
+    user_dirs: &std::collections::HashMap<String, PathBuf>,
+    resolve: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> bool {
+    let both = |p: &Path| {
+        let mut all = vec![p.to_path_buf()];
+        if let Some(real) = resolve(p)
+            && real != p
+        {
+            all.push(real);
+        }
+        all
     };
-    let Some(first) = rest.components().next() else {
-        return false;
-    };
-    let name = first.as_os_str().to_string_lossy();
-    name.starts_with('.') || ["Documents", "Desktop", "Downloads"].contains(&&*name)
+    for home in both(home) {
+        if let Ok(rest) = folder.strip_prefix(&home)
+            && let Some(first) = rest.components().next()
+            && first.as_os_str().to_string_lossy().starts_with('.')
+        {
+            return true;
+        }
+        let named = ["Documents", "Desktop", "Downloads"]
+            .iter()
+            .map(|name| home.join(name))
+            .chain(user_dirs.values().cloned());
+        for private in named {
+            if both(&private).iter().any(|p| folder.starts_with(p)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-/// [`home_private_folder`] for the real home, as written and as it really is.
-fn is_home_private(folder: &Path) -> bool {
+/// [`home_private_folder`] for the real home and the real `user-dirs.dirs`,
+/// links followed through the path gate.
+fn is_home_private(gate: &PathGate, folder: &Path) -> bool {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return false;
     };
-    let real_home = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
-    home_private_folder(folder, &home) || home_private_folder(folder, &real_home)
+    let user_dirs = flatpak_access::real_user_dirs(&home);
+    let resolve = |p: &Path| {
+        let owned = p.to_path_buf();
+        gate.ask(p, move || fs::canonicalize(owned).ok()).flatten()
+    };
+    home_private_folder(folder, &home, &user_dirs, &resolve)
 }
 
 /// Whether a BIOS folder may be opened read-only for the sandbox: an absolute,
@@ -1193,7 +1241,7 @@ pub fn pcsx2_bios_read_grants_with(
                     .ask(target, move || bios_folder_grant_is_safe(&checked))
                     .and_then(Result::ok)
                     .is_some()
-                    && !is_home_private(target);
+                    && !is_home_private(&gate, target);
                 if opened < PCSX2_BIOS_FOLDER_GRANT_LIMIT && safe {
                     opened += 1;
                     if !grants.contains(target) {
@@ -1314,7 +1362,7 @@ pub fn lexical_normal(path: &Path) -> PathBuf {
 
 /// What the player will see when PCSX2 may not write to its BIOS folder (the
 /// same words for a verified BIOS and for one PCSX2 chooses itself).
-pub const PCSX2_READ_ONLY_FOLDER_WORDS: &str = "PCSX2 can read this BIOS folder but not write to it. It may show an error about a MEC or NVRAM file when it starts; the game still runs, but language and clock are not saved.";
+pub const PCSX2_READ_ONLY_FOLDER_WORDS: &str = "PCSX2 can read this BIOS folder but not write to it. It may show an error about a MEC or NVRAM file when it starts; the game can still start, but language and clock are not saved.";
 
 /// One line for the details when the BIOS folder is outside PCSX2's own
 /// folder and the sandbox has no write access to it: PCSX2 can read the BIOS
@@ -1326,6 +1374,18 @@ pub fn pcsx2_bios_read_only_note(
     selection: &Pcsx2BiosSelection,
 ) -> Option<String> {
     let app_id = flatpak_app_id_of(&profile.configuration_path)?;
+    pcsx2_bios_read_only_note_with(profile, selection, &|path| {
+        flatpak_existing_access(&app_id, path)
+    })
+}
+
+/// [`pcsx2_bios_read_only_note`] with the sandbox's existing access given.
+pub fn pcsx2_bios_read_only_note_with(
+    profile: &Pcsx2Profile,
+    selection: &Pcsx2BiosSelection,
+    access: &dyn Fn(&Path) -> FlatpakAccess,
+) -> Option<String> {
+    flatpak_app_id_of(&profile.configuration_path)?;
     let own = flatpak_own_folder(&profile.configuration_path)?;
     // The folder's real place is looked up through the gate: a share that does
     // not answer gives no note, never a wait.
@@ -1334,9 +1394,7 @@ pub fn pcsx2_bios_read_only_note(
         fs::canonicalize(&looked).unwrap_or(looked)
     })?;
     let own = fs::canonicalize(&own).unwrap_or(own);
-    if folder.starts_with(&own)
-        || flatpak_existing_access(&app_id, &folder) == FlatpakAccess::ReadWrite
-    {
+    if folder.starts_with(&own) || access(&folder) == FlatpakAccess::ReadWrite {
         return None;
     }
     Some(PCSX2_READ_ONLY_FOLDER_WORDS.to_string())
