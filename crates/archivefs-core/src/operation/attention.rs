@@ -2,6 +2,7 @@
 //! the registry's projections; never previews rollback, hashes backups, walks
 //! library roots. Compact receipts use the canonical reader, including bounded
 //! terminal identity verification; all payload reads share this index's budget.
+use super::saved_attention::FileStamp;
 use super::*;
 use crate::attention::{AttentionSnapshot, operation_attention};
 use std::collections::BTreeMap;
@@ -30,6 +31,14 @@ fn note(snapshot: &mut AttentionSnapshot, message: String) {
 /// Only four known, flat application receipt directories are read. Limits are
 /// explicit coverage gaps, never a claim that an omitted source is healthy.
 pub fn attention_receipt_snapshot(paths: &AttentionReceiptPaths) -> AttentionSnapshot {
+    read_receipts(paths).0
+}
+
+/// The snapshot, and whether it rests on nothing but the receipt files that
+/// [`receipt_stamps`] looks at. A compact receipt is checked against recovery
+/// state kept elsewhere, so a result with one in it is never "unchanged".
+pub(super) fn read_receipts(paths: &AttentionReceiptPaths) -> (AttentionSnapshot, bool) {
+    let mut only_files = true;
     let mut snapshot = AttentionSnapshot::default();
     let mut budget = MAX_TOTAL_BYTES;
     let mut views = BTreeMap::<String, (String, crate::attention::AttentionItem)>::new();
@@ -60,6 +69,7 @@ pub fn attention_receipt_snapshot(paths: &AttentionReceiptPaths) -> AttentionSna
                 &mut budget,
             )
         {
+            only_files = false;
             match result {
                 Ok(path) if path.is_file() => (),
                 Ok(path) => note(
@@ -142,8 +152,10 @@ pub fn attention_receipt_snapshot(paths: &AttentionReceiptPaths) -> AttentionSna
                 Ok(bytes)
             })();
             let allowance = MAX_RECEIPT_BYTES.min(budget);
-            if let Ok(bytes) = &bytes {
-                budget = budget.saturating_sub(bytes.len() as u64);
+            match &bytes {
+                Ok(bytes) => budget = budget.saturating_sub(bytes.len() as u64),
+                // It may be readable at the next look without having changed.
+                Err(_) => only_files = false,
             }
             let bytes = match bytes {
                 Ok(bytes) if bytes.len() as u64 <= allowance => bytes,
@@ -173,7 +185,7 @@ pub fn attention_receipt_snapshot(paths: &AttentionReceiptPaths) -> AttentionSna
                 continue;
             }
             let record = match kind {
-                "rename" => saved_rename_receipt(&path, &bytes, &mut budget)
+                "rename" => saved_rename_receipt(&path, &bytes, &mut budget, &mut only_files)
                     .map_err(|e| {
                         note(
                             &mut snapshot,
@@ -298,7 +310,52 @@ pub fn attention_receipt_snapshot(paths: &AttentionReceiptPaths) -> AttentionSna
         }
     }
     snapshot.coverage_notes.push("Saved operation outcomes only. Destination drift, rollback safety and missing tools are checked in their existing workflows, not on page load. Legacy generic rename receipts cannot identify RomM/ES-DE targets.".into());
-    snapshot
+    (snapshot, only_files)
+}
+
+/// What the receipt files [`read_receipts`] would read look like right now:
+/// the same folders, entries and limits, but nothing is opened. `None` when
+/// that cannot be told.
+pub(super) fn receipt_stamps(paths: &AttentionReceiptPaths) -> Option<Vec<FileStamp>> {
+    let mut stamps = Vec::new();
+    let database_parent = paths.database.as_ref().and_then(|p| p.parent());
+    let restore_prefix = paths
+        .database
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|name| format!("{}.restore-", name.to_string_lossy()));
+    for (restore, directory) in [
+        (false, paths.rename.as_deref()),
+        (false, paths.library_views.as_deref()),
+        (false, paths.shared_apply.as_deref()),
+        (true, database_parent),
+    ] {
+        let Some(directory) = directory else { continue };
+        // The library's own folder changes for reasons that have nothing to
+        // do with receipts; there only the restore receipts count.
+        if !restore {
+            stamps.push(FileStamp::of(directory)?);
+        }
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries.take(MAX_DIRECTORY_ENTRIES) {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".json")
+                && (!restore
+                    || restore_prefix
+                        .as_ref()
+                        .is_some_and(|prefix| name.starts_with(prefix)))
+            {
+                stamps.push(FileStamp::of(&entry.path())?);
+            }
+        }
+    }
+    Some(stamps)
 }
 
 #[cfg(test)]
@@ -310,13 +367,15 @@ fn saved_rename_receipt(
     path: &Path,
     bytes: &[u8],
     budget: &mut u64,
+    only_files: &mut bool,
 ) -> std::io::Result<RenameTransaction> {
     #[cfg(target_os = "linux")]
     if let Some(result) =
         crate::dat::rename_apply::compact_recovery::read_bounded(path, bytes, budget)
     {
+        *only_files = false;
         return result;
     }
-    let _ = (path, budget);
+    let _ = (path, budget, only_files);
     serde_json::from_slice(bytes).map_err(std::io::Error::other)
 }

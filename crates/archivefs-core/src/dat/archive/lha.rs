@@ -30,7 +30,7 @@ use crate::safe_read::{TrustedRoots, open_bounded_read};
 
 use super::external_process::{ProcessError, ProcessLimits, run_supervised, run_supervised_until};
 use super::lha_header::{Crc16, LhaEntryKind, LhaRawEntry, scan_headers};
-use super::limits::ArchiveLimits;
+use super::limits::{ArchiveLimits, with_commas};
 use super::{
     ArchiveMemberEvidence, ArchiveMemberHashes, ArchiveMemberSource, ArchiveMemberStatus,
     ArchivePassCompletion, ArchivePassOutcome, ArchivePassStopReason, ArchiveRunBudget,
@@ -121,8 +121,9 @@ impl LhaProvider {
         }
         let listing = list_members(&self.executable, self.process_limits, &file, timeout)?;
         if listing.len() > limits.max_members {
-            return Err(LhaError::RefusedLimits {
-                reason: "member count",
+            return Err(LhaError::TooManyMembers {
+                found: listing.len(),
+                allowed: limits.max_members,
             });
         }
         // The raw headers are authoritative for member type; 7-Zip supplies
@@ -515,6 +516,7 @@ pub enum LhaError {
     Corrupt { detail: String },
     Unsupported { detail: String },
     RefusedLimits { reason: &'static str },
+    TooManyMembers { found: usize, allowed: usize },
     Cancelled,
     Timeout,
     ProcessOutputLimit { limit: u64 },
@@ -525,7 +527,52 @@ pub enum LhaError {
 
 impl std::fmt::Display for LhaError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{self:?}")
+        // These reach the screen, so they are sentences, never the Rust form.
+        match self {
+            Self::BackendNotFound => {
+                formatter.write_str("no 7-Zip that can open LHA packages was found")
+            }
+            Self::Open { detail } => write!(formatter, "the package could not be opened: {detail}"),
+            Self::Corrupt { detail } => write!(formatter, "the package looks damaged: {detail}"),
+            Self::Unsupported { detail } => {
+                write!(
+                    formatter,
+                    "EmuWiz cannot open this kind of package: {detail}"
+                )
+            }
+            Self::RefusedLimits { reason } => write!(
+                formatter,
+                "the package is larger or more complex than EmuWiz opens safely ({reason})"
+            ),
+            Self::TooManyMembers { found, allowed } => write!(
+                formatter,
+                "the package holds {} files and folders, and the most EmuWiz can open is {}",
+                with_commas(*found),
+                with_commas(*allowed)
+            ),
+            Self::Cancelled => formatter.write_str("opening the package was stopped"),
+            Self::Timeout => formatter.write_str("opening the package took too long"),
+            Self::ProcessOutputLimit { .. } => {
+                formatter.write_str("the package's file list is longer than EmuWiz reads safely")
+            }
+            Self::BackendFailure { status, detail } => match status {
+                Some(code) => write!(
+                    formatter,
+                    "7-Zip could not read the package (exit code {code}): {detail}"
+                ),
+                None => write!(formatter, "7-Zip could not read the package: {detail}"),
+            },
+            Self::Listing { detail } => {
+                write!(
+                    formatter,
+                    "the package's file list could not be read: {detail}"
+                )
+            }
+            Self::SizeMismatch { declared, received } => write!(
+                formatter,
+                "a file in the package has {received} bytes instead of {declared}"
+            ),
+        }
     }
 }
 
@@ -1178,6 +1225,42 @@ mod tests {
             }
         }
         crc
+    }
+
+    #[test]
+    fn no_failure_shows_its_rust_form_to_a_person() {
+        let detail = || "why".to_string();
+        for error in [
+            LhaError::BackendNotFound,
+            LhaError::Open { detail: detail() },
+            LhaError::Corrupt { detail: detail() },
+            LhaError::Unsupported { detail: detail() },
+            LhaError::RefusedLimits {
+                reason: "member size",
+            },
+            LhaError::TooManyMembers {
+                found: 4_097,
+                allowed: 4_096,
+            },
+            LhaError::Cancelled,
+            LhaError::Timeout,
+            LhaError::ProcessOutputLimit { limit: 1 },
+            LhaError::BackendFailure {
+                status: Some(2),
+                detail: detail(),
+            },
+            LhaError::Listing { detail: detail() },
+            LhaError::SizeMismatch {
+                declared: 2,
+                received: 1,
+            },
+        ] {
+            let shown = error.to_string();
+            assert!(!shown.contains(['{', '}']), "{shown}");
+            let variant = format!("{error:?}");
+            let variant = variant.split(' ').next().unwrap();
+            assert!(!shown.contains(variant), "{shown}");
+        }
     }
 
     #[test]

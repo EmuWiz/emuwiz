@@ -5740,6 +5740,7 @@ impl NativeWorkflows {
         // and the launch input the pages were drawing.
         crate::arcade_mame_probe::invalidate_path(&path);
         crate::emulator_setup::media_checks::retry(&path);
+        crate::launch_readiness_page::amiga_boot::look_again();
         self.launch_input_memo.forget();
         // ... and asks the game's storage again. Its file is read again
         // only once the storage has answered.

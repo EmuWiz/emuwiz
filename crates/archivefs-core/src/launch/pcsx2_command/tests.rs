@@ -389,3 +389,53 @@ fn a_flatpak_binding_puts_run_options_and_the_app_id_before_the_emulator_argumen
         ]
     );
 }
+
+fn flatpak_binding() -> Result<Pcsx2NativeLaunchBinding, Pcsx2LaunchBlocker> {
+    Ok(Pcsx2NativeLaunchBinding {
+        executable: PathBuf::from("/usr/bin/flatpak"),
+        user_directory_mode: Pcsx2UserDirectoryMode::FlatpakSandbox,
+        installation: crate::launch::installation::LaunchInstallation::flatpak("net.pcsx2.PCSX2")
+            .unwrap(),
+    })
+}
+
+#[test]
+fn the_selected_bios_files_are_read_only_grants_and_nothing_else_is_added() {
+    let plan = build_pcsx2_command_plan_with_grants(
+        &resolved(),
+        Some("SLUS-12345"),
+        &candidate(Some(PathBuf::from("/mnt/usbdrive/games/PS2/a.iso"))),
+        &flatpak_binding(),
+        &[
+            PathBuf::from("/mnt/usbdrive/[BIOS]/bios/ps2/a.bin"),
+            PathBuf::from("/mnt/usbdrive/[BIOS]/bios/a.bin"),
+        ],
+    );
+    assert_eq!(
+        plan.command.unwrap().arguments,
+        vec![
+            OsString::from("run"),
+            OsString::from("--filesystem=/mnt/usbdrive/games/PS2:ro"),
+            OsString::from("--filesystem=/mnt/usbdrive/[BIOS]/bios/ps2/a.bin:ro"),
+            OsString::from("--filesystem=/mnt/usbdrive/[BIOS]/bios/a.bin:ro"),
+            OsString::from("net.pcsx2.PCSX2"),
+            OsString::from("/mnt/usbdrive/games/PS2/a.iso"),
+        ]
+    );
+}
+
+#[test]
+fn a_selected_bios_path_with_a_backslash_blocks_the_launch_with_the_reason() {
+    let plan = build_pcsx2_command_plan_with_grants(
+        &resolved(),
+        Some("SLUS-12345"),
+        &candidate(Some(PathBuf::from("/mnt/usbdrive/games/PS2/a.iso"))),
+        &flatpak_binding(),
+        &[PathBuf::from("/mnt/usbdrive/bios/a\\b.bin")],
+    );
+    assert!(plan.command.is_none());
+    assert!(has_blocker(
+        &plan,
+        LaunchBlockerKind::Pcsx2BindingUnavailable
+    ));
+}
