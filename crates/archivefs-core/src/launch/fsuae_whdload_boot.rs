@@ -96,6 +96,45 @@ fn fail(message: impl Into<String>) -> String {
     format!("This WHDLoad game cannot be started: {}", message.into())
 }
 
+const HELPERS_MISSING: &str = "This WHDLoad game cannot be started: FS-UAE does not have ";
+
+/// The Amiga programs every start through FS-UAE runs.
+const HELPERS: [(&str, &str); 3] = [
+    ("WHDLoad", "Boot/C/WHDLoad"),
+    ("SetPatch", "Boot/C/SetPatch"),
+    ("uae-configuration", "Boot/C/uae-configuration"),
+];
+
+/// Whether a refusal of [`inspect_boot`] is about these programs.
+pub(super) fn is_helper_missing(detail: &str) -> bool {
+    detail.starts_with(HELPERS_MISSING)
+}
+
+/// Names every one of the programs that is not listed or not in the folder.
+fn missing_helpers(manifest: &BootManifest) -> Option<String> {
+    let missing: Vec<&str> = HELPERS
+        .iter()
+        .filter(|(_, path)| {
+            !manifest.files.iter().any(|file| file.path == *path)
+                || std::fs::symlink_metadata(manifest.template_root.join(path))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "{HELPERS_MISSING}the Amiga helper programs it needs: {} missing. Put your own copy \
+             into {} and list it in the start-up file, then press Check again.",
+            match missing.as_slice() {
+                [only] => format!("{only} is"),
+                [rest @ .., last] => format!("{} and {last} are", rest.join(", ")),
+                [] => String::new(),
+            },
+            manifest.template_root.join("Boot/C").display()
+        )
+    })
+}
+
 fn io(error: std::io::Error) -> String {
     fail(error.to_string())
 }
@@ -345,13 +384,23 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
         .executable
         .as_ref()
         .ok_or_else(|| fail("missing FS-UAE executable"))?;
-    let (bytes, manifest_file) =
-        read(&manifest_path(configuration), MAX_MANIFEST).map_err(|e| {
-            fail(format!(
-                "supply explicit authorized template manifest {}: {e}",
-                manifest_path(configuration).display()
-            ))
-        })?;
+    let set_file = manifest_path(configuration);
+    if std::fs::symlink_metadata(&set_file)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(format!(
+            "{HELPERS_MISSING}a start-up set for WHDLoad games. It needs your own copies of the \
+             Amiga helper programs WHDLoad, SetPatch and uae-configuration, and a file that lists \
+             them. EmuWiz cannot make it for you yet. EmuWiz looked for {}.",
+            set_file.display()
+        ));
+    }
+    let (bytes, manifest_file) = read(&set_file, MAX_MANIFEST).map_err(|e| {
+        fail(format!(
+            "supply explicit authorized template manifest {}: {e}",
+            manifest_path(configuration).display()
+        ))
+    })?;
     let manifest: BootManifest = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
     if manifest.schema != 1
         || manifest.machine != "A1200"
@@ -375,6 +424,9 @@ pub fn inspect_boot(request: &WHDLoadLaunchInput) -> Result<BootApproval, String
         return Err(fail(
             "authorization, game binding, WHDLoad version 18 or disposable-save acknowledgement missing/unsupported",
         ));
+    }
+    if let Some(missing) = missing_helpers(&manifest) {
+        return Err(missing);
     }
     template_files(&manifest)?;
     let mut actual = BTreeSet::new();
