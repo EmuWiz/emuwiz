@@ -50,7 +50,9 @@ use serde::{Deserialize, Serialize};
 
 use super::amiga_hdf_working_copy::ensure_private_dir;
 use super::game_working_copy::{self, digest_of};
-use crate::memory_card_inventory::restore_guard::{CardLeaseAttempt, CardWriteLease};
+use crate::memory_card_inventory::restore_guard::{
+    CardLeaseAttempt, CardWriteLease, LeasePatience,
+};
 use crate::save_snapshots::kept_copies;
 use crate::save_snapshots::tree_restore::TreeRestoreStatus;
 use crate::save_snapshots::tree_restore::safety::{EmulatorQuiescence, QuiescenceProvider};
@@ -131,6 +133,9 @@ impl Listing {
         self.total_bytes > MAX_BACKUP_BYTES
     }
 }
+
+const CHANGED_MEANWHILE: &str = "The files of this saved disk changed while EmuWiz was looking \
+     at them. Nothing was changed. Close the emulator, then try again";
 
 /// Lists every file under `folder` with its size, the count and the total.
 /// Reads names and sizes only. Refuses a folder with more than [`MAX_FILES`]
@@ -516,9 +521,10 @@ fn move_aside(
     }
     let listing = files_of(folder)?;
     // Held from before the files are read until after the folder has moved.
+    let patience = LeasePatience::whole_job();
     let mut leases = Vec::with_capacity(listing.count);
     for file in &listing.files {
-        match CardWriteLease::acquire(&folder.join(&file.path), None) {
+        match CardWriteLease::acquire_within(&folder.join(&file.path), None, &patience) {
             CardLeaseAttempt::Held(lease) => leases.push(lease),
             CardLeaseAttempt::Writers => return Err(IN_USE.into()),
             CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
@@ -571,6 +577,13 @@ fn move_aside(
             "cannot record the earlier saved disk: {e}. Nothing was changed"
         ))
     })?;
+    #[cfg(test)]
+    tests::before_second_look(folder);
+    // Waiting for the leases takes time, and a lease covers only a file that
+    // was listed: one added or removed since would move without its record.
+    if files_of(folder).map_err(&give_up)? != listing {
+        return Err(give_up(CHANGED_MEANWHILE.into()));
+    }
     if !leases.iter().all(CardWriteLease::intact) {
         return Err(give_up(IN_USE.into()));
     }

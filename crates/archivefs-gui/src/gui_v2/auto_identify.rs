@@ -11,14 +11,15 @@
 //! them, so every page reads them in the usual way.
 use archivefs_core::dat::auto_identify::{
     AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassPlans, AutoPassProgress, AutoPassReport,
-    AutoPhase, lower_this_thread_priority, run_background_pass_reusing,
+    AutoPhase, PlannedGames, lower_this_thread_priority, run_background_pass_reusing,
 };
 use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
-use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress};
+use archivefs_core::dat::configured_catalogues::same_catalogues;
+use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress, show_progress_in};
 use archivefs_core::dat::workflow_status::{GameCounts, HoldReason, LastCount, Work, WorkKind};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +30,12 @@ mod tests;
 
 /// After the library loads, before the first pass: let the interface settle.
 pub(super) const FIRST_DELAY: Duration = Duration::from_secs(20);
+/// A first count that has looked at nothing new for this long (its storage does
+/// not answer, say) does not hold the first pass back any more.
+pub(super) const COUNT_STANDS_STILL: Duration = Duration::from_secs(120);
+/// Counts the first pass waits for: the first, and one more when the library
+/// was read again meanwhile and the first plan does not hold.
+const PLANNING_COUNTS: u8 = 2;
 /// How often the window looks again by itself while a pass runs or waits.
 pub(super) const WHILE_RUNNING: Duration = Duration::from_millis(500);
 /// Between passes while games are left for later.
@@ -52,13 +59,32 @@ pub(super) const TOGGLE: &str = "Identify games automatically in the background"
 #[derive(Default)]
 pub(super) struct KeptPlans {
     plans: Option<AutoPassPlans>,
+    /// What the first count planned, for the first pass.
+    counted: Option<PlannedGames>,
+    /// Identification is switched off: a count's plan would only be held.
+    counted_unwanted: bool,
     generation: u64,
 }
 
+/// Where the first count puts its plan, with the generation it began in.
+pub(super) type HandOver = (Arc<Mutex<KeptPlans>>, u64);
+
 impl KeptPlans {
-    /// Takes the plans out for one pass, with the generation they belong to.
+    /// Takes the plans out for one pass, with the generation that pass belongs
+    /// to. A count that began before it cannot hand its plan over any more:
+    /// the pass may have read those games.
     fn take(&mut self) -> (Option<AutoPassPlans>, u64) {
+        self.counted = None;
+        self.generation = self.generation.wrapping_add(1);
         (self.plans.take(), self.generation)
+    }
+
+    /// Keeps what a count planned, unless the library was read again or a pass
+    /// began since that count did.
+    fn offer(&mut self, counted: Option<PlannedGames>, generation: u64) {
+        if self.generation == generation && !self.counted_unwanted {
+            self.counted = counted;
+        }
     }
 
     /// Puts back what a pass left, unless they were dropped since it began.
@@ -142,6 +168,12 @@ pub(super) struct State {
     own_reload: bool,
     was_loading: bool,
     seen_first_load: bool,
+    /// Counts begun for the first pass to use their plan.
+    planning_counts: u8,
+    /// The count under way hands its plan to the first pass.
+    count_plans: bool,
+    /// A pass has begun: later ones plan for themselves.
+    pass_began: bool,
     /// The game or emulator that is running: nothing is read meanwhile.
     pub gaming: Option<String>,
     /// The person chose to identify beside this one, until it ends.
@@ -160,6 +192,12 @@ pub(super) struct State {
     counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
     /// Raised by Pause: the count under way gives up.
     counts_cancel: Option<Arc<AtomicBool>>,
+    /// Goes up with everything the count looks at.
+    counts_progress: Arc<AtomicU64>,
+    /// The last progress of the count that was seen, and when it was new.
+    counts_moved: Option<(u64, Instant)>,
+    /// The count has not moved for [`COUNT_STANDS_STILL`].
+    counts_stand_still: bool,
     /// An extras list the person asked to use (source id, system), and the
     /// last answer about one. Never set by the program itself.
     pub(super) extras_request: Option<(String, String)>,
@@ -194,6 +232,9 @@ impl Default for State {
             own_reload: false,
             was_loading: false,
             seen_first_load: false,
+            planning_counts: 0,
+            count_plans: false,
+            pass_began: false,
             gaming: None,
             beside: None,
             gaming_checked: None,
@@ -204,6 +245,9 @@ impl Default for State {
             counts_error: None,
             counts_receiver: None,
             counts_cancel: None,
+            counts_progress: Arc::default(),
+            counts_moved: None,
+            counts_stand_still: false,
             extras_request: None,
             extras_answer: None,
             extras_applied: Vec::new(),
@@ -266,19 +310,8 @@ impl State {
             ..frame
         };
         self.others_busy.store(frame.others_busy, Ordering::Relaxed);
-        if frame.ready && !self.seen_first_load {
-            self.seen_first_load = true;
-            self.ask(now + FIRST_DELAY);
-        }
-        if self.was_loading && !frame.loading && self.seen_first_load {
-            // A scan, a catalogue change or another page reloaded the library.
-            self.counts_stale = true;
-            if !std::mem::take(&mut self.own_reload) {
-                self.forget_plans();
-                self.ask(now + FIRST_DELAY);
-            }
-        }
-        self.was_loading = frame.loading;
+        self.watch_the_count(now);
+        self.note_library(now, frame);
         if self.busy() {
             if frame.others_busy || !self.enabled || self.stopped_for_session {
                 self.request_stop();
@@ -291,13 +324,83 @@ impl State {
             && !self.stopped_for_session
             && !frame.others_busy
             && !frame.loading
+            && !self.waits_for_the_plan()
             && self.due.is_some_and(|due| now >= due)
+    }
+
+    /// Notices that the library was loaded. The second call in one frame finds
+    /// nothing new.
+    fn note_library(&mut self, now: Instant, frame: Frame) {
+        if frame.ready && !self.seen_first_load {
+            // The first load is what the first count reads, not a reload.
+            self.seen_first_load = true;
+            self.ask(now + FIRST_DELAY);
+        } else if self.was_loading && !frame.loading && self.seen_first_load {
+            // A scan, a catalogue change or another page reloaded the library.
+            self.counts_stale = true;
+            if !std::mem::take(&mut self.own_reload) {
+                self.forget_plans();
+                self.ask(now + FIRST_DELAY);
+            }
+        }
+        self.was_loading = frame.loading;
+    }
+
+    /// Whether a count should start in this frame, and where it puts its plan:
+    /// only a count before the first pass is followed by one that has no plan
+    /// yet. A library that was just read again is noticed before the plans'
+    /// generation is read, or the count's plan would count as made before it.
+    pub(super) fn count_due(&mut self, now: Instant, frame: Frame) -> Option<Option<HandOver>> {
+        self.note_library(now, frame);
+        if !self.counts_wanted(frame) {
+            return None;
+        }
+        self.count_plans =
+            self.enabled && !self.pass_began && self.planning_counts < PLANNING_COUNTS;
+        Some(self.count_plans.then(|| {
+            self.planning_counts += 1;
+            let plans = self.plans();
+            let generation = plans.lock().map_or(0, |plans| plans.generation);
+            (plans, generation)
+        }))
+    }
+
+    /// The first count of a run looks at every game, and so does planning a
+    /// pass: the pass waits those minutes and uses what the count planned.
+    /// Only for a count that plans: not for one that began while
+    /// identification was off.
+    /// A count does not plan for the games `include_remote` adds. One that
+    /// failed or was given up is waited for no longer, nor is one that stands
+    /// still; its plan is not used if it does arrive after the pass began.
+    fn waits_for_the_plan(&self) -> bool {
+        self.count_plans
+            && self.counts_receiver.is_some()
+            && !self.include_remote
+            && !self.counts_stand_still
+    }
+
+    fn watch_the_count(&mut self, now: Instant) {
+        if self.counts_receiver.is_none() {
+            return;
+        }
+        let progress = self.counts_progress.load(Ordering::Relaxed);
+        match self.counts_moved {
+            Some((seen, since)) if seen == progress => {
+                self.counts_stand_still =
+                    now.saturating_duration_since(since) >= COUNT_STANDS_STILL;
+            }
+            _ => {
+                self.counts_moved = Some((progress, now));
+                self.counts_stand_still = false;
+            }
+        }
     }
 
     /// The next pass plans afresh.
     pub(super) fn forget_plans(&self) {
         if let Ok(mut kept) = self.plans.lock() {
             kept.plans = None;
+            kept.counted = None;
             kept.generation = kept.generation.wrapping_add(1);
         }
     }
@@ -334,6 +437,7 @@ impl State {
         self.receiver = Some(receiver);
         self.cancel = Some(cancel.clone());
         self.due = None;
+        self.pass_began = true;
         self.running = Some(Running::default());
         crate::gui_v2::backend::spawn_worker(move || {
             let progress = sender.clone();
@@ -444,6 +548,9 @@ impl State {
                     .push((source_id.to_string(), platform.to_string()));
             }
             self.counts_stale = true;
+            // The list belongs to another system now; what was planned with it
+            // does not hold, although the lists themselves are the same.
+            self.forget_plans();
         }
         self.extras_answer = Some(answer);
     }
@@ -453,8 +560,8 @@ impl State {
             && !frame.loading
             && !frame.others_busy
             && (!frame.gaming || self.allowed_beside())
-            // The first count of a run is made beside identification, which can
-            // take hours; later ones wait for it.
+            // The first count of a run never waits for identification, which can
+            // take hours; later ones do.
             && (!self.busy() || self.counts.is_none())
             && self.counts_receiver.is_none()
             // Paused means nothing is read: Resume counts again.
@@ -471,7 +578,13 @@ impl State {
         self.counts_cancel = Some(cancel.clone());
         self.counts_receiver = Some(receiver);
         self.counts_stale = false;
+        let progress = Arc::new(AtomicU64::new(0));
+        self.counts_progress = progress.clone();
+        self.counts_moved = None;
+        self.counts_stand_still = false;
         crate::gui_v2::backend::spawn_worker(move || {
+            crate::gui_v2::backend::name_this_worker(c"count-games");
+            show_progress_in(progress);
             lower_this_thread_priority();
             let _ = sender.send(work(&cancel));
         });
@@ -513,6 +626,8 @@ impl State {
             }
             Ok(Ok(counts)) => {
                 self.status_counts = Some(LastCount::from_collection(&counts));
+                // An update of the catalogues arrived meanwhile: nobody has to ask.
+                self.counts_stale |= counts.catalogues_changed;
                 // A library that can be counted has been scanned.
                 self.nothing_scanned = false;
                 self.counts = Some(counts);
@@ -620,6 +735,12 @@ impl State {
 
     pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
         self.enabled = enabled;
+        if let Ok(mut kept) = self.plans.lock() {
+            kept.counted_unwanted = !enabled;
+            if !enabled {
+                kept.counted = None;
+            }
+        }
         if enabled {
             self.ask(now);
         } else {
@@ -712,7 +833,7 @@ impl State {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
                 self.saved |= report.saved() > 0;
-                self.counts_stale |= report.saved() > 0;
+                self.counts_stale |= report.saved() > 0 || report.catalogues_changed;
                 self.totals.read += report.read();
                 self.totals.verified += report.verified();
                 self.totals.no_match += report.no_match();
@@ -823,6 +944,9 @@ impl State {
                 "Up to date: every game EmuWiz can check on local storage has a current result. This session: {}.{backup}",
                 totals(&self.totals)
             );
+        }
+        if self.due.is_some() && self.waits_for_the_plan() {
+            return "Counting your games first. Starts by itself right after that.".into();
         }
         "Starts shortly after the library loads.".into()
     }
@@ -1161,6 +1285,7 @@ fn production_pass(
     plans: &Mutex<KeptPlans>,
     include_remote: bool,
 ) -> Result<AutoPassReport, String> {
+    crate::gui_v2::backend::name_this_worker(c"identify-games");
     lower_this_thread_priority();
     let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
     let catalogues = ReauditCatalogues::load_default()?;
@@ -1172,16 +1297,26 @@ fn production_pass(
         .unwrap_or_else(TrustedRoots::none);
     // Taken out for the pass, so no other pass can read the same plan; the
     // pass puts back what is left only when it finished its sets.
-    let (mut kept, generation) = plans
+    let (counted, (mut kept, generation)) = plans
         .lock()
-        .map(|mut plans| plans.take())
-        .unwrap_or((None, 0));
-    let report = run_background_pass_reusing(
+        .map(|mut plans| (plans.counted.take(), plans.take()))
+        .unwrap_or((None, (None, 0)));
+    if kept.is_none()
+        && !include_remote
+        && let Some(counted) = counted
+    {
+        kept = AutoPassPlans::from_count(&database, &configured, counted, cancel);
+        log::info!(
+            "identification uses the plan of the first count: {}",
+            if kept.is_some() { "yes" } else { "no" }
+        );
+    }
+    let mut report = run_background_pass_reusing(
         &database,
         &AutoPassInputs {
             configured: &configured,
             for_platform: &|platform| catalogues.for_platform(platform),
-            resolve: &|id| catalogues.resolve(id),
+            resolve: &|id| catalogues.resolve_in(&configured, id),
             trusted: &trusted,
             gate: &archivefs_core::dat::rename_apply::writer_gate::check,
             make_backup: &|path| {
@@ -1199,6 +1334,12 @@ fn production_pass(
         progress,
         &mut kept,
     );
+    if let Ok(report) = &mut report
+        && !same_catalogues(&configured, &catalogues.configured())
+    {
+        report.catalogues_changed = true;
+        kept = None;
+    }
     if let Ok(mut plans) = plans.lock() {
         plans.put_back(kept, generation);
     }
@@ -1339,15 +1480,18 @@ impl super::App {
             self.auto_identify
                 .read_last_count(|| LastCount::load(&last_count_path()?));
         }
-        if self.auto_identify.counts_wanted(frame) && !cfg!(test) {
-            self.auto_identify.start_counts(|stop| {
+        if let Some(hand_over) = self.auto_identify.count_due(now, frame)
+            && !cfg!(test)
+        {
+            self.auto_identify.start_counts(move |stop| {
+                log::info!("counting every game");
                 let database =
                     archivefs_core::default_database_path().map_err(|e| e.to_string())?;
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
                     .map_err(|e| e.to_string())?;
                 let (note, counted) =
                     archivefs_core::dat::catalogue_change::paths().map_err(|e| e.to_string())?;
-                let counts =
+                let (counts, planned) =
                     archivefs_core::dat::collection_counts::collection_counts_since_change(
                         &database,
                         snapshot.inputs(),
@@ -1355,6 +1499,11 @@ impl super::App {
                         &note,
                         &counted,
                     )?;
+                if let Some((plans, generation)) = hand_over
+                    && let Ok(mut plans) = plans.lock()
+                {
+                    plans.offer(planned, generation);
+                }
                 // Only for the next start; without it that one counts first.
                 if let Some(path) = last_count_path() {
                     let _ = LastCount::from_collection(&counts).save(&path);

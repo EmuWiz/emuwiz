@@ -18,6 +18,7 @@ fn summary(status: ReadinessPresentationState, findings: Vec<Cause>) -> GameRead
         details: Vec::new(),
         freshness: ReadinessFreshness::Current,
         findings: findings.into_iter().map(finding).collect(),
+        note: None,
         attempt: None,
         cheat_notes: Vec::new(),
         other_emulator_choosable: false,
