@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use archivefs_core::dat::catalogue_change::ChangeTally;
 use archivefs_core::dat::catalogue_overview::ProblemKind;
 use archivefs_core::dat::workflow_status::{
-    GameCounts, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue, Work, WorkKind,
+    CountAt, GameCounts, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue, Work, WorkKind,
     WorkflowStatus,
 };
 use eframe::egui;
@@ -21,6 +21,8 @@ pub(crate) struct Identification {
     pub(crate) games: Option<GameCounts>,
     /// `games` is the last known count; a newer one is on its way.
     pub(crate) updating: bool,
+    /// How far that newer count is, once it runs.
+    pub(crate) count_at: Option<CountAt>,
     /// The newer count waits until the running game has ended.
     pub(crate) waits_for_game: bool,
     /// `games` was counted before EmuWiz was started this time.

@@ -905,8 +905,10 @@ fn a_first_count_that_is_stuck_does_not_hold_the_first_pass_back() {
         let almost = now + COUNT_STANDS_STILL - Duration::from_millis(1);
         assert!(!state.tick(almost, ready()));
         assert!(state.wake_after(almost).is_some(), "looked at by itself");
+        assert_eq!(state.status_part().count_at, Some(CountAt::LookedAt(5)));
         assert!(state.tick(now + COUNT_STANDS_STILL, ready()));
         assert!(state.counts_receiver.is_some(), "still stuck");
+        assert_eq!(state.status_part().count_at, Some(CountAt::StandsStill));
     }
 }
 

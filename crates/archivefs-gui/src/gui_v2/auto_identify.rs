@@ -16,7 +16,9 @@ use archivefs_core::dat::auto_identify::{
 use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
 use archivefs_core::dat::configured_catalogues::same_catalogues;
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress, show_progress_in};
-use archivefs_core::dat::workflow_status::{GameCounts, HoldReason, LastCount, Work, WorkKind};
+use archivefs_core::dat::workflow_status::{
+    CountAt, GameCounts, HoldReason, LastCount, Work, WorkKind,
+};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -284,7 +286,8 @@ impl State {
     /// while a pass runs (its messages do not wake the window), and when the
     /// next pass is due. `None` when nothing is pending.
     pub(super) fn wake_after(&self, now: Instant) -> Option<Duration> {
-        if self.busy() || self.pausing() {
+        // A count shows how far it is, and its end, also in a window left alone.
+        if self.busy() || self.pausing() || self.counts_receiver.is_some() {
             return Some(WHILE_RUNNING);
         }
         if !self.enabled || self.stopped_for_session {
@@ -723,6 +726,13 @@ impl State {
                 })
             },
             updating: updating && !waits_for_game,
+            count_at: self.counts_receiver.is_some().then(|| {
+                if self.counts_stand_still {
+                    CountAt::StandsStill
+                } else {
+                    CountAt::LookedAt(self.counts_progress.load(Ordering::Relaxed))
+                }
+            }),
             waits_for_game,
             last_known: self.counts.is_none() && last.is_some() && !self.nothing_scanned,
             change: last.as_ref().and_then(|last| last.change),

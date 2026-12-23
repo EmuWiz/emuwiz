@@ -447,6 +447,7 @@ impl DatSourcesPageState {
             catalogues: self.status_counts.overview.clone(),
             games: identification.games,
             games_updating: identification.updating,
+            games_count_at: identification.count_at,
             games_wait_for_game: identification.waits_for_game,
             games_last_known: identification.last_known,
             catalogues_unreadable: self.load_error.is_some(),

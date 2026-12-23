@@ -16,6 +16,15 @@ use super::tosec_release_pack::change::PackChange;
 use crate::game_identity::IdentityPlatform;
 use serde::{Deserialize, Serialize};
 
+/// How far a count of the games is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountAt {
+    /// Games, saved results and catalogues looked at so far.
+    LookedAt(u64),
+    /// Nothing has moved for long: some storage does not answer.
+    StandsStill,
+}
+
 /// What is known when the status is made. Everything has been counted
 /// before, on a worker; making the status only puts it together.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +36,8 @@ pub struct StatusFacts {
     pub games: Option<GameCounts>,
     /// `games` is the last known count and a newer one is on its way.
     pub games_updating: bool,
+    /// How far that newer count is; `None` while it has not begun.
+    pub games_count_at: Option<CountAt>,
     /// A newer count waits until the running game has ended.
     pub games_wait_for_game: bool,
     /// `games` was counted before EmuWiz was started this time.
@@ -492,6 +503,8 @@ pub struct WorkflowStatus {
     pub catalogues: Option<CatalogueOverview>,
     pub games: Option<GameCounts>,
     pub games_updating: bool,
+    /// How far that newer count is; `None` while it has not begun.
+    pub games_count_at: Option<CountAt>,
     /// A newer count waits until the running game has ended.
     pub games_wait_for_game: bool,
     /// `games` was counted before EmuWiz was started this time.
@@ -566,6 +579,7 @@ impl WorkflowStatus {
             catalogues: facts.catalogues,
             games: facts.games,
             games_updating: facts.games_updating,
+            games_count_at: facts.games_count_at,
             games_wait_for_game: facts.games_wait_for_game,
             games_last_known: facts.games_last_known,
             catalogues_unreadable: facts.catalogues_unreadable,
@@ -664,13 +678,34 @@ impl WorkflowStatus {
                     if self.games_wait_for_game {
                         line.push_str(" Paused while a game is running.");
                     } else if self.games_updating {
-                        line.push_str(" Updating\u{2026}");
+                        line.push_str(&self.counting_again());
                     }
                 }
                 line
             }
         };
         [catalogues, games]
+    }
+
+    /// What the newer count does now, so that nobody waits for a mere word.
+    fn counting_again(&self) -> String {
+        match self.games_count_at {
+            Some(CountAt::StandsStill) => {
+                " Counting them again waits for a drive that does not answer.".into()
+            }
+            Some(CountAt::LookedAt(0)) => " Counting them again\u{2026}".into(),
+            Some(CountAt::LookedAt(entries)) => {
+                let entries = usize::try_from(entries).unwrap_or(usize::MAX);
+                format!(
+                    " Counting them again\u{2026} {} looked at so far; with many games it takes some minutes.",
+                    counted(entries, "entry", "entries")
+                )
+            }
+            None if self.work.is_some() => {
+                " They are counted again when the work above is done.".into()
+            }
+            None => " They are counted again in a moment.".into(),
+        }
     }
 
     /// The games in parts that add up to all of them, for number tiles, and
@@ -1647,7 +1682,19 @@ mod tests {
         facts.games_updating = true;
         let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
         assert!(line.contains("15 verified"), "{line}");
-        assert!(line.ends_with("Updating\u{2026}"), "{line}");
+        assert!(line.ends_with("counted again in a moment."), "{line}");
+        for (at, says) in [
+            (CountAt::LookedAt(41_250), "41,250 entries looked at so far"),
+            (
+                CountAt::StandsStill,
+                "waits for a drive that does not answer",
+            ),
+        ] {
+            facts.games_count_at = Some(at);
+            let status = WorkflowStatus::new(facts.clone());
+            assert!(status.count_lines()[1].contains(says), "{status:?}");
+            assert!(status.game_parts().unwrap().note.contains(says));
+        }
         facts.games_last_known = true;
         let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
         assert!(line.contains("Last known"), "{line}");
