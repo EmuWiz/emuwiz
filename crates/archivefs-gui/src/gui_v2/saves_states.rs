@@ -1551,13 +1551,20 @@ fn icon_button(ui: &mut egui::Ui, icon: NavIcon, label: &str, primary: bool) -> 
     } else {
         blue::RAISED_SURFACE
     };
-    let response = ui.add(
-        egui::Button::new(egui::RichText::new(format!("      {label}")).size(page_kit::BODY))
-            .fill(fill)
-            .stroke(egui::Stroke::new(1.0_f32, blue::BORDER_STRONG))
-            .corner_radius(10)
-            .min_size(egui::vec2(0.0, 40.0)),
-    );
+    // The text stays exactly the label (screen readers and tests read it);
+    // the wider side padding leaves room for the painted icon at the left.
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding.x = 24.0;
+            ui.add(
+                egui::Button::new(egui::RichText::new(label).size(page_kit::BODY))
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0_f32, blue::BORDER_STRONG))
+                    .corner_radius(10)
+                    .min_size(egui::vec2(0.0, 40.0)),
+            )
+        })
+        .inner;
     let slot = egui::Rect::from_center_size(
         egui::pos2(response.rect.left() + 20.0, response.rect.center().y),
         egui::vec2(16.0, 16.0),
@@ -2327,7 +2334,7 @@ fn state_type_label(value: PersistentStateType) -> &'static str {
     match value {
         PersistentStateType::NativeSave => "Game save",
         PersistentStateType::MemoryCard => "Memory card",
-        PersistentStateType::SaveState => "Savestate",
+        PersistentStateType::SaveState => "Save state",
         PersistentStateType::NandOrVirtualDisk => "System storage",
         PersistentStateType::ConfigBoundState => "Emulator settings/state",
         PersistentStateType::CloudManaged => "Managed externally",
@@ -3167,7 +3174,7 @@ mod tests {
         );
         assert_eq!(
             state_type_label(PersistentStateType::SaveState),
-            "Savestate"
+            "Save state"
         );
         assert_eq!(
             portability_label(PortabilityClass::SafeToCopy),
@@ -3303,7 +3310,7 @@ mod tests {
         );
         assert_eq!(
             state_type_label(PersistentStateType::SaveState),
-            "Savestate"
+            "Save state"
         );
     }
 
