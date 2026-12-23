@@ -231,6 +231,8 @@ pub struct PadStatus {
     pub devices: Vec<u32>,
     /// The verdict is `Controller` and keyboard lines are still there too.
     pub keyboard_kept: bool,
+    /// Player 1 is set to a pad type EmuWiz does not map (guitar, mouse...).
+    pub other_pad_type: bool,
 }
 
 impl PadStatus {
@@ -306,8 +308,13 @@ pub fn analyze_for(spec: &PadSpec, global: Option<&str>) -> Result<PadStatus, St
             .iter()
             .any(|b| kind_of(b) == BindingKind::Controller)
     });
+    // A guitar, a mouse or another pad type with leftover bindings is never
+    // "ready": EmuWiz maps only the standard pad.
+    let other_type = !off && pad_type.as_deref().is_some_and(|t| t != spec.standard_type);
     let verdict = if off || kinds.is_empty() {
         PadVerdict::NotSetUp
+    } else if other_type {
+        PadVerdict::Partial
     } else if all_bound && every_button_has_a_controller {
         PadVerdict::Controller
     } else if all_bound && kinds.iter().all(|k| *k == BindingKind::Keyboard) {
@@ -322,6 +329,7 @@ pub fn analyze_for(spec: &PadSpec, global: Option<&str>) -> Result<PadStatus, St
         verdict,
         devices,
         keyboard_kept,
+        other_pad_type: other_type,
     })
 }
 
@@ -350,6 +358,10 @@ pub enum ChangeKind {
     /// One more line for a key that already has bindings. Nothing existing is
     /// changed; Undo removes exactly this line.
     AddLine,
+    /// One of several lines of a key is taken away (a keyboard line when the
+    /// player chose "remove my keyboard buttons"); `after` is the removed
+    /// value. Undo puts exactly this line back.
+    RemoveLine,
 }
 
 /// One line the mapping would write.
@@ -410,17 +422,49 @@ pub fn plan_for(
         let values = ini.values(pad, k.key)?;
         let current: Vec<&String> = values.iter().filter(|v| !v.is_empty()).collect();
         let after = format!("SDL-{device}/{}", k.binding);
-        if mode == Mode::BesideKeyboard
-            && !current.is_empty()
-            && current.iter().all(|v| kind_of(v) == BindingKind::Keyboard)
-        {
+        // What Preview saw, so Apply can refuse a button changed meanwhile.
+        let seen = Some(values.join("\n"));
+        let keyboard: Vec<&&String> = current
+            .iter()
+            .filter(|v| kind_of(v) == BindingKind::Keyboard)
+            .collect();
+        let has_controller = current
+            .iter()
+            .any(|v| kind_of(v) == BindingKind::Controller);
+        if mode == Mode::BesideKeyboard && !current.is_empty() && keyboard.len() == current.len() {
             out.push(Change {
                 kind: ChangeKind::AddLine,
                 key: k.key.into(),
                 label: k.label.into(),
-                before: None,
+                before: seen,
                 after,
             });
+            continue;
+        }
+        if mode == Mode::ReplaceKeyboard && current.len() >= 2 && !keyboard.is_empty() {
+            // Several lines: the keyboard ones go; a controller line stays, or
+            // is added first when there is none.
+            if !has_controller {
+                if keyboard.len() != current.len() {
+                    continue;
+                }
+                out.push(Change {
+                    kind: ChangeKind::AddLine,
+                    key: k.key.into(),
+                    label: k.label.into(),
+                    before: seen.clone(),
+                    after,
+                });
+            }
+            for v in keyboard {
+                out.push(Change {
+                    kind: ChangeKind::RemoveLine,
+                    key: k.key.into(),
+                    label: k.label.into(),
+                    before: seen.clone(),
+                    after: (*v).clone(),
+                });
+            }
             continue;
         }
         let replace = match current.as_slice() {
@@ -473,6 +517,9 @@ pub fn preview_lines(changes: &[Change]) -> Vec<String> {
         .map(|c| match &c.before {
             _ if c.kind == ChangeKind::AddLine => {
                 format!("{}: also {}", c.label, c.after)
+            }
+            _ if c.kind == ChangeKind::RemoveLine => {
+                format!("{}: remove {}", c.label, c.after)
             }
             None => format!("{}: add {}", c.label, c.after),
             Some(b) if b.is_empty() => format!("{}: add {}", c.label, c.after),
@@ -902,8 +949,23 @@ pub fn apply_with_program_for(
                 }
                 ini.set(pad, &c.key, &c.after)?;
             }
+            ChangeKind::RemoveLine => {
+                if !now_values.iter().any(|v| v == &c.after) {
+                    return Err(format!(
+                        "{} changed since the preview. Preview again.",
+                        c.label
+                    ));
+                }
+                ini.pop_value(pad, &c.key, &c.after)?;
+            }
             ChangeKind::AddLine => {
-                if now_values.is_empty() || now_values.iter().any(|v| v == &c.after) {
+                // The buttons Preview saw must still be what is there; an
+                // identical line is never added twice.
+                let changed = c
+                    .before
+                    .as_ref()
+                    .is_some_and(|seen| *seen != now_values.join("\n"));
+                if changed || now_values.is_empty() || now_values.iter().any(|v| v == &c.after) {
                     return Err(format!(
                         "{} changed since the preview. Preview again.",
                         c.label
@@ -1110,7 +1172,29 @@ pub fn undo_for(
                 }
                 continue;
             }
+            if c.kind == ChangeKind::RemoveLine {
+                // Put the removed line back unless it is there again.
+                let holds = ini.values(pad, &c.key).unwrap_or_default();
+                if holds.iter().any(|v| v == &c.after)
+                    || ini.push_value(pad, &c.key, &c.after).is_ok()
+                {
+                    report.restored.push(c.label.clone());
+                } else {
+                    report.left.push(c.label.clone());
+                }
+                continue;
+            }
             let holds = ini.values(pad, &c.key).unwrap_or_default();
+            // A key EmuWiz created, and the player added a line beside it
+            // since: take back only our line.
+            if c.before.is_none()
+                && holds.len() > 1
+                && holds.iter().filter(|v| **v == c.after).count() == 1
+                && ini.pop_value(pad, &c.key, &c.after).unwrap_or(false)
+            {
+                report.restored.push(c.label.clone());
+                continue;
+            }
             if holds.len() == 1 && holds[0] == c.after {
                 let ok = match &c.before {
                     Some(b) => ini.set(pad, &c.key, b),

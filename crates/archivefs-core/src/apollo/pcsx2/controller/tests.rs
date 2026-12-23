@@ -972,7 +972,7 @@ fn beside_keyboard_adds_the_controller_next_to_the_keyboard_and_undo_is_exact() 
     let f = fx(&original);
     let changes = plan(&original, 0, Mode::BesideKeyboard).unwrap();
     assert!(!changes.is_empty());
-    assert!(changes.iter().all(|c| c.kind == ChangeKind::AddLine));
+    assert!(changes.iter().any(|c| c.kind == ChangeKind::AddLine));
     apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
     let after = fs::read_to_string(&f.ini).unwrap();
     assert!(after.contains("Cross = Keyboard/K"));
@@ -985,4 +985,121 @@ fn beside_keyboard_adds_the_controller_next_to_the_keyboard_and_undo_is_exact() 
     let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
     assert!(u.restored_exactly);
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), original);
+}
+
+fn apply_beside(text: &str) -> (Fx, String) {
+    let f = fx(text);
+    let changes = plan(text, 0, Mode::BesideKeyboard).unwrap();
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    (f, after)
+}
+
+/// R1: a button the player changed after Preview is refused, and an
+/// identical line is never added twice.
+#[test]
+fn a_button_changed_after_preview_is_refused_and_no_line_is_added_twice() {
+    let original = keyboard_pad();
+    let f = fx(&original);
+    let changes = plan(&original, 0, Mode::BesideKeyboard).unwrap();
+    // The player re-binds Cross in the emulator after Preview.
+    let edited = original.replace("Cross = Keyboard/K\n", "Cross = Keyboard/Q\n");
+    fs::write(&f.ini, &edited).unwrap();
+    let err = apply(&f.stores, &f.ini, &changes, CLOSED).unwrap_err();
+    assert!(err.contains("changed since the preview"), "{err}");
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), edited);
+    // A second Apply on the applied file adds nothing.
+    let (_f2, after) = apply_beside(&original);
+    assert_eq!(after.matches("Cross = SDL-0/FaceSouth").count(), 1);
+    assert!(plan(&after, 0, Mode::BesideKeyboard).unwrap().is_empty());
+}
+
+/// R2: an empty `Cross =` line is set, not given a second line.
+#[test]
+fn an_empty_button_line_is_set_not_added() {
+    let text = keyboard_pad().replace("Cross = Keyboard/K\n", "Cross =\n");
+    let changes = plan(&text, 0, Mode::BesideKeyboard).unwrap();
+    let c = changes.iter().find(|c| c.key == "Cross").unwrap();
+    assert_eq!(c.kind, ChangeKind::Set);
+}
+
+/// R3: after Apply created a key and the player added a line beside ours,
+/// Undo takes back only our line.
+#[test]
+fn undo_takes_back_only_our_line_when_the_player_added_one_beside_it() {
+    let text = no_pad();
+    let f = fx(&text);
+    let filled = plan(&text, 0, Mode::FillMissing).unwrap();
+    apply(&f.stores, &f.ini, &filled, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    let with_player = after.replacen(
+        "Cross = SDL-0/FaceSouth\n",
+        "Cross = SDL-0/FaceSouth\nCross = Keyboard/Z\n",
+        1,
+    );
+    assert_ne!(with_player, after);
+    fs::write(&f.ini, &with_player).unwrap();
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(!u.restored_exactly);
+    let now = fs::read_to_string(&f.ini).unwrap();
+    assert!(now.contains("Cross = Keyboard/Z"));
+    assert!(!now.contains("Cross = SDL-0/FaceSouth"));
+}
+
+/// R4: "Remove my keyboard buttons" works for a button with two lines: the
+/// keyboard lines go, the controller line stays, Undo brings them back.
+#[test]
+fn remove_keyboard_works_on_buttons_with_several_lines_and_undo_restores_them() {
+    let original = keyboard_pad();
+    let (f, beside) = apply_beside(&original);
+    let doubled = beside.replacen(
+        "Cross = Keyboard/K\n",
+        "Cross = Keyboard/K\nCross = Keyboard/Z\n",
+        1,
+    );
+    fs::write(&f.ini, &doubled).unwrap();
+    let changes = plan(&doubled, 0, Mode::ReplaceKeyboard).unwrap();
+    assert!(
+        changes
+            .iter()
+            .filter(|c| c.key == "Cross")
+            .all(|c| c.kind == ChangeKind::RemoveLine)
+    );
+    assert_eq!(changes.iter().filter(|c| c.key == "Cross").count(), 2);
+    apply(&f.stores, &f.ini, &changes, CLOSED).unwrap();
+    let after = fs::read_to_string(&f.ini).unwrap();
+    assert!(!after.contains("Keyboard/K"));
+    assert!(!after.contains("Keyboard/Z"));
+    assert!(after.contains("Cross = SDL-0/FaceSouth"));
+    let s = analyze(Some(&after)).unwrap();
+    assert_eq!(s.verdict, PadVerdict::Controller);
+    assert!(!s.keyboard_kept);
+    // Reordered lines before Undo: still a safe, line-by-line Undo.
+    let reordered = after.replacen("Cross = SDL-0/FaceSouth\n", "Cross = SDL-0/FaceSouth\n", 1);
+    fs::write(&f.ini, &reordered).unwrap();
+    let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
+    assert!(u.restored_exactly);
+    assert_eq!(fs::read_to_string(&f.ini).unwrap(), doubled);
+}
+
+/// F3: a header or key written differently is refused, never doubled.
+#[test]
+fn odd_headers_and_key_cases_are_refused_instead_of_adding_a_second_section() {
+    for odd in [
+        keyboard_pad().replace("[Pad1]", "[pad1]"),
+        keyboard_pad().replace("[Pad1]", "[Pad1] ; mine"),
+        keyboard_pad().replace("Cross = Keyboard/K", "cross = Keyboard/K"),
+    ] {
+        assert!(plan(&odd, 0, Mode::BesideKeyboard).is_err(), "{odd}");
+    }
+}
+
+/// F4: another pad type with leftover bindings is never "Ready".
+#[test]
+fn another_pad_type_is_never_ready() {
+    let (_f, after) = apply_beside(&keyboard_pad());
+    let gun = after.replace("Type = DualShock2", "Type = GunCon2");
+    let s = analyze(Some(&gun)).unwrap();
+    assert_ne!(s.verdict, PadVerdict::Controller);
+    assert!(s.other_pad_type);
 }

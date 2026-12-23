@@ -239,31 +239,6 @@ fn flatpak_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Buttons "Replace keyboard buttons" leaves alone because they have more than
-/// one keyboard binding: said, not skipped silently.
-fn skipped_note(ui: &mut egui::Ui, view: &View, mode: Mode) {
-    if mode != Mode::ReplaceKeyboard {
-        return;
-    }
-    let skipped = controller::skipped_multi_keyboard_for(
-        view.spec(),
-        view.text.as_deref().unwrap_or_default(),
-    );
-    if !skipped.is_empty() {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(format!(
-                    "Left as they are (more than one keyboard binding): {}.",
-                    skipped.join(", ")
-                ))
-                .small()
-                .weak(),
-            )
-            .wrap(),
-        );
-    }
-}
-
 fn load(target: Target) -> Result<View, String> {
     if target == Target::DuckStation {
         return load_duckstation();
@@ -465,6 +440,16 @@ fn partial_headline(status: &PadStatus) -> String {
 }
 
 fn headline(status: &PadStatus) -> (String, Chip) {
+    if let Some(other) = status
+        .pad_type
+        .as_deref()
+        .filter(|_| status.verdict == PadVerdict::Partial && status.other_pad_type)
+    {
+        return (
+            format!("Player 1 is set to \"{other}\", not the standard controller."),
+            Chip::Attention,
+        );
+    }
     let devices = |d: &[u32]| {
         d.iter()
             .map(u32::to_string)
@@ -521,7 +506,8 @@ fn show_with_note(
         };
     }
     poll(state);
-    if note.is_some() && state.view.is_some() && state.earlier.is_empty() {
+    if note.is_some() && state.view.is_some() && state.earlier.is_empty() && state.message.is_none()
+    {
         // Nothing to undo and nothing to change: the caller's line says why.
         return;
     }
@@ -542,6 +528,7 @@ fn show_with_note(
                 );
                 let earlier = state.earlier.clone();
                 undo_earlier(ui, state, target, spec_of(target), &earlier);
+                message_line(ui, &state.message);
             }
             None => {
                 ui.horizontal(|ui| {
@@ -561,6 +548,7 @@ fn show_with_note(
                 // even when no copy is chosen now.
                 let earlier = state.earlier.clone();
                 undo_earlier(ui, state, target, spec_of(target), &earlier);
+                message_line(ui, &state.message);
             }
             Some(Ok(view)) => body(ui, state, &view),
         });
@@ -575,6 +563,19 @@ fn show_with_note(
         });
     } else if open {
         ui.ctx().request_repaint_after(REREAD);
+    }
+}
+
+/// What the last Apply or Undo said, wherever the section is drawn.
+fn message_line(ui: &mut egui::Ui, message: &Option<(bool, String)>) {
+    if let Some((ok, text)) = message {
+        ui.add_space(4.0);
+        let color = if *ok {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().warn_fg_color
+        };
+        ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
     }
 }
 
@@ -605,7 +606,12 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
     let (text, chip) = headline(&view.status);
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(text).strong());
-        page_kit::status_chip(ui, chip_label(&view.status), chip);
+        let label = if view.overrides.is_some() && chip_label(&view.status) == "Ready" {
+            "Ready, but see below"
+        } else {
+            chip_label(&view.status)
+        };
+        page_kit::status_chip(ui, label, chip);
     });
     let only_keyboard = keyboard_only_labels(&view.status);
     if view.status.verdict == PadVerdict::Partial && !only_keyboard.is_empty() {
@@ -665,15 +671,7 @@ fn body(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         }
         streaming(ui, state, view);
     }
-    if let Some((ok, text)) = &state.message {
-        ui.add_space(4.0);
-        let color = if *ok {
-            ui.visuals().text_color()
-        } else {
-            ui.visuals().warn_fg_color
-        };
-        ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
-    }
+    message_line(ui, &state.message);
     if view.can_undo {
         ui.add_space(4.0);
         if ui
@@ -892,13 +890,11 @@ fn offer(ui: &mut egui::Ui, state: &mut ControllerState, view: &View) {
         }
         Ok(changes) if changes.is_empty() => {
             ui.label("Nothing to add: every button already works with a controller.");
-            skipped_note(ui, view, mode);
         }
         Ok(changes) => {
             for line in controller::preview_lines(&changes) {
                 ui.add(egui::Label::new(egui::RichText::new(line).small()).wrap());
             }
-            skipped_note(ui, view, mode);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
@@ -1426,6 +1422,7 @@ mod tests {
             verdict,
             devices: vec![0],
             keyboard_kept,
+            other_pad_type: false,
         };
         let both = status(PadVerdict::Controller, true);
         assert_eq!(chip_label(&both), "Ready");
@@ -1455,6 +1452,7 @@ mod tests {
             verdict: PadVerdict::Partial,
             devices: vec![0],
             keyboard_kept: false,
+            other_pad_type: false,
         };
         assert_eq!(
             partial_headline(&status),

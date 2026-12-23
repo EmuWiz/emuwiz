@@ -15,7 +15,8 @@ fn section_name<'a>(
     section: &str,
     line: &'a str,
 ) -> Result<Option<&'a str>, String> {
-    let t = line.trim();
+    // A byte-order mark in front of the first header must not hide it.
+    let t = line.trim_start_matches('\u{feff}').trim();
     let Some(rest) = t.strip_prefix('[') else {
         return Ok(None);
     };
@@ -89,4 +90,20 @@ pub fn join_private(kept: &str, at: usize, piece: &str) -> String {
         out.push_str(l);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_byte_order_mark_before_the_first_login_header_does_not_hide_it() {
+        // Made-up value, not a real login.
+        let text = "\u{feff}[Cheevos]\nToken = made-up-value\n\n[Pad1]\nCross = Keyboard/X\n";
+        let (kept, piece) = split_private("DuckStation", "Cheevos", text).unwrap();
+        assert!(!kept.contains("made-up-value"));
+        assert!(!kept.contains("Cheevos"));
+        let (_, piece) = piece.unwrap();
+        assert!(piece.contains("made-up-value"));
+    }
 }
