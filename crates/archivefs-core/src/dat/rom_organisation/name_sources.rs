@@ -599,7 +599,25 @@ fn preview_by_rule_streaming_inner(
                         &resolved
                     }
                     None if candidates.is_empty() => {
-                        catalogue_problem = Some(NO_VERIFIED_NAME.into());
+                        // Verified only by a MAME software list: say that, not
+                        // "check it" (checking again cannot change it).
+                        let only_a_software_list = database
+                            .find_archive_id_by_absolute_path(&game.path)
+                            .ok()
+                            .flatten()
+                            .and_then(|id| {
+                                database.verified_dat_name_for_archive(id, catalogues).ok()
+                            })
+                            .is_some_and(|name| {
+                                name == crate::database::VerifiedDatName::NotUsable(
+                                    crate::database::SOFTWARE_LIST_NAMES_NO_FILE.into(),
+                                )
+                            });
+                        catalogue_problem = Some(if only_a_software_list {
+                            crate::database::SOFTWARE_LIST_NAMES_NO_FILE.into()
+                        } else {
+                            NO_VERIFIED_NAME.into()
+                        });
                         source
                     }
                     None => {

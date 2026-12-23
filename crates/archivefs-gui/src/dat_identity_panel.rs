@@ -419,7 +419,8 @@ pub(crate) fn catalogue_name_check(
     current_basename: Option<&str>,
     summary: &LibraryDatIdentitySummary,
 ) -> CatalogueNameCheck {
-    if summary.is_no_match() || summary.is_ambiguous() {
+    // A MAME software list's entry is a short code, never a file name.
+    if summary.is_no_match() || summary.is_ambiguous() || summary.short_code().is_some() {
         return CatalogueNameCheck::Unknown;
     }
     let Some(catalogue_name) = summary
@@ -1390,6 +1391,24 @@ mod tests {
         let (text, _) = render(Some("Mystery Game.zip"), &[]);
         assert!(text.contains("Not checked yet"));
         assert!(!text.to_lowercase().contains("verified match"));
+    }
+
+    /// A MAME software list's entry is a short code: it never becomes "the
+    /// catalogue's name for this entry" nor a rename hint.
+    #[test]
+    fn a_software_list_entry_is_never_offered_as_the_catalogue_name() {
+        let mut s = summary(DatVerificationState::VerifiedSingleMatch {
+            algorithm: "SHA-1".into(),
+        });
+        s.source.ecosystem = Some(archivefs_core::dat::model::DatEcosystem::MAMESoftwareList);
+        s.canonical.canonical_rom_name = Some("panzakb.bin".into());
+        s.canonical.canonical_dat_name = Some("panzakb".into());
+        assert_eq!(
+            catalogue_name_check(Some("Panza Kick Boxing.bin"), &s),
+            CatalogueNameCheck::Unknown
+        );
+        assert_eq!(s.title_name(), None);
+        assert_eq!(s.short_code(), Some("panzakb"));
     }
 
     #[test]
