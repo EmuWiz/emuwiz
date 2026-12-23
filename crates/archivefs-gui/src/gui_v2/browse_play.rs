@@ -322,6 +322,8 @@ pub(super) struct BrowsePlayState {
     alpha_jump: Option<usize>,
     /// The game in the shelf's top visible row last frame (first column).
     pub(super) top_visible: Option<i64>,
+    /// The shelf was not scrolled at all last frame.
+    pub(super) at_top: bool,
     /// Scroll so this position's row is at the top, giving no focus (the
     /// place kept when the list changed under it).
     pub(super) scroll_to: Option<usize>,
@@ -1375,6 +1377,12 @@ impl App {
             .filter_map(|(position, &i)| games.get(i).map(|game| (game.archive.id, position)))
             .collect();
         let focused = self.browse_play.focused_card.map(|(_, id)| id);
+        // Not scrolled and no card in hand: the top stays the top, also when
+        // the new list brings games before the first one shown.
+        if focused.is_none() && self.browse_play.at_top {
+            self.browse_play.reset_scroll = true;
+            return;
+        }
         let anchor = focused.or(self.browse_play.top_visible);
         let Some(at) = anchor.and_then(|id| before.iter().position(|b| *b == id)) else {
             self.browse_play.reset_scroll = true;
@@ -2165,6 +2173,7 @@ impl App {
         let shelf = area.show_viewport(ui, |ui, viewport| {
             ui.set_height((row_step * rows as f32 - spacing.y).max(0.0));
             let top_row = (viewport.min.y / row_step).floor().max(0.0) as usize;
+            self.browse_play.at_top = viewport.min.y <= 0.5;
             self.browse_play.top_visible = indices
                 .get(top_row * columns)
                 .and_then(|i| library.games.get(*i))

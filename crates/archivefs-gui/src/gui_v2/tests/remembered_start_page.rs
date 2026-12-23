@@ -538,6 +538,7 @@ fn when_a_missing_game_leaves_the_list_at_completion_the_view_stays_on_the_same_
     app.loaded = true;
     app.browse_play.indices = Arc::new(shown_first);
     app.browse_play.top_visible = Some(anchor);
+    app.browse_play.at_top = false;
     app.browse_play.focused_card = None;
     app.browse_play_remember_place();
     // Completion: storage answered, the missing game is hidden.
@@ -579,4 +580,28 @@ fn when_a_missing_game_leaves_the_list_at_completion_the_view_stays_on_the_same_
     let next = app.browse_play.scroll_to.expect("kept");
     assert_eq!(next, position, "the game after it moved up into its place");
     assert!(!app.browse_play.reset_scroll);
+}
+
+#[test]
+fn a_shelf_that_was_never_scrolled_stays_at_the_top_when_games_arrive_before_the_first_card() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let temp = dat_fixture(&names(1));
+    let template = load_library(&temp.db).unwrap().games[0].archive.clone();
+    let archives = many_archives(&template, 100);
+    let library = Library::new(archives);
+    // The early cards started at the 10th game; the whole list starts at the 1st.
+    app.library = Arc::new(library);
+    app.loaded = true;
+    app.browse_play.indices = Arc::new((10..100).collect());
+    app.browse_play.top_visible = Some(app.library.games[10].archive.id);
+    app.browse_play.at_top = true;
+    app.browse_play.focused_card = None;
+    app.browse_play_remember_place();
+    app.browse_play.indices = Arc::new((0..100).collect());
+    app.browse_play.reset_scroll = false;
+    app.browse_play_check_place();
+    assert!(app.browse_play.reset_scroll, "still at the very top");
+    assert_eq!(app.browse_play.scroll_to, None);
+    assert_eq!(app.browse_play.focus_game, None);
 }
