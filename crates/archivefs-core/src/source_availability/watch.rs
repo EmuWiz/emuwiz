@@ -21,7 +21,7 @@ use super::{
     Availability, Bounded, ChangeEvidence, FileFacts, Ledger, MountState, ProbeResult, Slot,
     SourceProber,
 };
-use crate::save_library::storage::{Mounts, Place, Storage};
+use crate::save_library::storage::{FolderMemo, Mounts, Place, Storage};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -204,19 +204,22 @@ pub struct StorageWatch(Arc<Shared>);
 static SHARED: LazyLock<StorageWatch> = LazyLock::new(|| {
     // The mount table is read at most every couple of seconds, however
     // many paths are asked about.
-    let table: Mutex<Option<(Mounts, Instant)>> = Mutex::new(None);
+    // What each folder resolved to is kept only with the table it came from:
+    // a library's games share a few thousand folders, and looking at every
+    // folder above every game again made 1.7 million lookups on a first start.
+    let table: Mutex<Option<(Mounts, Instant, FolderMemo)>> = Mutex::new(None);
     StorageWatch::new(
         SourceProber::live(),
         Arc::new(move |path: &Path| {
             let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
             if !table
                 .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() < PLACE_LASTS)
+                .is_some_and(|(_, at, _)| at.elapsed() < PLACE_LASTS)
             {
-                *table = Some((Mounts::live(), Instant::now()));
+                *table = Some((Mounts::live(), Instant::now(), FolderMemo::default()));
             }
-            let (mounts, _) = table.as_ref().expect("just read");
-            mounts.place(path)
+            let (mounts, _, folders) = table.as_mut().expect("just read");
+            mounts.place_remembering(path, folders)
         }),
     )
 });
