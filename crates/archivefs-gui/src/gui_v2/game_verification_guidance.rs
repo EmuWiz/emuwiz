@@ -611,22 +611,16 @@ impl super::App {
             // card, with its own button, stays one click away.
             Some(check) => {
                 let can_choose = self.can_choose_title(game, &check);
-                ui.strong(format!("Verification: {}", card_headline(&check.why)));
-                ui.add(eframe::egui::Label::new(check.sentence()).wrap());
-                if let Some((label, to)) = check
+                let button = check
                     .fix()
-                    .and_then(|fix| card_button(fix, game, one_game, can_choose))
-                    && ui.button(label).clicked()
-                {
-                    route = Some(to);
-                }
+                    .and_then(|fix| card_button(fix, game, one_game, can_choose));
                 // No button where nothing could be chosen: say why instead.
-                if check.fix() == Some(archivefs_core::dat::game_check::CheckFix::ChooseMatch)
+                let nothing = (check.fix()
+                    == Some(archivefs_core::dat::game_check::CheckFix::ChooseMatch)
                     && can_choose.is_none()
-                    && self.review.knowledge_for == Some(game.archive.id)
-                {
-                    ui.add(eframe::egui::Label::new(nothing_to_choose_sentence()).wrap());
-                }
+                    && self.review.knowledge_for == Some(game.archive.id))
+                .then(|| nothing_to_choose_sentence(&game.archive.relative_path.to_string_lossy()));
+                route = show_one_problem(ui, &check, button, nothing);
                 ui.collapsing("More for this game", |ui| {
                     more = show(ui, &guidance, one_game);
                 });
@@ -734,8 +728,40 @@ fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static st
 
 /// Said on the card where a game fits several entries but EmuWiz has nothing
 /// saved to choose from, so the missing button is explained, not just absent.
-fn nothing_to_choose_sentence() -> &'static str {
-    "More than one entry fits this game, but EmuWiz cannot offer a choice for it yet: a choice works for a single game file on a system with one catalogue. With several catalogues for this system, or a game inside an archive (ZIP, 7z, RAR), only a note was kept."
+/// Only the reason that applies: an archive file, or else several catalogues.
+fn nothing_to_choose_sentence(file_name: &str) -> &'static str {
+    let lower = file_name.to_ascii_lowercase();
+    if [".zip", ".7z", ".rar"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+    {
+        "EmuWiz cannot offer a choice for games inside an archive yet."
+    } else {
+        "Several catalogues cover this system, so EmuWiz cannot offer a choice yet."
+    }
+}
+
+/// The card for one problem: what it is, the one sentence, the one button (if
+/// any) and, where there is no button, why not. Returns where the button leads
+/// when it was pressed.
+fn show_one_problem(
+    ui: &mut eframe::egui::Ui,
+    check: &archivefs_core::dat::game_check::GameCheck,
+    button: Option<(&'static str, super::routes::Route)>,
+    nothing: Option<&str>,
+) -> Option<super::routes::Route> {
+    let mut route = None;
+    ui.strong(format!("Verification: {}", card_headline(&check.why)));
+    ui.add(eframe::egui::Label::new(check.sentence()).wrap());
+    if let Some((label, to)) = button
+        && ui.button(label).clicked()
+    {
+        route = Some(to);
+    }
+    if let Some(sentence) = nothing {
+        ui.add(eframe::egui::Label::new(sentence).wrap());
+    }
+    route
 }
 
 /// The card's one button: the next step that really helps. "Check now" is the

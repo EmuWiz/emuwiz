@@ -1026,11 +1026,53 @@ fn the_card_offers_one_button_and_names_it_for_what_it_really_does() {
     );
 }
 
+/// Everything the drawn card says, as plain text.
+fn drawn(
+    check: &archivefs_core::dat::game_check::GameCheck,
+    button: Option<(&'static str, super::super::routes::Route)>,
+    nothing: Option<&str>,
+) -> Vec<String> {
+    let context = eframe::egui::Context::default();
+    let output = context.run(eframe::egui::RawInput::default(), |context| {
+        eframe::egui::CentralPanel::default().show(context, |ui| {
+            show_one_problem(ui, check, button, nothing);
+        });
+    });
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
 #[test]
-fn the_card_says_why_there_is_nothing_to_choose() {
-    let sentence = nothing_to_choose_sentence();
-    assert!(sentence.contains("several catalogues") && sentence.contains("archive"));
-    assert!(!sentence.contains("Needs your decision"));
+fn the_card_says_why_there_is_nothing_to_choose_and_draws_no_button() {
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    let check = GameCheck {
+        why: CheckWhy::NeedsChoice,
+    };
+    // One reason each, never both.
+    let archive = nothing_to_choose_sentence("Games/Orbit Quest.zip");
+    let catalogues = nothing_to_choose_sentence("Games/Orbit Quest.dsk");
+    assert_eq!(
+        archive,
+        "EmuWiz cannot offer a choice for games inside an archive yet."
+    );
+    assert_eq!(
+        catalogues,
+        "Several catalogues cover this system, so EmuWiz cannot offer a choice yet."
+    );
+    for sentence in [archive, catalogues] {
+        let texts = drawn(&check, None, Some(sentence));
+        assert!(texts.iter().any(|t| t == sentence), "{texts:?}");
+        // The sentence, and neither of the choice buttons.
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "Choose the match" || t == "See the possible matches"),
+            "{texts:?}"
+        );
+    }
 }
 
 #[test]

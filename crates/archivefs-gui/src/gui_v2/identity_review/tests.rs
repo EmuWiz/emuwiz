@@ -839,9 +839,9 @@ fn provenance_spoof_from_a_real_dat_cannot_invent_author_or_verified_rows() {
     ));
     let (shown, page, review) = native_provenance(knowledge);
     assert!(matches!(review.state, ReviewState::Ambiguous { .. }));
-    // Several entries for the same bytes now offer a choice of title; entries
-    // that only resemble the file are still listed as possible matches.
-    assert!(page.contains("Which title is yours?") || page.contains("Possible matches"));
+    // The fixture's two entries have the same SHA-1: the person is offered a
+    // choice of title. Nothing below may come from the spoofed header.
+    assert!(page.contains("Which title is yours?"), "{page:?}");
     assert!(
         !shown
             .lines()
