@@ -360,6 +360,7 @@ mod tests {
                 owner_start_ticks: None,
                 state,
                 emulator_pid,
+                settings_waiting: None,
             };
             fs::write(
                 path.join(WORKSPACE_MARKER_NAME),

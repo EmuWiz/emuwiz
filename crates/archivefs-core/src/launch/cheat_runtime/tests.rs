@@ -1100,6 +1100,7 @@ fn a_foreign_directory_is_never_deleted_by_the_scan_or_the_cleanup() {
         owner_start_ticks: None,
         state: MarkerState::Materialised,
         emulator_pid: None,
+        settings_waiting: None,
     };
     fs::write(
         other_owner.join(WORKSPACE_MARKER_NAME),

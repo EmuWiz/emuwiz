@@ -9,11 +9,18 @@
 //!   during play, never a key this launch owns (cheat folder, applied on
 //!   load, save folders, save on exit) and never a value naming the launch's
 //!   own folder;
-//! - only when their file is exactly as it was when the copy was made (a
-//!   change made meanwhile, by RetroArch elsewhere or by hand, wins: nothing
-//!   is written and the receipt says so);
-//! - with a backup of their file first (EmuWiz's data folder, private), then
-//!   one atomic replacement, read back.
+//! - decided per setting (PANTHEON 2026-12-23, ORACLE): the value at launch,
+//!   after play and in their file now. Now as at launch: written. Now as
+//!   after play: already there. Different from both: changed meanwhile, by
+//!   RetroArch elsewhere or by hand; the newer value stays and the value from
+//!   play is kept aside for the person to choose ([`kept_aside`]);
+//! - with a backup of their file first (EmuWiz's data folder, private), a
+//!   last check that the file is still exactly as read, then one atomic
+//!   replacement, read back.
+//!
+//! What a launch needs to finish this later is kept in its journal (the
+//! launch folder's marker, [`pending`]), so an EmuWiz restart loses nothing
+//! (owner 2026-12-23).
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -75,6 +82,10 @@ pub struct SettingsWriteback {
     /// saves paths under it as `~/…`, which names the same folder and is not
     /// a change.
     pub home: Option<PathBuf>,
+    /// Where a value from play that met a newer one is kept (private).
+    pub kept_dir: PathBuf,
+    /// The game, in the words the person knows it by.
+    pub game: String,
 }
 
 /// A value with a leading `~/` (or a bare `~`) spelled out against `home`.
@@ -94,6 +105,15 @@ pub enum Writeback {
     NothingChanged,
     /// These settings were saved to the person's file; the backup is here.
     Saved { keys: Vec<String>, backup: PathBuf },
+    /// These settings had a newer value in the person's file; that value
+    /// stayed, and the one from play is kept aside in `file` for them to
+    /// choose. `saved` (with its backup) were written as usual.
+    KeptAside {
+        saved: Vec<String>,
+        backup: Option<PathBuf>,
+        kept: Vec<String>,
+        file: PathBuf,
+    },
     /// Not written, and why (in words).
     NotSaved(String),
 }
@@ -109,6 +129,21 @@ impl Writeback {
                 keys.join(", "),
                 backup.display()
             ),
+            Self::KeptAside { saved, kept, .. } => {
+                let mut said = String::new();
+                if !saved.is_empty() {
+                    said.push_str(&format!(
+                        "Settings changed during play were saved to your RetroArch settings ({}). ",
+                        saved.join(", ")
+                    ));
+                }
+                said.push_str(&format!(
+                    "Your RetroArch settings had a newer value for {}, so that value stayed and the \
+                     one from play is kept for you to choose.",
+                    kept.join(", ")
+                ));
+                said
+            }
             Self::NotSaved(why) => format!("Settings changed during play were not saved: {why}."),
         }
     }
@@ -164,19 +199,20 @@ fn values(text: &str) -> Vec<(String, String)> {
     out
 }
 
-/// The settings to write: changed in the copy, present in the person's file,
-/// not owned by the launch, not naming the launch's folder, writable as a
-/// quoted value.
-pub fn changed(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, String)> {
+/// Settings play changed in the copy that the person's file has, not owned
+/// by the launch, not naming the launch's folder, writable as a quoted value:
+/// (key, value after play).
+fn played(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, String)> {
     let before = values(&w.launched);
     let real_keys = values(real);
     let root = w.launch_root.to_string_lossy();
-    let same = |a: &str, b: &str| expanded(a, w.home.as_deref()) == expanded(b, w.home.as_deref());
     values(copy_now)
         .into_iter()
         .filter(|(k, v)| {
-            before.iter().any(|(bk, bv)| bk == k && !same(bv, v))
-                && real_keys.iter().any(|(rk, rv)| rk == k && !same(rv, v))
+            before
+                .iter()
+                .any(|(bk, bv)| bk == k && !same(w, bv, v))
+                && real_keys.iter().any(|(rk, _)| rk == k)
                 && !w.owned.iter().any(|o| o == k)
                 && !RETROARCH_MANDATORY_KEYS.contains(&k.as_str())
                 && !NEVER_WRITTEN.contains(&k.as_str())
@@ -191,7 +227,52 @@ pub fn changed(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String
         .collect()
 }
 
-/// Runs the write-back once (after RetroArch exited).
+fn same(w: &SettingsWriteback, a: &str, b: &str) -> bool {
+    expanded(a, w.home.as_deref()) == expanded(b, w.home.as_deref())
+}
+
+/// The settings to write: changed in the copy, present in the person's file
+/// with another value than the one from play (see [`played`]).
+pub fn changed(w: &SettingsWriteback, copy_now: &str, real: &str) -> Vec<(String, String)> {
+    let now = values(real);
+    played(w, copy_now, real)
+        .into_iter()
+        .filter(|(k, v)| now.iter().any(|(rk, rv)| rk == k && !same(w, rv, v)))
+        .collect()
+}
+
+/// One setting's three values: at launch, after play, in the file now.
+enum Decision {
+    Write,
+    AlreadyThere,
+    Newer { at_launch: String },
+}
+
+fn decide(w: &SettingsWriteback, key: &str, after_play: &str, real: &str) -> Decision {
+    let last = |text: &str| {
+        values(text)
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .unwrap_or_default()
+    };
+    let (at_launch, now) = (last(&w.launched), last(real));
+    if same(w, &now, after_play) {
+        Decision::AlreadyThere
+    } else if same(w, &now, &at_launch) {
+        Decision::Write
+    } else {
+        Decision::Newer { at_launch }
+    }
+}
+
+/// How often the file is read again when it changed between reading and
+/// replacing it, before the step is left for the next try.
+const ATTEMPTS: usize = 3;
+
+/// Runs the write-back once (after this launch's RetroArch is proven
+/// closed, and no RetroArch is open on the person's own settings). Running
+/// it again after it finished changes nothing.
 pub fn write_back(w: &SettingsWriteback) -> Writeback {
     let copy_now = match read_regular(&w.copy) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -202,28 +283,106 @@ pub fn write_back(w: &SettingsWriteback) -> Writeback {
     if copy_now == w.launched {
         return Writeback::NothingChanged;
     }
-    let real_bytes = match read_regular(&w.real) {
-        Ok(b) => b,
-        Err(why) => {
-            return Writeback::NotSaved(format!("your settings file could not be read ({why})"));
+    for _ in 0..ATTEMPTS {
+        let real_bytes = match read_regular(&w.real) {
+            Ok(b) => b,
+            Err(why) => {
+                return Writeback::NotSaved(format!(
+                    "your settings file could not be read ({why})"
+                ));
+            }
+        };
+        let Ok(real) = String::from_utf8(real_bytes.clone()) else {
+            return Writeback::NotSaved("your settings file is not text".into());
+        };
+        let mut write = Vec::new();
+        let mut kept = Vec::new();
+        for (key, after_play) in played(w, &copy_now, &real) {
+            match decide(w, &key, &after_play, &real) {
+                Decision::Write => write.push((key, after_play)),
+                Decision::AlreadyThere => {}
+                Decision::Newer { at_launch } => kept.push(KeptValue {
+                    key,
+                    value_from_game: after_play,
+                    value_at_launch: at_launch,
+                }),
+            }
         }
-    };
-    let Ok(real) = String::from_utf8(real_bytes.clone()) else {
-        return Writeback::NotSaved("your settings file is not text".into());
-    };
-    let keys = changed(w, &copy_now, &real);
-    if keys.is_empty() {
-        return Writeback::NothingChanged;
+        if write.is_empty() && kept.is_empty() {
+            return Writeback::NothingChanged;
+        }
+        let names = |list: &[KeptValue]| list.iter().map(|k| k.key.clone()).collect::<Vec<_>>();
+        if write.is_empty() {
+            return match keep_aside(w, kept.clone()) {
+                Ok(file) => Writeback::KeptAside {
+                    saved: Vec::new(),
+                    backup: None,
+                    kept: names(&kept),
+                    file,
+                },
+                Err(why) => {
+                    Writeback::NotSaved(format!("a newer value could not be kept aside ({why})"))
+                }
+            };
+        }
+        let backup = match keep_backup(&w.backup_dir, &real_bytes) {
+            Ok(p) => p,
+            Err(why) => return Writeback::NotSaved(format!("no backup could be made ({why})")),
+        };
+        let text = with_values(&real, &write);
+        // The last check: still exactly what was read, or read it again.
+        match read_regular(&w.real) {
+            Ok(b) if b == real_bytes => {}
+            Ok(_) => continue,
+            Err(why) => {
+                return Writeback::NotSaved(format!(
+                    "your settings file could not be read ({why})"
+                ));
+            }
+        }
+        let file = if kept.is_empty() {
+            None
+        } else {
+            match keep_aside(w, kept.clone()) {
+                Ok(file) => Some(file),
+                Err(why) => {
+                    return Writeback::NotSaved(format!(
+                        "a newer value could not be kept aside ({why})"
+                    ));
+                }
+            }
+        };
+        if let Err(why) = replace(&w.real, text.as_bytes()) {
+            return Writeback::NotSaved(format!("your settings file could not be written ({why})"));
+        }
+        let saved = write.into_iter().map(|(k, _)| k).collect();
+        return match read_regular(&w.real) {
+            Ok(b) if b == text.as_bytes() => match file {
+                None => Writeback::Saved {
+                    keys: saved,
+                    backup,
+                },
+                Some(file) => Writeback::KeptAside {
+                    saved,
+                    backup: Some(backup),
+                    kept: names(&kept),
+                    file,
+                },
+            },
+            _ => Writeback::NotSaved(format!(
+                "your settings file did not read back as written; the file as it was is kept at {}",
+                backup.display()
+            )),
+        };
     }
-    if sha256(&real_bytes) != w.real_sha256 {
-        return Writeback::NotSaved(
-            "your settings file was changed while you played, and that change is kept".into(),
-        );
-    }
-    let backup = match keep_backup(&w.backup_dir, &real_bytes) {
-        Ok(p) => p,
-        Err(why) => return Writeback::NotSaved(format!("no backup could be made ({why})")),
-    };
+    Writeback::NotSaved(
+        "your settings file kept changing while EmuWiz saved them; it tries again".into(),
+    )
+}
+
+/// `real` with each of `keys` set to its value (lines of other keys, and
+/// comments, as they were).
+fn with_values(real: &str, keys: &[(String, String)]) -> String {
     let mut text = String::with_capacity(real.len());
     for line in real.split_inclusive('\n') {
         let replaced = key_of(line)
@@ -231,19 +390,7 @@ pub fn write_back(w: &SettingsWriteback) -> Writeback {
             .map(|(k, v)| format!("{k} = \"{v}\"\n"));
         text.push_str(replaced.as_deref().unwrap_or(line));
     }
-    if let Err(why) = replace(&w.real, text.as_bytes()) {
-        return Writeback::NotSaved(format!("your settings file could not be written ({why})"));
-    }
-    match read_regular(&w.real) {
-        Ok(b) if b == text.as_bytes() => Writeback::Saved {
-            keys: keys.into_iter().map(|(k, _)| k).collect(),
-            backup,
-        },
-        _ => Writeback::NotSaved(format!(
-            "your settings file did not read back as written; the file as it was is kept at {}",
-            backup.display()
-        )),
-    }
+    text
 }
 
 fn keep_backup(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -305,6 +452,13 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[path = "settings_writeback/kept_aside.rs"]
+pub mod kept_aside;
+#[path = "settings_writeback/pending.rs"]
+pub mod pending;
+
+use kept_aside::{KeptValue, keep_aside};
 
 #[cfg(test)]
 #[path = "settings_writeback/tests.rs"]

@@ -765,11 +765,21 @@ pub fn preflight_and_launch_retroarch_with_cheats(
         let process = spawn_with_style(command, style).map_err(RetroArchCheatLaunchError::Spawn)?;
         return Ok(RetroArchCheatLaunch::Plain(process));
     }
-    let approved_root = select_retroarch_approved_root(
-        &command.executable,
-        approved_retroarch_data_launch_root().as_deref(),
-    )
-    .map_err(RetroArchCheatLaunchError::Sandbox)?;
+    // Settings an earlier launch left waiting are settled first where their
+    // RetroArch is proven closed, so this launch starts from them; one not
+    // proven closed keeps waiting and never holds this launch up.
+    let _ = settings_writeback::pending::resume_waiting_settings(
+        &super::retroarch_resource_projection::approved_retroarch_launch_roots(),
+    );
+    // EmuWiz's data folder, which a computer restart does not empty: the
+    // copy RetroArch saves the player's changed settings in must outlive
+    // EmuWiz and a restart until they are saved (owner 2026-12-23). The
+    // temporary folder only when the data folder is unknown.
+    let approved_root = match approved_retroarch_data_launch_root() {
+        Some(data) => data,
+        None => select_retroarch_approved_root(&command.executable, None)
+            .map_err(RetroArchCheatLaunchError::Sandbox)?,
+    };
     launch_prepared_command(
         request,
         command,
@@ -1056,6 +1066,11 @@ pub fn launch_prepared_command(
                 home: std::env::var_os("HOME")
                     .map(PathBuf::from)
                     .filter(|home| home.is_absolute()),
+                kept_dir: data.join(settings_writeback::kept_aside::KEPT_DIR),
+                game: request
+                    .selected_content_path
+                    .file_stem()
+                    .map_or_else(|| "this game".into(), |n| n.to_string_lossy().into_owned()),
             }),
         _ => None,
     };
@@ -1116,6 +1131,13 @@ pub fn launch_prepared_command(
             // The launch's own copy of the core options (bank-1 cheats only)
             // must exist before RetroArch reads it; without it RetroArch
             // would silently start with default options.
+            // The journal, before RetroArch starts: what finishing the
+            // settings needs if EmuWiz is closed first.
+            if let Some(w) = &writeback {
+                settings_writeback::pending::record(w, program.as_deref(), launched_at).map_err(
+                    |e| format!("the launch's settings journal could not be written: {e}"),
+                )?;
+            }
             let channel = match &bank1 {
                 Some(Ok(b)) => {
                     b.write_options_copy().map_err(|e| {
@@ -1155,7 +1177,35 @@ pub fn launch_prepared_command(
         },
     );
     if let Some(w) = writeback {
-        session.after_exit(move || settings_writeback::write_back(&w).words());
+        let launch_roots = super::retroarch_resource_projection::approved_retroarch_launch_roots();
+        session.after_exit(move || {
+            use settings_writeback::{Writeback, pending::finish_in_session, write_back};
+            // Never written while a RetroArch may be open on the player's own
+            // settings: left in the journal for the next look instead.
+            if let Err(why) = crate::cheat_finder::running_guard::retroarch_on_own_settings(
+                &w.real,
+                &launch_roots,
+            ) {
+                finish_in_session(
+                    &w.launch_root,
+                    None,
+                    Some(&format!("{why}; they are saved after it closes")),
+                );
+                return format!(
+                    "Settings changed during play are not saved yet: {why}. EmuWiz keeps them \
+                     and saves them after it closes, also after EmuWiz is restarted."
+                );
+            }
+            let outcome = write_back(&w);
+            finish_in_session(&w.launch_root, Some(&outcome), None);
+            match outcome {
+                Writeback::NotSaved(_) => format!(
+                    "{} EmuWiz keeps them and tries again, also after it is restarted.",
+                    outcome.words()
+                ),
+                _ => outcome.words(),
+            }
+        });
     }
     // The watched child can be a launcher (the AppImage runtime) that ends
     // while RetroArch still runs on the launch's copy of the settings: the
@@ -1243,11 +1293,10 @@ pub const RETROARCH_STILL_RUNNING: &str = "RetroArch is still running. Settings 
 /// closed. EmuWiz keeps asking and finishes both steps once it has.
 pub const RETROARCH_CLOSED_UNKNOWN: &str = "EmuWiz can't tell yet whether this launch's \
      RetroArch has closed, so the settings you changed during play aren't saved yet: EmuWiz never \
-     changes them while RetroArch may still be running. It keeps checking while EmuWiz stays \
-     open and saves them once RetroArch has closed; if EmuWiz is closed first, those settings \
-     are not saved. Until then no other RetroArch game can be started. Closing RetroArch helps, \
-     or restarting EmuWiz (the game's files are kept, those settings are not). A RetroArch you \
-     opened yourself saves its own settings.";
+     changes them while RetroArch may still be running. It keeps checking and saves them once \
+     RetroArch has closed, also if EmuWiz is closed and started again first. Until then no \
+     other RetroArch game can be started from this window. Closing RetroArch helps. A RetroArch \
+     you opened yourself saves its own settings.";
 
 /// A bank-1 launch's prepared state (see [`gb_bank1`]).
 struct GbBank1 {

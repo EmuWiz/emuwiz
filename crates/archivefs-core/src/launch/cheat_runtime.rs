@@ -714,6 +714,49 @@ pub struct WorkspaceMarker {
     pub owner_start_ticks: Option<u64>,
     pub state: MarkerState,
     pub emulator_pid: Option<u32>,
+    /// RetroArch: settings changed during play that are still to be saved,
+    /// so an EmuWiz restart finishes them. An older journal has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_waiting:
+        Option<super::cheat_runtime_retroarch::settings_writeback::pending::SettingsWaiting>,
+}
+
+/// A launch folder's journal, read only if the folder is provably EmuWiz's.
+pub(crate) fn read_journal(
+    approved_root: &Path,
+    root: &Path,
+) -> Result<WorkspaceMarker, CleanupError> {
+    approved_root_is_ours(approved_root)?;
+    verify_owned(approved_root, root)
+}
+
+/// Whether the EmuWiz that made this journal is still running.
+pub(crate) fn journal_owner_alive(marker: &WorkspaceMarker) -> bool {
+    owner_is_alive(marker.owner_pid, marker.owner_start_ticks)
+}
+
+/// Changes the settings part of a launch folder's journal (everything else
+/// as it is on disk), atomically.
+pub(crate) fn update_settings_waiting(
+    approved_root: &Path,
+    root: &Path,
+    change: impl FnOnce(
+        &mut Option<super::cheat_runtime_retroarch::settings_writeback::pending::SettingsWaiting>,
+    ),
+) -> std::io::Result<()> {
+    let mut marker =
+        verify_owned(approved_root, root).map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    change(&mut marker.settings_waiting);
+    update_marker(root, &marker)
+}
+
+/// Settings changed during play still wait in this launch folder: it is
+/// never removed then.
+fn settings_wait(marker: &WorkspaceMarker) -> bool {
+    marker
+        .settings_waiting
+        .as_ref()
+        .is_some_and(|part| part.waiting())
 }
 
 fn now_unix() -> u64 {
@@ -729,7 +772,7 @@ fn proc_alive(pid: u32) -> bool {
 
 /// Field 22 of `/proc/<pid>/stat`: stable for the life of a process, and
 /// different for a later process that reuses the id.
-fn start_ticks(pid: u32) -> Option<u64> {
+pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
     let text = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")).ok()?;
     let after = text.rsplit_once(')')?.1;
     after.split_whitespace().nth(19)?.parse().ok()
@@ -1014,6 +1057,7 @@ impl CheatRuntimeWorkspace {
             owner_start_ticks: start_ticks(std::process::id()),
             state: MarkerState::Materialised,
             emulator_pid: None,
+            settings_waiting: None,
         };
         if let Err(e) = write_marker_new(&plan.root, &marker) {
             return Err(fail(&mut created, &plan.root, e.to_string()));
@@ -1130,6 +1174,9 @@ impl CheatRuntimeWorkspace {
         if on_disk.plan_digest != self.marker.plan_digest {
             return Err(std::io::Error::other("marker belongs to another plan"));
         }
+        // The settings part may have been written since (it is recorded
+        // just before the emulator starts): it is kept as it is on disk.
+        self.marker.settings_waiting = on_disk.settings_waiting;
         self.marker.state = state;
         if emulator_pid.is_some() {
             self.marker.emulator_pid = emulator_pid;
@@ -1148,9 +1195,16 @@ impl CheatRuntimeWorkspace {
         if marker.plan_digest != self.marker.plan_digest {
             return Err(CleanupError::WrongLaunch);
         }
+        if settings_wait(&marker) {
+            return Err(CleanupError::Failed(SETTINGS_WAIT.into()));
+        }
         remove_keeping_player_data(&self.approved_root, &self.root)
     }
 }
+
+/// Why a launch folder is kept while settings wait.
+pub const SETTINGS_WAIT: &str =
+    "settings changed during play are still waiting to be saved; the folder is kept until they are";
 
 /// How a kept-folder note starts, so a surface can pick it out of the notes.
 pub const KEPT_FOLDER_NOTE_START: &str = "This game stored files in a temporary folder.";
@@ -2478,7 +2532,9 @@ fn scan_with_env(
             }
         };
         let age = now_unix_seconds.saturating_sub(marker.created_unix);
-        let (disposition, detail) = if !processes_visible
+        let (disposition, detail) = if settings_wait(&marker) {
+            (WorkspaceDisposition::OwnedAmbiguous, SETTINGS_WAIT)
+        } else if !processes_visible
             && !boot_unix.is_some_and(|boot| boot > marker.created_unix + REBOOT_MARGIN_SECS)
         {
             (
@@ -2618,6 +2674,9 @@ fn cleanup_with_env(
             // and its marker must still be exactly what was judged stale.
             if verify_owned(&roots.approved_root, path)? != marker {
                 return Err(CleanupError::WrongLaunch);
+            }
+            if settings_wait(&marker) {
+                return Err(CleanupError::Failed(SETTINGS_WAIT.into()));
             }
             remove_keeping_player_data(&roots.approved_root, path)
         }

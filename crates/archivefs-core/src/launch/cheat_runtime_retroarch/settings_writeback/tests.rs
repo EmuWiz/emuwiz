@@ -30,6 +30,8 @@ config_save_on_exit = \"true\"\n"
             launch_root: root,
             backup_dir: d.path().join("backups"),
             home: Some(d.path().join("home")),
+            kept_dir: d.path().join("kept"),
+            game: "Contra (USA)".into(),
         },
         _d: d,
     }
@@ -104,18 +106,60 @@ fn nothing_is_written_when_nothing_changed_or_only_launch_keys_did() {
     assert!(!c.w.backup_dir.exists());
 }
 
+/// Decided per setting (ORACLE 2026-12-23): RetroArch rewrites its whole
+/// file at every exit, so another change to the file says nothing about
+/// this setting. Only the setting itself, changed meanwhile, keeps its newer
+/// value; the one from play is kept aside, never lost.
 #[test]
-fn a_file_changed_meanwhile_wins_and_a_linked_file_is_never_written() {
+fn a_file_changed_meanwhile_keeps_only_a_newer_value_and_a_link_is_never_written() {
     let c = case();
-    played(&c, &[("video_fullscreen", "true")]);
-    let other = format!("{REAL}menu_driver = \"rgui\"\n");
+    played(
+        &c,
+        &[("video_fullscreen", "true"), ("audio_volume", "-3.000000")],
+    );
+    // Elsewhere meanwhile: another setting added, and the volume changed.
+    let other = format!("{REAL}menu_driver = \"rgui\"\n").replace(
+        "audio_volume = \"0.000000\"",
+        "audio_volume = \"-9.000000\"",
+    );
     fs::write(&c.w.real, &other).unwrap();
     let r = write_back(&c.w);
+    let Writeback::KeptAside {
+        saved, kept, file, ..
+    } = &r
+    else {
+        panic!("{r:?}");
+    };
+    assert_eq!(saved, &["video_fullscreen"]);
+    assert_eq!(kept, &["audio_volume"]);
+    let now = fs::read_to_string(&c.w.real).unwrap();
+    assert!(now.contains("video_fullscreen = \"true\""), "{now}");
     assert!(
-        matches!(&r, Writeback::NotSaved(why) if why.contains("changed while you played")),
-        "{r:?}"
+        now.contains("audio_volume = \"-9.000000\""),
+        "the newer value stays: {now}"
     );
-    assert_eq!(fs::read_to_string(&c.w.real).unwrap(), other);
+    assert!(now.contains("menu_driver = \"rgui\""), "{now}");
+    assert_eq!(
+        fs::metadata(file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&c.w.kept_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    // The words name settings, never a value.
+    assert!(!r.words().contains("-3.000000") && !r.words().contains("-9.000000"));
+    // Again: nothing more is written and nothing more is kept.
+    let before = fs::read_to_string(&c.w.real).unwrap();
+    let again = write_back(&c.w);
+    assert!(
+        matches!(again, Writeback::KeptAside { ref saved, .. } if saved.is_empty())
+            || again == Writeback::NothingChanged,
+        "{again:?}"
+    );
+    assert_eq!(fs::read_to_string(&c.w.real).unwrap(), before);
+    assert_eq!(fs::read_dir(&c.w.kept_dir).unwrap().count(), 1, "kept once");
+    let other = before;
     // A link in place of the file: never followed.
     fs::remove_file(&c.w.real).unwrap();
     let target = c.w.backup_dir.with_file_name("target.cfg");

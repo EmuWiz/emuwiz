@@ -96,6 +96,7 @@ mod kept_cheat_files;
 mod known_discoveries_view;
 mod research_coverage;
 mod untested_leads_view;
+mod waiting_settings;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
 pub(crate) mod launch_readiness_summary;
 mod legacy;
@@ -683,6 +684,8 @@ pub(super) struct App {
     database_recovery: database_recovery::State,
     /// Cheat-launch files left in the temporary folder, looked for at start.
     kept_cheat_files: kept_cheat_files::StartupCheck,
+    /// RetroArch settings from a Play with cheats still to be saved.
+    waiting_settings: waiting_settings::WaitingSettings,
     duckstation_history: history_duckstation::State,
     /// Boxed: `App` values are large and some tests hold several on one stack.
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
@@ -881,6 +884,7 @@ impl App {
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
             kept_cheat_files: Default::default(),
+            waiting_settings: Default::default(),
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
             title_history: Default::default(),
@@ -3780,6 +3784,10 @@ impl eframe::App for App {
         if let Some(found) = self.kept_cheat_files.poll() {
             add_to_notice(&mut self.notice, found);
         }
+        // At start and every half minute, on a worker.
+        self.waiting_settings.poll_start(ui.ctx());
+        self.waiting_settings
+            .poll(&mut self.notice, &mut self.activity);
         let mut reload_library = false;
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {

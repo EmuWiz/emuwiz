@@ -197,6 +197,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
         kept_cheat_files: Default::default(),
+        waiting_settings: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
         title_history: Default::default(),

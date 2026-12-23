@@ -51,6 +51,62 @@ fn idle_in(proc_root: &Path, cheat_root: &Path) -> Result<(), String> {
     }
 }
 
+/// What the person is told while a RetroArch on their own settings runs.
+pub const OWN_SETTINGS_IN_USE: &str = "RetroArch is open with your own settings, and it writes \
+     them itself when it closes";
+
+/// `Ok` only when no RetroArch that may be using the person's own settings
+/// file is running: every running RetroArch is proven to run on a launch's
+/// own copy (its command line or an open file is inside one of
+/// `launch_roots`) or is a Cheat Finder session's. One that cannot be read
+/// counts as using them. Settings are never written while one may be, so
+/// its own save on exit is never overwritten and never overwrites them.
+/// Never on the window thread.
+pub fn retroarch_on_own_settings(
+    real_settings: &Path,
+    launch_roots: &[PathBuf],
+) -> Result<(), String> {
+    own_settings_in(Path::new("/proc"), real_settings, launch_roots)
+}
+
+pub(crate) fn own_settings_in(
+    proc_root: &Path,
+    real_settings: &Path,
+    launch_roots: &[PathBuf],
+) -> Result<(), String> {
+    let anchor = real_settings
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or(Path::new("/"));
+    let report = ProcScanQuiescence::with_root(proc_root.to_path_buf())
+        .report(&closure_binding(StateEmulator::RetroArch, anchor));
+    if report.listing_unavailable {
+        return Err("it could not be checked whether RetroArch is open".into());
+    }
+    let on_a_copy = |pid: u32| {
+        another_users(proc_root, pid)
+            || is_finder_session(proc_root, pid)
+            || launch_roots
+                .iter()
+                .any(|root| workspace_use(proc_root, pid, root) == WorkspaceUse::Names)
+    };
+    if report.emulator_processes.iter().all(|pid| on_a_copy(*pid)) {
+        Ok(())
+    } else {
+        Err(OWN_SETTINGS_IN_USE.into())
+    }
+}
+
+/// This computer's start, as the kernel names it (`None` when unreadable):
+/// a different one means every process of an earlier start has ended.
+#[must_use]
+pub fn boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
 /// Whether a RetroArch started for one launch is still running, through
 /// the same process scan, for a step that must wait until it has closed
 /// (a cheat launch's settings write-back and clean-up). A RetroArch is left
@@ -156,11 +212,17 @@ impl LaunchMoment {
         )))
     }
 
-    /// `after` from the computer's start (tests).
-    #[cfg(test)]
+    /// `after` from the computer's start (tests, and a moment kept in a
+    /// launch's journal; it means nothing after another start).
     #[must_use]
-    pub(crate) fn after_boot(after: std::time::Duration) -> Self {
+    pub fn after_boot(after: std::time::Duration) -> Self {
         Self(after)
+    }
+
+    /// Time from the computer's start, for a launch's journal.
+    #[must_use]
+    pub fn since_boot(self) -> std::time::Duration {
+        self.0
     }
 }
 
