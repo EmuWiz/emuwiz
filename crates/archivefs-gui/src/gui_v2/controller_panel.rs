@@ -412,8 +412,6 @@ fn keyboard_note(status: &PadStatus) -> Option<&'static str> {
         .then_some("Your keyboard buttons are kept too.")
 }
 
-/// "N of M buttons are mapped" while some have no binding; once every button
-/// has one, say how many still use only the keyboard instead.
 /// Buttons whose bindings are all keyboard or mouse ones (a combination with a
 /// controller part, like `Keyboard/Shift & SDL-0/A`, counts as a controller).
 fn keyboard_only_labels(status: &PadStatus) -> Vec<&'static str> {
@@ -448,25 +446,44 @@ fn unrecognised_labels(status: &PadStatus) -> Vec<&'static str> {
         .collect()
 }
 
+/// "N of M buttons are mapped" while some have no binding; once every button
+/// has one, say how many still use only the keyboard instead.
 fn partial_headline(status: &PadStatus) -> String {
     let total = status.total_essential();
     let mapped = status.mapped_essential();
     if mapped < total {
         if keyboard_only_labels(status).len() == mapped && mapped > 0 {
-            return format!("{mapped} of {total} buttons are set, all on the keyboard.");
+            return format!(
+                "{mapped} of {total} buttons are set, all on the {}.",
+                keyboard_word(status)
+            );
         }
         return format!("{mapped} of {total} buttons are mapped.");
     }
     let keyboard_only = keyboard_only_labels(status).len();
     format!(
-        "{} of {total} buttons use a game controller; {} only the keyboard.",
+        "{} of {total} buttons use a game controller; {} only the {}.",
         total - keyboard_only,
         if keyboard_only == 1 {
             "1 still uses".to_string()
         } else {
             format!("{keyboard_only} still use")
-        }
+        },
+        keyboard_word(status)
     )
+}
+
+/// "keyboard", or "keyboard or mouse" when a mouse binding is among them.
+fn keyboard_word(status: &PadStatus) -> &'static str {
+    let mouse = status
+        .rows
+        .iter()
+        .any(|r| r.bindings.iter().any(|b| b.starts_with("Pointer-")));
+    if mouse {
+        "keyboard or mouse"
+    } else {
+        "keyboard"
+    }
 }
 
 fn headline(status: &PadStatus) -> (String, Chip) {
