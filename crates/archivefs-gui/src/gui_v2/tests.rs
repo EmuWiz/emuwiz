@@ -2506,6 +2506,26 @@ fn gui_v2_mods_page_is_native_and_keeps_cheats_separate() {
     assert!(!strings.iter().any(|value| value.contains("legacy handoff")));
 }
 
+/// A Saturn game kept as a ZIP can be patched from Mods & Patches itself.
+#[test]
+fn gui_v2_a_zipped_saturn_game_offers_patching_in_mods_and_patches() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut game = archive(9, "Panzer Dragoon", Some("Saturn"));
+    game.absolute_path = "/nowhere/saturn/Panzer Dragoon.zip".into();
+    app.library = Arc::new(Library::new(vec![game]));
+    app.router.current = Route::Task {
+        section: Section::Mods,
+        game: 9,
+    };
+    own_library_database();
+    let _ = click_label(&context, &mut app, [1280.0, 2600.0], "Available packages");
+    let strings = text(&frame(&context, &mut app, [1280.0, 2600.0]));
+    for expected in ["Patch this game", "Check this patch"] {
+        assert!(strings.iter().any(|value| value == expected), "{expected}");
+    }
+}
+
 #[test]
 fn gui_v2_cheats_tab_is_native_and_has_a_safe_empty_state() {
     let context = egui::Context::default();

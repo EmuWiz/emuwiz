@@ -118,7 +118,7 @@ fn describe(cause: Cause) -> (&'static str, &'static str, Option<ReadinessAction
     match cause {
         Cause::InspectionIncomplete => (
             "Rescan to finish checking this game",
-            "The last scan could not finish reading this game's file, so what EmuWiz saved about it may be out of date. Nothing about the game or its file was changed.",
+            archivefs_core::launch::INSPECTION_INCOMPLETE_REASON,
             Some(ReadinessAction::CheckGamesFolder),
         ),
         Cause::ArcadeCheckDidNotFinish => (
