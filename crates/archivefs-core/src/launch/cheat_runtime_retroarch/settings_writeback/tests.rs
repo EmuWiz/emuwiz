@@ -159,7 +159,6 @@ fn a_file_changed_meanwhile_keeps_only_a_newer_value_and_a_link_is_never_written
     );
     assert_eq!(fs::read_to_string(&c.w.real).unwrap(), before);
     assert_eq!(fs::read_dir(&c.w.kept_dir).unwrap().count(), 1, "kept once");
-    let other = before;
     // A link in place of the file: never followed.
     fs::remove_file(&c.w.real).unwrap();
     let target = c.w.backup_dir.with_file_name("target.cfg");

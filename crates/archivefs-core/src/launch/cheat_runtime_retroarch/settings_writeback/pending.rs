@@ -415,7 +415,9 @@ const CANNOT_TELL: &str = "EmuWiz can't tell yet whether RetroArch from that gam
 
 /// An exclusive hold on one launch folder's settings (released when dropped,
 /// or when the process ends).
-struct Hold(fs::File);
+struct Hold {
+    _file: fs::File,
+}
 
 fn hold(root: &Path) -> Option<Hold> {
     let file = OpenOptions::new()
@@ -429,7 +431,7 @@ fn hold(root: &Path) -> Option<Hold> {
         .ok()?;
     // SAFETY: a valid open descriptor; flock has no other preconditions.
     let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    held.then_some(Hold(file))
+    held.then_some(Hold { _file: file })
 }
 
 /// Whether this launch's RetroArch is proven closed: `Ok(())`, or why not.
