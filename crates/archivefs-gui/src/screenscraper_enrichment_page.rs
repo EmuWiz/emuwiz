@@ -81,6 +81,9 @@ impl EnrichmentSubject {
 /// A look that finds nothing ends here, with a way on.
 const NOTHING_FOUND: &str = "ScreenScraper found nothing for this game. The library is unchanged. Check the game's name in Details, or try again later.";
 
+// One short-lived UI message: boxing the receipt would only add `Box::new`
+// at each end of a value that is built and consumed in the same frame.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum ScreenScraperEnrichmentAction {
     Apply {
