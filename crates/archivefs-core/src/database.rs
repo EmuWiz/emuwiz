@@ -185,6 +185,8 @@ mod journal_recovery;
 #[path = "database/journal_recovery_tests.rs"]
 mod journal_recovery_tests;
 mod journal_state;
+#[cfg(test)]
+pub(crate) use journal_recovery::mark_half_undone;
 pub use journal_recovery::{
     InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
     JournalRecoveryUndo, PlacedFile, PreservedFile, RECOVERY_NEEDS_ROOM, UNDO_NEEDS_ROOM,

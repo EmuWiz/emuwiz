@@ -787,6 +787,46 @@ fn half_undone(database_path: &Path) -> Option<JournalRecoveryReceipt> {
     (!matches!(journal, Ok(RollbackJournalState::LiveHeader { .. }))).then_some(found)
 }
 
+/// Test-only: beside `database_path`, the receipt of an undo that was cut off
+/// after it put this very file back. Answers with the recovery folder.
+#[cfg(test)]
+pub(crate) fn mark_half_undone(database_path: &Path) -> PathBuf {
+    let name = database_path.file_name().unwrap().to_string_lossy();
+    let recovery_dir = database_path.with_file_name(format!("{name}.journal-recovery-1-1"));
+    fs::create_dir(&recovery_dir).unwrap();
+    let file = |sha256: &str| PreservedFile {
+        sha256: sha256.into(),
+        bytes: 1,
+    };
+    write_receipt(&JournalRecoveryReceipt {
+        format: RECEIPT_FORMAT,
+        state: JournalRecoveryState::Undoing,
+        database_path: database_path.to_path_buf(),
+        recovery_dir: recovery_dir.clone(),
+        created_at: "2026-12-23T00:00:00Z".into(),
+        applied_at: None,
+        database: file("damaged"),
+        journal: file("journal"),
+        recovered: file("repaired"),
+        journal_restored_content: true,
+        schema_version: 1,
+        opens_as_current_library: true,
+        saved_dat_rows: BTreeMap::new(),
+        undo: Some(JournalRecoveryUndo {
+            started_at: "2026-12-23T00:00:00Z".into(),
+            undone_at: None,
+            set_aside_dir: recovery_dir.join("before-undo"),
+            set_aside_database: file("repaired"),
+            set_aside_journal: None,
+            changed_since_recovery: false,
+            placed_database: Some(stamp(database_path).unwrap().into()),
+        }),
+    })
+    .unwrap();
+    assert!(half_undone(database_path).is_some());
+    recovery_dir
+}
+
 /// Refuses to open a library that an undo left without its journal.
 pub(super) fn refuse_half_undone(database_path: &Path) -> Result<()> {
     match half_undone(database_path) {

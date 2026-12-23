@@ -250,6 +250,42 @@ fn failed_database_apply_is_in_flight_and_recovers_after_restart() {
     assert_eq!(f.path_id(&f.source), Some(f.id));
 }
 
+/// A move was cut off, and then the undo of a library repair: finishing the
+/// move must not write into the half-saved library that stands there now.
+#[test]
+fn an_interrupted_move_is_not_finished_in_a_half_undone_library() {
+    let state = |library: &Path| {
+        let written = std::fs::metadata(library).unwrap().modified().unwrap();
+        (written, std::fs::read(library).unwrap())
+    };
+    for put_back in [false, true] {
+        let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+        f.fault();
+        assert!(f.apply().is_err());
+        f.clear_fault();
+        f.reload();
+        let library = f.db.path().to_path_buf();
+        let folder = crate::database::mark_half_undone(&library);
+        let before = state(&library);
+        if put_back {
+            let _ = f.undo();
+            assert_ne!(f.tx.state, TransactionState::RolledBack);
+        } else {
+            f.reconcile();
+            assert_eq!(f.tx.entries[0].state, EntryState::Applying);
+        }
+        assert!(state(&library) == before, "the library was written to");
+        if !put_back {
+            // Once the undo of the repair is finished, the move can be, too.
+            std::fs::rename(&folder, f.temp.path().join("finished")).unwrap();
+            f.reload();
+            f.reconcile();
+            assert_eq!(f.tx.state, TransactionState::Applied);
+            assert_eq!(f.path_id(&f.destination), Some(f.id));
+        }
+    }
+}
+
 #[test]
 fn failed_database_undo_is_in_flight_and_generic_undo_recovers() {
     let mut f = Fixture::new(OrganisationMode::MoveRealFile);
