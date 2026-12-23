@@ -173,6 +173,8 @@ pub(super) struct NativeWorkflows {
     disc_choice: Option<disc_save_choice::DiscChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
+    /// The game whose Play was cancelled at the save question: nothing was started.
+    choice_cancelled: Option<i64>,
     /// The game whose "Use … instead" saved nothing, because the copies
     /// changed after the button was drawn.
     copies_changed: Option<i64>,
@@ -913,6 +915,7 @@ impl NativeWorkflows {
             disc_check: None,
             disc_choice: None,
             play_check_failed: None,
+            choice_cancelled: None,
             copies_changed: None,
             plain_next: false,
             play_once_for: None,
@@ -1363,6 +1366,14 @@ impl NativeWorkflows {
                     "No other RetroArch game can be started yet",
                     &self.app.launch_retroarch.busy_hint(),
                     crate::ui::components::StatusTone::Warning,
+                );
+            }
+            if self.choice_cancelled == Some(game_id) {
+                crate::ui::components::banner(
+                    ui,
+                    "Nothing was started",
+                    "You cancelled at the save question. Your saves are unchanged. Press Play to be asked again.",
+                    crate::ui::components::StatusTone::Info,
                 );
             }
             if self.play_check_failed == Some(game_id) {
@@ -2220,6 +2231,7 @@ impl NativeWorkflows {
             self.pending_on_card = false;
             self.play_asked = Some((game_id, std::time::Instant::now()));
             self.play_check_failed = None;
+            self.choice_cancelled = None;
             self.source_refused = false;
             let outcome = self.try_play(game_id);
             if outcome != PlayOutcome::Waiting {

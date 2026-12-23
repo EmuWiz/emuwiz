@@ -2115,3 +2115,103 @@ fn two_differing_saves_can_be_answered_one_after_the_other() {
     used(&fresh).expect("the fresh row is carried out");
     assert_eq!(fs::read(&inside).unwrap(), b"in their snes9x folder");
 }
+
+/// Two of the person's saves of one game (one beside the game, one in their own
+/// Snes9x folder) and no save of EmuWiz's yet, with dates two years apart.
+fn old_beside_new_elsewhere(f: &Fixture) -> (PathBuf, PathBuf) {
+    let own = f.root.join("their-sram");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(
+        f.root.join("user-config/snes9x/snes9x.conf"),
+        format!("[Files]\nSRAMDirectory = {}\n", own.display()),
+    )
+    .unwrap();
+    let old = f.rom.with_extension("srm");
+    let new = own.join(old.file_name().unwrap());
+    fs::write(&old, b"progress from 2023").unwrap();
+    fs::write(&new, b"progress from 2025").unwrap();
+    set_time(&old, 1_700_000_000); // 14 Nov 2023
+    set_time(&new, 1_766_000_000); // 17 Dec 2025
+    (old, new)
+}
+
+fn set_time(path: &Path, unix: u64) {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+fn import(f: &Fixture, row: &BesideItem) {
+    use_beside_item_with(
+        &f.rom,
+        "snes:abc",
+        &f.roots,
+        &row.outside,
+        &closed(f),
+        Some(row),
+    )
+    .expect("the answer is carried out");
+}
+
+fn row_for(f: &Fixture, outside: &Path) -> BesideItem {
+    beside_game_items(&f.rom, "snes:abc", &f.roots)
+        .into_iter()
+        .find(|row| row.outside == outside)
+        .expect("a row for it")
+}
+
+#[test]
+fn an_imported_old_save_keeps_the_date_of_its_progress_so_the_newer_one_is_the_newer() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let row = row_for(&f, &new);
+    // EmuWiz's copy was made just now, but its progress is from 2023.
+    assert!(row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, Some(1_700_000_000));
+    assert!(row.outside_modified_unix > row.inside_progress_unix);
+    // The copy's own file time is the moment of copying, and is left alone.
+    assert!(row.inside_modified_unix > Some(1_766_000_000));
+}
+
+#[test]
+fn once_the_game_has_been_played_since_its_own_date_counts_again() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    let inside = row_for(&f, &new).inside;
+    // The game saves new progress into EmuWiz's file.
+    fs::write(&inside, b"played on since").unwrap();
+    set_time(&inside, 1_800_000_000);
+    let row = row_for(&f, &new);
+    assert!(!row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, Some(1_800_000_000));
+    assert!(row.inside_progress_unix > row.outside_modified_unix);
+}
+
+#[test]
+fn a_copy_whose_source_date_was_not_recorded_has_no_date_and_so_no_mark() {
+    let f = Fixture::new();
+    let (old, new) = old_beside_new_elsewhere(&f);
+    import(&f, &row_for(&f, &old));
+    // As if it was copied in by an earlier version, which recorded no date.
+    let save_dir = row_for(&f, &new).inside.parent().unwrap().to_path_buf();
+    fs::remove_file(save_dir.join(COPIED_RECORD)).unwrap();
+    let row = row_for(&f, &new);
+    assert!(row.inside_is_copy);
+    assert_eq!(row.inside_progress_unix, None);
+}
+
+#[test]
+fn the_first_automatic_copy_records_where_it_came_from() {
+    let f = Fixture::new();
+    let (_, inside) = seeded(&f);
+    let copied = copied_from(inside.parent().unwrap());
+    let note = copied.get("Game (USA).srm").expect("recorded at the copy");
+    assert_eq!(note.sha, hex(&Sha256::digest(b"v1")));
+    assert!(note.source_modified_unix.is_some());
+}
