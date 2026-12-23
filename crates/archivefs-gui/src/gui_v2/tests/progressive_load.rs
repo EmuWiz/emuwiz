@@ -107,3 +107,45 @@ fn a_press_on_find_duplicates_waits_for_the_catalogue_results() {
     );
     assert!(app.duplicates_after_checks);
 }
+
+#[test]
+fn first_rows_are_shown_only_for_the_current_load_and_never_over_a_shown_library() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(2));
+    audit_and_save(&temp);
+    let whole = crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap();
+    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let first = Arc::new(first);
+    let mut app = fixture(&context);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+
+    // An older load's part is dropped.
+    app.load_job = Some(5);
+    sender
+        .send(super::backend::Event::FirstRows {
+            id: 4,
+            library: first.clone(),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(!app.loaded, "not the load the window waits for");
+
+    // A reload of a library on screen keeps its verdicts until it is whole.
+    app.library = Arc::new(whole);
+    app.loaded = true;
+    sender
+        .send(super::backend::Event::FirstRows {
+            id: 5,
+            library: first,
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.library.settled());
+    assert!(
+        app.library
+            .games
+            .iter()
+            .any(|game| game.dat_exact.is_some())
+    );
+}

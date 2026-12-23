@@ -3127,9 +3127,12 @@ impl App {
             match event {
                 Event::Started(id) => self.activity.start(id),
                 Event::Progress { id, progress } => self.activity.update_progress(id, progress),
-                // Only for the load still wanted: an older load's part is dropped.
+                // Only for the load still wanted (an older load's part is
+                // dropped), and only while no library is shown: a reload keeps
+                // the rows and verdicts on screen until the whole one is read,
+                // never turning verified games back into "Checking…".
                 Event::FirstRows { id, library } => {
-                    if self.load_job == Some(id) {
+                    if self.load_job == Some(id) && !self.loaded {
                         self.first_rows_arrived(id, library);
                     }
                 }

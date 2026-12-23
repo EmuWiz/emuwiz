@@ -12413,7 +12413,6 @@ mod history_page {
 }
 
 mod blue_home_library;
-mod progressive_load;
 mod blue_usability;
 mod game_context;
 mod game_detail_facts;
@@ -12421,6 +12420,7 @@ mod hasheous_check;
 mod history_records;
 mod installed_games_retry;
 mod organisation_outcomes;
+mod progressive_load;
 mod ready_filter_consistency;
 mod simple_shell_ui;
 mod slice2b_layout;
