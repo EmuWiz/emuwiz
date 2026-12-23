@@ -1085,7 +1085,7 @@ fn gui_v2_saves_empty_state_explains_read_only_discovery() {
         // Redesign: the page is titled "Save Centre" (page kit header).
         "Save Centre",
         "No saves found yet",
-        "game saves, memory cards and savestates",
+        "game saves, memory cards and save states",
         "Inspection never changes them",
         "Refresh save locations",
     ] {

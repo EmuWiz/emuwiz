@@ -548,7 +548,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else if selected_game.is_some() {
             "Progress EmuWiz has tied to this game, with restore points and Undo."
         } else {
-            "Your game saves, memory cards and savestates in one place. Inspection never changes them."
+            "Your game saves, memory cards and save states in one place. Inspection never changes them."
         };
         let main_page = !app.saves_states.vault_open && selected_game.is_none();
         if main_page {
@@ -559,7 +559,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 HERO,
                 super::nav_groups::NavIcon::Card,
                 title,
-                "Your game saves, memory cards and savestates in one place.",
+                "Your game saves, memory cards and save states in one place.",
                 |ui| {
                     if let Some([saves, cards, states]) = counts {
                         let name = |count: usize, one: &'static str, many: &'static str| {
@@ -662,7 +662,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 // One line of small icon buttons; refresh is the small one at the right.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-                    if icon_button(ui, NavIcon::Pencil, "Save Editor", true).clicked() {
+                    if icon_button(ui, NavIcon::Pencil, "Save Editor", has_inventory).clicked() {
                         app.go(Route::Tool(super::routes::ToolPage::SaveEditor));
                     }
                     if icon_button(ui, NavIcon::Card, "Memory Cards", false).clicked() {
@@ -684,12 +684,16 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                         app.go(Route::Section(Section::Emulators));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if has_inventory {
-                            "Refresh save locations"
+                        // Nothing listed yet: a bright button with words, so
+                        // there is something to press. Afterwards the small
+                        // refresh icon is enough.
+                        let clicked = if has_inventory {
+                            icon_only_button(ui, NavIcon::Refresh, "Refresh save locations")
+                                .clicked()
                         } else {
-                            "Find my saves"
+                            icon_button(ui, NavIcon::Refresh, "Find my saves", true).clicked()
                         };
-                        if icon_only_button(ui, NavIcon::Swap, label).clicked() && !loading {
+                        if clicked && !loading {
                             refresh = true;
                         }
                     });
@@ -788,7 +792,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 &mut app.imagery,
                 EmptyArt::Glyph("cartridge"),
                 "No saves checked yet",
-                "EmuWiz is ready to look for game saves, memory cards and savestates in your configured emulator locations. Inspection never changes them.",
+                "EmuWiz is ready to look for game saves, memory cards and save states in your configured emulator locations. Inspection never changes them.",
                 Some("Refresh save locations"),
             )
         {
@@ -871,7 +875,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
             (Filter::All, "All"),
             (Filter::GameSaves, "Game saves"),
             (Filter::MemoryCards, "Memory cards"),
-            (Filter::SaveStates, "Savestates"),
+            (Filter::SaveStates, "Save states"),
             (Filter::SystemStorage, "System storage"),
             (Filter::NeedsAttention, "Needs attention"),
         ] {
@@ -941,7 +945,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
         } else if split_cheat_tracking(&inventory.warnings).1.is_empty() {
             (
                 "No saves found yet",
-                "EmuWiz looks for game saves, memory cards and savestates in the configured emulator locations. None were found yet; inspection never changes them.",
+                "EmuWiz looks for game saves, memory cards and save states in the configured emulator locations. None were found yet; inspection never changes them.",
             )
         } else {
             (

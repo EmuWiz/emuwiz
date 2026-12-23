@@ -76,6 +76,7 @@ pub(super) enum NavIcon {
     Book,
     Box,
     Swap,
+    Refresh,
     Wrench,
     Undo,
     Gear,
@@ -990,6 +991,28 @@ pub(super) fn paint_icon(
             painter.line_segment([at(8.0, 3.5), at(-8.0, 3.5)], stroke);
             painter.add(Shape::line(
                 vec![at(-4.0, 0.0), at(-8.0, 3.5), at(-4.0, 7.0)],
+                stroke,
+            ));
+        }
+        NavIcon::Refresh => {
+            // Nearly a full circle with an arrow head: "look again".
+            let points: Vec<_> = (0..=22)
+                .map(|step| {
+                    let angle = (35.0_f32 + step as f32 * 13.0).to_radians();
+                    at(6.5 * angle.cos(), -6.5 * angle.sin())
+                })
+                .collect();
+            painter.add(Shape::line(points, stroke));
+            let tip = {
+                let angle = 35.0_f32.to_radians();
+                (6.5 * angle.cos(), -6.5 * angle.sin())
+            };
+            painter.add(Shape::line(
+                vec![
+                    at(tip.0 - 1.0, tip.1 - 5.0),
+                    at(tip.0, tip.1),
+                    at(tip.0 + 5.0, tip.1 - 1.5),
+                ],
                 stroke,
             ));
         }
