@@ -199,7 +199,7 @@ pub type Resolver<'a> = &'a dyn Fn(&Path) -> Option<PathBuf>;
 
 /// Access the entries (in the order Flatpak applies them) give to `path`, an
 /// absolute, normalised path. A later entry overrides an earlier one: a `!`
-/// entry takes access away, `!host:reset` takes all of it away.
+/// entry takes access away; `!host:reset` drops what EARLIER files gave (one list here is one file, so it takes nothing of its own away).
 #[cfg(test)]
 pub fn access_from_entries(entries: &[String], path: &Path, home: Option<&Path>) -> FlatpakAccess {
     access_from_entries_resolving(
@@ -226,7 +226,14 @@ fn apply_entry(settled: &mut Vec<(String, bool, FlatpakAccess)>, entry: &str) {
         Some((spec, "rw" | "create")) => (spec, FlatpakAccess::ReadWrite),
         _ => (entry, FlatpakAccess::ReadWrite),
     };
+    // One spelling per place: `~` is `home`, `~/x` is `home/x`.
     let spec = spec.trim_end_matches('/');
+    let spec = match spec.strip_prefix("~/") {
+        Some(rest) => format!("home/{rest}"),
+        None if spec == "~" => "home".to_string(),
+        None => spec.to_string(),
+    };
+    let spec = spec.as_str();
     settled.retain(|(seen, _, _)| seen != spec);
     settled.push((spec.to_string(), negated, mode));
 }
@@ -275,12 +282,26 @@ pub fn access_from_entries_resolving(
         }
     }
     let homes: Vec<PathBuf> = home.map(both).unwrap_or_default();
-    // (specificity, access) of the best match so far; a later one wins a tie.
+    // Every place with the length of its REAL spelling, so a link written long
+    // that leads to a short folder does not outrank a real narrower one.
+    let placed = |b: &Path| -> Vec<(PathBuf, usize)> {
+        let all = both(b);
+        let real_len = all.last().map_or(0, |real| real.components().count());
+        all.into_iter().map(|p| (p, real_len)).collect()
+    };
+    let rank = |a: FlatpakAccess| match a {
+        FlatpakAccess::None => 0,
+        FlatpakAccess::ReadOnly => 1,
+        FlatpakAccess::ReadWrite => 2,
+    };
+    // (specificity, access) of the best match so far. The longer folder wins;
+    // at an equal length the more permissive one (in doubt, never `:ro` for
+    // something that may be writable).
     let mut best: Option<(usize, FlatpakAccess)> = None;
     for (spec, negated, mode) in &settled {
-        let bases: Vec<PathBuf> = match spec.as_str() {
-            "host" => vec![PathBuf::from("/")],
-            "home" | "~" => homes.clone(),
+        let bases: Vec<(PathBuf, usize)> = match spec.as_str() {
+            "host" => vec![(PathBuf::from("/"), 1)],
+            "home" => homes.iter().flat_map(|h| placed(h)).collect(),
             _ if spec.starts_with("xdg-") => {
                 let (name, sub) = spec.split_once('/').unwrap_or((spec, ""));
                 // Never the whole home: a name that resolves to home (as written
@@ -289,26 +310,32 @@ pub fn access_from_entries_resolving(
                     .iter()
                     .filter_map(|h| xdg_base(name, h, user_dirs))
                     .filter(|b| !both(b).iter().any(|r| homes.contains(r)))
-                    .flat_map(|b| both(&b.join(sub)))
+                    .flat_map(|b| placed(&b.join(sub)))
                     .collect()
             }
-            _ if spec.starts_with("~/") || spec.starts_with("home/") => {
+            _ if spec.starts_with("home/") => {
                 let rest = spec.split_once('/').map_or("", |(_, rest)| rest);
-                homes.iter().flat_map(|h| both(&h.join(rest))).collect()
+                homes.iter().flat_map(|h| placed(&h.join(rest))).collect()
             }
-            _ if spec.starts_with('/') => both(Path::new(spec)),
+            _ if spec.starts_with('/') => placed(Path::new(spec)),
             _ => Vec::new(),
         };
         let specificity = bases
             .iter()
-            .filter(|base| paths.iter().any(|p| p.starts_with(base)))
-            .map(|base| base.components().count())
+            .filter(|(base, _)| paths.iter().any(|p| p.starts_with(base)))
+            .map(|(_, len)| *len)
             .max();
         let Some(specificity) = specificity else {
             continue;
         };
         let access = if *negated { FlatpakAccess::None } else { *mode };
-        if best.is_none_or(|(seen, _)| specificity >= seen) {
+        let wins = match best {
+            None => true,
+            Some((seen, seen_access)) => {
+                specificity > seen || (specificity == seen && rank(access) >= rank(seen_access))
+            }
+        };
+        if wins {
             best = Some((specificity, access));
         }
     }
@@ -335,7 +362,17 @@ pub fn flatpak_access_checker(app_id: &str) -> impl Fn(&Path) -> FlatpakAccess {
         .filter_map(|file| fs::read_to_string(file).ok())
         .map(|text| filesystem_entries(&text))
         .collect();
-    let gate = crate::bounded_paths::PathGate::new();
+    access_checker_with(layers, home, user_dirs, super::bounded::BoundedGate::new())
+}
+
+/// [`flatpak_access_checker`] with the permission layers, home, named folders
+/// and gate given.
+pub fn access_checker_with(
+    layers: Vec<Vec<String>>,
+    home: Option<PathBuf>,
+    user_dirs: std::collections::HashMap<String, PathBuf>,
+    gate: super::bounded::BoundedGate,
+) -> impl Fn(&Path) -> FlatpakAccess {
     let seen: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>> =
         Default::default();
     move |path: &Path| {
@@ -654,5 +691,101 @@ mod link_tests {
             at(&["host"], "/var/home/u/x", None),
             FlatpakAccess::ReadWrite
         );
+    }
+
+    #[test]
+    fn at_an_equal_length_the_more_permissive_entry_wins_and_tilde_is_home() {
+        // /mnt/a (rw) and its link spelling name the same folder: never :ro.
+        let resolve = follow(&[("/mnt/t/alias", "/mnt/t/real")]);
+        let none = HashMap::new();
+        for list in [
+            &["/mnt/t/alias:ro", "/mnt/t/real"][..],
+            &["/mnt/t/real", "/mnt/t/alias:ro"][..],
+        ] {
+            let seen = access_from_entries_resolving(
+                &[entries(list)],
+                Path::new("/mnt/t/real/x"),
+                None,
+                &none,
+                &resolve,
+            );
+            assert_eq!(seen, FlatpakAccess::ReadWrite, "{list:?}");
+        }
+        // `~/x` replaces `home/x` (same place), later wins.
+        assert_eq!(
+            at(&["home/x", "~/x:ro"], "/mnt/t/u/x/y", Some("/mnt/t/u")),
+            FlatpakAccess::ReadOnly
+        );
+        assert_eq!(
+            at(&["~/x:ro", "home/x"], "/mnt/t/u/x/y", Some("/mnt/t/u")),
+            FlatpakAccess::ReadWrite
+        );
+        assert_eq!(
+            at(&["home:ro", "~"], "/mnt/t/u/y", Some("/mnt/t/u")),
+            FlatpakAccess::ReadWrite
+        );
+    }
+
+    #[test]
+    fn lengths_are_compared_in_the_real_spelling() {
+        // A refusal written through a LONG link that leads to a SHORT real
+        // folder must not outrank a narrower grant that really is deeper.
+        let resolve = follow(&[("/mnt/t/a/b/c/d/e/link", "/mnt/t/short")]);
+        let none = HashMap::new();
+        let seen = access_from_entries_resolving(
+            &[entries(&["/mnt/t/short/deep", "!/mnt/t/a/b/c/d/e/link"])],
+            Path::new("/mnt/t/a/b/c/d/e/link/deep/x"),
+            None,
+            &none,
+            &resolve,
+        );
+        assert_eq!(seen, FlatpakAccess::ReadWrite);
+    }
+
+    /// Real links on a real disk, through the checker and its gate. The folder
+    /// is under /dev/shm: Flatpak never shows an app /tmp, which a temporary
+    /// folder would be under.
+    #[test]
+    fn real_links_through_the_checker() {
+        use std::os::unix::fs::symlink;
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            eprintln!("no /dev/shm here: the real-links check cannot run");
+            return;
+        }
+        let root = shm.join(format!("archivefs-n3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("games/bios")).unwrap();
+        fs::create_dir_all(root.join("data/u/Documents")).unwrap();
+        symlink(root.join("games"), root.join("shortcut")).unwrap();
+        symlink(root.join("data"), root.join("homelink")).unwrap();
+        let real_root = fs::canonicalize(&root).unwrap();
+        let layers = vec![entries(&[&format!("{}/shortcut:rw", root.display())])];
+        let check = access_checker_with(
+            layers,
+            Some(root.join("homelink/u")),
+            HashMap::new(),
+            crate::patch_manager::pcsx2_firmware::bounded::BoundedGate::new(),
+        );
+        assert_eq!(
+            check(&real_root.join("games/bios")),
+            FlatpakAccess::ReadWrite
+        );
+        assert_eq!(check(&real_root.join("data")), FlatpakAccess::None);
+        let home_check = access_checker_with(
+            vec![entries(&["xdg-documents"])],
+            Some(root.join("homelink/u")),
+            HashMap::new(),
+            crate::patch_manager::pcsx2_firmware::bounded::BoundedGate::new(),
+        );
+        assert_eq!(
+            home_check(&real_root.join("data/u/Documents/bios")),
+            FlatpakAccess::ReadWrite
+        );
+        assert_eq!(
+            home_check(&real_root.join("data/u/other")),
+            FlatpakAccess::None
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

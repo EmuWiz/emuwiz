@@ -1259,10 +1259,14 @@ fn a_bios_folder_that_does_not_answer_gives_up_instead_of_waiting() {
     use std::time::{Duration, Instant};
     let table =
         "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 0:50 / /net-bios-hang-test rw - nfs4 server:/x rw\n";
-    let gate = PathGate::with(
-        StorageMap::from_mountinfo(table),
-        Duration::from_millis(100),
+    let gate = super::bounded::BoundedGate::with_limits(
+        PathGate::with(
+            StorageMap::from_mountinfo(table),
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        ),
         Duration::from_secs(5),
+        Duration::from_secs(10),
     );
     let (_keep, held) = channel::<()>();
     let started = Instant::now();

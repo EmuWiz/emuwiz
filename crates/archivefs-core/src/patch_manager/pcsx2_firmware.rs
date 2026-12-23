@@ -45,8 +45,9 @@ use super::pcsx2_local::{
     Pcsx2BiosVerification, Pcsx2Config, Pcsx2GameInspection, Pcsx2GameRequest, Pcsx2Profile,
     inspect_pcsx2_config, inspect_pcsx2_game, pcsx2_bios_folder, pcsx2_global_config_path,
 };
-use crate::bounded_paths::PathGate;
+use bounded::BoundedGate;
 
+mod bounded;
 mod flatpak_access;
 pub use flatpak_access::{
     FlatpakAccess, flatpak_access_checker, flatpak_app_id_of, flatpak_existing_access,
@@ -529,7 +530,7 @@ impl Pcsx2BiosSelection {
         if !self.picks_itself {
             return;
         }
-        let gate = PathGate::new();
+        let gate = BoundedGate::new();
         let folder = self.folder.clone();
         let real = gate
             .ask(&lexical_normal(&folder), {
@@ -722,18 +723,18 @@ fn effective_bios_name(global: &Pcsx2Config, per_game: Option<&Pcsx2Config>) -> 
 }
 
 /// Resolves and verifies the BIOS PCSX2 would load from `bios_root`, waiting on
-/// the storage only as long as [`PathGate`] allows: a BIOS folder on a share
+/// the storage only as long as [`BoundedGate`] allows: a BIOS folder on a share
 /// that does not answer gives `Unreadable`, never a hang.
 fn select_in_folder(
     bios_root: &Path,
     configured: Option<String>,
     evidence: &[FirmwareIdentityRecord],
 ) -> Pcsx2BiosSelection {
-    select_in_folder_with(&PathGate::new(), bios_root, configured, evidence)
+    select_in_folder_with(&BoundedGate::new(), bios_root, configured, evidence)
 }
 
 fn select_in_folder_with(
-    gate: &PathGate,
+    gate: &BoundedGate,
     bios_root: &Path,
     configured: Option<String>,
     evidence: &[FirmwareIdentityRecord],
@@ -887,7 +888,7 @@ impl LinkTargets {
 /// Reads the folder (behind the gate, no link followed), then asks about each
 /// target's own folder behind the gate too: a link to a hanging drive costs one
 /// refused look, never a wait. `None` when the folder itself did not answer.
-fn resolve_link_targets(gate: &PathGate, folder: &Path) -> Option<LinkTargets> {
+fn resolve_link_targets(gate: &BoundedGate, folder: &Path) -> Option<LinkTargets> {
     let listed = folder.to_path_buf();
     let (direct, links) = gate.ask(&lexical_normal(folder), move || {
         let mut direct = 0usize;
@@ -1047,7 +1048,7 @@ fn home_private_folder(
 
 /// [`home_private_folder`] for the real home and the real `user-dirs.dirs`,
 /// links followed through the path gate.
-fn is_home_private(gate: &PathGate, folder: &Path) -> bool {
+fn is_home_private(gate: &BoundedGate, folder: &Path) -> bool {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return false;
     };
@@ -1170,7 +1171,7 @@ pub fn pcsx2_bios_read_grants_with(
                 .as_ref()
                 .is_some_and(|own| path.starts_with(own))
     };
-    let gate = PathGate::new();
+    let gate = BoundedGate::new();
     let did_not_answer = |what: &Path| {
         format!(
             "the BIOS {} could not be located for the sandbox (the storage did not answer or the link is broken)",
@@ -1398,7 +1399,7 @@ pub fn pcsx2_bios_read_only_note_with(
     // The folder's real place is looked up through the gate: a share that does
     // not answer gives no note, never a wait.
     let looked = selection.folder.clone();
-    let folder = PathGate::new().ask(&lexical_normal(&selection.folder), move || {
+    let folder = BoundedGate::new().ask(&lexical_normal(&selection.folder), move || {
         fs::canonicalize(&looked).unwrap_or(looked)
     })?;
     let own = fs::canonicalize(&own).unwrap_or(own);

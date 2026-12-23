@@ -1386,31 +1386,42 @@ impl ReadinessSources<'_> {
         // the card's note below.
         let mut pcsx2_choice_words: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
+        let is_ps2_game = matches!(
+            &identity_status,
+            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity)
+                if identity.platform_id == "PS2"
+        );
         let pcsx2_standalone_profiles: Vec<archivefs_core::launch::StandaloneProfileInput> =
             pcsx2_context
                 .as_ref()
                 .map(|context| {
                     let watched_profiles = context.discovery.profiles.clone();
-                    let verifications = self.readiness.pcsx2_bios_cache.answers(
-                        self.firmware_use,
-                        &(&context.discovery.profiles, &context.firmware_evidence),
-                        std::time::Instant::now(),
-                        move |index| {
-                            archivefs_core::patch_manager::pcsx2_profile_bios_inputs(
-                                &watched_profiles[index],
-                            )
-                        },
-                        || {
-                            let profiles = context.discovery.profiles.clone();
-                            let evidence = context.firmware_evidence.clone();
-                            move |index: usize| {
-                                archivefs_core::patch_manager::pcsx2_profile_bios_answer(
-                                    &profiles[index],
-                                    &evidence,
+                    // PCSX2's BIOS folder is looked at only for a PS2 game: a game
+                    // of another system never makes this page touch it.
+                    let verifications = if is_ps2_game {
+                        self.readiness.pcsx2_bios_cache.answers(
+                            self.firmware_use,
+                            &(&context.discovery.profiles, &context.firmware_evidence),
+                            std::time::Instant::now(),
+                            move |index| {
+                                archivefs_core::patch_manager::pcsx2_profile_bios_inputs(
+                                    &watched_profiles[index],
                                 )
-                            }
-                        },
-                    );
+                            },
+                            || {
+                                let profiles = context.discovery.profiles.clone();
+                                let evidence = context.firmware_evidence.clone();
+                                move |index: usize| {
+                                    archivefs_core::patch_manager::pcsx2_profile_bios_answer(
+                                        &profiles[index],
+                                        &evidence,
+                                    )
+                                }
+                            },
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     context
                         .discovery
                         .profiles
