@@ -264,15 +264,20 @@ const MAX_FALLBACK_ENTRIES: usize = 2048;
 /// How many BIOS-sized files are looked at, one after the other, for the PS2
 /// BIOS marker; the first one that has it is enough.
 const MARKER_LOOK_LIMIT: usize = 16;
-/// The marker is in the table of parts at the start of the ROM: only that is read.
-const MARKER_READ_BYTES: u64 = 64 * 1024;
-
-/// Whether a file's content has what a PS2 BIOS ROM has: the table of its
-/// parts (`ROMDIR`) and its version entry (`ROMVER`). A file of the right size
-/// without them is not a BIOS PCSX2 can use. Reads only the first 64 KiB.
+/// Whether a file's content is what PCSX2 itself reads as a PS2 BIOS: the
+/// table of parts has a `RESET` entry (searched for in 16-byte entries, at most
+/// 512 * 1024 of them, i.e. up to the 8 MiB BIOS limit) followed by entries up
+/// to an empty one that include `ROMVER`. This follows PCSX2's own
+/// `LoadBiosVersion` in `pcsx2/ps2/BiosTools.cpp` (read from its master source
+/// on 2026-12-23; the installed version is not probed). On the owner's real
+/// BIOS folder 77 of 79 BIOS-sized files have it within the first 32 KiB, none
+/// only further in. A real BIOS is found at once; only a file that is not a BIOS
+/// is read to the end.
 fn has_ps2_bios_marker(path: &Path) -> bool {
-    use std::io::Read;
+    use std::io::{BufReader, Read};
     use std::os::unix::fs::OpenOptionsExt;
+    const RESET: &[u8; 10] = b"RESET\0\0\0\0\0";
+    const ROMVER: &[u8; 10] = b"ROMVER\0\0\0\0";
     let Ok(file) = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -280,16 +285,33 @@ fn has_ps2_bios_marker(path: &Path) -> bool {
     else {
         return false;
     };
-    let mut bytes = Vec::new();
-    if file
-        .take(MARKER_READ_BYTES)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(PCSX2_MAX_BIOS_BYTES));
+    let mut entry = [0u8; 16];
+    let mut found_reset = false;
+    for _ in 0..512 * 1024 {
+        if reader.read_exact(&mut entry).is_err() {
+            return false;
+        }
+        if &entry[..10] == RESET {
+            found_reset = true;
+            break;
+        }
+    }
+    if !found_reset {
         return false;
     }
-    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
-    has(b"ROMDIR") && has(b"ROMVER")
+    // The entries from RESET on, until one with an empty name.
+    loop {
+        if entry[0] == 0 {
+            return false;
+        }
+        if &entry[..10] == ROMVER {
+            return true;
+        }
+        if reader.read_exact(&mut entry).is_err() {
+            return false;
+        }
+    }
 }
 fn fallback_choice(
     bios_root: &Path,

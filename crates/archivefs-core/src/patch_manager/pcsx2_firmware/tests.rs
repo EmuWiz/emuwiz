@@ -719,9 +719,17 @@ fn big_bios(tag: u8) -> Vec<u8> {
     let mut bytes: Vec<u8> = (0..4 * 1024 * 1024u32)
         .map(|i| (i as u8).wrapping_add(tag))
         .collect();
-    // What a PS2 BIOS ROM has: its table of parts and its version entry.
-    bytes[0x100..0x106].copy_from_slice(b"ROMDIR");
-    bytes[0x200..0x206].copy_from_slice(b"ROMVER");
+    // What a PS2 BIOS ROM has: its table of 16-byte entries RESET, ROMDIR, ROMVER,
+    // then an empty one.
+    for (n, name) in [b"RESET".as_slice(), b"ROMDIR", b"ROMVER"]
+        .iter()
+        .enumerate()
+    {
+        let at = 0x100 + n * 16;
+        bytes[at..at + 16].fill(0);
+        bytes[at..at + name.len()].copy_from_slice(name);
+    }
+    bytes[0x100 + 3 * 16..0x100 + 4 * 16].fill(0);
     bytes
 }
 
@@ -2340,5 +2348,41 @@ fn many_bios_sized_files_without_the_marker_are_not_confirmed_and_play_stays_off
         details.contains("could not confirm a BIOS there"),
         "{details}"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_bios_marker_follows_pcsx2s_own_table_walk() {
+    let root = fixture_root("marker-walk");
+    let table = |at: usize, names: &[&[u8]]| {
+        let mut bytes = vec![0xAAu8; 4 * 1024 * 1024];
+        for (n, name) in names.iter().enumerate() {
+            let start = at + n * 16;
+            bytes[start..start + 16].fill(0);
+            bytes[start..start + name.len()].copy_from_slice(name);
+        }
+        bytes[at + names.len() * 16..at + names.len() * 16 + 16].fill(0);
+        bytes
+    };
+    let check = |name: &str, bytes: Vec<u8>| {
+        let path = write_bios(&root, name, &bytes);
+        super::has_ps2_bios_marker(&path)
+    };
+    // RESET far in (the owner's real files have it at 10112 at most) still counts.
+    assert!(check(
+        "late.bin",
+        table(10112, &[b"RESET", b"ROMDIR", b"EXTINFO", b"ROMVER"])
+    ));
+    assert!(check(
+        "later.bin",
+        table(3 * 1024 * 1024, &[b"RESET", b"ROMVER"])
+    ));
+    // No RESET, or no ROMVER before the empty entry, or the names only as text.
+    assert!(!check("noreset.bin", table(256, &[b"ROMDIR", b"ROMVER"])));
+    assert!(!check("nover.bin", table(256, &[b"RESET", b"ROMDIR"])));
+    let mut text = vec![0xAAu8; 4 * 1024 * 1024];
+    text[5..11].copy_from_slice(b"ROMDIR");
+    text[40..46].copy_from_slice(b"ROMVER");
+    assert!(!check("text.bin", text));
     fs::remove_dir_all(root).unwrap();
 }

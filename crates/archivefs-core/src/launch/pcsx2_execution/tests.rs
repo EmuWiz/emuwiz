@@ -687,8 +687,15 @@ fn a_bios_that_was_verified_and_is_now_chosen_by_pcsx2_asks_again() {
     fs::remove_file(ready.profile_root.join("bios/scph-70012.bin")).unwrap();
     for (name, fill) in [("a.bin", 1u8), ("b.bin", 2u8)] {
         let mut bytes = vec![fill; 4 * 1024 * 1024 + 16];
-        bytes[0x100..0x106].copy_from_slice(b"ROMDIR");
-        bytes[0x200..0x206].copy_from_slice(b"ROMVER");
+        for (n, name) in [b"RESET".as_slice(), b"ROMDIR", b"ROMVER"]
+            .iter()
+            .enumerate()
+        {
+            let at = 0x100 + n * 16;
+            bytes[at..at + 16].fill(0);
+            bytes[at..at + name.len()].copy_from_slice(name);
+        }
+        bytes[0x130..0x140].fill(0);
         fs::write(ready.profile_root.join("bios").join(name), bytes).unwrap();
     }
     // Pressed when the card said "verified": refused, with its own kind.
