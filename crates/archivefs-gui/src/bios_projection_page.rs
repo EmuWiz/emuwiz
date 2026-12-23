@@ -38,14 +38,6 @@ enum PageAnswer {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Look {
-    Remember,
-    Inspect,
-}
-
-type Work = Box<dyn FnOnce() -> PageAnswer + Send>;
-
 #[derive(Default)]
 pub(crate) struct BiosProjectionPageState {
     master_root: String,
@@ -62,12 +54,9 @@ pub(crate) struct BiosProjectionPageState {
     asked: bool,
     /// The folder EmuWiz remembers, and whether it is there now.
     remembered: Option<(PathBuf, bool)>,
-    /// The settings file and the folder are read off the window's thread, one
-    /// look at a time: a drive that does not answer holds one thread, however
-    /// often a button is pressed.
+    /// The settings file and the folder are read off the window's thread. A
+    /// newer request replaces the one before; its answer is then dropped.
     reading: Option<mpsc::Receiver<PageAnswer>>,
-    /// Asked for meanwhile: the newest of each kind, in their order.
-    waiting: Vec<(Look, Work)>,
     /// Bumped by every inspection so cached firmware views never outlive it.
     inventory_generation: u64,
 }
@@ -257,7 +246,7 @@ impl BiosProjectionPageState {
         self.error = None;
         self.feedback = None;
         let folder = PathBuf::from(self.master_root.trim());
-        self.read(ctx, Look::Inspect, move || PageAnswer::Inspected {
+        self.read(ctx, move || PageAnswer::Inspected {
             result: bios_projection::inspect_master_root(&folder)
                 .map(|inventory| bios_projection::plan_projections(&inventory))
                 .map_err(|error| error.to_string()),
@@ -265,17 +254,7 @@ impl BiosProjectionPageState {
         });
     }
 
-    fn read(
-        &mut self,
-        ctx: &egui::Context,
-        look: Look,
-        work: impl FnOnce() -> PageAnswer + Send + 'static,
-    ) {
-        if self.reading.is_some() {
-            self.waiting.retain(|(other, _)| *other != look);
-            self.waiting.push((look, Box::new(work)));
-            return;
-        }
+    fn read(&mut self, ctx: &egui::Context, work: impl FnOnce() -> PageAnswer + Send + 'static) {
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -286,7 +265,7 @@ impl BiosProjectionPageState {
     }
 
     fn remember(&mut self, ctx: &egui::Context, folder: Option<PathBuf>) {
-        self.read(ctx, Look::Remember, move || {
+        self.read(ctx, move || {
             let done = bios_folder::remember(folder.as_deref());
             // The games that wait for a file from it are looked at anew.
             crate::launch_readiness_page::amiga_boot::look_again();
@@ -295,17 +274,9 @@ impl BiosProjectionPageState {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        self.take_answer(ctx);
-        if self.reading.is_none() && !self.waiting.is_empty() {
-            let (look, work) = self.waiting.remove(0);
-            self.read(ctx, look, work);
-        }
-    }
-
-    fn take_answer(&mut self, ctx: &egui::Context) {
         if !self.asked {
             self.asked = true;
-            self.read(ctx, Look::Remember, || {
+            self.read(ctx, || {
                 PageAnswer::Remembered(bios_folder::remembered().map(|folder| {
                     folder.map(|folder| {
                         let there = folder.is_dir();
@@ -700,45 +671,6 @@ mod tests {
             target_state_label(bios_projection::BiosTargetState::ExistingCorrectLink)
                 .contains("configured")
         );
-    }
-
-    /// A drive that does not answer holds one thread, however often a button
-    /// is pressed; the newest request of each kind follows when it ends.
-    #[test]
-    fn one_look_at_a_time_and_the_newest_of_each_kind_waits() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static BEGUN: AtomicUsize = AtomicUsize::new(0);
-        let context = egui::Context::default();
-        let mut page = BiosProjectionPageState {
-            asked: true,
-            ..Default::default()
-        };
-        let (answers, drive) = mpsc::channel::<()>();
-        page.read(&context, Look::Inspect, move || {
-            BEGUN.fetch_add(1, Ordering::SeqCst);
-            let _ = drive.recv();
-            PageAnswer::Remembered(Err("first".into()))
-        });
-        for name in ["second", "third"] {
-            for look in [Look::Inspect, Look::Remember] {
-                page.read(&context, look, move || {
-                    BEGUN.fetch_add(1, Ordering::SeqCst);
-                    PageAnswer::Remembered(Err(name.into()))
-                });
-            }
-        }
-        page.poll(&context);
-        assert_eq!(page.waiting.len(), 2);
-        assert!(page.error.is_none());
-        answers.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while page.reading.is_some() || !page.waiting.is_empty() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            page.poll(&context);
-        }
-        assert_eq!(BEGUN.load(Ordering::SeqCst), 3);
-        assert_eq!(page.error.as_deref(), Some("third"));
     }
 
     #[test]
