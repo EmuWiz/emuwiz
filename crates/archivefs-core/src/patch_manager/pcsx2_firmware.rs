@@ -261,13 +261,15 @@ fn configured_bios_filename(global_config: &Pcsx2Config) -> Option<&str> {
 const PCSX2_MIN_BIOS_BYTES: u64 = 4 * 1024 * 1024;
 const PCSX2_MAX_BIOS_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_FALLBACK_ENTRIES: usize = 2048;
-/// How many BIOS-sized files are read for the PS2 BIOS marker; the rest are
-/// taken by size only (as before) rather than reading gigabytes.
+/// How many BIOS-sized files are looked at, one after the other, for the PS2
+/// BIOS marker; the first one that has it is enough.
 const MARKER_LOOK_LIMIT: usize = 16;
+/// The marker is in the table of parts at the start of the ROM: only that is read.
+const MARKER_READ_BYTES: u64 = 64 * 1024;
 
 /// Whether a file's content has what a PS2 BIOS ROM has: the table of its
 /// parts (`ROMDIR`) and its version entry (`ROMVER`). A file of the right size
-/// without them is not a BIOS PCSX2 can use. Reads at most 8 MiB.
+/// without them is not a BIOS PCSX2 can use. Reads only the first 64 KiB.
 fn has_ps2_bios_marker(path: &Path) -> bool {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -280,7 +282,7 @@ fn has_ps2_bios_marker(path: &Path) -> bool {
     };
     let mut bytes = Vec::new();
     if file
-        .take(PCSX2_MAX_BIOS_BYTES + 1)
+        .take(MARKER_READ_BYTES)
         .read_to_end(&mut bytes)
         .is_err()
     {
@@ -318,7 +320,6 @@ fn fallback_choice_inner(
     let mut candidates = Vec::new();
     let mut seen: Vec<Option<(u64, u64)>> = Vec::new();
     let mut looked = 0usize;
-    let mut marker_looks = 0usize;
     for entry in entries.flatten() {
         looked += 1;
         if looked > MAX_FALLBACK_ENTRIES {
@@ -346,11 +347,6 @@ fn fallback_choice_inner(
             continue;
         };
         if (PCSX2_MIN_BIOS_BYTES..=PCSX2_MAX_BIOS_BYTES).contains(&size) {
-            // Right size, but is it a BIOS? Looked at for the first few only.
-            marker_looks += 1;
-            if marker_looks <= MARKER_LOOK_LIMIT && !has_ps2_bios_marker(&path) {
-                continue;
-            }
             // A file and a link to it are one BIOS, not two.
             let same = fs::metadata(&path).ok().map(|m| {
                 use std::os::unix::fs::MetadataExt;
@@ -361,6 +357,24 @@ fn fallback_choice_inner(
                 candidates.push(path);
             }
         }
+    }
+    // Right size, but is it a BIOS? The first few are looked at; the first with
+    // the PS2 BIOS marker is enough to say PCSX2 can pick one.
+    let looked_at = candidates.len().min(MARKER_LOOK_LIMIT);
+    let confirmed = candidates[..looked_at]
+        .iter()
+        .any(|candidate| has_ps2_bios_marker(candidate));
+    if !confirmed && !candidates.is_empty() {
+        if candidates.len() <= MARKER_LOOK_LIMIT {
+            // Every one of them was looked at: none is a BIOS.
+            return Pcsx2BiosVerificationOutcome::Missing;
+        }
+        return Pcsx2BiosVerificationOutcome::Ambiguous {
+            detail: format!(
+                "EmuWiz could not confirm a BIOS there (none of the first {MARKER_LOOK_LIMIT} of its {} files of BIOS size has the PS2 BIOS marker)",
+                candidates.len()
+            ),
+        };
     }
     match candidates.as_slice() {
         [] => Pcsx2BiosVerificationOutcome::Missing,
@@ -1206,6 +1220,8 @@ pub fn pcsx2_bios_read_grants_with(
                 .is_some_and(|own| path.starts_with(own))
     };
     let gate = BoundedGate::new();
+    // Places only the permission rules mention have their own time and list.
+    let entries_gate = BoundedGate::for_entries();
     let did_not_answer = |what: &Path| {
         format!(
             "the BIOS {} could not be located for the sandbox (the storage did not answer or the link is broken)",
@@ -1285,7 +1301,7 @@ pub fn pcsx2_bios_read_grants_with(
                     .ask(target, move || bios_folder_grant_is_safe(&checked))
                     .and_then(Result::ok)
                     .is_some()
-                    && !is_home_private(&gate, target);
+                    && !is_home_private(&entries_gate, target);
                 if opened < PCSX2_BIOS_FOLDER_GRANT_LIMIT && safe {
                     opened += 1;
                     if !grants.contains(target) {

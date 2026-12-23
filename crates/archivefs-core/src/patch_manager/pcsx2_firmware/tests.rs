@@ -2264,3 +2264,81 @@ fn a_file_of_the_right_size_without_the_bios_marker_is_not_a_bios_pcsx2_can_pick
     assert!(selection.picks_itself, "{selection:?}");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_healthy_bios_is_answered_and_offered_while_three_permission_places_hang() {
+    use super::bounded::{BoundedGate, Class};
+    let root = fixture_root("three-dead-places");
+    let profile_root = root.join(".var/app/net.pcsx2.PCSX2/config/PCSX2");
+    let folder = root.join("shared-bios");
+    write_bios(&folder, "x.bin", BIOS_BYTES);
+    write_ini(
+        &profile_root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = x.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&profile_root);
+    let started = std::time::Instant::now();
+    let selection = selected(&profile, &[record_for("synthetic", BIOS_BYTES)]);
+    assert!(matches!(
+        selection.outcome,
+        Pcsx2BiosVerificationOutcome::Verified(_)
+    ));
+    // Every permission-rule question goes to three places that never answer.
+    let dead = BoundedGate::with_limits_for(
+        Class::Probe,
+        crate::bounded_paths::PathGate::new(),
+        std::time::Duration::from_millis(100),
+        std::time::Duration::from_millis(400),
+    );
+    let access = move |_: &std::path::Path| {
+        for place in ["/mnt/t/dead-a", "/mnt/t/dead-b", "/mnt/t/dead-c"] {
+            let _ = dead.ask(std::path::Path::new(place), || {
+                std::thread::sleep(std::time::Duration::from_secs(3))
+            });
+        }
+        FlatpakAccess::None
+    };
+    // Play is offered (the grants are made), the BIOS file is among them.
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &access).expect("grants");
+    assert!(!grants.is_empty(), "{grants:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn many_bios_sized_files_without_the_marker_are_not_confirmed_and_play_stays_offered() {
+    let root = fixture_root("many-no-marker");
+    let folder = root.join("bios");
+    fs::create_dir_all(&folder).unwrap();
+    for n in 0..17 {
+        // Sparse files of BIOS size; the marker is looked for in their first bytes only.
+        let file = fs::File::create(folder.join(format!("f{n}.bin"))).unwrap();
+        file.set_len(4 * 1024 * 1024).unwrap();
+    }
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[]);
+    assert!(
+        selection.picks_itself,
+        "Play stays offered, with the warning: {selection:?}"
+    );
+    let (_, details) = selection.choice_words().unwrap();
+    assert!(
+        details.contains("could not confirm a BIOS there"),
+        "{details}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}

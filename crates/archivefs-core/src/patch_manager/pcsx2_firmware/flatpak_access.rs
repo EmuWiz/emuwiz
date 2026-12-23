@@ -358,7 +358,12 @@ pub fn flatpak_access_checker(app_id: &str) -> impl Fn(&Path) -> FlatpakAccess {
         .filter_map(|file| fs::read_to_string(file).ok())
         .map(|text| filesystem_entries(&text))
         .collect();
-    access_checker_with(layers, home, user_dirs, super::bounded::BoundedGate::new())
+    access_checker_with(
+        layers,
+        home,
+        user_dirs,
+        super::bounded::BoundedGate::for_entries(),
+    )
 }
 
 /// [`flatpak_access_checker`] with the permission layers, home, named folders
@@ -763,7 +768,7 @@ mod link_tests {
             layers,
             Some(root.join("homelink/u")),
             HashMap::new(),
-            crate::patch_manager::pcsx2_firmware::bounded::BoundedGate::new(),
+            crate::patch_manager::pcsx2_firmware::bounded::BoundedGate::for_entries(),
         );
         assert_eq!(
             check(&real_root.join("games/bios")),
@@ -774,7 +779,7 @@ mod link_tests {
             vec![entries(&["xdg-documents"])],
             Some(root.join("homelink/u")),
             HashMap::new(),
-            crate::patch_manager::pcsx2_firmware::bounded::BoundedGate::new(),
+            crate::patch_manager::pcsx2_firmware::bounded::BoundedGate::for_entries(),
         );
         assert_eq!(
             home_check(&real_root.join("data/u/Documents/bios")),

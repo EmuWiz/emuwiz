@@ -16,9 +16,26 @@ use std::time::{Duration, Instant};
 
 use crate::bounded_paths::PathGate;
 
-/// The longest one look may take.
+/// What a look is about. The BIOS itself and the places only the permission
+/// rules mention (a folder named in an override, a linked Documents) have their
+/// own time, their own budget and their own stuck list: a dead place that has
+/// nothing to do with the BIOS never keeps the BIOS folder from being looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Class {
+    Bios,
+    Entries,
+    /// Tests only: a class of its own, so a test that fills a stuck list
+    /// cannot disturb another test.
+    #[cfg(test)]
+    Probe,
+}
+
+/// A look at the BIOS folder may take long: a drive that sleeps needs time to
+/// wake, and the look runs on a worker, never on the window thread.
+pub const BIOS_LOOK_LIMIT: Duration = Duration::from_secs(40);
+pub const BIOS_TOTAL_BUDGET: Duration = Duration::from_secs(60);
+/// The longest one permission-rule look may take, and all of them together.
 pub const LOOK_LIMIT: Duration = Duration::from_secs(5);
-/// All waits of one answer together.
 pub const TOTAL_BUDGET: Duration = Duration::from_secs(10);
 
 /// At most this many looks are stuck at one time, in the whole program.
@@ -27,14 +44,15 @@ pub const MAX_STUCK: usize = 8;
 /// The places whose last look did not answer and has not ended yet. A place
 /// here is refused at once, by every answer, so a hung place holds one stuck
 /// thread at most, however many games or answers ask about it.
-static STUCK: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+static STUCK: Mutex<Option<HashSet<(Class, PathBuf)>>> = Mutex::new(None);
 
-fn stuck<R>(f: impl FnOnce(&mut HashSet<PathBuf>) -> R) -> R {
+fn stuck<R>(f: impl FnOnce(&mut HashSet<(Class, PathBuf)>) -> R) -> R {
     let mut held = STUCK.lock().unwrap_or_else(|held| held.into_inner());
     f(held.get_or_insert_with(HashSet::new))
 }
 
 pub struct BoundedGate {
+    class: Class,
     gate: PathGate,
     look: Duration,
     budget: Duration,
@@ -42,12 +60,23 @@ pub struct BoundedGate {
 }
 
 impl BoundedGate {
+    /// For the BIOS folder and what its links lead to.
     pub fn new() -> Self {
-        Self::with_limits(PathGate::new(), LOOK_LIMIT, TOTAL_BUDGET)
+        Self::with_limits(PathGate::new(), BIOS_LOOK_LIMIT, BIOS_TOTAL_BUDGET)
+    }
+
+    /// For places only the permission rules mention.
+    pub fn for_entries() -> Self {
+        Self::with_limits_for(Class::Entries, PathGate::new(), LOOK_LIMIT, TOTAL_BUDGET)
     }
 
     pub fn with_limits(gate: PathGate, look: Duration, budget: Duration) -> Self {
+        Self::with_limits_for(Class::Bios, gate, look, budget)
+    }
+
+    pub fn with_limits_for(class: Class, gate: PathGate, look: Duration, budget: Duration) -> Self {
         Self {
+            class,
             gate,
             look,
             budget,
@@ -62,8 +91,11 @@ impl BoundedGate {
         path: &Path,
         look: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        let key = path.to_path_buf();
-        if stuck(|places| places.contains(&key) || places.len() >= MAX_STUCK) {
+        let key = (self.class, path.to_path_buf());
+        let class = self.class;
+        if stuck(|places| {
+            places.contains(&key) || places.iter().filter(|(c, _)| *c == class).count() >= MAX_STUCK
+        }) {
             return None;
         }
         let allowed = {
@@ -168,6 +200,54 @@ mod tests {
             "{:?}",
             begun.elapsed()
         );
+    }
+
+    #[test]
+    fn dead_places_of_another_kind_never_keep_the_bios_folder_from_being_looked_at() {
+        // Fill the stuck list of another class to its limit.
+        let other = BoundedGate::with_limits_for(
+            Class::Probe,
+            PathGate::new(),
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+        );
+        for n in 0..MAX_STUCK {
+            let place = PathBuf::from(format!("/mnt/t/other-dead-{n}"));
+            assert_eq!(
+                other.ask(&place, || std::thread::sleep(Duration::from_secs(4))),
+                None
+            );
+        }
+        // Its next place is refused at once (the list is full)...
+        let started = Instant::now();
+        assert_eq!(
+            other.ask(Path::new("/mnt/t/other-dead-extra"), || 1u8),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_millis(15));
+        // ...but a healthy BIOS folder is still looked at and answers.
+        let bios = BoundedGate::with_limits(
+            PathGate::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        assert_eq!(bios.ask(Path::new("/mnt/t/healthy-bios"), || 7u8), Some(7));
+    }
+
+    #[test]
+    fn a_slow_but_healthy_drive_still_gives_its_answer() {
+        // A drive that needs a moment to wake up: the look takes longer than a
+        // quick one but ends inside the limit, and its answer is the answer.
+        let gate = BoundedGate::with_limits(
+            PathGate::new(),
+            Duration::from_secs(3),
+            Duration::from_secs(6),
+        );
+        let answer = gate.ask(Path::new("/mnt/t/waking-drive"), || {
+            std::thread::sleep(Duration::from_millis(400));
+            9u8
+        });
+        assert_eq!(answer, Some(9));
     }
 
     #[test]
