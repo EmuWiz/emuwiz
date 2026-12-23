@@ -16,6 +16,7 @@ fn game(id: i64, dat_exact: bool) -> Game {
 
 fn answer(reason: &'static str) -> Guidance {
     Guidance {
+        checked: None,
         reason,
         explanation: String::new(),
         action: Action::Review,

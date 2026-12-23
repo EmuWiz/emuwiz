@@ -714,7 +714,7 @@ pub(crate) fn show_coverage_section(
     // Hundreds of per-source rows made this page very long; the detail stays
     // one click away and is not drawn at all while closed.
     let mut request = None;
-    egui::CollapsingHeader::new("Per-source verification details")
+    egui::CollapsingHeader::new("How much of each catalogue you own")
         .id_salt("per-source-verification-details")
         .default_open(cfg!(test))
         .show(ui, |ui| {

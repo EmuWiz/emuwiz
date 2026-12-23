@@ -360,7 +360,7 @@ fn guidance_rendering_names_the_reason_and_navigation_action() {
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, &guidance, Action::Audit);
+                show(ui, &guidance, Action::Audit, None);
             });
         },
     );
@@ -414,7 +414,7 @@ fn navigation_discards_pending_and_loaded_game_guidance() {
     let mut state = State {
         game: Some(1),
         result: Some(unavailable()),
-        receiver: None,
+        ..State::default()
     };
     state.invalidate();
     assert!(state.game.is_none() && state.result.is_none() && state.receiver.is_none());
@@ -448,7 +448,7 @@ fn the_card_points_at_the_one_game_check_and_offers_no_second_button() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     // The same show function the Game Details dispatch uses.
-                    clicked = show(ui, &guidance, Action::Audit);
+                    clicked = show(ui, &guidance, Action::Audit, None);
                 });
             },
         )
@@ -928,7 +928,7 @@ fn the_unloaded_card_never_says_verified() {
     app.review.verification_guidance = State {
         game: Some(game.archive.id),
         receiver: Some(receiver),
-        result: None,
+        ..State::default()
     };
     let output = context.run(eframe::egui::RawInput::default(), |context| {
         eframe::egui::CentralPanel::default().show(context, |ui| {
@@ -991,6 +991,97 @@ fn each_reason_a_game_is_unchecked_opens_the_page_that_fixes_it_and_never_acts()
     );
     // The one-game check already has its one button, which the card points at.
     assert_eq!(button(CheckFix::CheckNow), None);
+}
+
+#[test]
+fn another_version_in_the_catalogue_is_shown_as_likely_and_never_for_a_verified_game() {
+    let game = fixture("Amiga", "lha").game;
+    let found = archivefs_core::dat::other_version::other_version(
+        "Pirates_v1.4_0552.lha",
+        ["Pirates_v1.5_0552.lha"],
+    );
+    assert!(found.is_some());
+    for (reason, shown) in [
+        ("Audit has no usable exact result", true),
+        ("Verified", false),
+    ] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.review.verification_guidance = State {
+            game: Some(game.archive.id),
+            result: Some(guidance(reason, "", Action::Recheck)),
+            other_version: found.clone(),
+            ..State::default()
+        };
+        let output = context.run(eframe::egui::RawInput::default(), |context| {
+            eframe::egui::CentralPanel::default().show(context, |ui| {
+                app.detail_verification_guidance(ui, &game);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        let text = texts.join(" ");
+        assert_eq!(
+            text.contains("you likely have version 1.4"),
+            shown,
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("You can keep the game as it is."),
+            shown,
+            "{text}"
+        );
+    }
+}
+
+/// After a check the page says what was checked and what came out, with the
+/// version directly below, and never "Not checked yet".
+#[test]
+fn a_checked_game_says_what_was_checked_and_not_that_it_was_not() {
+    let game = fixture("Amiga", "lha").game;
+    let context = eframe::egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    app.review.verification_guidance = State {
+        game: Some(game.archive.id),
+        result: Some(Guidance {
+            checked: Some("Checked on 2026-12-22 with \u{201c}Commodore - Amiga\u{201d}.".into()),
+            ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", Action::Recheck)
+        }),
+        other_version: archivefs_core::dat::other_version::other_version(
+            "EvilDawn_v1.0.lha",
+            ["EvilDawn_v1.1.lha"],
+        ),
+        ..State::default()
+    };
+    let output = context.run(eframe::egui::RawInput::default(), |context| {
+        eframe::egui::CentralPanel::default().show(context, |ui| {
+            app.detail_verification_guidance(ui, &game);
+        });
+    });
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+    let at = |start: &str| {
+        texts
+            .iter()
+            .position(|text| text.starts_with(start))
+            .unwrap_or_else(|| panic!("no {start}: {texts:#?}"))
+    };
+    let order = [
+        at("Verification: Checked, no certain match"),
+        at("Checked on 2026-12-22 with"),
+        at("Going by the file name, you likely have version 1.0"),
+        at("You can keep the game as it is."),
+        at("To check it again, use"),
+        at("Technical details"),
+    ];
+    assert!(order.is_sorted(), "{texts:#?}");
+    let all = texts.join(" ");
+    assert!(!all.contains("Not checked yet"), "{all}");
+    assert!(!all.contains("the saved words"), "{all}");
 }
 
 #[test]
@@ -1138,4 +1229,56 @@ fn a_known_bad_dump_shows_the_evidence_and_never_asks_for_another_check() {
         result.action.route(&f.game),
         super::super::routes::Route::ReviewIdentity(1)
     );
+}
+
+/// A count from before the last check must not say "Not checked yet" over its
+/// answer, and the likely other version stands below the card with one button.
+#[test]
+fn an_older_count_never_hides_what_the_last_check_said() {
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    let game = fixture("Amiga", "lha").game;
+    for (why, headline, button) in [
+        (
+            CheckWhy::Ready,
+            "Verification: Checked, no certain match",
+            None,
+        ),
+        (
+            CheckWhy::Unsettled("only a weak checksum matched".into()),
+            "Verification: Checked, not settled",
+            Some("See why"),
+        ),
+    ] {
+        let context = eframe::egui::Context::default();
+        let mut app = super::super::tests::fixture(&context);
+        app.review.verification_guidance = State {
+            game: Some(game.archive.id),
+            result: Some(Guidance {
+                checked: Some("Checked on 2026-12-22 with \u{201c}Amiga\u{201d}.".into()),
+                ..guidance(CHECKED_WITHOUT_MATCH, "the saved words", Action::Recheck)
+            }),
+            other_version: archivefs_core::dat::other_version::other_version(
+                "EvilDawn_v1.0.lha",
+                ["EvilDawn_v1.1.lha"],
+            ),
+            ..State::default()
+        };
+        let mut counts = archivefs_core::dat::collection_counts::CollectionCounts::default();
+        counts.by_game.insert(game.archive.id, GameCheck { why });
+        app.auto_identify.counts = Some(counts);
+        let output = context.run(eframe::egui::RawInput::default(), |context| {
+            eframe::egui::CentralPanel::default().show(context, |ui| {
+                app.detail_verification_guidance(ui, &game);
+            });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|text| text == headline), "{texts:#?}");
+        let all = texts.join(" ");
+        assert!(!all.contains("Not checked yet"), "{all}");
+        assert_eq!(all.matches("you likely have version 1.0").count(), 1);
+        assert_eq!(texts.iter().any(|text| text == "See why"), button.is_some());
+    }
 }
