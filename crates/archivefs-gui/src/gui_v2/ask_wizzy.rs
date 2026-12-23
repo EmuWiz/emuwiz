@@ -527,9 +527,23 @@ fn emulator_for(
                 let asked = state.key.clone();
                 std::thread::spawn(move || {
                     let _guard = LookGuard(shared.clone());
-                    let answer = asked
-                        .as_ref()
-                        .map(|key| installation_for_play(&key.candidate));
+                    let answer = asked.as_ref().map(|key| {
+                        // xemu: the copy Play starts (older setting and managed
+                        // copies included), never a program found another way.
+                        if matches!(
+                            &key.candidate.target,
+                            archivefs_core::launch::LaunchTarget::Standalone {
+                                adapter_id: "xemu",
+                                ..
+                            }
+                        ) {
+                            let inputs = crate::emulator_setup::play_copy::XemuPlayInputs::load();
+                            if let Some(roots) = inputs.roots() {
+                                return inputs.play_uses(&roots);
+                            }
+                        }
+                        installation_for_play(&key.candidate)
+                    });
                     // Resolve the save folders here, on the worker, never while drawing.
                     let folders = match &answer {
                         Some(PlayInstallation::Exact(facts)) => {
