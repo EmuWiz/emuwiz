@@ -218,7 +218,14 @@ pub(crate) fn present_summary(summary: &LibraryDatIdentitySummary) -> DatIdentit
         ),
         DatVerificationState::VerifiedSingleMatch { .. } => (
             DatIdentityStatus::Verified,
-            explain_verification(&summary.verification_state),
+            match &summary.person_choice {
+                Some(choice) => format!(
+                    "The contents match exactly; you chose the title. The same contents are \
+                     listed under {} entries, so EmuWiz did not pick between them.",
+                    choice.offered.len()
+                ),
+                None => explain_verification(&summary.verification_state),
+            },
         ),
         DatVerificationState::Probable => (
             DatIdentityStatus::LikelyMatch,
@@ -827,6 +834,7 @@ mod tests {
 
     fn summary(state: DatVerificationState) -> LibraryDatIdentitySummary {
         LibraryDatIdentitySummary {
+            person_choice: None,
             verification_state: state,
             source: archivefs_core::dat::library_identity_summary::DatSourceProvenance {
                 source_id: "source".into(),
