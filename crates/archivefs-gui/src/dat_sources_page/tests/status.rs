@@ -887,11 +887,7 @@ fn a_pack_that_is_active_but_not_in_the_list_is_offered_again() {
 
     let mut page = fixture.page();
     let step = use_step(&page).expect("offered");
-    assert_eq!(
-        page.workflow_status(counted()).next_step(),
-        Some(&step),
-        "somebody has to finish it"
-    );
+    assert!(page.view().ready_pack.is_some(), "beside TOSEC too");
     assert!(page.take_status_step(&step));
     page.wait_tosec_job();
     assert_eq!(page.view().rows.len(), 1, "{:?}", page.tosec_action_error);

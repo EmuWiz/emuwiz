@@ -1067,12 +1067,13 @@ fn a_catalogue_without_its_certain_system_is_told_and_one_press_sets_it() {
     let step = Step::SetSystems {
         ids: vec!["src-165".into()],
     };
-    while status(&state).next_step() != Some(&step) {
+    while !status(&state).needs.iter().any(|need| need.step == step) {
         assert!(Instant::now() < deadline, "{:?}", status(&state));
         state.poll();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(!status(&state).headline.contains("ready"));
+    // An offer: everything else works without it.
+    assert_eq!(status(&state).next_step(), None);
     assert_eq!(saved_platforms(&config)[0].1, None, "only told");
 
     assert!(state.take_status_step(&step));

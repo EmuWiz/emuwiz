@@ -398,7 +398,6 @@ impl DatSourcesPageState {
             return Some(ReadyPack {
                 pack_id: staged.snapshot.pack_id.clone(),
                 catalogues: preview.dat_count,
-                prepared: true,
                 change: self.pack_change(&staged.snapshot.pack_id)?,
             });
         }
@@ -419,23 +418,18 @@ impl DatSourcesPageState {
         }
         let is_active = active.active_pack_id.as_ref() == Some(&pack.pack_id)
             || active.active_source_path.as_ref() == Some(&pack.root_path);
-        let begun = match ended(&pack.pack_id) {
-            Some(PackUse::Unfinished) => true,
-            // No pack is in use, and nobody undid this one: also after a restart.
-            _ if !self.active_in_use() => ended(&pack.pack_id).is_none(),
-            _ if is_active
-                || active
-                    .active_since
-                    .is_some_and(|since| since >= pack.imported_unix_seconds) =>
-            {
-                return None;
-            }
-            _ => false,
-        };
+        let used_since = active
+            .active_since
+            .is_some_and(|since| since >= pack.imported_unix_seconds);
+        if ended(&pack.pack_id) != Some(PackUse::Unfinished)
+            && self.active_in_use()
+            && (is_active || used_since)
+        {
+            return None;
+        }
         Some(ReadyPack {
             pack_id: pack.pack_id.clone(),
             catalogues,
-            prepared: begun,
             change: self.pack_change(&pack.pack_id)?,
         })
     }

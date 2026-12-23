@@ -50,9 +50,6 @@ pub struct ReadyPack {
     pub pack_id: String,
     /// The catalogues in it that are ticked.
     pub catalogues: usize,
-    /// They are prepared, or starting to use them did not end. Otherwise the
-    /// person may have left it like this on purpose, or undone it.
-    pub prepared: bool,
     /// What using it changes in the list.
     pub change: PackChange,
 }
@@ -1731,7 +1728,6 @@ mod tests {
         let pack_of_2884 = || ReadyPack {
             pack_id: "pack".into(),
             catalogues: 2884,
-            prepared: true,
             change: PackChange {
                 added: 2750,
                 newer: 3,
