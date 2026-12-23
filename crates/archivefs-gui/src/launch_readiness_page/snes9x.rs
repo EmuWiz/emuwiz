@@ -474,6 +474,8 @@ pub(crate) fn start_answer(
     let (rom, key) = (rom.to_path_buf(), key.to_string());
     let context = ctx.clone();
     export_job::start(ctx, &rom.clone(), export_job::Kind::Choice, move |_| {
+        // An older list (from an earlier job or the Launch page) is never picked up.
+        context.data_mut(|data| data.remove::<Vec<BesideItem>>(fresh_id(&rom)));
         let result = answer_beside(&rom, &key, &answer);
         forget_check(&rom);
         // Whatever the outcome (done, refused or failed), what is waiting now
