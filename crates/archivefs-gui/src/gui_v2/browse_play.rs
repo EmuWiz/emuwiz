@@ -2637,10 +2637,11 @@ impl App {
             // Its saved catalogue results are still being read: Play can be
             // pressed now and is remembered; the usual rules decide once the
             // results are in. Nothing starts without them.
-            let waiting = this
-                .browse_play
-                .play_after_checks
-                .is_some_and(|(game, _)| game == id);
+            // Another game selected meanwhile: its press is dropped.
+            if (this.browse_play.play_after_checks).is_some_and(|(game, _)| game != id) {
+                this.browse_play.play_after_checks = None;
+            }
+            let waiting = this.browse_play.play_after_checks.is_some();
             if waiting {
                 ui.horizontal(|ui| {
                     super::busy_symbol::show(ui);
