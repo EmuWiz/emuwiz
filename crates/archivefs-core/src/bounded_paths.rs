@@ -15,6 +15,17 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(3);
 /// All looks at one mount together.
 const BUDGET: Duration = Duration::from_secs(60);
+/// A look this slow is logged.
+const SLOW: Duration = Duration::from_millis(500);
+
+/// The first two folders of `path` (a mount or drive name, never a file).
+fn top_folders(path: &Path) -> String {
+    path.components()
+        .take(3)
+        .collect::<PathBuf>()
+        .display()
+        .to_string()
+}
 
 /// Mounts with a look that has not come back, across gates: no further thread
 /// is left waiting on one.
@@ -74,7 +85,18 @@ impl PathGate {
         let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
         let Some(mount) = self.remote_mount(&mut state, path) else {
             drop(state);
-            return Some(look());
+            // A local disk is asked directly; a slow one is named (by its
+            // top folders only, never a file name).
+            let started = Instant::now();
+            let answer = look();
+            if started.elapsed() >= SLOW {
+                log::debug!(
+                    "path gate: a look on local storage under {} took {} ms",
+                    top_folders(path),
+                    started.elapsed().as_millis()
+                );
+            }
+            return Some(answer);
         };
         let spent = state.spent.get(&mount).copied().unwrap_or_default();
         if spent >= self.budget || stuck(|mounts| mounts.contains(&mount)) {
@@ -99,6 +121,18 @@ impl PathGate {
             .ok()?;
         let found = answers.recv_timeout(self.wait.min(self.budget - spent));
         *state.spent.entry(mount.clone()).or_default() += started.elapsed();
+        if found.is_err() || started.elapsed() >= SLOW {
+            log::debug!(
+                "path gate: a look on {} took {} ms{}",
+                mount.display(),
+                started.elapsed().as_millis(),
+                if found.is_err() {
+                    " and did not answer; mount set aside"
+                } else {
+                    ""
+                }
+            );
+        }
         if found.is_err() {
             state.spent.insert(mount.clone(), self.budget);
             // The thread may never come back: the next look gets another. This
