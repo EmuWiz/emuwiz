@@ -562,7 +562,10 @@ pub(super) fn explain(
             Action::Recheck,
         ),
         Some(
-            LibraryDatState::Verified | LibraryDatState::Probable | LibraryDatState::Ambiguous,
+            LibraryDatState::Verified
+            | LibraryDatState::Probable
+            | LibraryDatState::Ambiguous
+            | LibraryDatState::KnownBadDump,
         ) => guidance(
             "Audit needs review",
             "The saved evidence is weak, ambiguous or conflicting; it does not establish one exact game identity. Review the evidence before choosing the next audit.",
