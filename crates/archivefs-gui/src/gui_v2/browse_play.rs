@@ -1479,22 +1479,7 @@ impl App {
     ) {
         let ordered: Vec<(String, usize)> = match self.collections.scoped() {
             Some(view) => view.platforms.clone(),
-            None => {
-                let mut ordered: Vec<(String, usize)> = library
-                    .platforms
-                    .iter()
-                    .map(|(name, count)| {
-                        let hidden = match self.filter.shows_missing() {
-                            true => 0,
-                            false => library.known_missing.get(name).copied().unwrap_or(0),
-                        };
-                        (name.clone(), count.saturating_sub(hidden))
-                    })
-                    .filter(|(name, count)| *count > 0 || *name == self.filter.platform)
-                    .collect();
-                ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                ordered
-            }
+            None => library.systems_to_choose(self.filter.shows_missing(), &self.filter.platform),
         };
         let total: usize = ordered.iter().map(|(_, count)| count).sum();
         let mut chosen: Option<String> = None;

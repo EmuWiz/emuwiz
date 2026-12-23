@@ -852,10 +852,9 @@ impl App {
         }
         let unsorted = self
             .library
-            .platforms
-            .get(UNKNOWN_PLATFORM)
-            .copied()
-            .unwrap_or(0);
+            .totals()
+            .find(|(name, _)| *name == UNKNOWN_PLATFORM)
+            .map_or(0, |(_, games)| games);
         if self.loaded && unsorted > 0 {
             let words = if unsorted == 1 {
                 "One game has no system yet. Detect Systems can help sort it.".to_owned()
@@ -880,7 +879,12 @@ impl App {
         else {
             // No tip applies: Mr Wizzy still says hello, so Home always has him.
             return self.loaded.then(|| WizzyLine {
-                words: friendly_greeting(self.library.total()),
+                words: match self.library.total() {
+                    0 if !self.library.games.is_empty() => "The files of all your games are missing from their folders. \
+                         Nothing was removed from your library. In Games, \u{201c}Show missing games\u{201d} lists them."
+                        .to_owned(),
+                    games => friendly_greeting(games),
+                },
                 action: (!self.library.games.is_empty())
                     .then_some(("Open my games", Route::BrowsePlay)),
                 pictured: true,

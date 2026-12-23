@@ -265,6 +265,44 @@ pub struct FolderFinding {
     pub state: FolderState,
 }
 
+/// The finding that counts for `path`, by its place in `findings`: away wins
+/// over the others, and not confirmed over none.
+pub fn finding_at(path: &Path, findings: &[FolderFinding]) -> Option<(usize, FolderState)> {
+    let above = findings.iter().enumerate();
+    above
+        .filter(|(_, finding)| path.starts_with(&finding.folder))
+        .map(|(index, finding)| (index, finding.state))
+        .min_by_key(|(_, state)| match state {
+            FolderState::Away | FolderState::NotResponding => 0,
+            FolderState::Uncertain => 1,
+            FolderState::FolderGone | FolderState::FolderEmpty => 2,
+            FolderState::NotConfirmed => 3,
+        })
+}
+
+/// Whether a scan's Missing mark on a game in storage of this state (`None`:
+/// nothing is wrong with it) says that the file is gone. While its storage is
+/// away, or not shown to be the recorded one, nobody can know.
+pub fn missing_is_known(state: Option<FolderState>) -> bool {
+    matches!(
+        state,
+        None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
+    )
+}
+
+/// [`storage_findings`]; when they cannot be read, no storage is confirmed.
+pub fn storage_findings_or_unconfirmed(
+    database: &Database,
+    gate: &crate::bounded_paths::PathGate,
+) -> Vec<FolderFinding> {
+    storage_findings(database, gate).unwrap_or_else(|_| {
+        vec![FolderFinding {
+            folder: "/".into(),
+            state: FolderState::NotConfirmed,
+        }]
+    })
+}
+
 fn is_empty_folder(path: &Path) -> bool {
     fs::read_dir(path).is_ok_and(|mut names| names.next().is_none())
 }

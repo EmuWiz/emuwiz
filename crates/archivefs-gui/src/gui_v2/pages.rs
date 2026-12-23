@@ -1816,7 +1816,7 @@ impl App {
         }
     }
 
-    fn games(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn games(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Find a game");
             let search = ui.add(
@@ -1837,7 +1837,7 @@ impl App {
                     changed |= ui
                         .selectable_value(&mut self.filter.platform, String::new(), "All systems")
                         .changed();
-                    for (platform, count) in &self.library.platforms {
+                    for (platform, count) in self.library.systems(self.filter.shows_missing()) {
                         changed |= ui
                             .selectable_value(
                                 &mut self.filter.platform,
@@ -1922,7 +1922,7 @@ impl App {
             }
         });
         if !self.filter.platform.is_empty() {
-            ui.label(format!("{}: {} catalogued games before search or health filters. Other systems remain separate.", self.filter.platform, self.library.platforms.get(&self.filter.platform).copied().unwrap_or(0)));
+            ui.label(format!("{}: {} catalogued games before search or health filters. Other systems remain separate.", self.filter.platform, self.library.systems(self.filter.shows_missing()).find(|(name, _)| **name == self.filter.platform).map_or(0, |(_, games)| games)));
             if self.filter.platform == "Arcade" {
                 ui.label("This is the saved game list, not a count of files on disk. Extracted arcade ROM parts may not be catalogued as games.");
             }
@@ -1944,7 +1944,7 @@ impl App {
             ui.label(format!("Logical filtered rows: {} · updating: {}", self.indices.len(), self.filter_inflight || self.filter_dirty.is_some()));
             for (platform, sources) in &self.library.platform_sources {
                 if self.filter.platform.is_empty() || *platform == self.filter.platform {
-                    ui.label(format!("{platform}: {} total catalogue rows", self.library.platforms[platform]));
+                    ui.label(format!("{platform}: {} total catalogue rows", self.library.all_of(platform)));
                     for ((id, path), count) in sources {
                         ui.label(format!("Source {id}: {} · {count} rows", path.display()));
                     }
@@ -2206,14 +2206,17 @@ impl App {
     /// Native v2 Museum projection. This deliberately uses the same loaded
     /// `Library` and artwork worker as Games and Game Details; it must never
     /// open the legacy `ArchiveFsApp` or maintain a second catalogue.
-    fn museum(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn museum(&mut self, ui: &mut egui::Ui) {
         if self.artwork.index.is_none() && !self.artwork.index_loading {
             self.refresh_artwork_index();
         }
 
         let library = self.library.clone();
+        // The titles below and every number follow the same choice as Games.
+        let with_missing = self.filter.shows_missing();
+        let total: usize = library.systems(with_missing).map(|(_, games)| games).sum();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} catalogued games", library.total()));
+            ui.label(format!("{total} catalogued games"));
             ui.label(format!("{} platforms", library.platforms.len()));
             if self.artwork.index_loading {
                 ui.spinner();
@@ -2243,13 +2246,13 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let all_selected = selected_platform.is_empty();
             if ui
-                .selectable_label(all_selected, format!("All systems ({})", library.total()))
+                .selectable_label(all_selected, format!("All systems ({total})"))
                 .clicked()
             {
                 self.filter.select_platform(String::new());
                 self.interacted = true;
             }
-            for (platform, count) in library.totals() {
+            for (platform, count) in library.systems(with_missing) {
                 if ui
                     .selectable_label(
                         selected_platform == *platform,
@@ -2274,6 +2277,13 @@ impl App {
             .by_platform
             .get(&selected_platform)
             .map_or(&[][..], Vec::as_slice);
+        let games: std::borrow::Cow<'_, [usize]> =
+            if with_missing || !library.known_missing.contains_key(&selected_platform) {
+                games.into()
+            } else {
+                let here = |at: &&usize| !library.games[**at].known_missing();
+                games.iter().filter(here).copied().collect()
+            };
         ui.add_space(theme::SPACE_SM);
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::card_title(&selected_platform));
@@ -5005,7 +5015,7 @@ impl App {
         }
         ui.collapsing("Advanced details", |ui| {
             ui.label(format!(
-                "Library load: {} ms · {} games",
+                "Library load: {} ms · {} game records",
                 self.library.load_ms,
                 self.library.games.len()
             ));

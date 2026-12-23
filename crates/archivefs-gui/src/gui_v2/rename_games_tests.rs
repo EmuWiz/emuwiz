@@ -19,7 +19,7 @@ fn frame(
         events,
         ..Default::default()
     };
-    let platforms = vec![("SNES".to_string(), 3)];
+    let platforms = vec![("SNES".to_string(), "3".to_string())];
     let output = ctx.run(input, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             action = show_rename_games(

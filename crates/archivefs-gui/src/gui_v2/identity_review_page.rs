@@ -53,6 +53,10 @@ pub(super) struct SystemChoice {
 }
 
 /// A platform's identity tally, from the same state function every page uses.
+/// Its parts add up to the platform's number in [`Library::totals`]: games
+/// known to be missing are in none.
+///
+/// [`Library::totals`]: super::library::Library::totals
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct CheckSummary {
     pub verified: usize,
@@ -76,7 +80,7 @@ pub(super) fn summarize_platform(
     for game in library
         .games
         .iter()
-        .filter(|game| game.platform == platform)
+        .filter(|game| game.platform == platform && !game.known_missing())
     {
         let review = review_for(game, &library.identity_context, None);
         match review.state {

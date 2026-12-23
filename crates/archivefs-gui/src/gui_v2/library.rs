@@ -106,6 +106,18 @@ impl LibraryBreakdown {
     }
 }
 
+/// Follows a number that has missing games in it on purpose: nothing, or
+/// ", including 3 missing".
+pub(super) fn including_missing(missing: usize) -> String {
+    match missing {
+        0 => String::new(),
+        missing => format!(
+            ", including {} missing",
+            super::browse_play::thousands(missing)
+        ),
+    }
+}
+
 impl Library {
     /// `before_grouping` is the list length before One per Game folds versions
     /// together, `shown` the list the page shows, `missing_listed` whether
@@ -490,10 +502,7 @@ impl Game {
     /// storage that is away are not this.
     pub fn known_missing(&self) -> bool {
         self.archive.last_verified_missing_at.is_some()
-            && matches!(
-                self.storage,
-                None | Some(FolderState::FolderGone | FolderState::FolderEmpty)
-            )
+            && archivefs_core::catalogue_health::missing_is_known(self.storage)
     }
     /// Its storage is not connected or not answering.
     pub fn storage_away(&self) -> bool {
@@ -942,10 +951,45 @@ impl Library {
     }
     /// [`Self::total`] system by system.
     pub(super) fn totals(&self) -> impl Iterator<Item = (&String, usize)> {
-        self.platforms.iter().map(|(name, all)| {
-            let missing = self.known_missing.get(name).copied().unwrap_or(0);
+        self.systems(false)
+    }
+    /// The systems, each with the number of games a list of it has.
+    /// `with_missing`: the list has the missing ones too
+    /// ([`Filter::shows_missing`]).
+    pub(super) fn systems(&self, with_missing: bool) -> impl Iterator<Item = (&String, usize)> {
+        self.platforms.iter().map(move |(name, all)| {
+            let missing = match with_missing {
+                true => 0,
+                false => self.known_missing.get(name).copied().unwrap_or(0),
+            };
             (name, all.saturating_sub(missing))
         })
+    }
+    /// [`Self::systems`] for choosing one: the most games first, and none that
+    /// would open an empty list, except `chosen`.
+    pub(super) fn systems_to_choose(
+        &self,
+        with_missing: bool,
+        chosen: &str,
+    ) -> Vec<(String, usize)> {
+        let mut systems: Vec<(String, usize)> = self
+            .systems(with_missing)
+            .filter(|(name, count)| *count > 0 || *name == chosen)
+            .map(|(name, count)| (name.clone(), count))
+            .collect();
+        systems.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        systems
+    }
+    /// The number of records of a system, for a place that works on all of
+    /// them on purpose: it says so when some are missing.
+    pub(super) fn all_of(&self, system: &str) -> String {
+        let all = self.platforms.get(system).copied().unwrap_or(0);
+        let missing = self.known_missing.get(system).copied().unwrap_or(0);
+        format!(
+            "{}{}",
+            super::browse_play::thousands(all),
+            including_missing(missing)
+        )
     }
     /// Marks games on storage that cannot be relied on now.
     pub fn set_storage(&mut self, findings: &[FolderFinding]) {
@@ -954,18 +998,8 @@ impl Library {
         let mut affected = vec![0; findings.len()];
         for game in &mut self.games {
             let path = &game.archive.absolute_path;
-            // Away wins over the others, and not confirmed over none.
-            let finding = findings
-                .iter()
-                .enumerate()
-                .filter(|(_, finding)| path.starts_with(&finding.folder))
-                .min_by_key(|(_, finding)| match finding.state {
-                    FolderState::Away | FolderState::NotResponding => 0,
-                    FolderState::Uncertain => 1,
-                    FolderState::FolderGone | FolderState::FolderEmpty => 2,
-                    FolderState::NotConfirmed => 3,
-                });
-            game.storage = finding.map(|(_, finding)| finding.state);
+            let finding = archivefs_core::catalogue_health::finding_at(path, findings);
+            game.storage = finding.map(|(_, state)| state);
             if let Some((at, _)) = finding
                 && game.not_here().is_some()
             {

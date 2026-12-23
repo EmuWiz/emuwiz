@@ -28,6 +28,9 @@ use super::reaudit::{
     FirstMatchScope, FirstMatchWait, old_location_rows, plan_first_matching_in, unless_stopped,
 };
 use crate::Database;
+use crate::catalogue_health::{
+    FolderFinding, finding_at, missing_is_known, storage_findings_or_unconfirmed,
+};
 use crate::database::{SavedDatEvidenceRow, SavedDatEvidenceStatus};
 
 /// Why a current game that has no result cannot be checked right now.
@@ -282,6 +285,8 @@ fn counts_and_plan_from(
 /// What a count knows about the games, read with one list of the catalogues.
 struct Gathered {
     archives: Vec<crate::PersistedArchive>,
+    /// Storage that is away or cannot be relied on now.
+    storage: Vec<FolderFinding>,
     historical: HashSet<i64>,
     rows_by_game: HashMap<i64, Vec<SavedDatEvidenceRow>>,
     reasons: HashMap<i64, String>,
@@ -302,6 +307,12 @@ fn gather(
 
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let archives = db.load_archives().map_err(|e| e.to_string())?;
+    let marked = |one: &crate::PersistedArchive| one.last_verified_missing_at.is_some();
+    let storage = if archives.iter().any(marked) {
+        storage_findings_or_unconfirmed(&db, &crate::bounded_paths::PathGate::new())
+    } else {
+        Vec::new()
+    };
     let historical: HashSet<i64> = old_location_rows(&db, database_path, &archives)?;
     let mut rows_by_game: HashMap<i64, Vec<SavedDatEvidenceRow>> = HashMap::new();
     for row in db
@@ -332,6 +343,7 @@ fn gather(
     )?;
     Ok(Gathered {
         archives,
+        storage,
         historical,
         rows_by_game,
         reasons,
@@ -349,6 +361,7 @@ fn count_gathered(
 ) -> Result<CollectionCounts, String> {
     let Gathered {
         archives,
+        storage,
         historical,
         rows_by_game,
         reasons,
@@ -389,7 +402,10 @@ fn count_gathered(
             ready: &ready,
             plan,
             arcade: arcade_sets.contains(&archive.id),
-            missing: archive.last_verified_missing_at.is_some(),
+            missing: archive.last_verified_missing_at.is_some() && {
+                let found = finding_at(&archive.absolute_path, storage);
+                missing_is_known(found.map(|(_, state)| state))
+            },
             reason: reasons.get(&archive.id).map(String::as_str),
             ext: archive
                 .absolute_path
@@ -417,7 +433,7 @@ struct Facts<'a> {
     ready: &'a HashSet<i64>,
     plan: &'a super::reaudit::FirstMatchPlan,
     arcade: bool,
-    /// A scan found the file gone from this place.
+    /// A scan found the file gone from this place, and its storage is there.
     missing: bool,
     reason: Option<&'a str>,
     /// The game file's extension, lower case.
@@ -520,7 +536,11 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         rows.iter()
             .any(|row| row.status == S::Current && verdict(&row.saved_verdict))
     };
-    if arcade {
+    if *missing {
+        // Its file is gone from this place: an old location, not a game the
+        // person has here, whatever was once saved for it.
+        buckets.file_moved += 1;
+    } else if arcade {
         buckets.arcade_sets_checked += 1;
     } else if current(&|v| v == "verified_single_match") {
         buckets.verified += 1;
@@ -535,10 +555,6 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         || plan.not_listed_games.contains(&id)
     {
         buckets.checked_no_match += 1;
-    } else if *missing {
-        // Its file is gone from this place and nothing current is saved for
-        // it: an old location, not a game waiting to be checked.
-        buckets.file_moved += 1;
     } else if rows.iter().any(|row| {
         matches!(
             row.status,

@@ -94,6 +94,8 @@ mod installed_retry;
 mod job_card;
 mod kept_cheat_files;
 mod known_discoveries_view;
+#[cfg(test)]
+mod one_number_tests;
 mod research_coverage;
 mod untested_leads_view;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).

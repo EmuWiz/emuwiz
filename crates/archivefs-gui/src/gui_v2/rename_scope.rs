@@ -102,9 +102,10 @@ impl App {
                     .id_salt("rename-scope-platforms")
                     .max_height(220.0)
                     .show(ui, |ui| {
-                        for (name, count) in &library.platforms {
+                        for name in library.platforms.keys() {
                             let mut on = picker.platforms.contains(name);
-                            if ui.checkbox(&mut on, format!("{name} ({count})")).changed() {
+                            let text = format!("{name} ({})", library.all_of(name));
+                            if ui.checkbox(&mut on, text).changed() {
                                 if on {
                                     picker.platforms.insert(name.clone());
                                 } else {

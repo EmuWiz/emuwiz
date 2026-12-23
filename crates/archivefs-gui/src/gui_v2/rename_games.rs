@@ -44,7 +44,8 @@ pub(super) struct PageInput<'a> {
     pub busy: bool,
     /// A preview is on show: the setup cards are folded into one line.
     pub folded: bool,
-    pub platforms: &'a [(String, usize)],
+    /// Each with the number of its games, in words.
+    pub platforms: &'a [(String, String)],
 }
 
 /// The page's own parts: header and scope. The card with the names, the
@@ -175,13 +176,12 @@ impl App {
             );
         }
         let busy = self.canonical_organisation_job.is_some();
-        let mut platforms: Vec<(String, usize)> = self
+        let platforms: Vec<(String, String)> = self
             .library
             .platforms
-            .iter()
-            .map(|(name, count)| (name.clone(), *count))
+            .keys()
+            .map(|name| (name.clone(), self.library.all_of(name)))
             .collect();
-        platforms.sort_by(|a, b| a.0.cmp(&b.0));
         // The banner's picture already has him in it.
         let mascot = None;
         let folded = !self.rename_rule.rows.is_empty() && !super::rename_by_rule::setup_open(ui);

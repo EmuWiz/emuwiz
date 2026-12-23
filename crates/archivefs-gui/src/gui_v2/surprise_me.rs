@@ -128,6 +128,7 @@ pub(super) fn candidates(
             .platform
             .as_deref()
             .is_none_or(|platform| game.platform == platform)
+            && !game.known_missing()
             && (!filter.ready_to_try || ready_to_try(game, cache))
     };
     match filter.platform.as_deref() {
@@ -241,6 +242,7 @@ impl SurpriseState {
             .platform
             .as_deref()
             .is_none_or(|platform| game.platform == platform)
+            && !game.known_missing()
             && (!self.filter.ready_to_try || ready_to_try(game, cache));
         still_allowed.then_some(game)
     }
@@ -357,7 +359,7 @@ impl App {
                     changed |= ui
                         .selectable_value(&mut filter.platform, None, ALL_SYSTEMS)
                         .changed();
-                    for (platform, count) in &library.platforms {
+                    for (platform, count) in library.totals() {
                         changed |= ui
                             .selectable_value(
                                 &mut filter.platform,

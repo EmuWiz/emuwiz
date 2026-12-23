@@ -78,11 +78,12 @@ impl App {
         }
         let cards: Vec<Card> = self
             .library
-            .platforms
-            .iter()
+            .totals()
+            // A game that is not here cannot be read.
+            .filter(|(_, games)| *games > 0)
             .map(|(platform, games)| Card {
                 platform: platform.clone(),
-                games: *games,
+                games,
                 summary: summarize_platform(&self.library, platform),
             })
             .collect();
@@ -94,7 +95,12 @@ impl App {
     pub(super) fn identify_system_cards(&mut self, ui: &mut egui::Ui) {
         let cards = self.identify_cards();
         if cards.is_empty() {
-            ui.label("Add a game folder first, then come back to identify your games.");
+            ui.label(match self.library.games.is_empty() {
+                true => "Add a game folder first, then come back to identify your games.",
+                false => {
+                    "The files of all your games are missing, so there is nothing to identify."
+                }
+            });
             return;
         }
         // Arcade readiness is read from the saved DAT registry, the same way

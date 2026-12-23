@@ -2168,7 +2168,6 @@ pub(super) fn load_library_with_catalogues(
     if !path.exists() {
         return Ok(Library::default());
     }
-    use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     // A library from the version before is read as it is; the app asks
     // before upgrading it.
     let upgrade =
@@ -2250,14 +2249,7 @@ pub(super) fn load_library_with_catalogues(
         });
     // Unknown is never treated as missing: every mark then counts as unconfirmed.
     library.set_storage(
-        &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
-            |_| {
-                vec![FolderFinding {
-                    folder: "/".into(),
-                    state: FolderState::NotConfirmed,
-                }]
-            },
-        ),
+        &archivefs_core::catalogue_health::storage_findings_or_unconfirmed(&database, &gate),
     );
     for game in &mut library.games {
         game.installed_unchecked = installed

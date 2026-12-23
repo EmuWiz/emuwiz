@@ -38,14 +38,12 @@ impl App {
     pub(super) fn largest_systems(&self, limit: usize) -> Vec<(String, usize)> {
         let mut systems: Vec<_> = self
             .library
-            .platforms
-            .iter()
+            .systems_to_choose(false, "")
+            .into_iter()
             .filter(|(platform, _)| {
                 crate::ui::platform_artwork::canonical_platform_for_artwork(platform).is_some()
             })
-            .map(|(platform, count)| (platform.clone(), *count))
             .collect();
-        systems.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         systems.truncate(limit);
         systems
     }

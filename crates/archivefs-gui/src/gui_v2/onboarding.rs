@@ -440,12 +440,19 @@ pub(super) fn show(
             ui.label("Why can’t this game or system launch? Select a system for the checks EmuWiz already knows about.");
 
             for (platform, count) in &library.platforms {
+                let missing = library.known_missing.get(platform).copied().unwrap_or(0);
                 let selected = selected_platform == Some(platform.as_str());
                 ui.horizontal(|ui| {
                     // A small hardware cue only; the label still names the system.
                     imagery.platform_icon(ui, platform, 28.0);
                     if ui
-                        .selectable_label(selected, format!("{platform} · {count} game(s)"))
+                        .selectable_label(
+                            selected,
+                            format!(
+                                "{platform} · {count} game(s){}",
+                                super::library::including_missing(missing)
+                            ),
+                        )
                         .clicked()
                     {
                         action = Some(Action::OpenPlatform(platform.clone()));
