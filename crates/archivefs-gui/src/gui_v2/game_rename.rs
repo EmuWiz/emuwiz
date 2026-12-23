@@ -136,8 +136,13 @@ fn suggest_now(
         .ok()?
         .verified_dat_name_for_archive(archive_id, &catalogues)
         .ok()?;
+    // A 7z or RAR is never renamed by any tool, so "choose again" would be
+    // a promise nothing can keep: the ordinary rule speaks for it.
+    let never_renamed = archivefs_core::dat::rename_policy::name_policy_by_name(source)
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName;
     if let archivefs_core::VerifiedDatName::NotUsable(why) = &dat
         && why.starts_with("you chose this title yourself")
+        && !never_renamed
     {
         return Some(Suggested::Because(why.clone()));
     }
@@ -565,9 +570,16 @@ impl App {
                     self.game_rename.preview_now(&game.archive.absolute_path);
                 }
                 let ready = matches!(self.game_rename.preview, Some(Ok(_)));
+                // The library is being read: the list after a rename would
+                // not be read again, so the old name could stay on screen.
+                let loading = self.load_job.is_some();
                 if ui
-                    .add_enabled(ready, egui::Button::new("Rename"))
-                    .on_disabled_hover_text("Preview first.")
+                    .add_enabled(ready && !loading, egui::Button::new("Rename"))
+                    .on_disabled_hover_text(if loading {
+                        super::library::APPLY_AFTER_LOADING
+                    } else {
+                        "Preview first."
+                    })
                     .clicked()
                 {
                     renamed = self.game_rename.confirm();
@@ -576,6 +588,9 @@ impl App {
                     self.game_rename.close();
                 }
             });
+            if self.load_job.is_some() {
+                ui.label(super::library::APPLY_AFTER_LOADING);
+            }
             match &self.game_rename.preview {
                 Some(Ok(preview)) => {
                     // A short summary; everything else follows in Details.

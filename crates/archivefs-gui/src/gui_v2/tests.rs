@@ -1089,9 +1089,9 @@ fn gui_v2_saves_empty_state_explains_read_only_discovery() {
         // Redesign: the page is titled "Save Centre" (page kit header).
         "Save Centre",
         "No saves found yet",
-        "game saves, memory cards and savestates",
+        "game saves, memory cards and save states",
         "Inspection never changes them",
-        "Refresh save locations",
+        "Find my saves",
     ] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
@@ -1128,12 +1128,12 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
     let strings = text(&saves_frame(&context, &mut app, [1280.0, 2400.0]));
     for expected in [
         "Game save",
-        "Savestate",
+        "Save state",
         "Memory card",
         // Redesign: the verified serial and "Game identity" line live under
         // each save's Advanced section (collapsed); the cover/name is shown.
         "Read-only inspection",
-        "Open Emulator Setup",
+        "Emulator Setup",
         // Owner 2026-12-06: no Restore here, and the page says why and where.
         super::saves_states::RESTORE_FROM_GAME,
     ] {
@@ -1251,7 +1251,7 @@ fn gui_v2_saves_remains_readable_at_narrow_width() {
     let strings = text(&saves_frame(&context, &mut app, [620.0, 480.0]));
     assert!(strings.iter().any(|value| value == "Save Centre"));
     assert!(!strings.iter().any(|value| value == "Saves & States"));
-    assert!(strings.iter().any(|value| value.contains("Savestate")));
+    assert!(strings.iter().any(|value| value.contains("Save state")));
     assert!(
         strings
             .iter()

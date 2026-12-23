@@ -446,7 +446,10 @@ fn the_emulator_row_only_names_what_the_launch_check_chose() {
         "Emulator",
     );
     assert_eq!(row.value, "DuckStation");
-    assert!(row.note.unwrap().starts_with("Flatpak"));
+    assert_eq!(
+        row.note.as_deref(),
+        Some("DuckStation (Flatpak) · chosen automatically")
+    );
 
     let mut stale = chosen.clone();
     stale.freshness = ReadinessFreshness::Stale;
@@ -601,9 +604,48 @@ fn the_emulator_line_calls_a_settings_folder_what_it_is() {
             Some("Settings folder: /a b/amiberry"),
         ),
         ("/a/fs-uae", Some("Settings folder: /a/fs-uae")),
-        ("default", Some("Settings: default")),
+        // An internal id: it stays in the technical details.
+        ("default", None),
         (" ", None),
     ] {
         assert_eq!(super::settings_note(profile).as_deref(), note, "{profile}");
+    }
+}
+
+#[test]
+fn the_copy_and_its_settings_folder_are_one_note_under_the_emulator() {
+    use super::ShownCopy;
+    use archivefs_core::emulator_install_choice::Choice;
+    let flatpak = Choice::Flatpak {
+        app_id: "org.example.Amiberry".into(),
+    };
+    let folder = "Amiberry:/portable/amiberry";
+    for (profile, saved, shown, note) in [
+        (
+            folder,
+            None,
+            None,
+            "Chosen automatically · Settings folder: /portable/amiberry",
+        ),
+        (
+            folder,
+            Some(&flatpak),
+            Some(ShownCopy::Saved),
+            "Your choice · Settings folder: /portable/amiberry",
+        ),
+        // Not compared: nothing is said against the saved choice.
+        (
+            folder,
+            Some(&flatpak),
+            None,
+            "Settings folder: /portable/amiberry",
+        ),
+        ("pcsx2-native-1a2b", None, None, "Chosen automatically"),
+    ] {
+        assert_eq!(
+            super::copy_and_settings("Amiberry", profile, saved, shown).as_deref(),
+            Some(note),
+            "{profile} {shown:?}"
+        );
     }
 }

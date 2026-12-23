@@ -469,6 +469,9 @@ const WHAT_STAYS: &str = "Your games' names, their saves and what EmuWiz has ver
      all stay. No game file is changed.";
 const DIALOG_WIDTH: f32 = 560.0;
 
+/// Kept free at the right of the dialog's scrolling text.
+const SCROLL_BAR_ROOM: f32 = 16.0;
+
 /// The check of a folder that is on another drive than before. A fixed width,
 /// the text scrolls, and the buttons below it are always on screen. Escape and
 /// a click beside it close it without accepting anything.
@@ -489,8 +492,10 @@ pub(crate) fn show_rebind_dialog(
         egui::ScrollArea::vertical()
             .id_salt("check_game_folder_text")
             .max_height((screen.y - 260.0).max(120.0))
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.set_width(width);
+                // Beside the scroll bar, never under it.
+                ui.set_width(width - SCROLL_BAR_ROOM);
                 // The line below cuts a long path off at its end, which is
                 // the part that says which folder it is.
                 if let Some(name) = path.file_name() {
@@ -1264,6 +1269,12 @@ mod tests {
             assert!(visible, "{label} is on screen: {after:?}");
             assert_eq!(before, after, "{label} stays where it is");
         }
+        let (heading, _) = painted(&last, "Check this game folder").unwrap();
+        let (copy, _) = painted(&last, "Copy").unwrap();
+        assert!(
+            copy.right() <= heading.left() + DIALOG_WIDTH - SCROLL_BAR_ROOM + 1.0,
+            "Copy stays clear of the scroll bar: {copy:?}"
+        );
         let escape = egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: None,

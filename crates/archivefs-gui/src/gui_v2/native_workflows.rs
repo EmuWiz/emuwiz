@@ -4221,6 +4221,13 @@ impl NativeWorkflows {
         // (also when it was reached from the Cheats centre, not Game
         // details), and Play's pick is read from the one launch input the
         // window already remembers: no plan is built here every frame.
+        // Its catalogue results are still being read: no plan without them.
+        if game.checks_pending {
+            super::browse_play::pending_answer(ui);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return None;
+        }
         let shown = self.readiness_for_cheats(ui.ctx(), game);
         self.app
             .take_play_pick(&game.archive.absolute_path, Some(&*shown));
