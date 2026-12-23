@@ -271,15 +271,19 @@ pub fn access_from_entries_resolving(
 }
 
 /// What the app `app_id` already has for `path`, from its manifest and overrides.
-/// Links are followed through the path gate, so a slow or remote mount cannot
-/// hang the answer.
+/// For several paths in one answer use [`flatpak_access_checker`], which reads
+/// the permission files and follows each link only once.
 pub fn flatpak_existing_access(app_id: &str, path: &Path) -> FlatpakAccess {
+    flatpak_access_checker(app_id)(path)
+}
+
+/// A checker for one answer: the permission files are read once, ONE path gate
+/// is shared (so a dead mount costs its wait once, not once per path), and
+/// each place is resolved at most once (the answer, also "did not answer", is
+/// remembered). A place that does not answer is compared as written only.
+/// Blocking: call it on a worker, never on the window thread.
+pub fn flatpak_access_checker(app_id: &str) -> impl Fn(&Path) -> FlatpakAccess {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let gate = crate::bounded_paths::PathGate::new();
-    let resolve = |p: &Path| {
-        let owned = p.to_path_buf();
-        gate.ask(p, move || fs::canonicalize(owned).ok()).flatten()
-    };
     let user_dirs = home.as_deref().map(real_user_dirs).unwrap_or_default();
     let mut entries = Vec::new();
     for file in permission_files(app_id) {
@@ -287,7 +291,21 @@ pub fn flatpak_existing_access(app_id: &str, path: &Path) -> FlatpakAccess {
             entries.extend(filesystem_entries(&text));
         }
     }
-    access_from_entries_resolving(&entries, path, home.as_deref(), &user_dirs, &resolve)
+    let gate = crate::bounded_paths::PathGate::new();
+    let seen: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>> =
+        Default::default();
+    move |path: &Path| {
+        let resolve = |p: &Path| {
+            if let Some(known) = seen.borrow().get(p) {
+                return known.clone();
+            }
+            let owned = p.to_path_buf();
+            let real = gate.ask(p, move || fs::canonicalize(owned).ok()).flatten();
+            seen.borrow_mut().insert(p.to_path_buf(), real.clone());
+            real
+        };
+        access_from_entries_resolving(&entries, path, home.as_deref(), &user_dirs, &resolve)
+    }
 }
 
 #[cfg(test)]

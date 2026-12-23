@@ -49,7 +49,8 @@ use crate::bounded_paths::PathGate;
 
 mod flatpak_access;
 pub use flatpak_access::{
-    FlatpakAccess, flatpak_app_id_of, flatpak_existing_access, flatpak_own_folder,
+    FlatpakAccess, flatpak_access_checker, flatpak_app_id_of, flatpak_existing_access,
+    flatpak_own_folder,
 };
 
 const HASH_CHUNK_BYTES: usize = 256 * 1024;
@@ -1138,8 +1139,11 @@ pub fn pcsx2_bios_read_grants(
     selection: &Pcsx2BiosSelection,
     app_id: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
+    let checker = app_id.map(flatpak_access_checker);
     pcsx2_bios_read_grants_with(profile, selection, &|path| {
-        app_id.map_or(FlatpakAccess::None, |id| flatpak_existing_access(id, path))
+        checker
+            .as_ref()
+            .map_or(FlatpakAccess::None, |check| check(path))
     })
 }
 
@@ -1374,9 +1378,8 @@ pub fn pcsx2_bios_read_only_note(
     selection: &Pcsx2BiosSelection,
 ) -> Option<String> {
     let app_id = flatpak_app_id_of(&profile.configuration_path)?;
-    pcsx2_bios_read_only_note_with(profile, selection, &|path| {
-        flatpak_existing_access(&app_id, path)
-    })
+    let check = flatpak_access_checker(&app_id);
+    pcsx2_bios_read_only_note_with(profile, selection, &check)
 }
 
 /// [`pcsx2_bios_read_only_note`] with the sandbox's existing access given.
