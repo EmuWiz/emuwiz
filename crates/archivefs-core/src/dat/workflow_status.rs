@@ -199,7 +199,12 @@ pub struct GameCounts {
     /// Of `games`: installed by an emulator itself, which no catalogue lists.
     /// The other games are each in one of the parts that follow.
     pub installed: usize,
+    /// A catalogue lists exactly this file, and it is unchanged since.
     pub verified: usize,
+    /// The same, on storage that cannot show whether the file changed since.
+    pub matched_before: usize,
+    /// Checked as whole sets against an arcade list.
+    pub arcade_sets: usize,
     /// Checked, and no catalogue settles them.
     pub checked_without_match: usize,
     pub need_choice: usize,
@@ -281,10 +286,10 @@ impl GameCounts {
             // in none of the parts shown beside it.
             games: all.current_games.saturating_sub(all.file_moved) + counts.installed_games,
             installed: counts.installed_games,
-            verified: all.verified,
-            checked_without_match: all.arcade_sets_checked
-                + all.checked_no_match
-                + all.checked_unsettled,
+            verified: all.verified.saturating_sub(all.verified_unconfirmed),
+            matched_before: all.verified_unconfirmed,
+            arcade_sets: all.arcade_sets_checked,
+            checked_without_match: all.checked_no_match + all.checked_unsettled,
             need_choice: all.needs_choice,
             to_check: all.ready_to_check + all.needs_checking_again,
             waiting: all.waiting_total() + all.tried_again_later + all.unplaced,
@@ -300,6 +305,15 @@ impl GameCounts {
             verified_now: 0,
         }
     }
+}
+
+/// "90,151 of 140,986 games verified.": the one sentence every page has.
+pub fn verified_of(verified: usize, games: usize) -> String {
+    format!(
+        "{} of {} verified.",
+        number(verified),
+        counted(games, "game", "games")
+    )
 }
 
 /// "12 installed games, not checked against catalogues".
@@ -662,6 +676,15 @@ impl WorkflowStatus {
                     number(g.to_check),
                     number(g.waiting),
                 );
+                if g.arcade_sets > 0 {
+                    line.push_str(&format!(
+                        ", {} checked as arcade sets",
+                        number(g.arcade_sets)
+                    ));
+                }
+                if g.matched_before > 0 {
+                    line.push_str(&format!(", {} matched before", number(g.matched_before)));
+                }
                 if g.need_choice > 0 {
                     line.push_str(&format!(", {} to choose for", number(g.need_choice)));
                 }
@@ -708,6 +731,17 @@ impl WorkflowStatus {
         }
     }
 
+    /// The one sentence about the games. `library`: verified games and all
+    /// games of the library that is loaded, the numbers of every other page;
+    /// without one, those of the last count.
+    pub fn verified_line(&self, library: Option<(usize, usize)>) -> String {
+        let counted = self.games.as_ref().map(|g| (g.verified, g.games));
+        match library.or(counted).filter(|(_, games)| *games > 0) {
+            Some((verified, games)) => verified_of(verified, games),
+            None => self.count_lines()[1].clone(),
+        }
+    }
+
     /// The games in parts that add up to all of them, for number tiles, and
     /// what has to be said about their age. `None` while there is no count to
     /// show or no game.
@@ -736,6 +770,20 @@ impl WorkflowStatus {
                     .unwrap_or_else(|| "These cannot be checked now.".into()),
             ),
         ];
+        if g.arcade_sets > 0 {
+            parts.push((
+                "Arcade sets",
+                g.arcade_sets,
+                "Checked as whole sets against an arcade list.".into(),
+            ));
+        }
+        if g.matched_before > 0 {
+            parts.push((
+                "Matched before",
+                g.matched_before,
+                "A catalogue lists exactly what was read. They are on network storage or in an archive mount, which cannot show whether the file changed since.".into(),
+            ));
+        }
         if g.need_choice > 0 {
             parts.push((
                 "For you to choose",
@@ -1682,6 +1730,14 @@ mod tests {
         facts.games_updating = true;
         let line = WorkflowStatus::new(facts.clone()).count_lines()[1].clone();
         assert!(line.contains("15 verified"), "{line}");
+        let status = WorkflowStatus::new(facts.clone());
+        assert_eq!(status.verified_line(None), "15 of 20 games verified.");
+        // The library that is loaded is newer than the last count.
+        let loaded = Some((90_151, 140_986));
+        assert_eq!(
+            status.verified_line(loaded),
+            "90,151 of 140,986 games verified."
+        );
         assert!(line.ends_with("counted again in a moment."), "{line}");
         for (at, says) in [
             (CountAt::LookedAt(41_250), "41,250 entries looked at so far"),

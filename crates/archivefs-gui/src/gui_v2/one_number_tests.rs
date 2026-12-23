@@ -120,6 +120,8 @@ fn every_page_names_the_same_number_of_games() {
     let status = GameCounts::from_collection(&counts);
     assert_eq!((status.games, status.installed), (GAMES, 1), "status");
     let parts = status.verified
+        + status.matched_before
+        + status.arcade_sets
         + status.checked_without_match
         + status.need_choice
         + status.to_check
@@ -145,6 +147,8 @@ fn every_page_names_the_same_number_of_games() {
         app.filter.show_missing = with_missing;
         // What the person has: never with the missing one.
         assert_eq!(app.home_figures()[0].value, GAMES.to_string());
+        let numbers = app.verified_and_all();
+        assert_eq!(numbers, Some((0, GAMES)), "catalogues and Identify Games");
         assert_eq!(app.largest_systems(4), by_size, "Home's cards");
         let mut systems: Vec<_> = app.library.totals().collect();
         systems.sort_by_key(|(_, games)| std::cmp::Reverse(*games));

@@ -9,7 +9,8 @@ use archivefs_core::dat::workflow_status::{
 fn draw(status: &WorkflowStatus) -> egui::FullOutput {
     egui::Context::default().run(egui::RawInput::default(), |context| {
         egui::CentralPanel::default().show(context, |ui| {
-            show(ui, status, &mut StatusUi::default(), StatusPart::Whole);
+            let (whole, state) = (StatusPart::Whole, &mut StatusUi::default());
+            show(ui, status, state, whole, None);
         });
     })
 }
@@ -33,8 +34,8 @@ fn the_page_counts_on_a_worker_and_shows_no_zero_before_that() {
     assert_eq!(before.overall, Overall::Counting);
     let drawn = draw(&before);
     assert!(rendered_text_contains(&drawn, "Checking your catalogues"));
-    assert!(rendered_text_contains(&drawn, "1,234 games"));
-    assert!(rendered_text_contains(&drawn, "1,000"));
+    let line = "1,000 of 1,234 games verified.";
+    assert!(rendered_text_contains(&drawn, line));
 
     let begun = Instant::now();
     while !page.poll_status_counts() {

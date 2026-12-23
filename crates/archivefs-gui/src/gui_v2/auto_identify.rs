@@ -191,6 +191,8 @@ pub(super) struct State {
     /// The last count of an earlier run, read from its small file.
     last_count: Option<Receiver<Option<LastCount>>>,
     counts_error: Option<String>,
+    /// Verified games and all games of the loaded library, as Home has them.
+    pub(super) library_numbers: Option<(usize, usize)>,
     counts_receiver: Option<Receiver<Result<CollectionCounts, String>>>,
     /// Raised by Pause: the count under way gives up.
     counts_cancel: Option<Arc<AtomicBool>>,
@@ -245,6 +247,7 @@ impl Default for State {
             status_counts: None,
             last_count: None,
             counts_error: None,
+            library_numbers: None,
             counts_receiver: None,
             counts_cancel: None,
             counts_progress: Arc::default(),
@@ -740,6 +743,7 @@ impl State {
                 .map(|last| last.systems_without_catalogue)
                 .unwrap_or_default(),
             unreadable: self.counts_error.is_some(),
+            library: self.library_numbers,
         }
     }
 
@@ -1007,8 +1011,20 @@ impl State {
             }
             ui.weak(self.status_line());
         });
+        if let Some((verified, games)) = self.library_numbers {
+            ui.label(archivefs_core::dat::workflow_status::verified_of(
+                verified, games,
+            ));
+        }
         if let Some(line) = self.counts_line() {
-            ui.weak(line);
+            if self.counts.is_some() && self.library_numbers.is_some() {
+                egui::CollapsingHeader::new("What about the others?")
+                    .id_salt("identify-parts")
+                    .default_open(cfg!(test))
+                    .show(ui, |ui| ui.weak(line));
+            } else {
+                ui.weak(line);
+            }
         }
         if self.enabled && self.show_remote_offer(ui, now) {
             changed = Some(self.enabled);
@@ -1149,10 +1165,11 @@ fn gate_plain_text(why: &str) -> Option<String> {
 /// One plain sentence of the counts, each game in exactly one part.
 pub(super) fn counts_text(c: &CollectionCounts) -> String {
     let a = &c.all;
-    let mut parts = vec![format!("{} verified", count(a.verified))];
+    let verified = a.verified.saturating_sub(a.verified_unconfirmed);
+    let mut parts = vec![format!("{} verified", count(verified))];
     if a.verified_unconfirmed > 0 {
         parts.push(format!(
-            "{} of those previously matched, content unconfirmed",
+            "{} matched before, on storage that cannot show whether the file changed since",
             count(a.verified_unconfirmed)
         ));
     }
@@ -1564,8 +1581,16 @@ impl super::App {
         }
     }
 
+    /// Verified games and all games: one place for every page that says so.
+    /// `None` until the library is loaded, or while it is empty.
+    pub(super) fn verified_and_all(&self) -> Option<(usize, usize)> {
+        let all = self.library.total();
+        (self.loaded && all > 0).then_some((self.library.verification.verified, all))
+    }
+
     /// The card on Check Games.
     pub(super) fn show_auto_identify(&mut self, ui: &mut egui::Ui) {
+        self.auto_identify.library_numbers = self.verified_and_all();
         if self.auto_identify.show(ui, Instant::now()).is_some() {
             self.preferences_dirty = Some(Instant::now());
         }

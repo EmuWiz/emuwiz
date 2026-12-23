@@ -30,6 +30,9 @@ pub(crate) struct Identification {
     pub(crate) systems_without_catalogue: Vec<SystemWithoutCatalogue>,
     pub(crate) unreadable: bool,
     pub(crate) change: Option<ChangeTally>,
+    /// Verified games and all games of the loaded library: the numbers Home
+    /// shows.
+    pub(crate) library: Option<(usize, usize)>,
 }
 
 /// What the person asked for.
@@ -89,6 +92,7 @@ pub(crate) fn show(
     status: &WorkflowStatus,
     state: &mut StatusUi,
     part: StatusPart,
+    library: Option<(usize, usize)>,
 ) -> Option<Ask> {
     let mut ask = None;
     widgets::full_width_card(ui, |ui| {
@@ -117,11 +121,8 @@ pub(crate) fn show(
                 ask = Some(asked);
             }
         });
-        if let Some(work) = &status.work
-            && let Some(total) = work.total.filter(|total| *total > 0)
-        {
-            ui.add(egui::ProgressBar::new(work.done as f32 / total as f32).desired_height(12.0));
-        }
+        // No bar: how far the work is stands in the sentence above.
+        ui.label(egui::RichText::new(status.verified_line(library)).size(18.0));
         // Why identification waits is the headline already: its button only.
         let said = |need: &&(usize, &Need)| status.headline.contains(&need.1.sentence);
         let needs: Vec<(usize, &Need)> = status
@@ -145,25 +146,11 @@ pub(crate) fn show(
         for need in needs.iter().filter(|need| need.1.needed && !said(need)) {
             draw(ui, need, false);
         }
-        ui.add_space(4.0);
-        let [catalogues, games] = status.count_lines();
-        if let Some(parts) = status.game_parts() {
-            show_parts(ui, &parts);
-        } else if status.games.is_none() && !status.games_unreadable {
-            ui.label(egui::RichText::new("Checking\u{2026}").size(18.0).strong())
-                .on_hover_text(games);
-        } else {
-            ui.label(games);
-        }
-        ui.label(catalogues);
-        if let Some(line) = status.change_line() {
+        // Bad news is never left to a closed section.
+        if status.change.is_some_and(|change| change.lost > 0)
+            && let Some(line) = status.change_line()
+        {
             ui.label(line);
-        }
-        if let Some(games) = status.games.as_ref().filter(|games| games.checked_now > 0) {
-            ui.label(format!(
-                "Since EmuWiz was opened: {} checked, {} of them verified.",
-                games.checked_now, games.verified_now
-            ));
         }
         if part == StatusPart::Whole && !offers(status, part).is_empty() {
             ui.separator();
@@ -207,6 +194,24 @@ pub(crate) fn show_offers(
     ask
 }
 
+/// The numbers behind the one sentence at the top.
+fn show_numbers(ui: &mut egui::Ui, status: &WorkflowStatus) {
+    let [catalogues, _] = status.count_lines();
+    if let Some(parts) = status.game_parts() {
+        show_parts(ui, &parts);
+    }
+    ui.label(catalogues);
+    if let Some(line) = status.change_line() {
+        ui.label(line);
+    }
+    if let Some(games) = status.games.as_ref().filter(|games| games.checked_now > 0) {
+        ui.label(format!(
+            "Since EmuWiz was opened: {} checked, {} of them verified.",
+            games.checked_now, games.verified_now
+        ));
+    }
+}
+
 /// All games, and next to it the parts they are made of.
 fn show_parts(ui: &mut egui::Ui, parts: &GameParts) {
     ui.horizontal_wrapped(|ui| {
@@ -243,13 +248,15 @@ fn show_parts(ui: &mut egui::Ui, parts: &GameParts) {
     ui.add_space(4.0);
 }
 
-/// What nobody has to do anything about, at the top of Details.
+/// The numbers, and what nobody has to do anything about, at the top of
+/// Details.
 pub(crate) fn show_details(
     ui: &mut egui::Ui,
     status: &WorkflowStatus,
     state: &mut StatusUi,
 ) -> Option<Ask> {
     let mut ask = None;
+    show_numbers(ui, status);
     for (index, need) in status.needs.iter().enumerate() {
         if !need.in_details() {
             continue;

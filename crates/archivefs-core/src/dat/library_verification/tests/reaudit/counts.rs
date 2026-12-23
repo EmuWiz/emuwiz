@@ -65,6 +65,40 @@ fn checking_moves_games_out_of_ready_and_the_parts_still_add_up() {
     assert_eq!(c.unchecked(), 2, "the NES game and the unknown system wait");
 }
 
+/// 286 such games were "verified" on Home and "checked without a match" on the
+/// catalogue page: the arcade tools had audited their folder as well.
+#[test]
+fn a_verified_game_stays_verified_when_its_set_was_audited_too() {
+    let f = library();
+    f.sized();
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([1, 2]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(&f.db).unwrap();
+    for game in [1, 3] {
+        db.execute(
+            "INSERT INTO dat_set_audit_results(archive_id,archive_path,source_id,game_name,platform,set_state_json,dependency_state_json,audited_at) \
+             VALUES(?1,CAST(?1 AS BLOB),'arcade','A','Arcade','\"complete\"','\"not_applicable\"','now')",
+            [game],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!((c.verified, c.arcade_sets_checked), (2, 1));
+    let shown = crate::dat::workflow_status::GameCounts::from_collection(&c);
+    assert_eq!((shown.verified, shown.arcade_sets), (2, 1));
+    assert_eq!(shown.checked_without_match, 0, "a set in an arcade list");
+}
+
 /// Tried today and not readable: not "ready to be checked", which would promise
 /// a check that waits for a day.
 #[test]
@@ -109,6 +143,8 @@ fn a_game_whose_file_left_its_place_is_an_old_location_not_an_unchecked_game() {
     assert_eq!(
         shown.games,
         shown.verified
+            + shown.matched_before
+            + shown.arcade_sets
             + shown.checked_without_match
             + shown.need_choice
             + shown.to_check

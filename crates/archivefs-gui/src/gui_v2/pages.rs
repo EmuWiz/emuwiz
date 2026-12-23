@@ -392,10 +392,12 @@ impl App {
                     if running > 0 {
                         super::busy_symbol::show(ui);
                     }
-                    ui.label(format!(
-                        "{} active jobs · {running} running · {queued} waiting",
-                        running + queued
-                    ));
+                    let jobs = |n: usize| if n == 1 { "job" } else { "jobs" };
+                    ui.label(match (running, queued) {
+                        (0, _) => format!("{queued} {} waiting", jobs(queued)),
+                        (_, 0) => format!("{running} {} running", jobs(running)),
+                        _ => format!("{running} {} running, {queued} waiting", jobs(running)),
+                    });
                 }
                 // The running job's own title, progress and Cancel only fit
                 // beside the summary in a wide window. In a narrow one they
@@ -4705,6 +4707,7 @@ impl App {
     fn show_workflow_status(&mut self, ui: &mut egui::Ui, shown: StatusPart) {
         use crate::workflow_status_view::Ask;
         use archivefs_core::dat::workflow_status::Step;
+        self.auto_identify.library_numbers = self.verified_and_all();
         let part = self.auto_identify.status_part();
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(

@@ -3805,6 +3805,7 @@ impl NativeWorkflows {
         self.app.ensure_dat_sources_page_loaded().ok()?;
         let page = self.app.sources_ui.dat_sources_page.as_mut()?;
         let counting_again = identification.updating || page.counting_catalogues();
+        let library = identification.library;
         let status = page.workflow_status(identification);
         let list = &mut self.app.sources_ui.dat_sources_ui;
         if list.local_source_status == crate::dat_sources_page::LocalDatStatusFilter::NeedsSystem {
@@ -3818,7 +3819,7 @@ impl NativeWorkflows {
         } else if part == StatusPart::Offers {
             crate::workflow_status_view::show_offers(ui, &status, ui_state, part)
         } else {
-            let ask = crate::workflow_status_view::show(ui, &status, ui_state, part);
+            let ask = crate::workflow_status_view::show(ui, &status, ui_state, part, library);
             let (said, removed) = (page.status_said(), page.just_removed());
             let way_back = crate::workflow_status_view::show_way_back(
                 ui,

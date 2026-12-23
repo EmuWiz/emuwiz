@@ -59,7 +59,8 @@ pub struct Buckets {
     /// Of `verified`: matched earlier, on storage (an archive mount) that
     /// cannot confirm the file is unchanged. Never shown as fully verified.
     pub verified_unconfirmed: usize,
-    /// Arcade set directories audited by the MAME collection tools.
+    /// Audited as whole sets by the MAME collection tools. A game a catalogue
+    /// also lists exactly is `verified`, as on every other page.
     pub arcade_sets_checked: usize,
     /// Checked against the installed catalogues and listed in none.
     pub checked_no_match: usize,
@@ -559,8 +560,6 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         // Its file is gone from this place: an old location, not a game the
         // person has here, whatever was once saved for it.
         buckets.file_moved += 1;
-    } else if arcade {
-        buckets.arcade_sets_checked += 1;
     } else if current(&|v| v == "verified_single_match") {
         buckets.verified += 1;
     } else if rows.iter().any(|row| {
@@ -568,6 +567,8 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
     }) {
         buckets.verified += 1;
         buckets.verified_unconfirmed += 1;
+    } else if arcade {
+        buckets.arcade_sets_checked += 1;
     } else if current(&|v| matches!(v, "conflicting" | "ambiguous_multiple_candidates")) {
         buckets.needs_choice += 1;
     } else if (current(&|v| v == "no_match") && !another_list_waits)

@@ -4260,7 +4260,7 @@ fn gui_v2_activity_view_and_footer_use_the_authoritative_job_registry() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("2 active jobs · 1 running · 1 waiting"))
+            .any(|value| value.contains("1 job running, 1 waiting"))
     );
     assert!(
         strings
@@ -9092,9 +9092,7 @@ fn gui_v2_duplicate_scan_survives_navigation_and_revisiting_never_enqueues_a_sec
     app.router.current = Route::Home;
     let strings = text(&frame(&context, &mut app, [1280.0, 720.0]));
     assert!(
-        strings
-            .iter()
-            .any(|s| s.contains("active jobs · 1 running")),
+        strings.iter().any(|s| s.contains("1 job running")),
         "{strings:?}"
     );
 }

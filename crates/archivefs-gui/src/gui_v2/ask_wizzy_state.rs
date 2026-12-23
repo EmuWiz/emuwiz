@@ -15,7 +15,7 @@ pub(super) fn collection_summary(library: &Library) -> CollectionSummary {
     let v = &library.verification;
     CollectionSummary {
         games: Some(library.total()),
-        verified_games: Some(v.verified + v.this_session + v.previously_matched),
+        verified_games: Some(v.verified),
         unavailable_games: Some(library.unavailable.values().sum()),
         systems_without_catalogue: systems_without_catalogue(library),
         // Emulators and unlinked saves live elsewhere in the app: left unset
