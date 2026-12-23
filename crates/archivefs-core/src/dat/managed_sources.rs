@@ -1601,4 +1601,13 @@ mod tests {
         }
         assert_eq!(mame_list_system("nes"), None);
     }
+
+    #[test]
+    fn the_pce_list_serves_both_names_of_the_pc_engine_and_a_list_row_matches_its_system() {
+        use crate::dat::catalogue_recognition::same_platform;
+        assert_eq!(mame_list_system("pce"), Some("PC Engine"));
+        assert!(same_platform("PC Engine", "TurboGrafx-16"));
+        assert_eq!(mame_list_system("vboy"), Some("Virtual Boy"));
+        assert_eq!(mame_list_system("a5200"), Some("Atari5200"));
+    }
 }

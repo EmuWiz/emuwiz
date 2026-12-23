@@ -811,3 +811,17 @@ fn different_or_extended_machines_get_no_system_by_themselves() {
         );
     }
 }
+
+#[test]
+fn a_checked_mame_software_list_is_its_systems_list_and_others_stay_unassigned() {
+    let list = |name| recognise_catalogue(Some(name), Some(DatEcosystem::MAMESoftwareList));
+    assert_eq!(list("gx4000").safe_platform(), Some("AmstradGX4000"));
+    assert_eq!(list("vboy").safe_platform(), Some("Virtual Boy"));
+    assert!(list("pce").is_for("TurboGrafx-16") && list("pce").is_for("PC Engine"));
+    // Lists that were not checked, and the same name from another publisher.
+    assert_eq!(list("nes"), SeveralSystems);
+    assert_eq!(
+        recognise_catalogue(Some("gx4000"), Some(DatEcosystem::Tosec)).safe_platform(),
+        None
+    );
+}
