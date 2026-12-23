@@ -129,6 +129,7 @@ impl ReviewUi {
     pub(super) fn invalidate(&mut self) {
         self.knowledge = None;
         self.knowledge_for = None;
+        self.knowledge_job = None;
     }
 }
 
