@@ -11416,6 +11416,10 @@ fn show_catalogue_list(
             .header_response
             .scroll_to_me(Some(egui::Align::TOP));
     }
+    // The way back is not hidden in a closed list, also after a new start.
+    if installed.body_returned.is_none() && suggested::show_undo(ui, view) && action.is_none() {
+        action = Some(DatSourcesPageAction::UndoSuggestedSystems);
+    }
 
     action
 }
