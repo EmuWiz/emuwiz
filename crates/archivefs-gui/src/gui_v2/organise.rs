@@ -344,13 +344,83 @@ pub(super) struct State {
     pub moving: bool,
     /// The working phase is an Undo (its own words; the page stays locked).
     pub undoing: bool,
-    /// The person asked to close during an Undo: close once it has stopped.
-    pub close_when_undo_done: bool,
+    /// The working phase is settling interrupted folder moves.
+    pub settling: bool,
+    /// The person asked to close while a change runs: close once it has ended.
+    pub close_when_done: bool,
+    /// The completed (Committed) folder moves in the journal, newest first:
+    /// only a view, read again after every run or Undo. None = not read yet.
+    pub committed: Option<Vec<ListedFolderMove>>,
+    listing: Option<Receiver<Vec<ListedFolderMove>>>,
+    /// Show every older folder move, not only the newest few.
+    pub show_all_folder_moves: bool,
+}
+
+/// How many completed folder moves the page lists before "More".
+pub(super) const FOLDER_MOVES_SHOWN: usize = 3;
+
+/// One completed folder move the journal still holds, with what a look at
+/// its places found (read on the worker, never while drawing).
+#[derive(Clone)]
+pub(super) struct ListedFolderMove {
+    pub record: FolderMoveRecord,
+    pub place: Place,
+}
+
+/// Where the moved folder is now, as far as a look could tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    Found,
+    /// Not where the move left it (Undo will refuse and say why).
+    NotThere,
+    /// The drive did not answer: not gone, only not checkable now.
+    CannotCheckNow,
 }
 
 impl State {
     pub(super) fn busy(&self) -> bool {
         self.receiver.is_some()
+    }
+
+    /// Tests only: a worker is "running" an Undo until `stop_pretending`.
+    #[cfg(test)]
+    pub(super) fn pretend_undo_running(&mut self) {
+        let (sender, receiver) = mpsc::channel();
+        // Kept alive for the test's length, so the receiver stays connected.
+        std::mem::forget(sender);
+        self.receiver = Some(receiver);
+        self.undoing = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn stop_pretending(&mut self) {
+        self.receiver = None;
+        self.undoing = false;
+    }
+
+    /// A change to the library's files is running (not only a preview):
+    /// closing the window asks first.
+    pub(super) fn changing(&self) -> bool {
+        self.receiver.is_some() && (self.moving || self.undoing || self.settling)
+    }
+
+    /// Reads the journal's completed folder moves on a worker (never while
+    /// drawing). Called by the page when it has no list yet.
+    pub(super) fn list_committed(&mut self) {
+        if self.committed.is_some() || self.listing.is_some() {
+            return;
+        }
+        let Ok(journal) =
+            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
+        else {
+            self.committed = Some(Vec::new());
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.listing = Some(receiver);
+        crate::gui_v2::backend::spawn_worker(move || {
+            let _ = sender.send(list_committed_in(&journal));
+        });
     }
 
     /// Builds the preview on a worker. With `then_apply`, applies it straight
@@ -469,6 +539,7 @@ impl State {
             return;
         }
         self.phase = Phase::Working("Finishing interrupted folder moves. Nothing new is moved.");
+        self.settling = true;
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         crate::gui_v2::backend::spawn_worker(move || {
@@ -483,7 +554,27 @@ impl State {
         });
     }
 
+    /// The journal's list is out of date (a run, an Undo or a settle changed
+    /// it): drop it and any look still in flight, so the next frame reads it again.
+    fn forget_listing(&mut self) {
+        self.committed = None;
+        self.listing = None;
+    }
+
     pub(super) fn poll(&mut self) {
+        if let Some(listing) = &self.listing {
+            match listing.try_recv() {
+                Ok(list) => {
+                    self.committed = Some(list);
+                    self.listing = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.committed = Some(Vec::new());
+                    self.listing = None;
+                }
+            }
+        }
         let Some(receiver) = &self.receiver else {
             return;
         };
@@ -510,8 +601,11 @@ impl State {
                 if report.organised + report.to_unknown > 0 {
                     self.library_changed = true;
                 }
-                self.applied = transactions;
-                self.applied_folders = records;
+                // Added to, never overwritten: an earlier run not yet put back
+                // stays undoable beside this one.
+                self.applied.extend(transactions);
+                self.applied_folders.extend(records);
+                self.forget_listing();
                 self.pending_folder_moves = Some(pending_folder_moves());
                 self.phase = Phase::Done(report);
             }
@@ -526,6 +620,7 @@ impl State {
                 } = *outcome;
                 self.applied_folders = left_folders;
                 self.applied = left_transactions;
+                self.forget_listing();
                 self.library_changed = true;
                 // An Undo that failed part-way leaves a record open: read it again.
                 self.pending_folder_moves = None;
@@ -534,6 +629,8 @@ impl State {
             }
             Ok(Message::Settled(report)) => {
                 self.receiver = None;
+                self.settling = false;
+                self.forget_listing();
                 if !report.recovered.is_empty() {
                     self.library_changed = true;
                 }
@@ -545,6 +642,13 @@ impl State {
                 self.receiver = None;
                 self.moving = false;
                 self.undoing = false;
+                self.settling = false;
+                // The worker may have changed things before it stopped: read
+                // the library and the journal again. The page's own lists
+                // were not taken, so nothing that was undoable is lost.
+                self.library_changed = true;
+                self.pending_folder_moves = None;
+                self.forget_listing();
                 self.phase = Phase::Failed(
                     "Organising stopped unexpectedly. Any move already made is journalled; open History to review or Undo it.".into(),
                 );
@@ -561,6 +665,21 @@ impl State {
     /// "Stop after this move" ends it between two records. What was not put
     /// back stays in `applied`/`applied_folders`, so a second press finishes it.
     pub(super) fn undo(&mut self) {
+        let ids: Vec<String> = self.applied_folders.iter().map(|r| r.id.clone()).collect();
+        let transactions = self.applied.clone();
+        self.start_undo(&ids, transactions);
+    }
+
+    /// Puts one completed folder move back, chosen from the journal's list.
+    pub(super) fn undo_folder_move(&mut self, id: &str) {
+        self.start_undo(&[id.to_string()], Vec::new());
+    }
+
+    fn start_undo(
+        &mut self,
+        folder_ids: &[String],
+        transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+    ) {
         if self.busy() {
             return;
         }
@@ -570,8 +689,20 @@ impl State {
             self.undo_message = Some("The journal folder is not available; use History.".into());
             return;
         };
-        let folders = std::mem::take(&mut self.applied_folders);
-        let transactions = std::mem::take(&mut self.applied);
+        // The journal is the truth about a folder move, not the page's copy:
+        // oldest first, so the worker takes the newest first.
+        let mut folders: Vec<FolderMoveRecord> = folder_move::records(&journal)
+            .into_iter()
+            .filter(|r| folder_ids.contains(&r.id))
+            .collect();
+        folders.reverse();
+        // A record the journal no longer shows but the page still holds is
+        // kept in the plan, so Undo says why it cannot be put back.
+        for held in &self.applied_folders {
+            if folder_ids.contains(&held.id) && !folders.iter().any(|r| r.id == held.id) {
+                folders.insert(0, held.clone());
+            }
+        }
         self.undo_message = None;
         self.phase = Phase::Working("Putting the moves back. Each one is journalled.");
         self.moving = true;
@@ -579,7 +710,7 @@ impl State {
         let progress = Arc::new(Progress::default());
         progress
             .total
-            .store(folders.len() + transactions.len(), Ordering::Relaxed);
+            .store(undo_total(&folders, &transactions), Ordering::Relaxed);
         self.progress = progress.clone();
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
@@ -588,6 +719,68 @@ impl State {
             let _ = sender.send(Message::Undone(Box::new(outcome)));
         });
     }
+}
+
+/// Games the Undo will put back: every applied entry, and each folder move
+/// as one (it moves whole).
+fn undo_total(
+    folders: &[FolderMoveRecord],
+    transactions: &[archivefs_core::dat::rename_apply::RenameTransaction],
+) -> usize {
+    folders.len()
+        + transactions
+            .iter()
+            .map(|t| {
+                t.entries
+                    .iter()
+                    .filter(|e| e.state == EntryState::Applied)
+                    .count()
+                    .max(1)
+            })
+            .sum::<usize>()
+}
+
+/// One line saying what a completed folder move is: from, to, when, how many
+/// games. Pure so it can be tested.
+pub(super) fn folder_move_line(record: &FolderMoveRecord) -> String {
+    format!(
+        "{} → {} · {} game(s) · {}",
+        record.source.display(),
+        record.destination.display(),
+        record.entries,
+        when_text(record.at_unix)
+    )
+}
+
+fn when_text(at_unix: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = now.saturating_sub(at_unix) / 86_400;
+    match days {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        n => format!("{n} days ago"),
+    }
+}
+
+/// The completed folder moves in `journal`, newest first, each with a look at
+/// where its folder is now. A place that cannot be read is "cannot check now",
+/// never "gone".
+fn list_committed_in(journal: &Path) -> Vec<ListedFolderMove> {
+    folder_move::records(journal)
+        .into_iter()
+        .filter(|record| record.state == folder_move::FolderMoveState::Committed)
+        .map(|record| {
+            let place = match std::fs::symlink_metadata(&record.destination) {
+                Ok(_) => Place::Found,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Place::NotThere,
+                Err(_) => Place::CannotCheckNow,
+            };
+            ListedFolderMove { record, place }
+        })
+        .collect()
 }
 
 /// What a worker's Undo gives back: the message for the page and the records
@@ -633,6 +826,10 @@ fn run_undo(
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
     let mut pending = transactions;
+    // A transaction not fully put back (stopped between two games, or a game
+    // that could not be) is kept, with the journal's record of what was done,
+    // so a second press finishes it.
+    let mut kept: Vec<archivefs_core::dat::rename_apply::RenameTransaction> = Vec::new();
     // Folder moves left over mean the transactions were not reached either.
     while pending_folders.is_empty()
         && let Some(mut transaction) = pending.pop()
@@ -648,20 +845,28 @@ fn run_undo(
             .filter(|e| e.state == EntryState::Applied)
             .count();
         let before = transaction.clone();
+        let mut keep = false;
         use archivefs_core::dat::rename_apply::RollbackResult;
         match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
             &mut transaction,
             journal,
-            &AtomicBool::new(false),
+            &progress.cancel,
             &root,
         ) {
             Ok(outcome) => match outcome.rollback.result {
-                RollbackResult::FullyRolledBack => restored += moved,
+                RollbackResult::FullyRolledBack => {
+                    restored += moved;
+                    progress.done.fetch_add(moved.max(1), Ordering::Relaxed);
+                }
                 RollbackResult::PartiallyRolledBack {
                     rolled_back,
                     failed,
                 } => {
                     restored += rolled_back.len();
+                    progress
+                        .done
+                        .fetch_add(rolled_back.len().max(1), Ordering::Relaxed);
+                    keep = true;
                     problems.extend(
                         failed
                             .into_iter()
@@ -669,6 +874,8 @@ fn run_undo(
                     );
                 }
                 RollbackResult::RollbackFailed { failed } => {
+                    keep = true;
+                    progress.done.fetch_add(1, Ordering::Relaxed);
                     problems.extend(
                         failed
                             .into_iter()
@@ -676,11 +883,17 @@ fn run_undo(
                     );
                 }
             },
-            Err(error) => problems.push(error),
+            Err(error) => {
+                keep = true;
+                progress.done.fetch_add(1, Ordering::Relaxed);
+                problems.push(error);
+            }
         }
         back.extend(follow::undone_moves(&before, &transaction));
         history_ids.push(transaction.transaction_id.clone());
-        progress.done.fetch_add(1, Ordering::Relaxed);
+        if keep {
+            kept.push(transaction);
+        }
     }
     // Never part of the Undo: a playlist failure is only reported.
     let home = (!cfg!(test)).then(follow::home_folder).flatten();
@@ -694,6 +907,10 @@ fn run_undo(
     )
     .map(|line| format!(" {line}"))
     .unwrap_or_default();
+    // What is still to do on a second press: the unreached ones (original
+    // order) then the partly done ones (the newest last, taken first).
+    kept.reverse();
+    pending.extend(kept);
     let not_put_back = pending_folders.len() + pending.len();
     let mut message = if problems.is_empty() {
         format!(
@@ -706,8 +923,13 @@ fn run_undo(
         )
     };
     if not_put_back > 0 {
+        let why = if progress.cancel.load(Ordering::Relaxed) {
+            "Undo stopped when you asked"
+        } else {
+            "Undo could not put everything back"
+        };
         message = format!(
-            "Undo stopped when you asked: {restored} move(s) are back, {not_put_back} record(s) are not put back yet and stay journalled. Press Undo again to finish them.{}",
+            "{why}: {restored} move(s) are back, {not_put_back} record(s) are not put back yet and stay journalled. Press Undo again to finish them.{}",
             if problems.is_empty() {
                 String::new()
             } else {
@@ -1007,6 +1229,96 @@ mod tests {
             state: folder_move::FolderMoveState::Committed,
             at_unix: 0,
         }
+    }
+
+    /// A completed folder move exactly as dev.10.5 (f858b014) writes it, with
+    /// made-up places: version 1, state Committed, the fourteen fields.
+    const DEV_10_5_RECORD: &str = r#"{
+        "version": 1, "id": "1766000000000-made-up", "source": "/nonexistent/old/Made Up Game",
+        "destination": "/nonexistent/new/Made Up Game", "root": "/nonexistent/old",
+        "platform": "Made Up System", "database": "/nonexistent/library.sqlite3",
+        "layout_digest": "00", "entries": 4, "total_bytes": 0, "rows": [],
+        "created_dirs": [], "state": "Committed", "at_unix": 1766000000
+    }"#;
+
+    fn journal_with_dev_10_5_record() -> tempfile::TempDir {
+        let journal = tempfile::tempdir().unwrap();
+        let dir = journal.path().join(folder_move::JOURNAL_SUBDIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1766000000000-made-up.json"), DEV_10_5_RECORD).unwrap();
+        journal
+    }
+
+    /// After a restart the page holds nothing, but a completed folder move
+    /// in the journal (in dev.10.5's form) is listed and can be put back.
+    #[test]
+    fn a_committed_folder_move_in_the_journal_is_offered_without_the_page_holding_it() {
+        let journal = journal_with_dev_10_5_record();
+        let listed = list_committed_in(journal.path());
+        assert_eq!(listed.len(), 1, "listed from the journal alone");
+        assert_eq!(listed[0].record.entries, 4);
+        assert_eq!(listed[0].place, Place::NotThere, "its folder is not there");
+        let line = folder_move_line(&listed[0].record);
+        assert!(
+            line.contains("Made Up Game") && line.contains("4 game(s)"),
+            "{line}"
+        );
+    }
+
+    /// A folder Undo that is refused leaves the record in the journal, so the
+    /// move is listed again and a second press can try once more.
+    #[test]
+    fn a_refused_folder_undo_leaves_the_move_listed_for_a_second_press() {
+        let journal = journal_with_dev_10_5_record();
+        let record = list_committed_in(journal.path()).remove(0).record;
+        let progress = Progress::default();
+        let outcome = run_undo(vec![record], Vec::new(), journal.path(), &progress);
+        assert!(
+            outcome.message.contains("need History"),
+            "{}",
+            outcome.message
+        );
+        assert_eq!(list_committed_in(journal.path()).len(), 1, "still offered");
+    }
+
+    /// A new run adds to what is waiting to be undone, never replaces it
+    /// (stop, organise again, then Undo the first one still works).
+    #[test]
+    fn a_new_run_adds_to_the_undoable_list_never_replaces_it() {
+        let mut state = State::default();
+        state.applied_folders.push(folder_record("first"));
+        let (sender, receiver) = mpsc::channel();
+        state.receiver = Some(receiver);
+        sender
+            .send(Message::Applied(
+                Box::default(),
+                Vec::new(),
+                vec![folder_record("second")],
+            ))
+            .unwrap();
+        state.poll();
+        let ids: Vec<_> = state
+            .applied_folders
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    /// A worker that dies leaves the page's lists as they were and asks for
+    /// the library and the journal to be read again.
+    #[test]
+    fn a_dead_worker_leaves_the_undoable_lists_and_asks_for_a_fresh_read() {
+        let mut state = State::default();
+        state.applied_folders.push(folder_record("first"));
+        let (sender, receiver) = mpsc::channel::<Message>();
+        state.receiver = Some(receiver);
+        state.undoing = true;
+        drop(sender);
+        state.poll();
+        assert_eq!(state.applied_folders.len(), 1, "nothing undoable is lost");
+        assert!(state.library_changed && state.pending_folder_moves.is_none());
+        assert!(!state.undoing && !state.busy());
     }
 
     /// A stop asked for before the worker starts touches nothing, keeps every

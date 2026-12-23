@@ -35,7 +35,7 @@ fn closing_during_an_undo_is_held_and_the_person_is_asked() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     frame(&context, &mut app, SIZE);
-    app.folder_check.organise.undoing = true;
+    app.folder_check.organise.pretend_undo_running();
     let output = frame_asking_to_close(&context, &mut app);
     assert!(
         commands(&output)
@@ -70,8 +70,8 @@ fn stopping_then_closing_closes_once_the_undo_has_ended() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     frame(&context, &mut app, SIZE);
-    app.folder_check.organise.undoing = true;
-    app.folder_check.organise.close_when_undo_done = true;
+    app.folder_check.organise.pretend_undo_running();
+    app.folder_check.organise.close_when_done = true;
     let output = frame(&context, &mut app, SIZE);
     assert!(
         !commands(&output)
@@ -79,7 +79,7 @@ fn stopping_then_closing_closes_once_the_undo_has_ended() {
             .any(|command| matches!(command, egui::ViewportCommand::Close)),
         "still running: the window stays open"
     );
-    app.folder_check.organise.undoing = false;
+    app.folder_check.organise.stop_pretending();
     let output = frame(&context, &mut app, SIZE);
     assert!(
         commands(&output)

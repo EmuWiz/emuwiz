@@ -1198,11 +1198,55 @@ impl App {
                     format!("{unreadable} folder-move record(s) cannot be read by this EmuWiz and were left untouched. This EmuWiz never settles them: they need a recovery-capable EmuWiz that reads them, or an explicit administrator decision (see \"Records EmuWiz cannot settle\" in docs/RELEASE_ENGINEERING.md)."),
                 );
             }
+            // Read the journal's completed folder moves on a worker; they stay
+            // listed after a restart, so a folder move is never beyond Undo.
+            if !organise.busy() {
+                organise.list_committed();
+            }
             if (!organise.applied.is_empty() || !organise.applied_folders.is_empty())
-                && !organise.busy()
-                && ui.button("Undo this organisation").clicked()
+                && ui
+                    .add_enabled(!checking && !organise.busy(), egui::Button::new("Undo this organisation"))
+                    .on_hover_text(if checking {
+                        "Wait for the library to finish loading or scanning, then Undo."
+                    } else {
+                        "Puts back the last organisation: every game and game folder it moved."
+                    })
+                    .clicked()
             {
                 organise.undo();
+            }
+            let listed = organise.committed.clone().unwrap_or_default();
+            if !listed.is_empty() {
+                ui.label(format!("Folder moves you can put back ({}), newest first:", listed.len()));
+                let shown = if organise.show_all_folder_moves {
+                    listed.len()
+                } else {
+                    super::organise::FOLDER_MOVES_SHOWN.min(listed.len())
+                };
+                for entry in listed.iter().take(shown) {
+                    let record = &entry.record;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(super::organise::folder_move_line(record));
+                        match entry.place {
+                            super::organise::Place::Found => {}
+                            super::organise::Place::NotThere => {
+                                ui.small("Its folder is not where the move left it: Undo will say why.");
+                            }
+                            super::organise::Place::CannotCheckNow => {
+                                ui.small("Its drive did not answer: it cannot be checked now.");
+                            }
+                        }
+                        if ui
+                            .add_enabled(!checking && !organise.busy(), egui::Button::new("Put this folder back"))
+                            .clicked()
+                        {
+                            organise.undo_folder_move(&record.id);
+                        }
+                    });
+                }
+                if listed.len() > shown && ui.small_button(format!("More ({})", listed.len() - shown)).clicked() {
+                    organise.show_all_folder_moves = true;
+                }
             }
             if let Some(message) = &organise.undo_message {
                 ui.label(message);

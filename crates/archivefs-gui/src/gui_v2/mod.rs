@@ -1564,9 +1564,9 @@ impl App {
     fn hold_exit_during_undo(&mut self, context: &egui::Context) {
         let organise = &mut self.folder_check.organise;
         let held = egui::Id::new("undo_exit_held_notice");
-        if !organise.undoing {
+        if !organise.changing() {
             context.data_mut(|d| d.remove::<bool>(held));
-            if std::mem::take(&mut organise.close_when_undo_done) {
+            if std::mem::take(&mut organise.close_when_done) {
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
@@ -1576,25 +1576,41 @@ impl App {
             context.data_mut(|d| d.insert_temp(held, true));
         }
         if context.data(|d| d.get_temp::<bool>(held)).unwrap_or(false) {
-            egui::Window::new("EmuWiz is putting your games back")
+            egui::Window::new("EmuWiz is changing your library")
                 .collapsible(false)
                 .resizable(false)
                 .show(context, |ui| {
-                    ui.label(
-                        "An Undo is still running. Everything it has put back is journalled, and what is not reached yet stays undoable: press Undo again later to finish it.",
-                    );
+                    ui.label(if organise.settling {
+                        "EmuWiz is finishing interrupted folder moves. Closing now is safe only after the one in progress, so the window closes when it is done."
+                    } else if organise.undoing {
+                        "An Undo is still running. Everything it has put back is journalled, and what is not reached yet stays undoable: press Undo again later to finish it."
+                    } else {
+                        "Games are being moved. Each move is journalled and Undo puts it back; stopping finishes the game in progress first."
+                    });
                     ui.horizontal(|ui| {
                         if ui.button("Keep waiting").clicked() {
                             context.data_mut(|d| d.remove::<bool>(held));
                         }
-                        if ui.button("Stop after this move, then close").clicked() {
-                            organise.progress.cancel.store(
-                                true,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                            organise.close_when_undo_done = true;
+if ui
+                            .button(if organise.settling {
+                                "Close when it is done"
+                            } else {
+                                "Stop after this move, then close"
+                            })
+                            .clicked()
+                        {
+                            // Settling a folder move is never cut short: only
+                            // the close waits for it.
+                            if !organise.settling {
+                                organise
+                                    .progress
+                                    .cancel
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            organise.close_when_done = true;
                             context.data_mut(|d| d.remove::<bool>(held));
                         }
+
                     });
                 });
         }
