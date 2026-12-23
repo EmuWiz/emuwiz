@@ -2739,7 +2739,7 @@ impl App {
     /// The route to go to, if it starts.
     pub(super) fn remembered_play_now(
         this: &mut Self,
-        ui: &egui::Ui,
+        ui: &mut egui::Ui,
         id: i64,
         view: &super::launch_readiness_summary::CompactReadiness,
     ) -> Option<Route> {

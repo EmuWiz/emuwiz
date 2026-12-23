@@ -2221,17 +2221,27 @@ struct PartTimes {
 
 impl PartTimes {
     fn new() -> Self {
+        log::debug!("gui_v2 library: first rows: started");
         Self {
             at: Instant::now(),
             parts: Vec::new(),
         }
     }
 
-    /// Ends the part named `name`, started at the last mark.
+    /// Ends the part named `name`, started at the last mark. Logged as it
+    /// ends, so the last line of a load that never finishes names the place
+    /// after it.
     fn mark(&mut self, name: &'static str) {
         let now = Instant::now();
-        self.parts.push((name, (now - self.at).as_millis()));
+        let ms = (now - self.at).as_millis();
+        log::debug!("gui_v2 library: first rows: {name} done, {ms} ms");
+        self.parts.push((name, ms));
         self.at = now;
+    }
+
+    /// Says which part starts now (the parts are in a fixed order).
+    fn begin(&self, name: &'static str) {
+        log::debug!("gui_v2 library: first rows: {name} starts");
     }
 
     fn text(&self) -> String {
@@ -2262,12 +2272,14 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     // A library from the version before is read as it is; the app asks
     // before upgrading it.
+    parts.begin("upgrade check and open");
     let upgrade =
         archivefs_core::pending_index_only_upgrade(path).map(|from| (path.to_path_buf(), from));
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
     parts.mark("upgrade check and open");
     // The Library asks for installed games explicitly; every file tool reads
     // through loaders that never return them.
+    parts.begin("rows");
     let archives = database
         .load_library_archives()
         .map_err(|error| error.to_string())?;
@@ -2280,6 +2292,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     parts.mark("rows");
     // EmuWiz's own applied renames are evidence that an old row has moved. They
     // sit beside the database; nothing is written.
+    parts.begin("renames");
     let renames = path
         .parent()
         .map(|dir| {
@@ -2290,6 +2303,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
         .unwrap_or_default();
     parts.mark("renames");
     // A source that is no longer configured is an old library location.
+    parts.begin("sources and set audits");
     let configured: std::collections::HashSet<i64> = database
         .list_source_folders()
         .map_err(|error| error.to_string())?
@@ -2317,6 +2331,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     // An old-location row is retired only when its path is confirmed absent;
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
+    parts.begin("rows built and sorted (old-location looks)");
     let gate = archivefs_core::bounded_paths::PathGate::new();
     let mut library =
         Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
@@ -2327,6 +2342,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
         });
     // Unknown is never treated as missing: every mark then counts as unconfirmed.
     parts.mark("rows built and sorted");
+    parts.begin("storage");
     library.set_storage(
         &archivefs_core::catalogue_health::storage_findings(&database, &gate).unwrap_or_else(
             |_| {
