@@ -8,12 +8,12 @@
 //! file work never freezes the window.  Results are applied through the same
 //! `finish_*` functions Gold uses, so state transitions are identical.
 
+use super::discovery_roots;
 use super::{
     EmulatorInventoryPageState, UpdateReview, channel_label, eligibility_label,
     installation_type_label, rollback_confirmation_phrase, update_artifact,
     update_confirmation_phrase, update_status_label,
 };
-use super::{discover_records, discovery_roots};
 use archivefs_core::emulator_inventory;
 use archivefs_core::emulator_inventory::EmulatorInstallation;
 use archivefs_core::emulator_update::{
@@ -186,8 +186,12 @@ pub(super) struct BlueUpdateState {
     /// number of the newest read asked for.
     records_job: Option<mpsc::Receiver<RecordsRead>>,
     records_seq: u64,
+    /// Folders that did not answer when the records were last read.
+    pub(super) silent_folders: Vec<PathBuf>,
+    /// After an update finished: the Undo review to take from the next read.
+    pub(super) undo_review_wanted: Option<PathBuf>,
     /// Saved update records have been read once for this page.
-    records_loaded: bool,
+    pub(super) records_loaded: bool,
     /// The review's file facts, read once per review (never per frame):
     /// (transaction, size words, why not).
     review_notes: Option<(String, String, Option<String>)>,
@@ -217,6 +221,8 @@ pub(super) struct RecordsRead {
     pub(super) number: u64,
     pub(super) records: Vec<UpdateRecordEntry>,
     pub(super) assessment: archivefs_core::emulator_update::RecordAssessment,
+    /// Folders that did not answer in time: their records are not known.
+    pub(super) silent: Vec<PathBuf>,
 }
 
 /// What the user asked for during one frame; applied after drawing.
@@ -618,6 +624,21 @@ impl EmulatorInventoryPageState {
                 self.review = None;
                 self.confirmation.clear();
             }
+            Some(Intent::Apply)
+                if self.review.as_ref().is_some_and(|review| {
+                    self.blue.silent_folders.iter().any(|folder| {
+                        review.plan.target_path.starts_with(folder)
+                            || review.installation.installation_root.starts_with(folder)
+                    })
+                }) =>
+            {
+                // Only the programs in a folder that does not answer are held
+                // back: an earlier unfinished update there cannot be seen.
+                self.error = Some(
+                    "The folder this emulator is in does not answer, so earlier updates there cannot be checked. Nothing was changed; try again when the drive is back."
+                        .into(),
+                );
+            }
             Some(Intent::Apply | Intent::Undo | Intent::Recover(..) | Intent::ReviewUndo(_))
                 if self.records_checking() =>
             {
@@ -925,6 +946,13 @@ impl EmulatorInventoryPageState {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
             return;
+        }
+        for folder in &self.blue.silent_folders {
+            ui.separator();
+            ui.label(format!(
+                "The folder {} does not answer, so earlier updates there could not be checked. Emulators in it cannot be updated until it does.",
+                folder.display()
+            ));
         }
         let attention: Vec<_> = self
             .records

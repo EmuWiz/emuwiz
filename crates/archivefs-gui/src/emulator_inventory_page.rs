@@ -79,12 +79,17 @@ impl EmulatorInventoryPageState {
         let number = self.blue.records_seq;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let records = discover_records(&inventory, &roots);
-            let assessment = archivefs_core::emulator_update::assess_records(&records);
+            let folders = record_folders(&inventory, &roots);
+            let (records, assessment, silent) = read_folders(
+                folders,
+                RECORD_FOLDER_DEADLINE,
+                std::sync::Arc::new(read_one_folder),
+            );
             let _ = tx.send(blue::RecordsRead {
                 number,
                 records,
                 assessment,
+                silent,
             });
         });
         self.blue.records_job = Some(rx);
@@ -102,13 +107,22 @@ impl EmulatorInventoryPageState {
                     self.undo_targets = read.assessment.undo_targets;
                     self.attention = read.assessment.attention;
                     self.records = read.records;
+                    self.blue.silent_folders = read.silent;
+                    // The Undo review of an update just finished is taken
+                    // from the answer that now includes it.
+                    if let Some(target) = self.blue.undo_review_wanted.take() {
+                        self.review_journal =
+                            assessed_undo(&self.records, &self.undo_targets, &target);
+                    }
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.blue.records_job = None;
+                // Read again the next time the page is drawn.
+                self.blue.records_loaded = false;
                 self.error = Some(
-                    "Reading the earlier updates stopped unexpectedly. Open this page again."
+                    "Reading the earlier updates stopped unexpectedly. It is tried again when this page is next shown."
                         .into(),
                 );
             }
@@ -240,8 +254,9 @@ impl EmulatorInventoryPageState {
                 self.rollback_confirmation.clear();
                 self.refresh();
                 self.update_report = None;
-                self.review_journal =
-                    assessed_undo(&self.records, &self.undo_targets, &journal.target_path);
+                // Taken from the read that now includes this update.
+                self.review_journal = None;
+                self.blue.undo_review_wanted = Some(journal.target_path.clone());
             }
             Err(error) => {
                 // A failure may have followed a real change on disk: reload the
@@ -945,10 +960,14 @@ fn discovery_roots() -> Result<Vec<std::path::PathBuf>, String> {
     Ok(remembered)
 }
 
-fn discover_records(
+/// How long one remembered folder gets to answer when its records are read.
+const RECORD_FOLDER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// The folders whose saved update records are looked at.
+fn record_folders(
     inventory: &EmulatorInventory,
     remembered: &[std::path::PathBuf],
-) -> Vec<UpdateRecordEntry> {
+) -> Vec<std::path::PathBuf> {
     let mut roots: Vec<std::path::PathBuf> = inventory
         .installations
         .iter()
@@ -964,7 +983,73 @@ fn discover_records(
     roots.sort();
     roots.dedup();
     roots
-        .iter()
-        .flat_map(|p| discover_update_records(p))
-        .collect()
+}
+
+/// One folder's records and what the page draws from them. A folder that does
+/// not answer a bounded question is not read at all.
+fn read_one_folder(
+    folder: &std::path::Path,
+) -> Option<(
+    Vec<UpdateRecordEntry>,
+    archivefs_core::emulator_update::RecordAssessment,
+)> {
+    archivefs_core::source_availability::SourceProber::live()
+        .stat_bounded(folder, true)
+        .answered()?;
+    let records = discover_update_records(folder);
+    let assessment = archivefs_core::emulator_update::assess_records(&records);
+    Some((records, assessment))
+}
+
+type FolderReader = std::sync::Arc<
+    dyn Fn(
+            &std::path::Path,
+        ) -> Option<(
+            Vec<UpdateRecordEntry>,
+            archivefs_core::emulator_update::RecordAssessment,
+        )> + Send
+        + Sync,
+>;
+
+/// Reads every folder on a thread of its own, all at once, and gives each the
+/// same `deadline`. A folder that does not answer in time (or whose bounded
+/// question is refused) is named in `silent` and its records are left out;
+/// every other folder is used as usual.
+fn read_folders(
+    folders: Vec<std::path::PathBuf>,
+    deadline: std::time::Duration,
+    reader: FolderReader,
+) -> (
+    Vec<UpdateRecordEntry>,
+    archivefs_core::emulator_update::RecordAssessment,
+    Vec<std::path::PathBuf>,
+) {
+    let started = std::time::Instant::now();
+    let jobs: Vec<_> = folders
+        .into_iter()
+        .map(|folder| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = reader.clone();
+            let worker_folder = folder.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(reader(&worker_folder));
+            });
+            (folder, rx)
+        })
+        .collect();
+    let mut records = Vec::new();
+    let mut assessment = archivefs_core::emulator_update::RecordAssessment::default();
+    let mut silent = Vec::new();
+    for (folder, rx) in jobs {
+        let left = deadline.saturating_sub(started.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(Some((found, part))) => {
+                records.extend(found);
+                assessment.undo_targets.extend(part.undo_targets);
+                assessment.attention.extend(part.attention);
+            }
+            _ => silent.push(folder),
+        }
+    }
+    (records, assessment, silent)
 }

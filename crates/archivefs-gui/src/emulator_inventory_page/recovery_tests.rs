@@ -392,3 +392,36 @@ fn the_records_are_read_on_a_worker_not_by_the_drawing_thread() {
     assert!(!page.records_checking());
     assert!(page.attention.is_empty(), "the older answer was taken");
 }
+
+#[test]
+fn a_folder_that_never_answers_holds_back_only_its_own_programs() {
+    use std::sync::Arc;
+    let fast = tempfile::tempdir().unwrap();
+    let silent = std::path::PathBuf::from("/nonexistent-drive-for-test/emulators");
+    let folders = vec![fast.path().to_path_buf(), silent.clone()];
+    let silent_for_reader = silent.clone();
+    let reader: super::FolderReader = Arc::new(move |folder| {
+        if folder == silent_for_reader {
+            // A reader the drive never lets go of.
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return None;
+        }
+        Some((Vec::new(), Default::default()))
+    });
+    let started = std::time::Instant::now();
+    let (_, _, quiet) = super::read_folders(folders, std::time::Duration::from_millis(300), reader);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(quiet, vec![silent]);
+}
+
+#[test]
+fn after_a_stopped_read_the_page_reads_again() {
+    let mut page = EmulatorInventoryPageState::default();
+    let (tx, rx) = std::sync::mpsc::channel::<blue::RecordsRead>();
+    drop(tx);
+    page.blue.records_job = Some(rx);
+    page.blue.records_loaded = true;
+    page.poll_records();
+    assert!(!page.blue.records_loaded, "nothing would read again");
+    assert!(page.error.is_some());
+}
