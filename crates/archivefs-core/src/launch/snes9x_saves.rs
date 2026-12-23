@@ -854,12 +854,15 @@ pub struct BesideItem {
 /// The text of an answer that no longer matches the files.
 const CHANGED_SINCE_ASKED: &str = "This save changed since you were asked. Nothing was changed. Ask again to see the current save.";
 
+/// The person's clock and EmuWiz's clock bytes, where each exists.
+type OfferedClocks<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
 /// Refuses unless the files are exactly what `item` showed.
 fn still_as_offered(
     item: &BesideItem,
     outside: &[u8],
     inside: Option<&[u8]>,
-    clocks: Option<(Option<&[u8]>, Option<&[u8]>)>,
+    clocks: Option<OfferedClocks<'_>>,
 ) -> Result<(), String> {
     let digest = |bytes: &[u8]| hex(&Sha256::digest(bytes));
     let same_clocks = match &clocks {
