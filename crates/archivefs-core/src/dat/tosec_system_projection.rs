@@ -24,9 +24,8 @@ struct Row {
     systems: &'static [&'static str],
 }
 
-/// The table is deliberately explicit.  `Apple IIGS` is listed under
-/// `Apple II` for the catalogues: EmuWiz keeps the IIGS catalogue lists on Apple II
-/// until a person decides how their verification should move.  BBC Micro and Acorn Electron are separate rows:
+/// The table is deliberately explicit.  `Apple IIGS` is its own system: a
+/// list for one never verifies a game of the other.  BBC Micro and Acorn Electron are separate rows:
 /// a TOSEC name cannot decide between them.
 const ROWS: &[Row] = &[
     Row {
@@ -99,7 +98,11 @@ const ROWS: &[Row] = &[
     },
     Row {
         platform: "Apple II",
-        systems: &["Apple II", "Apple IIGS"],
+        systems: &["Apple II"],
+    },
+    Row {
+        platform: "Apple IIGS",
+        systems: &["Apple IIGS"],
     },
     Row {
         platform: "Atari 8-bit",

@@ -135,7 +135,7 @@ fn non_redump_catalogues_that_are_not_games_or_unknown_are_still_refused() {
 #[test]
 fn reviewed_names_the_alias_registry_does_not_spell() {
     assert_eq!(no_intro("Apple - II (WOZ)"), games("Apple II"));
-    assert_eq!(no_intro("Apple - IIGS (A2R)"), games("Apple II"));
+    assert_eq!(no_intro("Apple - IIGS (A2R)"), games("Apple IIGS"));
     assert_eq!(no_intro("Atari - 8-bit Family"), games("Atari 8-bit"));
     assert_eq!(no_intro("Sinclair - ZX Spectrum +3"), games("ZX Spectrum"));
 }
@@ -741,7 +741,7 @@ fn tosec_spellings_of_known_systems_are_recognised_and_saved_for_the_same_system
             "Dragon / Tandy CoCo",
         ),
         ("Apple II - Hard Disks - Games", "Apple II"),
-        ("Apple IIGS - Hard Disks - Games - [PO]", "Apple II"),
+        ("Apple IIGS - Hard Disks - Games - [PO]", "Apple IIGS"),
     ] {
         assert_eq!(tosec(name), games(platform), "{name}");
         match dat_platform_from_catalogue_names(&[name.to_string()], Some(DatEcosystem::Tosec)) {
