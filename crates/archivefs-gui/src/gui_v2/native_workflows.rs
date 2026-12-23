@@ -25,6 +25,8 @@ mod mesen_stop_tests;
 mod play_once_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
+#[cfg(test)]
+mod screenscraper_row_tests;
 
 #[path = "native_collection.rs"]
 mod native_collection;
@@ -156,6 +158,9 @@ pub(super) struct NativeWorkflows {
     /// When the Play being answered was pressed, and for which game: its BIOS
     /// answers are verified after that.
     play_asked: Option<(i64, std::time::Instant)>,
+    /// What the card showed about PCSX2's BIOS when Play was pressed on this game,
+    /// taken once at the press and kept as long as `play_asked`.
+    play_shown_firmware: Option<(i64, archivefs_core::launch::Pcsx2ExpectedFirmware)>,
     /// The last answer to Play was that its BIOS check is still running.
     waiting_for_bios: bool,
     /// The save check of the current Play press (see `save_choice`).
@@ -187,6 +192,8 @@ pub(super) struct NativeWorkflows {
     saved_source_history: SavedSourceHistory,
     /// The last "can a launch request be built" answer, for the game shown.
     route_truth: std::cell::RefCell<launch_readiness_summary::route_truth::RouteCache>,
+    /// The saved matches Game Details has confirmed since EmuWiz started.
+    confirmed_matches: std::collections::BTreeMap<i64, archivefs_core::VerifiedSystem>,
     /// Whether the shown game's storage is delivering its file right now.
     /// Boxed: `App` holds this state inline, and every byte here is on the
     /// stack of each frame that moves an `App` (a GUI test overflowed).
@@ -452,6 +459,7 @@ pub(super) fn offers_review_identity(input: &launch_readiness_page::LaunchReadin
                 | launch_readiness_page::IdentityUnknownReason::NotConfirmed
                 | launch_readiness_page::IdentityUnknownReason::FolderOnly(_)
                 | launch_readiness_page::IdentityUnknownReason::FolderOnlyNoRoute(_)
+                | launch_readiness_page::IdentityUnknownReason::NotLookedAt { .. }
                 | launch_readiness_page::IdentityUnknownReason::SystemUnknown
                 | launch_readiness_page::IdentityUnknownReason::MediaConflict { .. },
         ) | launch_readiness_page::LaunchReadinessInput::DiscFilesUnresolved(_)
@@ -521,7 +529,10 @@ pub(super) fn identity_next_step(
             "Next step: Choose system sets the system for this game after you review its confirmation. Without a system EmuWiz cannot pick an emulator.",
         ),
         Input::IdentityUnknown(
-            Reason::FolderOnly(_) | Reason::FolderOnlyNoRoute(_) | Reason::SystemUnknown,
+            Reason::FolderOnly(_)
+            | Reason::FolderOnlyNoRoute(_)
+            | Reason::NotLookedAt { .. }
+            | Reason::SystemUnknown,
         ) => (
             CHANGE_SYSTEM_PERMANENTLY,
             "Or change the system permanently: Review identity saves your choice for this game. It then outranks later automatic detection until you choose \"Use the detected system again\".",
@@ -696,6 +707,35 @@ impl NativeWorkflows {
             .clone()
             .filter(|_| verified && game.dat_exact.is_some() && !game.dat_proof_invalidated)
             .map(|system| (game.archive.absolute_path.clone(), system));
+        self.app.catalogued_proof_pending = false;
+    }
+
+    /// Game Details' own answer about `game`'s saved match. While the page is
+    /// still confirming it, whether the system is verified is not known yet,
+    /// which is not the same as "no". One it confirmed before, for the same
+    /// saved match of the same unchanged file, is not awaited again.
+    pub(super) fn note_detail_identity(
+        &mut self,
+        game: &super::library::Game,
+        identity: Option<&super::detail_identity::DetailIdentity>,
+    ) {
+        let id = game.archive.id;
+        let checking = matches!(
+            identity,
+            Some(super::detail_identity::DetailIdentity::Checking)
+        );
+        let verified = identity.is_some_and(|identity| identity.is_verified());
+        self.note_verified_system(game, checking || verified);
+        if checking {
+            self.app.catalogued_proof_pending =
+                self.confirmed_matches.get(&id) != game.verified_system.as_ref();
+        } else if let Some(system) = game.verified_system.as_ref().filter(|_| verified) {
+            if self.confirmed_matches.get(&id) != Some(system) {
+                self.confirmed_matches.insert(id, system.clone());
+            }
+        } else {
+            self.confirmed_matches.remove(&id);
+        }
     }
 
     /// The system the library lists `path` under, as last handed over.
@@ -739,6 +779,7 @@ impl NativeWorkflows {
         self.app.catalogued_platform_source = platform_source;
         // Only [`Self::note_verified_system`] states one, for this row alone.
         self.app.catalogued_verified_system = None;
+        self.app.catalogued_proof_pending = false;
         self.app.catalogued_row_health = Some((
             archive.absolute_path.clone(),
             archive.last_known_health.clone(),
@@ -852,6 +893,7 @@ impl NativeWorkflows {
             setup_for_game: None,
             pending_on_card: false,
             play_asked: None,
+            play_shown_firmware: None,
             waiting_for_bios: false,
             save_check: None,
             save_choice: None,
@@ -865,6 +907,7 @@ impl NativeWorkflows {
             saved_source_history: SavedSourceHistory::default(),
             route_truth: Default::default(),
             source_check: Default::default(),
+            confirmed_matches: Default::default(),
             reload_when_open: None,
             waiting_for_source: false,
             waiting_for_arcade_check: false,
@@ -1192,7 +1235,14 @@ impl NativeWorkflows {
             input,
             launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
                 launch_readiness_page::IdentityUnknownReason::FolderOnly(_)
+                    | launch_readiness_page::IdentityUnknownReason::NotLookedAt { .. }
                     | launch_readiness_page::IdentityUnknownReason::SystemUnknown
+            )
+        );
+        let not_looked_at = matches!(
+            input,
+            launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
+                launch_readiness_page::IdentityUnknownReason::NotLookedAt { .. }
             )
         );
         let trial_systems = if folder_only {
@@ -1347,6 +1397,16 @@ impl NativeWorkflows {
                         .clicked();
                 }
             }
+            if matches!(
+                input,
+                launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+            ) && let Some(waiting) = crate::storage_gate::waiting_text(path)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(waiting);
+                });
+            }
             let panel_enabled = !launch_active && source == LaunchPageSource::Open;
             #[cfg(test)]
             {
@@ -1422,6 +1482,7 @@ impl NativeWorkflows {
             // A folder named for the recorded system: confirm it once for
             // every game in it instead of trying each game.
             if folder_only
+                && !not_looked_at
                 && let Some((_, recorded)) = self
                     .app
                     .catalogued_platform_hint
@@ -1474,8 +1535,13 @@ impl NativeWorkflows {
                 ui.separator();
             }
             if folder_only && !trial_systems.is_empty() {
+                let why = if not_looked_at {
+                    "EmuWiz does not know yet whether this game is still verified, so it will not start it by itself"
+                } else {
+                    "EmuWiz will not start this game on a folder guess alone"
+                };
                 ui.label(format!(
-                    "{TRY_ANYWAY}: EmuWiz will not start this game on a folder guess alone. Pick a system to try it once; you will see a warning, nothing is saved, and later scans are unaffected."
+                    "{TRY_ANYWAY}: {why}. Pick a system to try it once; you will see a warning, nothing is saved, and later scans are unaffected."
                 ));
                 // A ZIP or 7z that is not one cartridge EmuWiz unpacks cannot
                 // be opened for launch from here yet (archive mounting is the
@@ -1995,6 +2061,11 @@ impl NativeWorkflows {
             path,
             self.app.catalogued_scummvm_folder.as_ref(),
         );
+        if summary.status == launch_readiness_summary::ReadinessPresentationState::Checking
+            && let Some(waiting) = crate::storage_gate::waiting_text(path)
+        {
+            summary.explanation = waiting;
+        }
         self.note_source_availability(&mut summary, path, Some(context));
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
@@ -2048,6 +2119,7 @@ impl NativeWorkflows {
             self.waiting_for_arcade_check = false;
             self.rechecking_arcade = false;
             self.play_asked = None;
+            self.play_shown_firmware = None;
             // A "Play once using …" that was waiting leaves nothing behind.
             self.end_play_once();
             return None;
@@ -2094,6 +2166,14 @@ impl NativeWorkflows {
         // on its card for the new answer; every other Play is as before.
         // Decided before anything is cleared: clearing the failed answer turns
         // the card into "Checking" with Play off, and Play must not read that.
+        // What the card showed about the BIOS, taken once here, before anything
+        // is asked or rebuilt, and kept for every attempt of this press.
+        if matches!(
+            action,
+            ReadinessAction::Play | ReadinessAction::PlayOnceInstead
+        ) {
+            self.take_shown_firmware(game_id);
+        }
         let play_was_offered = action == ReadinessAction::Play && self.play_offered(game_id);
         self.rechecking_arcade =
             action == ReadinessAction::Play && self.arcade_check_unfinished(game_id);
@@ -2115,6 +2195,7 @@ impl NativeWorkflows {
             // is pressed again once they pass.
             self.pending_play = None;
             self.play_asked = None;
+            self.play_shown_firmware = None;
         } else if action == ReadinessAction::Play || play_once {
             // Play launches. The Launch page is only the fallback for a plan
             // that needs an emulator choice, is blocked, or changed since.
@@ -2277,6 +2358,15 @@ impl NativeWorkflows {
 
     /// Starts the game through the planner's single safe request, exactly as
     /// Gamer View's Play does. Never picks between equally valid emulators.
+    /// What the card showed about PCSX2's BIOS, taken once at a press.
+    fn take_shown_firmware(&mut self, game_id: i64) {
+        self.play_shown_firmware = self
+            .launch_input_memo
+            .last()
+            .and_then(|shown| launch_readiness_page::pcsx2_firmware_shown(&shown))
+            .map(|shown| (game_id, shown));
+    }
+
     pub(super) fn try_play(&mut self, game_id: i64) -> PlayOutcome {
         use launch_readiness_page::GamerPlayAction;
         if self.selected_game != Some(game_id) {
@@ -2296,6 +2386,11 @@ impl NativeWorkflows {
         if let Some(outcome) = self.source_gate(asked) {
             return outcome;
         }
+        // What the card showed about the BIOS at the press, before the fresh answer.
+        let shown_firmware = self
+            .play_shown_firmware
+            .filter(|(game, _)| *game == game_id)
+            .map(|(_, shown)| shown);
         let (input, firmware) = self.play_input(asked);
         self.waiting_for_bios = false;
         self.waiting_for_arcade_check = false;
@@ -2307,6 +2402,7 @@ impl NativeWorkflows {
             }
             LaunchAnswer::Failed => {
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 self.play_check_failed = Some(game_id);
                 return PlayOutcome::Blocked;
             }
@@ -2321,9 +2417,11 @@ impl NativeWorkflows {
                 // An earlier launch still waits for its RetroArch to close:
                 // the Launch page says which and what helps.
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 PlayOutcome::Blocked
             }
-            GamerPlayAction::Launch(request) => {
+            GamerPlayAction::Launch(mut request) => {
+                launch_readiness_page::keep_shown_firmware(&mut request, shown_firmware);
                 // The save beside the game moved on: the person chooses first.
                 let context = self.context.clone();
                 if !self.save_choice_clear(&context, game_id, asked, &request) {
@@ -2335,6 +2433,7 @@ impl NativeWorkflows {
                     return PlayOutcome::Waiting;
                 }
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 // Stage B: cheats saved for this game in Game Details (those
                 // turned on start on, the others can be switched on later):
                 // the canonical cheat launch with the person's own RetroArch
@@ -2383,6 +2482,7 @@ impl NativeWorkflows {
             }
             GamerPlayAction::BlockedTyped(_) => {
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 PlayOutcome::Blocked
             }
         }
@@ -2660,6 +2760,7 @@ impl NativeWorkflows {
             }
             Answer::Known(result) if !result.availability.playable() => {
                 self.play_asked = None;
+                self.play_shown_firmware = None;
                 self.source_refused = true;
                 Some(PlayOutcome::Blocked)
             }
@@ -4558,7 +4659,12 @@ impl NativeWorkflows {
     pub(super) fn show_metadata_tools(
         &mut self,
         ui: &mut egui::Ui,
-        selected: Option<(i64, &Path)>,
+        selected: Option<(
+            i64,
+            &archivefs_core::PersistedArchive,
+            &str,
+            Option<&archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+        )>,
         activity: &mut Activity,
     ) -> bool {
         let context = ui.ctx().clone();
@@ -4570,7 +4676,8 @@ impl NativeWorkflows {
                 self.app.screenscraper_enrichment.is_running(),
             );
         });
-        if let Some((game_id, path)) = selected {
+        if let Some((game_id, archive, title, existing)) = selected {
+            let path = archive.absolute_path.as_path();
             self.select(path);
             let record = match &self.app.state {
                 LoadState::Ready(data) => data
@@ -4585,37 +4692,77 @@ impl NativeWorkflows {
                 LoadState::Error(_) => None,
             }
             .cloned();
-            if let Some(record) = record {
-                let existing = self
-                    .app
-                    .database_state
-                    .snapshot()
-                    .and_then(|snapshot| snapshot.screenscraper_enrichments.get(&game_id))
-                    .cloned();
-                if let Some(
-                    crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply {
-                        archive_id,
-                        values,
-                        receipt,
+            {
+                // What the row on screen says was accepted, not another copy.
+                let existing = existing.cloned();
+                // The Blue window holds no live records: the library row is
+                // the game, as it is for the cheat library above.
+                let subject = record.as_ref().map_or_else(
+                    || {
+                        crate::screenscraper_enrichment_page::EnrichmentSubject::from_library_row(
+                            path.to_path_buf(),
+                            title,
+                            existing.as_ref(),
+                        )
                     },
-                ) = crate::screenscraper_enrichment_page::show(
+                    crate::screenscraper_enrichment_page::EnrichmentSubject::from_record,
+                );
+                let action = crate::screenscraper_enrichment_page::show(
                     ui,
                     &mut self.app.screenscraper_enrichment,
                     &self.app.screenscraper_page,
-                    &record,
+                    &subject,
                     game_id,
+                    Some(archive),
                     existing.as_ref(),
-                ) {
-                    self.app
-                        .apply_screenscraper_enrichment(context, archive_id, values, receipt);
-                    changed = self
-                        .app
-                        .feedback
-                        .as_ref()
-                        .is_some_and(|feedback| feedback.succeeded);
+                );
+                if let Some(action) = action {
+                    use crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction as Act;
+                    let what = match &action {
+                        Act::Apply { .. } => "Applying metadata",
+                        Act::Undo { .. } | Act::UndoBatch { .. } => "Undoing metadata",
+                    };
+                    let job = activity.queue(what, self.selected_route(), false);
+                    activity.start(job);
+                    match action {
+                        Act::Apply {
+                            values, receipt, ..
+                        } => {
+                            // By id, and only if the game and its earlier
+                            // accepted metadata are still what the person
+                            // saw when the look-up started.
+                            let looked_up = self.app.screenscraper_enrichment.looked_up.clone();
+                            let (expected, prior) = looked_up
+                                .as_ref()
+                                .map_or((archive, existing.as_ref()), |seen| {
+                                    (&seen.archive, seen.prior.as_ref())
+                                });
+                            self.app.apply_screenscraper_enrichment_if_current(
+                                context, expected, prior, values, receipt,
+                            );
+                        }
+                        Act::Undo {
+                            archive_id,
+                            receipt,
+                        } => {
+                            self.app
+                                .undo_screenscraper_enrichment(context, archive_id, &receipt);
+                        }
+                        Act::UndoBatch { applied } => {
+                            self.app.undo_screenscraper_batch(context, &applied);
+                        }
+                    }
+                    let feedback = self.app.feedback.as_ref();
+                    let error = feedback
+                        .filter(|feedback| !feedback.succeeded)
+                        .map(|feedback| feedback.message.clone());
+                    activity.finish(
+                        job,
+                        feedback.map_or_else(String::new, |feedback| feedback.message.clone()),
+                        error,
+                    );
+                    changed = feedback.is_some_and(|feedback| feedback.succeeded);
                 }
-            } else {
-                ui.label("Loading the selected game's provider-safe metadata identity…");
             }
         }
         self.observe_metadata_activity(activity);
@@ -6057,10 +6204,10 @@ impl NativeWorkflows {
         // What the catalogue says about this file, and a one-launch choice.
         self.app.catalogued_platform_hint.hash(&mut hasher);
         self.app.catalogued_platform_source.hash(&mut hasher);
-        self.app
-            .catalogued_verified_system
-            .as_ref()
-            .and_then(|(path, system)| system.current_for(path))
+        self.app.catalogued_verified_system.hash(&mut hasher);
+        self.selected
+            .as_deref()
+            .map(|path| self.app.verified_system_now(path))
             .hash(&mut hasher);
         self.app.catalogued_row_health.hash(&mut hasher);
         self.app.catalogued_loose_content.hash(&mut hasher);
@@ -6340,6 +6487,9 @@ mod launch_recovery_tests;
 #[cfg(test)]
 #[path = "native_workflows/saved_sources_tests.rs"]
 mod saved_sources_tests;
+#[cfg(test)]
+#[path = "native_workflows/shown_firmware_tests.rs"]
+mod shown_firmware_tests;
 #[cfg(test)]
 #[path = "native_workflows/source_availability_tests.rs"]
 mod source_availability_tests;

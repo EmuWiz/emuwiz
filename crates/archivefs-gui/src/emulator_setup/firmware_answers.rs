@@ -149,7 +149,8 @@ fn stamp(paths: &[PathBuf], wall_now: SystemTime) -> Option<Vec<Watched>> {
     let unsettled = |identity: &Option<FileIdentity>| {
         identity.is_some_and(|identity| identity.newer_than(settled_before))
     };
-    let gate = archivefs_core::bounded_paths::PathGate::new();
+    // Its own wait for every look, local or remote, also for a local link to a hung mount.
+    let gate = archivefs_core::patch_manager::BoundedPathGate::new();
     let mut stamps = Vec::with_capacity(paths.len());
     for path in paths {
         // Every look at the disk goes through the shared bounded gate: a

@@ -12,6 +12,7 @@ use super::super::{
 };
 use archivefs_core::dat::auto_catalogues::eligible_lists;
 use archivefs_core::dat::catalogue_support::platform_catalogue_support;
+use archivefs_core::dat::library_verification::EXACT_NOT_WHOLE;
 use eframe::egui;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -97,6 +98,9 @@ const OTHER_CHECK_RUNS: &str =
 /// shows by itself.
 fn unsaved_answer(finished: &game_dat_check::Finished) -> Option<String> {
     let because = match &finished.finding {
+        Finding::NotChecked(reason) if reason == EXACT_NOT_WHOLE => {
+            return Some(format!("{reason}."));
+        }
         Finding::NotChecked(reason) => {
             return Some(format!("This game could not be checked: {reason}."));
         }

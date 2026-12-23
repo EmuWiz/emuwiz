@@ -1154,6 +1154,7 @@ pub(crate) fn app_for_operation_tests() -> ArchiveFsApp {
         catalogued_platform_hint: None,
         catalogued_platform_source: None,
         catalogued_verified_system: None,
+        catalogued_proof_pending: false,
         launch_system_trial: None,
         launch_remember_choice: None,
         launch_remember_error: None,
@@ -1431,7 +1432,7 @@ fn row_for(record: &ArchiveRecord) -> ArchiveRow {
     ArchiveRow::new(record, &status)
 }
 
-fn persisted_archive(path: PathBuf, missing: bool) -> PersistedArchive {
+pub(crate) fn persisted_archive(path: PathBuf, missing: bool) -> PersistedArchive {
     PersistedArchive {
         id: 1,
         source_folder_id: 1,
