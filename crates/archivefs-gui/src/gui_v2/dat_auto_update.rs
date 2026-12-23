@@ -474,10 +474,10 @@ fn add_lists_for_the_library() -> Vec<String> {
     // The person's switch "Add compatible catalogues automatically": off
     // means nothing is added, and nothing is recorded as offered.
     let Ok(files) = Files::of_the_person() else {
-        return;
+        return Vec::new();
     };
     if !AutoState::load(&files.journal).is_ok_and(|state| state.enabled) {
-        return;
+        return Vec::new();
     }
     let Some(counts) = archivefs_core::default_database_path()
         .ok()
