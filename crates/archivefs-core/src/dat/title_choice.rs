@@ -158,6 +158,52 @@ fn name_agrees(file_name: &str, entry: &str) -> bool {
     wanted.iter().all(|word| have.contains(word))
 }
 
+/// Why a saved "evidence disagrees" result offers nothing to choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoChoiceKind {
+    /// The only catalogue records for the file's exact contents are ones the
+    /// catalogue itself marks `baddump` or `nodump`.
+    BadDump,
+    /// A disc whose first track matches a catalogue disc but whose other
+    /// tracks do not, or whose catalogue entry marks a track as a bad dump.
+    PartOfDisc,
+    /// Any other disagreement: the saved detail is shown as it is.
+    Other,
+}
+
+/// Which kind of "evidence disagrees" a saved result is, read from the words
+/// the audit saves (the constants live beside the code that writes them).
+pub fn no_choice_kind(identity: &PersistedLibraryDatIdentity) -> Option<NoChoiceKind> {
+    let DatVerificationState::Conflicting { detail } = &identity.verification_state else {
+        return None;
+    };
+    Some(if detail.contains(super::audit::UNVERIFIABLE_MARK) {
+        NoChoiceKind::BadDump
+    } else if detail == super::chd_track_audit::FIRST_TRACK_ONLY
+        || detail == super::chd_track_audit::TRACK_BAD_DUMP
+    {
+        NoChoiceKind::PartOfDisc
+    } else {
+        NoChoiceKind::Other
+    })
+}
+
+/// The one sentence for a result with nothing to choose, true for the case and
+/// never asking for a decision. `None` when the result is not a disagreement.
+/// It promises nothing the catalogue was not asked.
+pub fn no_choice_sentence(identity: &PersistedLibraryDatIdentity) -> Option<String> {
+    Some(match no_choice_kind(identity)? {
+        NoChoiceKind::BadDump => "The catalogue knows this exact file, but lists it as a bad dump, so EmuWiz does not mark it as verified. You can still play it.".to_string(),
+        NoChoiceKind::PartOfDisc => "Only the first track matches the disc in the catalogue; the others differ, so the disc is not verified. It may be another version of the game or an incomplete copy.".to_string(),
+        NoChoiceKind::Other => match &identity.verification_state {
+            DatVerificationState::Conflicting { detail } => {
+                format!("The evidence disagrees: {detail}.")
+            }
+            _ => return None,
+        },
+    })
+}
+
 impl PersistedLibraryDatIdentity {
     /// This result with `title` chosen by the person. Only an exact-bytes match
     /// with several entries can be settled this way. The result is the same

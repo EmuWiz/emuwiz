@@ -26,6 +26,14 @@ use crate::dat::sources::audit_run::AuditedFileHashes;
 use crate::identity_source::hashing::{FileFingerprint, HashRefusal, LocalHashes, hash_file};
 use crate::safe_read::{SafeFile, TrustedRoots, open_bounded_read};
 
+/// The saved reason when a disc matches a catalogue entry that marks a track as
+/// a bad dump or not dumped. Read back by [`crate::dat::title_choice::no_choice_kind`].
+pub(crate) const TRACK_BAD_DUMP: &str =
+    "The disc matches a catalogue entry that marks a track as a bad dump or not dumped";
+/// The saved reason when only the first track matches a catalogue disc.
+pub(crate) const FIRST_TRACK_ONLY: &str =
+    "The first track matches a catalogue disc, but the disc's other tracks do not";
+
 /// What the identity says the match rests on: every track's SHA-1.
 pub const TRACK_SHA1: &str = "track-sha1";
 
@@ -206,13 +214,10 @@ fn judge(observed: &[ObservedTrack], games: &[DatGameEntry], index: &DatIndex) -
         .collect();
     match matched.as_slice() {
         [] if !flagged.is_empty() => AuditVerdict::Ambiguous {
-            detail:
-                "The disc matches a catalogue entry that marks a track as a bad dump or not dumped"
-                    .into(),
+            detail: TRACK_BAD_DUMP.into(),
         },
         [] => AuditVerdict::Ambiguous {
-            detail: "The first track matches a catalogue disc, but the disc's other tracks do not"
-                .into(),
+            detail: FIRST_TRACK_ONLY.into(),
         },
         [game] => AuditVerdict::Exact {
             game_name: game.name.clone(),

@@ -46,6 +46,12 @@ use serde::Serialize;
 
 use super::index::DatIndex;
 
+/// The words a saved reason uses when the only records matching a file are ones
+/// the catalogue itself marks `nodump` or `baddump`. Read back by
+/// [`crate::dat::title_choice::no_choice_kind`], so the text and its reader
+/// cannot drift.
+pub(crate) const UNVERIFIABLE_MARK: &str = "marked unverifiable";
+
 /// The outcome of comparing a single known file against a DAT index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -434,7 +440,7 @@ pub(crate) fn audit_one(known: &KnownFileEvidence, index: &DatIndex) -> AuditVer
         return AuditVerdict::Ambiguous {
             detail: format!(
                 "the only catalogue record(s) matching this file's cryptographic hash are \
-                 marked unverifiable: {}; a bad dump or a missing dump is never a verified \
+                 {UNVERIFIABLE_MARK}: {}; a bad dump or a missing dump is never a verified \
                  identity",
                 crypto.unverifiable_detail()
             ),
@@ -500,7 +506,7 @@ pub(crate) fn audit_one(known: &KnownFileEvidence, index: &DatIndex) -> AuditVer
                     .join("; ");
                 return AuditVerdict::Ambiguous {
                     detail: format!(
-                        "CRC32 {normalised} matches only catalogue record(s) marked unverifiable: \
+                        "CRC32 {normalised} matches only catalogue record(s) {UNVERIFIABLE_MARK}: \
                          {detail}; a bad dump or a missing dump is never a verified identity"
                     ),
                 };

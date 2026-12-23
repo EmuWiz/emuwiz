@@ -175,3 +175,31 @@ fn the_choice_stays_when_another_catalogue_lists_the_same_bytes_under_a_third_ti
     grown.ambiguous_candidates.push("Mid-Garts (Korea)".into());
     assert!(chosen.keeps_choice_over(&grown));
 }
+
+fn conflicting(detail: &str) -> PersistedLibraryDatIdentity {
+    let mut identity = same_bytes();
+    identity.verification_state = DatVerificationState::Conflicting {
+        detail: detail.to_string(),
+    };
+    identity
+}
+
+#[test]
+fn a_bad_dump_or_a_part_of_a_disc_offers_no_choice_and_says_why() {
+    // The wording the audits really save.
+    let bad = conflicting(&format!(
+        "the only catalogue record(s) matching this file's cryptographic hash are {}: Driv3r [b]",
+        crate::dat::audit::UNVERIFIABLE_MARK
+    ));
+    assert_eq!(no_choice_kind(&bad), Some(NoChoiceKind::BadDump));
+    assert!(no_choice_sentence(&bad).unwrap().contains("bad dump"));
+    let disc = conflicting(crate::dat::chd_track_audit::FIRST_TRACK_ONLY);
+    assert_eq!(no_choice_kind(&disc), Some(NoChoiceKind::PartOfDisc));
+    assert!(no_choice_sentence(&disc).unwrap().contains("first track"));
+    let other = conflicting("sizes differ");
+    assert_eq!(no_choice_kind(&other), Some(NoChoiceKind::Other));
+    // Never a decision, and nothing for a result that is not a disagreement.
+    assert!(!no_choice_sentence(&bad).unwrap().contains("choose"));
+    assert_eq!(no_choice_kind(&same_bytes()), None);
+    assert!(match_case(&bad, "x.gba").is_none());
+}
