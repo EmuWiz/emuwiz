@@ -339,8 +339,11 @@ fn an_unknown_floppy_image_has_its_fs_uae_without_a_live_record() {
     computer.set(Some((roots, database)));
     let input = game.input();
     computer.set(None);
-    assert!(
-        candidate_of("fsuae", &input).is_some(),
-        "FS-UAE is offered for the disk"
+    let candidate = candidate_of("fsuae", &input).expect("FS-UAE is offered for the disk");
+    assert_ne!(
+        candidate.readiness,
+        LaunchReadiness::Blocked,
+        "{:?}",
+        candidate.blockers
     );
 }
