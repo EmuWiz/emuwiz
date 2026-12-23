@@ -606,8 +606,7 @@ fn status_line(
     // something the status does not: "Verified · DAT: Not checked" and
     // "Verified · DAT: Verified" were two statements about one question.
     let dat = game.dat_identity_summary();
-    let redundant = dat == "Not checked" || (dat == "Verified" && status == "Verified");
-    if !redundant {
+    if super::status_words::dat_adds_something(status, dat) {
         job.append(
             &format!("  ·  DAT: {dat}"),
             0.0,
@@ -625,17 +624,6 @@ fn status_line(
         overflow_character: Some('…'),
     };
     job
-}
-
-/// What the card's one status rests on, for the hover text: the identity
-/// state and the catalogue result, in plain words. Nothing here changes what
-/// the card says is verified.
-fn status_hover(game: &Game) -> String {
-    format!(
-        "Identity: {}. Catalogue (DAT): {}.",
-        game.identity_summary(),
-        game.dat_identity_summary()
-    )
 }
 
 /// A title clamped to two lines so every card is the same height.
@@ -2472,7 +2460,7 @@ impl App {
                     .wrap()
                     .selectable(false),
                 )
-                .on_hover_text(status_hover(game));
+                .on_hover_text(super::status_words::hover(game));
             // The star stays usable while games are multi-selected; it sits
             // beside the selection tick, never under it.
             if !self.batch_selecting {
@@ -2601,7 +2589,7 @@ impl App {
                     .wrap()
                     .selectable(false),
                 )
-                .on_hover_text(status_hover(game));
+                .on_hover_text(super::status_words::hover(game));
             });
             // Centred in the row, so below the selection tick in its corner.
             if !self.batch_selecting {
@@ -2690,7 +2678,7 @@ impl App {
                                             ))
                                             .wrap()
                                             .selectable(false),
-                                        ).on_hover_text(status_hover(game));
+                                        ).on_hover_text(super::status_words::hover(game));
                                         this.game_collection_actions(ui, id, &game.title);
                                     },
                                 );
@@ -2721,7 +2709,7 @@ impl App {
                                         ))
                                         .wrap()
                                         .selectable(false),
-                                    ).on_hover_text(status_hover(game));
+                                    ).on_hover_text(super::status_words::hover(game));
                                 } else {
                                     ui.label(
                                         RichText::new(&game.platform).color(theme::SECONDARY_TEXT),

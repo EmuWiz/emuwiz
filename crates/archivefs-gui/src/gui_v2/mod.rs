@@ -237,6 +237,7 @@ mod setup_portability;
 mod shared_scroll_tests;
 mod shortcuts;
 mod simple_shell;
+mod status_words;
 mod single_file_restore;
 mod source_impact;
 mod sources_providers;
