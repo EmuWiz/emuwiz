@@ -1,5 +1,4 @@
-//! PCSX2's BIOS folder is looked at for a PS2 game and for no other game, also
-//! when the game's system is known only from its folder.
+//! PCSX2's BIOS folder is looked at for a PS2 game and for no other game.
 use super::*;
 use std::time::{Duration, Instant};
 
@@ -54,8 +53,10 @@ impl Ps2Fixture {
         }
     }
 
-    /// The input as the card builds it, for a game whose folder says `system`.
-    fn build(&self, system: &'static str) {
+    /// The input as the card builds it, for a game whose folder says `system`
+    /// and whose catalogue match verifies it as the system `id`: the card
+    /// reaches the emulator checks only once the system is resolved.
+    fn build(&self, system: &'static str, id: &'static str) {
         let iso = self.iso.clone();
         let hint = move |p: &Path| (p == iso).then(|| system.to_string());
         let _ = ReadinessSources {
@@ -72,7 +73,7 @@ impl Ps2Fixture {
             is_arcade_set_directory: &|_| false,
             platform_hint: &hint,
             platform_source: &|_| None,
-            verified_system: &|_| None,
+            verified_system: &|_| Some(id),
             verified_then_changed: &|_| None,
             system_trial: &|_| None,
             remembered_system: &|_| None,
@@ -84,14 +85,14 @@ impl Ps2Fixture {
 }
 
 #[test]
-fn a_game_known_only_from_its_folder_as_ps2_keeps_its_bios_answer() {
+fn a_resolved_ps2_game_gets_its_bios_answer() {
     let fixture = Ps2Fixture::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while fixture.readiness.pcsx2_bios_cache.computed() == 0 {
-        fixture.build("PlayStation 2");
+        fixture.build("PlayStation 2", "PS2");
         assert!(
             Instant::now() < deadline,
-            "no BIOS answer for a PS2 game known by its folder"
+            "no BIOS answer for a resolved PS2 game"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -100,8 +101,9 @@ fn a_game_known_only_from_its_folder_as_ps2_keeps_its_bios_answer() {
 #[test]
 fn a_game_of_another_system_never_makes_the_page_look_at_pcsx2s_bios_folder() {
     let fixture = Ps2Fixture::new();
-    for _ in 0..10 {
-        fixture.build("PSP");
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        fixture.build("PSP", "PSP");
         std::thread::sleep(Duration::from_millis(30));
     }
     assert_eq!(fixture.readiness.pcsx2_bios_cache.computed(), 0);
