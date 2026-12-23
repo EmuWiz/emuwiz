@@ -41,6 +41,10 @@ pub enum ConfirmOutcome {
     Conflict { platform: String, source: String },
 }
 
+/// A game, the system its folder name gave it, and what it had before
+/// (platform, source).
+pub type FolderNameChange = (i64, String, Option<(String, String)>);
+
 impl Database {
     /// Present games whose path is inside `folder` (any depth).
     pub fn games_in_folder(&self, folder: &Path) -> Result<Vec<FolderGame>> {
@@ -164,7 +168,7 @@ impl Database {
     pub fn set_from_folder_names(
         &mut self,
         names: &[(i64, String)],
-    ) -> Result<Vec<(i64, String, Option<(String, String)>)>> {
+    ) -> Result<Vec<FolderNameChange>> {
         self.write_batch(|db| {
             let mut done = Vec::new();
             for (archive_id, platform) in names {
@@ -201,10 +205,7 @@ impl Database {
     /// system that call gave it goes back to what it had; any other game
     /// (chosen, identified or changed since) is left alone. Returns how many
     /// went back.
-    pub fn restore_before_folder_names(
-        &mut self,
-        items: &[(i64, String, Option<(String, String)>)],
-    ) -> Result<usize> {
+    pub fn restore_before_folder_names(&mut self, items: &[FolderNameChange]) -> Result<usize> {
         self.write_batch(|db| {
             let mut restored = 0;
             for (archive_id, platform, previous) in items {

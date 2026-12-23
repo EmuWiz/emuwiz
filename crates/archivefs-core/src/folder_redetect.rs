@@ -269,7 +269,7 @@ pub fn undo(database: &mut Database, database_path: &Path, store: &Path) -> crat
             .collect();
         restored += folders::undo(database, store, &names)?;
     }
-    let items: Vec<(i64, String, Option<(String, String)>)> = record
+    let items: Vec<crate::database::confirmed_folders::FolderNameChange> = record
         .last
         .items
         .iter()
