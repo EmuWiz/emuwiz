@@ -951,6 +951,11 @@ impl NativeWorkflows {
             // Active covers the whole time a game is played: drawing at full
             // speed for that long takes processor time from the emulator.
             context.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if self.app.launch_retroarch.waiting_for_close().is_some() {
+            // An ended launch still waiting for its RetroArch to close, or
+            // still saving and putting its files away, is polled about once
+            // a second, whatever page is open.
+            context.request_repaint_after(std::time::Duration::from_secs(1));
         }
         self.observe_launch_activity(activity);
         self.observe_readiness_activity_now(activity);
@@ -1028,6 +1033,13 @@ impl NativeWorkflows {
                     && self.app.launch_standalone.was_cancelled()
                 {
                     "Cancelled before the game started. Your ZIP was not changed.".into()
+                } else if matches!(self.launch_kind, Some(LaunchKind::RetroArch))
+                    && self.app.launch_retroarch.crash_words().is_some()
+                {
+                    // Not "finished": the emulator crashed (RetroArch's own
+                    // output and how it ended are on the game's page).
+                    "The emulator stopped unexpectedly. See the game's page for what happened."
+                        .into()
                 } else if error.is_some() {
                     "The game could not be launched safely.".into()
                 } else {
@@ -1279,6 +1291,14 @@ impl NativeWorkflows {
                     ui,
                     crate::emulator_setup::chosen_copy::COPIES_CHANGED,
                     "Nothing was saved. The card now shows the copies EmuWiz finds.",
+                    crate::ui::components::StatusTone::Warning,
+                );
+            }
+            if self.app.launch_retroarch.waiting_for_close().is_some() {
+                crate::ui::components::banner(
+                    ui,
+                    "No other RetroArch game can be started yet",
+                    &self.app.launch_retroarch.busy_hint(),
                     crate::ui::components::StatusTone::Warning,
                 );
             }
@@ -2296,6 +2316,17 @@ impl NativeWorkflows {
             }
         }
         match launch_readiness_page::gamer_play_action(&input) {
+            GamerPlayAction::Launch(request)
+                if matches!(
+                    &*request,
+                    launch_readiness_page::TypedLaunchRequest::RetroArch(..)
+                ) && self.app.launch_retroarch.waiting_for_close().is_some() =>
+            {
+                // An earlier launch still waits for its RetroArch to close:
+                // the Launch page says which and what helps.
+                self.play_asked = None;
+                PlayOutcome::Blocked
+            }
             GamerPlayAction::Launch(request) => {
                 // The save beside the game moved on: the person chooses first.
                 let context = self.context.clone();
@@ -2503,10 +2534,30 @@ impl NativeWorkflows {
         let view = launch_readiness_summary::compact(summary, self.selected_checksum_pending());
         if self.pending_on_card && self.play_waits_for_arcade_check() {
             launch_readiness_summary::compact_while_play_checks(view)
+        } else if let Some(reason) = self.card_play_wait_reason() {
+            launch_readiness_summary::compact_while_play_waits(view, reason)
         } else if self.selected_checksum_running() {
             launch_readiness_summary::compact_while_reading_whole_file(view)
         } else {
             view
+        }
+    }
+
+    /// What a Play pressed on the card is waiting for, in words, so the card
+    /// shows it was pressed (storage, firmware or a save question), `None`
+    /// when it waits for nothing of these.
+    fn card_play_wait_reason(&self) -> Option<&'static str> {
+        if !self.pending_on_card {
+            return None;
+        }
+        if self.play_waits_for_source() {
+            Some("Checking that the game's storage is available. The game starts when it is.")
+        } else if self.play_waits_for_bios() {
+            Some("Checking the emulator's firmware. The game starts when that is done.")
+        } else if self.play_waits_for_save() || self.play_waits_for_disc_saves() {
+            Some("Checking the saves for this game. You may be asked a question first.")
+        } else {
+            None
         }
     }
 
@@ -6157,7 +6208,14 @@ impl NativeWorkflows {
 
     fn launch_failure(&self) -> Option<String> {
         match self.launch_kind {
-            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_detail(),
+            Some(LaunchKind::RetroArch) => {
+                self.app.launch_retroarch.failure_detail().or_else(|| {
+                    self.app
+                        .launch_retroarch
+                        .crash_words()
+                        .map(|what| format!("RetroArch stopped unexpectedly: {what}."))
+                })
+            }
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_detail(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_detail(),
             Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_detail(),
@@ -6171,7 +6229,14 @@ impl NativeWorkflows {
         technical: String,
     ) -> launch_readiness_summary::LaunchFailure {
         let message = match self.launch_kind {
-            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_message(),
+            Some(LaunchKind::RetroArch) => {
+                self.app.launch_retroarch.failure_message().or_else(|| {
+                    self.app
+                        .launch_retroarch
+                        .crash_words()
+                        .map(|_| "The emulator stopped unexpectedly.")
+                })
+            }
             Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_message(),
             Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_message(),
             Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_message(),
@@ -6964,8 +7029,8 @@ mod lifecycle_setup_journey_tests {
         LIFECYCLE_AFTER_FORGET, LIFECYCLE_FORGET_BUTTON, LifecycleChoiceAction,
         lifecycle_choice_is_launchable, lifecycle_flatpak_note, lifecycle_forget_action,
         lifecycle_forget_clears_program, lifecycle_forget_offered, lifecycle_program_after_choice,
-        lifecycle_setup_installations, lifecycle_setup_view, lifecycle_stale_sentence,
-        lifecycle_use_button,
+        lifecycle_program_setting_emulator, lifecycle_setup_installations, lifecycle_setup_view,
+        lifecycle_stale_sentence, lifecycle_use_button,
     };
 
     /// A choice that is saved never reads as "EmuWiz picks another now":
@@ -7256,6 +7321,30 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
+    /// After a restart the saved program setting names the chosen copy under
+    /// another kind than the scan does, so the scan calls it broken. The
+    /// choice itself is found, so the card must not say "Needs attention".
+    #[test]
+    fn a_chosen_copy_that_is_found_never_needs_attention_after_a_restart() {
+        for (emulator_id, app_id) in ASSESSED {
+            let mut scanned = native_and_flatpak(emulator_id, app_id);
+            scanned.state = LifecycleState::Broken;
+            scanned.stale_selected = true;
+            let chosen = choices(
+                emulator_id,
+                Choice::Path {
+                    path: native_path(emulator_id),
+                },
+            );
+            let view = lifecycle_setup_view(&[scanned.clone()], &chosen);
+            assert!(!view[0].stale_selected, "{emulator_id}");
+            assert_eq!(view[0].state, LifecycleState::MultipleInstallations);
+            let text = render(&[scanned], &chosen);
+            assert!(!text.contains("Needs attention"), "{emulator_id}\n{text}");
+            assert_eq!(text.matches(SELECTED).count(), 1, "{emulator_id}\n{text}");
+        }
+    }
+
     #[test]
     fn a_chosen_copy_that_is_gone_offers_both_copies() {
         for (emulator_id, app_id) in ASSESSED {
@@ -7384,8 +7473,9 @@ mod lifecycle_setup_journey_tests {
         }
     }
 
-    /// Before Forget, the card says only what is certain: EmuWiz goes back to
-    /// picking automatically. It never counts copies (which copy Play then
+    /// Before Forget, the card says only what is certain: forgetting the
+    /// choice lets EmuWiz pick automatically again (while it is saved, Play
+    /// starts only the chosen copy). It never counts copies (which copy Play then
     /// starts is the finders' answer: mGBA or Azahar off `PATH`, opt-in
     /// Mesen, two copies of one kind), so whatever is installed, chosen or
     /// gone, the line is the same.
@@ -7412,10 +7502,44 @@ mod lifecycle_setup_journey_tests {
         for (projection, chosen) in [(&both, &native), (&one, &gone), (&none, &gone)] {
             let text = render(std::slice::from_ref(projection), chosen);
             assert!(text.contains(LIFECYCLE_AFTER_FORGET), "{text}");
-            assert!(!text.contains("If you forget this choice"), "{text}");
+            assert!(
+                LIFECYCLE_AFTER_FORGET.starts_with("If you forget this choice"),
+                "{text}"
+            );
             assert!(!text.contains("Play will then use"), "{text}");
             assert!(!text.contains("Play will ask you"), "{text}");
         }
+    }
+
+    /// Forget for xemu clears its program setting as for every program
+    /// emulator, so Play picks automatically, as Setup then says, and never
+    /// falls back to the old program. Applied to in-memory settings, as
+    /// `lifecycle_forget` applies it; nothing is pressed or written.
+    #[test]
+    fn forget_for_xemu_clears_its_program_so_play_picks_automatically() {
+        use crate::emulator_setup::readiness_input::xemu_play_program;
+        use crate::emulator_setup_overrides::{EmulatorPathOverrides, OverridableEmulator};
+        use archivefs_core::emulator_install_choice::set_in_memory_for_test;
+        let old = PathBuf::from("/opt/emuwiz-journey-fixture/xemu-kvm");
+        let mut overrides = EmulatorPathOverrides::default();
+        overrides.set_executable_in_memory(OverridableEmulator::Xemu, Some(old.clone()));
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: old.clone() }));
+        let before = xemu_play_program(overrides.executable(OverridableEmulator::Xemu));
+        assert_eq!(before.as_deref(), Some(old.as_path()));
+
+        // Forget: the choice goes, and the program setting it names.
+        set_in_memory_for_test("xemu", None);
+        let cleared = lifecycle_program_setting_emulator("xemu");
+        assert_eq!(cleared, Some(OverridableEmulator::Xemu));
+        overrides.set_executable_in_memory(OverridableEmulator::Xemu, None);
+        assert_eq!(overrides.executable(OverridableEmulator::Xemu), None);
+        // Play's copy is the automatic one: no program is forced on it.
+        let after = xemu_play_program(overrides.executable(OverridableEmulator::Xemu));
+        assert_eq!(after, None);
+        assert_eq!(
+            LIFECYCLE_AFTER_FORGET,
+            "If you forget this choice, EmuWiz goes back to picking automatically."
+        );
     }
 
     /// Before Forget the card says it also clears the program set in EmuWiz,
@@ -7469,7 +7593,7 @@ mod lifecycle_setup_journey_tests {
             ),
             Some((OverridableEmulator::Pcsx2, None))
         );
-        // No program setting kept (melonDS), or left alone (xemu): no line.
+        // No program setting kept (melonDS): no line.
         assert_eq!(
             lifecycle_program_after_choice(
                 "melonDS",
@@ -7484,7 +7608,10 @@ mod lifecycle_setup_journey_tests {
             OverridableEmulator::Xemu,
             Some(PathBuf::from("/opt/emuwiz-journey-fixture/xemu")),
         );
-        assert_eq!(lifecycle_forget_clears_program("xemu", &xemu), None);
+        assert_eq!(
+            lifecycle_forget_clears_program("xemu", &xemu),
+            Some("This also clears the program set for xemu in EmuWiz.".into())
+        );
 
         // On the card: only with the setting, and only beside Forget.
         let text = render(&projections, &native);
@@ -7718,10 +7845,12 @@ fn lifecycle_stale_sentence(note: Option<&crate::emulator_install_choice::Chosen
 
 /// "Forget this choice": the saved choice goes (only the choices file is
 /// written), and for an emulator that keeps its own program setting that
-/// setting is cleared too, as "Use this installation" sets it. xemu's own
-/// program setting is left as it is (its drive handling is on hold). The
+/// setting is cleared too, as "Use this installation" sets it (xemu too:
+/// only its program path, never its drive, EEPROM or settings). The
 /// reason, when the choice could not be forgotten.
 fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String> {
+    app.emulator_readiness
+        .note_xemu_drive_before_choice(emulator_id);
     if let Err(reason) = crate::emulator_install_choice::forget(emulator_id) {
         return Some(reason);
     }
@@ -7734,14 +7863,12 @@ fn lifecycle_forget(app: &mut ArchiveFsApp, emulator_id: &str) -> Option<String>
 }
 
 /// The emulator whose own EmuWiz program setting "Forget this choice" also
-/// clears: one that keeps such a setting, xemu left out (on hold).
+/// clears: one that keeps such a setting. Play would otherwise fall back to
+/// that program while Emulator Setup shows nothing chosen.
 fn lifecycle_program_setting_emulator(
     emulator_id: &str,
 ) -> Option<crate::emulator_setup_overrides::OverridableEmulator> {
-    overridable_emulator(emulator_id).filter(|emulator| {
-        *emulator != crate::emulator_setup_overrides::OverridableEmulator::Xemu
-            && emulator.supports_executable_override()
-    })
+    overridable_emulator(emulator_id).filter(|emulator| emulator.supports_executable_override())
 }
 
 /// Said before "Forget this choice" is pressed, when a program is set for
@@ -8167,6 +8294,8 @@ fn choose_binding(
     let Some(choice) = crate::emulator_install_choice::Choice::for_binding(binding) else {
         return;
     };
+    app.emulator_readiness
+        .note_xemu_drive_before_choice(emulator_id);
     crate::emulator_install_choice::set(emulator_id, Some(choice));
     app.emulator_readiness
         .installation_choice_changed(emulator_id);

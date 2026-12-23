@@ -1681,20 +1681,21 @@ fn installs_are_looked_for_on_local_storage_only() {
             .collect();
         (folders, roots)
     };
-    let all = [&duck, &image, &path, &linked];
+    let all = [&duck, &path, &linked];
     let (folders, found) = roots(Guard::default());
     assert!(
         all.iter().all(|folder| folders.contains(*folder)),
         "{folders:?}"
     );
+    // A PCSX2 AppImage never reads a marker beside it: that folder holds no
+    // saves of its (its pcsx2-qt is not on the program path here).
+    assert!(!folders.contains(&image), "{folders:?}");
     assert!(folders.contains(&home.join(".config/duckstation")));
     assert!(found.chosen.contains(&home.join("chosen/PCSX2")));
 
     // Each in turn on storage that is not local: neither listed nor found.
     for (hung, missing) in [
         (home.join("bin"), &duck),
-        (home.join("Applications"), &image),
-        (image.clone(), &image),
         (home.join("opt"), &path),
         (home.join("away"), &linked),
     ] {

@@ -121,6 +121,8 @@ pub enum ProcessError {
     CleanupFailure {
         detail: String,
     },
+    /// The caller asked to stop ([`run_supervised_until`]).
+    Cancelled,
 }
 
 impl std::fmt::Display for ProcessError {
@@ -134,6 +136,7 @@ impl std::fmt::Display for ProcessError {
             Self::InvalidLimits => write!(f, "process resource limits are invalid"),
             Self::Sink { detail } => write!(f, "process output was refused: {detail}"),
             Self::CleanupFailure { detail } => write!(f, "process cleanup failed: {detail}"),
+            Self::Cancelled => write!(f, "process was stopped on request"),
         }
     }
 }
@@ -175,6 +178,28 @@ pub struct ProcessOutcome {
 /// supervision; the parent-side kill/reap/timeout logic that follows is
 /// ordinary safe Rust.
 pub fn run_supervised(
+    command: Command,
+    limits: ProcessLimits,
+    timeout: Duration,
+    max_stdout: u64,
+    sink: impl FnMut(&[u8]) -> Result<(), String>,
+    pre_exec_extra: Option<Box<dyn Fn() -> io::Result<()> + Send + Sync>>,
+) -> Result<ProcessOutcome, ProcessError> {
+    run_supervised_until(
+        &|| false,
+        command,
+        limits,
+        timeout,
+        max_stdout,
+        sink,
+        pre_exec_extra,
+    )
+}
+
+/// [`run_supervised`] that also ends, with [`ProcessError::Cancelled`], as soon
+/// as `stop` says so, whether or not the child is saying anything.
+pub fn run_supervised_until(
+    stop: &dyn Fn() -> bool,
     mut command: Command,
     limits: ProcessLimits,
     timeout: Duration,
@@ -234,6 +259,9 @@ pub fn run_supervised(
     let mut buffer = [0_u8; CHUNK_BYTES];
 
     loop {
+        if stop() {
+            return Err(child.cleanup_error(ProcessError::Cancelled));
+        }
         if Instant::now() >= deadline {
             return Err(child.cleanup_error(ProcessError::Timeout));
         }
@@ -539,6 +567,29 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_says_nothing_is_stopped_on_request() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 60"]);
+        let started = Instant::now();
+        let error = run_supervised_until(
+            &|| started.elapsed() > Duration::from_millis(300),
+            command,
+            ProcessLimits::default(),
+            Duration::from_secs(60),
+            u64::MAX,
+            |_| panic!("it says nothing"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, ProcessError::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn stderr_alone_is_collected_while_stdout_stays_silent() {
         let mut command = Command::new("sh");
         command.args(["-c", "printf diagnostics 1>&2; sleep 0.2"]);
@@ -682,18 +733,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parent_pid_path = dir.path().join("parent.pid");
         let descendant_pid_path = dir.path().join("descendant.pid");
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(
-                "printf '%s' \"$$\" > \"$1\"; sleep 30 & \
-                 printf '%s' \"$!\" > \"$2\"; exit 0",
-            )
-            .arg("sh")
-            .arg(&parent_pid_path)
-            .arg(&descendant_pid_path);
-
-        let result = run(command, Duration::from_millis(200));
+        // The deadline runs from the start of the shell, which a busy machine
+        // can delay. An attempt that ended before the shell had written both
+        // numbers says nothing about the descendant: it gets a longer one.
+        let written = |path| std::fs::metadata(path).is_ok_and(|file| file.len() > 0);
+        let mut timeout = Duration::from_millis(200);
+        let result = loop {
+            let mut command = Command::new("sh");
+            command
+                .arg("-c")
+                .arg(
+                    "printf '%s' \"$$\" > \"$1\"; sleep 30 & \
+                     printf '%s' \"$!\" > \"$2\"; exit 0",
+                )
+                .arg("sh")
+                .arg(&parent_pid_path)
+                .arg(&descendant_pid_path);
+            let result = run(command, timeout);
+            if written(&parent_pid_path) && written(&descendant_pid_path) {
+                break result;
+            }
+            assert!(
+                timeout < Duration::from_secs(20),
+                "the shell never wrote both numbers: {result:?}"
+            );
+            for path in [&parent_pid_path, &descendant_pid_path] {
+                let _ = std::fs::remove_file(path);
+            }
+            timeout *= 10;
+        };
         let parent_pid = read_pid(&parent_pid_path);
         let descendant_pid = read_pid(&descendant_pid_path);
 

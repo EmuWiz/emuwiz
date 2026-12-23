@@ -147,6 +147,11 @@ pub fn installation_for_play(candidate: &LaunchCandidate) -> PlayInstallation {
             Ok(roots) => xemu(profile_id, &roots),
             Err(error) => gone("xemu", error),
         },
+        LaunchTarget::Standalone {
+            adapter_id: "duckstation",
+            profile_id,
+            ..
+        } => duckstation::for_candidate(profile_id),
         LaunchTarget::Standalone { adapter_id, .. } => PlayInstallation::NotYetShared {
             emulator: (*adapter_id).to_string(),
         },
@@ -218,6 +223,8 @@ pub fn managed_appimages(emulator: &str) -> Vec<PathBuf> {
 pub fn pcsx2_play_roots(managed: &[PathBuf]) -> Result<Pcsx2ProfileDiscoveryRoots, String> {
     let mut roots =
         Pcsx2ProfileDiscoveryRoots::from_environment().map_err(|error| error.to_string())?;
+    // A managed AppImage, like every PCSX2 AppImage, uses the ordinary
+    // settings folder (see `installation_known::PCSX2`).
     roots.explicit_executables.extend(managed.iter().cloned());
     Ok(roots)
 }
@@ -252,6 +259,7 @@ fn answer_for_profile(emulator: &str, profile_id: &str) -> PlayInstallation {
             Ok(roots) => xemu(profile_id, &roots),
             Err(error) => gone("xemu", error),
         },
+        "duckstation" => duckstation::by_profile(profile_id),
         other => PlayInstallation::NotYetShared {
             emulator: other.to_string(),
         },
@@ -285,6 +293,7 @@ pub fn installations_of(emulator: &str) -> Vec<(String, PlayInstallation)> {
                     .collect()
             })
             .unwrap_or_default(),
+        "duckstation" => duckstation::profile_ids(),
         _ => Vec::new(),
     };
     let mut answers: Vec<(String, PlayInstallation)> = profile_ids
@@ -343,6 +352,10 @@ pub fn installation_play_uses(emulator: &str) -> PlayInstallation {
             Ok(roots) => pcsx2_play_uses(&roots),
             Err(error) => gone("pcsx2", error),
         },
+        "duckstation" => match duckstation::DuckStationPlayInputs::from_environment() {
+            Ok(inputs) => duckstation::duckstation_play_uses(&inputs),
+            Err(error) => gone("duckstation", error),
+        },
         other => PlayInstallation::NotYetShared {
             emulator: other.to_string(),
         },
@@ -380,6 +393,33 @@ pub fn xemu_play_uses(
             }
         }
     }
+}
+
+/// The xemu settings folder Play starts when a copy is chosen in Emulator
+/// Setup: exactly that copy (its settings, drive and EEPROM), for a page or
+/// session that must use the same xemu as Play. `None` when nothing is
+/// chosen (the caller's own rule applies); `Err` with the reason, in the
+/// cards' words, when the chosen copy cannot be started. Never another
+/// copy. Reads settings files only; call from a worker.
+#[must_use]
+pub fn xemu_chosen_copy(
+    roots: &XemuProfileDiscoveryRoots,
+) -> Option<Result<crate::patch_manager::XemuProfile, String>> {
+    if emulator_install_choice::get("xemu").is_none()
+        && emulator_install_choice::choices_unreadable().is_none()
+    {
+        return None;
+    }
+    let mut bound: Vec<_> = discover_xemu_profiles(roots)
+        .profiles
+        .into_iter()
+        .filter(|profile| resolve_xemu_native_launch_binding(profile).is_ok())
+        .collect();
+    Some(match (bound.pop(), bound.is_empty()) {
+        (Some(one), true) => Ok(one),
+        (Some(_), false) => Err("more than one xemu matches the copy you chose".into()),
+        (None, _) => Err(why_nothing_starts("xemu")),
+    })
 }
 
 pub(crate) fn pcsx2_play_uses(roots: &Pcsx2ProfileDiscoveryRoots) -> PlayInstallation {
@@ -475,6 +515,19 @@ fn kind_of(
         LaunchInstallation::AppImage { .. } => InstallKind::AppImage,
         LaunchInstallation::Native => InstallKind::Native,
     }
+}
+
+/// [`pcsx2`] on a test's own roots, for the agreement tests in other crates
+/// (Mr Wizzy and Saves name exactly these facts). Never reads the real
+/// environment.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use]
+pub fn pcsx2_installation_on_roots(
+    profile_id: &str,
+    roots: &Pcsx2ProfileDiscoveryRoots,
+) -> PlayInstallation {
+    pcsx2(profile_id, roots)
 }
 
 /// PCSX2: the same discovery and binding as Play's PCSX2 launch
@@ -630,6 +683,9 @@ pub(crate) fn xemu(profile_id: &str, roots: &XemuProfileDiscoveryRoots) -> PlayI
 
 #[path = "play_installation_retroarch.rs"]
 mod retroarch;
+
+#[path = "play_installation_duckstation.rs"]
+pub mod duckstation;
 
 #[cfg(test)]
 #[path = "play_installation_tests.rs"]

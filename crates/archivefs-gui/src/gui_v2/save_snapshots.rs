@@ -20,6 +20,7 @@ use crate::ui::{
 use archivefs_core::save_library::pre_cheat::is_pre_cheat;
 use archivefs_core::{
     game_identity::IdentityStatus,
+    memory_card_inventory::restore_guard::LeasePatience,
     persistent_state_inventory::{
         PersistentStateRecord, PersistentStateType, SAVE_STATE_VERSION_WARNING, StateEmulator,
     },
@@ -28,7 +29,7 @@ use archivefs_core::{
         SaveSnapshot, SaveSnapshotError, SaveSnapshotRequest,
         history::{
             SnapshotFreshness, SnapshotHistoryEntry, SnapshotIntegrity, history_for_location,
-            nearest_existing_directory, snapshot_closure_supported, snapshot_emulator_use,
+            nearest_existing_directory, snapshot_closure_supported, snapshot_emulator_use_within,
         },
         tree_restore::safety::{FilesystemSpace, QuiescenceProvider, RestoreSpaceProvider},
     },
@@ -109,6 +110,9 @@ pub(super) struct LocalCopyState {
     pub(super) job: Option<u64>,
     /// The save the running or last copy was made from.
     pub(super) original: Option<PathBuf>,
+    /// That save is listed under the game only by its file name: the copy is
+    /// not remembered as a working copy and claims no owner.
+    pub(super) untied: bool,
     pub(super) result: Option<
         Result<
             archivefs_core::save_storage_guard::LocalCopy,
@@ -133,9 +137,24 @@ pub(super) struct SnapshotReport {
         BTreeMap<PathBuf, Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
 }
 
+/// The drive check of the battery saves listed under the game only by their
+/// file name. Its own job, off the shared queue: a drive that never answers
+/// holds up nothing else on the page.
+#[derive(Default)]
+pub(super) struct UntiedState {
+    pub(super) job: Option<u64>,
+    /// (game, inventory generation) the check is for.
+    pub(super) for_key: Option<(i64, u64)>,
+    /// Keyed by path: why each cannot be changed where it is (`None` on an
+    /// ordinary drive). A save missing here has no answer (yet).
+    pub(super) checked:
+        BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>>,
+}
+
 #[derive(Default)]
 pub(super) struct SnapshotPanelState {
     pub(super) local_copy: LocalCopyState,
+    pub(super) untied: UntiedState,
     /// EmuWiz's managed snapshot root. `None` in tests unless a fixture sets it.
     pub(super) root: Option<PathBuf>,
     pub(super) root_resolved: bool,
@@ -300,13 +319,18 @@ pub(super) fn load_history(
     receipt_roots: Option<(&std::path::Path, &std::path::Path)>,
 ) -> SnapshotReport {
     let listing = archivefs_core::save_snapshots::history::list_snapshots_and_checked_copies(root);
+    let patience = LeasePatience::whole_job();
     let records = targets
         .iter()
         .map(|target| {
             // The same observation the writers make (`observe_card_now`), so
             // "cannot change here" is said exactly when they would refuse.
-            let emulator_use =
-                snapshot_emulator_use(target.emulator, &target.location.path, observer);
+            let emulator_use = snapshot_emulator_use_within(
+                target.emulator,
+                &target.location.path,
+                observer,
+                &patience,
+            );
             let working_copies = archivefs_core::save_storage_guard::working_copies_of(
                 &archivefs_core::save_storage_guard::working_copy_root_beside(root),
                 &target.location.path,
@@ -364,6 +388,47 @@ pub(super) fn load_history(
         pre_cheat: Vec::new(),
         pre_cheat_undo: BTreeMap::new(),
     }
+}
+
+/// Tests: lets a drive check stuck on a save named `hang-forever.srm` end.
+#[cfg(test)]
+pub(super) static RELEASE_HUNG_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Worker: for each save listed only by its file name, the same storage
+/// check the writers make (never on the window's thread).
+pub(super) fn untied_storage(
+    saves: &[(StateEmulator, PathBuf)],
+    observer: &dyn QuiescenceProvider,
+) -> BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>> {
+    // Tests: a drive that does not answer (bounded, so a failed test ends).
+    #[cfg(test)]
+    if saves.iter().any(|(_, path)| {
+        path.file_name()
+            .is_some_and(|name| name == "hang-forever.srm")
+    }) {
+        for _ in 0..3000 {
+            if RELEASE_HUNG_CHECK.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let patience = LeasePatience::whole_job();
+    saves
+        .iter()
+        .map(|(emulator, path)| {
+            let emulator_use = snapshot_emulator_use_within(*emulator, path, observer, &patience);
+            (
+                path.clone(),
+                archivefs_core::save_storage_guard::unwatchable_given(
+                    *emulator,
+                    path,
+                    emulator_use == EmulatorUseStatus::Unknown,
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Worker: re-observe closure now, then make one snapshot with the reviewed
@@ -669,6 +734,38 @@ pub(super) fn ensure_history(
     app.start_snapshot_history(root, targets, game_content);
 }
 
+/// Starts the drive check of `game_id`'s untied battery saves when it is
+/// missing or belongs to another game or inventory generation.
+pub(super) fn ensure_untied(app: &mut App, game_id: i64, saves: Vec<(StateEmulator, PathBuf)>) {
+    let key = (game_id, app.saves_states.generation);
+    let untied = &mut app.saves_states.snapshots.untied;
+    if untied.for_key == Some(key) {
+        return;
+    }
+    untied.for_key = Some(key);
+    untied.checked.clear();
+    untied.job = None;
+    if !saves.is_empty() {
+        app.start_untied_check(saves, key);
+    }
+}
+
+/// The finished check, if it is still for the page shown.
+pub(super) fn untied_received(
+    app: &mut App,
+    id: u64,
+    key: (i64, u64),
+    checked: BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>>,
+) {
+    let untied = &mut app.saves_states.snapshots.untied;
+    if untied.job == Some(id) {
+        untied.job = None;
+    }
+    if untied.for_key == Some(key) {
+        untied.checked = checked;
+    }
+}
+
 /// The Snapshots section shown under one record on a game page.
 pub(super) fn show(
     ui: &mut egui::Ui,
@@ -843,7 +940,14 @@ pub(super) fn show(
                 .map(archivefs_core::save_snapshots::checked_copy_root_beside)
                 .as_deref(),
         );
-        unwatchable_notice(ui, app, reason, &target.location.path);
+        unwatchable_notice(
+            ui,
+            app,
+            reason,
+            &target.location.path,
+            // A save listed only by its file name is never treated as certain.
+            target.owner_unproven,
+        );
     } else if !create_allowed && !busy {
         tip(
             ui,
@@ -920,10 +1024,14 @@ pub(super) fn unwatchable_notice(
     app: &mut super::App,
     reason: &archivefs_core::save_storage_guard::UnwatchableSave,
     original: &std::path::Path,
+    untied: bool,
 ) {
-    use archivefs_core::save_storage_guard::COPY_IS_SEPARATE;
+    use archivefs_core::save_storage_guard::{COPY_IS_SEPARATE, NOT_SURE_WHOSE};
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.label(egui::RichText::new(reason.sentence()).color(theme::warning(ui)));
+        if untied {
+            ui.label(NOT_SURE_WHOSE);
+        }
         if let Some(why) = reason.cannot_copy {
             ui.label(why);
             ui.collapsing("Advanced details", |ui| ui.label(reason.advanced()));
@@ -934,9 +1042,13 @@ pub(super) fn unwatchable_notice(
         let running = copy.job.is_some();
         let start = ui
             .add_enabled(!running, egui::Button::new("Copy this save to this computer…"))
-            .on_hover_text(format!(
-                "Reads the save here and makes a checked copy in a folder you choose on this computer. The save here is not changed. {COPY_IS_SEPARATE}"
-            ))
+            .on_hover_text(if untied {
+                "Reads the save here and makes a checked copy in a folder you choose on this computer. The save here is not changed. The copy is not kept as this game's save or backup.".to_string()
+            } else {
+                format!(
+                    "Reads the save here and makes a checked copy in a folder you choose on this computer. The save here is not changed. {COPY_IS_SEPARATE}"
+                )
+            })
             .clicked();
         if start {
             crate::ui::picker::request(
@@ -948,7 +1060,7 @@ pub(super) fn unwatchable_notice(
             );
         }
         if let Some(folder) = crate::ui::picker::take(ui.ctx(), slot) {
-            app.start_save_local_copy(original.to_path_buf(), folder);
+            app.start_save_local_copy(original.to_path_buf(), folder, !untied);
         }
         let copy = &app.saves_states.snapshots.local_copy;
         if copy.original.as_deref() == Some(original) {
@@ -958,7 +1070,21 @@ pub(super) fn unwatchable_notice(
                     ui.label("Copying the save and checking the copy…");
                 });
             }
+            let mut open = None;
             match &copy.result {
+                Some(Ok(done)) if copy.untied => {
+                    ui.label(
+                        egui::RichText::new(done.untied_summary(original))
+                            .color(theme::success(ui)),
+                    );
+                    if ui
+                        .button("Open folder")
+                        .on_hover_text("Opens the folder that holds the copy.")
+                        .clicked()
+                    {
+                        open = Some(done.path.clone());
+                    }
+                }
                 Some(Ok(done)) => {
                     ui.label(
                         egui::RichText::new(done.summary(original)).color(theme::success(ui)),
@@ -969,7 +1095,16 @@ pub(super) fn unwatchable_notice(
                 }
                 None => {}
             }
+            if let Some(copy) = open {
+                let job = app.activity.queue(
+                    "Opening the folder with the copy",
+                    super::Route::Section(super::Section::Saves),
+                    false,
+                );
+                app.send(job, super::backend::Command::OpenFolder(copy));
+            }
         }
+        let copy = &app.saves_states.snapshots.local_copy;
         ui.collapsing("Advanced details", |ui| {
             ui.label(reason.advanced());
             if let Some(Ok(done)) = &copy.result
@@ -981,6 +1116,41 @@ pub(super) fn unwatchable_notice(
     });
 }
 
+/// A battery save listed under the game only by its file name: no snapshot
+/// panel. On a network or special drive, the shared notice and the copy to
+/// this computer, claiming no owner; elsewhere, how backups can start.
+pub(super) fn show_untied(ui: &mut egui::Ui, app: &mut App, record: &PersistentStateRecord) {
+    use archivefs_core::save_storage_guard::{
+        BACKUPS_START_WHEN_TRACKED, BACKUPS_START_WHEN_TRACKED_SOME_KEPT,
+    };
+    ui.add_space(theme::SPACE_XS);
+    ui.label(egui::RichText::new(section_title(record.state_type)).strong());
+    let panel = &app.saves_states.snapshots;
+    let checking = panel.untied.job.is_some();
+    // Backups taken before Play with cheats may be listed for it already.
+    let some_kept = panel.report.as_ref().is_some_and(|report| {
+        report
+            .pre_cheat
+            .iter()
+            .any(|(snapshot, _)| snapshot.manifest.original_save_path == record.path)
+    });
+    match panel.untied.checked.get(&record.path).cloned() {
+        Some(Some(reason)) => unwatchable_notice(ui, app, &reason, &record.path, true),
+        // An ordinary drive: how backups can start.
+        Some(None) => {
+            ui.weak(if some_kept {
+                BACKUPS_START_WHEN_TRACKED_SOME_KEPT
+            } else {
+                BACKUPS_START_WHEN_TRACKED
+            });
+        }
+        // No answer: nothing is said about the drive or its backups.
+        None if checking => {
+            ui.weak("Checking this save\u{2026}");
+        }
+        None => {}
+    }
+}
 /// A finished copy: kept for the page, and the line for Activity.
 pub(super) fn local_copy_received(
     app: &mut super::App,
@@ -996,6 +1166,7 @@ pub(super) fn local_copy_received(
         copy.job = None;
     }
     let message = match &result {
+        Ok(done) if copy.untied => done.untied_summary(&original),
         Ok(done) => done.summary(&original),
         Err(stopped) => stopped.to_string(),
     };

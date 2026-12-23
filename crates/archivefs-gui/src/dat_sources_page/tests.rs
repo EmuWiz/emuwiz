@@ -1173,6 +1173,74 @@ fn an_imported_homebrew_list_asks_for_its_system_and_is_used_once_chosen() {
     assert!(!rendered_text_contains(&output, "Choose its system"));
 }
 
+/// A list whose header names one system is used for it, and identification is
+/// told, with no step after choosing the file.
+#[test]
+fn an_imported_list_with_a_clear_system_is_used_by_itself() {
+    let fixture = Fixture::new();
+    fixture.write("config/auto_catalogues.json", "{\"enabled\": true}");
+    // Only a header with TOSEC's homepage makes the system certain.
+    let signed = TOSEC_AMIGA_FLOPPY
+        .replace(
+            "<author>TOSEC</author>",
+            "<author>TOSEC</author><homepage>TOSEC</homepage>",
+        )
+        .replace("Amiga - Games - Floppy", "Commodore Amiga - Games - [ADF]");
+    let dat = fixture.write("amiga.dat", &signed);
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportCatalogueFile { path: dat });
+    run_to_completion(&mut page);
+    let imported = page.identity_enrichment_generation();
+    let deadline = Instant::now() + JOB_TIMEOUT;
+    while page.view().rows[0].catalogue_use != CatalogueUse::InUse {
+        assert!(Instant::now() < deadline, "no system was set");
+        page.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let view = page.view();
+    assert!(!view.dirty);
+    assert_eq!(page.saved.entries()[0].platform.as_deref(), Some("Amiga"));
+    assert!(page.identity_enrichment_generation() > imported);
+    let output = render(&view, &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(&output, "is now used for"));
+}
+
+/// Imported from Check My Games, the question is asked there, not only on the
+/// DATs page.
+#[test]
+fn an_import_from_check_my_games_asks_for_the_system_on_that_page() {
+    let fixture = Fixture::new();
+    let dat = fixture.write(
+        "gb.dat",
+        &LOGIQX.replace(
+            "Test No-Intro Collection",
+            "Nintendo Game Boy - Homebrew - Games",
+        ),
+    );
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportVerificationData { path: dat });
+    run_to_completion(&mut page);
+    let show = |view: &DatSourcesPageView| {
+        let mut ui_state = DatSourcesPageUi::default();
+        egui::Context::default().run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let _ =
+                    simple::show_with_inputs(ui, view, &mut ui_state, None, TrustedRoots::none());
+            });
+        })
+    };
+    let output = show(&page.view());
+    for text in ["was imported.", "Choose its system"] {
+        assert!(rendered_text_contains(&output, text), "missing {text}");
+    }
+    page.apply(DatSourcesPageAction::AssignPlatformNow {
+        id: "gb".into(),
+        platform: "Game Boy".into(),
+    });
+    let output = show(&page.view());
+    assert!(rendered_text_contains(&output, "is now used for"));
+}
+
 /// The after-run of dev.10.4 imported a list and nothing looked at the games
 /// again until EmuWiz was restarted: only pack imports asked for it. Each
 /// saved change now asks exactly once, and an unchanged save never does.
@@ -6993,6 +7061,79 @@ const TOSEC_AMIGA_FLOPPY: &str = r#"<?xml version="1.0"?>
   </header>
   <game name="Example"><rom name="example.adf" size="4" crc="00000001" md5="00000000000000000000000000000001" sha1="0000000000000000000000000000000000000001"/></game>
 </datafile>"#;
+
+/// The one catalogue of a release that does not name TOSEC itself is shown as
+/// such before the release is used, and can be left out alone.
+#[test]
+fn a_catalogue_recognised_by_its_release_is_named_and_can_be_left_out() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("pack");
+    let day = "2021-01-09";
+    let write = |name: &str, homepage: &str| {
+        let text = TOSEC_AMIGA_FLOPPY
+            .replace("Amiga - Games - Floppy", name)
+            .replace(
+                "<author>TOSEC</author>",
+                &format!("<category>TOSEC</category><author>someone</author>{homepage}"),
+            );
+        fixture.write(&format!("pack/{name} (TOSEC-v{day}_CM).dat"), &text);
+    };
+    for part in 0..50 {
+        write(
+            &format!("Commodore Amiga - Games - Part {part:02}"),
+            "<homepage>TOSEC</homepage>",
+        );
+    }
+    let quiet = "Commodore Amiga - Games - Quiet One";
+    write(quiet, "");
+
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::ImportTosecReleasePack { root });
+    page.wait_tosec_job();
+    let pack = page.view().tosec_packs[0].clone();
+    for group in pack.groups.iter() {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack.pack_id.clone(),
+            key: group.key.clone(),
+            enabled: true,
+        });
+    }
+    let prepare = |page: &mut DatSourcesPageState| {
+        page.apply(DatSourcesPageAction::ApplyTosecSelection {
+            pack_id: pack.pack_id.clone(),
+        });
+        page.wait_tosec_job();
+        page.view().tosec_managed.staged_preview.expect("prepared")
+    };
+    let preview = prepare(&mut page);
+    assert_eq!(preview.dat_count, 51);
+    let [path] = preview.by_release.as_slice() else {
+        panic!("{:?}", preview.by_release);
+    };
+    assert!(path.to_string_lossy().contains(quiet));
+    let output = egui::Context::default().run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            let _ = show_recognised_by_release(ui, &preview, false);
+        });
+    });
+    for text in [
+        "recognised by the release they came with",
+        quiet,
+        "Leave out",
+    ] {
+        assert!(rendered_text_contains(&output, text), "missing {text}");
+    }
+
+    page.apply(DatSourcesPageAction::LeaveOutTosecCatalogue {
+        pack_id: pack.pack_id.clone(),
+        relative_path: path.clone(),
+    });
+    let shown = page.view().tosec_managed.staged_preview.unwrap();
+    assert!(shown.by_release.is_empty(), "not offered twice");
+    let preview = prepare(&mut page);
+    assert_eq!(preview.dat_count, 50, "the rest of its group stays");
+    assert!(preview.by_release.is_empty());
+}
 
 const TOSEC_ISO_DEFERRED: &str = r#"<?xml version="1.0"?>
 <datafile>

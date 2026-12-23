@@ -114,12 +114,7 @@ fn executable_candidates(roots: &CemuProfileDiscoveryRoots) -> Vec<CemuExecutabl
 }
 
 fn executable_candidates_all(roots: &CemuProfileDiscoveryRoots) -> Vec<CemuExecutable> {
-    let mut paths: Vec<(PathBuf, CemuInstallationType)> = roots
-        .explicit_executables
-        .iter()
-        .cloned()
-        .map(|p| (p, CemuInstallationType::Explicit))
-        .collect();
+    let mut paths: Vec<(PathBuf, CemuInstallationType)> = Vec::new();
     if let Some(dir) = &roots.appimage_directory {
         for name in ["Cemu.AppImage", "cemu.AppImage"] {
             paths.push((dir.join(name), CemuInstallationType::Portable));
@@ -132,6 +127,16 @@ fn executable_candidates_all(roots: &CemuProfileDiscoveryRoots) -> Vec<CemuExecu
             }
         }
     }
+    // The chosen program keeps the type its location gives it (see
+    // `emulator_install_choice::set_by_hand`).
+    let listed = crate::emulator_install_choice::listed_programs(
+        "Cemu",
+        &roots.explicit_executables,
+        &paths,
+        CemuInstallationType::Explicit,
+        CemuInstallationType::Native,
+    );
+    paths.extend(listed);
     paths.sort();
     paths.dedup();
     crate::path_alias::dedup_by_real_path(&mut paths, |entry| &entry.0);

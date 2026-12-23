@@ -4673,6 +4673,7 @@ impl App {
                 self.show_workflow_status(ui, true);
                 self.show_auto_identify(ui);
             });
+        self.show_unlisted_catalogues(ui);
         if self.activity.jobs.is_empty()
             && empty_state(
                 ui,

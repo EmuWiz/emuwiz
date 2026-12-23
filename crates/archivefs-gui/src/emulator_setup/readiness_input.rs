@@ -134,6 +134,12 @@ fn xemu_profile_inputs(
             })
             .map(|profile| profile.profile_id.clone()),
     };
+    // With a copy chosen in Emulator Setup (or choices that can't be read),
+    // a settings folder no chosen copy starts is not offered, so a gone or
+    // unready choice holds the game with its reason instead of another copy
+    // being started.
+    let follows_choice = archivefs_core::emulator_install_choice::get("xemu").is_some()
+        || archivefs_core::emulator_install_choice::choices_unreadable().is_some();
     let inputs = discovery
         .profiles
         .iter()
@@ -141,7 +147,10 @@ fn xemu_profile_inputs(
             adapter_id: "xemu",
             profile_id: profile.profile_id.clone(),
             profile_path: Some(profile.configuration_path.clone()),
-            eligible: profile.eligible,
+            eligible: profile.eligible
+                && (!follows_choice
+                    || archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
+                        .is_ok()),
             // xemu's command planner performs its own MCPX/BIOS/EEPROM/HDD
             // health validation during preflight.
             firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
@@ -150,22 +159,53 @@ fn xemu_profile_inputs(
     (inputs, default_profile)
 }
 
+/// The xemu program Play starts: the installation chosen in Emulator Setup
+/// (none for a chosen Flatpak), else the program setting `setting` that was
+/// set before choices were shared.
+pub(crate) fn xemu_play_program(setting: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    use archivefs_core::emulator_install_choice::{Choice, get};
+    match get("xemu") {
+        Some(Choice::Path { path }) => Some(path),
+        Some(Choice::Flatpak { .. }) => None,
+        None => setting.map(std::path::Path::to_path_buf),
+    }
+}
+
 /// Where Play looks for xemu. A program chosen in Emulator Setup is the only
-/// executable considered, so a PATH or managed copy cannot make it ambiguous.
+/// executable considered, so a PATH or managed copy cannot make it ambiguous;
+/// the finder itself keeps only the chosen copy (a chosen Flatpak keeps no
+/// program). `setting` is the program setting, used only with no choice.
 pub(crate) fn xemu_launch_roots(
-    chosen: Option<&std::path::Path>,
+    setting: Option<&std::path::Path>,
     managed: Vec<std::path::PathBuf>,
 ) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
-    let mut roots =
+    xemu_roots_for_program(xemu_play_program(setting).as_deref(), managed)
+}
+
+/// [`xemu_launch_roots`] for exactly `program`, whatever is chosen.
+pub(crate) fn xemu_roots_for_program(
+    program: Option<&std::path::Path>,
+    managed: Vec<std::path::PathBuf>,
+) -> Option<archivefs_core::patch_manager::XemuProfileDiscoveryRoots> {
+    let roots =
         archivefs_core::patch_manager::XemuProfileDiscoveryRoots::from_environment().ok()?;
-    if let Some(chosen) = chosen {
+    Some(xemu_roots_on(roots, program, managed))
+}
+
+/// [`xemu_roots_for_program`] on `roots` instead of the real home folder.
+pub(crate) fn xemu_roots_on(
+    mut roots: archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+    program: Option<&std::path::Path>,
+    managed: Vec<std::path::PathBuf>,
+) -> archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
+    if let Some(chosen) = program {
         roots.explicit_executables = vec![chosen.to_path_buf()];
         roots.path_override = Some(Vec::new());
         roots.appimage_directory = None;
     } else {
         roots.explicit_executables.extend(managed);
     }
-    Some(roots)
+    roots
 }
 
 /// Shown on a GameCube or Wii route while the disc's header has not been
@@ -1323,13 +1363,14 @@ impl ReadinessSources<'_> {
                 | Pcsx2FirmwareEvidenceState::Loading { .. }
                 | Pcsx2FirmwareEvidenceState::Error(_) => &[],
             };
-        let pcsx2_context = match &self.readiness.pcsx2_launch_profiles {
+        let mut pcsx2_context = match &self.readiness.pcsx2_launch_profiles {
             Pcsx2LaunchProfilesState::Ready(ready) => {
                 Some(launch_readiness_page::Pcsx2LaunchContext {
                     discovery: ready.discovery.clone(),
                     roots: ready.roots.clone(),
                     firmware_evidence: pcsx2_firmware_evidence.to_vec(),
                     verified_ps2_serial: verified_ps2_serial.clone(),
+                    choice_notes: Default::default(),
                 })
             }
             Pcsx2LaunchProfilesState::NotScanned
@@ -1341,24 +1382,29 @@ impl ReadinessSources<'_> {
         // ever read the profile's own global config and `bios/` directory
         // - so an all-`None` `Pcsx2GameRequest` here is a genuine,
         // honest inspection, not a placeholder.
+        // Per profile: the words for "PCSX2 will choose a BIOS itself", put on
+        // the card's note below.
+        let mut pcsx2_choice_words: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
         let pcsx2_standalone_profiles: Vec<archivefs_core::launch::StandaloneProfileInput> =
             pcsx2_context
                 .as_ref()
                 .map(|context| {
+                    let watched_profiles = context.discovery.profiles.clone();
                     let verifications = self.readiness.pcsx2_bios_cache.answers(
                         self.firmware_use,
                         &(&context.discovery.profiles, &context.firmware_evidence),
                         std::time::Instant::now(),
-                        |index| {
+                        move |index| {
                             archivefs_core::patch_manager::pcsx2_profile_bios_inputs(
-                                &context.discovery.profiles[index],
+                                &watched_profiles[index],
                             )
                         },
                         || {
                             let profiles = context.discovery.profiles.clone();
                             let evidence = context.firmware_evidence.clone();
                             move |index: usize| {
-                                archivefs_core::patch_manager::pcsx2_profile_bios_verification(
+                                archivefs_core::patch_manager::pcsx2_profile_bios_answer(
                                     &profiles[index],
                                     &evidence,
                                 )
@@ -1369,8 +1415,15 @@ impl ReadinessSources<'_> {
                         .discovery
                         .profiles
                         .iter()
-                        .zip(verifications)
-                        .map(|(profile, verification)| {
+                        .enumerate()
+                        .map(|(index, profile)| {
+                            // Not answered yet: the BIOS is being checked on
+                            // another thread. Unknown, never a refusal.
+                            let answer = verifications.get(index);
+                            let verification = answer.map(|answer| answer.state);
+                            if let Some(words) = answer.and_then(|answer| answer.words.clone()) {
+                                pcsx2_choice_words.insert(profile.profile_id.clone(), words);
+                            }
                             archivefs_core::launch::StandaloneProfileInput {
                                 adapter_id: "pcsx2",
                                 profile_id: profile.profile_id.clone(),
@@ -1383,14 +1436,19 @@ impl ReadinessSources<'_> {
                                     &context.roots,
                                 )
                                 .is_ok(),
-                                firmware: archivefs_core::launch::pcsx2_firmware_readiness(
-                                    verification,
+                                firmware: verification.map_or(
+                                    archivefs_core::launch::FirmwareReadiness::Unknown,
+                                    archivefs_core::launch::pcsx2_firmware_readiness,
                                 ),
                             }
                         })
                         .collect()
                 })
                 .unwrap_or_default();
+
+        if let Some(context) = pcsx2_context.as_mut() {
+            context.choice_notes = pcsx2_choice_words;
+        }
 
         // Flycast is additive to the existing readiness view. Its adapter
         // already owns configuration, executable and firmware inspection;
@@ -1405,13 +1463,14 @@ impl ReadinessSources<'_> {
             match &self.readiness.flycast_profiles {
                 FlycastProfilesState::Ready(ready) => {
                     let profiles = &ready.discovery.profiles;
+                    let watched_profiles = profiles.clone();
                     let bios = self.readiness.flycast_bios_cache.answers(
                         self.firmware_use,
                         profiles,
                         std::time::Instant::now(),
-                        |index| {
+                        move |index| {
                             archivefs_core::patch_manager::flycast_profile_dreamcast_bios_inputs(
-                                &profiles[index],
+                                &watched_profiles[index],
                             )
                         },
                         || {
@@ -1425,8 +1484,9 @@ impl ReadinessSources<'_> {
                     );
                     profiles
                         .iter()
-                        .zip(bios)
-                        .map(|(profile, dreamcast_bios)| {
+                        .enumerate()
+                        .map(|(index, profile)| {
+                            let dreamcast_bios = bios.get(index).cloned();
                             archivefs_core::launch::StandaloneProfileInput {
                                 adapter_id: "flycast",
                                 profile_id: profile.profile_id.clone(),
@@ -1436,8 +1496,9 @@ impl ReadinessSources<'_> {
                                         profile,
                                     )
                                     .is_ok(),
-                                firmware: archivefs_core::launch::flycast_firmware_readiness(
-                                    dreamcast_bios,
+                                firmware: dreamcast_bios.map_or(
+                                    archivefs_core::launch::FirmwareReadiness::Unknown,
+                                    archivefs_core::launch::flycast_firmware_readiness,
                                 ),
                             }
                         })
@@ -1761,7 +1822,8 @@ impl ReadinessSources<'_> {
             .emulator_setup_overrides
             .executable(crate::emulator_setup_overrides::OverridableEmulator::Xemu);
         if let Some(roots) = xemu_launch_roots(chosen_xemu, managed_xemu_appimages.clone()) {
-            let (inputs, default_profile) = xemu_profile_inputs(&roots, chosen_xemu);
+            let (inputs, default_profile) =
+                xemu_profile_inputs(&roots, xemu_play_program(chosen_xemu).as_deref());
             xemu_default_profile = default_profile;
             standalone_profiles.extend(inputs);
         }
@@ -3543,3 +3605,142 @@ mod xemu_profile_input_tests {
 #[cfg(test)]
 #[path = "readiness_input_arcade_tests.rs"]
 mod arcade_check_tests;
+
+#[cfg(test)]
+mod xemu_choice_tests {
+    use super::{xemu_play_program, xemu_profile_inputs};
+    use archivefs_core::emulator_install_choice::{Choice, set_in_memory_for_test};
+    use std::path::{Path, PathBuf};
+
+    /// Fake programs and settings in a scratch folder: xemu-kvm with the
+    /// native settings, and the Flatpak's settings (never started).
+    fn machine() -> (
+        tempfile::TempDir,
+        archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+        PathBuf,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let kvm = home.join("Applications/xemu-kvm");
+        std::fs::create_dir_all(kvm.parent().unwrap()).unwrap();
+        std::fs::write(&kvm, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&kvm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for folder in [
+            home.join(".local/share/xemu/xemu"),
+            home.join(".var/app/app.xemu.xemu/data/xemu/xemu"),
+        ] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("xemu.toml"), "").unwrap();
+        }
+        let roots = archivefs_core::patch_manager::XemuProfileDiscoveryRoots {
+            xdg_config_home: home.join(".config"),
+            xdg_data_home: home.join(".local/share"),
+            home,
+            explicit_configuration_roots: Vec::new(),
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: Vec::new(),
+            known_version_outputs: std::collections::BTreeMap::new(),
+            appimage_directory: None,
+            path_override: Some(Vec::new()),
+        };
+        (temp, roots, kvm)
+    }
+
+    /// Play's xemu program is the one chosen in Emulator Setup (none for a
+    /// chosen Flatpak); the older program setting counts only with no
+    /// choice.
+    #[test]
+    fn play_takes_the_program_chosen_in_emulator_setup() {
+        let setting = Path::new("/opt/emuwiz-test/xemu");
+        set_in_memory_for_test("xemu", None);
+        assert_eq!(xemu_play_program(Some(setting)).as_deref(), Some(setting));
+        set_in_memory_for_test(
+            "xemu",
+            Some(Choice::Path {
+                path: "/home/p/Applications/xemu-kvm".into(),
+            }),
+        );
+        assert_eq!(
+            xemu_play_program(Some(setting)),
+            Some(PathBuf::from("/home/p/Applications/xemu-kvm"))
+        );
+        set_in_memory_for_test(
+            "xemu",
+            Some(Choice::Flatpak {
+                app_id: "app.xemu.xemu".into(),
+            }),
+        );
+        assert_eq!(xemu_play_program(Some(setting)), None);
+        set_in_memory_for_test("xemu", None);
+    }
+
+    /// A player who set an xemu program in the older program setting and
+    /// never chose a copy in Emulator Setup keeps that xemu: the same
+    /// program and settings folder Play used before choices were followed
+    /// (every folder offered as before, the program's folder the default).
+    /// Nothing is saved as a choice by itself.
+    #[test]
+    fn an_older_program_setting_without_a_choice_keeps_today_s_xemu() {
+        let (_temp, roots, kvm) = machine();
+        set_in_memory_for_test("xemu", None);
+        let choices_before = archivefs_core::emulator_install_choice::all();
+        assert!(choices_before.is_empty());
+        let program = xemu_play_program(Some(kvm.as_path()));
+        assert_eq!(program.as_deref(), Some(kvm.as_path()));
+        // As xemu_launch_roots builds them for that program.
+        let mut setting_roots = roots.clone();
+        setting_roots.explicit_executables = vec![kvm.clone()];
+        let (inputs, default) = xemu_profile_inputs(&setting_roots, program.as_deref());
+        assert!(inputs.iter().all(|input| input.eligible), "{inputs:?}");
+        assert_eq!(inputs.len(), 2);
+        let default = default.expect("the program's settings folder");
+        assert!(default.ends_with(".local/share/xemu/xemu"), "{default}");
+        assert_eq!(
+            archivefs_core::emulator_install_choice::all(),
+            choices_before
+        );
+    }
+
+    /// With a copy chosen, a settings folder no chosen copy starts is not
+    /// offered to Play: a gone choice leaves nothing eligible (the card then
+    /// holds the game with the reason), and the chosen program's folder is
+    /// the one offered. With no choice the folders are offered as before.
+    #[test]
+    fn only_the_chosen_copy_s_settings_are_offered_to_play() {
+        let (_temp, roots, kvm) = machine();
+        let eligible = |roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
+                        chosen: Option<&Path>| {
+            let (inputs, default) = xemu_profile_inputs(roots, chosen);
+            let ids: Vec<String> = inputs
+                .into_iter()
+                .filter(|input| input.eligible)
+                .map(|input| input.profile_id)
+                .collect();
+            (ids, default)
+        };
+        set_in_memory_for_test("xemu", None);
+        let (unchosen, _) = eligible(&roots, None);
+        assert_eq!(unchosen.len(), 2, "{unchosen:?}");
+
+        let gone = PathBuf::from("/nonexistent/emuwiz-test/xemu-kvm");
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: gone.clone() }));
+        let mut gone_roots = roots.clone();
+        gone_roots.explicit_executables = vec![gone.clone()];
+        let (offered, default) = eligible(&gone_roots, Some(gone.as_path()));
+        assert!(offered.is_empty(), "{offered:?}");
+        assert_eq!(default, None);
+
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: kvm.clone() }));
+        let mut kvm_roots = roots.clone();
+        kvm_roots.explicit_executables = vec![kvm.clone()];
+        let (offered, default) = eligible(&kvm_roots, Some(kvm.as_path()));
+        set_in_memory_for_test("xemu", None);
+        assert_eq!(offered.len(), 1, "{offered:?}");
+        assert!(
+            offered[0].ends_with(".local/share/xemu/xemu"),
+            "{offered:?}"
+        );
+        assert_eq!(default.as_deref(), Some(offered[0].as_str()));
+    }
+}

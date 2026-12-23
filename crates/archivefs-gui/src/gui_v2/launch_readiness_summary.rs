@@ -126,6 +126,8 @@ pub(crate) enum FirmwareSummary {
     Ready,
     Missing,
     Unknown,
+    /// PCSX2 chooses a BIOS file itself (never verified).
+    ChosenByEmulator,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +154,9 @@ pub(crate) struct GameReadinessSummary {
     pub(crate) warnings: Vec<String>,
     pub(crate) primary_action: Option<ReadinessAction>,
     pub(crate) details: Vec<String>,
+    /// A few short sentences Game Details shows under the warning (the card
+    /// does not): which BIOS file PCSX2 is set to and what to do.
+    pub(crate) note: Option<String>,
     pub(crate) freshness: ReadinessFreshness,
     /// Everything currently blocking launch, most actionable first.
     pub(crate) findings: Vec<Finding>,
@@ -603,7 +608,9 @@ pub(crate) fn project_gated(
     };
     summary.freshness = freshness;
     attach_duckstation_resolver_notices(&mut summary, input);
+    attach_lost_saves_notice(&mut summary, input);
     attach_findings(&mut summary, input);
+    attach_pcsx2_choice_note(&mut summary, input);
     if let LaunchReadinessInput::Plan { plan, .. } = input
         && matches!(
             summary.status,
@@ -741,8 +748,62 @@ fn attach_duckstation_resolver_notices(
     }
 }
 
+/// Play is ready but the game's own saves would be lost: said on the card,
+/// and on the small one, which shows only the first warning.
+fn attach_lost_saves_notice(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
+    if summary.primary_action == Some(ReadinessAction::Play)
+        && let LaunchReadinessInput::Plan {
+            plan,
+            amiga_whdload: Some(context),
+            ..
+        } = input
+        && selected_candidate(plan).is_some_and(|candidate| context.loses_saves(&candidate.target))
+    {
+        summary.status = ReadinessPresentationState::ReadyWithWarnings;
+        summary.warnings.insert(
+            0,
+            crate::launch_readiness_page::WHDLOAD_SAVES_NOT_KEPT.into(),
+        );
+    }
+}
+
 /// Adds the full list of blockers to a not-ready summary and points the
 /// primary action at the most actionable one.
+/// "PCSX2 will choose a BIOS itself": the short note for Game Details and the
+/// details behind "Readiness details", worked out with the BIOS answer.
+fn attach_pcsx2_choice_note(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
+    let LaunchReadinessInput::Plan {
+        plan,
+        pcsx2: Some(context),
+        ..
+    } = input
+    else {
+        return;
+    };
+    let Some(candidate) = selected_candidate(plan) else {
+        return;
+    };
+    let LaunchTarget::Standalone {
+        adapter_id: "pcsx2",
+        profile_id,
+        ..
+    } = &candidate.target
+    else {
+        return;
+    };
+    if !candidate
+        .warnings
+        .iter()
+        .any(|warning| warning.kind == archivefs_core::launch::LaunchWarningKind::Pcsx2ChoosesBios)
+    {
+        return;
+    }
+    if let Some((note, details)) = context.choice_notes.get(profile_id) {
+        summary.note = Some(note.clone());
+        summary.details.push(details.clone());
+    }
+}
+
 fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
     use diagnosis::{Cause, findings_for};
     let named_disc_refusal = summary
@@ -1386,7 +1447,15 @@ fn project_plan(
         );
     }
 
-    let candidate = selected.or_else(|| plan.candidates.first());
+    // Nothing is selected. With a saved PCSX2 choice the card shows that
+    // copy's blocker, never another copy's; with none, the blocked copy that
+    // gives a real reason rather than an unchosen copy that only says "not
+    // eligible". Either way this can still show a copy Play would not use
+    // when no copy is chosen and several are blocked for their own reasons.
+    let saved = crate::launch_readiness_page::saved_pcsx2_choice();
+    let candidate = selected
+        .or_else(|| crate::launch_readiness_page::most_specific_blocked(plan, saved.as_ref()))
+        .or_else(|| plan.candidates.first());
     let Some(candidate) = candidate else {
         return checking_summary_with_details(details);
     };
@@ -1631,6 +1700,7 @@ fn base(
         details: Vec::new(),
         freshness: ReadinessFreshness::Current,
         findings: Vec::new(),
+        note: None,
         attempt: None,
         cheat_notes: Vec::new(),
         other_emulator_choosable: false,
@@ -1718,6 +1788,7 @@ fn firmware_for(candidate: &LaunchCandidate) -> FirmwareSummary {
         FirmwareReadiness::PresentUnverified => FirmwareSummary::Unknown,
         FirmwareReadiness::Missing => FirmwareSummary::Missing,
         FirmwareReadiness::Unknown => FirmwareSummary::Unknown,
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary::ChosenByEmulator,
     }
 }
 
@@ -2099,8 +2170,21 @@ pub(crate) fn show(
                 }
             }
         });
-        for warning in summary.warnings.iter().take(2) {
+        // The short note replaces the one-line warning it expands (said once).
+        let said_in_note = summary.note.is_some();
+        for warning in summary
+            .warnings
+            .iter()
+            .filter(|warning| {
+                !(said_in_note
+                    && warning.as_str() == archivefs_core::patch_manager::PCSX2_CHOOSES_WORDS)
+            })
+            .take(2)
+        {
             ui.colored_label(crate::ui::theme::warning(ui), warning);
+        }
+        if let Some(note) = &summary.note {
+            ui.colored_label(crate::ui::theme::warning(ui), note);
         }
         // Before Play: another route plays this game while the chosen copy
         // stops its own emulator; that refusal's fixes are offered here.
@@ -2431,11 +2515,20 @@ pub(crate) fn compact_while_reading_whole_file(view: CompactReadiness) -> Compac
 /// The card of a game whose pressed Play is waiting for MAME's answer: a
 /// spinner, what is happening, and Cancel. Play is off until it answers.
 pub(crate) fn compact_while_play_checks(view: CompactReadiness) -> CompactReadiness {
+    compact_while_play_waits(
+        view,
+        "Checking this game with MAME. The game starts when MAME accepts it.",
+    )
+}
+
+/// The card of a game whose pressed Play is waiting for something else (the
+/// storage, firmware, a save question): never a button that looks ignored.
+pub(crate) fn compact_while_play_waits(view: CompactReadiness, reason: &str) -> CompactReadiness {
     CompactReadiness {
         badge: status_label(ReadinessPresentationState::Checking),
         tone: ReadinessPresentationState::Checking,
         spinner: true,
-        reason: "Checking this game with MAME. The game starts when MAME accepts it.".into(),
+        reason: reason.into(),
         play_enabled: false,
         fix: Some(ReadinessAction::CancelCheck),
         pending: true,
@@ -2517,8 +2610,11 @@ pub(crate) fn show_compact(
     } else {
         (width - gap * (slots - 1) as f32) / slots as f32
     };
-    // Equal height also leaves room for a two-line action label.
-    let action_size = [slot, 64.0];
+    // Equal height also leaves room for a two-line action label. Stacked in
+    // a narrow panel, three buttons of 64 points push Play and Cancel out of
+    // view, so each is 48 (still two lines).
+    let action_height = if stacked { 48.0 } else { 64.0 };
+    let action_size = [slot, action_height];
     let fix_button = |ui: &mut egui::Ui, primary: bool| {
         let fix = view.fix?;
         let mut button = egui::Button::new(egui::RichText::new(action_label(fix)).strong()).wrap();
@@ -2531,7 +2627,7 @@ pub(crate) fn show_compact(
             .then_some(CompactChoice::Action(fix))
     };
     let trailing_button = |ui: &mut egui::Ui, label: &str, width: f32| {
-        ui.add_sized([width, 64.0], egui::Button::new(label).wrap())
+        ui.add_sized([width, action_height], egui::Button::new(label).wrap())
             .clicked()
             .then_some(CompactChoice::Trailing)
     };
@@ -2550,7 +2646,7 @@ pub(crate) fn show_compact(
             } else if stacked {
                 // Stacked: keep the fix button's slot so Play and the
                 // trailing button stay put when a fix appears.
-                ui.allocate_space(egui::vec2(slot, 64.0));
+                ui.allocate_space(egui::vec2(slot, action_height));
             }
             let mut play = egui::Button::new(egui::RichText::new("Play").strong());
             if view.play_enabled && !fix_is_primary {
@@ -2786,6 +2882,7 @@ fn firmware_label(firmware: FirmwareSummary) -> &'static str {
         FirmwareSummary::Ready => "Firmware ready",
         FirmwareSummary::Missing => "Firmware missing",
         FirmwareSummary::Unknown => "Firmware state unknown",
+        FirmwareSummary::ChosenByEmulator => "PCSX2 will choose a BIOS itself",
     }
 }
 

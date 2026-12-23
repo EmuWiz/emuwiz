@@ -116,7 +116,11 @@ pub(super) fn identity_diagnosis(
                 if !detail.is_empty() {
                     notes.push(detail.clone());
                 }
-                "The identity evidence disagrees with itself.".into()
+                if super::identity_review::partly(detail) {
+                    "Only part of this game was matched.".into()
+                } else {
+                    "The identity evidence disagrees with itself.".into()
+                }
             }
             ReviewState::NoSystem => "No trusted system is on record for this file.".into(),
             ReviewState::NotCompared | ReviewState::NoMatch(_) | ReviewState::NoData { .. } => {

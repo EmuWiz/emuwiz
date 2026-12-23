@@ -351,6 +351,67 @@ fn start_import_amiga(fixture: &Fixture, page: &mut DatSourcesPageState) {
     page.finish_pack_import(registered, owned, &Default::default(), true);
 }
 
+/// "Rollback" read and registered the whole pack on the window's thread, and
+/// nothing read the catalogues that came back.
+#[test]
+fn going_back_to_an_earlier_release_works_beside_the_window_and_checks_its_catalogues() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    import_amiga(&fixture, &mut page, true);
+    let first = page.view().tosec_managed;
+    let hash = first.active_sha256.clone().expect("in use");
+    let root = fixture.dir("second");
+    fixture.write(
+        "second/Commodore Amiga - Demos - [ADF] (TOSEC-v2022-01-09_CM).dat",
+        &super::TOSEC_AMIGA_FLOPPY
+            .replace("Example", "Another")
+            .replace("2021-01-09", "2022-01-09"),
+    );
+    let inventory = archivefs_core::dat::tosec_release_pack::inventory_release_pack(&root).unwrap();
+    let registered = page
+        .register_inventory(inventory, &Default::default())
+        .expect("a second pack");
+    page.adds_by_itself = false;
+    page.finish_pack_import(registered, Default::default(), &Default::default(), true);
+    page.wait_tosec_job();
+    // Demos are never ticked by themselves.
+    let packs = page.view().tosec_packs;
+    let pack = packs
+        .iter()
+        .find(|pack| Some(&pack.pack_id) != first.active_pack_id.as_ref())
+        .expect("the second pack");
+    let pack_id = pack.pack_id.clone();
+    for group in pack.groups.iter() {
+        page.apply(DatSourcesPageAction::SetTosecSelection {
+            pack_id: pack_id.clone(),
+            key: group.key.clone(),
+            enabled: true,
+        });
+    }
+    page.apply(DatSourcesPageAction::ApplyTosecSelection {
+        pack_id: pack_id.clone(),
+    });
+    page.wait_tosec_job();
+    page.apply(DatSourcesPageAction::ActivateTosecSnapshot { pack_id });
+    page.wait_tosec_job();
+    assert_eq!(page.tosec_action_error, None);
+    let second = page.view().tosec_managed;
+    assert_ne!(second.active_sha256, first.active_sha256);
+    assert_eq!(second.history_sha256, [hash.clone()]);
+
+    let signalled = page.identity_enrichment_generation;
+    page.catalogue_check = None;
+    page.apply(DatSourcesPageAction::RollbackTosecSnapshot { hash });
+    assert!(page.is_busy(), "not on the window's thread");
+    page.wait_tosec_job();
+    assert_eq!(page.tosec_action_error, None);
+    let back = page.view().tosec_managed;
+    assert_eq!(back.active_sha256, first.active_sha256);
+    assert_eq!(back.active_pack_id, first.active_pack_id);
+    assert!(page.identity_enrichment_generation > signalled);
+    assert!(page.catalogue_check.is_some(), "what came back is read");
+}
+
 /// The shape of the owner's list: 59 entries of two earlier packs whose import
 /// records are gone, 54 of them exactly the same as in the new pack. The page
 /// promised 54 replacements and none was made.
@@ -458,7 +519,7 @@ fn what_the_page_says_is_replaced_is_replaced_and_undo_gives_the_same_list_back(
 
     let said = page.status_said().unwrap();
     for part in [
-        "58 catalogues of the pack were added and are being read now.",
+        "58 catalogues of the pack were added. 1 is switched off, the rest are being read now.",
         "55 took the place of the same or older ones",
         "1 was not added: EmuWiz does not recognise it",
     ] {
