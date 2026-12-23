@@ -144,6 +144,11 @@ pub fn user_dirs_from(text: &str, home: &Path) -> std::collections::HashMap<Stri
             None if value.starts_with('/') => PathBuf::from(value),
             None => continue,
         };
+        // A folder that is the home folder itself says nothing: it would make
+        // the whole home "Documents".
+        if path == home {
+            continue;
+        }
         dirs.insert(name.to_ascii_lowercase().replace('_', "-"), path);
     }
     dirs
@@ -278,9 +283,12 @@ pub fn access_from_entries_resolving(
             "home" | "~" => homes.clone(),
             _ if spec.starts_with("xdg-") => {
                 let (name, sub) = spec.split_once('/').unwrap_or((spec, ""));
+                // Never the whole home: a name that resolves to home (as written
+                // or really) is left out.
                 homes
                     .iter()
                     .filter_map(|h| xdg_base(name, h, user_dirs))
+                    .filter(|b| !both(b).iter().any(|r| homes.contains(r)))
                     .flat_map(|b| both(&b.join(sub)))
                     .collect()
             }
@@ -521,6 +529,22 @@ mod link_tests {
                 Some(home),
                 &silly,
                 &|_| None
+            ),
+            FlatpakAccess::None
+        );
+        // The same through a linked home: Documents named as the real home.
+        let resolve = follow(&[("/mnt/t/homelink", "/mnt/t/data")]);
+        let named = user_dirs_from(
+            "XDG_DOCUMENTS_DIR=\"/mnt/t/data/u\"\n",
+            Path::new("/mnt/t/homelink/u"),
+        );
+        assert_eq!(
+            access_from_entries_resolving(
+                &[entries(&["xdg-documents"])],
+                Path::new("/mnt/t/data/u/other"),
+                Some(Path::new("/mnt/t/homelink/u")),
+                &named,
+                &resolve,
             ),
             FlatpakAccess::None
         );

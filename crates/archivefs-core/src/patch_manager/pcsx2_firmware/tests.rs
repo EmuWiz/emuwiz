@@ -1589,16 +1589,16 @@ fn existing_sandbox_access_is_judged_in_flatpaks_own_order() {
     let entries = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
     let home = Some(std::path::Path::new("/home/u"));
     let path = std::path::Path::new("/mnt/usbdrive/bios/a.bin");
+    // `host` and the reset stand in different files: the reset drops what the
+    // earlier file gave.
+    let no_dirs: std::collections::HashMap<String, PathBuf> = Default::default();
+    let layered = |layers: &[&[&str]]| {
+        let layers: Vec<Vec<String>> = layers.iter().map(|l| entries(l)).collect();
+        access_from_entries_resolving(&layers, path, home, &no_dirs, &|_| None)
+    };
+    assert_eq!(layered(&[&["host"], &["!host:reset"]]), FlatpakAccess::None);
     assert_eq!(
-        access_from_entries(&entries(&["host", "!host:reset"]), path, home),
-        FlatpakAccess::None
-    );
-    assert_eq!(
-        access_from_entries(
-            &entries(&["host", "!host:reset", "/mnt/usbdrive:ro"]),
-            path,
-            home
-        ),
+        layered(&[&["host"], &["!host:reset", "/mnt/usbdrive:ro"]]),
         FlatpakAccess::ReadOnly
     );
     for reserved in [
