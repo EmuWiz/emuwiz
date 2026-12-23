@@ -714,7 +714,7 @@ impl Database {
             return Err(stale());
         }
         let library = self.path.clone();
-        let tx = self
+        let mut tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| db_error("begin reviewed source rebind", e))?;
@@ -775,15 +775,30 @@ impl Database {
         {
             return Err(stale());
         }
-        let checks = match DriveRenumbered::find(
-            &tx,
-            review.source_id,
-            &review.path,
-            review.recorded.as_ref(),
-            &review.current,
-        )? {
-            Some(drive) => drive.keep(&tx, &library)?,
-            None => SavedChecks::None,
+        let checks = {
+            let checks = tx
+                .savepoint()
+                .map_err(|e| db_error("begin keeping the saved checks", e))?;
+            let kept = DriveRenumbered::find(
+                &checks,
+                review.source_id,
+                &review.path,
+                review.recorded.as_ref(),
+                &review.current,
+            )
+            .and_then(|drive| {
+                drive.map_or(Ok(SavedChecks::None), |drive| drive.keep(&checks, &library))
+            });
+            match kept {
+                Ok(kept) => {
+                    checks
+                        .commit()
+                        .map_err(|e| db_error("keep the saved checks", e))?;
+                    kept
+                }
+                // Dropping the savepoint takes back what was changed in it.
+                Err(_) => SavedChecks::NotUpdated,
+            }
         };
         tx.commit()
             .map_err(|e| db_error("commit reviewed source rebind", e))?;

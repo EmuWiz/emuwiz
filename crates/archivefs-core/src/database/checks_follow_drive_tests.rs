@@ -23,11 +23,18 @@ struct Fixture {
     former: u64,
 }
 
+impl Drop for Fixture {
+    /// Another test may run on this thread.
+    fn drop(&mut self) {
+        TEST_FILESYSTEM_ID.set(None);
+        TEST_FREE_BYTES.set(None);
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
         // A drive with an identity of its own, on every machine.
         TEST_FILESYSTEM_ID.set(Some(*b"emuwiz-1"));
-        TEST_FREE_BYTES.set(None);
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("games");
         fs::create_dir(&root).unwrap();
@@ -129,17 +136,20 @@ impl Fixture {
             let table = line["table"].as_str().unwrap();
             let key = line["key"].as_i64().unwrap();
             let connection = &self.db.connection;
+            let archive = line["archive_id"].as_i64().unwrap();
             let changed = match line["facts_json"].as_str() {
                 Some(facts) => {
                     let column = if table == CHECKS { "id" } else { "archive_id" };
                     connection.execute(
-                        &format!("UPDATE {table} SET facts_json=?1 WHERE {column}=?2"),
-                        params![facts.as_bytes(), key],
+                        &format!(
+                            "UPDATE {table} SET facts_json=?1 WHERE {column}=?2 AND archive_id=?3"
+                        ),
+                        params![facts.as_bytes(), key, archive],
                     )
                 }
                 None => connection.execute(
-                    &format!("UPDATE {table} SET file_device=?1 WHERE id=?2"),
-                    params![line["file_device"].as_i64().unwrap(), key],
+                    &format!("UPDATE {table} SET file_device=?1 WHERE id=?2 AND archive_id=?3"),
+                    params![line["file_device"].as_i64().unwrap(), key, archive],
                 ),
             };
             assert_eq!(changed.unwrap(), 1);
@@ -348,6 +358,32 @@ fn a_folder_is_confirmed_without_a_copy_but_keeps_no_check() {
             .count();
         assert_eq!(left, 0, "{case}: no half copy stays");
     }
+}
+
+/// A library that refuses the change keeps every check as it was, also those
+/// changed before the refusal, and the folder is confirmed.
+#[test]
+fn a_check_that_cannot_be_changed_does_not_stop_the_confirmation() {
+    let mut f = Fixture::new();
+    let former = f.former;
+    let mut games = Vec::new();
+    for name in ["one.zip", "two.zip"] {
+        let (game, file) = f.game(name, former);
+        f.check(game, json!({ "audit_file": file }));
+        games.push(game);
+    }
+    f.db.connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON library_dat_identities \
+             WHEN NEW.archive_id={} BEGIN SELECT RAISE(ABORT,'refused'); END",
+            games[1]
+        ))
+        .unwrap();
+    let before = f.records();
+    let review = f.review_after(|known| known.device = former);
+    assert_eq!(f.confirm(&review).unwrap(), SavedChecks::NotUpdated);
+    assert_eq!(f.records(), before);
+    assert!(f.db.source_binding_current(f.source, &f.root).unwrap());
 }
 
 /// Every restart can bring another number: one copy per folder, the newest.

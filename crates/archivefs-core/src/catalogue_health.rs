@@ -56,6 +56,8 @@ pub enum SavedChecks {
     NoSpace,
     /// The safety copy could not be made.
     NotCopied,
+    /// The library could not read or change them; they are as they were.
+    NotUpdated,
 }
 
 /// The filesystem id Linux gives a filesystem without an identity of its own

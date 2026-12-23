@@ -966,8 +966,8 @@ fn changed_saves(
         let name = file_name_of(&member.destination_path);
         let current = capture_identity(&member.destination_path).map_err(|error| {
             let gone = format!("{name} is not where the rename left it ({error}). {MOVED_SINCE}");
-            // Renaming the game again would not take a save along that is gone.
-            if member.unknown.contains_key(SAVE_ENTRY_KEY) && advice() != UNDO_STAYS_AVAILABLE {
+            // Renaming the game again cannot take a file along that is gone.
+            if advice() != UNDO_STAYS_AVAILABLE {
                 return Kept::from(format!(
                     "{game} keeps its new name or place with its saves: {gone} Nothing was changed for it, and this stays in History."
                 ));

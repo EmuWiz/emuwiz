@@ -24,7 +24,7 @@
 //! The records that will change are first copied, as they are, to a small file
 //! beside the library (`<library>.before-drive-number-<folder>.jsonl`): one
 //! line for the folder and the two numbers, then one line per record with its
-//! table, its key and its old value, which is all that putting it back needs.
+//! table, its key, its game and its old value, which is all that putting it back needs.
 //! Each folder has one such file; the next change replaces it, and only after
 //! the new one was written and read back. Without that copy (no space, say)
 //! the folder is confirmed all the same and its games are checked again.
@@ -44,7 +44,12 @@ const FACTS: [(&str, &str); 2] = [
 const SPARE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// A saved check that names a file by the old number.
-enum Record {
+struct Record {
+    archive: i64,
+    value: Value,
+}
+
+enum Value {
     Facts {
         table: usize,
         key: i64,
@@ -113,11 +118,7 @@ impl DriveRenumbered {
     /// Replaces the number in every record found, after copying them beside
     /// `library`. Runs inside the caller's transaction, so all of it is kept
     /// or none; that the copy cannot be made is an answer and not an error.
-    pub(super) fn keep(
-        self,
-        transaction: &rusqlite::Transaction<'_>,
-        library: &Path,
-    ) -> Result<SavedChecks> {
+    pub(super) fn keep(self, transaction: &Connection, library: &Path) -> Result<SavedChecks> {
         if self.records.is_empty() {
             return Ok(SavedChecks::None);
         }
@@ -155,12 +156,17 @@ impl DriveRenumbered {
                 }
                 let new = serde_json::to_vec(&facts)
                     .map_err(|e| ArchiveFsError::Database(e.to_string()))?;
-                self.games.insert(row.get(1).map_err(read)?);
-                self.records.push(Record::Facts {
-                    table,
-                    key: row.get(0).map_err(read)?,
-                    old,
-                    new,
+                let archive = row.get(1).map_err(read)?;
+                let key = row.get(0).map_err(read)?;
+                self.games.insert(archive);
+                self.records.push(Record {
+                    archive,
+                    value: Value::Facts {
+                        table,
+                        key,
+                        old,
+                        new,
+                    },
                 });
             }
         }
@@ -183,15 +189,16 @@ impl DriveRenumbered {
         while let Some(row) = rows.next().map_err(read)? {
             let path: Vec<u8> = row.get(2).map_err(read)?;
             if self.holds(Path::new(OsStr::from_bytes(&path))) {
-                self.games.insert(row.get(1).map_err(read)?);
-                self.records
-                    .push(Record::Identity(row.get(0).map_err(read)?));
+                let archive = row.get(1).map_err(read)?;
+                let value = Value::Identity(row.get(0).map_err(read)?);
+                self.games.insert(archive);
+                self.records.push(Record { archive, value });
             }
         }
         Ok(())
     }
 
-    fn apply(&self, transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+    fn apply(&self, transaction: &Connection) -> Result<()> {
         let write = |e| db_error("keep a saved check", e);
         let [first, second] = FACTS.map(|(name, key)| {
             transaction.prepare(&format!("UPDATE {name} SET facts_json=?1 WHERE {key}=?2"))
@@ -201,11 +208,11 @@ impl DriveRenumbered {
             .prepare("UPDATE verified_identity_facts SET file_device=?1 WHERE id=?2")
             .map_err(write)?;
         for record in &self.records {
-            match record {
-                Record::Facts {
+            match &record.value {
+                Value::Facts {
                     table, key, new, ..
                 } => facts[*table].execute(params![new, key]),
-                Record::Identity(id) => identity.execute(params![self.now as i64, id]),
+                Value::Identity(id) => identity.execute(params![self.now as i64, id]),
             }
             .map_err(write)?;
         }
@@ -225,14 +232,16 @@ impl DriveRenumbered {
         })
         .to_string();
         for record in &self.records {
-            let line = match record {
-                Record::Facts {
+            let line = match &record.value {
+                Value::Facts {
                     table, key, old, ..
                 } => serde_json::json!({
-                    "table": FACTS[*table].0, "key": key, "facts_json": old
+                    "table": FACTS[*table].0, "key": key, "archive_id": record.archive,
+                    "facts_json": old
                 }),
-                Record::Identity(id) => serde_json::json!({
-                    "table": "verified_identity_facts", "key": id, "file_device": self.old
+                Value::Identity(id) => serde_json::json!({
+                    "table": "verified_identity_facts", "key": id, "archive_id": record.archive,
+                    "file_device": self.old
                 }),
             };
             text.push('\n');

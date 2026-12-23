@@ -1177,6 +1177,9 @@ fn saved_checks_text(checks: archivefs_core::catalogue_health::SavedChecks) -> S
         SavedChecks::NotCopied => "EmuWiz could not make a safety copy of the saved checks, so \
                                    its games are checked again. "
             .into(),
+        SavedChecks::NotUpdated => "EmuWiz could not update the saved checks, so its games are \
+                                    checked again. "
+            .into(),
     }
 }
 
