@@ -138,9 +138,8 @@ fn suggest_now(
         .ok()?;
     // A 7z or RAR is never renamed by any tool, so "choose again" would be
     // a promise nothing can keep: the ordinary rule speaks for it.
-    let never_renamed = source.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("7z") || extension.eq_ignore_ascii_case("rar")
-    });
+    let never_renamed = archivefs_core::dat::rename_policy::name_policy_by_name(source)
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName;
     if let archivefs_core::VerifiedDatName::NotUsable(why) = &dat
         && why.starts_with("you chose this title yourself")
         && !never_renamed
