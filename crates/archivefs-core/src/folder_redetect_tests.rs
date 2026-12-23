@@ -283,3 +283,60 @@ fn nothing_left_to_do_costs_one_small_read() {
     assert_eq!(auto(&mut lib), None);
     assert_eq!(lib.system_of("c64/Pac.d64"), folder_alias("Commodore 64"));
 }
+
+#[test]
+fn a_moved_system_is_corrected_with_undo_but_stronger_sources_stay() {
+    let mut lib = Lib::new();
+    // Earlier lists folded the IIGS into Apple II.
+    lib.game("apple-iigs/Old.2mg", Some(("Apple II", "folder_alias")));
+    lib.game("apple-iigs/Chosen.2mg", Some(("Apple II", "manual")));
+    lib.game(
+        "apple-iigs/Verified.2mg",
+        Some(("Apple II", "verified_dat")),
+    );
+    lib.game(
+        "apple-iigs/Header.2mg",
+        Some(("Apple II", "header_identity")),
+    );
+    let looked = look_again_if_due(&mut lib.db, &lib.db_path, &lib.store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(looked.set, 1);
+    assert_eq!(
+        lib.system_of("apple-iigs/Old.2mg"),
+        folder_alias("Apple IIGS")
+    );
+    for stays in ["Chosen", "Verified", "Header"] {
+        let (platform, _) = lib.system_of(&format!("apple-iigs/{stays}.2mg")).unwrap();
+        assert_eq!(platform, "Apple II", "{stays} must stay put");
+    }
+    // The same one Undo takes it back to Apple II.
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 1);
+    assert_eq!(
+        lib.system_of("apple-iigs/Old.2mg"),
+        folder_alias("Apple II")
+    );
+}
+
+#[test]
+fn a_file_ending_alone_never_sets_the_iigs_and_a_folder_name_does() {
+    let root = std::path::Path::new("/lib");
+    assert_eq!(
+        system_from_folder_name(&root.join("misc/Game.2mg"), root),
+        FolderNameSays::Ask {
+            reason: "No system in the list goes by this folder's name.".into()
+        }
+    );
+    assert_eq!(
+        system_from_folder_name(&root.join("apple-iigs/Game.2mg"), root),
+        FolderNameSays::System("Apple IIGS".into())
+    );
+    assert!(matches!(
+        system_from_folder_name(&root.join("roms/Game.2mg"), root),
+        FolderNameSays::Ask { reason } if reason == "This name does not say a system."
+    ));
+    assert_eq!(
+        system_from_folder_name(&root.join("daphne/Dragon.zip"), root),
+        FolderNameSays::System("Daphne".into())
+    );
+}

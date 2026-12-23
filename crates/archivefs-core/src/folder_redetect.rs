@@ -100,11 +100,13 @@ pub struct Looked {
     pub replaced_guess: usize,
 }
 
-/// The games with no system, or a guess from the path, and the system their
-/// folder name gives. Read-only; reads no game file.
 /// What a game's folder names say about its system: the one answer Detect
 /// Systems and Identify Games both use. It reads no file. A name is a hint,
 /// never a verified identity.
+///
+/// [`system_from_folder_name`] knows nothing of a folder the person confirmed
+/// or of a stronger source (their choice, a header, a catalogue match): every
+/// caller must check those first, and never let a folder name win over them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FolderNameSays {
     /// The nearest folder named for a system gives it (exact alias only).
@@ -157,6 +159,8 @@ pub fn system_from_folder_name(path: &Path, source_root: &Path) -> FolderNameSay
     }
 }
 
+/// The games with no system, or a guess from the path, and the system their
+/// folder name gives. Read-only; reads no game file.
 pub fn from_folder_names(
     database: &Database,
     rules: &[folders::Rule],
