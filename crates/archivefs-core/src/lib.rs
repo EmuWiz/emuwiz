@@ -3900,7 +3900,7 @@ pub fn rebind_source_after_review_at(
     };
     match confirmed {
         Ok(()) => {
-            database.finish_saved_checks(review.source_id, carried.checks);
+            database.finish_saved_checks(review.source_id, &carried.checks);
             Ok(carried.checks)
         }
         Err(error) if carried.games > 0 => Err(ArchiveFsError::Database(format!(

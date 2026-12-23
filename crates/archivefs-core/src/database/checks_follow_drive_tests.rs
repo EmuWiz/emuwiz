@@ -344,21 +344,21 @@ fn an_unproven_drive_keeps_no_check() {
 /// check is changed, and the person is told.
 #[test]
 fn a_folder_is_confirmed_without_a_copy_but_keeps_no_check() {
-    for (case, expected) in [
-        ("no space", SavedChecks::NoSpace),
-        ("no copy", SavedChecks::NotCopied),
-    ] {
+    for case in ["no space", "no copy"] {
         let mut f = Fixture::new();
         let former = f.former;
         let (game, file) = f.game("game.zip", former);
         f.check(game, json!({ "audit_file": file }));
         let review = f.review_after(|known| known.device = former);
-        if case == "no space" {
+        let expected = if case == "no space" {
             TEST_FREE_BYTES.set(Some(1024 * 1024));
+            SavedChecks::NoSpace
         } else {
             // An unfinished copy that cannot be read is never written over.
-            fs::write(unfinished_path(f.db.path(), f.source), DAMAGED).unwrap();
-        }
+            let unfinished = unfinished_path(f.db.path(), f.source);
+            fs::write(&unfinished, DAMAGED).unwrap();
+            SavedChecks::DamagedCopy(unfinished)
+        };
         assert_eq!(f.confirm(&review).unwrap(), expected, "{case}");
         TEST_FREE_BYTES.set(None);
         assert_eq!(f.saved(game), json!({ "audit_file": file }), "{case}");

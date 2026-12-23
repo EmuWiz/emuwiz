@@ -44,11 +44,12 @@ pub struct SourceRootBinding {
 }
 /// What became of the saved checks of a folder's games when the folder was
 /// confirmed on a drive with another device number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavedChecks {
     /// None named the old number, or it is the same number.
     None,
-    /// So many games keep theirs: it is proven to be the same drive.
+    /// So many games keep theirs through this confirmation (not those an
+    /// interrupted one had done): it is proven to be the same drive.
     Kept(usize),
     /// Nothing proves that it is the same drive.
     DriveNotProven,
@@ -56,6 +57,8 @@ pub enum SavedChecks {
     NoSpace,
     /// The safety copy could not be made.
     NotCopied,
+    /// The copy of an interrupted change cannot be read. It is left as it is.
+    DamagedCopy(PathBuf),
     /// The library could not read or change all of them; the others are as they
     /// were.
     NotUpdated,

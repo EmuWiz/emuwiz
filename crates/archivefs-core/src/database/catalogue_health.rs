@@ -695,7 +695,7 @@ impl Database {
     }
 
     /// After it.
-    pub(crate) fn finish_saved_checks(&self, source: i64, checks: SavedChecks) {
+    pub(crate) fn finish_saved_checks(&self, source: i64, checks: &SavedChecks) {
         super::checks_follow_drive::finish(&self.path, source, checks);
     }
 

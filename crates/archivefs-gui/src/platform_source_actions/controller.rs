@@ -1154,21 +1154,22 @@ pub(crate) fn source_action_success_message(outcome: &SourceActionOutcome) -> St
             "Folder confirmed: {}. No game was marked missing and no file was changed. {}Scan it \
              again to bring its catalogue up to date.",
             path.display(),
-            saved_checks_text(*checks)
+            saved_checks_text(checks)
         ),
     }
 }
 
 /// What the confirmation of a folder did with the saved checks of its games.
-fn saved_checks_text(checks: archivefs_core::catalogue_health::SavedChecks) -> String {
+fn saved_checks_text(checks: &archivefs_core::catalogue_health::SavedChecks) -> String {
     use archivefs_core::catalogue_health::SavedChecks;
     match checks {
         SavedChecks::None => String::new(),
         SavedChecks::Kept(1) => {
-            "It is the same drive as before, so the saved check of 1 game was kept. ".into()
+            "It is the same drive as before, so the saved check of 1 game was kept this time. "
+                .into()
         }
         SavedChecks::Kept(games) => format!(
-            "It is the same drive as before, so the saved checks of {games} games were kept. "
+            "It is the same drive as before, so the saved checks of {games} games were kept this time. "
         ),
         SavedChecks::DriveNotProven => "EmuWiz could not prove that this is the same drive, so \
                                         its games are checked again. "
@@ -1179,6 +1180,11 @@ fn saved_checks_text(checks: archivefs_core::catalogue_health::SavedChecks) -> S
         SavedChecks::NotCopied => "EmuWiz could not make a safety copy of the saved checks, so \
                                    its games are checked again. "
             .into(),
+        SavedChecks::DamagedCopy(file) => format!(
+            "EmuWiz could not read its safety copy {}, left by an interrupted confirmation, so \
+             the games are only checked again. Nothing is lost. ",
+            file.display()
+        ),
         SavedChecks::NotUpdated => "EmuWiz could not update all of the saved checks, so some \
                                     of its games are checked again. "
             .into(),

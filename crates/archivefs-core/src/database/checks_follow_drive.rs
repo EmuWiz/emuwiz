@@ -137,8 +137,8 @@ pub(crate) fn carry(database: &mut Database, review: &SourceRebindReview) -> Car
 
 /// Step 3, after the folder was confirmed: the copy is complete and has its
 /// final name. Should this fail, the next change adds to the unfinished one.
-pub(crate) fn finish(library: &Path, source: i64, checks: SavedChecks) {
-    if checks != SavedChecks::NotCopied {
+pub(crate) fn finish(library: &Path, source: i64, checks: &SavedChecks) {
+    if !matches!(checks, SavedChecks::NotCopied | SavedChecks::DamagedCopy(_)) {
         let _ = fs::rename(unfinished_path(library, source), copy_path(library, source));
     }
 }
@@ -380,7 +380,7 @@ impl<'a> Drive<'a> {
         unfinished: &Path,
         out: &mut Copy<'_>,
     ) -> std::result::Result<HashSet<Hash>, SavedChecks> {
-        let failed = |_| SavedChecks::NotCopied;
+        let damaged = || SavedChecks::DamagedCopy(unfinished.to_path_buf());
         let mut known = HashSet::new();
         let file = match fs::OpenOptions::new()
             .read(true)
@@ -389,15 +389,14 @@ impl<'a> Drive<'a> {
         {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(known),
-            Err(_) => return Err(SavedChecks::NotCopied),
+            Err(_) => return Err(damaged()),
         };
         let mut lines = BufReader::new(file);
         let mut line = String::new();
         let mut first = true;
-        while lines.read_line(&mut line).map_err(failed)? > 0 {
-            let text = line.strip_suffix('\n').ok_or(SavedChecks::NotCopied)?;
-            let value: serde_json::Value =
-                serde_json::from_str(text).map_err(|_| SavedChecks::NotCopied)?;
+        while lines.read_line(&mut line).map_err(|_| damaged())? > 0 {
+            let text = line.strip_suffix('\n').ok_or_else(damaged)?;
+            let value: serde_json::Value = serde_json::from_str(text).map_err(|_| damaged())?;
             let heading = value["source_folder_id"].as_i64() == Some(self.source)
                 && value["old_number"].is_u64();
             let record = value["table"].is_string()
@@ -405,7 +404,7 @@ impl<'a> Drive<'a> {
                 && value["archive_id"].is_i64()
                 && (value["facts_json"].is_string() || value["file_device"].is_u64());
             if !(heading || record && !first) {
-                return Err(SavedChecks::NotCopied);
+                return Err(damaged());
             }
             first = false;
             known.insert(hash_of(text.as_bytes()));
@@ -414,7 +413,7 @@ impl<'a> Drive<'a> {
         }
         // An empty file is not one that was written here.
         if first {
-            return Err(SavedChecks::NotCopied);
+            return Err(damaged());
         }
         Ok(known)
     }
