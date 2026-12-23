@@ -110,17 +110,22 @@ fn xemu_gone_remembered_holds(
     inputs: &mut [archivefs_core::launch::StandaloneProfileInput],
     default_profile: &mut Option<String>,
     remembered: Option<&str>,
-) {
-    let Some(remembered) = remembered else {
-        return;
-    };
+) -> Option<String> {
+    let remembered = remembered?;
     if inputs.iter().any(|input| input.profile_id == remembered) {
-        return;
+        return None;
     }
     for input in inputs.iter_mut() {
         input.eligible = false;
     }
     *default_profile = None;
+    // The settings folder that was remembered, for the card's sentence.
+    Some(
+        remembered
+            .strip_prefix("xemu:")
+            .unwrap_or(remembered)
+            .to_string(),
+    )
 }
 
 /// The xemu setups Play may use, and which one it takes when the player has
@@ -1882,6 +1887,7 @@ impl ReadinessSources<'_> {
         // one Play asks (owner rule 2026-12-22: no preference for the
         // Flatpak). Nothing is written to any configuration.
         let mut xemu_default_profile: Option<String> = None;
+        let mut xemu_remembered_gone: Option<String> = None;
         let chosen_xemu = self
             .readiness
             .emulator_setup_overrides
@@ -1894,7 +1900,7 @@ impl ReadinessSources<'_> {
             // A remembered xemu whose settings folder is gone is never
             // replaced by another one in ordinary Play (Play from a ZIP
             // refuses the same way): reviewer A R4.
-            xemu_gone_remembered_holds(
+            xemu_remembered_gone = xemu_gone_remembered_holds(
                 &mut inputs,
                 &mut xemu_default_profile,
                 // A one-time choice for this start is not held back by it.
@@ -2336,9 +2342,24 @@ impl ReadinessSources<'_> {
                         program,
                     ));
                 }
+                // A remembered xemu whose settings folder is gone, nothing
+                // else chosen: the same words as a chosen copy that is gone.
+                if choice_id == "xemu"
+                    && xemu_remembered_gone.is_some()
+                    && archivefs_core::emulator_install_choice::get("xemu").is_none()
+                {
+                    return Some(archivefs_core::emulator_install_choice::ChosenCopyProblem::Gone);
+                }
                 archivefs_core::emulator_install_choice::chosen_copy_problem(choice_id)
             },
             |choice_id| {
+                if choice_id == "xemu"
+                    && xemu_remembered_gone.is_some()
+                    && archivefs_core::emulator_install_choice::get("xemu").is_none()
+                    && xemu_older_setting.is_none()
+                {
+                    return xemu_remembered_gone.clone();
+                }
                 if choice_id == "xemu"
                     && archivefs_core::emulator_install_choice::get("xemu").is_none()
                     && let Some(program) = xemu_older_setting.as_deref()
@@ -3939,14 +3960,18 @@ mod xemu_choice_tests {
             firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
         }];
         let mut default = Some("xemu:/there".to_string());
-        super::xemu_gone_remembered_holds(&mut inputs, &mut default, Some("xemu:/gone"));
+        let gone = super::xemu_gone_remembered_holds(&mut inputs, &mut default, Some("xemu:/gone"));
+        assert_eq!(gone.as_deref(), Some("/gone"));
         assert!(!inputs[0].eligible && default.is_none());
         // Remembered and still there, or nothing remembered: unchanged.
         let mut inputs = vec![inputs.remove(0)];
         inputs[0].eligible = true;
         let mut default = Some("xemu:/there".to_string());
-        super::xemu_gone_remembered_holds(&mut inputs, &mut default, Some("xemu:/there"));
-        super::xemu_gone_remembered_holds(&mut inputs, &mut default, None);
+        assert!(
+            super::xemu_gone_remembered_holds(&mut inputs, &mut default, Some("xemu:/there"))
+                .is_none()
+        );
+        assert!(super::xemu_gone_remembered_holds(&mut inputs, &mut default, None).is_none());
         assert!(inputs[0].eligible && default.is_some());
     }
 
