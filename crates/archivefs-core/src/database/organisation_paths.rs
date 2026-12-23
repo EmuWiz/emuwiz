@@ -1617,14 +1617,7 @@ pub(crate) fn begin_protected(
 /// A read-only catalogue connection for validation (no write lock, no
 /// journal).
 fn open_read_only_connection(path: &Path) -> std::result::Result<Connection, String> {
-    use rusqlite::OpenFlags;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let c = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
-    c.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
-    Ok(c)
+    super::open_read_only_connection(path).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

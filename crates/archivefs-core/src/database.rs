@@ -3302,6 +3302,18 @@ pub fn diagnose_database(path: impl AsRef<Path>) -> DatabaseHealthReport {
         return report;
     }
 
+    // It would read as whole without its journal, which it is not.
+    if let Err(error) = journal_recovery::refuse_half_undone(path) {
+        report.open_outcome = DatabaseOpenOutcome::Failed;
+        report.diagnostics.push(diagnostic(
+            DatabaseDiagnosticCode::RollbackRecoveryRequired,
+            DatabaseDiagnosticSeverity::Error,
+            error.to_string(),
+            None,
+        ));
+        return report;
+    }
+
     let connection = match Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -3555,6 +3567,7 @@ fn open_connection(path: &Path) -> Result<Connection> {
 }
 
 fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
+    journal_recovery::refuse_half_undone(path)?;
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -3579,7 +3592,9 @@ fn open_connection_with(path: &Path, create: bool) -> Result<Connection> {
     Ok(connection)
 }
 
-fn open_read_only_connection(path: &Path) -> Result<Connection> {
+/// Every read of the library outside [`Database`] opens it here: a library
+/// that an undo left without its journal is refused.
+pub(crate) fn open_read_only_connection(path: &Path) -> Result<Connection> {
     journal_recovery::refuse_half_undone(path)?;
     let connection = Connection::open_with_flags(
         path,

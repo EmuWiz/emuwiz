@@ -1288,3 +1288,46 @@ fn a_library_changed_while_the_undo_is_made_ready_is_left_alone() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// Not only [`Database`] opens the library: folder moves, the collection
+/// counts and the health check do too, and none may take it for whole. The
+/// drive's number may be another one after a restart.
+#[test]
+fn every_way_to_the_half_undone_library_is_refused_also_after_a_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let (database, originals, folder) = repaired(temp.path());
+    assert!(super::open_connection_with(&database, false).is_ok());
+    UNDO_STOP.set(Some(UndoStop::BothBack));
+    assert!(undo_journal_recovery(&database, &folder).is_err());
+    UNDO_STOP.set(None);
+    fs::remove_file(journal_of(&database)).unwrap();
+    let receipt = folder.join("receipt.json");
+    let mut told: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    let placed = &mut told["undo"]["placed_database"];
+    assert!(placed.is_object() && placed.get("device").is_none());
+    placed["device"] = 999_999.into();
+    fs::write(&receipt, serde_json::to_vec(&told).unwrap()).unwrap();
+
+    let before = fs::read(&database).unwrap();
+    for refused in [
+        super::open_connection_with(&database, false).map(drop),
+        super::open_connection(&database).map(drop),
+        super::open_read_only_connection(&database).map(drop),
+    ] {
+        let error = refused.unwrap_err().to_string();
+        assert!(error.contains("choose Finish undoing"), "{error}");
+    }
+    let report = super::diagnose_database(&database);
+    assert_eq!(report.open_outcome, super::DatabaseOpenOutcome::Failed);
+    assert!(
+        report.diagnostics.iter().any(|found| {
+            found.code == super::DatabaseDiagnosticCode::RollbackRecoveryRequired
+                && found.message.contains("choose Finish undoing")
+        }),
+        "{:?}",
+        report.diagnostics
+    );
+    assert_eq!(fs::read(&database).unwrap(), before);
+    undo_journal_recovery(&database, &folder).unwrap();
+    assert_eq!(library_files(temp.path()), originals);
+}

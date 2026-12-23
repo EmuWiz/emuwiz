@@ -114,10 +114,10 @@ pub struct JournalRecoveryUndo {
     pub placed_database: Option<PlacedFile>,
 }
 
-/// One file on this computer, recognised without reading it.
+/// One file on the library's drive, recognised without reading it. Without
+/// the drive's number, which a restart may change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacedFile {
-    pub device: u64,
     pub inode: u64,
     pub bytes: u64,
     pub modified: (i64, i64),
@@ -126,7 +126,6 @@ pub struct PlacedFile {
 impl From<Stamp> for PlacedFile {
     fn from(stamp: Stamp) -> Self {
         Self {
-            device: stamp.device,
             inode: stamp.inode,
             bytes: stamp.len,
             modified: stamp.mtime,
@@ -794,7 +793,8 @@ pub(super) fn refuse_half_undone(database_path: &Path) -> Result<()> {
         None => Ok(()),
         Some(receipt) => Err(refuse(format!(
             "undoing the repair of this library was interrupted, and it must be finished before \
-             the library can be opened. The recovery folder is {}. Nothing was changed.",
+             the library can be opened. Open EmuWiz and choose Finish undoing. The recovery \
+             folder is {}. Nothing was changed.",
             receipt.recovery_dir.display()
         ))),
     }
