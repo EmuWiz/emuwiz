@@ -36,6 +36,12 @@ use super::routes::{Route, Section};
 
 /// Entries examined per transaction for target/game evidence and for the
 /// preview's safety check. Larger receipts say how many were not examined.
+/// Until the rename history has answered once (it is read after the
+/// library, so a slow drive never holds the games back), History says so
+/// and offers no Undo from it.
+pub(super) const CHECKING_RENAME_HISTORY: &str =
+    "Checking rename history\u{2026} Undo for renames is offered once it has been checked.";
+
 pub(super) const MAX_EVIDENCE_ENTRIES: usize = 200;
 /// Rows painted before "Show more". Presentation only.
 pub(super) const PAGE_SIZE: usize = 50;
@@ -1891,6 +1897,13 @@ impl super::App {
         self.link_repair_history.ensure_fresh(ui.ctx(), false);
 
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
+        if !self.repair_history_read {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak(CHECKING_RENAME_HISTORY);
+            });
+        }
+        self.look_again_at_unanswered_journals();
 
         let mut go: Option<Route> = None;
         let mut select_organisation: Option<String> = None;
@@ -1931,6 +1944,8 @@ impl super::App {
                     || self.discovery_import_history.has_records()
                     || self.organisation.r2.has_state()
                     || has_conversion_records => {}
+            // Not "no history" before the rename history has answered.
+            Err(EmptyCause::NoHistory) if !self.repair_history_read => {}
             Err(cause) => {
                 let (title, body) = empty_copy(cause);
                 super::imagery::empty_state(
@@ -2470,6 +2485,28 @@ impl super::App {
     pub(super) fn open_duckstation_undo(&mut self, route: Route) -> Route {
         self.mods.select_cheats();
         route
+    }
+
+    /// Journals held back because a drive they name did not answer are
+    /// looked at again while History is open, at most every half minute.
+    fn look_again_at_unanswered_journals(&mut self) {
+        const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+        let unanswered = self.journal_evidence.iter().any(|item| {
+            matches!(
+                item.status,
+                archivefs_core::dat::rename_apply::seal::EvidenceStatus::Unavailable(_)
+            )
+        });
+        if !self.repair_history_read
+            || !unanswered
+            || self
+                .history_looked_again
+                .is_some_and(|at| at.elapsed() < AGAIN_AFTER)
+        {
+            return;
+        }
+        self.history_looked_again = Some(std::time::Instant::now());
+        self.send(0, super::Command::LoadRepairHistory);
     }
 
     /// Rebuilds the cached model only when the receipts or library changed.

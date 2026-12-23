@@ -687,6 +687,8 @@ pub(super) struct App {
     /// The rename history has been read once: until then History shows
     /// [`history_view::CHECKING_RENAME_HISTORY`] and offers no Undo.
     repair_history_read: bool,
+    /// When History last asked again for journals a drive did not answer for.
+    history_looked_again: Option<std::time::Instant>,
     undo_confirm: Option<usize>,
     undo_job: Option<duplicate_undo::DuplicateUndoJob>,
     undo_generation: u64,
@@ -894,6 +896,7 @@ impl App {
             repair_job: None,
             repair_history: Vec::new(),
             repair_history_read: false,
+            history_looked_again: None,
             undo_confirm: None,
             undo_job: None,
             undo_generation: 0,

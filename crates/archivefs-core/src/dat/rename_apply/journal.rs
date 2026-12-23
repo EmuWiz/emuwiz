@@ -450,6 +450,12 @@ pub fn read_journal(path: &Path) -> Result<RenameTransaction, ArchiveFsError> {
 /// for display: that journal is held back, never passed.
 pub const DRIVE_DID_NOT_ANSWER: &str = "the drive holding a folder of this rename did not answer";
 
+/// Whether a journal could not be read only because a drive it names did not
+/// answer (shown as unavailable, never as damaged; looked at again later).
+pub fn drive_did_not_answer(detail: &str) -> bool {
+    detail.contains(DRIVE_DID_NOT_ANSWER)
+}
+
 /// Reads for DISPLAY ONLY (History lists, the Library start): within a
 /// [`DisplayRead`], each folder's containment answer is looked up once and
 /// every look is bounded by the shared path gate. Outside one (every path that
