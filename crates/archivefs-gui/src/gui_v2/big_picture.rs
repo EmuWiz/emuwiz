@@ -1550,6 +1550,11 @@ impl App {
     /// The same read-only compact projection as the Library's selected-game
     /// panel. The Game step was opened on purpose, so it needs no settle delay.
     fn big_picture_readiness(&mut self, ui: &egui::Ui, game: &Game) -> CompactReadiness {
+        if game.checks_pending {
+            // Catalogue results still being read: "Checking", never Play yet.
+            use super::launch_readiness_summary as readiness;
+            return readiness::compact(&readiness::not_started_summary(), false);
+        }
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),

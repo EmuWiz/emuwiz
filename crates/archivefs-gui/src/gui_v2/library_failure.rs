@@ -159,11 +159,17 @@ impl App {
         let retained = self.loaded;
         if self.library_repair.takes_over_failure() {
             self.show_library_repair(ui);
-            return !retained;
+            // A finished repair does not explain a load that failed after it.
+            if !self.library_repair.holds_automatic_changes() {
+                return !retained;
+            }
         }
         let mut choice = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            if retained {
+            if retained && self.library.results_failed() {
+                ui.strong(super::library::PART_LOADED);
+                ui.label(super::library::PART_LOADED_DETAIL);
+            } else if retained {
                 ui.strong("The game list could not be refreshed");
                 ui.label(
                     "Showing the last game list that loaded. Your game files were not changed.",

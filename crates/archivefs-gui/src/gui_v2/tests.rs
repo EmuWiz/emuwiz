@@ -121,6 +121,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         catalogue_verdicts_seen: 0,
         environment_shown: 0,
         quiet_reload: false,
+        first_rows_of: None,
+        duplicates_after_checks: false,
         big_picture: None,
         pad_shell: None,
         filter_dirty: None,
@@ -3753,6 +3755,7 @@ fn gui_v2_database_load_is_real_and_read_only() {
                         ..Default::default()
                     },
                     &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                        undo: None,
                         provider: "ScreenScraper".into(),
                         provider_record_id: "fixture-record".into(),
                         retrieved_at_unix_seconds: 1,
@@ -5538,6 +5541,7 @@ fn gui_v2_artwork_metadata_displays_local_romm_and_screenscraper_provenance() {
                 ..Default::default()
             },
             receipt: archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "ss-42".into(),
                 retrieved_at_unix_seconds: 1,
@@ -6969,6 +6973,7 @@ fn batch_enrichment_refreshes_built_and_inflight_metadata_indexes() {
                 ..Default::default()
             },
             receipt: ScreenScraperEnrichmentReceipt {
+                undo: None,
                 provider: "ScreenScraper".into(),
                 provider_record_id: "fixture".into(),
                 retrieved_at_unix_seconds: 1,
@@ -8921,7 +8926,9 @@ pub(super) fn drain(
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap()
         {
-            super::backend::Event::Started(_) => {}
+            super::backend::Event::Started(_)
+            | super::backend::Event::FirstRows { .. }
+            | super::backend::Event::RestFailed { .. } => {}
             super::backend::Event::Progress {
                 id: seen,
                 progress: p,
@@ -12426,6 +12433,7 @@ mod hasheous_check;
 mod history_records;
 mod installed_games_retry;
 mod organisation_outcomes;
+mod progressive_load;
 mod ready_filter_consistency;
 mod simple_shell_ui;
 mod slice2b_layout;

@@ -152,10 +152,10 @@ use archivefs_core::launch::{
     LaunchCommandSpec, LaunchContainerKind, LaunchExecutionError, LaunchExitReport, LaunchPlan,
     LaunchPreflightErrorKind, LaunchReadiness, LaunchSpawnError, LaunchTarget, LaunchWarning,
     LaunchWarningKind, LaunchedDolphinProcess, LaunchedPcsx2Process, LaunchedRetroArchProcess,
-    MameCommandPlan, MameLaunchRequest, PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2LaunchExecutionError,
-    Pcsx2LaunchExitReport, Pcsx2LaunchPreflightErrorKind, Pcsx2LaunchRequest,
-    Pcsx2LaunchSpawnError, RetroArchLaunchRequest, preflight_and_launch_dolphin,
-    preflight_and_launch_pcsx2, preflight_mame_launch,
+    MameCommandPlan, MameLaunchRequest, PCSX2_SUPPORTED_PLATFORM_ID, Pcsx2ExpectedFirmware,
+    Pcsx2LaunchExecutionError, Pcsx2LaunchExitReport, Pcsx2LaunchPreflightErrorKind,
+    Pcsx2LaunchRequest, Pcsx2LaunchSpawnError, RetroArchLaunchRequest,
+    preflight_and_launch_dolphin, preflight_and_launch_pcsx2, preflight_mame_launch,
 };
 use archivefs_core::patch_manager::{
     DolphinLocalDiscoveryRoots, DolphinLocalProfileDiscovery, Pcsx2ProfileDiscovery,
@@ -1190,6 +1190,31 @@ pub(crate) fn gamer_play_action(input: &LaunchReadinessInput) -> GamerPlayAction
         ));
     }
     action
+}
+
+/// What the PS2 card showed about the BIOS when Play was pressed: `Some` only
+/// when it offered a PCSX2 start. A start built after the press must not turn
+/// a verified BIOS into "PCSX2 chooses" without the person being asked.
+pub(crate) fn pcsx2_firmware_shown(input: &LaunchReadinessInput) -> Option<Pcsx2ExpectedFirmware> {
+    match gamer_play_action(input) {
+        GamerPlayAction::Launch(request) => match &*request {
+            TypedLaunchRequest::Pcsx2(request, _) => Some(request.expected_firmware),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Keeps what the card showed: a verified BIOS stays "verified" in the request.
+pub(crate) fn keep_shown_firmware(
+    request: &mut TypedLaunchRequest,
+    shown: Option<Pcsx2ExpectedFirmware>,
+) {
+    if let (TypedLaunchRequest::Pcsx2(request, _), Some(Pcsx2ExpectedFirmware::Verified)) =
+        (request, shown)
+    {
+        request.expected_firmware = Pcsx2ExpectedFirmware::Verified;
+    }
 }
 
 fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
@@ -4963,6 +4988,11 @@ fn pcsx2_launch_request(
         expected_executable: binding.executable,
         expected_user_directory_mode: binding.user_directory_mode,
         expected_installation: binding.installation,
+        expected_firmware: if chooses {
+            Pcsx2ExpectedFirmware::EmulatorChooses
+        } else {
+            Pcsx2ExpectedFirmware::Verified
+        },
     })
 }
 
@@ -5002,6 +5032,9 @@ fn pcsx2_launch_error_message(error: &Pcsx2LaunchExecutionError) -> (&'static st
                 | Pcsx2LaunchPreflightErrorKind::BindingUnavailable
                 | Pcsx2LaunchPreflightErrorKind::BindingDrift => {
                     "PCSX2 installation changed; refresh readiness."
+                }
+                Pcsx2LaunchPreflightErrorKind::FirmwareChanged => {
+                    "The PS2 BIOS changed since you looked: PCSX2 would now choose one itself. Check the BIOS, then press Play again."
                 }
                 Pcsx2LaunchPreflightErrorKind::RequestedCandidateNotFound
                 | Pcsx2LaunchPreflightErrorKind::CandidateNotReady
