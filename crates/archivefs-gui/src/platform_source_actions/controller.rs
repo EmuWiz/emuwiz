@@ -1064,7 +1064,7 @@ pub(crate) fn source_action_started_message(action: &SourceAction) -> String {
             path.display()
         ),
         SourceAction::Rebind { review } => format!(
-            "Recording the reviewed storage for source '{}'.",
+            "Backing up your library, then confirming the drive of '{}' and keeping its saved checks. This can take a moment.",
             review.path.display()
         ),
     }
