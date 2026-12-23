@@ -72,16 +72,22 @@ pub(crate) enum Outcome {
     /// The file is still being read in the background: nothing is allowed,
     /// refused or forgotten yet.
     Checking,
+    /// Nothing but the library's verified match could settle the system, and
+    /// whether there is one is not known yet.
+    AwaitingVerification,
     /// The file could not be checked (why); nothing is allowed.
     NotChecked(&'static str),
 }
 
 /// What is known about exactly this file besides its recorded system.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Established {
     /// The system a current verified catalogue match gives this unchanged
-    /// file. Read from saved evidence for this launch only.
-    pub(crate) verified_system: Option<&'static str>,
+    /// file. Read from saved evidence for this launch only. While that is
+    /// still being found out, a game nothing else settles the system of is
+    /// undecided; when it could not be, the game is treated as one that is
+    /// not verified.
+    pub(crate) verified_system: Checked<Option<&'static str>>,
     /// The one game inside this archive is itself media of the recorded
     /// system, by the rules a loose file is held to.
     pub(crate) member_shows_system: bool,
@@ -179,6 +185,7 @@ pub(crate) fn resolve(
     // A manual system choice saved after a try was pressed outranks that try
     // (the try is a one-launch guess; the choice is the person's decision).
     let trial = trial.filter(|_| platform_source != Some(archivefs_core::MANUAL_PLATFORM_SOURCE));
+    let verified_awaited = established.verified_system == Checked::Checking;
     let outcome = resolve_for(
         path,
         platform_hint,
@@ -196,7 +203,7 @@ pub(crate) fn resolve(
         Outcome::NotApplicable => system_unknown,
         _ => false,
     };
-    match (outcome, remembered) {
+    let outcome = match (outcome, remembered) {
         (outcome, Some(system)) if remembered_applies(&outcome) => {
             match resolve_for(
                 path,
@@ -216,6 +223,11 @@ pub(crate) fn resolve(
             }
         }
         (outcome, _) => outcome,
+    };
+    match outcome {
+        // Only a verified match could still settle it: not a guess yet.
+        Outcome::NeedsConfirmation(_) if verified_awaited => Outcome::AwaitingVerification,
+        outcome => outcome,
     }
 }
 
@@ -305,7 +317,7 @@ fn resolve_for(
     if trial.is_some() {
         return Outcome::Allowed(identity, SystemBasis::Trial);
     }
-    if established.verified_system == Some(platform) {
+    if established.verified_system == Checked::Known(Some(platform)) {
         return Outcome::Allowed(identity, SystemBasis::Verified);
     }
     if platform_source == Some(archivefs_core::MANUAL_PLATFORM_SOURCE) {
@@ -1986,7 +1998,7 @@ mod tests {
                 trial,
                 None,
                 Established {
-                    verified_system: system,
+                    verified_system: Checked::Known(system),
                     member_shows_system: false,
                 },
             )
@@ -2030,6 +2042,41 @@ mod tests {
             allowed(&with(&dsk, zx, FOLDER, None, Some(zx), Some(zx))),
             Some(SystemBasis::Trial)
         );
+        // Not known yet is not "no": nothing is decided. No answer in time
+        // is treated as a game that is not verified.
+        let with_answer = |verified_system, source, remembered, member_shows_system| {
+            super::resolve(
+                &dsk,
+                zx,
+                source,
+                None,
+                None,
+                remembered,
+                Established {
+                    verified_system,
+                    member_shows_system,
+                },
+            )
+        };
+        assert_eq!(
+            with_answer(Checked::Checking, FOLDER, None, false),
+            Outcome::AwaitingVerification
+        );
+        assert_eq!(
+            with_answer(Checked::Failed("no answer"), FOLDER, None, false),
+            Outcome::NeedsConfirmation(zx)
+        );
+        // A system settled without the match is not held up by it.
+        for (source, remembered, member, basis) in [
+            (MANUAL, None, false, SystemBasis::Chosen),
+            (FOLDER, Some(zx), false, SystemBasis::Remembered),
+            (FOLDER, None, true, SystemBasis::Media),
+        ] {
+            assert_eq!(
+                allowed(&with_answer(Checked::Checking, source, remembered, member)),
+                Some(basis)
+            );
+        }
         let text = warning_text(zx, SystemBasis::Verified);
         assert!(text.starts_with("Verified by a catalogue") && !text.contains("not identified"));
     }
@@ -2047,7 +2094,7 @@ mod tests {
             None,
             None,
             Established {
-                verified_system: None,
+                verified_system: Checked::Known(None),
                 member_shows_system: true,
             },
         );

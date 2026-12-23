@@ -33,24 +33,30 @@ const REMEMBERED: usize = 512;
 /// workers must not pile up either.
 const MAX_WORKERS: usize = 4;
 /// A game nobody has asked about for this long is not read further.
-const ABANDONED: Duration = Duration::from_secs(5);
+pub(crate) const ABANDONED: Duration = Duration::from_secs(5);
 /// How long a check may take before the page says it has not finished. It
 /// keeps running, and its answer is used if it still arrives.
-const SLOW: Duration = Duration::from_secs(20);
+pub(crate) const SLOW: Duration = Duration::from_secs(20);
 /// How long an answer that can change by itself is used before it is read again.
 const REFRESH: Duration = Duration::from_secs(5);
 /// How often a question waiting for a free worker asks again.
 const ASK_AGAIN: Duration = Duration::from_millis(200);
-const SLOW_REASON: &str = "the disk has not answered yet";
+pub(crate) const SLOW_REASON: &str = "the disk has not answered yet";
 const FAILED_REASON: &str = "the check stopped unexpectedly";
 
 /// An answer, or why there is none yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Checked<T> {
     Known(T),
     Checking,
     /// Not an answer: nothing is known about the file.
     Failed(&'static str),
+}
+
+impl<T: Default> Default for Checked<T> {
+    fn default() -> Self {
+        Checked::Known(T::default())
+    }
 }
 
 impl<T> Checked<T> {

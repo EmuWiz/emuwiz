@@ -589,6 +589,57 @@ fn a_verified_x68000_disk_without_the_system_files_names_the_missing_one() {
     verified_x68000("no-system-file");
 }
 
+/// The file's stamp has not been looked at yet: "Checking", never "a guess".
+#[test]
+fn a_verified_x68000_disk_not_looked_at_yet_is_being_checked_not_a_guess() {
+    verified_x68000("late-answer");
+}
+
+/// The look at the file never comes back: said, and then as not verified.
+#[test]
+fn a_verified_x68000_disk_that_cannot_be_looked_at_says_so() {
+    verified_x68000("no-answer");
+}
+
+/// Draws as if the game's storage delivers it, but nothing asked about the
+/// file since has been answered.
+fn unanswered(zip: &Path, work: impl FnOnce()) {
+    use archivefs_core::save_library::storage::Storage;
+    use archivefs_core::source_availability::{Availability, ProbeResult};
+    crate::storage_gate::on_silent_remote_storage(|| {
+        crate::storage_gate::watch().note_probe(
+            zip,
+            &ProbeResult {
+                availability: Availability::Available,
+                storage: Storage::Remote,
+                elapsed: Duration::ZERO,
+                bytes_read: 1,
+                reader_ended: true,
+                detail: String::new(),
+            },
+        );
+        work();
+    });
+}
+
+/// Draws for three seconds, long enough for every remembered answer to be
+/// built again, and forgets what the first second said.
+fn draw_a_while(blue: &mut Blue) {
+    for frame in 0..30 {
+        blue.paint();
+        if frame == 10 {
+            blue.seen.clear();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+const GUESSES: [&str; 3] = [
+    "Try once as Sharp X68000",
+    "only a guess from the folder",
+    "System taken from the folder name",
+];
+
 #[test]
 fn verified_x68000_child_entry() {
     let Some(scenario) = std::env::var(VERIFIED).ok() else {
@@ -668,6 +719,71 @@ fn verified_x68000_child_entry() {
                 std::thread::sleep(Duration::from_millis(100));
             }
             assert!(!recorded.exists(), "a changed file was started");
+        }
+        "late-answer" => {
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            for (page, checking) in [(
+                blue.app.router.current.clone(),
+                "is checking this game's file",
+            )] {
+                blue.app.router.current = page;
+                unanswered(&zip, || {
+                    draw_a_while(&mut blue);
+                    assert!(blue.shown(checking), "{:?}", blue.last);
+                    // By now it also says what it is waiting for.
+                    blue.wait_until(|b| b.shown("Still waiting for the "), 10);
+                    assert!(!blue.saw(PLAY), "{:?}", blue.last);
+                    for guess in GUESSES {
+                        assert!(!blue.saw(guess), "{guess}: {:?}", blue.last);
+                    }
+                });
+                // The answer comes.
+                blue.wait_until(|b| !b.shown(checking), 60);
+                for guess in GUESSES {
+                    assert!(!blue.saw(guess), "{guess}: {:?}", blue.last);
+                }
+            }
+            blue.app.router.current = Route::Task {
+                section: Section::Launch,
+                game: blue.game,
+            };
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            // Once answered, it stays answered: over redraws for longer than
+            // an answer is held before it is asked again, and over visits.
+            let launch = blue.app.router.current.clone();
+            crate::storage_gate::on_answering_remote_storage(|| {
+                draw_a_while(&mut blue);
+                blue.wait_until(|b| b.shown(PLAY), 60);
+                blue.seen.clear();
+                for page in [&Route::ReviewIdentity(blue.game), &launch, &launch] {
+                    blue.app.router.current = page.clone();
+                    for frame in 0..40 {
+                        blue.paint();
+                        let laid_out = frame > 2 && page == &launch;
+                        assert!(!laid_out || blue.shown(PLAY), "{:?}", blue.last);
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                assert!(!blue.saw("is checking this game's file"), "{:?}", blue.last);
+            });
+        }
+        "no-answer" => {
+            blue.wait_until(|b| b.shown(PLAY), 60);
+            unanswered(&zip, || {
+                draw_a_while(&mut blue);
+                crate::storage_gate::waited_too_long();
+                draw_a_while(&mut blue);
+                // Said at the one limit, without a second wait for what could
+                // be tried instead.
+                assert!(
+                    blue.shown("could not look at this file just now"),
+                    "{:?}",
+                    blue.last
+                );
+                assert!(!blue.saw(PLAY), "{:?}", blue.last);
+                assert!(!blue.saw("folder guess"), "{:?}", blue.last);
+            });
+            blue.wait_until(|b| b.shown(PLAY) && !b.shown(try_once), 60);
         }
         "no-core" | "no-system-file" => {
             blue.app.router.current = Route::Game(blue.game);

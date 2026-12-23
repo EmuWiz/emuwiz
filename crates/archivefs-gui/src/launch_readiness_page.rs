@@ -212,6 +212,16 @@ pub(crate) enum IdentityUnknownReason {
     /// [`Self::FolderOnly`] would be; this only says what happened. No try is
     /// offered: the file is restored, or scanned again as what it now is.
     ChangedSinceVerified(&'static str),
+    /// The file was verified as a game for this system (`system`: its display
+    /// name), but whether it is still that file could not be looked at in
+    /// time, or its saved match was not confirmed in time (`by_match`).
+    /// Treated as a game that is not verified; `tryable` says whether
+    /// something installed can try it once.
+    NotLookedAt {
+        system: &'static str,
+        tryable: bool,
+        by_match: bool,
+    },
     /// No system is recorded for this game at all, but its format is one that
     /// at least one system with an installed launch route lists, and its own
     /// bytes rule none of those out. The person may try it once as one of
@@ -252,6 +262,7 @@ impl IdentityUnknownReason {
                 | Self::NotConfirmed
                 | Self::FolderOnly(_)
                 | Self::FolderOnlyNoRoute(_)
+                | Self::NotLookedAt { .. }
                 | Self::SystemUnknown
                 | Self::MediaConflict { .. }
         )
@@ -298,6 +309,10 @@ impl IdentityUnknownReason {
             ),
             Self::ChangedSinceVerified(system) => format!(
                 "This file has changed since EmuWiz verified it as {a_system} game. It is no longer that verified file and may not be a valid {system} game file, so EmuWiz will not start it. Put the original file back, or rescan its folder so it is checked again.", a_system = archivefs_core::platform::with_article(system)),
+            Self::NotLookedAt { system, by_match: true, .. } => format!(
+                "EmuWiz has not finished checking this game against your catalogues, so it cannot say yet whether this is a verified {system} game. The page changes by itself when the check has finished."),
+            Self::NotLookedAt { system, .. } => format!(
+                "EmuWiz could not look at this file just now, so it cannot say whether it is still the file it verified as {a_system} game. Press Retry readiness check to look again.", a_system = archivefs_core::platform::with_article(system)),
             Self::SystemUnknown => {
                 "No system is recorded for this game. Try it once as a compatible system, or choose the system on the identity screen.".into()
             }
@@ -324,6 +339,8 @@ impl IdentityUnknownReason {
             Self::FolderOnly(_) => "System taken from the folder name",
             Self::FolderOnlyNoRoute(_) => "Nothing installed here can try this game",
             Self::ChangedSinceVerified(_) => "This file has changed since it was verified",
+            Self::NotLookedAt { by_match: true, .. } => "The check has not finished yet",
+            Self::NotLookedAt { .. } => "Could not look at this file just now",
             Self::SystemUnknown => "System not known",
             Self::NoLaunchRoute(_) => "No emulator installed for this system",
             Self::MediaConflict { .. } => "The file says it is for another system",
@@ -387,6 +404,15 @@ impl IdentityUnknownReason {
                  to change it, put the original file back. Otherwise rescan its folder so \
                  EmuWiz checks the file as it is now. Nothing was started, and EmuWiz did \
                  not change the file.", a_system = archivefs_core::platform::with_article(system)),
+            Self::NotLookedAt { tryable, .. } => format!(
+                "{} Until then it is treated like a game that is not verified{}.",
+                self.blocker_text(),
+                if tryable {
+                    ": you can try it once below, with a warning"
+                } else {
+                    ""
+                }
+            ),
             Self::SystemUnknown => {
                 "EmuWiz has no system recorded for this game and the file does not say which \
                  system it is for. You can try it once as one of the compatible systems listed \

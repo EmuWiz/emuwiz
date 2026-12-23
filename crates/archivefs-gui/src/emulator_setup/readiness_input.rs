@@ -44,11 +44,11 @@ pub(crate) struct ReadinessSources<'a> {
     pub(crate) platform_source: &'a dyn Fn(&Path) -> Option<String>,
     /// The system a current verified catalogue match gives exactly this
     /// unchanged file (see `unverified_media::Established`).
-    pub(crate) verified_system: &'a dyn Fn(&Path) -> Option<&'static str>,
+    pub(crate) verified_system: &'a dyn Fn(&Path) -> Checked<Option<&'static str>>,
     /// The system exactly this path was verified as, when the file has
     /// plainly been changed since (`VerifiedSystem::changed_since_verified`).
     /// Only words the refusal; it never allows a launch.
-    pub(crate) verified_then_changed: &'a dyn Fn(&Path) -> Option<&'static str>,
+    pub(crate) verified_then_changed: &'a dyn Fn(&Path) -> Checked<Option<&'static str>>,
     /// A one-launch "Try anyway" system for exactly this path (in memory
     /// only; see `unverified_media`). Background workers never have one.
     pub(crate) system_trial: &'a dyn Fn(&Path) -> Option<&'static str>,
@@ -226,6 +226,9 @@ impl ReadinessSources<'_> {
     ) -> launch_readiness_page::LaunchReadinessInput {
         use launch_readiness_page::LaunchReadinessInput;
 
+        if let Some(path) = self.focused {
+            crate::storage_gate::readiness_begins(path);
+        }
         if !matches!(
             self.evidence,
             selected_evidence_page::SelectedEvidenceState::Ready { .. }
@@ -465,12 +468,14 @@ impl ReadinessSources<'_> {
                 }),
             )
         {
+            // It only words the note beside Play, so Play never waits for it.
+            let verified = (self.verified_system)(path)
+                == Checked::Known(Some(archivefs_core::launch::ryujinx::PLATFORM_ID));
             return LaunchReadinessInput::Switch(
                 crate::emulator_setup::ryujinx::Controller::snapshot(
                     &self.readiness.ryujinx,
                     path.into(),
-                    (self.verified_system)(path)
-                        == Some(archivefs_core::launch::ryujinx::PLATFORM_ID),
+                    verified,
                 ),
             );
         }
@@ -734,6 +739,17 @@ impl ReadinessSources<'_> {
                             .is_none_or(|copy| copy.platform_id == *system)
                     })
                 };
+                // A verified match is about the library's own file, never
+                // about a prepared copy of it.
+                let verified_system = if prepared_copy.is_none() {
+                    (self.verified_system)(path)
+                } else {
+                    Checked::Known(None)
+                };
+                let not_known = match verified_system {
+                    Checked::Failed(why) => Some(why),
+                    _ => None,
+                };
                 match crate::emulator_setup::unverified_media::resolve(
                     prepared_copy
                         .as_ref()
@@ -744,12 +760,7 @@ impl ReadinessSources<'_> {
                     own_system((self.system_trial)(path)),
                     own_system((self.remembered_system)(path)),
                     crate::emulator_setup::unverified_media::Established {
-                        // A verified match is about the library's own file,
-                        // never about a prepared copy of it.
-                        verified_system: prepared_copy
-                            .is_none()
-                            .then(|| (self.verified_system)(path))
-                            .flatten(),
+                        verified_system,
                         member_shows_system: prepared_copy.is_none()
                             && archivefs_core::canonical_platform_for_alias(&hint).is_some_and(
                                 |platform| {
@@ -770,7 +781,15 @@ impl ReadinessSources<'_> {
                         // The same refusal, said as what happened: this is
                         // not the file that was verified any more.
                         let changed = prepared_copy.is_none()
-                            && (self.verified_then_changed)(path) == Some(platform);
+                            && not_known.is_none()
+                            && match (self.verified_then_changed)(path) {
+                                Checked::Known(system) => system == Some(platform),
+                                Checked::Checking => {
+                                    crate::storage_gate::holds_play(path);
+                                    return LaunchReadinessInput::EvidenceNotLoaded;
+                                }
+                                Checked::Failed(_) => false,
+                            };
                         let name = archivefs_core::platform::display_name_for(platform);
                         // "Try anyway" is promised only where something
                         // installed can give it: the same list the Launch
@@ -798,11 +817,21 @@ impl ReadinessSources<'_> {
                                 },
                             ) {
                                 Ok(systems) => !systems.is_empty(),
+                                // This game has been waited for already: that
+                                // is said now, and Try once is offered as soon
+                                // as what could be tried is known.
+                                Err(_) if not_known.is_some() => false,
                                 Err(Outcome::NotChecked(why)) => return not_checked(why),
                                 Err(_) => return LaunchReadinessInput::EvidenceNotLoaded,
                             };
                         lane_reason = Some(if changed {
                             Reason::ChangedSinceVerified(name)
+                        } else if let Some(why) = not_known {
+                            Reason::NotLookedAt {
+                                system: name,
+                                tryable,
+                                by_match: why == crate::storage_gate::MATCH_NOT_CHECKED,
+                            }
                         } else if tryable {
                             Reason::FolderOnly(name)
                         } else {
@@ -818,6 +847,10 @@ impl ReadinessSources<'_> {
                         );
                     }
                     Outcome::Checking => return LaunchReadinessInput::EvidenceNotLoaded,
+                    Outcome::AwaitingVerification => {
+                        crate::storage_gate::holds_play(path);
+                        return LaunchReadinessInput::EvidenceNotLoaded;
+                    }
                     Outcome::NotChecked(why) => return not_checked(why),
                     Outcome::NotApplicable if system_unknown => {
                         let offered = match unverified_media::checked_trial_systems(
@@ -2190,14 +2223,26 @@ impl ReadinessSources<'_> {
             (archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity), Some(path))
                 if identity.platform_id == "NES" =>
             {
+                let verified = (self.verified_system)(path);
                 let snapshot = crate::emulator_setup::mesen::Controller::snapshot(
                     &self.readiness.mesen,
                     crate::emulator_setup::mesen::Selection {
                         path: path.into(),
                         identity: identity_status.clone(),
-                        verified: (self.verified_system)(path) == Some("NES"),
+                        verified: verified == Checked::Known(Some("NES")),
                     },
                 );
+                // Other emulators, and games Mesen takes as they are, do not
+                // wait for it.
+                let snapshot = match verified {
+                    Checked::Known(_) => snapshot,
+                    Checked::Checking => snapshot.without_a_verification_answer(
+                        "EmuWiz is still checking whether this game is verified; Mesen can only start it if it is.",
+                    ),
+                    Checked::Failed(_) => snapshot.without_a_verification_answer(
+                        "EmuWiz could not look at this file just now, so it cannot say whether this game is verified; Mesen can only start it if it is. Choose RetroArch, or press Retry readiness check.",
+                    ),
+                };
                 standalone_profiles.extend(snapshot.inputs());
                 Some(snapshot)
             }

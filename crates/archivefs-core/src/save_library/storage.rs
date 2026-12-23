@@ -201,6 +201,12 @@ impl Mounts {
             .map(|mount| mount.point.clone())
     }
 
+    /// [`Self::mount_point`] by the spelling of `path` alone: links are not
+    /// followed and nothing is asked of any drive, so it never waits.
+    pub fn mount_point_as_spelt(&self, path: &Path) -> Option<PathBuf> {
+        self.on(path).map(|mount| mount.point.clone())
+    }
+
     /// Whether anything but local storage is mounted somewhere inside.
     pub fn other_inside(&self, path: &Path) -> bool {
         let (_, path) = self.follow(path);
@@ -468,6 +474,15 @@ mod tests {
             }
         );
         assert_eq!(of("link.chd").storage, Storage::Remote);
+        // By spelling alone, also for names that are not there.
+        assert_eq!(
+            mounts.mount_point_as_spelt(&root.join("plain name/no such/x.chd")),
+            Some(root.join("plain name"))
+        );
+        assert_eq!(
+            mounts.mount_point_as_spelt(&root.join("link.chd")),
+            Some(PathBuf::from("/"))
+        );
         assert_eq!(
             of("ratarmount/../plain name/x.chd").storage,
             Storage::Remote

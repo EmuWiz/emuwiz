@@ -452,6 +452,7 @@ pub(super) fn offers_review_identity(input: &launch_readiness_page::LaunchReadin
                 | launch_readiness_page::IdentityUnknownReason::NotConfirmed
                 | launch_readiness_page::IdentityUnknownReason::FolderOnly(_)
                 | launch_readiness_page::IdentityUnknownReason::FolderOnlyNoRoute(_)
+                | launch_readiness_page::IdentityUnknownReason::NotLookedAt { .. }
                 | launch_readiness_page::IdentityUnknownReason::SystemUnknown
                 | launch_readiness_page::IdentityUnknownReason::MediaConflict { .. },
         ) | launch_readiness_page::LaunchReadinessInput::DiscFilesUnresolved(_)
@@ -521,7 +522,10 @@ pub(super) fn identity_next_step(
             "Next step: Choose system sets the system for this game after you review its confirmation. Without a system EmuWiz cannot pick an emulator.",
         ),
         Input::IdentityUnknown(
-            Reason::FolderOnly(_) | Reason::FolderOnlyNoRoute(_) | Reason::SystemUnknown,
+            Reason::FolderOnly(_)
+            | Reason::FolderOnlyNoRoute(_)
+            | Reason::NotLookedAt { .. }
+            | Reason::SystemUnknown,
         ) => (
             CHANGE_SYSTEM_PERMANENTLY,
             "Or change the system permanently: Review identity saves your choice for this game. It then outranks later automatic detection until you choose \"Use the detected system again\".",
@@ -1192,7 +1196,14 @@ impl NativeWorkflows {
             input,
             launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
                 launch_readiness_page::IdentityUnknownReason::FolderOnly(_)
+                    | launch_readiness_page::IdentityUnknownReason::NotLookedAt { .. }
                     | launch_readiness_page::IdentityUnknownReason::SystemUnknown
+            )
+        );
+        let not_looked_at = matches!(
+            input,
+            launch_readiness_page::LaunchReadinessInput::IdentityUnknown(
+                launch_readiness_page::IdentityUnknownReason::NotLookedAt { .. }
             )
         );
         let trial_systems = if folder_only {
@@ -1347,6 +1358,16 @@ impl NativeWorkflows {
                         .clicked();
                 }
             }
+            if matches!(
+                input,
+                launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded
+            ) && let Some(waiting) = crate::storage_gate::waiting_text(path)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(waiting);
+                });
+            }
             let panel_enabled = !launch_active && source == LaunchPageSource::Open;
             #[cfg(test)]
             {
@@ -1422,6 +1443,7 @@ impl NativeWorkflows {
             // A folder named for the recorded system: confirm it once for
             // every game in it instead of trying each game.
             if folder_only
+                && !not_looked_at
                 && let Some((_, recorded)) = self
                     .app
                     .catalogued_platform_hint
@@ -1474,8 +1496,13 @@ impl NativeWorkflows {
                 ui.separator();
             }
             if folder_only && !trial_systems.is_empty() {
+                let why = if not_looked_at {
+                    "EmuWiz does not know yet whether this game is still verified, so it will not start it by itself"
+                } else {
+                    "EmuWiz will not start this game on a folder guess alone"
+                };
                 ui.label(format!(
-                    "{TRY_ANYWAY}: EmuWiz will not start this game on a folder guess alone. Pick a system to try it once; you will see a warning, nothing is saved, and later scans are unaffected."
+                    "{TRY_ANYWAY}: {why}. Pick a system to try it once; you will see a warning, nothing is saved, and later scans are unaffected."
                 ));
                 // A ZIP or 7z that is not one cartridge EmuWiz unpacks cannot
                 // be opened for launch from here yet (archive mounting is the
@@ -1995,6 +2022,11 @@ impl NativeWorkflows {
             path,
             self.app.catalogued_scummvm_folder.as_ref(),
         );
+        if summary.status == launch_readiness_summary::ReadinessPresentationState::Checking
+            && let Some(waiting) = crate::storage_gate::waiting_text(path)
+        {
+            summary.explanation = waiting;
+        }
         self.note_source_availability(&mut summary, path, Some(context));
         if catalogue_verified {
             launch_readiness_summary::note_catalogue_verified(&mut summary);
@@ -6056,10 +6088,10 @@ impl NativeWorkflows {
         // What the catalogue says about this file, and a one-launch choice.
         self.app.catalogued_platform_hint.hash(&mut hasher);
         self.app.catalogued_platform_source.hash(&mut hasher);
-        self.app
-            .catalogued_verified_system
-            .as_ref()
-            .and_then(|(path, system)| system.current_for(path))
+        self.app.catalogued_verified_system.hash(&mut hasher);
+        self.selected
+            .as_deref()
+            .map(|path| self.app.verified_system_now(path))
             .hash(&mut hasher);
         self.app.catalogued_row_health.hash(&mut hasher);
         self.app.catalogued_loose_content.hash(&mut hasher);

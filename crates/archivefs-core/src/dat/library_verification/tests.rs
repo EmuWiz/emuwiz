@@ -2352,7 +2352,6 @@ fn an_x68000_disk_listed_for_two_games_is_ambiguous() {
     assert_eq!((t.verified, t.ambiguous), (0, 1), "{:?}", t.unchecked);
 }
 
-/// Adds a second file to the first game a catalogue lists.
 #[test]
 fn an_exact_raw_x68000_disk_states_its_system_only_while_unchanged() {
     use crate::dat::dim_contents::PLATFORM;
@@ -2434,6 +2433,7 @@ fn a_match_by_disk_contents_confirms_only_an_x68000_game_from_an_x68000_list() {
     }));
 }
 
+/// Adds a second file to the first game a catalogue lists.
 fn list_another_file(f: &Fixture, (name, ext, size, crc, sha1): Listed) {
     let dat = std::fs::read_to_string(&f.dat).unwrap();
     let rom = format!(

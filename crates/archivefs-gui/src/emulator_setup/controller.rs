@@ -1,3 +1,4 @@
+use super::media_checks::Checked;
 use crate::*;
 
 use super::profile_resolution::ppsspp::{
@@ -19,8 +20,8 @@ impl ArchiveFsApp {
     pub(crate) fn catalogued_loose_content_ref(
         &self,
         path: &Path,
-    ) -> super::media_checks::Checked<Option<archivefs_core::launch::LaunchContentRef>> {
-        use super::media_checks::{self, Checked};
+    ) -> Checked<Option<archivefs_core::launch::LaunchContentRef>> {
+        use super::media_checks;
         match self.catalogued_loose_content.as_ref() {
             // Not "no content" while the file's kind is still being read.
             // A file that cannot be read has no runnable content, as before.
@@ -1062,6 +1063,28 @@ impl ArchiveFsApp {
         (input, answer)
     }
 
+    /// The system a current verified match gives `path`. `Checking` while
+    /// that is still being found out: never the same as "not verified".
+    pub(crate) fn verified_system_now(&self, path: &Path) -> Checked<Option<&'static str>> {
+        let Some((path, system)) = self
+            .catalogued_verified_system
+            .as_ref()
+            .filter(|(hinted, _)| hinted == path)
+        else {
+            return Checked::Known(None);
+        };
+        // Compares the file's stamp: looked at here only on this computer's
+        // own disks, otherwise off this thread.
+        let system = system.clone();
+        crate::storage_gate::looked_checked(
+            "verified-system",
+            path,
+            crate::storage_gate::also(&system),
+            move |path| system.current_for(path),
+        )
+        .map(|found| Checked::Known(found.and_then(|found| *found)))
+    }
+
     fn build_launch_readiness_input_for(
         &self,
         live: Option<&LoadedData>,
@@ -1095,36 +1118,24 @@ impl ArchiveFsApp {
                 .filter(|(hinted, _)| hinted == path)
                 .map(|(_, source)| source.clone())
         };
-        let verified_system = |path: &Path| {
-            self.catalogued_verified_system
-                .as_ref()
-                .filter(|(hinted, _)| hinted == path)
-                .and_then(|(path, system)| {
-                    // Compares the file's stamp: looked at here only on
-                    // this computer's own disks, otherwise off this thread.
-                    let system = system.clone();
-                    *crate::storage_gate::looked(
-                        "verified-system",
-                        path,
-                        crate::storage_gate::also(&system),
-                        move |path| system.current_for(path),
-                    )?
-                })
-        };
+        let verified_system = |path: &Path| self.verified_system_now(path);
         let verified_then_changed = |path: &Path| {
-            self.catalogued_verified_system
+            let Some((path, system)) = self
+                .catalogued_verified_system
                 .as_ref()
                 .filter(|(hinted, _)| hinted == path)
-                .and_then(|(path, system)| {
-                    // Compares the file's stamp, as above.
-                    let system = system.clone();
-                    *crate::storage_gate::looked(
-                        "verified-then-changed",
-                        path,
-                        crate::storage_gate::also(&system),
-                        move |path| system.changed_since_verified(path),
-                    )?
-                })
+            else {
+                return Checked::Known(None);
+            };
+            // Compares the file's stamp, as in `verified_system_now`.
+            let system = system.clone();
+            crate::storage_gate::looked_checked(
+                "verified-then-changed",
+                path,
+                crate::storage_gate::also(&system),
+                move |path| system.changed_since_verified(path),
+            )
+            .map(|found| Checked::Known(found.and_then(|found| *found)))
         };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health

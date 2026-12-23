@@ -951,6 +951,31 @@ fn identity_unknown_summary(reason: IdentityUnknownReason) -> GameReadinessSumma
             None,
             Some(ReadinessAction::ReviewIdentity),
         ),
+        IdentityUnknownReason::NotLookedAt { tryable, .. } => base(
+            if tryable {
+                ReadinessPresentationState::NeedsSystem
+            } else {
+                ReadinessPresentationState::Blocked
+            },
+            reason.banner_title(),
+            &if tryable {
+                format!(
+                    "{} Or Try anyway starts it once, with a warning, and saves nothing.",
+                    reason.blocker_text()
+                )
+            } else {
+                reason.banner_body()
+            },
+            IdentitySummary::NeedsReview,
+            SourceSummary::RecheckNeeded,
+            FirmwareSummary::Unknown,
+            None,
+            Some(if tryable {
+                ReadinessAction::TryAnyway
+            } else {
+                ReadinessAction::RecheckReadiness
+            }),
+        ),
         IdentityUnknownReason::ChangedSinceVerified(_) => base(
             ReadinessPresentationState::Blocked,
             reason.banner_title(),
