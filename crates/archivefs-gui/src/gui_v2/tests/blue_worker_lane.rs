@@ -654,3 +654,244 @@ fn later_verdicts_step(app: &mut App) {
         app.load(false);
     }
 }
+
+fn started(backend: &super::backend::Backend, wanted: u64) {
+    loop {
+        if let super::backend::Event::Started(id) = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            && id == wanted
+        {
+            return;
+        }
+    }
+}
+
+fn summary() -> super::backend::Command {
+    super::backend::Command::BuildProblemSummary {
+        library: Default::default(),
+        duplicates: None,
+    }
+}
+
+fn page_read(open: bool) -> super::backend::Command {
+    super::backend::Command::PageBlock(gate(open))
+}
+
+/// A scan holds the ordinary commands for minutes; the page being looked at
+/// is read meanwhile.
+#[test]
+fn a_page_is_read_while_a_long_job_runs() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let scan = gate(false);
+    backend
+        .send(1, super::backend::Command::Block(Arc::clone(&scan)))
+        .unwrap();
+    started(&backend, 1);
+    backend.send(2, page_read(true)).unwrap();
+    backend.send(3, summary()).unwrap();
+    assert_eq!(finished_order(&backend, 2), vec![2, 3]);
+    release(&scan);
+    assert_eq!(finished_order(&backend, 1), vec![1]);
+}
+
+/// One reader; what a person waits for goes before a count of the whole
+/// library that was asked for earlier.
+#[test]
+fn page_reads_run_one_at_a_time_and_the_whole_library_comes_last() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let reading = gate(false);
+    backend
+        .send(1, super::backend::Command::PageBlock(Arc::clone(&reading)))
+        .unwrap();
+    started(&backend, 1);
+    backend.send(2, summary()).unwrap();
+    backend.send(3, page_read(true)).unwrap();
+    // The ordinary commands go on beside it.
+    backend
+        .send(4, super::backend::Command::Block(gate(true)))
+        .unwrap();
+    assert_eq!(finished_order(&backend, 1), vec![4]);
+    release(&reading);
+    assert_eq!(finished_order(&backend, 3), vec![1, 3, 2]);
+}
+
+/// The details of a game left again before they were read are not read.
+#[test]
+fn a_game_left_again_gives_up_its_place() {
+    own_library_database();
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let reading = gate(false);
+    backend
+        .send(1, super::backend::Command::PageBlock(Arc::clone(&reading)))
+        .unwrap();
+    started(&backend, 1);
+    let details = |id| super::backend::Command::Detail {
+        game: Box::new(Library::new(vec![archive(id, "Game", Some("nes"))]).games[0].clone()),
+        generation: 1,
+    };
+    backend.send(2, details(2)).unwrap();
+    backend.send(3, details(3)).unwrap();
+    release(&reading);
+    assert_eq!(finished_order(&backend, 2), vec![1, 3]);
+    backend.send(4, page_read(true)).unwrap();
+    assert_eq!(finished_order(&backend, 1), vec![4]);
+}
+
+#[test]
+fn only_reads_run_beside_a_change_to_the_library() {
+    use super::backend::Command;
+    use super::{confirmed_folders_page as systems, library_folders_page as folders};
+    let system = |action| Command::FolderSystems { action };
+    let folder = |action| Command::LibraryFolders { action };
+    for read in [
+        summary(),
+        Command::LoadIdentityKnowledge { archive_id: 1 },
+        system(systems::FolderAction::Load),
+        system(systems::FolderAction::Review("/a".into(), "SNES".into())),
+        system(systems::FolderAction::Effect("/a".into(), "SNES".into())),
+        folder(folders::FolderAction::Load),
+    ] {
+        assert!(read.is_page_read(), "{}", read.label());
+    }
+    for change in [
+        rollback_command(),
+        Command::Load {
+            scan: false,
+            cancel: Default::default(),
+            resume: None,
+        },
+        Command::AssignSystem {
+            archive_id: 1,
+            archive_path: "/a".into(),
+            platform: "SNES".into(),
+        },
+        system(systems::FolderAction::Confirm(Vec::new())),
+        system(systems::FolderAction::Undo(Vec::new())),
+        system(systems::FolderAction::ChooseKind(Vec::new(), "SNES".into())),
+        system(systems::FolderAction::UndoChoice(Vec::new(), String::new())),
+        folder(folders::FolderAction::Rescan(Vec::new())),
+        folder(folders::FolderAction::Add("/a".into())),
+    ] {
+        assert!(!change.is_page_read(), "{}", change.label());
+        assert!(change.read_again().is_none(), "{}", change.label());
+    }
+}
+
+/// A page read sees what was saved whole, never what is being written; and
+/// while the database is held it tries again instead of failing.
+#[test]
+fn a_page_read_beside_a_write_sees_only_what_was_saved() {
+    use super::backend::{Backend, Command, Event};
+    let database = own_library_database();
+    let backend = Backend::start(egui::Context::default());
+    let read = |id| {
+        let command = Command::LoadIdentityKnowledge { archive_id: 1 };
+        backend.send(id, command).unwrap();
+    };
+    let answer = |wanted: u64| loop {
+        let event = backend
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+        if let Event::Finished { id, outcome } = event {
+            assert_eq!(id, wanted);
+            return outcome.map(|_| ());
+        }
+    };
+    let writer = rusqlite::Connection::open(&database).unwrap();
+    // Every read refuses a library of this version, so an answer shows that
+    // it did not see the change.
+    writer
+        .execute_batch("BEGIN IMMEDIATE; PRAGMA user_version = 99999;")
+        .unwrap();
+    read(1);
+    assert_eq!(answer(1), Ok(()));
+    writer.execute_batch("ROLLBACK; BEGIN EXCLUSIVE;").unwrap();
+    read(2);
+    // Longer than one try waits for the database.
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    assert!(
+        !backend
+            .rx
+            .try_iter()
+            .any(|event| matches!(event, Event::Finished { .. })),
+        "still loading, not failed"
+    );
+    writer
+        .execute_batch("PRAGMA user_version = 99999; COMMIT;")
+        .unwrap();
+    assert!(answer(2).is_err(), "read after the change was saved");
+}
+
+/// What was read of a library before another took its place is not shown,
+/// and another command that fails says nothing about it.
+#[test]
+fn a_game_read_for_the_library_before_is_read_again() {
+    use super::backend::{Backend, Command, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, taken) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.library = Arc::new(Library::new(vec![
+        archive(1, "One", Some("nes")),
+        archive(2, "Two", Some("nes")),
+    ]));
+    app.router.current = Route::Game(1);
+    app.detail = None;
+    let asked = |app: &mut App| {
+        app.poll(&context);
+        taken.try_iter().find_map(|(id, command)| match command {
+            Command::Detail { game, generation } => Some((id, game.archive.id, generation)),
+            _ => None,
+        })
+    };
+    let answered = |(id, game, generation): (u64, i64, u64)| {
+        let detail = Detail {
+            game,
+            ..Default::default()
+        };
+        answers
+            .send(Event::Finished {
+                id,
+                outcome: Ok(Payload::Detail { detail, generation }),
+            })
+            .unwrap();
+    };
+    let first = asked(&mut app).expect("the game is read");
+    answers
+        .send(Event::Finished {
+            id: first.0 + 1000,
+            outcome: Err("refused".into()),
+        })
+        .unwrap();
+    assert!(asked(&mut app).is_none(), "still on its way");
+    assert_eq!((app.detail_pending, app.detail_failed), (Some(1), None));
+
+    let same = Arc::clone(&app.library);
+    app.replace_library(same);
+    answered(first);
+    let second = asked(&mut app).expect("it is read again");
+    assert!(app.detail.is_none());
+    answered(second);
+    assert!(asked(&mut app).is_none());
+    assert_eq!(app.detail.as_ref().map(|detail| detail.game), Some(1));
+
+    // Another game is read at once, without waiting for the one just left.
+    app.detail = None;
+    let left = asked(&mut app).unwrap();
+    app.router.current = Route::Game(2);
+    let next = asked(&mut app).expect("the game now open");
+    assert_eq!(next.1, 2);
+    answers
+        .send(Event::Finished {
+            id: left.0,
+            outcome: Err("could not be read".into()),
+        })
+        .unwrap();
+    assert!(asked(&mut app).is_none());
+    assert_eq!((app.detail_pending, app.detail_failed), (Some(2), None));
+    assert!(app.notice.is_none());
+}
