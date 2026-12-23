@@ -1202,6 +1202,43 @@ mod tests {
             .unwrap()
     }
 
+    /// Reviewer A R3: the program the person set stands alone; a `xemu` in a
+    /// home folder never joins it. A downloaded copy (candidate) does join
+    /// the list as one more program, never as the chosen one.
+    #[test]
+    fn a_set_program_stands_alone_and_a_candidate_joins_without_being_chosen() {
+        let temp = TempDir::new().unwrap();
+        let mut set = roots(&temp);
+        let local_bin = set.home.join(".local/bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::write(local_bin.join("xemu"), b"other").unwrap();
+        let chosen = temp.path().join("mine/xemu-kvm");
+        fs::create_dir_all(chosen.parent().unwrap()).unwrap();
+        fs::write(&chosen, b"mine").unwrap();
+        let managed = temp.path().join("managed/xemu.AppImage");
+        fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        fs::write(&managed, b"managed").unwrap();
+
+        set.explicit_executables = vec![chosen.clone()];
+        let found: Vec<_> = discover_executables(&set)
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(found, vec![chosen.clone()], "only the set program");
+
+        let mut unset = roots(&temp);
+        unset.candidate_executables = vec![managed.clone()];
+        let found: Vec<_> = discover_executables(&unset)
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert!(
+            found.contains(&managed) && found.contains(&local_bin.join("xemu")),
+            "{found:?}"
+        );
+        assert!(unset.explicit_executables.is_empty());
+    }
+
     #[test]
     fn controlled_path_isolated_from_host_executables() {
         let temp = TempDir::new().unwrap();
