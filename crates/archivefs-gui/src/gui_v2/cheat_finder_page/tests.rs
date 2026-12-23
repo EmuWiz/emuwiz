@@ -1989,6 +1989,7 @@ fn xbox_page(fresh_available: bool) -> FinderPage {
     let profile = profiles::by_id(profiles::XEMU_PROFILE_ID).unwrap();
     let mut page = FinderPage::new(7, Availability::for_standalone(profile));
     let install = |label: &str, usable: bool, config: &str| XemuInstall {
+        play: false,
         label: label.into(),
         config: PathBuf::from(config),
         flatpak: config.contains(".var/app"),

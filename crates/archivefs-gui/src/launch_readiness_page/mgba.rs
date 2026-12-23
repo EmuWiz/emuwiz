@@ -421,6 +421,10 @@ impl Request {
         {
             return Err("Native mGBA needs a direct .gb, .gbc or .gba file matching the selected platform; archives are unsupported.".into());
         }
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(scripted) = tests::scripted_bubblewrap_answer() {
+            return Err(scripted);
+        }
         #[cfg(target_os = "linux")]
         let bubblewrap = bubblewrap_cache()
             .lock()
@@ -652,6 +656,27 @@ mod tests {
         CandidatePreference, FirmwareReadiness, LaunchContentRef, LaunchReadiness,
     };
     use std::collections::BTreeMap;
+
+    thread_local! {
+        /// Bubblewrap answers this thread's next offers give, one per ask,
+        /// before the real capability cache is consulted.
+        static SCRIPTED_BUBBLEWRAP: std::cell::RefCell<std::collections::VecDeque<String>> =
+            Default::default();
+    }
+
+    pub(super) fn scripted_bubblewrap_answer() -> Option<String> {
+        SCRIPTED_BUBBLEWRAP.with(|answers| answers.borrow_mut().pop_front())
+    }
+
+    fn script_bubblewrap(answers: &[&str]) {
+        SCRIPTED_BUBBLEWRAP.with(|scripted| {
+            *scripted.borrow_mut() = answers.iter().map(|answer| (*answer).to_owned()).collect();
+        });
+    }
+
+    fn scripted_answers_left() -> usize {
+        SCRIPTED_BUBBLEWRAP.with(|answers| answers.borrow().len())
+    }
 
     fn ready_offer(plan: &LaunchPlan, candidate: &LaunchCandidate) -> Request {
         for _ in 0..100 {
@@ -1140,6 +1165,44 @@ mod tests {
         let request = blue_request(&plan);
         roots.explicit_executables.clear();
         assert!(request.execute_with_roots(roots).is_err());
+    }
+
+    /// The Bubblewrap check finishes between Play's first ask (still
+    /// checking) and its reason ask (ready): Play launches, never a generic
+    /// "no safe emulator" that drops the click.
+    #[test]
+    fn a_check_that_finishes_between_asks_still_launches() {
+        let (_dir, _roots, plan, candidate) = fixture(0);
+        // Settle the real capability check first, so only the script varies.
+        ready_offer(&plan, &candidate);
+        script_bubblewrap(&[CHECKING]);
+        let action = gamer_play_action_now(&blue_input(&plan));
+        assert_eq!(scripted_answers_left(), 0, "the checking answer was used");
+        match action {
+            GamerPlayAction::Launch(request) => assert!(matches!(
+                *request,
+                TypedLaunchRequest::Standalone(StandaloneLaunchRequest::Mgba(_))
+            )),
+            GamerPlayAction::BlockedTyped(blocker) => {
+                assert_ne!(blocker.detail, NO_SAFE_CANDIDATE_DETAIL);
+                panic!("Play must launch mGBA, but: {blocker:?}")
+            }
+        }
+    }
+
+    /// A Bubblewrap refused on both asks keeps today's specific reason.
+    #[test]
+    fn a_refusal_on_both_asks_keeps_its_reason() {
+        let (_dir, _roots, plan, _candidate) = fixture(0);
+        let missing = "Bubblewrap is required for a file-safe native mGBA launch. Install it and recheck readiness.";
+        script_bubblewrap(&[missing, missing]);
+        let action = gamer_play_action_now(&blue_input(&plan));
+        script_bubblewrap(&[]);
+        let GamerPlayAction::BlockedTyped(blocker) = action else {
+            panic!("a refused Bubblewrap must not launch")
+        };
+        assert_eq!(blocker.kind, GamerBlockerKind::NoSafeEmulator);
+        assert_eq!(blocker.detail, missing);
     }
 
     #[test]

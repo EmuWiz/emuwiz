@@ -126,6 +126,8 @@ pub(crate) enum FirmwareSummary {
     Ready,
     Missing,
     Unknown,
+    /// PCSX2 chooses a BIOS file itself (never verified).
+    ChosenByEmulator,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +154,9 @@ pub(crate) struct GameReadinessSummary {
     pub(crate) warnings: Vec<String>,
     pub(crate) primary_action: Option<ReadinessAction>,
     pub(crate) details: Vec<String>,
+    /// A few short sentences Game Details shows under the warning (the card
+    /// does not): which BIOS file PCSX2 is set to and what to do.
+    pub(crate) note: Option<String>,
     pub(crate) freshness: ReadinessFreshness,
     /// Everything currently blocking launch, most actionable first.
     pub(crate) findings: Vec<Finding>,
@@ -603,7 +608,9 @@ pub(crate) fn project_gated(
     };
     summary.freshness = freshness;
     attach_duckstation_resolver_notices(&mut summary, input);
+    attach_lost_saves_notice(&mut summary, input);
     attach_findings(&mut summary, input);
+    attach_pcsx2_choice_note(&mut summary, input);
     if let LaunchReadinessInput::Plan { plan, .. } = input
         && matches!(
             summary.status,
@@ -741,8 +748,62 @@ fn attach_duckstation_resolver_notices(
     }
 }
 
+/// Play is ready but the game's own saves would be lost: said on the card,
+/// and on the small one, which shows only the first warning.
+fn attach_lost_saves_notice(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
+    if summary.primary_action == Some(ReadinessAction::Play)
+        && let LaunchReadinessInput::Plan {
+            plan,
+            amiga_whdload: Some(context),
+            ..
+        } = input
+        && selected_candidate(plan).is_some_and(|candidate| context.loses_saves(&candidate.target))
+    {
+        summary.status = ReadinessPresentationState::ReadyWithWarnings;
+        summary.warnings.insert(
+            0,
+            crate::launch_readiness_page::WHDLOAD_SAVES_NOT_KEPT.into(),
+        );
+    }
+}
+
 /// Adds the full list of blockers to a not-ready summary and points the
 /// primary action at the most actionable one.
+/// "PCSX2 will choose a BIOS itself": the short note for Game Details and the
+/// details behind "Readiness details", worked out with the BIOS answer.
+fn attach_pcsx2_choice_note(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
+    let LaunchReadinessInput::Plan {
+        plan,
+        pcsx2: Some(context),
+        ..
+    } = input
+    else {
+        return;
+    };
+    let Some(candidate) = selected_candidate(plan) else {
+        return;
+    };
+    let LaunchTarget::Standalone {
+        adapter_id: "pcsx2",
+        profile_id,
+        ..
+    } = &candidate.target
+    else {
+        return;
+    };
+    if !candidate
+        .warnings
+        .iter()
+        .any(|warning| warning.kind == archivefs_core::launch::LaunchWarningKind::Pcsx2ChoosesBios)
+    {
+        return;
+    }
+    if let Some((note, details)) = context.choice_notes.get(profile_id) {
+        summary.note = Some(note.clone());
+        summary.details.push(details.clone());
+    }
+}
+
 fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
     use diagnosis::{Cause, findings_for};
     let named_disc_refusal = summary
@@ -1386,11 +1447,14 @@ fn project_plan(
         );
     }
 
-    // Nothing is selected: show the blocked copy that gives a real reason,
-    // never an unchosen copy of the same emulator that only says "not
-    // eligible" (its firmware and reason are not the ones Play is stopped by).
+    // Nothing is selected. With a saved PCSX2 choice the card shows that
+    // copy's blocker, never another copy's; with none, the blocked copy that
+    // gives a real reason rather than an unchosen copy that only says "not
+    // eligible". Either way this can still show a copy Play would not use
+    // when no copy is chosen and several are blocked for their own reasons.
+    let saved = crate::launch_readiness_page::saved_pcsx2_choice();
     let candidate = selected
-        .or_else(|| crate::launch_readiness_page::most_specific_blocked(plan))
+        .or_else(|| crate::launch_readiness_page::most_specific_blocked(plan, saved.as_ref()))
         .or_else(|| plan.candidates.first());
     let Some(candidate) = candidate else {
         return checking_summary_with_details(details);
@@ -1577,6 +1641,15 @@ fn project_plan(
         Some(ReadinessAction::Play),
     );
     summary.warnings = warnings;
+    if let Some(open) = candidate.warnings.iter().find(|warning| {
+        warning.kind == archivefs_core::launch::LaunchWarningKind::WhdloadHelperNotChecked
+    }) {
+        summary.headline = NOT_CHECKED_HEADLINE.into();
+        summary.explanation = open.detail.clone();
+        // The card shows the first warning.
+        summary.warnings.retain(|warning| warning != &open.detail);
+        summary.warnings.insert(0, open.detail.clone());
+    }
     summary.details = details;
     summary.other_emulator_choosable = plan.candidates.iter().any(|other| {
         !std::ptr::eq(other, candidate)
@@ -1636,6 +1709,7 @@ fn base(
         details: Vec::new(),
         freshness: ReadinessFreshness::Current,
         findings: Vec::new(),
+        note: None,
         attempt: None,
         cheat_notes: Vec::new(),
         other_emulator_choosable: false,
@@ -1723,6 +1797,7 @@ fn firmware_for(candidate: &LaunchCandidate) -> FirmwareSummary {
         FirmwareReadiness::PresentUnverified => FirmwareSummary::Unknown,
         FirmwareReadiness::Missing => FirmwareSummary::Missing,
         FirmwareReadiness::Unknown => FirmwareSummary::Unknown,
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary::ChosenByEmulator,
     }
 }
 
@@ -1791,6 +1866,20 @@ pub(crate) fn blue_status_tone(
         | ReadinessPresentationState::NeedsIdentityReview
         | ReadinessPresentationState::NeedsSystem => crate::ui::components::StatusTone::Warning,
         other => status_tone(other),
+    }
+}
+
+/// A start whose needs EmuWiz could not look at: Play stays, but it is never
+/// called ready.
+const NOT_CHECKED_HEADLINE: &str = "Not checked";
+
+fn summary_label(summary: &GameReadinessSummary) -> &'static str {
+    if summary.status == ReadinessPresentationState::ReadyWithWarnings
+        && summary.headline == NOT_CHECKED_HEADLINE
+    {
+        NOT_CHECKED_HEADLINE
+    } else {
+        status_label(summary.status)
     }
 }
 
@@ -1947,9 +2036,9 @@ pub(crate) fn show(
             } else {
                 status_tone(summary.status)
             };
-            crate::ui::components::status_badge(ui, status_label(summary.status), tone);
+            crate::ui::components::status_badge(ui, summary_label(summary), tone);
             // "Ready to play" is said once, by the badge.
-            if !(brief && summary.headline == status_label(summary.status)) {
+            if !(brief && summary.headline == summary_label(summary)) {
                 ui.strong(&summary.headline);
             }
         });
@@ -2104,8 +2193,21 @@ pub(crate) fn show(
                 }
             }
         });
-        for warning in summary.warnings.iter().take(2) {
+        // The short note replaces the one-line warning it expands (said once).
+        let said_in_note = summary.note.is_some();
+        for warning in summary
+            .warnings
+            .iter()
+            .filter(|warning| {
+                !(said_in_note
+                    && warning.as_str() == archivefs_core::patch_manager::PCSX2_CHOOSES_WORDS)
+            })
+            .take(2)
+        {
             ui.colored_label(crate::ui::theme::warning(ui), warning);
+        }
+        if let Some(note) = &summary.note {
+            ui.colored_label(crate::ui::theme::warning(ui), note);
         }
         // Before Play: another route plays this game while the chosen copy
         // stops its own emulator; that refusal's fixes are offered here.
@@ -2403,7 +2505,11 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
                 status
             };
             CompactReadiness {
-                badge: status_label(status),
+                badge: if status == summary.status {
+                    summary_label(summary)
+                } else {
+                    status_label(status)
+                },
                 tone: status,
                 spinner: false,
                 reason,
@@ -2803,6 +2909,7 @@ fn firmware_label(firmware: FirmwareSummary) -> &'static str {
         FirmwareSummary::Ready => "Firmware ready",
         FirmwareSummary::Missing => "Firmware missing",
         FirmwareSummary::Unknown => "Firmware state unknown",
+        FirmwareSummary::ChosenByEmulator => "PCSX2 will choose a BIOS itself",
     }
 }
 

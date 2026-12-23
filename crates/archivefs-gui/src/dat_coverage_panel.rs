@@ -767,88 +767,95 @@ fn show_coverage_section_body(
         );
     }
 
+    let listed = visible_entries.len();
     for entry in visible_entries {
-        widgets::card(ui, |ui| {
-            let is_open = open_source.as_deref() == Some(entry.source_id.as_str());
-            ui.horizontal_wrapped(|ui| {
-                let toggle =
-                    ui.add(egui::Button::new(if is_open { "–" } else { "+" }).frame(false));
-                ui.label(egui::RichText::new(&entry.source_label).strong());
-                match &entry.platform {
-                    Some(platform) => widgets::info_chip(ui, platform),
-                    None => {
-                        ui.label(
-                            egui::RichText::new("not assigned to a platform")
-                                .color(theme::muted(ui)),
+        crate::dat_sources_page::long_list::row(ui, listed, entry.source_id.as_str(), |ui| {
+            widgets::card(ui, |ui| {
+                let is_open = open_source.as_deref() == Some(entry.source_id.as_str());
+                ui.horizontal_wrapped(|ui| {
+                    let toggle =
+                        ui.add(egui::Button::new(if is_open { "–" } else { "+" }).frame(false));
+                    ui.label(egui::RichText::new(&entry.source_label).strong());
+                    match &entry.platform {
+                        Some(platform) => widgets::info_chip(ui, platform),
+                        None => {
+                            ui.label(
+                                egui::RichText::new("not assigned to a platform")
+                                    .color(theme::muted(ui)),
+                            );
+                        }
+                    }
+                    if !entry.enabled {
+                        ui.label(egui::RichText::new("(disabled)").color(theme::muted(ui)));
+                    }
+                    if toggle.clicked()
+                        || ui.add(egui::Button::new("Coverage").frame(false)).clicked()
+                    {
+                        if is_open {
+                            *open_source = None;
+                        } else {
+                            *open_source = Some(entry.source_id.clone());
+                            if matches!(entry.load, CoverageLoad::NotOpened) {
+                                request = Some(CoveragePanelRequest::Load {
+                                    source_id: entry.source_id.clone(),
+                                });
+                            }
+                        }
+                    }
+                });
+
+                if !is_open {
+                    return;
+                }
+                ui.add_space(8.0);
+
+                match &entry.load {
+                    CoverageLoad::NotOpened => {
+                        ui.label(egui::RichText::new("Reading coverage…").color(theme::muted(ui)));
+                        if request.is_none() {
+                            request = Some(CoveragePanelRequest::Load {
+                                source_id: entry.source_id.clone(),
+                            });
+                        }
+                    }
+                    CoverageLoad::Failed(message) => {
+                        widgets::banner(
+                            ui,
+                            "Coverage could not be read",
+                            message,
+                            StatusTone::Blocked,
                         );
                     }
-                }
-                if !entry.enabled {
-                    ui.label(egui::RichText::new("(disabled)").color(theme::muted(ui)));
-                }
-                if toggle.clicked() || ui.add(egui::Button::new("Coverage").frame(false)).clicked()
-                {
-                    if is_open {
-                        *open_source = None;
-                    } else {
-                        *open_source = Some(entry.source_id.clone());
-                        if matches!(entry.load, CoverageLoad::NotOpened) {
-                            request = Some(CoveragePanelRequest::Load {
+                    CoverageLoad::Ready(CoverageUnitView::Canonical(view)) => {
+                        if let Some(inner) =
+                            render_canonical(ui, &entry.source_id, view, missing_open)
+                        {
+                            request = Some(inner);
+                        }
+                        ui.add_space(6.0);
+                        if widgets::action_button(ui, "Refresh", ActionStyle::Quiet, true).clicked()
+                        {
+                            request = Some(CoveragePanelRequest::Refresh {
+                                source_id: entry.source_id.clone(),
+                            });
+                        }
+                    }
+                    CoverageLoad::Ready(CoverageUnitView::Arcade(view)) => {
+                        if let Some(inner) = render_arcade(ui, &entry.source_id, view) {
+                            request = Some(inner);
+                        }
+                        ui.add_space(6.0);
+                        if widgets::action_button(ui, "Refresh", ActionStyle::Quiet, true).clicked()
+                        {
+                            request = Some(CoveragePanelRequest::Refresh {
                                 source_id: entry.source_id.clone(),
                             });
                         }
                     }
                 }
             });
-
-            if !is_open {
-                return;
-            }
-            ui.add_space(8.0);
-
-            match &entry.load {
-                CoverageLoad::NotOpened => {
-                    ui.label(egui::RichText::new("Reading coverage…").color(theme::muted(ui)));
-                    if request.is_none() {
-                        request = Some(CoveragePanelRequest::Load {
-                            source_id: entry.source_id.clone(),
-                        });
-                    }
-                }
-                CoverageLoad::Failed(message) => {
-                    widgets::banner(
-                        ui,
-                        "Coverage could not be read",
-                        message,
-                        StatusTone::Blocked,
-                    );
-                }
-                CoverageLoad::Ready(CoverageUnitView::Canonical(view)) => {
-                    if let Some(inner) = render_canonical(ui, &entry.source_id, view, missing_open)
-                    {
-                        request = Some(inner);
-                    }
-                    ui.add_space(6.0);
-                    if widgets::action_button(ui, "Refresh", ActionStyle::Quiet, true).clicked() {
-                        request = Some(CoveragePanelRequest::Refresh {
-                            source_id: entry.source_id.clone(),
-                        });
-                    }
-                }
-                CoverageLoad::Ready(CoverageUnitView::Arcade(view)) => {
-                    if let Some(inner) = render_arcade(ui, &entry.source_id, view) {
-                        request = Some(inner);
-                    }
-                    ui.add_space(6.0);
-                    if widgets::action_button(ui, "Refresh", ActionStyle::Quiet, true).clicked() {
-                        request = Some(CoveragePanelRequest::Refresh {
-                            source_id: entry.source_id.clone(),
-                        });
-                    }
-                }
-            }
+            ui.add_space(6.0);
         });
-        ui.add_space(6.0);
     }
 
     request

@@ -327,6 +327,16 @@ impl DatSourcesPageState {
     /// but not in use is nothing to compare with.
     pub(super) fn shown_preview(&self) -> Option<TosecManagedPreviewView> {
         let mut preview = self.tosec_managed_preview.clone()?;
+        // One left out since is not offered again.
+        if let Some(pack) = self
+            .tosec_packs
+            .iter()
+            .find(|pack| pack.pack_id == preview.release_identifier)
+        {
+            let on: BTreeSet<&PathBuf> =
+                pack.selected_dats().map(|dat| &dat.relative_path).collect();
+            preview.by_release.retain(|path| on.contains(path));
+        }
         if !self.active_in_use() {
             preview.differs_from_active = true;
             preview.revision_comparison = TosecRevisionComparison::NoActiveRelease;

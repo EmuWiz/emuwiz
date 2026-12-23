@@ -226,6 +226,27 @@ fn nothing_is_moved_while_the_saved_disk_is_open_for_writing() {
     reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
 }
 
+/// The refusal `attempt` gives, with the one transient answer waited out: a
+/// program another test starts at that moment holds, between its fork and its
+/// exec, a copy of whatever write handle this process had open a moment ago
+/// (every handle is close-on-exec, so only that short window exists), and the
+/// kept-folder check then says "another program has its saved disk open".
+/// Anything else is returned at once; the answer wanted is still required
+/// (the callers assert on it), and a handle that never goes away fails after
+/// the bound instead of passing.
+fn refusal_once_nothing_transient_holds_the_disk<T: std::fmt::Debug>(
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let refused = attempt().expect_err("it must be refused");
+        if !refused.contains(IN_USE) || std::time::Instant::now() >= until {
+            return refused;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 #[test]
 fn reset_and_use_again_are_refused_while_the_emulator_runs_and_work_once_it_has_closed() {
     let _serial = staging_serial();
@@ -236,17 +257,25 @@ fn reset_and_use_again_are_refused_while_the_emulator_runs_and_work_once_it_has_
     let before = everything(&game.data);
 
     // Running, with no file of the kept folder open: the disk is not inserted.
-    let refused = reset(&game.root, &kept.folder, Reason::Reset, &EmulatorRuns).unwrap_err();
+    let refused = refusal_once_nothing_transient_holds_the_disk(|| {
+        reset(&game.root, &kept.folder, Reason::Reset, &EmulatorRuns)
+    });
     assert!(refused.contains("emulator is running"), "{refused}");
     assert!(refused.contains("Nothing was changed"), "{refused}");
-    let refused = use_again(&game.root, &aside.entry, &EmulatorRuns).unwrap_err();
+    let refused = refusal_once_nothing_transient_holds_the_disk(|| {
+        use_again(&game.root, &aside.entry, &EmulatorRuns)
+    });
     assert!(refused.contains("emulator is running"), "{refused}");
     assert_eq!(everything(&game.data), before);
 
     // An emulator the scan cannot identify is refused too, never "closed".
-    let refused = reset(&game.root, &kept.folder, Reason::Reset, &CannotTell).unwrap_err();
+    let refused = refusal_once_nothing_transient_holds_the_disk(|| {
+        reset(&game.root, &kept.folder, Reason::Reset, &CannotTell)
+    });
     assert!(refused.contains("cannot tell"), "{refused}");
-    let refused = use_again(&game.root, &aside.entry, &CannotTell).unwrap_err();
+    let refused = refusal_once_nothing_transient_holds_the_disk(|| {
+        use_again(&game.root, &aside.entry, &CannotTell)
+    });
     assert!(refused.contains("cannot tell"), "{refused}");
     assert_eq!(everything(&game.data), before);
 
@@ -750,4 +779,47 @@ fn set_moved(entry: &Path, unix_seconds: u64) {
     let mut record: EarlierRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     record.moved_unix_seconds = unix_seconds;
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+type Happens = Box<dyn FnOnce(&Path)>;
+
+thread_local! {
+    static SECOND_LOOK: std::cell::RefCell<Option<Happens>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Called by `move_aside` just before it lists the files again.
+pub(super) fn before_second_look(folder: &Path) {
+    if let Some(happens) = SECOND_LOOK.with(|slot| slot.borrow_mut().take()) {
+        happens(folder);
+    }
+}
+
+#[test]
+fn a_file_added_while_waiting_stops_the_move_and_nothing_is_changed() {
+    let _serial = staging_serial();
+    let game = game(&[0x72; 4096]);
+    let kept = game.played(b"first");
+    SECOND_LOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|folder: &Path| {
+            fs::write(folder.join("added.sav"), b"late").unwrap();
+        }));
+    });
+
+    let refused = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap_err();
+
+    assert!(refused.contains("changed while"), "{refused}");
+    assert_eq!(fs::read(&kept.disk).unwrap(), b"first");
+    assert_eq!(fs::read(kept.folder.join("added.sav")).unwrap(), b"late");
+    let key = kept.folder.file_name().unwrap().to_str().unwrap();
+    assert!(earlier(&game.root, key).is_empty());
+    // The next try moves both, and records both.
+    let aside = reset(&game.root, &kept.folder, Reason::Reset, &NoEmulator).unwrap();
+    assert!(
+        aside
+            .record
+            .files
+            .iter()
+            .any(|file| file.path == Path::new("added.sav"))
+    );
 }

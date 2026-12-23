@@ -112,6 +112,17 @@ pub(crate) fn remember_window(context: &egui::Context) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(context.clone());
 }
 
+/// Asks that window for a new frame, after `wait`.
+pub(super) fn draw_again(wait: std::time::Duration) {
+    let window = WINDOW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(window) = window {
+        window.request_repaint_after(wait);
+    }
+}
+
 /// For drawing: the held answer for `path`, asked for when there is none
 /// or it is old. Never reads the row on this thread.
 pub(crate) fn row_link(path: &Path) -> Option<Arc<RowLink>> {

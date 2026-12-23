@@ -739,6 +739,13 @@ fn parse_one_file(
                     read.unusable.len()
                 )];
                 notes.extend(read.unusable.iter().cloned());
+                if read.names_approximate {
+                    notes.push(
+                        "the file is not UTF-8 (an old encoding); accented characters in cheat \
+                         names may show as ? but the codes are unaffected"
+                            .to_string(),
+                    );
+                }
                 notes.append(&mut found.parser_warnings);
                 notes.truncate(limits.max_warnings);
                 found.parser_warnings = notes;
