@@ -151,6 +151,8 @@ enum JobDone {
         UpdateReport,
         Box<archivefs_core::emulator_inventory::EmulatorInventory>,
         Vec<PlannedUpdate>,
+        // The Update Centre rows, read from disk once here, never per frame.
+        Vec<update_centre::UpdateCentreRow>,
     ),
     /// A maintenance action finished: what to tell the player.
     Maintenance(Result<String, String>),
@@ -189,6 +191,8 @@ pub(super) struct BlueUpdateState {
     prefs: Option<MaintenancePrefs>,
     /// What each pending update would use, worked out on the worker.
     plan: Vec<PlannedUpdate>,
+    /// The Update Centre rows of the last check, built on the worker.
+    rows: Vec<update_centre::UpdateCentreRow>,
     /// The newest Undo record per Flatpak.
     flatpak_records: Vec<FlatpakUpdateRecord>,
     /// A package update waiting for the player's confirmation.
@@ -293,9 +297,10 @@ impl EmulatorInventoryPageState {
         let root = job.root.clone();
         self.blue.job = None;
         match done {
-            JobDone::Checked(report, resolved, plan) => {
+            JobDone::Checked(report, resolved, plan, rows) => {
                 self.inventory = Some(*resolved);
                 self.blue.plan = plan;
+                self.blue.rows = rows;
                 self.note_check_finished();
                 self.error = None;
                 self.feedback = None;
@@ -385,7 +390,17 @@ impl EmulatorInventoryPageState {
                 }
                 let report = backend.check(&installations);
                 let plan = backend.plan(&installations, &report);
-                JobDone::Checked(report, Box::new(resolved), plan)
+                let rows: Vec<_> = report
+                    .results
+                    .iter()
+                    .filter_map(|r| {
+                        let i = installations
+                            .iter()
+                            .find(|i| i.executable_path == r.executable_path)?;
+                        Some(update_centre::row_for(i, r.clone()))
+                    })
+                    .collect();
+                JobDone::Checked(report, Box::new(resolved), plan, rows)
             },
         );
     }
@@ -527,7 +542,7 @@ impl EmulatorInventoryPageState {
 
         ui.heading("Emulator updates");
         ui.label(
-            "EmuWiz replaces one standalone emulator program at a time. It only updates an install it can prove is its own, from the emulator's official release, after the download matches a published SHA-256 and the emulator is proven stopped. Package-manager and Flatpak installs are updated by their own tools.",
+            "EmuWiz replaces one standalone emulator program at a time, including an AppImage you downloaded yourself. It takes the update only from the emulator's official release, after the download matches a published SHA-256 and the emulator is proven stopped. It never replaces your own build, or a file another program looks after. Package-manager and Flatpak installs are updated by their own tools.",
         );
         ui.label("The previous program is always kept, and Undo puts it back. Nothing is deleted.");
 
@@ -620,7 +635,12 @@ impl EmulatorInventoryPageState {
                 .find(|i| i.executable_path == result.executable_path);
             // The same row the Update Centre uses: install method in words,
             // and the plain reason when EmuWiz cannot update it itself.
-            let row = installation.map(|i| update_centre::row_for(i, result.clone()));
+            let row = self
+                .blue
+                .rows
+                .iter()
+                .find(|r| r.result.executable_path == result.executable_path)
+                .cloned();
             ui.push_id(("blue_update", &result.executable_path), |ui| {
                 ui.group(|ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -842,10 +862,15 @@ impl EmulatorInventoryPageState {
         if let Some(journal) = self.review_journal.clone() {
             ui.group(|ui| {
                 ui.strong(format!("Undo {} update", journal.emulator.label()));
+                let earlier = if journal.old_version == archivefs_core::emulator_update::UNKNOWN_VERSION {
+                    "the earlier".to_string()
+                } else {
+                    journal.old_version.clone()
+                };
                 ui.label(format!(
                     "Restores {} {} at {}. Undo re-checks the installed program and the kept copy by hash and refuses if either changed. The newer program is kept beside it, not deleted.",
                     journal.emulator.label(),
-                    journal.old_version,
+                    earlier,
                     journal.target_path.display()
                 ));
                 let expected = rollback_confirmation_phrase(journal.emulator);

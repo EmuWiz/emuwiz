@@ -1167,15 +1167,12 @@ where
         crashed_boundary(MutationBoundary::OriginalMoved)?;
         // The staging name now holds the original: keep it where Undo looks.
         if let Err(error) = move_noreplace(&staging, &plan.rollback_path) {
+            // The record stays at "Applying": recovery recognises this exact
+            // state (new in place, old still at the staging name) and finishes.
             let message = format!(
-                "the new program is in place, but the old one could not be moved to {} ({error}); it is still at {}. Run recovery",
+                "the new program is in place, but the old one could not be moved to {} ({error}); it is still at {}. Use Recover",
                 plan.rollback_path.display(),
                 staging.display()
-            );
-            mark_failed(
-                &mut journal,
-                UpdateTransactionState::NeedsReconciliation,
-                &message,
             );
             return Err(UpdateExecutionError::NeedsReconciliation(message));
         }
@@ -1891,7 +1888,10 @@ where
                     &mut quiescence,
                 )?;
                 crashed_boundary(MutationBoundary::RecoveryMoved)?;
-            } else if target == published && backup == original && journal.state == S::BackupMoved {
+            } else if target == published
+                && backup == original
+                && matches!(journal.state, S::Applying | S::BackupMoved)
+            {
                 if !matches_file(
                     &paths.backup,
                     &journal.original_sha256,
@@ -3680,6 +3680,31 @@ mod tests {
         assert_eq!(fs::read(&f.plan.rollback_path).unwrap(), OLD);
         no_leftovers(&f);
         rollback_staged_update(&journal, stopped).unwrap();
+        assert_eq!(target(&f), OLD);
+    }
+
+    #[test]
+    fn a_stop_after_the_old_program_is_kept_but_before_that_is_recorded_is_recovered() {
+        let f = fixture();
+        let err = with_faults(
+            &[
+                Fault::UseExchange,
+                Fault::FailPersist(UpdateTransactionState::BackupMoved),
+            ],
+            || run(&f, stopped).unwrap_err(),
+        );
+        assert!(
+            matches!(err, UpdateExecutionError::NeedsReconciliation(_)),
+            "{err:?}"
+        );
+        // The new program is in place and the old one is in its kept place.
+        assert_eq!(target(&f), NEW);
+        assert_eq!(fs::read(&f.plan.rollback_path).unwrap(), OLD);
+        let records = discover_update_records(&f.installation.installation_root);
+        assert_eq!(records.len(), 1);
+        let recovered = recover_update(&records[0].path, stopped).unwrap();
+        assert_eq!(recovered.state, UpdateTransactionState::Published);
+        rollback_staged_update(&recovered, stopped).unwrap();
         assert_eq!(target(&f), OLD);
     }
 

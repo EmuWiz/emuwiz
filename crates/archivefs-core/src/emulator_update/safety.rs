@@ -579,20 +579,25 @@ fn group_is_private(gid: u32) -> bool {
     if others_primary {
         return false;
     }
+    // The group's own line must exist (a missing line proves nothing) and list
+    // nobody but the person.
+    let me = own_name();
     std::fs::read_to_string("/etc/group")
         .map(|groups| {
-            groups.lines().all(|line| {
+            let mut found = false;
+            let alone = groups.lines().all(|line| {
                 let mut f = line.split(':');
                 let (_, _, g, members) = (f.next(), f.next(), f.next(), f.next());
                 if g.and_then(|g| g.parse::<u32>().ok()) != Some(gid) {
                     return true;
                 }
-                // Empty, or only the person themselves.
+                found = true;
                 members
                     .unwrap_or("")
                     .split(',')
-                    .all(|m| m.is_empty() || Some(m) == own_name().as_deref())
-            })
+                    .all(|m| m.is_empty() || Some(m) == me.as_deref())
+            });
+            found && alone
         })
         .unwrap_or(false)
 }
