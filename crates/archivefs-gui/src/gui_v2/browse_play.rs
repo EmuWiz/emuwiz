@@ -606,7 +606,7 @@ fn status_line(
     // something the status does not: "Verified · DAT: Not checked" and
     // "Verified · DAT: Verified" were two statements about one question.
     let dat = game.dat_identity_summary();
-    if super::status_words::dat_adds_something(status, dat) {
+    if super::status_words::dat_adds_something(&status, dat) {
         job.append(
             &format!("  ·  DAT: {dat}"),
             0.0,
