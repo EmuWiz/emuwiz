@@ -461,6 +461,21 @@ fn availability(game: &Game, sources: Sources<'_>) -> Fact {
     }
 }
 
+/// Which settings the emulator would use. Some checks name them by the
+/// emulator and their folder ("Amiberry:/folder").
+fn settings_note(profile: &str) -> Option<String> {
+    let profile = profile.trim();
+    let folder = profile
+        .find(":/")
+        .map(|colon| &profile[colon + 1..])
+        .or_else(|| profile.starts_with('/').then_some(profile));
+    match folder {
+        Some(folder) => Some(format!("Settings folder: {folder}")),
+        None if profile.is_empty() => None,
+        None => Some(format!("Settings: {profile}")),
+    }
+}
+
 fn emulator(sources: Sources<'_>) -> Fact {
     let Some(summary) = sources.readiness else {
         return plain("Emulator", CHECKING.into(), None);
@@ -477,11 +492,7 @@ fn emulator(sources: Sources<'_>) -> Fact {
         return plain(
             "Emulator",
             emulator.name.clone(),
-            Some(if emulator.profile.trim().is_empty() {
-                "Chosen by the launch check".into()
-            } else {
-                format!("{} · chosen by the launch check", emulator.profile)
-            }),
+            settings_note(&emulator.profile),
         );
     }
     if summary.status == ReadinessPresentationState::Checking {

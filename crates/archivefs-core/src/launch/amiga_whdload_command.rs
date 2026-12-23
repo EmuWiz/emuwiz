@@ -128,8 +128,8 @@ pub(super) const NOT_IDENTIFIED: &str = "EmuWiz has not identified this game for
 pub(super) fn no_program(emulator: AmigaEmulatorKind) -> String {
     let name = emulator_name(emulator);
     format!(
-        "EmuWiz could not settle on one {name} program: none was found, or more than one. Install \
-         {name}, or keep only the one you use, then press Play again."
+        "EmuWiz found no {name} program, or more than one and no choice between them. Choose the \
+         one to use in Emulator Setup, or install {name}."
     )
 }
 

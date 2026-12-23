@@ -592,3 +592,18 @@ fn a_late_answer_for_another_game_is_dropped() {
     assert!(state.discs_for(1, &library).is_none());
     assert!(state.discs_for(2, &library).is_none());
 }
+
+#[test]
+fn the_emulator_line_calls_a_settings_folder_what_it_is() {
+    for (profile, note) in [
+        (
+            "Amiberry:/a b/amiberry",
+            Some("Settings folder: /a b/amiberry"),
+        ),
+        ("/a/fs-uae", Some("Settings folder: /a/fs-uae")),
+        ("default", Some("Settings: default")),
+        (" ", None),
+    ] {
+        assert_eq!(super::settings_note(profile).as_deref(), note, "{profile}");
+    }
+}
