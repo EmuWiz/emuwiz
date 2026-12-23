@@ -4065,6 +4065,16 @@ impl App {
         super::kept_copies::launch_offer(self, ui, &game);
         super::computer_play::show(self, ui, &game);
         super::launch_readiness_summary::text_damage::show(self, ui, &game);
+        if game.checks_pending {
+            // Its saved catalogue results are still being read: launch waits
+            // for them rather than deciding without them.
+            ui.add_enabled(
+                false,
+                egui::Button::new(egui::RichText::new("Play").strong()),
+            );
+            ui.label(super::browse_play::PLAY_WAITS_FOR_CATALOGUE);
+            return;
+        }
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),

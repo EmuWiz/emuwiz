@@ -121,6 +121,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         catalogue_verdicts_seen: 0,
         environment_shown: 0,
         quiet_reload: false,
+        first_rows_of: None,
+        duplicates_after_checks: false,
         big_picture: None,
         pad_shell: None,
         filter_dirty: None,
@@ -8924,7 +8926,9 @@ pub(super) fn drain(
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap()
         {
-            super::backend::Event::Started(_) => {}
+            super::backend::Event::Started(_)
+            | super::backend::Event::FirstRows { .. }
+            | super::backend::Event::RestFailed { .. } => {}
             super::backend::Event::Progress {
                 id: seen,
                 progress: p,
@@ -12429,6 +12433,7 @@ mod hasheous_check;
 mod history_records;
 mod installed_games_retry;
 mod organisation_outcomes;
+mod progressive_load;
 mod ready_filter_consistency;
 mod simple_shell_ui;
 mod slice2b_layout;
