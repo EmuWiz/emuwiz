@@ -1020,6 +1020,9 @@ fn a_save_check_from_before_a_restore_is_never_taken_as_the_state_after_it() {
         "a failing check is not retried every frame"
     );
     assert!(saves.accepts_check(saves.generation, saves.change_epoch));
+    // It is shown: the list is no longer from before the restore.
+    saves.fresh_list_shown();
+    assert!(!saves.showing_past_list());
 
     // A copy or a remembered choice: checks go on while it runs; when it
     // ends the running check is dropped and the list checked again quietly.
