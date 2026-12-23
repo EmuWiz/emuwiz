@@ -272,19 +272,13 @@ impl App {
             return None;
         }
         history.poll(context);
-        let sessions = &history.loaded.as_ref()?.sessions;
-        let played: Vec<i64> = sessions
-            .iter()
-            .filter(|session| session.record.game.library_id == Some(game))
-            .flat_map(|session| front::played_games(std::slice::from_ref(session), &[]))
-            .filter_map(|played| played.at)
-            .collect();
+        let plays = history.loaded.as_ref()?.plays.get(&game);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs() as i64);
         Some(played_words(
-            played.iter().copied().max(),
-            played.len(),
+            plays.map(|plays| plays.last),
+            plays.map_or(0, |plays| plays.count),
             now,
         ))
     }
