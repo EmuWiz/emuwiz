@@ -182,3 +182,37 @@ fn a_count_taken_while_the_library_changed_is_not_kept_and_the_page_is_read_agai
     app.finish_folder_systems(Ok(counted()));
     assert!(app.folder_systems.effects.contains_key(&key));
 }
+
+#[test]
+fn the_reload_after_a_look_is_quiet_and_waits_for_a_running_load() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    // Nothing to read: nothing happens.
+    assert!(!app.take_folder_names_reload());
+    app.folder_names_reload = true;
+    // A load is running: wait, and keep the request.
+    app.load_job = Some(1);
+    assert!(!app.take_folder_names_reload());
+    assert!(app.folder_names_reload, "the request is kept, not lost");
+    app.load_job = None;
+    // Now it runs, once, and quietly (the list keeps its place).
+    assert!(app.take_folder_names_reload());
+    assert!(app.quiet_reload);
+    assert!(!app.folder_names_reload);
+    assert!(!app.take_folder_names_reload());
+}
+
+#[test]
+fn no_look_starts_after_a_failed_second_part_of_the_read() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut library = Library::new(vec![archive(1, "Look Fixture", None)]);
+    library.checks_failed();
+    app.library = Arc::new(library);
+    app.look_at_folder_names_if_due();
+    assert!(!app.folder_names_running, "no look after a failed read");
+    // The same library, read completely, is looked at.
+    app.library = Arc::new(Library::new(vec![archive(1, "Look Fixture", None)]));
+    app.look_at_folder_names_if_due();
+    assert!(app.folder_names_running);
+}

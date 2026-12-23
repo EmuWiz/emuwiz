@@ -2,11 +2,13 @@
 //! folder names change.
 //!
 //! A game with no system (or only a guess from its path) is looked at again
-//! from its folder NAME, once for each version of the platform list's folder
-//! names, so a folder added to the list (`dragon-32-slash-64`) is recognised
-//! without a rescan. It reads no game file and touches nothing the person
+//! from its folder NAME when the platform list's folder names or the games
+//! present have changed since the last look (one small query when neither
+//! did), so a folder added to the list (`dragon-32-slash-64`) or to the
+//! library is recognised without a rescan. It reads no game file and touches nothing the person
 //! chose, identified by content or confirmed: only games with no system, or
-//! with a guess from the path, can change. One Undo puts the whole batch back.
+//! with a guess from the path, can change. One Undo puts back everything set
+//! since the last Undo.
 //!
 //! The folder name is a hint for the system, never a verified game.
 
@@ -200,7 +202,6 @@ pub fn look_again_if_due(
             .count(),
     };
     record.table = version;
-    // One Undo: the newest look that changed something.
     // The one Undo takes back everything set since the last Undo, so earlier
     // runs are added to, never replaced.
     record
@@ -230,8 +231,9 @@ pub struct AutoConfirmed {
     pub left_out: Vec<PathBuf>,
 }
 
-/// Whether a rule for `folder` can be kept: its name is text and its storage
-/// can be recognised again.
+/// Whether a rule for `folder` can be kept: its name must be text, because the
+/// rule files store names as text. (A folder that cannot be reached is a
+/// different case: it is looked at again later.)
 fn can_keep_a_rule_for(folder: &Path) -> bool {
     folder.to_str().is_some()
 }
@@ -293,9 +295,18 @@ pub fn confirm_named_folders(
     if !away {
         record.confirmed_for.clone_from(&version);
     }
+    // Folders EmuWiz cannot keep a rule for are named, even when they are the
+    // only ones: never forgotten silently.
+    let only_left_out = || {
+        (!left_out.is_empty()).then(|| AutoConfirmed {
+            folders: 0,
+            games: 0,
+            left_out: left_out.clone(),
+        })
+    };
     if wanted.is_empty() {
         save(&path, &record)?;
-        return Ok(None);
+        return Ok(only_left_out());
     }
     // One write for all of them, in batches.
     let applied = folders::confirm_by_name(database, store, &wanted)?;
@@ -312,7 +323,7 @@ pub fn confirm_named_folders(
         .extend(done.iter().map(|(folder, _)| folder.clone()));
     if done.is_empty() {
         save(&path, &record)?;
-        return Ok(None);
+        return Ok(only_left_out());
     }
     let result = AutoConfirmed {
         folders: done.len(),
@@ -327,11 +338,23 @@ pub fn confirm_named_folders(
 
 /// How many games the last look and the last folder confirmations set, which
 /// [`undo`] can still take back.
-pub fn undoable(database_path: &Path) -> usize {
+pub fn undoable(database: &Database, database_path: &Path) -> usize {
     let Ok(record) = load(&record_path(database_path)) else {
         return 0;
     };
-    record.last.items.len() + record.last.folder_games
+    changes_now(database, &record).unwrap_or(0)
+}
+
+/// How many distinct games Undo would change now (a game a look set and a
+/// folder confirmation then confirmed is one game, not two).
+fn changes_now(database: &Database, record: &Record) -> crate::Result<usize> {
+    let items: Vec<(i64, String)> = record
+        .last
+        .items
+        .iter()
+        .map(|item| (item.archive_id, item.platform.clone()))
+        .collect();
+    database.count_folder_name_changes(&items)
 }
 
 /// Takes the last look back, and the folders confirmed by themselves. A game
@@ -340,6 +363,8 @@ pub fn undoable(database_path: &Path) -> usize {
 pub fn undo(database: &mut Database, database_path: &Path, store: &Path) -> crate::Result<usize> {
     let path = record_path(database_path);
     let mut record = load(&path)?;
+    // What the button promised, counted once before anything changes.
+    let changing = changes_now(database, &record)?;
     let mut restored = 0;
     // Only folders still confirmed by name for the same system: one the
     // person has confirmed or taken back since is theirs, and stays.
@@ -367,7 +392,8 @@ pub fn undo(database: &mut Database, database_path: &Path, store: &Path) -> crat
     restored += database.restore_before_folder_names(&items)?;
     record.last = Batch::default();
     save(&path, &record)?;
-    Ok(restored)
+    log::info!("folder-name Undo: {changing} games promised, {restored} writes");
+    Ok(changing)
 }
 
 #[cfg(test)]

@@ -323,17 +323,16 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         stopped_part_way,
         unsystemed,
         choices: unsystemed_folders::choice_batches(&database).map_err(|e| e.to_string())?,
-        names_undoable: archivefs_core::folder_redetect::undoable(database_path),
+        names_undoable: archivefs_core::folder_redetect::undoable(&database, database_path),
         effect: None,
     })
 }
 
-/// Once for each version of the platform list's folder names: games with no
-/// system (or only a guess from their path) take the system their folder name
-/// gives, without reading any file. A library that cannot be written to now
-/// is simply looked at again next time.
-/// The quiet look after the library opens: nothing when there is no library
-/// yet, and no scan of the disk.
+/// The quiet look after the complete library is shown: games with no system (or
+/// only a guess from their path) take the system their folder name gives, and
+/// folders named for their system are confirmed, without reading any file.
+/// Nothing happens when there is no library yet; a library that cannot be
+/// written to now is looked at again next time.
 pub(super) fn look_at_folder_names(database_path: &Path) -> Option<String> {
     if archivefs_core::library_absence(database_path)
         == archivefs_core::LibraryAbsence::NeverCreated
@@ -360,36 +359,51 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
         Ok(_) => {}
         Err(error) => log::warn!("looking at folder names again failed: {error}"),
     }
+    let mut changed = parts.len();
+    let mut left_out_note = None;
     match redetect::confirm_named_folders(&mut database, database_path, store) {
-        Ok(Some(done)) => parts.push(format!(
-            "{} folder{} named for their system ({} game{}) were set from their names.{}",
-            done.folders,
-            plural(done.folders),
-            done.games,
-            plural(done.games),
-            if done.left_out.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " {} left out because EmuWiz cannot keep a rule for its name: {}.",
+        Ok(Some(done)) => {
+            if done.folders > 0 {
+                parts.push(format!(
+                    "{} folder{} named for their system ({} game{}) were set from their names.",
+                    done.folders,
+                    plural(done.folders),
+                    done.games,
+                    plural(done.games),
+                ));
+                changed += 1;
+            }
+            if !done.left_out.is_empty() {
+                left_out_note = Some(format!(
+                    "{} folder{} left out because EmuWiz cannot keep a rule for the name: {}.",
                     done.left_out.len(),
+                    plural(done.left_out.len()),
                     done.left_out
                         .iter()
                         .map(|folder| folder_name(folder))
                         .collect::<Vec<_>>()
                         .join(", ")
-                )
+                ));
             }
-        )),
+        }
         Ok(None) => {}
         Err(error) => log::warn!("confirming folders named for their system failed: {error}"),
     }
-    (!parts.is_empty()).then(|| {
-        format!(
+    let mut note = if changed > 0 {
+        Some(format!(
             "{} This is a hint from the names, not identification; one Undo takes it all back (Detect Systems). Your game files were not changed.",
             parts.join(" ")
-        )
-    })
+        ))
+    } else {
+        None
+    };
+    if let Some(left_out) = left_out_note {
+        note = Some(match note {
+            Some(text) => format!("{text} {left_out}"),
+            None => left_out,
+        });
+    }
+    note
 }
 
 /// What a per-kind choice did, in plain words.

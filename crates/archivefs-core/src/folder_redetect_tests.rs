@@ -132,7 +132,7 @@ fn a_guess_from_the_path_gives_way_to_the_folder_name_and_undo_brings_it_back() 
         lib.system_of("dragon-32-slash-64/Guess.cas"),
         folder_alias("Dragon / Tandy CoCo")
     );
-    assert_eq!(undoable(&lib.db_path), 2);
+    assert_eq!(undoable(&lib.db, &lib.db_path), 2);
     // One Undo takes the whole look back.
     assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 2);
     assert_eq!(
@@ -143,7 +143,7 @@ fn a_guess_from_the_path_gives_way_to_the_folder_name_and_undo_brings_it_back() 
         ))
     );
     assert_eq!(lib.system_of("dragon-32-slash-64/Open.cas"), None);
-    assert_eq!(undoable(&lib.db_path), 0);
+    assert_eq!(undoable(&lib.db, &lib.db_path), 0);
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn a_folder_named_for_its_system_is_confirmed_by_itself_and_undo_is_final() {
     // Nothing more to do.
     assert_eq!(auto(&mut lib), None);
     // One Undo, and the person's Undo is never overridden.
-    assert_eq!(undoable(&lib.db_path), 2);
+    assert_eq!(undoable(&lib.db, &lib.db_path), 2);
     assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 2);
     assert_eq!(lib.system_of("amiga/Ants.adf"), folder_alias("Amiga"));
     assert_eq!(auto(&mut lib), None);
@@ -440,11 +440,11 @@ fn one_undo_takes_back_every_run_since_the_last_undo() {
     lib.game("c64/Pac.d64", Some(("Commodore 64", "folder_alias")));
     auto(&mut lib).unwrap();
     // The button says how many it takes back: both runs.
-    assert_eq!(undoable(&lib.db_path), 2);
+    assert_eq!(undoable(&lib.db, &lib.db_path), 2);
     undo(&mut lib.db, &lib.db_path, &lib.store).unwrap();
     assert_eq!(lib.system_of("amiga/Ants.adf"), folder_alias("Amiga"));
     assert_eq!(lib.system_of("c64/Pac.d64"), folder_alias("Commodore 64"));
-    assert_eq!(undoable(&lib.db_path), 0);
+    assert_eq!(undoable(&lib.db, &lib.db_path), 0);
 }
 
 #[test]
@@ -490,4 +490,17 @@ fn a_name_that_cannot_be_kept_is_left_out_and_not_silently_dropped() {
     let bad = Path::new(std::ffi::OsStr::from_bytes(b"/games/amiga\xff"));
     assert!(!can_keep_a_rule_for(bad));
     assert!(can_keep_a_rule_for(Path::new("/games/amiga")));
+}
+
+#[test]
+fn a_game_set_by_a_look_and_then_a_folder_is_counted_once() {
+    let mut lib = Lib::new();
+    // No system yet: the look gives it, the folder confirmation then covers it.
+    lib.game("amiga/Ants.adf", None);
+    lib.game("amiga/Bees.adf", None);
+    look_again_if_due(&mut lib.db, &lib.db_path, &lib.store).unwrap();
+    auto(&mut lib).unwrap();
+    assert_eq!(undoable(&lib.db, &lib.db_path), 2);
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 2);
+    assert_eq!(lib.system_of("amiga/Ants.adf"), None);
 }

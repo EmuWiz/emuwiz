@@ -184,6 +184,39 @@ impl Database {
             .map_err(|error| db_error("failed to fingerprint the games", error))
     }
 
+    /// How many distinct games taking back the folder-name systems would
+    /// change now: the listed games still on exactly the system the look gave
+    /// them, plus every game whose system is a folder confirmed from its name.
+    /// A game is counted once, however many runs set it.
+    pub fn count_folder_name_changes(&self, items: &[(i64, String)]) -> Result<usize> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT 1 FROM platform_assignments WHERE archive_id = ?1 AND is_current = 1 \
+                 AND platform = ?2 AND source = 'folder_alias'",
+            )
+            .map_err(|error| db_error("failed to prepare the Undo count", error))?;
+        let mut looked = 0;
+        for (archive_id, platform) in items {
+            if statement
+                .exists(params![archive_id, platform])
+                .map_err(|error| db_error("failed to count the Undo", error))?
+            {
+                looked += 1;
+            }
+        }
+        let confirmed: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(DISTINCT archive_id) FROM platform_assignments \
+                 WHERE is_current = 1 AND source = ?1",
+                params![FOLDER_NAME_AUTO_SOURCE],
+                |row| row.get(0),
+            )
+            .map_err(|error| db_error("failed to count the Undo", error))?;
+        Ok(looked + usize::try_from(confirmed).unwrap_or(0))
+    }
+
     /// Gives each game the system its folder name names, when it has none or
     /// only a guess from its path. Reads no game file. Returns what each game
     /// had before, so [`Self::restore_before_folder_names`] can put it back.
