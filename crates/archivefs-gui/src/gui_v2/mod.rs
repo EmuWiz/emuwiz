@@ -1681,6 +1681,8 @@ impl App {
         );
         self.saves_states.snapshots.history_job = Some(id);
         self.saves_states.snapshots.history_started = Some(std::time::Instant::now());
+        self.saves_states.snapshots.history_game =
+            self.saves_states.snapshots.loaded_for.map(|(game, _)| game);
         if !self.send(
             id,
             Command::SaveSnapshotHistory {
@@ -1700,7 +1702,11 @@ impl App {
         off_queue: bool,
     ) {
         let panel = &mut self.saves_states.snapshots;
-        if panel.create_job.is_some() || panel.history_job.is_some() {
+        let read_holds = panel.history_job.is_some()
+            && panel
+                .history_started
+                .is_some_and(|started| started.elapsed() < save_snapshots::HISTORY_HOLDS_BUTTONS);
+        if panel.create_job.is_some() || read_holds {
             return;
         }
         let id = self.activity.queue(
@@ -3390,14 +3396,20 @@ impl App {
                                 }
                                 Payload::SaveSnapshotHistory { report, generation } => {
                                     let panel = &mut self.saves_states.snapshots;
-                                    if panel.history_job == Some(id) {
+                                    // Only the read asked for last: one for a game
+                                    // left behind (replaced) is never shown.
+                                    let current = panel.history_job == Some(id);
+                                    if current {
                                         panel.history_job = None;
+                                        panel.history_game = None;
                                     }
                                     // A save change that ended while it was read
                                     // (it runs beside the queue) cleared
                                     // `loaded_for`: that answer may show restore
                                     // points from before it, so it is read again.
-                                    if generation == self.saves_states.generation
+                                    if !current {
+                                        // Nothing: the newer read answers.
+                                    } else if generation == self.saves_states.generation
                                         && panel.loaded_for.is_some()
                                     {
                                         panel.report = Some(report);
@@ -3818,6 +3830,7 @@ impl App {
                             }
                             if self.saves_states.snapshots.history_job == Some(id) {
                                 self.saves_states.snapshots.history_job = None;
+                                self.saves_states.snapshots.history_game = None;
                             }
                             // A failed check no longer says "checking". No
                             // result is kept; it is asked again once another game

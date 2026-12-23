@@ -142,6 +142,19 @@ pub(super) struct SnapshotReport {
 /// changes anything, so a read that never ends never locks the way back.
 pub(super) const HISTORY_HOLDS_BUTTONS: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// True while Restore and Undo wait for the history read now running: at
+/// most [`HISTORY_HOLDS_BUTTONS`] from its start (repainted when that ends).
+pub(super) fn history_holds_buttons(ui: &egui::Ui, panel: &SnapshotPanelState) -> bool {
+    let Some(started) = panel.history_job.and(panel.history_started) else {
+        return false;
+    };
+    let left = HISTORY_HOLDS_BUTTONS.saturating_sub(started.elapsed());
+    if !left.is_zero() {
+        ui.ctx().request_repaint_after(left);
+    }
+    !left.is_zero()
+}
+
 /// The drive check of the battery saves listed under the game only by their
 /// file name. Its own job, off the shared queue: a drive that never answers
 /// holds up nothing else on the page.
@@ -173,6 +186,9 @@ pub(super) struct SnapshotPanelState {
     /// When the history read now running began: Restore and Undo wait for it
     /// only [`HISTORY_HOLDS_BUTTONS`], never for a drive that does not answer.
     pub(super) history_started: Option<std::time::Instant>,
+    /// The game the running history read is for: a read for another game
+    /// replaces it, so a drive that hangs never keeps a game's history away.
+    pub(super) history_game: Option<i64>,
     pub(super) create_job: Option<u64>,
     pub(super) feedback: Option<(bool, String)>,
 }
@@ -648,7 +664,7 @@ pub(super) fn show_pre_cheat_backups(ui: &mut egui::Ui, app: &mut App) {
         ui.weak("Snapshots of this game's save, and saves kept before Play with cheats or before a save of yours replaced EmuWiz's. The save may have changed since, so it is not listed above. Each can be put back, with Undo.");
     }
     use archivefs_core::save_library::pre_cheat::BackupMatch;
-    let busy = app.saves_states.snapshots.history_job.is_some()
+    let busy = history_holds_buttons(ui, &app.saves_states.snapshots)
         || app.saves_states.single_file.job.is_some();
     let mut chosen = None;
     let mut undo_chosen = None;
@@ -728,7 +744,7 @@ pub(super) fn ensure_history(
 ) {
     let generation = app.saves_states.generation;
     let panel = &mut app.saves_states.snapshots;
-    if panel.history_job.is_some()
+    if (panel.history_job.is_some() && panel.history_game == Some(game_id))
         || panel.create_job.is_some()
         || panel.loaded_for == Some((game_id, generation))
     {
@@ -770,9 +786,12 @@ pub(super) fn untied_received(
     checked: BTreeMap<PathBuf, Option<archivefs_core::save_storage_guard::UnwatchableSave>>,
 ) {
     let untied = &mut app.saves_states.snapshots.untied;
-    if untied.job == Some(id) {
-        untied.job = None;
+    // Only the check asked for last: an older one for the same game (left,
+    // then opened again) never replaces the newer answer.
+    if untied.job != Some(id) {
+        return;
     }
+    untied.job = None;
     if untied.for_key == Some(key) {
         untied.checked = checked;
     }
@@ -828,7 +847,11 @@ pub(super) fn show(
     let restorable = super::single_file_restore::restorable(target);
     let unwatchable = record_snapshots.unwatchable.clone();
     let blocked = unwatchable.as_ref().map(|reason| reason.sentence());
-    let restore_busy = busy || app.saves_states.single_file.job.is_some();
+    // Restore, Undo and Create wait for a history read only a few seconds:
+    // a drive that never answers never locks them.
+    let held = history_holds_buttons(ui, &app.saves_states.snapshots)
+        || app.saves_states.snapshots.create_job.is_some();
+    let restore_busy = held || app.saves_states.single_file.job.is_some();
     let copies = record_snapshots.working_copies.clone();
     // Both kinds are named only when this save has a checked copy.
     let kinds = record_snapshots
@@ -858,7 +881,7 @@ pub(super) fn show(
     // On a drive EmuWiz cannot watch, a checked copy can still be kept
     // (owner 2026-12-22): read twice, marked, never a way to restore there.
     let create_allowed =
-        !busy && (emulator_use == Some(EmulatorUseStatus::NotDetected) || unwatchable.is_some());
+        !held && (emulator_use == Some(EmulatorUseStatus::NotDetected) || unwatchable.is_some());
     let mut start = false;
     ui.horizontal_wrapped(|ui| {
         start = ui

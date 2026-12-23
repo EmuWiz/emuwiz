@@ -2,7 +2,8 @@
 //! profiles, stale snapshots, closure refusal and the supported create action.
 use super::super::save_snapshots::{
     PRE_CHEAT_BADGE, RESTORE_UNAVAILABLE, RecordSnapshots, SnapshotReport, SnapshotTarget,
-    closure_message, create, freshness_label, load_history, restore_button_text, snapshot_target,
+    closure_message, create, ensure_history, freshness_label, load_history, restore_button_text,
+    snapshot_target,
 };
 use super::*;
 use archivefs_core::game_identity::{GameIdentityReport, IdentityImageFormat, IdentityPlatform};
@@ -392,4 +393,72 @@ fn a_save_state_is_offered_with_its_version_warning_but_not_with_another() {
     assert_eq!(target.location.artifact_type, SaveArtifactType::SaveState);
     record.warnings.push("unreadable".into());
     assert!(snapshot_target(&record, &game).is_err());
+}
+
+/// One game's history read hanging on its drive never keeps another game's
+/// history away: opening game 2 asks for its own read at once, and game 1's
+/// answer arriving late is never shown for game 2.
+#[test]
+fn a_hanging_history_read_for_one_game_never_keeps_another_games_history_away() {
+    use super::backend::{Backend, Command, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let panel = &mut app.saves_states.snapshots;
+    panel.root = Some(std::env::temp_dir().join("emuwiz-history-fixture-root"));
+    panel.root_resolved = true;
+    let target = || {
+        vec![target_for(
+            Path::new("/fixture/Mcd001.ps2"),
+            StateEmulator::Pcsx2,
+        )]
+    };
+    ensure_history(&mut app, 1, target(), None);
+    let first = app
+        .saves_states
+        .snapshots
+        .history_job
+        .expect("game 1 is read");
+    // Game 1 again while its read hangs: not asked twice.
+    ensure_history(&mut app, 1, target(), None);
+    ensure_history(&mut app, 2, target(), None);
+    let second = app
+        .saves_states
+        .snapshots
+        .history_job
+        .expect("game 2 is read");
+    assert_ne!(first, second, "game 2 does not wait for game 1");
+    let asked = seen
+        .try_iter()
+        .filter(|(_, command)| matches!(command, Command::SaveSnapshotHistory { .. }))
+        .count();
+    assert_eq!(asked, 2);
+    let generation = app.saves_states.generation;
+    answers
+        .send(Event::Finished {
+            id: first,
+            outcome: Ok(Payload::SaveSnapshotHistory {
+                report: SnapshotReport::default(),
+                generation,
+            }),
+        })
+        .unwrap();
+    app.poll(&context);
+    let panel = &app.saves_states.snapshots;
+    assert!(panel.report.is_none(), "game 1's answer is not shown");
+    assert_eq!(panel.loaded_for, Some((2, generation)));
+    assert_eq!(panel.history_job, Some(second));
+    answers
+        .send(Event::Finished {
+            id: second,
+            outcome: Ok(Payload::SaveSnapshotHistory {
+                report: SnapshotReport::default(),
+                generation,
+            }),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.saves_states.snapshots.report.is_some());
 }

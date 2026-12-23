@@ -438,3 +438,68 @@ fn a_replaced_untied_check_keeps_no_result_and_closes_its_activity() {
         "its Activity entry is closed"
     );
 }
+
+/// Review B's steps: A runs, B (newer) hangs, C parks behind B, A ends
+/// normally. C must not wait for B: B gives up its kind and C starts.
+#[test]
+fn a_check_parked_behind_a_hanging_one_starts_when_the_one_left_behind_ends() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let (first, hanging) = (gate(false), gate(false));
+    backend.send(1, beside(&first, "UntiedSaveCheck")).unwrap();
+    wait_started(&backend, 1);
+    backend
+        .send(2, beside(&hanging, "UntiedSaveCheck"))
+        .unwrap();
+    wait_started(&backend, 2);
+    backend.send(3, untied(3)).unwrap();
+    release(&first);
+    assert_eq!(next_finished(&backend, Duration::from_secs(10)), Some(1));
+    assert_eq!(
+        untied_answer(&backend, 3),
+        Some((3, 0)),
+        "answered while B still hangs"
+    );
+    release(&hanging);
+    assert_eq!(next_finished(&backend, Duration::from_secs(10)), Some(2));
+}
+
+/// Game A's check hangs, game B is opened, then A again: A's old answer
+/// arriving late never replaces the newer check's.
+#[test]
+fn an_older_untied_answer_for_the_same_game_never_replaces_the_newer_one() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let untied = &mut app.saves_states.snapshots.untied;
+    untied.for_key = Some((1, 0));
+    untied.job = Some(3);
+    let mut old = std::collections::BTreeMap::new();
+    old.insert(std::path::PathBuf::from("/fixture/old.srm"), None);
+    answers
+        .send(Event::Finished {
+            id: 1,
+            outcome: Ok(Payload::UntiedSaveCheck {
+                checked: old,
+                key: (1, 0),
+            }),
+        })
+        .unwrap();
+    app.poll(&context);
+    let untied = &app.saves_states.snapshots.untied;
+    assert!(untied.checked.is_empty(), "the older answer is not kept");
+    assert_eq!(untied.job, Some(3), "the newer one is awaited");
+    answers
+        .send(Event::Finished {
+            id: 3,
+            outcome: Ok(Payload::UntiedSaveCheck {
+                checked: std::collections::BTreeMap::new(),
+                key: (1, 0),
+            }),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert_eq!(app.saves_states.snapshots.untied.job, None);
+}

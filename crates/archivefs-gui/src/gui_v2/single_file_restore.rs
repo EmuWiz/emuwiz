@@ -724,18 +724,8 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
     // undoing could find the save in use. They wait for it a few seconds,
     // never longer: a drive that does not answer never locks the way back.
     let snapshots = &app.saves_states.snapshots;
-    let read_for = snapshots
-        .history_job
-        .and(snapshots.history_started)
-        .map(|started| started.elapsed());
-    let reading = read_for.is_some_and(|read_for| {
-        let left = super::save_snapshots::HISTORY_HOLDS_BUTTONS.saturating_sub(read_for);
-        if !left.is_zero() {
-            ui.ctx().request_repaint_after(left);
-        }
-        !left.is_zero()
-    });
-    if read_for.is_some() && !reading {
+    let reading = super::save_snapshots::history_holds_buttons(ui, snapshots);
+    if snapshots.history_job.is_some() && !reading {
         ui.weak("This save's history is still being read. Restore and Undo check the save themselves before changing anything.");
     }
     if let Some((feedback_path, ok, message)) = &app.saves_states.single_file.feedback

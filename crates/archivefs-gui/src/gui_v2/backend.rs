@@ -557,15 +557,18 @@ impl Command {
     }
 
     /// A check that a newer one of its kind replaces: the untied-save check
-    /// of a game no longer on screen (each game opened asks for one; going
-    /// back to a game asks again). A parked one is answered as not wanted; a
+    /// or save history of a game no longer on screen (each game opened asks
+    /// for them; going back to a game asks again). A parked one is answered as not wanted; a
     /// running one gives up its kind once, so the newer one starts at once.
     fn replaces_parked(&self) -> bool {
         #[cfg(test)]
         if matches!(self, Command::BesideBlock(_, _, "UntiedSaveCheck")) {
             return true;
         }
-        matches!(self, Command::UntiedSaveCheck { .. })
+        matches!(
+            self,
+            Command::UntiedSaveCheck { .. } | Command::SaveSnapshotHistory { .. }
+        )
     }
 
     /// Commands that run on their own thread beside the queue (see
@@ -1142,8 +1145,27 @@ impl BesideLane {
         }
         if queues.abandoned.get(label) == Some(&id) {
             queues.abandoned.remove(label);
+            // A newer one parked meanwhile (behind a holder that may hang
+            // too): the holder gives up its kind now, and that one starts.
+            let at = (!queues.closed)
+                .then(|| {
+                    queues.parked.iter().position(|parked| {
+                        parked.label == label && parked.command.replaces_parked()
+                    })
+                })
+                .flatten();
+            let next = at.and_then(|at| queues.parked.remove(at));
+            if let Some(next) = &next
+                && let Some(&holder) = queues.beside.get(label)
+            {
+                queues.abandoned.insert(label, holder);
+                queues.beside.insert(label, next.id);
+            }
             drop(queues);
             self.settled.notify_all();
+            if let Some(next) = next {
+                self.spawn(next);
+            }
             return;
         }
         let next = (!queues.closed)
