@@ -1363,13 +1363,14 @@ impl ReadinessSources<'_> {
                 | Pcsx2FirmwareEvidenceState::Loading { .. }
                 | Pcsx2FirmwareEvidenceState::Error(_) => &[],
             };
-        let pcsx2_context = match &self.readiness.pcsx2_launch_profiles {
+        let mut pcsx2_context = match &self.readiness.pcsx2_launch_profiles {
             Pcsx2LaunchProfilesState::Ready(ready) => {
                 Some(launch_readiness_page::Pcsx2LaunchContext {
                     discovery: ready.discovery.clone(),
                     roots: ready.roots.clone(),
                     firmware_evidence: pcsx2_firmware_evidence.to_vec(),
                     verified_ps2_serial: verified_ps2_serial.clone(),
+                    choice_notes: Default::default(),
                 })
             }
             Pcsx2LaunchProfilesState::NotScanned
@@ -1381,6 +1382,10 @@ impl ReadinessSources<'_> {
         // ever read the profile's own global config and `bios/` directory
         // - so an all-`None` `Pcsx2GameRequest` here is a genuine,
         // honest inspection, not a placeholder.
+        // Per profile: the words for "PCSX2 will choose a BIOS itself", put on
+        // the card's note below.
+        let mut pcsx2_choice_words: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
         let pcsx2_standalone_profiles: Vec<archivefs_core::launch::StandaloneProfileInput> =
             pcsx2_context
                 .as_ref()
@@ -1399,7 +1404,7 @@ impl ReadinessSources<'_> {
                             let profiles = context.discovery.profiles.clone();
                             let evidence = context.firmware_evidence.clone();
                             move |index: usize| {
-                                archivefs_core::patch_manager::pcsx2_profile_bios_verification(
+                                archivefs_core::patch_manager::pcsx2_profile_bios_answer(
                                     &profiles[index],
                                     &evidence,
                                 )
@@ -1414,7 +1419,11 @@ impl ReadinessSources<'_> {
                         .map(|(index, profile)| {
                             // Not answered yet: the BIOS is being checked on
                             // another thread. Unknown, never a refusal.
-                            let verification = verifications.get(index).copied();
+                            let answer = verifications.get(index);
+                            let verification = answer.map(|answer| answer.state);
+                            if let Some(words) = answer.and_then(|answer| answer.words.clone()) {
+                                pcsx2_choice_words.insert(profile.profile_id.clone(), words);
+                            }
                             archivefs_core::launch::StandaloneProfileInput {
                                 adapter_id: "pcsx2",
                                 profile_id: profile.profile_id.clone(),
@@ -1436,6 +1445,10 @@ impl ReadinessSources<'_> {
                         .collect()
                 })
                 .unwrap_or_default();
+
+        if let Some(context) = pcsx2_context.as_mut() {
+            context.choice_notes = pcsx2_choice_words;
+        }
 
         // Flycast is additive to the existing readiness view. Its adapter
         // already owns configuration, executable and firmware inspection;

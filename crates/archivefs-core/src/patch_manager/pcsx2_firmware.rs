@@ -49,7 +49,8 @@ use crate::bounded_paths::PathGate;
 
 mod flatpak_access;
 pub use flatpak_access::{
-    FlatpakAccess, flatpak_app_id_of, flatpak_existing_access, flatpak_own_folder,
+    FlatpakAccess, flatpak_access_checker, flatpak_app_id_of, flatpak_existing_access,
+    flatpak_own_folder,
 };
 
 const HASH_CHUNK_BYTES: usize = 256 * 1024;
@@ -262,6 +263,17 @@ const MAX_FALLBACK_ENTRIES: usize = 2048;
 fn fallback_choice(
     bios_root: &Path,
     evidence: &[FirmwareIdentityRecord],
+) -> (Pcsx2BiosVerificationOutcome, bool) {
+    // (the answer, whether the folder has too many entries to say)
+    let too_many = std::cell::Cell::new(false);
+    let outcome = fallback_choice_inner(bios_root, evidence, &too_many);
+    (outcome, too_many.get())
+}
+
+fn fallback_choice_inner(
+    bios_root: &Path,
+    evidence: &[FirmwareIdentityRecord],
+    too_many: &std::cell::Cell<bool>,
 ) -> Pcsx2BiosVerificationOutcome {
     let entries = match fs::read_dir(bios_root) {
         Ok(entries) => entries,
@@ -280,6 +292,7 @@ fn fallback_choice(
     for entry in entries.flatten() {
         looked += 1;
         if looked > MAX_FALLBACK_ENTRIES {
+            too_many.set(true);
             return Pcsx2BiosVerificationOutcome::Ambiguous {
                 detail: format!(
                     "the BIOS folder has more than {MAX_FALLBACK_ENTRIES} entries, too many to say which one PCSX2 would pick"
@@ -319,8 +332,7 @@ fn fallback_choice(
         [only] => verify_one_bios_path(only, evidence),
         many => Pcsx2BiosVerificationOutcome::Ambiguous {
             detail: format!(
-                "{} files in the BIOS folder are the size of a PS2 BIOS, and PCSX2 picks one of them \
-                 itself in an order nothing can predict",
+                "{} files in the BIOS folder are the size of a PS2 BIOS",
                 many.len()
             ),
         },
@@ -334,14 +346,32 @@ fn resolve_in_folder(
     bios_root: &Path,
     configured: Option<&str>,
     evidence: &[FirmwareIdentityRecord],
-) -> (Pcsx2BiosVerificationOutcome, bool) {
+) -> Resolved {
     if let Some(name) = configured {
         let wanted = bios_root.join(name);
         return match fs::symlink_metadata(&wanted) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (fallback_choice(bios_root, evidence), true)
+                let (outcome, too_many) = fallback_choice(bios_root, evidence);
+                // The set file is absent. Several BIOS-sized files, or exactly one
+                // that is not in the catalogue: PCSX2 starts with one of them
+                // itself, and EmuWiz cannot call it verified. (Exactly one that
+                // IS in the catalogue is the verified fallback, as before.)
+                let picks_itself = match &outcome {
+                    Pcsx2BiosVerificationOutcome::Ambiguous { .. } => !too_many,
+                    Pcsx2BiosVerificationOutcome::Unknown { .. } => true,
+                    _ => false,
+                };
+                Resolved {
+                    outcome,
+                    fallback: true,
+                    picks_itself,
+                }
             }
-            _ => (verify_one_bios_path(&wanted, evidence), false),
+            _ => Resolved {
+                outcome: verify_one_bios_path(&wanted, evidence),
+                fallback: false,
+                picks_itself: false,
+            },
         };
     }
 
@@ -380,7 +410,19 @@ fn resolve_in_folder(
             }
         }
     };
-    (outcome, false)
+    let picks_itself = matches!(&outcome, Pcsx2BiosVerificationOutcome::Ambiguous { .. });
+    Resolved {
+        outcome,
+        fallback: false,
+        picks_itself,
+    }
+}
+
+/// What one look at the BIOS folder found.
+struct Resolved {
+    outcome: Pcsx2BiosVerificationOutcome,
+    fallback: bool,
+    picks_itself: bool,
 }
 
 /// Where the BIOS answer came from, for words the player can act on.
@@ -397,6 +439,17 @@ pub struct Pcsx2BiosSelection {
     /// to it. Worked out where the selection is (on a worker), never while a
     /// page is drawn.
     pub read_only_note: Option<String>,
+    /// PCSX2 would pick one of several BIOS files itself (the configured file
+    /// is not in the folder, or none is configured). EmuWiz never calls that
+    /// verified, but it is not a reason to refuse Play.
+    pub picks_itself: bool,
+    /// How many other folders the BIOS-sized links in the folder lead into
+    /// (only worked out when PCSX2 chooses itself).
+    pub link_folders: usize,
+    /// How many BIOS-sized files in the folder are links to files elsewhere.
+    pub link_files: usize,
+    /// How many of those have a name a sandbox grant cannot carry.
+    pub link_left_out: usize,
 }
 
 /// What was found where EmuWiz looked, for a screen to word its own way.
@@ -420,6 +473,9 @@ pub enum Pcsx2BiosFinding {
     Pcsx2PicksAnother,
 }
 
+/// The card's one line when PCSX2 chooses a BIOS itself.
+pub const PCSX2_CHOOSES_WORDS: &str = "PCSX2 will choose a BIOS itself";
+
 /// A path as a person reads it: `a/b/../c` shown as `a/c`. Display only; the
 /// real path is never rewritten, because `..` after a link means something else.
 fn tidy(path: &Path) -> String {
@@ -442,6 +498,16 @@ fn tidy(path: &Path) -> String {
 }
 
 impl Pcsx2BiosSelection {
+    /// The state the launch planner is given: PCSX2 choosing for itself is its
+    /// own state (never verified, not refused); everything else as before.
+    pub fn legacy_state(&self) -> Pcsx2BiosVerification {
+        if self.picks_itself {
+            Pcsx2BiosVerification::EmulatorChooses
+        } else {
+            self.outcome.as_legacy_state()
+        }
+    }
+
     pub fn finding(&self) -> Pcsx2BiosFinding {
         match &self.outcome {
             Pcsx2BiosVerificationOutcome::Verified(_) if self.fallback => {
@@ -456,16 +522,102 @@ impl Pcsx2BiosSelection {
         }
     }
 
+    /// For the words only (never the answer): how many BIOS files in the
+    /// folder are links to files elsewhere, counted by the same look the start
+    /// uses ([`resolve_link_targets`], behind the gate).
+    pub fn count_links(&mut self) {
+        if !self.picks_itself {
+            return;
+        }
+        let gate = PathGate::new();
+        let folder = self.folder.clone();
+        let real = gate
+            .ask(&lexical_normal(&folder), {
+                let folder = folder.clone();
+                move || fs::canonicalize(&folder).unwrap_or(folder)
+            })
+            .unwrap_or(folder);
+        if let Some(links) = resolve_link_targets(&gate, &real) {
+            self.link_files = links.files.len();
+            self.link_left_out = links
+                .files
+                .iter()
+                .filter(|file| !grant_text_is_plain(file))
+                .count();
+            self.link_folders = links.folders();
+        }
+    }
+
+    /// When PCSX2 chooses a BIOS itself: the short sentences a Game Details
+    /// page shows (which file is set, that PCSX2 picks another, how to choose)
+    /// and, apart, the details (folder, how many files, how many are links and
+    /// what is opened for them, the read-only note, what EmuWiz did not
+    /// verify). Nothing is said twice.
+    pub fn choice_words(&self) -> Option<(String, String)> {
+        if !self.picks_itself {
+            return None;
+        }
+        let note = match &self.configured_name {
+            Some(name) => format!(
+                "PCSX2 is set to use \"{name}\", but that file is not in its BIOS folder. PCSX2 will pick another one itself, so the game may run with another region's BIOS. To choose: in PCSX2, Settings > BIOS."
+            ),
+            None => "PCSX2 has no BIOS chosen. PCSX2 will pick one itself, so the game may run with another region's BIOS. To choose: in PCSX2, Settings > BIOS.".to_string(),
+        };
+        let mut details = vec![format!("PCSX2's BIOS folder is {}.", tidy(&self.folder))];
+        match &self.outcome {
+            Pcsx2BiosVerificationOutcome::Ambiguous { detail } => {
+                details.push(format!("{}.", detail.trim_end_matches('.')));
+            }
+            Pcsx2BiosVerificationOutcome::Unknown { path } => details.push(format!(
+                "The only BIOS-sized file there is {}, and it is not in the catalogue.",
+                tidy(path)
+            )),
+            _ => {}
+        }
+        if self.link_files > 0 {
+            let mut line = format!(
+                "{} of the BIOS files there are links to files in {} other folder{}. Where the sandbox cannot already see them, EmuWiz opens some of those files or their folders read-only for this start.",
+                self.link_files,
+                self.link_folders,
+                if self.link_folders == 1 { "" } else { "s" }
+            );
+            if self.link_left_out > 0 {
+                line.push_str(&format!(
+                    " {} of them {} a name a sandbox grant cannot carry, so {} not opened one by one.",
+                    self.link_left_out,
+                    if self.link_left_out == 1 { "has" } else { "have" },
+                    if self.link_left_out == 1 { "it is" } else { "they are" }
+                ));
+            }
+            details.push(line);
+        }
+        if let Some(note) = &self.read_only_note {
+            details.push(note.clone());
+        }
+        details.push("EmuWiz has not verified which BIOS PCSX2 will use.".to_string());
+        Some((note, details.join(" ")))
+    }
+
     /// One sentence for a page: what is wrong and what to do.
     pub fn summary(&self) -> String {
+        if self.picks_itself {
+            return format!("{PCSX2_CHOOSES_WORDS}.");
+        }
         match self.finding() {
             Pcsx2BiosFinding::Verified | Pcsx2BiosFinding::VerifiedThroughFallback => {
                 "The PS2 BIOS is ready.".to_string()
             }
             Pcsx2BiosFinding::Pcsx2PicksAnother => match &self.configured_name {
+                Some(name) if self.fallback && self.picks_itself => format!(
+                    "PCSX2 will choose a BIOS itself: the BIOS it is set to, \"{name}\", is not in its BIOS folder."
+                ),
                 Some(name) if self.fallback => format!(
                     "PCSX2 is set to the BIOS \"{name}\", which is not in its BIOS folder; choose a BIOS in PCSX2's setup."
                 ),
+                None if self.picks_itself => {
+                    "PCSX2 will choose a BIOS itself: several BIOS files are in its folder and none is chosen."
+                        .to_string()
+                }
                 _ => "PCSX2 has several BIOS files to pick from; choose one in PCSX2's setup."
                     .to_string(),
             },
@@ -490,6 +642,9 @@ impl Pcsx2BiosSelection {
     /// The details under the summary: which file PCSX2 is set to, where EmuWiz looked, what was
     /// found, and what the player can do. Never changes any setting.
     pub fn explain(&self) -> String {
+        if let Some((note, details)) = self.choice_words() {
+            return format!("{note} {details}");
+        }
         let folder = tidy(&self.folder);
         let set_to = match &self.configured_name {
             Some(name) => {
@@ -506,6 +661,12 @@ impl Pcsx2BiosSelection {
             ),
             Pcsx2BiosVerificationOutcome::Verified(v) => {
                 format!("It is there and matches the catalogue ({}).", tidy(&v.path))
+            }
+            Pcsx2BiosVerificationOutcome::Unknown { path } if self.fallback => {
+                format!(
+                    "That file is not in the folder, so PCSX2 will use the only BIOS-sized file there, {}, itself. It is not in the catalogue, so it is not verified. {fix_choose}",
+                    tidy(path)
+                )
             }
             Pcsx2BiosVerificationOutcome::Unknown { path } => format!(
                 "The file {} is there but is not in the catalogue, so it is not verified.",
@@ -528,14 +689,25 @@ impl Pcsx2BiosSelection {
                     tidy(path)
                 )
             }
+            Pcsx2BiosVerificationOutcome::Ambiguous { detail }
+                if self.fallback && self.picks_itself =>
+            {
+                format!(
+                    "That file is not in the folder, so PCSX2 will choose one itself: {detail}. EmuWiz has not verified which one, and with several regional BIOS files the game may run on another region's. {fix_choose}"
+                )
+            }
             Pcsx2BiosVerificationOutcome::Ambiguous { detail } if self.fallback => format!(
                 "That file is not in the folder, so PCSX2 would choose one itself: {detail}. EmuWiz cannot say which, so it is not treated as ready. {fix_choose}"
             ),
             Pcsx2BiosVerificationOutcome::Ambiguous { detail } => format!("{detail}. {fix_choose}"),
         };
+        // The note is about a BIOS that will be used: a verified one, or one
+        // PCSX2 picks itself; not about a missing or unusable one.
+        let used =
+            matches!(self.outcome, Pcsx2BiosVerificationOutcome::Verified(_)) || self.picks_itself;
         match &self.read_only_note {
-            Some(note) => format!("{set_to} {found} {note}"),
-            None => format!("{set_to} {found}"),
+            Some(note) if used => format!("{set_to} {found} {note}"),
+            _ => format!("{set_to} {found}"),
         }
     }
 }
@@ -572,20 +744,23 @@ fn select_in_folder_with(
     let answered = gate.ask(&lexical_normal(bios_root), move || {
         resolve_in_folder(&look_root, look_name.as_deref(), &look_evidence)
     });
-    let (outcome, fallback) = answered.unwrap_or_else(|| {
-        (
-            Pcsx2BiosVerificationOutcome::Unreadable {
-                detail: "the storage holding the BIOS folder did not answer in time".to_string(),
-            },
-            false,
-        )
+    let resolved = answered.unwrap_or_else(|| Resolved {
+        outcome: Pcsx2BiosVerificationOutcome::Unreadable {
+            detail: "the storage holding the BIOS folder did not answer in time".to_string(),
+        },
+        fallback: false,
+        picks_itself: false,
     });
     Pcsx2BiosSelection {
         folder,
         configured_name: configured,
-        fallback,
-        outcome,
+        fallback: resolved.fallback,
+        outcome: resolved.outcome,
         read_only_note: None,
+        picks_itself: resolved.picks_itself,
+        link_folders: 0,
+        link_files: 0,
+        link_left_out: 0,
     }
 }
 
@@ -648,7 +823,7 @@ pub fn inspect_pcsx2_game_with_firmware_evidence(
         firmware_evidence,
     );
     let bios_verification = bios_selection.outcome.clone();
-    let legacy_state = bios_verification.as_legacy_state();
+    let legacy_state = bios_selection.legacy_state();
     inspection.bios.verification = legacy_state;
     inspection.health.bios = legacy_state;
     Pcsx2GameInspectionWithFirmware {
@@ -667,9 +842,7 @@ pub fn pcsx2_profile_bios_verification(
     profile: &Pcsx2Profile,
     firmware_evidence: &[FirmwareIdentityRecord],
 ) -> Pcsx2BiosVerification {
-    pcsx2_profile_bios_selection(profile, firmware_evidence)
-        .outcome
-        .as_legacy_state()
+    pcsx2_profile_bios_selection(profile, firmware_evidence).legacy_state()
 }
 
 /// The facts behind [`pcsx2_profile_bios_verification`]: the file PCSX2 is set
@@ -681,6 +854,279 @@ pub fn pcsx2_profile_bios_selection(
     let global_config =
         inspect_pcsx2_config(&pcsx2_global_config_path(&profile.configuration_path));
     select_pcsx2_bios(profile, &global_config, None, firmware_evidence)
+}
+
+/// The most folders one start may open read-only for PCSX2 to find its BIOS.
+const PCSX2_BIOS_FOLDER_GRANT_LIMIT: usize = 3;
+
+/// Up to this many link targets are given to the sandbox as files; more than
+/// that, as their folders.
+const LINK_FILE_GRANT_LIMIT: usize = 8;
+
+/// The most folders asked about when working out where links lead.
+const LINK_TARGET_FOLDER_LIMIT: usize = 16;
+
+/// Where the BIOS-sized links in a folder lead.
+struct LinkTargets {
+    /// BIOS-sized plain files in the folder itself.
+    direct: usize,
+    /// The real BIOS-sized files the links lead to, by real folder (most
+    /// first, then by path).
+    by_folder: Vec<(PathBuf, Vec<PathBuf>)>,
+    files: Vec<PathBuf>,
+    /// Folders whose storage did not answer, or past the folder limit.
+    unreachable: usize,
+}
+
+impl LinkTargets {
+    fn folders(&self) -> usize {
+        self.by_folder.len() + self.unreachable
+    }
+}
+
+/// Reads the folder (behind the gate, no link followed), then asks about each
+/// target's own folder behind the gate too: a link to a hanging drive costs one
+/// refused look, never a wait. `None` when the folder itself did not answer.
+fn resolve_link_targets(gate: &PathGate, folder: &Path) -> Option<LinkTargets> {
+    let listed = folder.to_path_buf();
+    let (direct, links) = gate.ask(&lexical_normal(folder), move || {
+        let mut direct = 0usize;
+        let mut links: Vec<PathBuf> = Vec::new();
+        let Ok(entries) = fs::read_dir(&listed) else {
+            return (direct, links);
+        };
+        for entry in entries.flatten().take(MAX_FALLBACK_ENTRIES) {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let sized = |len: u64| (PCSX2_MIN_BIOS_BYTES..=PCSX2_MAX_BIOS_BYTES).contains(&len);
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(&path) {
+                    let target = if target.is_absolute() {
+                        target
+                    } else {
+                        listed.join(target)
+                    };
+                    links.push(lexical_normal(&target));
+                }
+            } else if meta.is_file() && sized(meta.len()) {
+                direct += 1;
+            }
+        }
+        (direct, links)
+    })?;
+    let mut direct = direct;
+    let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    for target in links {
+        let Some(parent) = target.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        match groups.iter_mut().find(|(seen, _)| *seen == parent) {
+            Some(group) => group.1.push(target),
+            None => groups.push((parent, vec![target])),
+        }
+    }
+    let mut by_folder: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut unreachable = 0usize;
+    for (index, (parent, targets)) in groups.into_iter().enumerate() {
+        if index >= LINK_TARGET_FOLDER_LIMIT {
+            unreachable += 1;
+            continue;
+        }
+        let asked = targets;
+        let answer = gate.ask(&parent, move || {
+            asked
+                .iter()
+                .filter_map(|target| {
+                    let real = fs::canonicalize(target).ok()?;
+                    let meta = fs::metadata(&real).ok()?;
+                    (meta.is_file()
+                        && (PCSX2_MIN_BIOS_BYTES..=PCSX2_MAX_BIOS_BYTES).contains(&meta.len()))
+                    .then_some(real)
+                })
+                .collect::<Vec<_>>()
+        });
+        match answer {
+            None => unreachable += 1,
+            Some(mut real) => {
+                real.sort();
+                real.dedup();
+                // A link to a file in the folder itself is no other place.
+                let (here, away): (Vec<_>, Vec<_>) = real
+                    .into_iter()
+                    .partition(|file| file.parent() == Some(folder));
+                direct += here.len();
+                // Each file under its OWN real folder (a link to a link may lead
+                // somewhere else than the first one).
+                for file in away {
+                    let Some(parent) = file.parent().map(Path::to_path_buf) else {
+                        continue;
+                    };
+                    match by_folder.iter_mut().find(|(seen, _)| *seen == parent) {
+                        Some(group) => group.1.push(file),
+                        None => by_folder.push((parent, vec![file])),
+                    }
+                }
+            }
+        }
+    }
+    by_folder.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    let files = by_folder.iter().flat_map(|(_, f)| f.clone()).collect();
+    Some(LinkTargets {
+        direct,
+        by_folder,
+        files,
+        unreachable,
+    })
+}
+
+/// One link target given as a single file; one whose name a grant cannot
+/// carry is left out itself (named), not the whole start.
+fn give_file(file: &Path, grants: &mut Vec<PathBuf>, left_out: &mut Vec<String>) -> bool {
+    if grant_text_is_plain(file) {
+        grants.push(file.to_path_buf());
+        true
+    } else {
+        left_out.push(tidy(file));
+        false
+    }
+}
+
+/// A path a `--filesystem=` option can carry: UTF-8, no `:`, newline, NUL or
+/// backslash.
+fn grant_text_is_plain(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|text| !text.contains([':', '\0', '\n', '\\']))
+}
+
+/// Folders under the home folder that hold a person's own things: hidden ones
+/// (`.config`, `.ssh`, `.local`, `.gnupg`, ...), Documents, Desktop and
+/// Downloads, and the folders the person's `user-dirs.dirs` names (translated
+/// ones). Compared as written and as they really are (`resolve`, which may be
+/// a linked Documents). Such a folder is never opened as a whole for a BIOS.
+fn home_private_folder(
+    folder: &Path,
+    home: &Path,
+    user_dirs: &std::collections::HashMap<String, PathBuf>,
+    resolve: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> bool {
+    let both = |p: &Path| {
+        let mut all = vec![p.to_path_buf()];
+        if let Some(real) = resolve(p)
+            && real != p
+        {
+            all.push(real);
+        }
+        all
+    };
+    for home in both(home) {
+        if let Ok(rest) = folder.strip_prefix(&home)
+            && let Some(first) = rest.components().next()
+            && first.as_os_str().to_string_lossy().starts_with('.')
+        {
+            return true;
+        }
+        let named = ["Documents", "Desktop", "Downloads"]
+            .iter()
+            .map(|name| home.join(name))
+            .chain(
+                user_dirs
+                    .values()
+                    .filter(|dir| dir.as_path() != home.as_path())
+                    .cloned(),
+            );
+        for private in named {
+            if both(&private).iter().any(|p| folder.starts_with(p)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// [`home_private_folder`] for the real home and the real `user-dirs.dirs`,
+/// links followed through the path gate.
+fn is_home_private(gate: &PathGate, folder: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    let user_dirs = flatpak_access::real_user_dirs(&home);
+    let resolve = |p: &Path| {
+        let owned = p.to_path_buf();
+        gate.ask(p, move || fs::canonicalize(owned).ok()).flatten()
+    };
+    home_private_folder(folder, &home, &user_dirs, &resolve)
+}
+
+/// Whether a BIOS folder may be opened read-only for the sandbox: an absolute,
+/// plain path that is not a drive root (a mount point), not the home folder
+/// or a folder above it, and not so shallow that it is a whole disk's top.
+fn bios_folder_grant_is_safe(folder: &Path) -> Result<(), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    if !grant_text_is_plain(folder) {
+        return Err("its name has a character a sandbox grant cannot carry");
+    }
+    let text = folder.to_string_lossy();
+    if !folder.is_absolute() || text.contains('\\') || text.chars().any(|c| c.is_control()) {
+        return Err("it is not a plain absolute path");
+    }
+    if folder.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err("it is not a plain absolute path");
+    }
+    if folder.components().count() < 3 {
+        return Err("it is too close to the top of the disk");
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        // The home folder as written and as it really is (`/home` may be a link).
+        let real_home = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        let real_folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+        if [&home, &real_home]
+            .iter()
+            .any(|h| h.starts_with(folder) || h.starts_with(&real_folder))
+        {
+            return Err("it is the home folder or a folder above it");
+        }
+    }
+    let meta = fs::metadata(folder).map_err(|_| "it cannot be looked at")?;
+    if !meta.is_dir() {
+        return Err("it is not a folder");
+    }
+    if let Some(parent) = folder.parent()
+        && let Ok(up) = fs::metadata(parent)
+        && up.dev() != meta.dev()
+    {
+        return Err("it is the top of a drive");
+    }
+    Ok(())
+}
+
+/// A profile's BIOS answer for the launch planner plus, when PCSX2 will choose
+/// a BIOS itself, the plain words about which file is set and where to choose
+/// one (`summary()` then `explain()`), so a card can show them without a click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pcsx2BiosAnswer {
+    pub state: Pcsx2BiosVerification,
+    /// (the short note for Game Details, the details) when PCSX2 chooses itself.
+    pub words: Option<(String, String)>,
+}
+
+/// [`pcsx2_profile_bios_verification`] with its words. Worker threads only.
+pub fn pcsx2_profile_bios_answer(
+    profile: &Pcsx2Profile,
+    firmware_evidence: &[FirmwareIdentityRecord],
+) -> Pcsx2BiosAnswer {
+    let mut selection = pcsx2_profile_bios_selection(profile, firmware_evidence);
+    selection.count_links();
+    Pcsx2BiosAnswer {
+        state: selection.legacy_state(),
+        words: selection.choice_words(),
+    }
 }
 
 /// What a Flatpak PCSX2 must be given so that it can read the BIOS EmuWiz
@@ -698,8 +1144,11 @@ pub fn pcsx2_bios_read_grants(
     selection: &Pcsx2BiosSelection,
     app_id: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
+    let checker = app_id.map(flatpak_access_checker);
     pcsx2_bios_read_grants_with(profile, selection, &|path| {
-        app_id.map_or(FlatpakAccess::None, |id| flatpak_existing_access(id, path))
+        checker
+            .as_ref()
+            .map_or(FlatpakAccess::None, |check| check(path))
     })
 }
 
@@ -741,11 +1190,107 @@ pub fn pcsx2_bios_read_grants_with(
             return Err(did_not_answer(&selection.folder));
         };
         let real_folder = real_folder.unwrap_or_else(|| selection.folder.clone());
-        return if inside_own(&real_folder) || access(&real_folder) != FlatpakAccess::None {
-            Ok(Vec::new())
-        } else {
-            Err(selection.summary())
+        let visible = inside_own(&real_folder) || access(&real_folder) != FlatpakAccess::None;
+        if !selection.picks_itself {
+            if visible {
+                return Ok(Vec::new());
+            }
+            return Err(selection.summary());
+        }
+        // PCSX2 chooses among the files in its folder itself. Links in it
+        // lead to files the sandbox cannot follow unless it sees them, so the
+        // links are looked at FIRST, whether or not the folder is visible.
+        let configured = lexical_normal(&selection.folder);
+        let Some(links) = resolve_link_targets(&gate, &real_folder) else {
+            return Err(did_not_answer(&selection.folder));
         };
+        let needs = |path: &Path| !inside_own(path) && access(path) == FlatpakAccess::None;
+        let mut grants: Vec<PathBuf> = Vec::new();
+        let mut readable = links.direct;
+        let mut left_out: Vec<String> = Vec::new();
+        if !visible {
+            // The folder as PCSX2's settings name it and, if a link is in its
+            // path, the real one. Never a drive root, the home folder or a
+            // parent of it.
+            let mut folders = vec![configured.clone()];
+            if real_folder != configured {
+                folders.push(real_folder.clone());
+            }
+            for folder in &folders {
+                if let Err(why) = bios_folder_grant_is_safe(folder) {
+                    return Err(format!(
+                        "PCSX2's BIOS folder {} cannot be opened for the sandbox: {why}",
+                        tidy(folder)
+                    ));
+                }
+            }
+            grants.extend(folders);
+        }
+        // Link targets: the files themselves up to a small number, else their
+        // folders (most links first), each folder checked behind the gate.
+        let wanted: Vec<&PathBuf> = links.files.iter().filter(|file| needs(file)).collect();
+        readable += links.files.len() - wanted.len();
+        if wanted.len() <= LINK_FILE_GRANT_LIMIT {
+            for file in wanted {
+                if give_file(file, &mut grants, &mut left_out) {
+                    readable += 1;
+                }
+            }
+        } else {
+            let mut opened = 0usize;
+            let mut singles = 0usize;
+            let mut not_as_folder: Vec<&PathBuf> = Vec::new();
+            for (target, files) in &links.by_folder {
+                let here: Vec<&PathBuf> = files.iter().filter(|file| needs(file)).collect();
+                if here.is_empty() {
+                    continue;
+                }
+                let checked = target.clone();
+                let safe = gate
+                    .ask(target, move || bios_folder_grant_is_safe(&checked))
+                    .and_then(Result::ok)
+                    .is_some()
+                    && !is_home_private(&gate, target);
+                if opened < PCSX2_BIOS_FOLDER_GRANT_LIMIT && safe {
+                    opened += 1;
+                    if !grants.contains(target) {
+                        grants.push(target.clone());
+                    }
+                    readable += here.len();
+                } else {
+                    // Not opened as a folder (unsafe, private, silent or past
+                    // the limit): its files may still be given singly.
+                    left_out.push(tidy(target));
+                    not_as_folder.extend(here);
+                }
+            }
+            for file in not_as_folder {
+                if singles >= LINK_FILE_GRANT_LIMIT {
+                    break;
+                }
+                if give_file(file, &mut grants, &mut left_out) {
+                    singles += 1;
+                    readable += 1;
+                }
+            }
+        }
+        if readable == 0 {
+            let reason = if left_out.is_empty() {
+                String::new()
+            } else {
+                format!(" (not opened: {})", left_out.join(", "))
+            };
+            return Err(format!(
+                "none of the BIOS files in PCSX2's BIOS folder {} can be reached from the sandbox{reason}",
+                tidy(&selection.folder)
+            ));
+        }
+        // Only what the sandbox cannot already see, and never inside PCSX2's
+        // own folder (a grant there could lower its access).
+        return Ok(grants
+            .into_iter()
+            .filter(|path| !inside_own(path) && access(path) == FlatpakAccess::None)
+            .collect());
     };
 
     // A BIOS that is ready: look at the path PCSX2 opens AND at the real file
@@ -824,6 +1369,10 @@ pub fn lexical_normal(path: &Path) -> PathBuf {
     out
 }
 
+/// What the player will see when PCSX2 may not write to its BIOS folder (the
+/// same words for a verified BIOS and for one PCSX2 chooses itself).
+pub const PCSX2_READ_ONLY_FOLDER_WORDS: &str = "PCSX2 can read this BIOS folder but not write to it. It may show an error about a MEC or NVRAM file when it starts; the game can still start, but language and clock are not saved.";
+
 /// One line for the details when the BIOS folder is outside PCSX2's own
 /// folder and the sandbox has no write access to it: PCSX2 can read the BIOS
 /// but cannot save its console settings (the `.nvm` and `.mec` files) there.
@@ -834,6 +1383,17 @@ pub fn pcsx2_bios_read_only_note(
     selection: &Pcsx2BiosSelection,
 ) -> Option<String> {
     let app_id = flatpak_app_id_of(&profile.configuration_path)?;
+    let check = flatpak_access_checker(&app_id);
+    pcsx2_bios_read_only_note_with(profile, selection, &check)
+}
+
+/// [`pcsx2_bios_read_only_note`] with the sandbox's existing access given.
+pub fn pcsx2_bios_read_only_note_with(
+    profile: &Pcsx2Profile,
+    selection: &Pcsx2BiosSelection,
+    access: &dyn Fn(&Path) -> FlatpakAccess,
+) -> Option<String> {
+    flatpak_app_id_of(&profile.configuration_path)?;
     let own = flatpak_own_folder(&profile.configuration_path)?;
     // The folder's real place is looked up through the gate: a share that does
     // not answer gives no note, never a wait.
@@ -842,16 +1402,10 @@ pub fn pcsx2_bios_read_only_note(
         fs::canonicalize(&looked).unwrap_or(looked)
     })?;
     let own = fs::canonicalize(&own).unwrap_or(own);
-    if folder.starts_with(&own)
-        || flatpak_existing_access(&app_id, &folder) == FlatpakAccess::ReadWrite
-    {
+    if folder.starts_with(&own) || access(&folder) == FlatpakAccess::ReadWrite {
         return None;
     }
-    Some(
-        "PCSX2 reads this BIOS folder but cannot write to it, so it cannot save console settings \
-         (language, clock) there; EmuWiz never changes your BIOS folder."
-            .to_string(),
-    )
+    Some(PCSX2_READ_ONLY_FOLDER_WORDS.to_string())
 }
 
 /// The files [`pcsx2_profile_bios_verification`] reads its answer from: the

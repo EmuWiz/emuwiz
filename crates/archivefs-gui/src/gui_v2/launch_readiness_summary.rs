@@ -126,6 +126,8 @@ pub(crate) enum FirmwareSummary {
     Ready,
     Missing,
     Unknown,
+    /// PCSX2 chooses a BIOS file itself (never verified).
+    ChosenByEmulator,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +154,9 @@ pub(crate) struct GameReadinessSummary {
     pub(crate) warnings: Vec<String>,
     pub(crate) primary_action: Option<ReadinessAction>,
     pub(crate) details: Vec<String>,
+    /// A few short sentences Game Details shows under the warning (the card
+    /// does not): which BIOS file PCSX2 is set to and what to do.
+    pub(crate) note: Option<String>,
     pub(crate) freshness: ReadinessFreshness,
     /// Everything currently blocking launch, most actionable first.
     pub(crate) findings: Vec<Finding>,
@@ -605,6 +610,7 @@ pub(crate) fn project_gated(
     attach_duckstation_resolver_notices(&mut summary, input);
     attach_lost_saves_notice(&mut summary, input);
     attach_findings(&mut summary, input);
+    attach_pcsx2_choice_note(&mut summary, input);
     if let LaunchReadinessInput::Plan { plan, .. } = input
         && matches!(
             summary.status,
@@ -763,6 +769,41 @@ fn attach_lost_saves_notice(summary: &mut GameReadinessSummary, input: &LaunchRe
 
 /// Adds the full list of blockers to a not-ready summary and points the
 /// primary action at the most actionable one.
+/// "PCSX2 will choose a BIOS itself": the short note for Game Details and the
+/// details behind "Readiness details", worked out with the BIOS answer.
+fn attach_pcsx2_choice_note(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
+    let LaunchReadinessInput::Plan {
+        plan,
+        pcsx2: Some(context),
+        ..
+    } = input
+    else {
+        return;
+    };
+    let Some(candidate) = selected_candidate(plan) else {
+        return;
+    };
+    let LaunchTarget::Standalone {
+        adapter_id: "pcsx2",
+        profile_id,
+        ..
+    } = &candidate.target
+    else {
+        return;
+    };
+    if !candidate
+        .warnings
+        .iter()
+        .any(|warning| warning.kind == archivefs_core::launch::LaunchWarningKind::Pcsx2ChoosesBios)
+    {
+        return;
+    }
+    if let Some((note, details)) = context.choice_notes.get(profile_id) {
+        summary.note = Some(note.clone());
+        summary.details.push(details.clone());
+    }
+}
+
 fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {
     use diagnosis::{Cause, findings_for};
     let named_disc_refusal = summary
@@ -1659,6 +1700,7 @@ fn base(
         details: Vec::new(),
         freshness: ReadinessFreshness::Current,
         findings: Vec::new(),
+        note: None,
         attempt: None,
         cheat_notes: Vec::new(),
         other_emulator_choosable: false,
@@ -1746,6 +1788,7 @@ fn firmware_for(candidate: &LaunchCandidate) -> FirmwareSummary {
         FirmwareReadiness::PresentUnverified => FirmwareSummary::Unknown,
         FirmwareReadiness::Missing => FirmwareSummary::Missing,
         FirmwareReadiness::Unknown => FirmwareSummary::Unknown,
+        FirmwareReadiness::EmulatorChooses => FirmwareSummary::ChosenByEmulator,
     }
 }
 
@@ -2127,8 +2170,21 @@ pub(crate) fn show(
                 }
             }
         });
-        for warning in summary.warnings.iter().take(2) {
+        // The short note replaces the one-line warning it expands (said once).
+        let said_in_note = summary.note.is_some();
+        for warning in summary
+            .warnings
+            .iter()
+            .filter(|warning| {
+                !(said_in_note
+                    && warning.as_str() == archivefs_core::patch_manager::PCSX2_CHOOSES_WORDS)
+            })
+            .take(2)
+        {
             ui.colored_label(crate::ui::theme::warning(ui), warning);
+        }
+        if let Some(note) = &summary.note {
+            ui.colored_label(crate::ui::theme::warning(ui), note);
         }
         // Before Play: another route plays this game while the chosen copy
         // stops its own emulator; that refusal's fixes are offered here.
@@ -2826,6 +2882,7 @@ fn firmware_label(firmware: FirmwareSummary) -> &'static str {
         FirmwareSummary::Ready => "Firmware ready",
         FirmwareSummary::Missing => "Firmware missing",
         FirmwareSummary::Unknown => "Firmware state unknown",
+        FirmwareSummary::ChosenByEmulator => "PCSX2 will choose a BIOS itself",
     }
 }
 

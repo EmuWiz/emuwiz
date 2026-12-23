@@ -2015,6 +2015,10 @@ pub enum Pcsx2BiosVerification {
     PresentUnverified,
     Missing,
     Unreadable,
+    /// Several BIOS-sized files are in the folder and PCSX2 will choose one
+    /// itself (the file it is set to is not there, or none is set). Never
+    /// verified; not a reason to refuse Play.
+    EmulatorChooses,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
