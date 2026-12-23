@@ -9805,7 +9805,7 @@ impl Database {
                 continue;
             }
             let negative_applies = applicable
-                .get(&(source, platform))
+                .get(&(source.clone(), platform))
                 .copied()
                 .unwrap_or(false);
             let state = match state.as_str() {
