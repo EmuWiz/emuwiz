@@ -325,4 +325,31 @@ mod tests {
             "handed over once"
         );
     }
+
+    #[test]
+    fn the_work_never_runs_on_the_window_thread_where_the_running_check_refuses() {
+        use archivefs_core::memory_card_inventory::restore_guard::{
+            emulator_running_now, mark_window_thread,
+        };
+        let ctx = egui::Context::default();
+        let rom = Path::new("/games/window-thread.sfc");
+        // This test thread stands in for the window thread, as the real one is marked.
+        mark_window_thread();
+        let (tx, rx) = mpsc::channel();
+        start(&ctx, rom, Kind::Choice, move |_| {
+            // What the save choice and the export do before they write.
+            let asked = emulator_running_now("Snes9x", None, &|_| false);
+            tx.send(asked.message.unwrap_or_default()).unwrap();
+            Outcome::Said(Ok(String::new()))
+        })
+        .expect("started");
+        let said = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the check ran");
+        assert!(
+            !said.contains("asked at the wrong moment"),
+            "the check ran on the window thread: {said}"
+        );
+        wait_until("done", || running(&ctx, rom).is_none());
+    }
 }
