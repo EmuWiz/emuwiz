@@ -50,10 +50,6 @@ pub enum FolderSystem {
         /// confirmation does not apply now (another drive is at that place).
         wrong_kind: bool,
     },
-    /// EmuWiz sets this system by itself, from the folder's name; a hint,
-    /// never a verified game. [`system_of_folder`] gives it only for what
-    /// EmuWiz really does by itself, which today is nothing.
-    Named(String),
 }
 
 /// Games in one folder that have no system yet.
@@ -206,16 +202,16 @@ pub(super) fn names_entries(verdict: &str) -> bool {
     matches!(verdict, "conflicting" | "ambiguous_multiple_candidates")
 }
 
-/// What a folder the person has not confirmed needs: the one place that says
-/// so. Nothing gives such a folder its system by itself, so it is a question,
-/// with what its name points to in the reason.
+/// What a folder that has no system yet needs: the one place that says so. It
+/// is a question, with what its name points to in the reason. The name alone
+/// is a hint; what EmuWiz sets from it by itself is no longer without a system.
 fn system_of_folder(folder: &Path) -> FolderSystem {
     let points_to = folder
         .file_name()
         .and_then(|name| platform_for_folder_name(&name.to_string_lossy()));
     FolderSystem::Ask(match points_to {
         Some(platform) => format!(
-            "The folder\u{2019}s name points to {}, but nothing confirms it yet.",
+            "The folder\u{2019}s name points to {}. Say so once and its games can be checked.",
             crate::platform::display_name_for(platform.id)
         ),
         None => "The folder\u{2019}s name does not say a system.".to_string(),

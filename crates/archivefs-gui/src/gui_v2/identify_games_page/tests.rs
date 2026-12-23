@@ -27,7 +27,7 @@ fn open_title(archive_id: i64, suggested: Option<&str>) -> OpenTitle {
     }
 }
 
-/// Six titles, one folder that asks and one named for its system, and games
+/// Six titles, one folder that asks and one that has its system, and games
 /// that are a result: in no catalogue, not confirmed, or gone.
 fn counts() -> CollectionCounts {
     let part = Buckets {
@@ -54,7 +54,10 @@ fn counts() -> CollectionCounts {
                 folder("/g/ipf", FolderSystem::Ask("No name.".into()), vec![8, 9]),
                 folder(
                     "/g/dreamcast",
-                    FolderSystem::Named("Dreamcast".into()),
+                    FolderSystem::ConfirmedButNotUsed {
+                        platform: "Dreamcast".into(),
+                        wrong_kind: true,
+                    },
                     vec![7],
                 ),
             ],
@@ -74,9 +77,10 @@ fn only_titles_and_unnamed_folders_are_decisions() {
     assert_eq!(decisions[1].listed, Listed::Folders);
     assert_eq!(decisions[1].words, "1 folder has no system yet (2 games)");
     let results: Vec<_> = points.iter().filter(|point| !point.decision).collect();
-    assert_eq!(results.len(), 2);
-    assert!(results[0].words.starts_with("7,042 games checked"));
-    assert!(results[1].words.starts_with("14 games checked"));
+    assert_eq!(results.len(), 3);
+    assert!(results[0].words.starts_with("1 game left out"));
+    assert!(results[1].words.starts_with("7,042 games checked"));
+    assert!(results[2].words.starts_with("14 games checked"));
     assert!(what_is_left(&CollectionCounts::default(), 0).is_empty());
 }
 

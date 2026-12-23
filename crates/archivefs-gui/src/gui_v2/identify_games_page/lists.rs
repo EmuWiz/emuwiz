@@ -329,10 +329,6 @@ pub(super) fn folder_words(folder: &UnknownFolder) -> String {
             "The folder is set to {}, but that does not apply to these files now. Another drive may be at this place.",
             name(platform)
         ),
-        FolderSystem::Named(platform) => format!(
-            "Its name says {}. EmuWiz sets that by itself; it is a hint, not a check of the games.",
-            name(platform)
-        ),
     }
 }
 
@@ -595,19 +591,16 @@ impl App {
         ui.label(theme::card_title("Folders without a system"));
         ui.label("EmuWiz cannot check a game before it knows its system. Usually one answer per folder; a folder with mixed files asks once for each kind. No file is moved or changed.");
         ui.add_space(6.0);
-        let named = decisions
-            .folders
-            .iter()
-            .filter(|folder| matches!(folder.system, FolderSystem::Named(_)));
-        let answered = decisions.folders_not_used().chain(named);
-        for folder in decisions.folders_to_ask().chain(answered) {
+        for folder in decisions
+            .folders_to_ask()
+            .chain(decisions.folders_not_used())
+        {
             let name = folder.folder.file_name().map_or_else(
                 || folder.folder.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );
             let subtitle = format!("{}. {}", games(folder.games.len()), folder_words(folder));
             let actions: &[&str] = match folder.system {
-                FolderSystem::Named(_) => &[],
                 FolderSystem::ConfirmedButNotUsed { .. } => &["See the folder"],
                 FolderSystem::Ask(_) => &["Say which system"],
             };
