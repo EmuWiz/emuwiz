@@ -41,6 +41,8 @@ struct Reads {
     proven: HashMap<PathBuf, (Metadata, ObjectIdentity)>,
     members: usize,
     unpacked: HashMap<PathBuf, (ObjectIdentity, &'static str, ArchivePassOutcome)>,
+    /// Why a file that looked damaged could not be read through, if it could not.
+    read_through: HashMap<PathBuf, Option<&'static str>>,
 }
 
 thread_local! {
@@ -122,6 +124,28 @@ pub(super) fn recall(
     })
 }
 
+/// Whether a file that looks damaged can be read to its end, asked once for all
+/// catalogues of a screening: `read` answers with the reason when it cannot.
+/// A cancelled read is no answer.
+pub(crate) fn read_through(
+    path: &Path,
+    read: impl FnOnce() -> Result<Option<&'static str>, ()>,
+) -> Option<&'static str> {
+    let known = READS.with_borrow(|reads| reads.as_ref()?.read_through.get(path).copied());
+    if let Some(answer) = known {
+        return answer;
+    }
+    #[cfg(test)]
+    READ_THROUGH.with(|count| count.set(count.get() + 1));
+    let answer = read().ok()?;
+    READS.with_borrow_mut(|reads| {
+        if let Some(reads) = reads.as_mut() {
+            reads.read_through.insert(path.to_path_buf(), answer);
+        }
+    });
+    answer
+}
+
 /// Whether nothing was cut short: another unpacking of the same content would
 /// say the same. Damage, a password, a limit or a missing decoder is asked
 /// again every time.
@@ -173,6 +197,8 @@ pub(super) fn keep(
 thread_local! {
     /// Archives unpacked for one catalogue's audit, on this thread.
     pub(crate) static UNPACKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Files read through because they looked damaged, on this thread.
+    pub(crate) static READ_THROUGH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Unpacks for every catalogue again, to compare the answers.
     pub(crate) static KEEP_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

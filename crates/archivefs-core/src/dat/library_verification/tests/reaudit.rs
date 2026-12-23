@@ -2761,6 +2761,48 @@ mod first_matching {
             );
         }
 
+        /// Whether a drive or the zip is at fault is found out by reading the
+        /// file once for all lists, and only for a zip that looks damaged:
+        /// never for a locked one or one a list knows.
+        #[test]
+        fn only_a_damaged_archive_is_read_through_and_once_for_all_catalogues() {
+            use crate::dat::sources::archive_reads::{READ_THROUGH, let_files_settle};
+            let c = c64();
+            let zip = |name: &str| {
+                crate::synthetic_media::stored_zip(&[("game.tap", tape(name).as_slice())])
+            };
+            let mut damaged = zip("Damaged");
+            let body = tape("Damaged");
+            let at = damaged
+                .windows(body.len())
+                .position(|part| part == body)
+                .unwrap();
+            damaged[at] ^= 1;
+            let mut locked = zip("Locked");
+            for (header, flags) in [(b"PK\x03\x04", 6), (b"PK\x01\x02", 8)] {
+                let at = locked.windows(4).position(|part| part == header).unwrap();
+                locked[at + flags] |= 1;
+            }
+            c.f.add(51, "damaged.zip", Some(&damaged), Some(C64));
+            c.f.add(52, "locked.zip", Some(&locked), Some(C64));
+            c.f.add(53, "listed.zip", Some(&zip("Arcade Only")), Some(C64));
+            let_files_settle();
+            let read_through = |id: i64| {
+                let mut plan = c.plan().plan;
+                for group in &mut plan.groups {
+                    group.items.retain(|item| item.archive_id == id);
+                }
+                plan.groups.retain(|group| !group.items.is_empty());
+                assert_eq!(plan.games(), 1);
+                let before = READ_THROUGH.with(std::cell::Cell::get);
+                c.run(&plan, &AtomicBool::new(false), &|_| {});
+                READ_THROUGH.with(std::cell::Cell::get) - before
+            };
+            assert_eq!(read_through(51), 1, "four lists, one read");
+            assert_eq!(read_through(52), 0, "locked");
+            assert_eq!(read_through(53), 0, "listed");
+        }
+
         /// A zip replaced after the first list was asked, by another of the
         /// same size and with its modified time put back: nothing is saved for
         /// what it held before.

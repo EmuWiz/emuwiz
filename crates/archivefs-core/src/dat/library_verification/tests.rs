@@ -2319,3 +2319,102 @@ fn an_x68000_disk_that_cannot_be_read_again_is_not_called_unlisted() {
         t.unchecked[0].reason
     );
 }
+
+/// What each reader reports, and whether it says something about the archive or
+/// only about this read.
+#[test]
+fn a_read_that_failed_is_told_apart_from_an_answer_about_the_archive() {
+    use crate::dat::archive::{
+        ArchiveMemberSourceError as Open, ArchivePassCompletion, ArchivePassStopReason,
+        lha::LhaError, rar::RarError,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game");
+    std::fs::write(&path, b"whole").unwrap();
+    let why = |path: &Path, reason| {
+        let archive = crate::dat::sources::audit_run::DatArchiveAudit {
+            archive_path: path.to_path_buf(),
+            outer_identity: None,
+            format: String::new(),
+            total_members: 0,
+            completion: ArchivePassCompletion::Incomplete { reason },
+            members: Vec::new(),
+            combined_identity: None,
+        };
+        read_failed(&archive, &AtomicBool::new(false))
+    };
+    let failed = |detail: String| ArchivePassStopReason::SourceError { detail };
+    let opening = |error: Open| failed(format!("{error:?}"));
+    let open = |detail: String| opening(Open::Open { detail });
+    let damaged = |detail: String| {
+        let status = crate::dat::archive::ArchiveMemberStatus::Corrupt { detail };
+        ArchivePassStopReason::MemberRefused { index: 0, status }
+    };
+
+    // RAR and LHA: listing the archive, and unpacking one file of it.
+    for reason in [
+        open(RarError::Timeout.to_string()),
+        failed(RarError::Timeout.to_string()),
+        open(LhaError::Timeout.to_string()),
+        damaged(LhaError::Timeout.to_string()),
+    ] {
+        assert_eq!(
+            why(&path, reason.clone()),
+            Some(TOOK_TOO_LONG),
+            "{reason:?}"
+        );
+    }
+    let gone = |code| std::io::Error::from_raw_os_error(code);
+    for reason in [
+        // ZIP.
+        open(format!("could not identify ZIP: {}", gone(5))),
+        // 7z keeps the error in its debug form.
+        opening(Open::Corrupt {
+            detail: format!("{:?}", gone(5)),
+        }),
+        // RAR and LHA.
+        open(
+            RarError::Io {
+                detail: gone(5).to_string(),
+            }
+            .to_string(),
+        ),
+        open(
+            LhaError::Open {
+                detail: gone(5).to_string(),
+            }
+            .to_string(),
+        ),
+    ] {
+        assert_eq!(
+            why(&path, reason.clone()),
+            Some(STORAGE_FAILED),
+            "{reason:?}"
+        );
+    }
+    assert_eq!(why(&path, open(gone(13).to_string())), Some(NOT_ALLOWED));
+    assert_eq!(
+        why(&path, ArchivePassStopReason::OuterFileChanged),
+        Some(CHANGED_OR_GONE)
+    );
+
+    // Answers about the archive, on a file that cannot be read at all: it is
+    // not even tried.
+    let missing = dir.path().join("missing");
+    for reason in [
+        opening(Open::Encrypted),
+        opening(Open::Unsupported {
+            detail: "no RAR program".into(),
+        }),
+        opening(Open::RefusedLimits {
+            reason: "listing output",
+        }),
+        failed(crate::dat::archive::limits::too_many_files()),
+    ] {
+        assert_eq!(why(&missing, reason.clone()), None, "{reason:?}");
+    }
+    // Damaged without a cause: the file itself decides.
+    let unclear = || damaged("decoded 1 bytes of the 5 declared".into());
+    assert_eq!(why(&missing, unclear()), Some(STORAGE_FAILED));
+    assert_eq!(why(&path, unclear()), None);
+}

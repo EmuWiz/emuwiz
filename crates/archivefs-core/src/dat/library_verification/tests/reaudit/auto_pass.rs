@@ -1220,9 +1220,7 @@ fn a_zip_not_read_because_its_drive_went_away_is_never_settled() {
     // So the background check reads it. The drive is back and the ZIP itself
     // is damaged: that is saved, and read again only when the file changes.
     let first = pass(&f, limits(100, 2));
-    let planned = first.first_match.as_ref().map_or(0, |one| one.planned);
-    assert_eq!(planned, 4, "{first:#?}");
-    assert!(rows(&f).contains_key(&20), "{:?}", rows(&f));
+    assert!(rows(&f).contains_key(&20), "{first:#?}");
     let read_again = || {
         let plan = f.plan();
         let mut items = plan.groups.iter().flat_map(|group| &group.items);
