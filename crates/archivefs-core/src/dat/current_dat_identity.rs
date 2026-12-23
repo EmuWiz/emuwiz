@@ -170,6 +170,11 @@ pub fn current_dat_names_for_items(
             if !identity.source_configured || !summary.is_verified() {
                 continue;
             }
+            // A MAME software list verifies the file, but its entries are
+            // short codes, not file names: it offers no name to rename to.
+            if summary.source.ecosystem == Some(super::model::DatEcosystem::MAMESoftwareList) {
+                continue;
+            }
             let freshness = match (&identity.file_state, summary.provenance_freshness) {
                 (DiscFileState::Unchanged, DatProvenanceFreshness::Current) => {
                     CandidateNameStatus::Applicable

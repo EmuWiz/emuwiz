@@ -977,7 +977,14 @@ pub struct SavedDatNameRow {
     pub canonical_dat_name: Option<String>,
     /// The match was made through one member of an outer archive.
     pub through_archive_member: bool,
+    /// The kind of catalogue that made the match. A MAME software list names
+    /// games by short codes ("barb2"), never by file names, so it verifies a
+    /// file but never names it.
+    pub ecosystem: Option<crate::dat::model::DatEcosystem>,
 }
+
+/// Said when only a MAME software list verified the file.
+pub const SOFTWARE_LIST_NAMES_NO_FILE: &str = "the catalogue that verified this game (a MAME software list) names games by short codes, not by file names, so your file name is kept; you can still choose a name yourself";
 
 /// Whether a library item has one verified catalogue name that a rename may
 /// use. Only current, unique, single-match evidence qualifies.
@@ -1038,6 +1045,17 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
         .iter()
         .filter(|r| r.saved_verdict == "verified_single_match")
         .collect();
+    // A MAME software list verifies a file but its short code is never a file
+    // name. Another list that also verified the file may still name it.
+    let named_by: Vec<&&SavedDatNameRow> = verified
+        .iter()
+        .copied()
+        .filter(|r| r.ecosystem != Some(crate::dat::model::DatEcosystem::MAMESoftwareList))
+        .collect();
+    if !verified.is_empty() && named_by.is_empty() {
+        return VerifiedDatName::NotUsable(SOFTWARE_LIST_NAMES_NO_FILE.into());
+    }
+    let verified = named_by;
     if verified.is_empty() {
         return match rows
             .iter()
@@ -1192,6 +1210,7 @@ fn judge_name_row(
             canonical_rom_name: saved.canonical.canonical_rom_name.clone(),
             canonical_dat_name: saved.canonical.canonical_dat_name.clone(),
             through_archive_member: saved.archive_member.is_some(),
+            ecosystem: saved.source.ecosystem,
         },
         raw_sha1,
     )))

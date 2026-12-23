@@ -86,6 +86,7 @@ fn row(source: &str, status: Status, verdict: &str, rom: Option<&str>) -> SavedD
         canonical_rom_name: rom.map(Into::into),
         canonical_dat_name: rom.map(|r| r.trim_end_matches(".gba").into()),
         through_archive_member: false,
+        ecosystem: None,
     }
 }
 
@@ -559,4 +560,46 @@ fn the_verified_name_and_the_rename_candidates_agree_in_every_state() {
         matches!(verified, VerifiedDatName::NotUsable(_)) && stems.is_empty(),
         "{stems:?}"
     );
+}
+
+/// A MAME software list verifies a file but never names it (its short code is
+/// not a file name); another list that verified it still can. An arcade set
+/// keeps its short name, which there is the file name.
+#[test]
+fn a_mame_software_list_verifies_but_never_names_the_file() {
+    use crate::dat::model::DatEcosystem;
+    let list = |ecosystem| SavedDatNameRow {
+        ecosystem: Some(ecosystem),
+        ..row(
+            "list",
+            Status::Current,
+            "verified_single_match",
+            Some("barb2.bin"),
+        )
+    };
+    match decide_verified_dat_name(&[list(DatEcosystem::MAMESoftwareList)]) {
+        VerifiedDatName::NotUsable(reason) => {
+            assert!(reason.contains("file name is kept"), "{reason}")
+        }
+        other => panic!("a software list must not name the file: {other:?}"),
+    }
+    assert!(matches!(
+        decide_verified_dat_name(&[list(DatEcosystem::MAMEArcade)]),
+        VerifiedDatName::Usable { .. }
+    ));
+    let named = SavedDatNameRow {
+        ecosystem: Some(DatEcosystem::NoIntro),
+        ..row(
+            "other",
+            Status::Current,
+            "verified_single_match",
+            Some("Barbarian II (1990)(Ocean).bin"),
+        )
+    };
+    match decide_verified_dat_name(&[list(DatEcosystem::MAMESoftwareList), named]) {
+        VerifiedDatName::Usable { rom_name, .. } => {
+            assert_eq!(rom_name, "Barbarian II (1990)(Ocean).bin")
+        }
+        other => panic!("another catalogue may still name it: {other:?}"),
+    }
 }

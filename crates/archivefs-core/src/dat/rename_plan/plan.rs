@@ -203,6 +203,24 @@ pub fn build_rename_plan(
         &proposal_context,
     ));
 
+    // A MAME software list verifies a file, but its entries are short codes
+    // ("barb2"), never file names: it proposes no rename at all.
+    if outcome.catalogue_ecosystem == Some(crate::dat::model::DatEcosystem::MAMESoftwareList) {
+        for proposal in &mut proposals {
+            if matches!(
+                proposal.state,
+                ProposalState::Suggested | ProposalState::AlreadyCanonical
+            ) {
+                proposal.state = ProposalState::Blocked;
+                proposal.proposed_basename = None;
+                proposal.actionable = false;
+                proposal
+                    .blockers
+                    .push(crate::database::SOFTWARE_LIST_NAMES_NO_FILE.to_string());
+            }
+        }
+    }
+
     detect_target_collisions(&mut proposals, &siblings_by_parent);
     detect_proposal_collisions(&mut proposals);
     detect_duplicate_sources(&mut proposals);
@@ -1359,6 +1377,38 @@ mod tests {
         assert_eq!(plan.counts.suggested, 0);
         assert_eq!(plan.proposals[0].state, ProposalState::AlreadyCanonical);
         assert!(!plan.proposals[0].actionable);
+    }
+
+    /// A MAME software list verifies the file but proposes no name: not
+    /// ticked, not counted as ready. An arcade catalogue still proposes.
+    #[test]
+    fn a_mame_software_list_proposes_no_file_name_and_an_arcade_one_does() {
+        use crate::dat::model::DatEcosystem;
+        for (ecosystem, suggested) in [
+            (DatEcosystem::MAMESoftwareList, 0),
+            (DatEcosystem::MAMEArcade, 1),
+        ] {
+            let dir = temp();
+            let file = write(dir.path(), "Barbarian II (1990)(Ocean).bin");
+            let entries = vec![entry_for(
+                &file,
+                "Barbarian II (1990)(Ocean).bin",
+                exact("barb2.bin"),
+            )];
+            let mut verified = outcome(dir.path(), entries, Vec::new(), None, false);
+            verified.catalogue_ecosystem = Some(ecosystem);
+            let plan = build_rename_plan(
+                &verified,
+                &RenamePlanContext { generation: 1 },
+                &no_cancel(),
+            )
+            .unwrap();
+            assert_eq!(plan.counts.suggested, suggested, "{ecosystem:?}");
+            if suggested == 0 {
+                assert_eq!(plan.proposals[0].proposed_basename, None);
+                assert!(!plan.proposals[0].actionable);
+            }
+        }
     }
 
     #[test]
