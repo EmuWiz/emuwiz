@@ -36,9 +36,12 @@ impl Ps2Fixture {
             "the fixture needs one profile"
         );
         let report = selected_evidence_page::gather_selected_evidence_fast(&iso, None).unwrap();
-        let mut readiness = EmulatorReadinessState::default();
-        readiness.pcsx2_launch_profiles =
-            Pcsx2LaunchProfilesState::Ready(crate::Pcsx2LaunchProfilesReady { discovery, roots });
+        let readiness = EmulatorReadinessState {
+            pcsx2_launch_profiles: Pcsx2LaunchProfilesState::Ready(
+                crate::Pcsx2LaunchProfilesReady { discovery, roots },
+            ),
+            ..EmulatorReadinessState::default()
+        };
         Self {
             _directory: directory,
             iso,
