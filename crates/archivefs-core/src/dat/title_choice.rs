@@ -90,10 +90,16 @@ pub fn match_case(identity: &PersistedLibraryDatIdentity, file_name: &str) -> Op
     else {
         return None;
     };
-    if identity.person_choice.is_some() || identity.ambiguous_candidates.len() < 2 {
+    // The same title listed twice is one title to choose, not two buttons.
+    let mut entries: Vec<String> = Vec::new();
+    for entry in &identity.ambiguous_candidates {
+        if !entries.contains(entry) {
+            entries.push(entry.clone());
+        }
+    }
+    if identity.person_choice.is_some() || entries.len() < 2 {
         return None;
     }
-    let entries = identity.ambiguous_candidates.clone();
     let exact = CRYPTOGRAPHIC
         .iter()
         .any(|known| known.eq_ignore_ascii_case(algorithm))
@@ -255,7 +261,18 @@ impl PersistedLibraryDatIdentity {
         let (region, revision) = super::library_identity_summary::region_revision_from_name(title);
         chosen.canonical = super::library_identity_summary::DatCanonicalIdentity {
             canonical_dat_name: Some(title.to_string()),
-            canonical_rom_name: chosen.matched_entries[0].rom_name.clone(),
+            // A loose file's entries carry no ROM name; the candidate the
+            // audit kept for this title does, when exactly one belongs to it.
+            canonical_rom_name: chosen.matched_entries[0].rom_name.clone().or_else(|| {
+                let mut names = chosen
+                    .candidate_provenance
+                    .iter()
+                    .filter_map(|candidate| candidate.rom_name.clone());
+                match (names.next(), names.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                }
+            }),
             region,
             revision,
         };

@@ -3315,6 +3315,7 @@ impl App {
                                     }
                                     self.review.knowledge = knowledge;
                                     self.review.knowledge_for = Some(archive_id);
+                                    self.review.knowledge_failed_for = None;
                                     self.activity.settle(
                                         id,
                                         "Read what EmuWiz has recorded. Nothing was changed."
@@ -3394,6 +3395,7 @@ impl App {
                             if self.review.knowledge_job == Some(id) {
                                 self.review.knowledge_job = None;
                                 self.review.knowledge_for = None;
+                                self.review.knowledge_failed_for = self.review.knowledge_requested;
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;

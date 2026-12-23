@@ -1002,21 +1002,26 @@ fn the_card_offers_one_button_and_names_it_for_what_it_really_does() {
     let one_game = Action::one_game_check(&game, None);
     // Ready to check: a "Check now" right on the card, the game's own check.
     assert_eq!(
-        card_button(CheckFix::CheckNow, &game, one_game, false),
+        card_button(CheckFix::CheckNow, &game, one_game, None),
         Some(("Check now", one_game.route(&game)))
     );
     // Choosing says so only where choosing verifies the game.
     assert_eq!(
-        card_button(CheckFix::ChooseMatch, &game, one_game, true),
+        card_button(CheckFix::ChooseMatch, &game, one_game, Some(true)),
         Some(("Choose the match", Route::ReviewIdentity(id)))
     );
     assert_eq!(
-        card_button(CheckFix::ChooseMatch, &game, one_game, false),
+        card_button(CheckFix::ChooseMatch, &game, one_game, Some(false)),
         Some(("See the possible matches", Route::ReviewIdentity(id)))
+    );
+    // Nothing saved to show: no button, rather than an empty page.
+    assert_eq!(
+        card_button(CheckFix::ChooseMatch, &game, one_game, None),
+        None
     );
     // Every other fix keeps its own page and label.
     assert_eq!(
-        card_button(CheckFix::SetSystem, &game, one_game, false),
+        card_button(CheckFix::SetSystem, &game, one_game, None),
         Some(("Choose the system", Route::ReviewIdentity(id)))
     );
 }

@@ -112,6 +112,10 @@ pub(super) struct ReviewUi {
     pub knowledge: Option<DatKnowledge>,
     pub knowledge_for: Option<i64>,
     pub knowledge_job: Option<u64>,
+    /// The game the running read is for, and the one a read last failed for:
+    /// a failed read is not queued again every frame.
+    pub knowledge_requested: Option<i64>,
+    pub knowledge_failed_for: Option<i64>,
     pub choosing: Option<SystemChoice>,
     pub assign_job: Option<(u64, i64)>,
     /// The system choices History lists (its page state is taken while it draws).
@@ -332,7 +336,11 @@ impl App {
     /// Starts the read-only read of what EmuWiz has saved about this game,
     /// unless it is loaded or loading.
     pub(super) fn ensure_identity_knowledge(&mut self, id: i64) {
-        if self.review.knowledge_for != Some(id) && self.review.knowledge_job.is_none() {
+        if self.review.knowledge_for != Some(id)
+            && self.review.knowledge_job.is_none()
+            && self.review.knowledge_failed_for != Some(id)
+        {
+            self.review.knowledge_requested = Some(id);
             let job = self.activity.queue_with(
                 "Reading what EmuWiz knows about this game",
                 Route::ReviewIdentity(id),
@@ -846,7 +854,7 @@ fn show_state(
                                 "Listed first because the file's own name agrees with it: {first}. Nothing is chosen until you press This is mine."
                             ));
                         }
-                        for entry in entries.iter().take(12) {
+                        for entry in entries.iter().take(SHOWN_TITLES) {
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button("This is mine").clicked() {
                                     *title_action = Some(TitleAction::Choose {
@@ -857,6 +865,7 @@ fn show_state(
                                 ui.label(entry);
                             });
                         }
+                        more_titles(ui, entries.len());
                         ui.small("Your choice is saved as yours, never as EmuWiz's own. You can undo it here. No game file is changed.");
                     }
                     (
@@ -864,19 +873,21 @@ fn show_state(
                         Some(archivefs_core::dat::title_choice::MatchCase::Resemble { entries }),
                     ) => {
                         ui.strong("Possible matches");
-                        for entry in entries.iter().take(12) {
+                        for entry in entries.iter().take(SHOWN_TITLES) {
                             ui.label(format!("• {entry}"));
                         }
-                        ui.label("These entries only resemble the file (a short checksum, a name or a size). Choosing between them would prove nothing, so there is nothing to choose. A different dump or catalogue is needed.");
+                        more_titles(ui, entries.len());
+                        ui.label("These entries only resemble the file (a name, a size or a checksum that proves little). Choosing between them would prove nothing, so there is nothing to choose. A different dump or catalogue is needed.");
                     }
                     _ => {
                         ui.strong("Possible matches");
                         if candidates.is_empty() {
                             ui.label("The candidate names were not kept with this check.");
                         }
-                        for candidate in candidates.iter().take(12) {
+                        for candidate in candidates.iter().take(SHOWN_TITLES) {
                             ui.label(format!("• {candidate}"));
                         }
+                        more_titles(ui, candidates.len());
                         ui.label("EmuWiz cannot choose between these for you yet. More evidence (a different dump or data source) is needed.");
                     }
                 }
@@ -952,3 +963,13 @@ fn verification_guidance(review: &Review) -> String {
 
 #[cfg(test)]
 mod catalogue_journey_tests;
+
+/// How many titles a review page lists; the rest are counted, never dropped
+/// silently.
+const SHOWN_TITLES: usize = 50;
+
+fn more_titles(ui: &mut egui::Ui, total: usize) {
+    if total > SHOWN_TITLES {
+        ui.label(format!("…and {} more entries.", total - SHOWN_TITLES));
+    }
+}

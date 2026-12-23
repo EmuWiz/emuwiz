@@ -5120,12 +5120,64 @@ fn persist_library_dat_identity_row_as(
     let source_id = persisted.source.source_id.clone();
     let existing = library_dat_identity_for_item_conn(conn, archive_id, &source_id)?;
 
+    // The same bytes under the entries a person chose from: their title stays,
+    // but the row must also carry what this check proved (catalogue digest and
+    // revision, audited file, hashes), or it would be judged stale for good.
+    // The ambiguous result goes to history, which is what Undo restores.
+    let kept_choice;
+    let mut persisted = persisted;
     if !own_choice
-        && existing
-            .as_ref()
-            .is_some_and(|prior| prior.keeps_choice_over(persisted))
+        && let Some(prior) = existing.as_ref()
+        && let Some(choice) = prior.person_choice.as_ref()
+        && prior.keeps_choice_over(persisted)
     {
-        return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
+        let stale: bool = conn
+            .query_row(
+                "SELECT revision_marked_stale FROM library_dat_identities \
+                 WHERE archive_id = ?1 AND dat_source_id = ?2",
+                params![archive_id, source_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read a chosen result's stale mark", error))?
+            .unwrap_or(false);
+        let nothing_new = !stale
+            && prior.source.catalogue_sha256 == persisted.source.catalogue_sha256
+            && prior.source.source_revision == persisted.source.source_revision
+            && prior.audit_file == persisted.audit_file
+            && prior.audited_hashes == persisted.audited_hashes;
+        if nothing_new {
+            return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
+        }
+        let Ok(chosen) = persisted.with_title_chosen(&choice.title, &choice.chosen_at) else {
+            return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
+        };
+        let ambiguous_facts = serde_json::to_vec(persisted).map_err(|error| {
+            ArchiveFsError::Database(format!("failed to serialize library DAT identity: {error}"))
+        })?;
+        conn.execute(
+            "INSERT INTO library_dat_identity_history \
+             (archive_id, archive_path, dat_source_id, verification_state, completeness, audited_at, \
+              revision_marked_stale, facts_json, row_created_at, row_updated_at, replaced_at, replaced_by_state) \
+             VALUES (?1, (SELECT absolute_path_cached FROM archives WHERE id = ?1), ?2, \
+                     'ambiguous_multiple_candidates', ?3, ?4, 0, ?5, ?6, ?6, ?6, 'verified_single_match')",
+            params![
+                archive_id,
+                source_id,
+                match persisted.completeness {
+                    crate::dat::library_identity_summary::DatAuditCompleteness::Exhaustive =>
+                        "exhaustive",
+                    crate::dat::library_identity_summary::DatAuditCompleteness::Partial =>
+                        "partial",
+                },
+                persisted.audited_at,
+                ambiguous_facts,
+                now,
+            ],
+        )
+        .map_err(|error| db_error("failed to keep the result a choice was made from", error))?;
+        kept_choice = chosen;
+        persisted = &kept_choice;
     }
 
     if persisted.completeness == DatAuditCompleteness::Partial
@@ -10197,6 +10249,7 @@ impl Database {
             current_hashes
         };
         let mut summary = persisted.reconstruct_summary(effective_hashes, context);
+        summary.person_choice = persisted.person_choice.clone();
         if has_proof {
             if matches!(
                 proof_state,
@@ -25677,6 +25730,97 @@ echo "$out"
         /// Owner policy 2026-11-26 (Check Games Stage C): a result is saved
         /// only where it applies to the game's system. Every save route goes
         /// through the same row writer, so this covers them all.
+        /// A catalogue update (new digest, new audited file) that still lists the
+        /// chosen entry must leave the row current with the choice kept, and Undo
+        /// must still work; two copies of the same bytes choose independently.
+        #[test]
+        fn a_kept_choice_follows_a_catalogue_update_and_copies_choose_alone() {
+            let (_root, mut database) = open("title-choice-update");
+            let first = seed_archive(&database, "Zelda.nes");
+            let second_copy = seed_archive(&database, "Zelda copy.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            several.matched_entries.push(second);
+            for id in [first, second_copy] {
+                database.persist_library_dat_identity(id, &several).unwrap();
+            }
+            database
+                .choose_library_dat_title(first, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+
+            // The other copy is untouched by that choice.
+            assert!(
+                database
+                    .library_dat_identity_for_item(second_copy, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+
+            // The catalogue is updated (still lists both entries): the row takes
+            // the new digest and revision, keeps the choice, history keeps the
+            // ambiguous result.
+            let mut updated = several.clone();
+            updated.source.catalogue_sha256 = Some("f".repeat(64));
+            updated.source.source_revision = Some("20250101".into());
+            assert_eq!(
+                database
+                    .persist_library_dat_identity(first, &updated)
+                    .unwrap(),
+                LibraryDatIdentityPersistOutcome::Updated
+            );
+            let stored = database
+                .library_dat_identity_for_item(first, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.source.catalogue_sha256,
+                updated.source.catalogue_sha256
+            );
+            assert_eq!(
+                stored.source.source_revision,
+                updated.source.source_revision
+            );
+            assert!(stored.person_choice.is_some());
+            assert!(matches!(
+                stored.verification_state,
+                DatVerificationState::VerifiedSingleMatch { .. }
+            ));
+            // Seeing it again changes nothing.
+            assert_eq!(
+                database
+                    .persist_library_dat_identity(first, &updated)
+                    .unwrap(),
+                LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult
+            );
+            // Undo still finds what the choice replaced.
+            database
+                .undo_library_dat_title_choice(first, "no-intro-nes")
+                .unwrap();
+            assert!(
+                database
+                    .library_dat_identity_for_item(first, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+        }
+
         #[test]
         fn every_save_applies_the_platform_rules() {
             let (root, mut database) = open("persist-platform-rules");
@@ -26858,6 +27002,7 @@ echo "$out"
         #[test]
         fn the_from_summary_builder_keeps_a_durable_matched_entry_and_snapshot() {
             let summary = LibraryDatIdentitySummary {
+                person_choice: None,
                 verification_state: DatVerificationState::VerifiedSingleMatch {
                     algorithm: "MD5".into(),
                 },

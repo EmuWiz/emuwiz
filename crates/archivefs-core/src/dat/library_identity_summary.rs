@@ -405,6 +405,9 @@ pub struct LibraryDatIdentitySummary {
     /// Empty only when the audit itself retained no candidate attribution.
     pub candidate_provenance: Vec<DatCandidateProvenance>,
     pub set_dependency: DatSetDependencySummary,
+    /// The title a person chose among entries that fit the same bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_choice: Option<crate::dat::title_choice::PersonTitleChoice>,
 }
 
 impl LibraryDatIdentitySummary {
@@ -605,6 +608,7 @@ pub fn summarize_library_dat_identity(
     let candidate_provenance = candidate_provenance(query.outcome, &ambiguous_candidates);
 
     LibraryDatIdentitySummary {
+        person_choice: None,
         verification_state,
         source,
         canonical,
@@ -1046,6 +1050,7 @@ impl PersistedLibraryDatIdentity {
         };
 
         LibraryDatIdentitySummary {
+            person_choice: None,
             verification_state: self.verification_state.clone(),
             source: self.source.clone(),
             canonical: self.canonical.clone(),

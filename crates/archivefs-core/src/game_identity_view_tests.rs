@@ -83,6 +83,7 @@ fn dat(
     name: &str,
 ) -> LibraryDatIdentitySummary {
     LibraryDatIdentitySummary {
+        person_choice: None,
         verification_state: state,
         source: DatSourceProvenance {
             source_id: "redump-ps2".into(),

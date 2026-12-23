@@ -672,15 +672,15 @@ impl super::App {
         &mut self,
         game: &Game,
         check: &archivefs_core::dat::game_check::GameCheck,
-    ) -> bool {
+    ) -> Option<bool> {
         use archivefs_core::dat::game_check::CheckFix;
         if check.fix() != Some(CheckFix::ChooseMatch) {
-            return false;
+            return None;
         }
         let id = game.archive.id;
         self.ensure_identity_knowledge(id);
         if self.review.knowledge_for != Some(id) {
-            return false;
+            return None;
         }
         self.review
             .knowledge
@@ -690,7 +690,7 @@ impl super::App {
                 let name = game.archive.relative_path.file_name()?.to_string_lossy();
                 archivefs_core::dat::title_choice::match_case(saved, &name)
             })
-            .is_some_and(|case| case.can_choose())
+            .map(|case| case.can_choose())
     }
 
     /// Opens a verification route for a game. Check Games without a system
@@ -732,12 +732,15 @@ fn card_button(
     fix: archivefs_core::dat::game_check::CheckFix,
     game: &Game,
     one_game: Action,
-    can_choose: bool,
+    can_choose: Option<bool>,
 ) -> Option<(&'static str, super::routes::Route)> {
     use archivefs_core::dat::game_check::CheckFix;
     match fix {
         CheckFix::CheckNow => Some(("Check now", one_game.route(game))),
-        CheckFix::ChooseMatch if !can_choose => Some((
+        // Nothing saved to show (several catalogues, a member inside an
+        // archive, not read yet): a button would lead to an empty page.
+        CheckFix::ChooseMatch if can_choose.is_none() => None,
+        CheckFix::ChooseMatch if can_choose == Some(false) => Some((
             "See the possible matches",
             super::routes::Route::ReviewIdentity(game.archive.id),
         )),

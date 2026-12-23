@@ -2663,6 +2663,18 @@ pub fn run_reaudit_in_background(
     )
 }
 
+/// Whether the saved result for this game and catalogue is one the person
+/// chose a title for (kept by the save when the same bytes are found again).
+fn holds_a_persons_choice(database_path: &Path, archive_id: i64, source_id: &str) -> bool {
+    Database::open_read_only(database_path)
+        .and_then(|db| db.library_dat_identities_for_item(archive_id))
+        .map(|rows| {
+            rows.iter()
+                .any(|row| row.source.source_id == source_id && row.person_choice.is_some())
+        })
+        .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_locked(
     database_path: &Path,
@@ -2743,6 +2755,19 @@ fn run_locked(
                         && item.saved_verdict == "verified_single_match"
                         && finding.kind != VerificationFindingKind::Verified
                     {
+                        // Same bytes under the entries the person chose from:
+                        // their choice still holds, so this is neither a
+                        // contradiction nor a game that needs a choice.
+                        if finding.kind == VerificationFindingKind::Ambiguous
+                            && holds_a_persons_choice(
+                                database_path,
+                                item.archive_id,
+                                &group.source_id,
+                            )
+                        {
+                            report.ambiguous = report.ambiguous.saturating_sub(1);
+                            continue;
+                        }
                         report.contradictions.push(ReauditContradiction {
                             archive_id: item.archive_id,
                             source_id: group.source_id.clone(),
