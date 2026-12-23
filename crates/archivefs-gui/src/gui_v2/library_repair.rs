@@ -98,7 +98,8 @@ pub(super) struct Failure {
     /// Checks that were cut off left these folders with unfinished copies, so
     /// no further copy is made without being asked for.
     pub left_unfinished: Option<Box<LeftUnfinished>>,
-    pub technical: String,
+    /// Boxed so that the whole value stays small enough to be an error.
+    pub technical: Box<str>,
 }
 
 /// Folders with copies that a check which was cut off left behind.
@@ -494,7 +495,7 @@ fn cut_off(database: &Path) -> Result<Option<Offer>, Failure> {
         })),
         Err(error) => Err(Failure {
             unchanged: true,
-            technical: error.to_string(),
+            technical: error.to_string().into(),
             ..Failure::default()
         }),
     }
@@ -545,11 +546,11 @@ fn check(database: &Path, asked: bool, cut_off_found: &dyn Fn()) -> Phase {
 /// the library is still exactly the same, otherwise a new one.
 fn checked_copy(database: &Path, asked: bool) -> Result<PathBuf, Failure> {
     use archivefs_core::JournalRecoveryCheck;
-    let stopped = |folder, copy_failed, technical| Failure {
+    let stopped = |folder, copy_failed, technical: String| Failure {
         unchanged: true,
         folder,
         copy_failed,
-        technical,
+        technical: technical.into(),
         ..Failure::default()
     };
     match archivefs_core::check_journal_recovery(database, this_build(), asked) {
@@ -568,10 +569,10 @@ fn checked_copy(database: &Path, asked: bool) -> Result<PathBuf, Failure> {
 
 /// Refuses, before anything is created, while anything has the library open.
 fn require_nobody_holds(database: &Path) -> Result<(), Failure> {
-    let stopped = |holder, technical| Failure {
+    let stopped = |holder, technical: String| Failure {
         holder,
         unchanged: true,
-        technical,
+        technical: technical.into(),
         ..Failure::default()
     };
     match archivefs_core::interrupted_write(database) {
@@ -640,7 +641,7 @@ pub(super) fn run_repair(
             } else {
                 Offer::Repair
             }),
-            technical: error.to_string(),
+            technical: error.to_string().into(),
             ..Failure::default()
         }
     })?;
@@ -667,7 +668,8 @@ pub(super) fn run_undo(
                 holder: Some(Holder::of(holders[0])),
                 unchanged: true,
                 folder: Some(folder.to_path_buf()),
-                technical: format!("The library database is open in process {}.", holders[0]),
+                technical: format!("The library database is open in process {}.", holders[0])
+                    .into(),
                 ..Failure::default()
             });
         }
@@ -702,7 +704,7 @@ pub(super) fn run_undo(
                 changed_since_repair: error
                     .to_string()
                     .contains(archivefs_core::UNDO_REFUSED_CHANGED_SINCE_REPAIR),
-                technical: error.to_string(),
+                technical: error.to_string().into(),
                 ..Failure::default()
             }
         })
@@ -919,7 +921,7 @@ fn undone_notice(receipt: &JournalRecoveryReceipt) -> String {
 
 fn technical_of(phase: &Phase) -> Option<String> {
     match phase {
-        Phase::Stopped(failure) => Some(failure.technical.clone()),
+        Phase::Stopped(failure) => Some(failure.technical.to_string()),
         Phase::Repaired(repaired) | Phase::ConfirmUndo(repaired) => {
             let receipt = &repaired.receipt;
             Some(format!(

@@ -589,7 +589,8 @@ fn too_little_room_for_the_safety_copy_is_said_plainly() {
         technical: format!(
             "database error: {} 900 MiB free beside the library database and only 120 MiB is free. Nothing was changed.",
             archivefs_core::RECOVERY_NEEDS_ROOM
-        ),
+        )
+        .into(),
         ..Failure::default()
     };
     assert_eq!(stopped_action(&failure), Some(("Try again", Choice::Retry)));
@@ -811,7 +812,8 @@ fn too_little_room_to_undo_is_said_plainly() {
         technical: format!(
             "database error: {} 900 MiB free beside the library database and only 120 MiB is free. Nothing was changed.",
             archivefs_core::UNDO_NEEDS_ROOM
-        ),
+        )
+        .into(),
         ..Failure::default()
     };
     let (heading, said) = words(&Phase::Stopped(failure)).unwrap();
