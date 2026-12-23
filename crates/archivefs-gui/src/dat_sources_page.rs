@@ -1600,6 +1600,10 @@ pub(crate) struct ApplyReviewView {
     pub(crate) transaction: archivefs_core::dat::rename_apply::RenameTransaction,
     /// The exact old → new pairs, in plan order.
     pub(crate) rows: Vec<ApplyReviewRow>,
+    /// Approved files that keep their file name (7z and RAR, or a file that
+    /// cannot be read right now): their name and the reason. Not renames, so
+    /// never counted in `rows`.
+    pub(crate) kept: Vec<(String, &'static str)>,
     /// The trusted root the renames must stay inside, when configured.
     pub(crate) trusted_root: Option<String>,
     /// The exact phrase that must be typed to confirm, when required
@@ -9179,18 +9183,19 @@ impl DatSourcesPageState {
                         current_basename: entry.original_basename.clone(),
                         proposed_basename: entry.proposed_basename.clone(),
                     })
-                    .chain(self.apply_kept.iter().map(|path| {
-                        ApplyReviewRow {
-                            current_basename: path
-                                .file_name()
+                    .collect(),
+                kept: self
+                    .apply_kept
+                    .iter()
+                    .map(|path| {
+                        (
+                            path.file_name()
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_default(),
-                            proposed_basename: format!(
-                                "{} (7z and RAR archives keep their file name)",
-                                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME
-                            ),
-                        }
-                    }))
+                            archivefs_core::dat::rename_policy::keeps_its_name(path)
+                                .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY),
+                        )
+                    })
                     .collect(),
                 trusted_root: self
                     .trusted
@@ -16122,6 +16127,38 @@ fn show_rename_apply_section(
     action
 }
 
+/// "N kept their file name: <why> (names)": approved files that are not
+/// renamed, named and never counted as renames.
+fn kept_review_line(review: &ApplyReviewView) -> Option<String> {
+    if review.kept.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = review
+        .kept
+        .iter()
+        .take(3)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let more = review.kept.len().saturating_sub(names.len());
+    let mut reasons: Vec<&str> = review.kept.iter().map(|(_, why)| *why).collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let why = match reasons.as_slice() {
+        [one] => format!(": {one}"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "{} kept their file name{why} ({}{}).",
+        review.kept.len(),
+        names.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    ))
+}
+
 /// The review/confirm/outcome/rollback body of the apply section, without
 /// the recovery-transaction cards above it - split out so Quick Rename's
 /// simple path can show its own recovery split (see `show_quick_rename_page`)
@@ -16165,6 +16202,10 @@ fn show_rename_apply_review_and_outcome(
                         });
                     }
                 });
+            if let Some(line) = kept_review_line(review) {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(line).color(theme::muted(ui)));
+            }
             ui.add_space(6.0);
             if let Some(phrase) = &review.required_phrase {
                 ui.label(
@@ -16376,6 +16417,9 @@ fn show_quick_rename_confirmation(
             .strong(),
         );
         ui.add_space(4.0);
+        if let Some(line) = kept_review_line(review) {
+            ui.label(line);
+        }
         if unsupported > 0 {
             ui.label(format!(
                 "{unsupported} unsupported file{} will remain unchanged.",

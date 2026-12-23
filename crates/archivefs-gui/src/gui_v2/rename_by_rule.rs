@@ -25,7 +25,7 @@ pub const APPLY_CHUNK: usize = 250;
 /// The result of a game whose batch the person stopped before it began.
 const NOT_STARTED: &str = "Stopped before this batch; left as it was.";
 /// A 7z or RAR found at Apply (by name or content): never renamed.
-const KEPT_NAME: &str = "Kept its file name (7z and RAR archives are never renamed).";
+const KEPT_NAME: &str = "Kept its file name.";
 
 /// The journalled transactions of `ids`, as they are now.
 fn journals_of(
@@ -69,6 +69,23 @@ fn follow_renamed(
 /// What the person is told when an Apply ends: files, games, saves and sheet
 /// texts counted truthfully; a deliberate stop reads as a stop (never as a
 /// failure); real failures are summarised, not listed in full.
+/// "N kept their file name: <why>", the reason read per file (a 7z or RAR, or
+/// a file that could not be read right now).
+fn kept_files_line(kept: &[std::path::PathBuf]) -> String {
+    let mut reasons: Vec<&'static str> = kept
+        .iter()
+        .filter_map(|path| archivefs_core::dat::rename_policy::keeps_its_name(path))
+        .collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let why = match reasons.as_slice() {
+        [one] => format!(": {one}"),
+        [] => String::new(),
+        _ => ": 7z and RAR archives keep the file name they have, and some files could not be read right now".to_string(),
+    };
+    format!("{} kept their file name{why}.", kept.len())
+}
+
 fn apply_message(
     done: &archivefs_core::dat::rom_organisation::game_rename::RenameCounts,
     not_started_games: usize,
@@ -752,7 +769,7 @@ impl RuleState {
         self.last_paths = renamed.clone();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
-        let mut kept_files = 0usize;
+        let mut kept_paths: Vec<std::path::PathBuf> = Vec::new();
         let mut not_started_files = 0usize;
         let mut not_started_games = 0usize;
         let mut failed: Vec<String> = Vec::new();
@@ -766,7 +783,7 @@ impl RuleState {
                     done_counts.sheets += counts.sheets;
                     done_counts.folders += counts.folders;
                 }
-                Err(why) if why == KEPT_NAME => kept_files += 1,
+                Err(why) if why == KEPT_NAME => kept_paths.push(path.clone()),
                 Err(why) if why == NOT_STARTED => {
                     not_started_games += 1;
                     not_started_files += counts.files().max(1);
@@ -777,15 +794,13 @@ impl RuleState {
         self.apply_ended = (!failed.is_empty() || done.is_empty(), not_started_games > 0);
         let mut message =
             apply_message(&done_counts, not_started_games, not_started_files, &failed);
-        if kept_files > 0 {
-            message = if done_counts.games == 0 {
-                format!(
-                    "{kept_files} kept their file name (7z and RAR archives are never renamed); nothing was renamed."
-                )
+        if !kept_paths.is_empty() {
+            let line = kept_files_line(&kept_paths);
+            // Appended, never replacing: failures and "not started" stay said.
+            message = if done_counts.games == 0 && failed.is_empty() && not_started_games == 0 {
+                format!("{line} Nothing was renamed.")
             } else {
-                format!(
-                    "{message} {kept_files} kept their file name (7z and RAR archives are never renamed)."
-                )
+                format!("{message} {line}")
             };
         }
         if let Some(line) = self.apply_follow.get() {

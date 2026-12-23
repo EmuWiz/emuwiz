@@ -2622,8 +2622,18 @@ fn kept_names_line(kept: &[std::path::PathBuf]) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
     let more = kept.len().saturating_sub(names.len());
+    let mut reasons: Vec<&'static str> = kept
+        .iter()
+        .filter_map(|path| archivefs_core::dat::rename_policy::keeps_its_name(path))
+        .collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let why = match reasons.as_slice() {
+        [one] => format!(" ({one})"),
+        _ => String::new(),
+    };
     format!(
-        "{} kept their file name (7z and RAR archives are never renamed): {}{}.",
+        "{} kept their file name{why}: {}{}.",
         kept.len(),
         names.join(", "),
         if more > 0 {

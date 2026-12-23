@@ -658,6 +658,19 @@ fn preview_game_rename_with(
         None
     };
     prepare_organisation_catalogue(&mut plan, database)?;
+    if let Some(entry) = plan
+        .entries
+        .first()
+        .filter(|entry| entry.status != OrganisationStatus::Suggested)
+    {
+        return Err(format!(
+            "{}. Nothing was changed.",
+            entry
+                .reason
+                .clone()
+                .unwrap_or_else(|| { "This rename cannot be done".to_string() })
+        ));
+    }
     let mut notes = vec![
         match &folder {
             Some(folder) => format!(

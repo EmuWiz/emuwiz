@@ -401,14 +401,6 @@ fn derive_proposal(
         }
     }
 
-    if state == ProposalState::Suggested
-        && let Some(why) =
-            crate::dat::rename_policy::keeps_its_name_by_name(Path::new(&entry.local_path))
-    {
-        state = ProposalState::Unsupported;
-        blockers.push(why.to_string());
-    }
-
     if state == ProposalState::Suggested {
         if ambiguity_reason.is_some() {
             state = ProposalState::Ambiguous;
@@ -436,6 +428,18 @@ fn derive_proposal(
             state = ProposalState::Blocked;
             blockers.push("no matched catalogue ROM name is available".to_string());
         }
+    }
+
+    // A 7z or RAR keeps its file name (owner decision 26 Nov 2026). Only a
+    // row that would really change the name is refused: one already named
+    // right stays "correct".
+    if proposed_basename.is_some()
+        && let Some(why) =
+            crate::dat::rename_policy::keeps_its_name_by_name(Path::new(&entry.local_path))
+    {
+        state = ProposalState::Unsupported;
+        proposed_basename = None;
+        blockers.push(why.to_string());
     }
 
     RenameProposal {
@@ -631,15 +635,6 @@ fn derive_outer_archive_proposals(
             SourceObjectKind::RegularFile => {}
         }
 
-        if state == ProposalState::Suggested
-            && let Some(why) =
-                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
-        {
-            // A 7z or RAR keeps its file name (owner decision 26 Nov 2026);
-            // the row stays visible and counted, but is never a rename.
-            state = ProposalState::Unsupported;
-            blockers.push(why.to_string());
-        }
         if state == ProposalState::Suggested {
             match derive_outer_archive_basename(&resolution.identity.game_name, current_basename) {
                 DeriveOutcome::Ok(derived) => {
@@ -660,6 +655,17 @@ fn derive_outer_archive_proposals(
                     blockers.push(reason);
                 }
             }
+        }
+
+        // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
+        // stays visible and counted. One already named right stays "correct".
+        if proposed_basename.is_some()
+            && let Some(why) =
+                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+        {
+            state = ProposalState::Unsupported;
+            proposed_basename = None;
+            blockers.push(why.to_string());
         }
 
         proposals.push(RenameProposal {
@@ -765,15 +771,6 @@ fn derive_combined_archive_proposals(
                 blockers.push("the source archive is a broken symlink".to_string());
             }
         }
-        if state == ProposalState::Suggested
-            && let Some(why) =
-                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
-        {
-            // A 7z or RAR keeps its file name (owner decision 26 Nov 2026);
-            // the row stays visible and counted, but is never a rename.
-            state = ProposalState::Unsupported;
-            blockers.push(why.to_string());
-        }
         if state == ProposalState::Suggested {
             match derive_outer_archive_basename(&identity.game_name, current_basename) {
                 DeriveOutcome::Ok(derived) => {
@@ -810,6 +807,17 @@ fn derive_combined_archive_proposals(
             .collect::<Vec<_>>();
         source_labels.sort();
         source_labels.dedup();
+        // A 7z or RAR keeps its file name (owner decision 26 Nov 2026); the row
+        // stays visible and counted. One already named right stays "correct".
+        if proposed_basename.is_some()
+            && let Some(why) =
+                crate::dat::rename_policy::keeps_its_name_by_name(&archive.archive_path)
+        {
+            state = ProposalState::Unsupported;
+            proposed_basename = None;
+            blockers.push(why.to_string());
+        }
+
         proposals.push(RenameProposal {
             source_path: archive.archive_path.clone(),
             current_basename: current_basename.to_string(),

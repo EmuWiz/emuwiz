@@ -93,12 +93,23 @@ impl std::fmt::Display for ApplyError {
             Self::NothingApproved => {
                 write!(f, "no approved, actionable proposals were selected")
             }
-            Self::NameKept(paths) => write!(
-                f,
-                "{} 7z or RAR archive(s) keep their file name, so nothing was renamed: {}",
-                paths.len(),
-                crate::dat::rename_policy::KEEPS_ITS_NAME_WHY
-            ),
+            Self::NameKept(paths) => {
+                let mut reasons: Vec<&str> = paths
+                    .iter()
+                    .filter_map(|path| crate::dat::rename_policy::keeps_its_name(path))
+                    .collect();
+                reasons.sort_unstable();
+                reasons.dedup();
+                let why = match reasons.as_slice() {
+                    [one] => (*one).to_string(),
+                    _ => crate::dat::rename_policy::KEEPS_ITS_NAME_WHY.to_string(),
+                };
+                write!(
+                    f,
+                    "{} file(s) keep their file name, so nothing was renamed: {why}",
+                    paths.len()
+                )
+            }
             Self::StalePlan { plan, current } => write!(
                 f,
                 "the plan is stale (generation {plan}, current {current}); run a fresh audit"

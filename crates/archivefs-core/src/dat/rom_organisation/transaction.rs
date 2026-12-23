@@ -543,6 +543,20 @@ pub fn prepare_organisation_catalogue_with_platforms(
     database: &crate::Database,
     corrections: &std::collections::BTreeMap<std::path::PathBuf, PlatformCorrection>,
 ) -> Result<(), String> {
+    // A 7z or RAR (found by content too) keeps its file name: the row says so
+    // instead of reaching Apply and finding nothing left to do.
+    for entry in &mut plan.entries {
+        if entry.status == OrganisationStatus::Suggested
+            && entry_keeps_its_name(entry)
+            && let Some(why) = crate::dat::rename_policy::keeps_its_name(&entry.source_path)
+        {
+            entry.status = OrganisationStatus::Unsupported;
+            entry.reason = Some(format!(
+                "{}: {why}",
+                crate::dat::rename_policy::KEEPS_ITS_NAME
+            ));
+        }
+    }
     // Rows blocked after planning (guard, name rules) block their whole set.
     super::disc_sets::hold_disc_sets_together(&mut plan.entries);
     // An evidence-first preview read no file, so it has no content proof to
