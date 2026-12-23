@@ -663,6 +663,16 @@ impl App {
                 if self.show_library_failure(ui) {
                     return;
                 }
+            } else if self.library_repair.takes_over_failure() {
+                // Said where the player is, not only on the Library pages.
+                // Bounded, so that the page below stays reachable; tall enough
+                // that the button is in view at 1280x720.
+                let height = ui.available_height() * 0.7;
+                egui::ScrollArea::vertical()
+                    .id_salt("v2_library_repair_elsewhere")
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.show_library_repair(ui));
             }
             // Browse & Play is an application layout: the shelf scrolls, the page
             // does not, so the selected game and its Play button stay in view.
@@ -4085,6 +4095,16 @@ impl App {
         super::kept_copies::launch_offer(self, ui, &game);
         super::computer_play::show(self, ui, &game);
         super::launch_readiness_summary::text_damage::show(self, ui, &game);
+        if game.checks_pending {
+            // Its saved catalogue results are still being read: launch waits
+            // for them rather than deciding without them.
+            ui.add_enabled(
+                false,
+                egui::Button::new(egui::RichText::new("Play").strong()),
+            );
+            ui.label(super::browse_play::PLAY_WAITS_FOR_CATALOGUE);
+            return;
+        }
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
@@ -4541,7 +4561,7 @@ impl App {
                 });
                 metadata_changed = workflows.show_metadata_tools(
                     ui,
-                    Some((game_id, &game.archive.absolute_path)),
+                    Some((game_id, &game.archive, &game.title, game.screenscraper.as_ref())),
                     &mut self.activity,
                 );
             });
