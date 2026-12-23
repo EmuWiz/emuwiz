@@ -359,6 +359,151 @@ fn look_once(
     }
 }
 
+/// One stored evidence row: archive id, catalogue id, saved facts, size,
+/// recorded platform, catalogue kind, path, audit time.
+type RawEvidenceRow = (
+    i64,
+    String,
+    Vec<u8>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Vec<u8>,
+    String,
+);
+
+/// One row judged on its own: what the combining step needs.
+struct JudgedRow {
+    archive_id: i64,
+    source_id: String,
+    saved: std::sync::Arc<crate::dat::library_identity_summary::PersistedLibraryDatIdentity>,
+    path: PathBuf,
+    platform: Option<String>,
+    ecosystem: Option<String>,
+    audited_at: String,
+    status: SavedDatEvidenceStatus,
+    summary: Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary>,
+    could_be: Option<&'static str>,
+    looked_once: Option<LookOnce>,
+}
+
+/// Decodes and judges one row. Reads nothing but the row, the configured
+/// catalogues and its own file (through the gate).
+fn judge_row(
+    row: RawEvidenceRow,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    gate: &crate::bounded_paths::PathGate,
+) -> Result<JudgedRow> {
+    let (archive_id, source_id, bytes, size_bytes, platform, ecosystem, path_bytes, audited_at) =
+        row;
+    let saved: std::sync::Arc<crate::dat::library_identity_summary::PersistedLibraryDatIdentity> =
+        std::sync::Arc::new(serde_json::from_slice(&bytes).map_err(|error| {
+            ArchiveFsError::Database(format!("stored DAT evidence is unreadable: {error}"))
+        })?);
+    let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
+    // The query already excludes rows marked stale or missing.
+    // One look at the file serves both the judgement and the system (it
+    // used to be looked at twice).
+    let could_be = VerifiedSystem::could_be(&saved, platform.as_deref());
+    let mut looked_once = None;
+    let (status, summary) = judge_saved_row(
+        &saved,
+        &SavedRowInputs {
+            source_id: &source_id,
+            source: catalogues.get(&source_id),
+            size_bytes,
+            platform: platform.as_deref(),
+            marked_stale: false,
+            library_missing: false,
+        },
+        || {
+            let (looked, at) = (saved.clone(), path.clone());
+            let look = gate.ask(&path, move || look_once(&looked, &at, could_be.is_some()))?;
+            let state = look.state.clone();
+            looked_once = Some(look);
+            Some(state)
+        },
+    );
+    Ok(JudgedRow {
+        archive_id,
+        source_id,
+        saved,
+        path,
+        platform,
+        ecosystem,
+        audited_at,
+        status,
+        summary,
+        could_be,
+        looked_once,
+    })
+}
+
+/// Below this many rows (a small library) the rows are judged on the
+/// calling thread; tests always are.
+const JUDGE_IN_PARALLEL_FROM: usize = 4096;
+/// The machine also runs games and media: at most half its cores, never
+/// more than this, each at low priority, and one thread while a game runs.
+const JUDGE_THREADS_AT_MOST: usize = 4;
+
+/// Every row judged, in the stored order: on several threads for a large
+/// library, each taking one unbroken stretch of rows.
+fn judge_rows(
+    raw: Vec<RawEvidenceRow>,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    gate: &crate::bounded_paths::PathGate,
+) -> Vec<Result<JudgedRow>> {
+    let threads = (std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) / 2)
+        .min(JUDGE_THREADS_AT_MOST);
+    // Never beside a game that is starting or running.
+    if cfg!(test)
+        || raw.len() < JUDGE_IN_PARALLEL_FROM
+        || threads < 2
+        || crate::emulator_maintenance::game_running()
+    {
+        return raw
+            .into_iter()
+            .map(|row| judge_row(row, catalogues, gate))
+            .collect();
+    }
+    let stretch = raw.len().div_ceil(threads);
+    let mut rows = raw.into_iter();
+    let mut stretches = Vec::new();
+    loop {
+        let part: Vec<RawEvidenceRow> = rows.by_ref().take(stretch).collect();
+        if part.is_empty() {
+            break;
+        }
+        stretches.push(part);
+    }
+    std::thread::scope(|scope| {
+        let running: Vec<_> = stretches
+            .into_iter()
+            .map(|part| {
+                scope.spawn(move || {
+                    // Low priority for this thread only (Linux: a thread's
+                    // own nice value); failing to lower it changes nothing.
+                    // SAFETY: gettid and setpriority have no preconditions.
+                    unsafe {
+                        let me = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                        libc::setpriority(libc::PRIO_PROCESS, me, 10);
+                    }
+                    part.into_iter()
+                        .map(|row| judge_row(row, catalogues, gate))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .flat_map(|part| {
+                part.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
 /// The single rule for whether a saved row is current. The summary is
 /// returned only for a current row: an unconfirmed one gives no evidence.
 fn judge_saved_row(
@@ -686,53 +831,35 @@ impl Database {
                 ))
             })
             .map_err(|error| db_error("failed to query current DAT evidence", error))?;
+        let mut raw = Vec::new();
         for row in rows {
-            let (
-                archive_id,
-                source_id,
-                bytes,
-                size_bytes,
-                platform,
-                ecosystem,
-                path_bytes,
-                audited_at,
-            ) = row.map_err(|error| db_error("failed to read current DAT evidence", error))?;
+            let row =
+                row.map_err(|error| db_error("failed to read current DAT evidence", error))?;
             // A row of a catalogue that is not configured can never count,
             // so it is skipped unread: one unreadable row of a removed
             // catalogue must not take the whole library's evidence with it.
-            if !catalogues.contains_key(&source_id) {
-                continue;
+            if catalogues.contains_key(&row.1) {
+                raw.push(row);
             }
-            let saved: std::sync::Arc<
-                crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
-            > = std::sync::Arc::new(serde_json::from_slice(&bytes).map_err(|error| {
-                ArchiveFsError::Database(format!("stored DAT evidence is unreadable: {error}"))
-            })?);
-            let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
-            // The query already excludes rows marked stale or missing.
-            // One look at the file serves both the judgement and the system
-            // below (it used to be looked at twice).
-            let could_be = VerifiedSystem::could_be(&saved, platform.as_deref());
-            let mut looked_once = None;
-            let (status, summary) = judge_saved_row(
-                &saved,
-                &SavedRowInputs {
-                    source_id: &source_id,
-                    source: catalogues.get(&source_id),
-                    size_bytes,
-                    platform: platform.as_deref(),
-                    marked_stale: false,
-                    library_missing: false,
-                },
-                || {
-                    let (looked, at) = (saved.clone(), path.clone());
-                    let look =
-                        gate.ask(&path, move || look_once(&looked, &at, could_be.is_some()))?;
-                    let state = look.state.clone();
-                    looked_once = Some(look);
-                    Some(state)
-                },
-            );
+        }
+        // Each row is judged on its own (decoded, its file looked at once
+        // through the gate), on several threads for a large library; the
+        // rows are then taken in the stored order, so the result is the
+        // same either way.
+        for judged in judge_rows(raw, catalogues, gate) {
+            let JudgedRow {
+                archive_id,
+                source_id,
+                saved,
+                path,
+                platform,
+                ecosystem,
+                audited_at,
+                status,
+                summary,
+                could_be,
+                looked_once,
+            } = judged?;
             if status == SavedDatEvidenceStatus::ContentUnconfirmed {
                 unconfirmed
                     .entry(archive_id)
