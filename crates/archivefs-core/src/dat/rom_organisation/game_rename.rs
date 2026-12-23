@@ -540,6 +540,14 @@ pub(crate) struct UndoFirstSave {
     /// certainly the game's: journalled entries (already `Applied`, from the
     /// old name to the new) that the Undo reverses with the game.
     pub carry: Vec<crate::dat::rename_apply::model::TransactionEntry>,
+    /// Saves renamed with their game that playing has changed since: each
+    /// goes back with its game under its fresh identity, which is written to
+    /// the journal before anything moves (destination, identity, game).
+    pub refresh: Vec<(
+        PathBuf,
+        crate::dat::rename_apply::model::ObjectIdentity,
+        PathBuf,
+    )>,
 }
 
 /// A game an Undo leaves as it is, and why. A list, one per game, so every
@@ -611,18 +619,19 @@ pub fn undo_save_outlook(
     use crate::dat::rename_apply::model::{EntryState, TransactionOperation};
     use crate::database::organisation_paths::disc_set_of;
     let found = first_save_on_undo(transaction, &live_save_locations())?;
+    // Saves made since, and saves renamed with the game that playing has
+    // changed: both go back with it.
     let saves_of = |game: &Path| {
         found
             .carry
             .iter()
-            .filter(|save| {
-                save.unknown
-                    .get(SAVE_ENTRY_KEY)
-                    .and_then(|value| value.get("game"))
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|recorded| Path::new(recorded) == game)
-            })
+            .filter(|save| save_game_of(save).is_some_and(|recorded| recorded == game))
             .count()
+            + found
+                .refresh
+                .iter()
+                .filter(|(_, _, owner)| owner == game)
+                .count()
     };
     let games = transaction
         .entries
@@ -633,6 +642,9 @@ pub fn undo_save_outlook(
                 EntryState::Applied | EntryState::RollbackFailed
             ) && matches!(entry.operation, TransactionOperation::RenameMove)
                 && !entry.unknown.contains_key(SAVE_ENTRY_KEY)
+                && !entry
+                    .unknown
+                    .contains_key(crate::database::organisation_paths::COMPANION_KEY)
                 && disc_set_of(entry)
                     .is_none_or(|lead| Path::new(&lead) == entry.source_path.as_path())
                 && !found.keep.contains(&entry.destination_path)
@@ -698,14 +710,39 @@ pub(crate) fn first_save_on_undo(
     let mut index = SaveSearchIndex::default();
     let mut libraries: std::collections::BTreeMap<PathBuf, Option<crate::Database>> =
         Default::default();
-    for entry in applied
-        .iter()
-        .filter(|entry| !entry.unknown.contains_key(SAVE_KEY))
-    {
+    for entry in applied.iter().filter(|entry| {
+        !entry.unknown.contains_key(SAVE_KEY)
+            && !entry
+                .unknown
+                .contains_key(crate::database::organisation_paths::COMPANION_KEY)
+    }) {
+        // Already held with its group (another disc of the same set).
+        if out.keep.contains(&entry.destination_path) {
+            continue;
+        }
         let (now, before) = (
             entry.destination_path.as_path(),
             entry.source_path.as_path(),
         );
+        // The game's own files as the rename left them. A save renamed with
+        // it and changed by playing goes back with it, under the same checks
+        // as a save made since; any other change keeps the whole game.
+        let bound = crate::database::organisation_paths::entry_database(entry);
+        if let Some(path) = &bound {
+            libraries
+                .entry(path.clone())
+                .or_insert_with(|| crate::Database::open_read_only(path).ok());
+        }
+        let library = bound
+            .as_ref()
+            .and_then(|path| libraries.get(path)?.as_ref());
+        match changed_saves(&transaction.entries, entry, locations, library) {
+            Ok(changed) => out.refresh.extend(changed),
+            Err(why) => {
+                hold(&mut out, &transaction.entries, entry, why);
+                continue;
+            }
+        }
         // Saves that could not be searched for are never assumed absent: the
         // game stays, with why, so no save made since is left behind.
         let since: Vec<PathBuf> = match find_retroarch_saves_with(now, locations, &mut index) {
@@ -716,7 +753,7 @@ pub(crate) fn first_save_on_undo(
             Err(error) => {
                 hold(
                     &mut out,
-                    &applied,
+                    &transaction.entries,
                     entry,
                     Kept::from(format!(
                         "{} keeps its new name or place: EmuWiz could not look for saves made since ({error}), so none is left behind. Nothing was changed for it, and this stays in History: press Try Undo again once that is fixed.",
@@ -738,12 +775,6 @@ pub(crate) fn first_save_on_undo(
                 }
             }
         } else {
-            let bound = crate::database::organisation_paths::entry_database(entry);
-            if let Some(path) = &bound {
-                libraries
-                    .entry(path.clone())
-                    .or_insert_with(|| crate::Database::open_read_only(path).ok());
-            }
             let library = bound
                 .as_ref()
                 .and_then(|path| libraries.get(path)?.as_ref());
@@ -756,35 +787,239 @@ pub(crate) fn first_save_on_undo(
             }
         };
         let Some(reason) = reason else { continue };
-        hold(&mut out, &applied, entry, reason);
+        hold(&mut out, &transaction.entries, entry, reason);
     }
     Ok(out)
 }
 
-/// Keeps `entry` (with its whole disc set) as it is, with why.
+/// The game a save entry was renamed with (or carried back with).
+fn save_game_of(entry: &crate::dat::rename_apply::model::TransactionEntry) -> Option<&Path> {
+    entry
+        .unknown
+        .get(SAVE_ENTRY_KEY)?
+        .get("game")?
+        .as_str()
+        .map(Path::new)
+}
+
+/// Every journal entry of the game `entry` belongs to: each disc of its set,
+/// their companion files (tracks, sheets), the saves renamed with them and
+/// any saves an Undo carried. Held, all of them stay together.
+pub(crate) fn game_group<'a>(
+    entries: &'a [crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+) -> Vec<&'a crate::dat::rename_apply::model::TransactionEntry> {
+    use crate::database::organisation_paths::disc_set_of;
+    let lead = disc_set_of(entry);
+    let games: std::collections::BTreeSet<&Path> = entries
+        .iter()
+        .filter(|other| {
+            !other.unknown.contains_key(SAVE_ENTRY_KEY)
+                && (other.source_path == entry.source_path
+                    || (lead.is_some() && disc_set_of(other) == lead))
+        })
+        .map(|other| other.source_path.as_path())
+        .chain([entry.source_path.as_path()])
+        .collect();
+    fn companion_of(other: &crate::dat::rename_apply::model::TransactionEntry) -> Option<&Path> {
+        other
+            .unknown
+            .get(crate::database::organisation_paths::COMPANION_KEY)
+            .and_then(|value| value.get("lead"))
+            .and_then(serde_json::Value::as_str)
+            .map(Path::new)
+    }
+    entries
+        .iter()
+        .filter(|other| {
+            games.contains(other.source_path.as_path())
+                || companion_of(other).is_some_and(|lead| games.contains(lead))
+                || save_game_of(other).is_some_and(|game| games.contains(game))
+        })
+        .collect()
+}
+
+/// The saves renamed with the game `entry` (or carried back by an earlier
+/// Undo) that playing has changed since, each with its fresh identity, when
+/// all of them can go back with it: RetroArch closed, no other library game
+/// could own them, nothing at their old names. `Err` keeps the whole game:
+/// one of its own files changed or is missing, or a changed save cannot be
+/// proven to be only this game's.
+fn changed_saves(
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+    locations: &RetroArchSaveLocations,
+    library: Option<&crate::Database>,
+) -> Result<
+    Vec<(
+        PathBuf,
+        crate::dat::rename_apply::model::ObjectIdentity,
+        PathBuf,
+    )>,
+    Kept,
+> {
+    use crate::dat::rename_apply::identity::{capture_identity, identity_matches};
+    use crate::dat::rename_apply::model::EntryState;
+    let group = game_group(entries, entry);
+    // A rename without saves is judged by the engine file by file.
+    if !group
+        .iter()
+        .any(|member| member.unknown.contains_key(SAVE_ENTRY_KEY))
+    {
+        return Ok(Vec::new());
+    }
+    let game = file_name_of(&entry.destination_path);
+    let kept = |why: String| {
+        Kept::from(format!(
+            "{game} keeps its new name or place with its saves: {why} Nothing was changed for it, and this stays in History."
+        ))
+    };
+    let mut changed = Vec::new();
+    for member in group.iter().filter(|member| {
+        matches!(
+            member.state,
+            EntryState::Applied | EntryState::RollbackFailed
+        )
+    }) {
+        let name = file_name_of(&member.destination_path);
+        let current = capture_identity(&member.destination_path)
+            .map_err(|error| kept(format!("{name} is not where the rename left it ({error}).")))?;
+        if identity_matches(&member.identity, &current) {
+            continue;
+        }
+        if !member.unknown.contains_key(SAVE_ENTRY_KEY) {
+            return Err(kept(format!(
+                "{name} has changed since the rename, so Undo leaves the game and its saves as they are."
+            )));
+        }
+        if !current_is_plain_file(&member.destination_path) {
+            return Err(kept(format!("{name} is not a plain file.")));
+        }
+        changed.push((member, current));
+    }
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = changed
+        .iter()
+        .map(|(member, _)| file_name_of(&member.destination_path))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let played = |why: String| {
+        Kept::from(format!(
+            "{game} keeps its new name or place: {why} Its save ({names}) changed since the rename (it was played) and stays with it; nothing is overwritten, and this stays in History."
+        ))
+    };
+    if locations.retroarch_running {
+        return Err(played(
+            "RetroArch is running, so its saves cannot be moved safely. Close RetroArch, then press Undo again.".into(),
+        ));
+    }
+    let Some(library) = library else {
+        return Err(played(
+            "EmuWiz cannot check that no other game could own these saves.".into(),
+        ));
+    };
+    let stem = |path: &Path| {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    for name in [stem(&entry.destination_path), stem(&entry.source_path)] {
+        if let Some((other, _)) = other_library_stems(library, &entry.destination_path, &name)
+            .map_err(|error| {
+                played(format!(
+                    "EmuWiz could not check which games could own these saves ({error})."
+                ))
+            })?
+            .into_iter()
+            .next()
+        {
+            return Err(played(format!(
+                "{} could also own saves by that name, so they are not certainly this game's.",
+                file_name_of(&other)
+            )));
+        }
+    }
+    let mut out = Vec::new();
+    for (member, current) in changed {
+        if std::fs::symlink_metadata(&member.source_path).is_ok() {
+            return Err(in_the_way(
+                &member.source_path,
+                &game,
+                &member.destination_path,
+            ));
+        }
+        out.push((
+            member.destination_path.clone(),
+            current,
+            save_game_of(member)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| entry.source_path.clone()),
+        ));
+    }
+    Ok(out)
+}
+
+fn current_is_plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+/// Keeps the game `entry` belongs to as it is, with why: every file of its
+/// group (each disc, companion files, the saves renamed with it and any an
+/// Undo carried), and drops what this Undo would have carried or refreshed
+/// for it. A disc set is one game with one reason.
 fn hold(
     out: &mut UndoFirstSave,
-    applied: &[&crate::dat::rename_apply::model::TransactionEntry],
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
     entry: &crate::dat::rename_apply::model::TransactionEntry,
     why: Kept,
 ) {
     use crate::database::organisation_paths::disc_set_of;
-    out.held.push(HeldGame {
-        game: entry.destination_path.clone(),
-        reason: why.reason,
-        in_the_way: why.in_the_way,
-    });
-    match disc_set_of(entry) {
-        Some(lead) => out.keep.extend(
-            applied
+    let group = game_group(entries, entry);
+    let shown = disc_set_of(entry)
+        .and_then(|lead| {
+            group
                 .iter()
-                .filter(|other| disc_set_of(other).as_deref() == Some(lead.as_str()))
-                .map(|other| other.destination_path.clone()),
-        ),
-        None => {
-            out.keep.insert(entry.destination_path.clone());
-        }
+                .find(|member| member.source_path.as_path() == Path::new(&lead))
+        })
+        .map_or(&entry.destination_path, |lead| &lead.destination_path);
+    let sources: std::collections::BTreeSet<&Path> = group
+        .iter()
+        .map(|member| member.source_path.as_path())
+        .collect();
+    let destinations: std::collections::BTreeSet<&Path> = group
+        .iter()
+        .map(|member| member.destination_path.as_path())
+        .collect();
+    if !out
+        .held
+        .iter()
+        .any(|held| destinations.contains(held.game.as_path()))
+    {
+        out.held.push(HeldGame {
+            game: shown.clone(),
+            reason: why.reason,
+            in_the_way: why.in_the_way,
+        });
     }
+    out.keep
+        .extend(group.iter().map(|member| member.destination_path.clone()));
+    out.carry
+        .retain(|save| !save_game_of(save).is_some_and(|game| sources.contains(game)));
+    out.refresh
+        .retain(|(save, _, _)| !destinations.contains(save.as_path()));
+}
+
+/// [`hold`] with a plain reason, for the journal step that finds RetroArch
+/// started or a journal that cannot take saves.
+pub(crate) fn hold_game(
+    out: &mut UndoFirstSave,
+    entries: &[crate::dat::rename_apply::model::TransactionEntry],
+    entry: &crate::dat::rename_apply::model::TransactionEntry,
+    reason: String,
+) {
+    hold(out, entries, entry, Kept::from(reason));
 }
 
 /// The held-back reason when a save is already where the game's newer save
@@ -1775,6 +2010,26 @@ pub fn undo_rename_by_id(
     transaction_id: &str,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    undo_rename_by_id_with_held(journal_dir, transaction_id, cancel).0
+}
+
+/// [`undo_rename_by_id`], and the games it left as they are, each with why.
+pub fn undo_rename_by_id_with_held(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+) -> (Result<String, String>, Vec<HeldGame>) {
+    let mut held = Vec::new();
+    let result = undo_one(journal_dir, transaction_id, cancel, &mut held);
+    (result, held)
+}
+
+fn undo_one(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+    held_out: &mut Vec<HeldGame>,
+) -> Result<String, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
@@ -1792,6 +2047,7 @@ pub fn undo_rename_by_id(
     super::playlist_follow::mark_follow_pending(journal_dir, &opened.transaction_id);
     let done = super::rollback_organisation_transaction(&mut opened, journal_dir, cancel, &root)
         .map_err(|error| error.to_string())?;
+    held_out.extend(done.kept_for_retroarch.iter().cloned());
     let notice = done
         .retroarch_notice
         .map(|notice| format!(" {notice}"))
@@ -1837,6 +2093,9 @@ pub fn games_back(transaction: &RenameTransaction) -> (usize, usize) {
     let games = transaction.entries.iter().filter(|entry| {
         matches!(entry.operation, TransactionOperation::RenameMove)
             && !entry.unknown.contains_key(SAVE_ENTRY_KEY)
+            && !entry
+                .unknown
+                .contains_key(crate::database::organisation_paths::COMPANION_KEY)
             && disc_set_of(entry).is_none_or(|lead| Path::new(&lead) == entry.source_path.as_path())
     });
     let back = games
@@ -1915,6 +2174,27 @@ pub fn undo_rename_group(
     transaction_id: &str,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    undo_rename_group_with_held(journal_dir, transaction_id, cancel).0
+}
+
+/// [`undo_rename_group`], and the games it left as they are, each with why,
+/// from every step.
+pub fn undo_rename_group_with_held(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+) -> (Result<String, String>, Vec<HeldGame>) {
+    let mut held = Vec::new();
+    let result = undo_group(journal_dir, transaction_id, cancel, &mut held);
+    (result, held)
+}
+
+fn undo_group(
+    journal_dir: &Path,
+    transaction_id: &str,
+    cancel: &AtomicBool,
+    held: &mut Vec<HeldGame>,
+) -> Result<String, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
@@ -1925,7 +2205,7 @@ pub fn undo_rename_group(
         return Err("That rename is no longer in History. Nothing was changed.".into());
     };
     let Some(group) = rename_group_of(found) else {
-        return undo_rename_by_id(journal_dir, transaction_id, cancel);
+        return undo_one(journal_dir, transaction_id, cancel, held);
     };
     let mut steps: Vec<(usize, String, bool)> = journals
         .iter()
@@ -1951,7 +2231,7 @@ pub fn undo_rename_group(
             failures.push(format!("Step {step} of {} was not started.", group.of));
             continue;
         }
-        if let Err(why) = undo_rename_by_id(journal_dir, id, cancel) {
+        if let Err(why) = undo_one(journal_dir, id, cancel, held) {
             failures.push(format!("Step {step} of {}: {why}", group.of));
         }
     }

@@ -2394,6 +2394,15 @@ impl App {
                 None => {}
             }
         }
+        // Games an Undo held back are listed on their History row, whichever
+        // route the Undo took (one operation, or a bulk rename's steps).
+        if kind == CanonicalOrganisationJobKind::Rollback
+            && let Some((txn, back, total, games)) = held.clone()
+        {
+            self.history_view
+                .held
+                .insert(txn, history_view::HeldAfterUndo { back, total, games });
+        }
         if error.is_some() && stopped {
             // The executor honoured Cancel at one of its own safe checkpoints.
             self.activity.settle(
@@ -2416,6 +2425,9 @@ impl App {
                     }
                     CanonicalOrganisationJobKind::Apply => {
                         "The organisation stopped safely. Review the details before trying again."
+                    }
+                    CanonicalOrganisationJobKind::Rollback if held.is_some() => {
+                        "Undo put back what it could; the games it left as they are are listed in History with why."
                     }
                     CanonicalOrganisationJobKind::Rollback
                         if archivefs_core::dat::rename_apply::is_journal_integrity_loss(&error) =>
@@ -2503,7 +2515,7 @@ impl App {
                 None,
             );
         } else if kind == CanonicalOrganisationJobKind::Rollback
-            && let Some((txn, back, total, games)) = held
+            && let Some((_, back, total, games)) = held
         {
             // Games held back on purpose (a save in the way, RetroArch): a
             // calm result naming how many are back; History lists each.
@@ -2522,9 +2534,6 @@ impl App {
                     if back == 1 { "is" } else { "are" }
                 )
             };
-            self.history_view
-                .held
-                .insert(txn, history_view::HeldAfterUndo { back, total, games });
             self.activity.finish(job.id, summary, result_message);
         } else {
             self.activity.finish(

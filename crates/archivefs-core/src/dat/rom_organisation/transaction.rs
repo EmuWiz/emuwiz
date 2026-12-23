@@ -1236,17 +1236,15 @@ pub fn rollback_organisation_transaction(
         journal_dir,
         &transaction.transaction_id,
     );
-    refuse_to_separate_a_game_from_its_saves(transaction)?;
-    if let Some(reason) = undo_refused_now(transaction, journal_dir) {
-        return Err(reason);
-    }
     // O8: never while RetroArch may write saves this Undo takes back; a game
-    // it has loaded, or with progress made since, stays as it is.
+    // it has loaded, or with progress made since, stays as it is. Saves made
+    // since and saves changed by playing are recorded first, so every later
+    // check (and the engine) judges the files as they are now.
     let mut first_save = super::game_rename::first_save_on_undo(
         transaction,
         &super::game_rename::live_save_locations(),
     )?;
-    if !first_save.carry.is_empty() {
+    if !first_save.carry.is_empty() || !first_save.refresh.is_empty() {
         carry_newer_saves_into_journal(transaction, journal_dir, &mut first_save)?;
     }
     let still = transaction.entries.iter().filter(|entry| {
@@ -1281,6 +1279,12 @@ pub fn rollback_organisation_transaction(
             retroarch_notice: first_save.notice,
         });
     }
+    if let Some(reason) = undo_refused_now(transaction, journal_dir) {
+        return Err(reason);
+    }
+    // The last word before anything moves: every file Undo will put back is
+    // as the journal now says (held games are left as they are).
+    refuse_to_separate_a_game_from_its_saves(transaction, &first_save.keep)?;
     let disc_checks =
         crate::database::organisation_paths::current_disc_set_checks(transaction, true);
     // Undo puts a prepared copy's link (and remembered launch choice) back
@@ -1422,34 +1426,48 @@ fn carry_newer_saves_into_journal(
         None
     };
     if let Some(why) = refusal {
-        for save in &carry {
-            let game = save
-                .unknown
-                .get(crate::database::organisation_paths::SAVE_KEY)
-                .and_then(|value| value.get("game"))
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
-            if let Some(entry) = transaction
-                .entries
-                .iter()
-                .find(|entry| entry.source_path.to_string_lossy() == game)
-                && first_save.keep.insert(entry.destination_path.clone())
-            {
-                first_save.held.push(super::game_rename::HeldGame {
-                    game: entry.destination_path.clone(),
-                    reason: format!(
-                        "{} keeps its new name or place: {why} Nothing is overwritten, and this stays in History.",
-                        entry
-                            .destination_path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default()
+        let games: std::collections::BTreeSet<std::path::PathBuf> = carry
+            .iter()
+            .filter_map(|save| {
+                save.unknown
+                    .get(crate::database::organisation_paths::SAVE_KEY)
+                    .and_then(|value| value.get("game"))
+                    .and_then(|value| value.as_str())
+                    .map(std::path::PathBuf::from)
+            })
+            .chain(first_save.refresh.iter().map(|(_, _, game)| game.clone()))
+            .collect();
+        first_save.refresh.clear();
+        let entries = transaction.entries.clone();
+        for game in games {
+            if let Some(entry) = entries.iter().find(|entry| entry.source_path == game) {
+                let name = entry
+                    .destination_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                super::game_rename::hold_game(
+                    first_save,
+                    &entries,
+                    entry,
+                    format!(
+                        "{name} keeps its new name or place with its saves: {why} Nothing is overwritten, and this stays in History."
                     ),
-                    in_the_way: None,
-                });
+                );
             }
         }
         return Ok(());
+    }
+    // A save changed by playing goes back under its identity as it is now,
+    // recorded before anything moves.
+    for (save, identity, _) in std::mem::take(&mut first_save.refresh) {
+        if let Some(entry) = transaction
+            .entries
+            .iter_mut()
+            .find(|entry| entry.destination_path == save)
+        {
+            entry.identity = identity;
+        }
     }
     transaction.entries.extend(carry);
     crate::dat::rename_apply::write_journal(journal_dir, transaction).map_err(|error| {
@@ -1590,7 +1608,10 @@ fn with_disc_set(
 /// playing) under the new one, so the game would no longer find it. Every
 /// renamed file is therefore checked first, with the same identity check the
 /// rollback uses, and nothing is moved unless all of them can go back.
-fn refuse_to_separate_a_game_from_its_saves(transaction: &RenameTransaction) -> Result<(), String> {
+fn refuse_to_separate_a_game_from_its_saves(
+    transaction: &RenameTransaction,
+    kept: &std::collections::BTreeSet<std::path::PathBuf>,
+) -> Result<(), String> {
     use crate::dat::rename_apply::identity::identity_matches;
     use crate::dat::rename_apply::model::EntryState;
     let has_saves = transaction.entries.iter().any(|entry| {
@@ -1602,7 +1623,7 @@ fn refuse_to_separate_a_game_from_its_saves(transaction: &RenameTransaction) -> 
         return Ok(());
     }
     for entry in &transaction.entries {
-        if entry.state != EntryState::Applied {
+        if entry.state != EntryState::Applied || kept.contains(&entry.destination_path) {
             continue;
         }
         let unchanged = capture_identity(&entry.destination_path)

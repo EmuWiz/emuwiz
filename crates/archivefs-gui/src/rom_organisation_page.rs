@@ -1719,7 +1719,7 @@ impl RomOrganisationPageState {
     ) {
         use archivefs_core::dat::rename_apply::journal::list_journals;
         use archivefs_core::dat::rom_organisation::game_rename::{
-            never_changed, rename_group_of, undo_rename_group,
+            games_back, never_changed, rename_group_of, undo_rename_group_with_held,
         };
         use archivefs_core::dat::rom_organisation::playlist_follow as follow;
         let journal = self.applied_journal.clone();
@@ -1730,12 +1730,17 @@ impl RomOrganisationPageState {
             steps
         };
         let before = steps();
-        let result = undo_rename_group(
+        let (result, held) = undo_rename_group_with_held(
             &journal,
             &transaction.transaction_id,
             &std::sync::atomic::AtomicBool::new(false),
         );
         let after = steps();
+        // Games across every step: how many are back, of how many.
+        let (back_games, all_games) = after
+            .iter()
+            .map(games_back)
+            .fold((0, 0), |(b, t), (back, total)| (b + back, t + total));
         let mut back = std::collections::BTreeMap::new();
         for was in &before {
             if let Some(now) = after
@@ -1784,6 +1789,14 @@ impl RomOrganisationPageState {
                         )
                     })
                     .or(Some(transaction));
+                // The games held back, each with why, for History's row
+                // (opened on the same step as Undo here).
+                if !held.is_empty()
+                    && let Some(step) = &self.applied
+                {
+                    self.last_held =
+                        Some((step.transaction_id.clone(), back_games, all_games, held));
+                }
                 self.error = Some(format!("{why}{playlists}"));
                 self.error_after_changes = true;
             }

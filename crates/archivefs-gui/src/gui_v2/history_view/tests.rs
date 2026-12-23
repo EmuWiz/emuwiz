@@ -1486,3 +1486,28 @@ fn an_older_undo_check_never_replaces_a_newer_one() {
         "no endless Checking…"
     );
 }
+
+/// Reviewer C C2: after a restart, a rename an Undo put partly back (one
+/// game held) reads "Partly undone" from its journal, never "Completed".
+#[test]
+fn a_partly_undone_rename_reads_so_after_a_restart() {
+    let partly = [tx(
+        "p",
+        TransactionState::Applied,
+        vec![
+            item("/g/A_X.nes", "/g/A.nes", EntryState::RolledBack),
+            item("/g/B_X.nes", "/g/B.nes", EntryState::Applied),
+        ],
+    )];
+    let entries = build_entries(&sources(&partly, &[]), None);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].outcome,
+        Outcome::PartlyPutBack { back: 1, still: 1 }
+    );
+    assert_eq!(
+        entries[0].outcome.label(),
+        "Partly undone (1 of 2 games back)"
+    );
+    assert_eq!(entries[0].undo, UndoStatus::Available);
+}

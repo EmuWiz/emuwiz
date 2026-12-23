@@ -1483,10 +1483,32 @@ fn rollback_transaction_inner(
             ) && keep.contains(&entry.destination_path)
         })
     });
-    transaction.state = if entries_kept && fully_rolled_back {
+    // A kept entry an earlier attempt marked failed was not touched by this
+    // one: when its file is still where the change left it (and nothing is
+    // at its old name), it is applied again, so the next Undo offers it.
+    let mut kept_settled = true;
+    if entries_kept && fully_rolled_back {
+        for entry in transaction.entries.iter_mut().filter(|entry| {
+            entry.state == EntryState::RollbackFailed
+                && keep.is_some_and(|keep| keep.contains(&entry.destination_path))
+        }) {
+            let in_place = std::fs::symlink_metadata(&entry.destination_path).is_ok()
+                && std::fs::symlink_metadata(&entry.source_path).is_err();
+            if in_place {
+                entry.state = EntryState::Applied;
+                entry.failure_reason = None;
+            } else {
+                kept_settled = false;
+            }
+        }
+    }
+    transaction.state = if entries_kept && fully_rolled_back && kept_settled {
         // Everything else was put back; the kept links are still in place,
         // so the export is still applied and a later Undo covers them.
         TransactionState::Applied
+    } else if entries_kept && fully_rolled_back {
+        // A kept entry is not where it should be: still needs attention.
+        TransactionState::RollbackFailed
     } else if only_sets.is_some() && fully_rolled_back {
         // Only the named sets were put back: the transaction keeps its state
         // (the other entries are untouched and a normal Undo still covers them).

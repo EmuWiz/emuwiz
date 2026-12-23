@@ -119,10 +119,7 @@ impl Outcome {
                 format!("Partly undone ({removed} removed, {kept} kept)")
             }
             Self::PartlyPutBack { back, still } => {
-                format!(
-                    "Partly undone ({still} of {} still to put back)",
-                    back + still
-                )
+                format!("Partly undone ({back} of {} games back)", back + still)
             }
             Self::NeedsAttention => "Needs attention".into(),
         }
@@ -259,22 +256,36 @@ fn partly_undone(transaction: &RenameTransaction) -> Option<Outcome> {
     (removed > 0 && kept > 0).then_some(Outcome::PartlyUndone { removed, kept })
 }
 
+/// Some games of a rename are back and some still renamed, from the journal.
+fn partly_put_back(transaction: &RenameTransaction) -> Option<Outcome> {
+    let (back, total) = games_back(transaction);
+    (back > 0 && back < total).then_some(Outcome::PartlyPutBack {
+        back,
+        still: total - back,
+    })
+}
+
+use archivefs_core::dat::rom_organisation::game_rename::games_back;
+
 fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
     match transaction.state {
+        // A rename an Undo put partly back (games held back) reads so from
+        // its journal, after a restart too; counted in games.
+        TransactionState::Applied if source == Source::CanonicalOrganisation => {
+            partly_put_back(transaction)
+                .or_else(|| partly_undone(transaction))
+                .unwrap_or(Outcome::Completed)
+        }
         TransactionState::Applied => partly_undone(transaction).unwrap_or(Outcome::Completed),
-        // A rename whose Undo left files behind says how many, and is retried.
+        // A rename whose Undo left games behind says how many, and is retried.
         TransactionState::RollbackFailed if source == Source::CanonicalOrganisation => {
-            let count = |wanted: &[EntryState]| {
-                transaction
-                    .entries
-                    .iter()
-                    .filter(|entry| wanted.contains(&entry.state))
-                    .count()
-            };
-            Outcome::PartlyPutBack {
-                back: count(&[EntryState::RolledBack]),
-                still: count(&[EntryState::Applied, EntryState::RollbackFailed]),
-            }
+            partly_put_back(transaction).unwrap_or_else(|| {
+                let (_, total) = games_back(transaction);
+                Outcome::PartlyPutBack {
+                    back: 0,
+                    still: total,
+                }
+            })
         }
         TransactionState::Finalised => Outcome::Completed,
         TransactionState::RolledBack
@@ -1180,21 +1191,14 @@ impl<'a> BulkRenames<'a> {
             };
             let mut entry =
                 HistoryEntry::from_transaction(&whole, Source::CanonicalOrganisation, None);
-            let back = whole
-                .entries
-                .iter()
-                .filter(|item| item.state == EntryState::RolledBack)
-                .count();
-            // A file whose Undo failed is still under its new name.
-            let still = whole
-                .entries
-                .iter()
-                .filter(|item| {
-                    matches!(item.state, EntryState::Applied | EntryState::RollbackFailed)
-                })
-                .count();
-            if back > 0 && still > 0 {
-                entry.outcome = Outcome::PartlyPutBack { back, still };
+            // Games (a disc set once, saves not at all); a game whose Undo
+            // failed or was held is still under its new name.
+            let (back, total) = games_back(&whole);
+            if back > 0 && back < total {
+                entry.outcome = Outcome::PartlyPutBack {
+                    back,
+                    still: total - back,
+                };
             }
             entry.summary.push_str(" in one bulk rename");
             let journals = all
@@ -2416,7 +2420,14 @@ impl super::App {
                             // Only the games that really go back are named
                             // and counted; each held one says why.
                             Some(Ok(found)) => {
-                                for line in undo_outlook_lines(found, &[]) {
+                                // Links and other files with no game: the
+                                // check's own lines say what Undo does.
+                                let will_change = view
+                                    .previews
+                                    .get(&id)
+                                    .map(|preview| preview.will_change.clone())
+                                    .unwrap_or_default();
+                                for line in undo_outlook_lines(found, &will_change) {
                                     ui.label(line);
                                 }
                                 for held in &found.held {
