@@ -50,7 +50,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::identity::{capture_identity, identity_matches};
 use super::journal::checkpoint_journal as write_journal;
 use super::model::{
-    EntryState, RenameTransaction, RollbackResult, TransactionOperation, TransactionState,
+    EntryState, ObjectKind, RenameTransaction, RollbackResult, TransactionOperation,
+    TransactionState,
 };
 use super::noclobber::NoClobberError;
 use crate::safe_read::TrustedRoots;
@@ -414,7 +415,13 @@ pub(crate) fn looks_unchanged(entry: &super::model::TransactionEntry) -> bool {
         };
         #[cfg(not(unix))]
         let same = true;
-        same && now.is_file() && now.len() == known.size_bytes
+        // A game may itself be a link, which Undo puts back like a file.
+        let same_kind = match known.kind {
+            ObjectKind::RegularFile => now.is_file(),
+            ObjectKind::Symlink | ObjectKind::BrokenSymlink => now.file_type().is_symlink(),
+            ObjectKind::Other => false,
+        };
+        same && same_kind && now.len() == known.size_bytes
     }) || sheet_holds_recorded_text(entry)
 }
 

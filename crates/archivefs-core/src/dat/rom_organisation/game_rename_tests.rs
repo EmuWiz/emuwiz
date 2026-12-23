@@ -2907,6 +2907,9 @@ fn a_sheet_restored_before_the_journal_update_is_recovered_and_undone() {
             == crate::dat::rename_apply::reconcile::RecoveryIssueKind::RenameConfirmed),
         "{issues:?}"
     );
+    // The preview does not hold what this Undo finishes.
+    let outlook = super::game_rename::undo_save_outlook(&reopened).unwrap();
+    assert_eq!((outlook.games.len(), outlook.held.len()), (1, 0));
     super::game_rename::undo_rename_by_id(&lib.journal(), &reopened.transaction_id, &no_cancel())
         .unwrap();
     assert_eq!(snapshot(&dir), before);
@@ -3784,6 +3787,30 @@ fn the_preview_holds_a_game_without_saves_whose_file_is_another() {
         super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
         assert!(!lib.game.exists(), "{case}");
     }
+}
+
+/// The look compares the kind too: a renamed link is the recorded one, a file
+/// in its place or a link in a file's place is not.
+#[cfg(unix)]
+#[test]
+fn the_look_before_an_undo_knows_a_renamed_link() {
+    use crate::dat::rename_apply::{identity::capture_identity, rollback::looks_unchanged};
+    let lib = Lib::new("Quest.nes", Some("nes"));
+    let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
+    let applied =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let mut entry = applied.transaction.entries[0].clone();
+    assert!(looks_unchanged(&entry));
+    let file = entry.destination_path.clone();
+    let link = lib.temp.path().join("link.nes");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    entry.destination_path = link.clone();
+    assert!(!looks_unchanged(&entry), "a link where a file was");
+    entry.identity = capture_identity(&link).unwrap();
+    assert!(looks_unchanged(&entry), "the recorded link");
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, b"a file now").unwrap();
+    assert!(!looks_unchanged(&entry), "a file where a link was");
 }
 
 /// A set of a playlist and two cue sheets with one disc's save changed on a
