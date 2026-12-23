@@ -1074,9 +1074,6 @@ fn remove_keyboard_works_on_buttons_with_several_lines_and_undo_restores_them() 
     let s = analyze(Some(&after)).unwrap();
     assert_eq!(s.verdict, PadVerdict::Controller);
     assert!(!s.keyboard_kept);
-    // Reordered lines before Undo: still a safe, line-by-line Undo.
-    let reordered = after.replacen("Cross = SDL-0/FaceSouth\n", "Cross = SDL-0/FaceSouth\n", 1);
-    fs::write(&f.ini, &reordered).unwrap();
     let u = undo(&f.stores, &f.ini, CLOSED).unwrap().unwrap();
     assert!(u.restored_exactly);
     assert_eq!(fs::read_to_string(&f.ini).unwrap(), doubled);
