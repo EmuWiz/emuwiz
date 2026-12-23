@@ -877,6 +877,29 @@ fn too_little_room_to_undo_is_said_plainly() {
     );
 }
 
+/// While an undo is only half done, no message says the library works.
+#[test]
+fn a_half_undone_library_is_never_said_to_work() {
+    let failure = |refusal: &str, half: bool| Failure {
+        unchanged: !half,
+        folder: Some("/library/repair".into()),
+        next: half.then(|| Offer::FinishUndo("/library/repair".into())),
+        technical: format!("{refusal} 900 MiB free and only 120 MiB is free.").into(),
+        ..Failure::default()
+    };
+    for (refusal, expected) in [
+        (archivefs_core::UNDO_NEEDS_ROOM, NO_ROOM_TO_UNDO_HEADING),
+        (archivefs_core::UNDO_COPY_DAMAGED, COPY_DAMAGED_HEADING),
+    ] {
+        for half in [false, true] {
+            let (heading, said) = words(&Phase::Stopped(failure(refusal, half))).unwrap();
+            assert_eq!(heading, expected);
+            assert_eq!(said.contains("repaired and works"), !half, "{said}");
+            assert!(!said.contains("untouched"), "{said}");
+        }
+    }
+}
+
 /// When the check finds nothing to repair, the general message about the
 /// load that failed is shown after all.
 #[test]

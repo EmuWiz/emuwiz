@@ -283,6 +283,8 @@ pub(super) struct RuleState {
     pub page: usize,
     /// The "Rename N files?" question is open.
     pub confirming: bool,
+    /// The library is being read: renaming waits until it is done.
+    pub library_loading: bool,
     /// Rows on a page; 0 means [`PAGE_ROWS`].
     pub page_size: usize,
     /// The one row whose naming choices are open.
@@ -1200,6 +1202,7 @@ impl App {
             self.ensure_artwork_index();
         }
         self.rename_rule.mascot = self.imagery.mascot(ui.ctx()).map(|texture| texture.id());
+        self.rename_rule.library_loading = self.load_job.is_some();
         let ids = std::mem::take(&mut self.rename_rule.art_ids);
         let artwork = &mut self.artwork;
         let imagery = &mut self.imagery;
@@ -1222,7 +1225,7 @@ impl App {
             let games = self.rule_games();
             self.rename_rule.start_preview(games);
         }
-        if actions.apply {
+        if actions.apply && self.load_job.is_none() {
             self.rename_rule.start_apply();
             self.track_rename_activity();
         }
