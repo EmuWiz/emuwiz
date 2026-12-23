@@ -1431,7 +1431,7 @@ fn row_for(record: &ArchiveRecord) -> ArchiveRow {
     ArchiveRow::new(record, &status)
 }
 
-fn persisted_archive(path: PathBuf, missing: bool) -> PersistedArchive {
+pub(crate) fn persisted_archive(path: PathBuf, missing: bool) -> PersistedArchive {
     PersistedArchive {
         id: 1,
         source_folder_id: 1,

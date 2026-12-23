@@ -43,20 +43,21 @@ impl EnrichmentSubject {
         }
     }
 
-    /// From a library row: its path and the title it shows. What the game
-    /// already has is what the person accepted earlier (nothing else is
+    /// From a library row: its path and the name it shows. What the game
+    /// already has is only what the person accepted earlier (nothing else is
     /// stored per game), so a provider value never silently replaces it.
     pub(crate) fn from_library_row(
         path: PathBuf,
         title: &str,
-        platform: Option<&str>,
         existing: Option<
             &archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment,
         >,
     ) -> Self {
+        // Only what was stored as accepted counts as "existing": the title a
+        // row shows may be a guess from the file name, and the receipt's
+        // "before" (what Undo restores) must never record a guess as stored.
+        // The name is still what the search uses (`lookup_for`).
         let mut metadata = ArchiveMetadata::empty();
-        metadata.title = Some(title.to_owned());
-        metadata.platform = platform.map(str::to_owned);
         if let Some(existing) = existing {
             let values = &existing.values;
             metadata.synopsis = values.synopsis.clone();
@@ -67,9 +68,7 @@ impl EnrichmentSubject {
             metadata.region = values.region.clone();
             metadata.languages = values.languages.clone();
             metadata.release_year = values.release_year;
-            if let Some(accepted_title) = &values.title {
-                metadata.title = Some(accepted_title.clone());
-            }
+            metadata.title = values.title.clone();
         }
         Self {
             path,
@@ -544,12 +543,16 @@ mod tests {
         let subject = EnrichmentSubject::from_library_row(
             PathBuf::from("/private/Alice/Games/Super Example (USA).sfc"),
             "Super Example",
-            Some("SNES"),
             None,
         );
-        assert_eq!(subject.metadata.title.as_deref(), Some("Super Example"));
-        assert_eq!(subject.metadata.platform.as_deref(), Some("SNES"));
         assert_eq!(subject.display_name, "Super Example");
+        // The shown name is not "stored": the receipt's "before" stays empty.
+        assert_eq!(subject.metadata.title, None);
+        let before =
+            archivefs_core::screenscraper_enrichment::AcceptedScreenScraperMetadata::from_existing(
+                &subject.metadata,
+            );
+        assert_eq!(before, Default::default());
     }
 
     /// What was accepted before is what the game already has: a provider
@@ -581,7 +584,6 @@ mod tests {
         let subject = EnrichmentSubject::from_library_row(
             PathBuf::from("/x/Game.sfc"),
             "Game",
-            None,
             Some(&existing),
         );
         assert_eq!(subject.metadata.developer.as_deref(), Some("Earlier Dev"));
@@ -596,7 +598,6 @@ mod tests {
         let subject = EnrichmentSubject::from_library_row(
             PathBuf::from("/private/Alice/Games/Super Example (USA).sfc"),
             "Super Example",
-            Some("SNES"),
             None,
         );
         let lookup = lookup_for(&subject);

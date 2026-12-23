@@ -13,18 +13,15 @@ fn page_text(workflows: &mut NativeWorkflows) -> String {
         ..Default::default()
     };
     let mut activity = Activity::default();
+    let archive =
+        crate::tests::persisted_archive(PathBuf::from("/games/Super Example (USA).sfc"), false);
     let mut text = String::new();
     for _ in 0..2 {
         let output = ctx.run(input.clone(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 workflows.show_metadata_tools(
                     ui,
-                    Some((
-                        7,
-                        Path::new("/games/Super Example (USA).sfc"),
-                        "Super Example",
-                        Some("SNES"),
-                    )),
+                    Some((7, &archive, "Super Example")),
                     &mut activity,
                 );
             });

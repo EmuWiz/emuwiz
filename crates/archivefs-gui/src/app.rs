@@ -849,6 +849,41 @@ impl ArchiveFsApp {
             .and_then(|mut database| {
                 database.apply_screenscraper_enrichment(archive_id, &values, &receipt)
             });
+        self.finish_screenscraper_enrichment(context, archive_id, &receipt, result);
+    }
+
+    /// The Blue single-game write: it goes by id and is refused when the game
+    /// (path, size, time, system) or its earlier accepted metadata is no longer
+    /// what the person saw. `prior` is that earlier accepted metadata.
+    pub(crate) fn apply_screenscraper_enrichment_if_current(
+        &mut self,
+        context: egui::Context,
+        expected: &archivefs_core::PersistedArchive,
+        prior: Option<&archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+        values: archivefs_core::screenscraper_enrichment::AcceptedScreenScraperMetadata,
+        receipt: archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+    ) {
+        let result = archivefs_core::default_database_path()
+            .and_then(archivefs_core::Database::open_or_create)
+            .and_then(|mut database| {
+                database.apply_screenscraper_enrichment_if_current(
+                    expected,
+                    prior.map(|item| &item.values),
+                    prior.map(|item| &item.receipt),
+                    &values,
+                    &receipt,
+                )
+            });
+        self.finish_screenscraper_enrichment(context, expected.id, &receipt, result);
+    }
+
+    fn finish_screenscraper_enrichment(
+        &mut self,
+        context: egui::Context,
+        archive_id: i64,
+        receipt: &archivefs_core::screenscraper_enrichment::ScreenScraperEnrichmentReceipt,
+        result: archivefs_core::Result<()>,
+    ) {
         match result {
             Ok(()) => {
                 self.screenscraper_enrichment.mark_applied_for(archive_id);
@@ -867,13 +902,18 @@ impl ArchiveFsApp {
                 self.start_database_action(context, false);
             }
             Err(error) => {
+                let text = error.to_string();
+                let changed = text.contains("changed during review");
                 self.feedback = Some(ActionFeedback {
                     succeeded: false,
-                    message:
+                    message: if changed {
+                        "The game changed since you looked it up, so nothing was written. Look it up again."
+                    } else {
                         "Metadata could not be applied; the previous library state was preserved."
-                            .into(),
+                    }
+                    .into(),
                     cleanup: None,
-                    warning: Some(error.to_string()),
+                    warning: Some(text),
                     more_information: None,
                 });
             }

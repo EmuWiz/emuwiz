@@ -4560,7 +4560,7 @@ impl NativeWorkflows {
     pub(super) fn show_metadata_tools(
         &mut self,
         ui: &mut egui::Ui,
-        selected: Option<(i64, &Path, &str, Option<&str>)>,
+        selected: Option<(i64, &archivefs_core::PersistedArchive, &str)>,
         activity: &mut Activity,
     ) -> bool {
         let context = ui.ctx().clone();
@@ -4572,7 +4572,8 @@ impl NativeWorkflows {
                 self.app.screenscraper_enrichment.is_running(),
             );
         });
-        if let Some((game_id, path, title, platform)) = selected {
+        if let Some((game_id, archive, title)) = selected {
+            let path = archive.absolute_path.as_path();
             self.select(path);
             let record = match &self.app.state {
                 LoadState::Ready(data) => data
@@ -4601,7 +4602,6 @@ impl NativeWorkflows {
                         crate::screenscraper_enrichment_page::EnrichmentSubject::from_library_row(
                             path.to_path_buf(),
                             title,
-                            platform,
                             existing.as_ref(),
                         )
                     },
@@ -4609,7 +4609,7 @@ impl NativeWorkflows {
                 );
                 if let Some(
                     crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply {
-                        archive_id,
+                        archive_id: _,
                         values,
                         receipt,
                     },
@@ -4621,8 +4621,15 @@ impl NativeWorkflows {
                     game_id,
                     existing.as_ref(),
                 ) {
-                    self.app
-                        .apply_screenscraper_enrichment(context, archive_id, values, receipt);
+                    // By id, and only if the game and its earlier accepted
+                    // metadata are still what the person saw.
+                    self.app.apply_screenscraper_enrichment_if_current(
+                        context,
+                        archive,
+                        existing.as_ref(),
+                        values,
+                        receipt,
+                    );
                     changed = self
                         .app
                         .feedback
