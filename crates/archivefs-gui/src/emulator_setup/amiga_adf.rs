@@ -154,10 +154,10 @@ pub(crate) fn launch_inputs(focused: &Path, platform: Option<&str>) -> Option<Ad
     }
 }
 
-/// A test's own made-up computer whose catalogues know no disk, for the thread
-/// of that test.
 #[cfg(test)]
 thread_local! {
+    /// A test's own made-up computer whose catalogues know no disk, for the thread
+    /// of that test.
     pub(crate) static UNKNOWN_TO_CATALOGUES: RefCell<Option<(AmigaProfileDiscoveryRoots, PathBuf)>> =
         const { RefCell::new(None) };
 }
