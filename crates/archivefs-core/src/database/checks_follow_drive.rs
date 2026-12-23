@@ -50,8 +50,8 @@ impl DriveRenumbered {
         recorded: Option<&SourceRootBinding>,
         current: &SourceRootBinding,
     ) -> Result<Option<Self>> {
-        let Some(recorded) = recorded
-            .filter(|known| known.device != current.device && known.same_storage(current))
+        let Some(recorded) =
+            recorded.filter(|known| known.device != current.device && known.same_storage(current))
         else {
             return Ok(None);
         };

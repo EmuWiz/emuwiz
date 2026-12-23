@@ -3890,14 +3890,15 @@ pub fn rebind_source_after_review_at(
                 catalogue_health::REBIND_REVIEW_AGAIN.into(),
             ));
         }
-        let made = create_verified_library_backup(database_path, "before-drive-number")
-            .map_err(|error| {
+        let made = create_verified_library_backup(database_path, "before-drive-number").map_err(
+            |error| {
                 ArchiveFsError::Database(format!(
                     "EmuWiz could not make a safety copy of the library first, so the folder was \
                      not confirmed and nothing was changed. Put this right, then confirm it \
                      again: {error}"
                 ))
-            })?;
+            },
+        )?;
         backup = Some(made);
     }
     let refused = match database.confirm_reviewed_storage(review, backup.as_ref()) {
