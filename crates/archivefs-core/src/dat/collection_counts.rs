@@ -420,6 +420,7 @@ fn count_gathered(
             ready: &ready,
             plan,
             arcade: arcade_sets.get(&archive.id).copied(),
+            system_known: platforms.contains_key(&archive.id),
             missing: archive.last_verified_missing_at.is_some() && {
                 let found = finding_at(&archive.absolute_path, storage);
                 missing_is_known(found.map(|(_, state)| state))
@@ -451,6 +452,7 @@ struct Facts<'a> {
     rows: &'a [SavedDatEvidenceRow],
     ready: &'a HashSet<i64>,
     plan: &'a super::reaudit::FirstMatchPlan,
+    system_known: bool,
     /// Checked as an arcade set, and whether that set is complete.
     arcade: Option<bool>,
     /// A scan found the file gone from this place, and its storage is there.
@@ -562,6 +564,7 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
         ready,
         plan,
         arcade,
+        system_known,
         missing,
         reason,
         later,
@@ -604,8 +607,13 @@ fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
             S::MissingProof | S::FileChanged | S::ContentUnconfirmed | S::CatalogueChanged
         )
     }) {
-        buckets.needs_checking_again += 1;
-        buckets.checked_again_later += usize::from(*later);
+        if *system_known {
+            buckets.needs_checking_again += 1;
+            buckets.checked_again_later += usize::from(*later);
+        } else {
+            // No check is possible, and none is planned, before that is set.
+            *buckets.waiting.entry(WaitingFor::SystemKnown).or_insert(0) += 1;
+        }
     } else if rows.iter().any(|row| row.status == S::FileUnavailable) {
         *buckets.waiting.entry(WaitingFor::FileAccess).or_insert(0) += 1;
     } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {

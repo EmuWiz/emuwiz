@@ -109,6 +109,36 @@ fn a_verified_game_stays_verified_when_its_set_was_audited_too() {
     assert_eq!(shown.checked_without_match, 0, "a set in an arcade list");
 }
 
+/// 102 such games were "still to check" for ever: nothing can check a game
+/// again before its system is known.
+#[test]
+fn an_outdated_result_of_a_game_without_a_system_waits_for_the_system() {
+    let f = library();
+    f.sized();
+    let registry = f.registry();
+    verify_games(
+        &f.db,
+        &BTreeSet::from([3]),
+        inputs_for(&registry, &f),
+        &TrustedRoots::none(),
+        &AtomicBool::new(false),
+        &|_| {},
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(&f.db).unwrap();
+    db.execute_batch("UPDATE library_dat_identities SET revision_marked_stale = 1")
+        .unwrap();
+    assert_eq!(counts(&f).needs_checking_again, 1, "with a system");
+    db.execute_batch("UPDATE platform_assignments SET is_current = 0 WHERE archive_id = 3")
+        .unwrap();
+    let c = counts(&f);
+    assert!(c.is_consistent(), "{c:?}");
+    assert_eq!(c.needs_checking_again, 0);
+    assert_eq!(c.waiting.get(&WaitingFor::SystemKnown), Some(&2));
+    let fix = c.by_game[&3].fix();
+    assert_eq!(fix, Some(crate::dat::game_check::CheckFix::SetSystem));
+}
+
 /// Tried today and not readable: not "ready to be checked", which would promise
 /// a check that waits for a day.
 #[test]
