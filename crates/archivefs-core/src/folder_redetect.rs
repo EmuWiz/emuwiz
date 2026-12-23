@@ -180,7 +180,7 @@ pub fn from_folder_names(
             None => true,
             Some((current, source)) => {
                 source == crate::unsystemed_folders::GUESS_SOURCE
-                    || (source == "folder_alias" && current != platform)
+                    || (source == "folder_alias" && *current != platform)
             }
         };
         if open {
