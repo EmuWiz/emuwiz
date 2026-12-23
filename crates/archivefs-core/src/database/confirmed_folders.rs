@@ -157,6 +157,88 @@ impl Database {
         }
     }
 
+    /// Gives each game the system its folder name names, when it has none or
+    /// only a guess from its path. Reads no game file. Returns what each game
+    /// had before, so [`Self::restore_before_folder_names`] can put it back.
+    pub fn set_from_folder_names(
+        &mut self,
+        names: &[(i64, String)],
+    ) -> Result<Vec<(i64, String, Option<(String, String)>)>> {
+        self.write_batch(|db| {
+            let mut done = Vec::new();
+            for (archive_id, platform) in names {
+                let previous = db.current_platform_assignment(*archive_id)?;
+                let open = match &previous {
+                    None => true,
+                    Some((_, source)) => source == crate::unsystemed_folders::GUESS_SOURCE,
+                };
+                if !open {
+                    continue;
+                }
+                db.connection
+                    .execute(
+                        "UPDATE platform_assignments SET is_current = 0 \
+                         WHERE archive_id = ?1 AND is_current = 1",
+                        params![archive_id],
+                    )
+                    .map_err(|error| db_error("failed to retire a system guess", error))?;
+                db.connection
+                    .execute(
+                        "INSERT INTO platform_assignments \
+                         (archive_id, platform, source, is_current, assigned_at) \
+                         VALUES (?1, ?2, 'folder_alias', 1, ?3)",
+                        params![archive_id, platform, super::now_utc_string()],
+                    )
+                    .map_err(|error| db_error("failed to record a folder-name system", error))?;
+                done.push((*archive_id, platform.clone(), previous));
+            }
+            Ok(done)
+        })
+    }
+
+    /// Takes back [`Self::set_from_folder_names`]: a game still on exactly the
+    /// system that call gave it goes back to what it had; any other game
+    /// (chosen, identified or changed since) is left alone. Returns how many
+    /// went back.
+    pub fn restore_before_folder_names(
+        &mut self,
+        items: &[(i64, String, Option<(String, String)>)],
+    ) -> Result<usize> {
+        self.write_batch(|db| {
+            let mut restored = 0;
+            for (archive_id, platform, previous) in items {
+                let current = db.current_platform_assignment(*archive_id)?;
+                if current.as_ref() != Some(&(platform.clone(), "folder_alias".to_string())) {
+                    continue;
+                }
+                db.connection
+                    .execute(
+                        "UPDATE platform_assignments SET is_current = 0 \
+                         WHERE archive_id = ?1 AND is_current = 1",
+                        params![archive_id],
+                    )
+                    .map_err(|error| db_error("failed to take back a folder-name system", error))?;
+                if let Some((old_platform, old_source)) = previous {
+                    db.connection
+                        .execute(
+                            "INSERT INTO platform_assignments \
+                             (archive_id, platform, source, is_current, assigned_at) \
+                             VALUES (?1, ?2, ?3, 1, ?4)",
+                            params![
+                                archive_id,
+                                old_platform,
+                                old_source,
+                                super::now_utc_string()
+                            ],
+                        )
+                        .map_err(|error| db_error("failed to restore a system guess", error))?;
+                }
+                restored += 1;
+            }
+            Ok(restored)
+        })
+    }
+
     /// Records `platform` as confirmed for this game's folder, unless the
     /// person chose a system for the game itself or stronger evidence says
     /// otherwise. Never replaces a stronger row.

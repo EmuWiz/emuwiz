@@ -976,7 +976,14 @@ pub const PLATFORMS: &[Platform] = &[
     Platform {
         id: "Commodore CDTV",
         display_name: "Commodore CDTV",
-        folder_aliases: &["cdtv", "commodorecdtv", "amigacdtv", "commodoreamigacdtv"],
+        folder_aliases: &[
+            "cdtv",
+            "commodorecdtv",
+            "amigacdtv",
+            "commodoreamigacdtv",
+            // A real collection folder name (`commodore-cdtv-champion-collection`).
+            "commodorecdtvchampioncollection",
+        ],
         filename_aliases: &[],
         strong_extensions: &[],
         weak_extensions: &["iso", "cue", "bin", "chd"],

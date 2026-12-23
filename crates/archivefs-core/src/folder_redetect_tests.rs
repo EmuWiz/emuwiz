@@ -1,0 +1,189 @@
+use super::*;
+
+struct Lib {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    db: Database,
+    db_path: PathBuf,
+    store: PathBuf,
+}
+
+impl Lib {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("games");
+        std::fs::create_dir_all(&root).unwrap();
+        let db_path = temp.path().join("lib.sqlite3");
+        let mut db = Database::open_or_create(&db_path).unwrap();
+        db.register_source_folders(std::slice::from_ref(&root))
+            .unwrap();
+        let store = folders::store_path(&db_path);
+        Lib {
+            _temp: temp,
+            root,
+            db,
+            db_path,
+            store,
+        }
+    }
+
+    fn game(&mut self, relative: &str, system: Option<(&str, &str)>) {
+        let path = self.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, relative.as_bytes()).unwrap();
+        let folder = self.db.list_source_folders().unwrap()[0].id;
+        let archive = crate::Archive::from_path_in_root(&path, &self.root).unwrap();
+        let id = self
+            .db
+            .upsert_archive(folder, &self.root, &archive)
+            .unwrap()
+            .archive_id;
+        if let Some((platform, source)) = system {
+            self.db.assign_platform(id, Some(platform), source).unwrap();
+        }
+    }
+
+    fn system_of(&self, relative: &str) -> Option<(String, String)> {
+        let path = self.root.join(relative);
+        self.db
+            .all_folder_games()
+            .unwrap()
+            .into_iter()
+            .find(|game| game.path == path)
+            .unwrap()
+            .current
+    }
+
+    fn look(&mut self) -> Option<Looked> {
+        look_again_if_due(&mut self.db, &self.db_path, &self.store).unwrap()
+    }
+}
+
+fn folder_alias(platform: &str) -> Option<(String, String)> {
+    Some((platform.to_string(), "folder_alias".to_string()))
+}
+
+#[test]
+fn a_folder_name_added_to_the_list_gives_its_games_a_system_once() {
+    let mut lib = Lib::new();
+    lib.game("dragon-32-slash-64/Game.cas", None);
+    lib.game("commodore-cdtv-champion-collection/Disc.chd", None);
+    // Names that do not say a system keep asking.
+    lib.game("roms/Thing.zip", None);
+    lib.game("Hacks/Thing.zip", None);
+    lib.game("ipf/Disk.ipf", None);
+    let looked = lib.look().expect("the first look is due");
+    assert_eq!(looked.set, 2);
+    assert_eq!(
+        lib.system_of("dragon-32-slash-64/Game.cas"),
+        folder_alias("Dragon / Tandy CoCo")
+    );
+    assert_eq!(
+        lib.system_of("commodore-cdtv-champion-collection/Disc.chd"),
+        folder_alias("Commodore CDTV")
+    );
+    for still_open in ["roms/Thing.zip", "Hacks/Thing.zip", "ipf/Disk.ipf"] {
+        assert_eq!(lib.system_of(still_open), None, "{still_open}");
+    }
+    // Nothing changed in the name list: no second look.
+    assert_eq!(lib.look(), None);
+}
+
+#[test]
+fn hardware_that_differs_from_a_shorter_name_still_asks() {
+    let mut lib = Lib::new();
+    lib.game("msx-turbo/Game.dsk", None);
+    lib.look();
+    assert_eq!(lib.system_of("msx-turbo/Game.dsk"), None);
+}
+
+#[test]
+fn a_choice_or_identification_is_never_touched() {
+    let mut lib = Lib::new();
+    lib.game("dragon-32-slash-64/Mine.cas", Some(("PSX", "manual")));
+    lib.game(
+        "dragon-32-slash-64/Header.cas",
+        Some(("NES", "header_identity")),
+    );
+    lib.game("dragon-32-slash-64/Open.cas", None);
+    let looked = lib.look().unwrap();
+    assert_eq!(looked.set, 1);
+    assert_eq!(
+        lib.system_of("dragon-32-slash-64/Mine.cas"),
+        Some(("PSX".into(), "manual".into()))
+    );
+    assert_eq!(
+        lib.system_of("dragon-32-slash-64/Header.cas"),
+        Some(("NES".into(), "header_identity".into()))
+    );
+}
+
+#[test]
+fn a_guess_from_the_path_gives_way_to_the_folder_name_and_undo_brings_it_back() {
+    let mut lib = Lib::new();
+    lib.game(
+        "dragon-32-slash-64/Guess.cas",
+        Some(("Xbox", crate::unsystemed_folders::GUESS_SOURCE)),
+    );
+    lib.game("dragon-32-slash-64/Open.cas", None);
+    let looked = lib.look().unwrap();
+    assert_eq!((looked.set, looked.replaced_guess), (2, 1));
+    assert_eq!(
+        lib.system_of("dragon-32-slash-64/Guess.cas"),
+        folder_alias("Dragon / Tandy CoCo")
+    );
+    assert_eq!(undoable(&lib.db_path), 2);
+    // One Undo takes the whole look back.
+    assert_eq!(undo(&mut lib.db, &lib.db_path).unwrap(), 2);
+    assert_eq!(
+        lib.system_of("dragon-32-slash-64/Guess.cas"),
+        Some((
+            "Xbox".into(),
+            crate::unsystemed_folders::GUESS_SOURCE.into()
+        ))
+    );
+    assert_eq!(lib.system_of("dragon-32-slash-64/Open.cas"), None);
+    assert_eq!(undoable(&lib.db_path), 0);
+}
+
+#[test]
+fn undo_leaves_a_game_changed_since_the_look() {
+    let mut lib = Lib::new();
+    lib.game("dragon-32-slash-64/A.cas", None);
+    lib.game("dragon-32-slash-64/B.cas", None);
+    lib.look().unwrap();
+    let id = lib
+        .db
+        .all_folder_games()
+        .unwrap()
+        .into_iter()
+        .find(|game| game.path.ends_with("A.cas"))
+        .unwrap()
+        .archive_id;
+    lib.db
+        .set_manual_platform_for_archives(&[id], "PSX")
+        .unwrap();
+    assert_eq!(undo(&mut lib.db, &lib.db_path).unwrap(), 1);
+    assert_eq!(
+        lib.system_of("dragon-32-slash-64/A.cas"),
+        Some(("PSX".into(), "manual".into()))
+    );
+    assert_eq!(lib.system_of("dragon-32-slash-64/B.cas"), None);
+}
+
+#[test]
+fn a_folder_the_person_confirmed_is_not_looked_at_again() {
+    let mut lib = Lib::new();
+    lib.game("dragon-32-slash-64/A.d64", None);
+    let folder = lib.root.join("dragon-32-slash-64");
+    folders::confirm(&mut lib.db, &lib.store, &[(folder, "Commodore 64".into())]).unwrap();
+    let before = lib.system_of("dragon-32-slash-64/A.d64");
+    lib.look();
+    assert_eq!(lib.system_of("dragon-32-slash-64/A.d64"), before);
+}
+
+#[test]
+fn the_table_version_is_stable_and_not_empty() {
+    assert_eq!(table_version(), table_version());
+    assert_eq!(table_version().len(), 16);
+}
