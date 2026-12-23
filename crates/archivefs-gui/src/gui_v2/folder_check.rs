@@ -982,6 +982,8 @@ impl App {
     /// the result and Undo.
     fn organise_panel(&mut self, ui: &mut egui::Ui, checking: bool) {
         use super::organise::Phase;
+        // The moves are planned from the library: not while it is read.
+        let loading = self.load_job.is_some();
         let left_here = &self.folder_check.left_here;
         let movable: Vec<Finding> = self
             .folder_check
@@ -1136,8 +1138,14 @@ impl App {
                 ui.horizontal(|ui| {
                     let total = summary.to_move + summary.to_unknown + folder_moves;
                     let label = format!("Move {total} game(s)");
-                    if ui.add_enabled(total > 0, egui::Button::new(label)).clicked() {
+                    if ui
+                        .add_enabled(total > 0 && !loading, egui::Button::new(label))
+                        .clicked()
+                    {
                         approve = true;
+                    }
+                    if loading {
+                        ui.label(super::library::APPLY_AFTER_LOADING);
                     }
                     if ui.button("Not now").clicked() {
                         discard = true;

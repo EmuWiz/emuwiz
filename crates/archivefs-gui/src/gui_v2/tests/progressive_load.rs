@@ -370,3 +370,206 @@ mod remembered_play {
         assert!(memory.is_none());
     }
 }
+
+#[test]
+fn completing_a_large_library_never_empties_the_shelf_and_keeps_the_focused_card() {
+    let context = egui::Context::default();
+    let mut first = Library::new(
+        (1..=10_001)
+            .map(|id| archive(id, &format!("Game {id:05}"), Some("SNES")))
+            .collect(),
+    );
+    first.mark_checks_pending();
+    let mut whole = first.clone();
+    whole.checks_done();
+    let mut app = fixture(&context);
+    app.artwork.index = Some(Arc::new(MediaIndex::default()));
+    app.router.current = Route::BrowsePlay;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.first_rows_arrived(id, Arc::new(first));
+    // The worker's filter answer for the first rows.
+    app.browse_play_indices();
+    app.indices = (0..app.library.games.len()).collect();
+    app.filter_dirty = None;
+    app.filter_inflight = false;
+    let shown = app.browse_play_indices();
+    assert_eq!(shown.len(), 10_001);
+    let focused = app.library.games[5_000].archive.id;
+    app.browse_play.focused_card = Some((egui::Id::new("card"), focused));
+
+    app.library_loaded(id, Arc::new(whole));
+    let kept = app.browse_play_indices();
+    assert_eq!(
+        kept.len(),
+        10_001,
+        "the shelf keeps its list until the new answer"
+    );
+    assert_eq!(
+        app.browse_play.focused_card.map(|(_, game)| game),
+        Some(focused)
+    );
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        !strings.iter().any(|s| s.contains("Updating results")),
+        "no empty shelf at completion"
+    );
+    assert!(
+        strings.iter().any(|s| s.starts_with("Game 0")),
+        "rows still drawn"
+    );
+}
+
+#[test]
+fn no_game_is_offered_for_an_online_lookup_until_its_verification_is_known() {
+    let context = egui::Context::default();
+    let mut first = Library::new(vec![
+        archive(1, "Known", Some("SNES")),
+        archive(2, "Mystery", None),
+    ]);
+    first.mark_checks_pending();
+    let mut app = fixture(&context);
+    app.library = Arc::new(first.clone());
+    app.loaded = true;
+    app.router.current = Route::Tool(crate::gui_v2::routes::ToolPage::UnknownGames);
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == crate::gui_v2::library::LOOKUP_AFTER_CHECKS)
+    );
+    assert!(
+        !strings.iter().any(|s| s.starts_with("Inventory:")),
+        "no list yet"
+    );
+
+    let mut failed = first;
+    failed.checks_failed();
+    app.library = Arc::new(failed);
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|s| s == crate::gui_v2::library::LOOKUP_AFTER_FAILED_CHECKS)
+    );
+    assert!(!strings.iter().any(|s| s.starts_with("Inventory:")));
+}
+
+#[test]
+fn a_load_that_stops_without_its_rest_still_stops_waiting_and_finds_no_duplicates_without_evidence()
+{
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(2));
+    let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
+    let mut app = fixture(&context);
+    // A start: no library on screen yet (the fixture has one).
+    app.loaded = false;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.load_job = Some(id);
+    sender
+        .send(super::backend::Event::FirstRows {
+            id,
+            library: Arc::new(first),
+        })
+        .unwrap();
+    app.poll(&context);
+    let pressed = app.library.games[0].archive.id;
+    crate::gui_v2::browse_play::remember_play(
+        &mut app.browse_play.play_after_checks,
+        pressed,
+        std::time::Instant::now(),
+        1,
+    );
+    // No RestFailed: the worker stopped (a panic) and only the error came.
+    sender
+        .send(super::backend::Event::Finished {
+            id,
+            outcome: Err("the background worker stopped".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert!(app.library.results_failed());
+    assert!(app.library.games.iter().all(|game| !game.checks_pending));
+    assert!(
+        app.browse_play.play_after_checks.is_none(),
+        "nothing starts"
+    );
+    // Nothing is compared without the saved evidence.
+    app.start_duplicate_scan();
+    assert!(app.duplicate_job.is_none());
+}
+
+#[test]
+fn a_game_installed_between_the_first_rows_and_completion_never_shows_or_starts_another_game() {
+    let context = egui::Context::default();
+    let mut first = Library::new(
+        (1..=50)
+            .map(|id| archive(id, &format!("Game {id:02}"), Some("SNES")))
+            .collect(),
+    );
+    first.mark_checks_pending();
+    // One more game listed (RPCS3 installed it): it sorts first, so every
+    // index the window holds would now name the game before it.
+    let mut games: Vec<_> = (1..=50)
+        .map(|id| archive(id, &format!("Game {id:02}"), Some("SNES")))
+        .collect();
+    games.insert(0, archive(100, "Game 00", Some("PS3")));
+    let mut whole = Library::new(games);
+    whole.checks_done();
+    assert!(!first.same_games_as(&whole));
+
+    let mut app = fixture(&context);
+    app.router.current = Route::BrowsePlay;
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    let number = app.library_number;
+    app.first_rows_arrived(id, Arc::new(first));
+    app.browse_play_indices();
+    app.indices = (0..app.library.games.len()).collect();
+    app.filter_dirty = None;
+    app.filter_inflight = false;
+    let selected = app.library.games[10].archive.id;
+    app.browse_play.focused_card = Some((egui::Id::new("card"), selected));
+    app.router.current = Route::Game(selected);
+
+    app.library_loaded(id, Arc::new(whole));
+    assert_eq!(
+        app.library_number,
+        number + 2,
+        "an ordinary reload, not in place"
+    );
+    assert!(
+        !app.browse_play.keep_list_until_answer,
+        "no old indices kept"
+    );
+    assert_eq!(
+        app.router.current,
+        Route::Game(selected),
+        "the same game stays open"
+    );
+    assert!(app.library.game(selected).is_some());
+    assert_eq!(
+        app.browse_play.focused_card.map(|(_, game)| game),
+        Some(selected)
+    );
+    // Whatever the shelf draws now indexes the new list; never the 50 old
+    // positions, which would name the game before each one.
+    let shown = app.browse_play_indices();
+    assert!(
+        shown.is_empty() || shown.len() == 51,
+        "shown {}",
+        shown.len()
+    );
+}
