@@ -1520,7 +1520,7 @@ mod tests {
                 combined.evidence_sources.push(evidence(
                     &file,
                     "Barbarian II",
-                    DatEcosystem::TOSEC,
+                    DatEcosystem::Tosec,
                 ));
             }
             let plan = build_rename_plan(
