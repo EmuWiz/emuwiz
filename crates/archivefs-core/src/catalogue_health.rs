@@ -21,7 +21,7 @@ pub(crate) use nested_area::{LiveArea, NestedBoundaryRecord, open_area, stable_i
 pub(crate) use path_probe::test_mounts;
 pub(crate) use path_probe::{
     BoundRoot, LINKED_ROOT_BUDGET, NestedState, directory_filesystem_type, directory_mount,
-    mount_ids_are_unique,
+    filesystem, mount_ids_are_unique,
 };
 
 use serde::{Deserialize, Serialize};
