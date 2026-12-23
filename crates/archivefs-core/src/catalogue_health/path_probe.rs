@@ -80,10 +80,11 @@ fn binding(file: &File) -> io::Result<SourceRootBinding> {
     })
 }
 
-/// The identity every folder's filesystem has for this test, so that a test of
-/// a proven drive does not depend on the machine (a container's overlay has none).
 #[cfg(test)]
 thread_local! {
+    /// The identity every folder's filesystem has for this test, so that a test
+    /// of a proven drive does not depend on the machine (a container's overlay
+    /// has none).
     pub(crate) static TEST_FILESYSTEM_ID: std::cell::Cell<Option<[u8; 8]>> =
         const { std::cell::Cell::new(None) };
 }
