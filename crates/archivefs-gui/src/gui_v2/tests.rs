@@ -13493,3 +13493,19 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
         }
     }
 }
+
+/// The kept member names follow the library itself, not its contents or
+/// address: the same library keeps its number, a replacement with the same
+/// games (a rename) gets a new one.
+#[test]
+fn the_save_centre_counts_a_replaced_library_as_new_even_with_the_same_games() {
+    let mut state = super::saves_states::SavesStatesState::default();
+    let first = Arc::new(Library::default());
+    let number = state.library_number(&first);
+    assert_eq!(state.library_number(&first), number);
+    let renamed = Arc::new(Library::default());
+    assert_ne!(state.library_number(&renamed), number);
+    drop(first);
+    let again = state.library_number(&renamed);
+    assert_eq!(state.library_number(&renamed), again);
+}

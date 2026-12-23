@@ -64,6 +64,12 @@ pub(super) struct SavesStatesState {
     /// (a rescan, an upgrade, a repair) means the matches and suggestions
     /// above are re-worked by a fresh inventory, never per frame.
     pub(super) matched_library: Option<usize>,
+    /// The library the worker's kept archive member names belong to, held
+    /// weakly so its memory (and address) cannot be reused by a later one,
+    /// and a number counted up whenever it is a different library: a scan,
+    /// a rename or any other replacement reads the names again.
+    pub(super) member_names_library: std::sync::Weak<super::library::Library>,
+    pub(super) member_names_number: u64,
     /// What an unmatched save's own contents suggest, read by the worker.
     pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
@@ -78,6 +84,24 @@ pub(super) struct SavesStatesState {
     pub(super) cheat_tracking_dismissed: std::collections::BTreeSet<String>,
     /// Saves the person may confirm as a game's, and those confirmed.
     pub(super) tracking: super::save_tracking::State,
+}
+
+impl SavesStatesState {
+    /// The number of `library` for the worker's kept member names: the same
+    /// while it is the same library, a new one when it was replaced.
+    pub(super) fn library_number(
+        &mut self,
+        library: &std::sync::Arc<super::library::Library>,
+    ) -> u64 {
+        if !std::ptr::eq(
+            self.member_names_library.as_ptr(),
+            std::sync::Arc::as_ptr(library),
+        ) {
+            self.member_names_library = std::sync::Arc::downgrade(library);
+            self.member_names_number = self.member_names_number.wrapping_add(1);
+        }
+        self.member_names_number
+    }
 }
 
 /// The card line for a save the player confirmed: their statement, not

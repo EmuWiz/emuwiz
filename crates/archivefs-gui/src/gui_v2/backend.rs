@@ -348,9 +348,10 @@ pub(super) enum Command {
         /// When the page asked: the log says how long the check waited in
         /// the queue before it started.
         queued_at: std::time::Instant,
-        /// Which loaded library `games` came from: archive member names read
-        /// for it are kept and reused until another library is loaded.
-        library_stamp: usize,
+        /// Which loaded library `games` came from (its number on the Saves
+        /// page): archive member names read for it are kept and reused until
+        /// another library is loaded.
+        library_stamp: u64,
         /// The library's games, for states matched by file name.
         games: Vec<archivefs_core::save_library::state_names::Candidate>,
         /// Each game's title, for saves whose name reads like a game's.
@@ -1629,40 +1630,80 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
     }
 }
 
+/// Archive member names, kept for the library they were read for.
+#[derive(Default)]
+struct KeptMemberNames {
+    library: Option<u64>,
+    keys: std::sync::Arc<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>,
+}
+
+impl KeptMemberNames {
+    /// The names for library number `library`: those kept when it is the
+    /// same library, otherwise `read` again. A failed read is not kept.
+    fn for_library(
+        &mut self,
+        library: u64,
+        read: impl FnOnce() -> Option<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>,
+    ) -> Option<std::sync::Arc<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>>
+    {
+        if self.library == Some(library) {
+            return Some(self.keys.clone());
+        }
+        let keys = std::sync::Arc::new(read()?);
+        self.library = Some(library);
+        self.keys = keys.clone();
+        Some(keys)
+    }
+}
+
+#[cfg(test)]
+mod kept_member_names_tests {
+    use super::KeptMemberNames;
+    use std::collections::HashMap;
+
+    /// ORACLE/review 2026-12-23: a rename keeps every game id, and a new
+    /// library could even reuse the old one's address; only its number says
+    /// it is another library. Names are read again for a new number, kept for
+    /// the same one, and a failed read is not kept.
+    #[test]
+    fn member_names_are_read_again_for_a_new_library_with_the_same_games() {
+        let mut kept = KeptMemberNames::default();
+        let mut reads = 0;
+        let mut read = || {
+            reads += 1;
+            Some(HashMap::new())
+        };
+        assert!(kept.for_library(1, &mut read).is_some());
+        assert!(kept.for_library(1, &mut read).is_some());
+        assert_eq!(reads, 1, "the same library is not read twice");
+        assert!(kept.for_library(2, &mut read).is_some());
+        assert_eq!(
+            reads, 2,
+            "a renamed library (same ids, new number) is read again"
+        );
+        assert!(kept.for_library(3, || None).is_none());
+        assert!(kept.for_library(3, &mut read).is_some());
+        assert_eq!(reads, 3, "a failed read is tried again");
+    }
+}
+
 /// The archive member names the library saved for `games`, read once per
-/// loaded library (`stamp`) and kept: reading them for 146,952 games took
-/// 1.4-2 s of every Save Centre check (2026-12-23). A new library reads them
-/// again; a failure is not kept, so the next check tries again.
+/// loaded library and kept: reading them for 146,952 games took 1.4-2 s of
+/// every Save Centre check (2026-12-23).
 #[cfg(not(test))]
 fn member_keys_for(
-    stamp: usize,
+    library: u64,
     games: &[archivefs_core::save_library::state_names::Candidate],
 ) -> Option<std::sync::Arc<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>> {
-    use std::hash::{Hash, Hasher};
-    type Kept = Option<(
-        (usize, u64),
-        std::sync::Arc<std::collections::HashMap<i64, archivefs_core::StoredMemberKey>>,
-    )>;
-    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
-    let ids: Vec<i64> = games.iter().map(|game| game.id).collect();
-    // The library's address alone could be reused by a later library, so
-    // its game ids are part of what is compared too.
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    ids.hash(&mut hasher);
-    let key = (stamp, hasher.finish());
-    if let Ok(kept) = KEPT.lock()
-        && let Some((seen, keys)) = kept.as_ref()
-        && *seen == key
-    {
-        return Some(keys.clone());
-    }
-    let path = default_database_path().ok()?;
-    let database = Database::open_read_only(&path).ok()?;
-    let keys = std::sync::Arc::new(database.stored_member_keys_for_archives(&ids).ok()?);
-    if let Ok(mut kept) = KEPT.lock() {
-        *kept = Some((key, keys.clone()));
-    }
-    Some(keys)
+    static KEPT: std::sync::Mutex<Option<KeptMemberNames>> = std::sync::Mutex::new(None);
+    let mut kept = KEPT.lock().ok()?;
+    kept.get_or_insert_with(KeptMemberNames::default)
+        .for_library(library, || {
+            let path = default_database_path().ok()?;
+            let database = Database::open_read_only(&path).ok()?;
+            let ids: Vec<i64> = games.iter().map(|game| game.id).collect();
+            database.stored_member_keys_for_archives(&ids).ok()
+        })
 }
 
 /// The Activity/notice text for a scan that saved but left folders, or
