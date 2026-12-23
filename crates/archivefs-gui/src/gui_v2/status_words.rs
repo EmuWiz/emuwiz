@@ -9,7 +9,10 @@ use super::library::Game;
 /// the same fact twice; anything else ("No catalogue match", "Ambiguous
 /// match", "Re-check needed", ...) is a different fact and stays visible.
 pub(super) fn dat_adds_something(status: &str, dat: &str) -> bool {
-    !(dat == "Not checked" || (dat == "Verified" && status == "Verified"))
+    // While checks run both halves read "Checking…": once is enough.
+    !(dat == "Not checked"
+        || (dat == "Verified" && status == "Verified")
+        || (dat == "Checking…" && status == "Checking…"))
 }
 
 /// The two facts behind the status, in plain words, for a hover text or
@@ -35,5 +38,6 @@ mod tests {
         assert!(dat_adds_something("Verified", "Ambiguous match"));
         assert!(dat_adds_something("Not verified", "Verified"));
         assert!(dat_adds_something("Verified", "Re-check needed"));
+        assert!(!dat_adds_something("Checking…", "Checking…"));
     }
 }
