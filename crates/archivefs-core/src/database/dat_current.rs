@@ -1063,7 +1063,7 @@ pub fn decide_verified_dat_name(rows: &[SavedDatNameRow]) -> VerifiedDatName {
         ) else {
             if row.person_choice {
                 return VerifiedDatName::NotUsable(
-                    "you chose this title yourself, and EmuWiz cannot name the file after it yet (Rename by rule can)"
+                    "you chose this title yourself, and the catalogue's file name for it was not saved. Undo your choice and choose again to read it"
                         .into(),
                 );
             }

@@ -4990,6 +4990,15 @@ fn enrichment_source(
     }
 }
 
+/// What a title choice was read from (see `Database::read_for_title_choice`).
+#[derive(Debug, Clone)]
+pub(crate) struct TitleChoiceRead {
+    catalogue_sha256: Option<String>,
+    matched_algorithm: Option<String>,
+    matched_value: Option<String>,
+    rom_name: Option<String>,
+}
+
 /// What [`Database::persist_library_dat_identity`] did with one per-item DAT
 /// identity result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5158,8 +5167,13 @@ fn persist_library_dat_identity_row_as(
         let Ok(mut chosen) = persisted.with_title_chosen(&choice.title, &choice.chosen_at) else {
             return Ok(LibraryDatIdentityPersistOutcome::SkippedProtectedPriorResult);
         };
-        // The file name found when the person chose stays with their choice.
-        if chosen.canonical.canonical_rom_name.is_none() {
+        // The file name found when the person chose stays with their choice,
+        // but only while the catalogue is the very one it was read from: a
+        // newer catalogue may spell it differently, and a wrong name would
+        // count as verified. Until it is read again the name is missing.
+        if chosen.canonical.canonical_rom_name.is_none()
+            && prior.source.catalogue_sha256 == persisted.source.catalogue_sha256
+        {
             chosen.canonical.canonical_rom_name = prior.canonical.canonical_rom_name.clone();
         }
         let ambiguous_facts = serde_json::to_vec(persisted).map_err(|error| {
@@ -9409,12 +9423,45 @@ impl Database {
         dat_source_id: &str,
         title: &str,
     ) -> Result<()> {
-        let now = now_utc_string();
         // The catalogue's own file name for this title is read before the
         // write lock is taken (it parses the catalogue file).
-        let rom_name =
+        let read = self.read_for_title_choice(archive_id, dat_source_id, title)?;
+        self.commit_title_choice(archive_id, dat_source_id, title, read)
+    }
+
+    /// What a choice is made from: the saved row as first read, and the
+    /// catalogue's own file name for the title found from that very row.
+    pub(crate) fn read_for_title_choice(
+        &self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+    ) -> Result<TitleChoiceRead> {
+        let saved =
             library_dat_identity_for_item_conn(&self.connection, archive_id, dat_source_id)?
-                .and_then(|saved| crate::dat::title_choice::catalogue_rom_name_for(&saved, title));
+                .ok_or_else(|| {
+                    ArchiveFsError::Database("This game has no saved check to choose from.".into())
+                })?;
+        let rom_name = crate::dat::title_choice::catalogue_rom_name_for(&saved, title);
+        Ok(TitleChoiceRead {
+            catalogue_sha256: saved.source.catalogue_sha256.clone(),
+            matched_algorithm: saved.hash_evidence.matched_algorithm.clone(),
+            matched_value: saved.hash_evidence.matched_value.clone(),
+            rom_name,
+        })
+    }
+
+    /// Writes the choice, only if the row is still the one the file name was
+    /// read for; otherwise the name could belong to another check.
+    pub(crate) fn commit_title_choice(
+        &mut self,
+        archive_id: i64,
+        dat_source_id: &str,
+        title: &str,
+        read: TitleChoiceRead,
+    ) -> Result<()> {
+        let now = now_utc_string();
+        let rom_name = read.rom_name.clone();
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -9423,6 +9470,14 @@ impl Database {
             .ok_or_else(|| {
                 ArchiveFsError::Database("This game has no saved check to choose from.".into())
             })?;
+        if existing.source.catalogue_sha256 != read.catalogue_sha256
+            || existing.hash_evidence.matched_algorithm != read.matched_algorithm
+            || existing.hash_evidence.matched_value != read.matched_value
+        {
+            return Err(ArchiveFsError::Database(
+                "The check changed, look again.".into(),
+            ));
+        }
         let mut chosen = existing
             .with_title_chosen(title, &now)
             .map_err(|refusal| ArchiveFsError::Database(refusal.message().to_string()))?;
@@ -25758,6 +25813,88 @@ echo "$out"
         /// A catalogue update (new digest, new audited file) that still lists the
         /// chosen entry must leave the row current with the choice kept, and Undo
         /// must still work; two copies of the same bytes choose independently.
+        #[test]
+        fn a_name_read_for_one_check_is_never_written_for_another_and_never_outlives_its_catalogue()
+        {
+            let (_root, mut database) = open("title-choice-name-tied");
+            let id = seed_archive(&database, "Zelda.nes");
+            let mut several = verified(
+                "no-intro-nes",
+                DatEcosystem::NoIntro,
+                Some("20240501"),
+                "Zelda (USA)",
+                DatAuditCompleteness::Exhaustive,
+            );
+            several.verification_state = DatVerificationState::AmbiguousMultipleCandidates {
+                algorithm: "SHA-1".into(),
+                candidate_count: 2,
+            };
+            several.canonical = DatCanonicalIdentity::default();
+            several.ambiguous_candidates = vec!["Zelda (USA)".into(), "Zelda (USA) (Rev 1)".into()];
+            several.matched_entries[0].rom_name = Some("Zelda (USA).nes".into());
+            let mut second = several.matched_entries[0].clone();
+            second.game_name = "Zelda (USA) (Rev 1)".into();
+            second.rom_name = Some("Zelda (USA) (Rev 1).nes".into());
+            several.matched_entries.push(second);
+            database.persist_library_dat_identity(id, &several).unwrap();
+
+            // R1: the check changes between the read and the write.
+            let read = database
+                .read_for_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            let mut other = several.clone();
+            other.source.catalogue_sha256 = Some("e".repeat(64));
+            database.persist_library_dat_identity(id, &other).unwrap();
+            let refused = database
+                .commit_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)", read)
+                .unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("The check changed, look again.")
+            );
+            assert!(
+                database
+                    .library_dat_identity_for_item(id, "no-intro-nes")
+                    .unwrap()
+                    .unwrap()
+                    .person_choice
+                    .is_none()
+            );
+
+            // R2: a choice with a file name, then a catalogue update that spells
+            // it differently: the old name is not carried over.
+            let read = database
+                .read_for_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)")
+                .unwrap();
+            database
+                .commit_title_choice(id, "no-intro-nes", "Zelda (USA) (Rev 1)", read)
+                .unwrap();
+            let stored = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.canonical.canonical_rom_name.as_deref(),
+                Some("Zelda (USA) (Rev 1).nes")
+            );
+            let mut updated = other.clone();
+            updated.source.catalogue_sha256 = Some("d".repeat(64));
+            for entry in &mut updated.matched_entries {
+                entry.rom_name = None;
+            }
+            database.persist_library_dat_identity(id, &updated).unwrap();
+            let after = database
+                .library_dat_identity_for_item(id, "no-intro-nes")
+                .unwrap()
+                .unwrap();
+            assert!(after.person_choice.is_some());
+            assert_eq!(
+                after.canonical.canonical_rom_name, None,
+                "a name from another catalogue must not count as current"
+            );
+        }
+
         #[test]
         fn a_kept_choice_follows_a_catalogue_update_and_copies_choose_alone() {
             let (_root, mut database) = open("title-choice-update");
