@@ -111,7 +111,15 @@ impl EmulatorReadinessState {
                 Vec::new(),
             ));
         }
-        super::readiness_input::xemu_roots_for_program(program, Vec::new())
+        // The managed copies Play counts too, so this page names the same
+        // drive Play uses (reviewer A).
+        super::readiness_input::xemu_roots_for_program(
+            program,
+            super::managed_appimage_explicit_executables(
+                &archivefs_core::diagnostics::profiles::discover_managed_appimage_installations(),
+                "xemu",
+            ),
+        )
     }
 
     /// Play's xemu roots now: the chosen copy, or the program setting.

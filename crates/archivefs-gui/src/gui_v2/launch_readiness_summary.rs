@@ -273,11 +273,13 @@ pub(crate) fn play_once_route<'plan>(
     })
 }
 
-/// The xemu program "Play once" offers on a held xemu card: the one other
-/// copy the chosen copy's refusal names. Used for this start only.
+/// The one-time xemu "Play once" offers on a held xemu card, with the
+/// button's label: the other xemu the card's text names. Used for this start
+/// only.
 #[must_use]
-pub(crate) fn xemu_once_program(plan: &LaunchPlan) -> Option<std::path::PathBuf> {
-    use crate::emulator_setup::chosen_copy;
+pub(crate) fn xemu_once_offer(
+    plan: &LaunchPlan,
+) -> Option<(archivefs_core::patch_manager::XemuOnce, String)> {
     plan.candidates.iter().find_map(|candidate| {
         let LaunchTarget::Standalone { adapter_id, .. } = &candidate.target else {
             return None;
@@ -285,10 +287,10 @@ pub(crate) fn xemu_once_program(plan: &LaunchPlan) -> Option<std::path::PathBuf>
         if adapter_id != "xemu" {
             return None;
         }
-        candidate.blockers.iter().find_map(|blocker| {
-            let (choice_id, program) = chosen_copy::offered_copy(&blocker.detail)?;
-            (choice_id == "xemu").then_some(program)
-        })
+        candidate
+            .blockers
+            .iter()
+            .find_map(|blocker| crate::emulator_setup::chosen_copy::xemu_once_from(&blocker.detail))
     })
 }
 
@@ -426,21 +428,24 @@ pub(crate) fn held_choice_gated(
         // chosen this emulator: say that, never that a chosen copy is gone.
         detail.to_owned()
     } else {
-        chosen_copy::held_sentence(display_name, detail)
+        if detail.starts_with(chosen_copy::XEMU_ASK_START) {
+            // Nothing is chosen and several are there: the question itself.
+            let mut question = detail.to_owned();
+            if let Some(first) = question.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            format!("{}.", question.trim_end_matches('.'))
+        } else {
+            chosen_copy::held_sentence(display_name, detail)
+        }
     };
     if let Some(own) = own {
         line.push_str(&format!(" {display_name}'s own check: {own}."));
     }
     // A held xemu: "Play once using <the other xemu>" (named by its place),
     // starting that one for this game once and saving nothing.
-    let play_once = play_once.or_else(|| {
-        xemu_once_program(plan).map(|program| {
-            (
-                format!("Play once using xemu at {}", program.display()),
-                format!("xemu-once:{}", program.display()),
-            )
-        })
-    });
+    let play_once = play_once
+        .or_else(|| xemu_once_offer(plan).map(|(_, label)| (label, "xemu-once".to_owned())));
     Some(HeldChoice {
         line,
         fixes,

@@ -709,14 +709,20 @@ pub fn xemu_for_disc(
         };
     }
     // Nothing chosen or remembered: "the only one" only when no other xemu
-    // setup exists that could be meant (a program that cannot be bound, or an
-    // AppImage known by its name only); otherwise the person is asked.
+    // exists at all, counting PROGRAMS (an xemu-kvm that has never been opened
+    // has no settings folder yet) and the Flatpak; otherwise the person is
+    // asked, with every xemu named (owner rule 2026-12-22).
     let nothing_chosen = remembered.is_none()
         && roots.explicit_executables.is_empty()
         && crate::emulator_install_choice::get("xemu").is_none()
         && crate::emulator_install_choice::choices_unreadable().is_none();
-    if nothing_chosen && eligible > 1 && found.len() <= 1 && !found.is_empty() {
-        return Err(which_xemu_question(&found));
+    if nothing_chosen {
+        let programs = crate::patch_manager::xemu_programs_found(roots);
+        let flatpak = found.iter().any(|one| is_flatpak_launcher(&one.executable));
+        let everything = programs.len() + usize::from(flatpak);
+        if everything > 1 || (eligible > 1 && found.len() <= 1 && !found.is_empty()) {
+            return Err(which_xemu_question_for(&programs, flatpak));
+        }
     }
     pick_xemu(found, remembered, &roots.explicit_executables)
 }
@@ -725,6 +731,40 @@ pub fn xemu_for_disc(
 /// one by its name and place, xemu-kvm first and marked "Recommended"
 /// (owner's preference); nothing is chosen or saved by this.
 fn which_xemu_question(found: &[Startable]) -> String {
+    let programs: Vec<PathBuf> = found
+        .iter()
+        .filter(|one| !is_flatpak_launcher(&one.executable))
+        .map(|one| one.executable.clone())
+        .collect();
+    let flatpak = found.iter().any(|one| is_flatpak_launcher(&one.executable));
+    which_xemu_question_for(&programs, flatpak)
+}
+
+fn is_flatpak_launcher(executable: &std::path::Path) -> bool {
+    executable.file_name().is_some_and(|name| name == "flatpak")
+}
+
+/// [`which_xemu_question`] for every program found and whether the Flatpak
+/// can be started.
+#[must_use]
+pub fn which_xemu_question_for(programs: &[PathBuf], flatpak: bool) -> String {
+    let mut found: Vec<Startable> = programs
+        .iter()
+        .map(|program| Startable {
+            profile_id: String::new(),
+            executable: program.clone(),
+        })
+        .collect();
+    if flatpak {
+        found.push(Startable {
+            profile_id: String::new(),
+            executable: "/usr/bin/flatpak".into(),
+        });
+    }
+    ask_text(&found)
+}
+
+fn ask_text(found: &[Startable]) -> String {
     let mut names: Vec<(bool, String)> = found
         .iter()
         .map(|one| {
@@ -765,8 +805,8 @@ struct Startable {
 
 /// Why a chosen xemu is not started: never another one in its place.
 const CHOSEN_XEMU_CANNOT_START: &str = "the xemu you chose cannot be started, so EmuWiz did not \
-     start another one: each xemu has its own virtual hard drive and saves. Fix it, play once \
-     with another xemu, or choose another in Emulator Setup";
+     start another one: each xemu has its own virtual hard drive and saves. Fix it, or choose \
+     another in Emulator Setup";
 
 /// The remembered xemu for this game, else the chosen one (a program in
 /// `chosen`, or the saved choice, which the finder has already narrowed

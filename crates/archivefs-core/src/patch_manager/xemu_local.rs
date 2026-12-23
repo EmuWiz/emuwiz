@@ -769,6 +769,17 @@ fn validate_profile(
     }
 }
 
+/// Every xemu program that is there, whatever settings folder it has (or
+/// not yet): so "the only xemu" is never judged from settings folders alone.
+/// With a program chosen it is only that one (see [`discover_executables`]).
+#[must_use]
+pub fn xemu_programs_found(roots: &XemuProfileDiscoveryRoots) -> Vec<PathBuf> {
+    discover_executables(roots)
+        .into_iter()
+        .map(|executable| executable.path)
+        .collect()
+}
+
 fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable> {
     // One-time choice: exactly that program (a Flatpak has none), whatever is
     // saved or found elsewhere.

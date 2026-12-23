@@ -2185,9 +2185,8 @@ impl NativeWorkflows {
         };
         // A held xemu card: "Play once using <the xemu found>". The program is
         // passed explicitly (never saved); the next plan and the start use it.
-        if let Some(program) = launch_readiness_summary::xemu_once_program(plan) {
-            self.app.emulator_readiness.xemu_once =
-                Some(archivefs_core::patch_manager::XemuOnce::Program(program));
+        if let Some((once, _)) = launch_readiness_summary::xemu_once_offer(plan) {
+            self.app.emulator_readiness.xemu_once = Some(once);
             // Plan and start are built again with the one-time program.
             self.launch_input_memo.forget();
             self.play_once_for = Some(game_id);

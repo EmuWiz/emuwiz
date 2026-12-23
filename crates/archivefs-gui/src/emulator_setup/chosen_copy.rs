@@ -243,10 +243,70 @@ pub(crate) fn gone_with_other_copy(
     )
 }
 
+/// The question text when more than one xemu is there and none is chosen.
+pub(crate) const XEMU_ASK_START: &str = "there is more than one xemu here";
+const ONCE_PROGRAM_AT: &str = " You can play once with the xemu at ";
+const ONCE_FLATPAK: &str = " You can play once with the xemu Flatpak.";
+const ONCE_SEVERAL: &str =
+    " More than one other xemu was found; open Emulator Setup to choose which one.";
+
+/// What the card says about playing once with another xemu: the one other
+/// that can start, with its drive named when it differs, or where to go when
+/// there are several. Empty when there is none.
+#[must_use]
+pub(crate) fn xemu_once_sentence(
+    others: &[archivefs_core::patch_manager::XemuOnce],
+    chosen_flatpak: bool,
+) -> String {
+    use archivefs_core::patch_manager::XemuOnce;
+    match others {
+        [] => String::new(),
+        [XemuOnce::Program(path)] => format!(
+            "{ONCE_PROGRAM_AT}{}.{}",
+            path.display(),
+            if chosen_flatpak {
+                " It uses xemu's own drive and saves, not the Flatpak's."
+            } else {
+                ""
+            }
+        ),
+        [XemuOnce::Flatpak] => format!("{ONCE_FLATPAK} It uses the Flatpak's own drive and saves."),
+        _ => ONCE_SEVERAL.to_owned(),
+    }
+}
+
+/// The one-time xemu a refusal's text offers, and the button's label.
+#[must_use]
+pub(crate) fn xemu_once_from(
+    detail: &str,
+) -> Option<(archivefs_core::patch_manager::XemuOnce, String)> {
+    use archivefs_core::patch_manager::XemuOnce;
+    if let Some((_, rest)) = detail.split_once(ONCE_PROGRAM_AT) {
+        let path = rest.split(". It uses ").next().unwrap_or(rest);
+        let path = path.strip_suffix('.').unwrap_or(path);
+        let note = if rest.contains("not the Flatpak's") {
+            " (its own drive and saves, not the Flatpak's)"
+        } else {
+            ""
+        };
+        return Some((
+            XemuOnce::Program(PathBuf::from(path)),
+            format!("Play once using xemu at {path}{note}"),
+        ));
+    }
+    detail.contains(ONCE_FLATPAK).then(|| {
+        (
+            XemuOnce::Flatpak,
+            "Play once using the xemu Flatpak (its own drive and saves)".to_owned(),
+        )
+    })
+}
+
 /// Whether a blocker's text is one of these refusals.
 #[must_use]
 pub(crate) fn is_refusal(detail: &str) -> bool {
-    (detail.starts_with(GONE_START) && detail.contains(" you chose "))
+    detail.starts_with(XEMU_ASK_START)
+        || (detail.starts_with(GONE_START) && detail.contains(" you chose "))
         || flatpak_not_startable(detail).is_some()
 }
 

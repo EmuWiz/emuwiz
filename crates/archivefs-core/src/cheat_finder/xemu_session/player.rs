@@ -231,7 +231,21 @@ pub fn start_for_player(
         // The Flatpak is started through `flatpak`, set below.
         PathBuf::from("/usr/bin/xemu")
     } else {
-        program(chosen).map_err(refusal)?
+        let program = program(chosen).map_err(refusal)?;
+        // The program Play would start for this game: the same one, or
+        // nothing starts (reviewer A: never another xemu than Play's).
+        if let Ok((play_profile, play_program)) = crate::launch::xemu_for_disc(&roots, None)
+            && play_profile == chosen.profile_id
+            && play_program != program
+        {
+            return Err(refusal(format!(
+                "Play would start the xemu at {}, not the one at {}. Nothing was started; \
+                 choose the one you play with in Emulator Setup",
+                play_program.display(),
+                program.display()
+            )));
+        }
+        program
     };
     let mut emulator = XemuEmulator::new(executable, files, RETAIL_RAM, title_id);
     if chosen.installation_type == XemuInstallationType::FlatpakUser {

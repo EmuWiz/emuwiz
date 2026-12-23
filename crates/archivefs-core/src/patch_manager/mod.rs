@@ -1243,7 +1243,7 @@ pub use xemu_local::{
     XemuProfileBlocker, XemuProfileBlockerKind, XemuProfileDiscovery, XemuProfileDiscoveryRoots,
     XemuProfileScope, XemuSystemFile, XemuSystemFileKind, XemuSystemFileState, XemuWarning,
     XemuWarningKind, discover_xemu_profiles, inspect_xemu_game, parse_xemu_version,
-    resolve_xemu_native_launch_binding,
+    resolve_xemu_native_launch_binding, xemu_programs_found,
 };
 pub use xenia_install_plan::{
     LoadedXeniaDestination, MAX_EXISTING_XENIA_PATCH_BYTES, MAX_STAGED_XENIA_PATCH_BYTES,
