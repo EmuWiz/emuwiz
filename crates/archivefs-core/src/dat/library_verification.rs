@@ -196,7 +196,7 @@ fn ext(path: &Path) -> String {
 /// Whether a game file can be compared with this entry: an ordinary file with
 /// an MD5 or SHA-1. A catalogue with no such entry verifies nothing.
 pub(crate) fn has_comparable_checksum(game: &super::model::DatGameEntry) -> bool {
-    game.roms.iter().any(|r| {
+    game.all_roms().any(|r| {
         r.loadflag.is_none()
             && (r.md5.is_some() || r.sha1.is_some())
             && !ext(Path::new(&r.name)).is_empty()
@@ -480,7 +480,7 @@ fn preview_verification(
     let formats: BTreeSet<_> = parsed
         .games
         .iter()
-        .flat_map(|g| &g.roms)
+        .flat_map(|g| g.all_roms())
         .filter(|r| r.loadflag.is_none() && (r.md5.is_some() || r.sha1.is_some()))
         .map(|r| ext(Path::new(&r.name)))
         .filter(|e| !e.is_empty())
@@ -488,7 +488,7 @@ fn preview_verification(
     let weak_formats: BTreeSet<_> = parsed
         .games
         .iter()
-        .flat_map(|g| &g.roms)
+        .flat_map(|g| g.all_roms())
         .filter(|r| r.loadflag.is_some() || (r.md5.is_none() && r.sha1.is_none()))
         .map(|r| ext(Path::new(&r.name)))
         .collect();

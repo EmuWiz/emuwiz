@@ -1876,7 +1876,7 @@ fn rom_kinds(resolved: &ResolvedCatalogue, platform: &str) -> BTreeSet<String> {
         .parsed
         .games
         .iter()
-        .flat_map(|game| &game.roms)
+        .flat_map(|game| game.all_roms())
         .filter_map(|rom| {
             Path::new(&rom.name)
                 .extension()

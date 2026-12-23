@@ -558,7 +558,7 @@ pub(super) fn explain(
     match game.dat_state {
         Some(LibraryDatState::NoMatch) => guidance(
             "No catalogue match",
-            "A saved audit found no match in the catalogue applicable to this game's system. This does not prove the file is corrupt. Re-check with the appropriate catalogue.",
+            "The catalogues installed for this game's system do not list this file. This does not prove the file is corrupt: the catalogue may simply not cover this kind of file. EmuWiz checks it again by itself when a catalogue is added or updated, so Re-check only helps if the file or a catalogue has changed. You can add a catalogue on the DATs & Verification page.",
             Action::Recheck,
         ),
         Some(

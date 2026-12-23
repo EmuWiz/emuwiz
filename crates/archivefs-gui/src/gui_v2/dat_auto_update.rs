@@ -471,6 +471,14 @@ pub(super) fn summary(outcomes: &Outcomes) -> (String, Option<String>, bool) {
 /// library or file that cannot be read leaves the sources as they are.
 fn add_lists_for_the_library() {
     use archivefs_core::dat::managed_sources as managed;
+    // The person's switch "Add compatible catalogues automatically": off
+    // means nothing is added, and nothing is recorded as offered.
+    let Ok(files) = Files::of_the_person() else {
+        return;
+    };
+    if !AutoState::load(&files.journal).is_ok_and(|state| state.enabled) {
+        return;
+    }
     let Some(owned) = archivefs_core::default_database_path()
         .ok()
         .and_then(|path| archivefs_core::Database::open_read_only(path).ok())

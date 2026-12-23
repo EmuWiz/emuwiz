@@ -6462,6 +6462,18 @@ impl DatSourcesPageState {
     /// Persists a new managed source immediately. Unlike local DAT sources,
     /// this configuration is not a draft: it grants only the fixed typed MAME
     /// descriptor authority, and must survive a restart before any download.
+    /// The managed sources as the file has them now: a background step (the
+    /// per-system lists added for the library) may have written to it while
+    /// this page was open, and saving the page's older copy would write
+    /// that back out. Falls back to the page's copy when the file cannot be
+    /// read (the caller's own save then reports the problem).
+    fn managed_sources_from_disk(&mut self) -> ManagedDatSources {
+        if let Ok(fresh) = load_managed_dat_sources_from(&self.managed_config_path) {
+            self.managed_sources = fresh;
+        }
+        self.managed_sources.clone()
+    }
+
     fn add_managed_mame_software_list(&mut self, authoritative_name: String) {
         self.managed_action_error = None;
         if self.managed_load_error.is_some() {
@@ -6471,7 +6483,7 @@ impl DatSourcesPageState {
             );
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if let Err(error) =
             next.add_mame_software_list(authoritative_name, ManagedDatUpdatePolicy::Automatic)
         {
@@ -6498,7 +6510,7 @@ impl DatSourcesPageState {
             );
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if next.remove_mame_software_list(authoritative_name).is_none() {
             return;
         }
@@ -6522,7 +6534,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         match next.set_update_policy(source_id, policy) {
             Ok(true) => self.save_managed_sources(next),
             Ok(false) => {}
@@ -6556,7 +6568,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         let result = match family {
             Family::MameLists => next.add_default_mame_software_lists().map(|_| ()),
             Family::RedumpBios => [
@@ -6589,7 +6601,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if let Err(error) = next.add_redump_bios(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
@@ -6601,7 +6613,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if next.remove_redump_bios(system).is_none() {
             return;
         }
@@ -6615,7 +6627,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if let Err(error) = next.add_redump_games(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
@@ -6627,7 +6639,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if next.remove_redump_games(system).is_none() {
             return;
         }
@@ -6641,7 +6653,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if let Err(error) = next.add_fbneo(ManagedDatUpdatePolicy::Manual) {
             self.managed_action_error = Some(error.to_string());
             return;
@@ -6653,7 +6665,7 @@ impl DatSourcesPageState {
         if !self.can_change_managed_sources() {
             return;
         }
-        let mut next = self.managed_sources.clone();
+        let mut next = self.managed_sources_from_disk();
         if next.remove_fbneo().is_none() {
             return;
         }

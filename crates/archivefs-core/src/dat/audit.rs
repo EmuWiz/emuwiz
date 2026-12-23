@@ -380,10 +380,6 @@ pub fn collect_crypto_candidates(known: &KnownFileEvidence, index: &DatIndex) ->
             _ => index.lookup_md5(&normalised),
         };
         for candidate in candidates {
-            // One file of a multi-file software-list game is not the game.
-            if index.is_part_of_a_set(candidate) {
-                continue;
-            }
             if cryptographic_hash_disagrees(known, candidate) {
                 contradicted.insert(candidate.key());
                 continue;
@@ -420,7 +416,19 @@ pub fn collect_crypto_candidates(known: &KnownFileEvidence, index: &DatIndex) ->
 }
 
 pub(crate) fn audit_one(known: &KnownFileEvidence, index: &DatIndex) -> AuditVerdict {
-    let crypto = collect_crypto_candidates(known, index);
+    let mut crypto = collect_crypto_candidates(known, index);
+    // One file of a multi-file software-list game is not the game. Only this
+    // single-file verdict drops such records: the set checks that read the
+    // same candidates (a ZIP holding all of a game's files) keep them.
+    crypto
+        .consistent
+        .retain(|record| !index.is_part_of_a_set(record));
+    crypto
+        .unverifiable
+        .retain(|(record, _)| !index.is_part_of_a_set(record));
+    if crypto.consistent.is_empty() {
+        crypto.algorithm = None;
+    }
     if !crypto.consistent.is_empty() {
         return handle_candidates(
             &crypto.consistent,
@@ -1422,6 +1430,14 @@ mod tests {
         ] {
             assert!(!verdict(sha(part), &index).is_confident(), "{part}");
         }
+        // The set checks (a ZIP holding all the game's files) still see the
+        // record: only the single-file verdict refuses it.
+        assert_eq!(
+            collect_crypto_candidates(&sha(SHA1_B), &index)
+                .consistent
+                .len(),
+            1
+        );
         // The same by CRC32 and by file name.
         let mut crc_part = listed_rom("disk1.bin", SHA1_B, None);
         crc_part.crc32 = Some("abcdef01".into());
@@ -1436,6 +1452,47 @@ mod tests {
             !matches!(by_name, AuditVerdict::FilenameOnly { .. }),
             "{by_name:?}"
         );
+    }
+
+    /// A software list as the parser really produces it (the ROMs sit in
+    /// the parts' data areas, not in the game's own list): the list is
+    /// usable for the library check and a whole single-file game verifies.
+    #[test]
+    fn a_parsed_software_list_is_usable_and_verifies_its_whole_file_games() {
+        use crate::dat::limits::DatLimits;
+        use crate::dat::parsers::logiqx::parse_logiqx;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gx4000.xml");
+        std::fs::write(
+            &path,
+            format!(
+                "<?xml version=\"1.0\"?>\n<!DOCTYPE softwarelist SYSTEM \"softwarelist.dtd\">\n\
+                 <softwarelist name=\"gx4000\" description=\"Invented cartridges\">\n\
+                 <software name=\"one\"><description>Game One</description><year>1990</year>\
+                 <publisher>Nobody</publisher><part name=\"cart\" interface=\"gx4000_cart\">\
+                 <dataarea name=\"rom\" size=\"131072\"><rom name=\"one.bin\" size=\"131072\" \
+                 crc=\"abcdef01\" sha1=\"{SHA1_A}\"/></dataarea></part></software>\n\
+                 <software name=\"two\"><description>Game Two</description><year>1991</year>\
+                 <publisher>Nobody</publisher><part name=\"cart\" interface=\"gx4000_cart\">\
+                 <dataarea name=\"rom\" size=\"131072\"><rom name=\"two.bin\" size=\"131072\" \
+                 sha1=\"{SHA1_B}\"/></dataarea></part></software>\n</softwarelist>\n"
+            ),
+        )
+        .unwrap();
+        let parsed = parse_logiqx(&path, DatLimits::default()).unwrap().dat;
+        assert_eq!(parsed.source.ecosystem, DatEcosystem::MAMESoftwareList);
+        assert!(
+            parsed
+                .games
+                .iter()
+                .all(crate::dat::library_verification::has_comparable_checksum),
+            "the list's ROMs are in the data areas and must count"
+        );
+        let index = DatIndex::build(&parsed);
+        let sha = |value: &str| file().with_sha1(value).with_size(131072);
+        assert!(verdict(sha(SHA1_A), &index).is_confident());
+        assert!(verdict(sha(SHA1_B), &index).is_confident());
+        assert!(!verdict(sha("9999999999999999999999999999999999999999"), &index).is_confident());
     }
 
     /// Another catalogue kind keeps its behaviour: a game of two files in an
