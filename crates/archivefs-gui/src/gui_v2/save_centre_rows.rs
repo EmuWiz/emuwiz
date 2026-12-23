@@ -40,26 +40,103 @@ pub(super) fn modified_times(records: &[PersistentStateRecord]) -> Modified {
 /// header, never from its size alone.
 pub(super) type CardLooks = BTreeMap<PathBuf, super::card_picture::CardLook>;
 
-/// Reads the header of each RetroArch memory card (a few kilobytes at most,
-/// nothing is written) and names its console. Worker thread only. A card
-/// whose kind cannot be told has no entry, so its row gets the neutral
-/// picture. Computed with every inventory, so a card that changed (or was
-/// replaced) is read again by the next refresh.
+/// What was known about a card file when its header was read: a changed
+/// length, time or file (inode) means the header is read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CardStamp {
+    length: u64,
+    modified_ns: i128,
+    inode: u64,
+}
+
+fn card_stamp(path: &std::path::Path) -> Option<CardStamp> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let modified_ns = match metadata.modified().ok()?.duration_since(UNIX_EPOCH) {
+        Ok(after) => i128::try_from(after.as_nanos()).ok()?,
+        Err(before) => -i128::try_from(before.duration().as_nanos()).ok()?,
+    };
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(CardStamp {
+        length: metadata.len(),
+        modified_ns,
+        inode,
+    })
+}
+
+type CardLookCache = std::sync::Mutex<
+    std::collections::HashMap<PathBuf, (CardStamp, Option<super::card_picture::CardLook>)>,
+>;
+
+/// Reads a card's header: `None` when the file could not be read at all
+/// (a drive that is away), which is never remembered as "unknown".
+fn read_card_header(
+    path: &std::path::Path,
+) -> Option<archivefs_core::memory_card_manager::CardFormat> {
+    std::fs::File::open(path).ok()?;
+    Some(archivefs_core::memory_card_manager::discovery::sniff_format(path))
+}
+
+/// Names the console of each RetroArch memory card from the card's own
+/// header (a few kilobytes, read-only, never its size alone). Worker thread
+/// only. The answer is kept by path, length, time and file identity: a card
+/// is read again only when one of those changed, so refreshing the Save
+/// Centre does not open every card again. The memory lasts as long as the
+/// program (no file on disk), so the first opening after a restart reads
+/// each card once. A card whose kind the header does not tell has no entry
+/// (its row shows the neutral card); a card that cannot be read is not
+/// remembered at all.
 pub(super) fn card_looks(records: &[PersistentStateRecord]) -> CardLooks {
+    static KEPT: std::sync::OnceLock<CardLookCache> = std::sync::OnceLock::new();
+    card_looks_with(
+        records,
+        KEPT.get_or_init(Default::default),
+        &read_card_header,
+    )
+}
+
+fn card_looks_with(
+    records: &[PersistentStateRecord],
+    kept: &CardLookCache,
+    read: &dyn Fn(&std::path::Path) -> Option<archivefs_core::memory_card_manager::CardFormat>,
+) -> CardLooks {
+    use archivefs_core::memory_card_manager::CardFormat;
     use archivefs_core::persistent_state_inventory::{PersistentStateType, StateEmulator};
-    records
-        .iter()
-        .filter(|record| {
-            record.emulator == StateEmulator::RetroArch
-                && record.state_type == PersistentStateType::MemoryCard
-        })
-        .filter_map(|record| {
-            let format = archivefs_core::memory_card_manager::discovery::sniff_format(&record.path);
-            let look = super::card_picture::CardLook::of(format);
-            (format != archivefs_core::memory_card_manager::CardFormat::NotACard)
-                .then(|| (record.path.clone(), look))
-        })
-        .collect()
+    let mut found = CardLooks::new();
+    for record in records.iter().filter(|record| {
+        record.emulator == StateEmulator::RetroArch
+            && record.state_type == PersistentStateType::MemoryCard
+    }) {
+        let Some(stamp) = card_stamp(&record.path) else {
+            continue;
+        };
+        let known = kept
+            .lock()
+            .ok()
+            .and_then(|kept| kept.get(&record.path).copied())
+            .filter(|(then, _)| *then == stamp)
+            .map(|(_, look)| look);
+        let look = match known {
+            Some(look) => look,
+            None => {
+                let Some(format) = read(&record.path) else {
+                    continue;
+                };
+                let look = (format != CardFormat::NotACard)
+                    .then(|| super::card_picture::CardLook::of(format));
+                if let Ok(mut kept) = kept.lock() {
+                    kept.insert(record.path.clone(), (stamp, look));
+                }
+                look
+            }
+        };
+        if let Some(look) = look {
+            found.insert(record.path.clone(), look);
+        }
+    }
+    found
 }
 
 /// The library game a save is verifiably tied to, for its name and cover.
@@ -296,8 +373,7 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             path
         };
-        // All three are 128 KiB, the size of both a PlayStation and a
-        // Dreamcast card.
+        // Both are 128 KiB, the size of a PlayStation and of a Dreamcast card.
         let mut ps1 = vec![0u8; 131_072];
         ps1[..2].copy_from_slice(b"MC");
         let mut vmu = vec![0u8; 131_072];
@@ -319,13 +395,81 @@ mod tests {
             other,
             save,
         ];
-        let looks = card_looks(&records);
+        let kept = CardLookCache::default();
+        let looks = card_looks_with(&records, &kept, &read_card_header);
         assert_eq!(looks.get(&ps1), Some(&CardLook::Ps1));
         assert_eq!(looks.get(&vmu), Some(&CardLook::Vmu));
         // A card that cannot be told has no entry (its row shows the neutral
         // card), and a game save is not read at all.
         assert_eq!(looks.len(), 2, "{looks:?}");
         assert!(!looks.contains_key(&blank));
+    }
+
+    #[test]
+    fn an_unchanged_card_is_not_opened_again_and_a_changed_one_is() {
+        use super::super::card_picture::CardLook;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("card.srm");
+        let mut ps1 = vec![0u8; 131_072];
+        ps1[..2].copy_from_slice(b"MC");
+        std::fs::write(&path, &ps1).unwrap();
+        let records = vec![record(&path, PersistentStateType::MemoryCard)];
+        let kept = CardLookCache::default();
+        let reads = std::cell::Cell::new(0);
+        let counting = |path: &std::path::Path| {
+            reads.set(reads.get() + 1);
+            read_card_header(path)
+        };
+        assert_eq!(
+            card_looks_with(&records, &kept, &counting).get(&path),
+            Some(&CardLook::Ps1)
+        );
+        assert_eq!(
+            card_looks_with(&records, &kept, &counting).get(&path),
+            Some(&CardLook::Ps1)
+        );
+        assert_eq!(
+            reads.get(),
+            1,
+            "an unchanged card is not opened a second time"
+        );
+        // The same size with other contents and a new time: looked at again.
+        let mut vmu = vec![0u8; 131_072];
+        let offset = archivefs_core::memory_card_manager::vmu::VMU_ROOT_OFFSET;
+        let mark = archivefs_core::memory_card_manager::vmu::VMU_ROOT_MARK;
+        vmu[offset..offset + mark.len()].copy_from_slice(&mark);
+        std::fs::write(&path, &vmu).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(
+            card_looks_with(&records, &kept, &counting).get(&path),
+            Some(&CardLook::Vmu)
+        );
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_card_that_could_not_be_read_is_not_remembered_as_unknown() {
+        use super::super::card_picture::CardLook;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("card.srm");
+        let mut ps1 = vec![0u8; 131_072];
+        ps1[..2].copy_from_slice(b"MC");
+        std::fs::write(&path, &ps1).unwrap();
+        let records = vec![record(&path, PersistentStateType::MemoryCard)];
+        let kept = CardLookCache::default();
+        // The drive is away while the card is looked at: no answer, none kept.
+        let away = |_: &std::path::Path| None;
+        assert!(card_looks_with(&records, &kept, &away).is_empty());
+        assert!(kept.lock().unwrap().is_empty());
+        // Back again: the right answer.
+        let looks = card_looks_with(&records, &kept, &read_card_header);
+        assert_eq!(looks.get(&path), Some(&CardLook::Ps1));
     }
 
     #[test]
