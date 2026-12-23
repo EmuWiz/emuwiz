@@ -2514,3 +2514,126 @@ fn a_new_drive_number_is_accepted_only_with_the_same_filesystem() {
         assert_eq!(begun.is_ok(), named && !other_filesystem, "{begun:?}");
     }
 }
+
+/// The journal as it would be had the drive had another number at the rename.
+/// Whether the filesystem has an identity of its own, which decides.
+fn recorded_with_another_number(f: &mut Fixture) -> bool {
+    let entry = &mut f.tx.entries[0];
+    entry.identity.dev += 1;
+    let sealed = sealed_binding(entry);
+    for side in ["old", "new"] {
+        let device = &mut sealed[side]["root_identity"]["device"];
+        *device = (device.as_u64().unwrap() + 1).into();
+    }
+    let id = sealed["old"]["root_identity"]["filesystem_id"]
+        .as_array()
+        .unwrap();
+    let named = id.iter().any(|byte| byte.as_u64() != Some(0));
+    crate::dat::rename_apply::write_journal(&f.journal(), &f.tx).unwrap();
+    named
+}
+
+fn sealed_binding(
+    entry: &mut crate::dat::rename_apply::model::TransactionEntry,
+) -> &mut serde_json::Value {
+    entry
+        .unknown
+        .get_mut(crate::database::organisation_paths::CATALOGUE_BINDING_KEY)
+        .unwrap()
+}
+
+#[test]
+fn a_rename_is_undone_after_its_drive_got_another_number() {
+    use std::os::unix::fs::MetadataExt;
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.apply().unwrap();
+    let named = recorded_with_another_number(&mut f);
+    let undone = f.undo();
+    assert_eq!(f.source.exists(), named, "{undone:?}");
+    assert_eq!(f.destination.exists(), !named);
+    if named {
+        assert_eq!(f.tx.state, TransactionState::RolledBack);
+        assert_eq!(f.path_id(&f.source), Some(f.id));
+        // The number of now is on record.
+        f.reload();
+        let live = std::fs::metadata(&f.source).unwrap().dev();
+        assert_eq!(f.tx.entries[0].identity.dev, live);
+    }
+}
+
+#[test]
+fn an_interrupted_rename_is_settled_after_its_drive_got_another_number() {
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.fault();
+    assert!(f.apply().is_err());
+    f.clear_fault();
+    f.reload();
+    let named = recorded_with_another_number(&mut f);
+    f.reconcile();
+    assert_eq!(f.tx.state == TransactionState::Applied, named);
+    // The record on disk and the one in hand are the same afterwards.
+    f.reconcile();
+    if named {
+        assert_eq!(f.path_id(&f.destination), Some(f.id));
+    }
+}
+
+/// Another filesystem at the same place, one without an identity, and a file
+/// with other content, even with the same inode, size and time.
+#[test]
+fn another_number_alone_proves_nothing() {
+    for case in ["another filesystem", "no identity", "other content"] {
+        let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+        f.apply().unwrap();
+        recorded_with_another_number(&mut f);
+        if case == "other content" {
+            let modified = std::fs::metadata(&f.destination)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let mut content = std::fs::read(&f.destination).unwrap();
+            content[0] ^= 1;
+            std::fs::write(&f.destination, content).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(&f.destination)
+                .unwrap();
+            file.set_modified(modified).unwrap();
+        } else {
+            let sealed = sealed_binding(&mut f.tx.entries[0]);
+            for side in ["old", "new"] {
+                let id = &mut sealed[side]["root_identity"]["filesystem_id"];
+                for byte in id.as_array_mut().unwrap() {
+                    *byte = if case == "no identity" {
+                        0.into()
+                    } else {
+                        (byte.as_u64().unwrap() ^ 1).into()
+                    };
+                }
+            }
+            crate::dat::rename_apply::write_journal(&f.journal(), &f.tx).unwrap();
+        }
+        let undone = f.undo();
+        assert!(f.destination.exists() && !f.source.exists(), "{case}");
+        assert_ne!(f.tx.state, TransactionState::RolledBack, "{case}");
+        if case != "other content" {
+            let error = undone.unwrap_err();
+            assert!(error.contains("connect the right one"), "{case}: {error}");
+        }
+    }
+}
+
+/// The rule looks at source folders only, so it costs no reading of games.
+#[test]
+fn drive_numbers_are_settled_without_looking_at_any_file() {
+    use crate::dat::rename_apply::drive_number::take_numbers_now;
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.apply().unwrap();
+    let before = f.tx.clone();
+    assert!(!take_numbers_now(&mut f.tx), "the numbers are the same");
+    assert_eq!(f.tx, before);
+    let named = recorded_with_another_number(&mut f);
+    std::fs::rename(&f.destination, f.temp.path().join("away")).unwrap();
+    assert_eq!(take_numbers_now(&mut f.tx), named);
+    assert_eq!(f.tx == before, named);
+}

@@ -39,6 +39,8 @@
 
 pub mod copy;
 pub(crate) mod dirsync;
+#[cfg(unix)]
+pub(crate) mod drive_number;
 pub mod exact_resume;
 pub mod executor;
 pub mod history;

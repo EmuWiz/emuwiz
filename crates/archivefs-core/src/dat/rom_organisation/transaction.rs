@@ -180,7 +180,8 @@ fn at_one_name_or_neither(entry: &crate::dat::rename_apply::model::TransactionEn
         #[cfg(unix)]
         let same_object = {
             use std::os::unix::fs::MetadataExt;
-            found.ino() == entry.identity.ino && found.dev() == entry.identity.dev
+            found.ino() == entry.identity.ino
+                && crate::dat::rename_apply::drive_number::on_recorded_drive(entry, found.dev())
         };
         #[cfg(not(unix))]
         let same_object = true;
@@ -1454,13 +1455,24 @@ fn refuse_to_separate_a_game_from_its_saves(transaction: &RenameTransaction) -> 
     if !has_saves {
         return Ok(());
     }
+    #[cfg(unix)]
+    let transaction = &*crate::dat::rename_apply::drive_number::with_numbers_now(transaction);
     for entry in &transaction.entries {
         if entry.state != EntryState::Applied {
             continue;
         }
-        let unchanged = capture_identity(&entry.destination_path)
-            .is_ok_and(|current| identity_matches(&entry.identity, &current));
-        if !unchanged {
+        let current = capture_identity(&entry.destination_path);
+        #[cfg(unix)]
+        if current.as_ref().is_ok_and(|current| {
+            crate::dat::rename_apply::drive_number::only_number_differs(&entry.identity, current)
+        }) {
+            return Err(format!(
+                "{}: {}. Nothing was undone.",
+                entry.destination_path.display(),
+                crate::dat::rename_apply::drive_number::UNPROVEN
+            ));
+        }
+        if !current.is_ok_and(|current| identity_matches(&entry.identity, &current)) {
             return Err(format!(
                 "{} has changed since the rename (a save changes when the game is played), so Undo would separate the game from its saves. Nothing was undone: the game and its saves keep the new name together. To go back to the old name, rename the game again.",
                 entry.destination_path.display()

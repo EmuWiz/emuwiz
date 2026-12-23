@@ -362,7 +362,7 @@ pub(crate) fn disc_sets_to_keep_by_metadata(
             let same = {
                 use std::os::unix::fs::MetadataExt;
                 now.ino() == known.ino
-                    && now.dev() == known.dev
+                    && super::drive_number::on_recorded_drive(entry, now.dev())
                     && now.mtime() == known.modified_unix
             };
             #[cfg(not(unix))]
@@ -595,7 +595,8 @@ fn split_disc_sets_on_disk(
         {
             use std::os::unix::fs::MetadataExt;
             std::fs::symlink_metadata(path).is_ok_and(|current| {
-                current.ino() == entry.identity.ino && current.dev() == entry.identity.dev
+                current.ino() == entry.identity.ino
+                    && super::drive_number::on_recorded_drive(entry, current.dev())
             })
         }
         #[cfg(not(unix))]
@@ -812,6 +813,13 @@ fn rollback_transaction_inner(
             },
             transaction: transaction.clone(),
         });
+    }
+
+    // A drive that has another number since is met with its number of now, on
+    // record before anything moves; every check below then stays as it is.
+    #[cfg(unix)]
+    if fence.is_some() && super::drive_number::take_numbers_now(transaction) {
+        persist(journal_dir, transaction, &mut fence)?;
     }
 
     // Reconcile any in-flight entries first: a crash can have left an entry
@@ -1604,6 +1612,10 @@ fn guarded_move_retry(entry: &super::model::TransactionEntry) -> Result<(), Stri
     }
     let current = capture_identity(&entry.destination_path)
         .map_err(|_| "the moved file at its recorded location cannot be identified".to_string())?;
+    #[cfg(unix)]
+    if super::drive_number::only_number_differs(&entry.identity, &current) {
+        return Err(super::drive_number::UNPROVEN.into());
+    }
     if !identity_matches(&entry.identity, &current) {
         return Err(
             "the file at the recorded location is no longer the one that was moved (identity changed)"
@@ -2158,6 +2170,13 @@ fn rollback_mutation(
                 "rollback refused: the destination no longer exists (it was changed externally)"
                     .to_string(),
             );
+        }
+        #[cfg(unix)]
+        Ok(current) if super::drive_number::only_number_differs(&entry.identity, &current) => {
+            return Err(format!(
+                "rollback refused: {}",
+                super::drive_number::UNPROVEN
+            ));
         }
         Ok(current)
             if !identity_matches(&entry.identity, &current)

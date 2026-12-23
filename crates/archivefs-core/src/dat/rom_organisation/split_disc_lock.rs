@@ -30,6 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::dat::rename_apply::drive_number::{identity_now, on_recorded_drive};
 use crate::dat::rename_apply::model::{
     EntryState, ObjectIdentity, RenameTransaction, TransactionEntry, TransactionOperation,
     TransactionState,
@@ -270,7 +271,10 @@ impl<'a> LaterMoves<'a> {
         not_before: u64,
     ) -> Trail<'a> {
         let mut at = start.to_path_buf();
-        let mut identity = &entry.identity;
+        // With the numbers the drives have now: a later step may have been
+        // recorded before or after a drive got another one.
+        let mut last = entry;
+        let mut identity = identity_now(entry);
         let mut not_before = not_before;
         let mut steps: Vec<Step<'a>> = Vec::new();
         let mut seen = BTreeSet::from([journal.transaction_id.clone()]);
@@ -294,13 +298,11 @@ impl<'a> LaterMoves<'a> {
             let matching: Vec<Step<'a>> = records
                 .iter()
                 .copied()
-                .filter(|step| {
-                    happened(step) && same_unchanged_file(identity, &step.entry.identity)
-                })
+                .filter(|step| happened(step) && same_unchanged_file(&identity, step.entry))
                 .collect();
             match matching.as_slice() {
                 [] => {
-                    if is_there_unchanged(&at, identity) {
+                    if is_there_unchanged(&at, last) {
                         return if steps.is_empty() {
                             Trail::None
                         } else {
@@ -311,7 +313,7 @@ impl<'a> LaterMoves<'a> {
                     // move of this file said to be undone, or a move of a
                     // file that is not this one as History recorded it.
                     if let Some(step) = records.first() {
-                        let why = if same_unchanged_file(identity, &step.entry.identity) {
+                        let why = if same_unchanged_file(&identity, step.entry) {
                             format!(
                                 "History operation {} {}",
                                 step.tx.transaction_id,
@@ -339,7 +341,8 @@ impl<'a> LaterMoves<'a> {
                     seen.insert(step.tx.transaction_id.clone());
                     steps.push(*step);
                     at = step.entry.destination_path.clone();
-                    identity = &step.entry.identity;
+                    last = step.entry;
+                    identity = identity_now(step.entry);
                     not_before = step.entry.applied_at_unix.unwrap_or(not_before);
                 }
                 several => {
@@ -360,14 +363,15 @@ impl<'a> LaterMoves<'a> {
 
 /// The same file (device and inode), not changed (kind, size, modification
 /// time): metadata only, the content is never read.
-fn same_unchanged_file(expected: &ObjectIdentity, recorded: &ObjectIdentity) -> bool {
+fn same_unchanged_file(expected: &ObjectIdentity, entry: &TransactionEntry) -> bool {
+    let recorded = &entry.identity;
     #[cfg(unix)]
     {
-        expected.dev == recorded.dev
-            && expected.ino == recorded.ino
+        expected.ino == recorded.ino
             && expected.kind == recorded.kind
             && expected.size_bytes == recorded.size_bytes
             && expected.modified_unix == recorded.modified_unix
+            && on_recorded_drive(entry, expected.dev)
     }
     #[cfg(not(unix))]
     {
@@ -376,16 +380,17 @@ fn same_unchanged_file(expected: &ObjectIdentity, recorded: &ObjectIdentity) -> 
     }
 }
 
-/// Whether the file recorded as `identity` is at `path` now, unchanged.
-fn is_there_unchanged(path: &Path, identity: &ObjectIdentity) -> bool {
+/// Whether the file recorded in `entry` is at `path` now, unchanged.
+fn is_there_unchanged(path: &Path, entry: &TransactionEntry) -> bool {
+    let identity = &entry.identity;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         std::fs::symlink_metadata(path).is_ok_and(|now| {
-            now.dev() == identity.dev
-                && now.ino() == identity.ino
+            now.ino() == identity.ino
                 && now.len() == identity.size_bytes
                 && now.mtime() == identity.modified_unix
+                && on_recorded_drive(entry, now.dev())
         })
     }
     #[cfg(not(unix))]
@@ -608,7 +613,7 @@ fn plan(
             if at_new {
                 if !renamed_stays
                     && let Fate::Here { .. } = fate
-                    && !is_there_unchanged(&entry.destination_path, &entry.identity)
+                    && !is_there_unchanged(&entry.destination_path, entry)
                 {
                     return Err(Blocker::Other(format!(
                         "{} has changed since History moved it",
@@ -631,7 +636,7 @@ fn plan(
                     return Err(Blocker::Occupied(entry.source_path.clone()));
                 }
                 if let Fate::Here { .. } = fate
-                    && !is_there_unchanged(&entry.destination_path, &entry.identity)
+                    && !is_there_unchanged(&entry.destination_path, entry)
                 {
                     return Err(Blocker::Other(format!(
                         "{} has changed since History moved it, so Undo of History operation {id} would keep this set where it is",
@@ -811,7 +816,7 @@ fn undo_would_work(
                         name(&entry.destination_path)
                     )));
                 }
-                if !on_trail && !is_there_unchanged(&entry.destination_path, &entry.identity) {
+                if !on_trail && !is_there_unchanged(&entry.destination_path, entry) {
                     return Err(Blocker::Other(format!(
                         "{} has changed or gone since History operation {} moved it, so its Undo would not finish",
                         entry.destination_path.display(),
@@ -887,9 +892,10 @@ fn own_impact(journal: &RenameTransaction, places: &[(&TransactionEntry, Option<
     // The other files are counted only when each is where the operation put
     // it, unchanged, with its old place free, as Undo needs; otherwise how
     // much of the operation Undo would put back cannot be told.
-    if !others.iter().all(|entry| {
-        is_there_unchanged(&entry.destination_path, &entry.identity) && free(&entry.source_path)
-    }) {
+    if !others
+        .iter()
+        .all(|entry| is_there_unchanged(&entry.destination_path, entry) && free(&entry.source_path))
+    {
         return Impact::Unknown;
     }
     let unrelated = others.len();
