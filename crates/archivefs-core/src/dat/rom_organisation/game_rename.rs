@@ -1402,6 +1402,14 @@ fn preview_game_rename_with(
     if current == new_file_name {
         return Err("That is already the game's file name.".into());
     }
+    // A 7z or RAR keeps the file name it has, typed names included (owner
+    // decision 26 Nov 2026). One game: its name, and its first bytes too.
+    if let Some(why) = crate::dat::rename_policy::keeps_its_name(source) {
+        return Err(format!(
+            "{}: {why}. Nothing was changed.",
+            crate::dat::rename_policy::KEEPS_ITS_NAME
+        ));
+    }
     let registered = database
         .find_archive_id_by_absolute_path(source)
         .map_err(|error| format!("could not read the library: {error}"))?
@@ -1520,6 +1528,19 @@ fn preview_game_rename_with(
         None
     };
     prepare_organisation_catalogue(&mut plan, database)?;
+    if let Some(entry) = plan
+        .entries
+        .first()
+        .filter(|entry| entry.status != OrganisationStatus::Suggested)
+    {
+        return Err(format!(
+            "{}. Nothing was changed.",
+            entry
+                .reason
+                .clone()
+                .unwrap_or_else(|| { "This rename cannot be done".to_string() })
+        ));
+    }
     let mut notes = vec![
         match &folder {
             Some(folder) => format!(
@@ -1853,12 +1874,42 @@ pub fn apply_game_rename_batch_in_group(
 ) -> Result<ApplyOutcome, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
-    let Some(first) = previews.first() else {
+    if previews.is_empty() {
         return Err("There is nothing to rename. Nothing was changed.".into());
-    };
+    }
     // Before anything is read or changed: the go-ahead must be for exactly
     // these previews, fresh, unused, with a History record writable.
     consume_approval(approval, previews, journal_dir)?;
+    // A 7z or RAR keeps its file name (owner decision 26 Nov 2026), whatever
+    // an old preview says: checked again here, by name and by content, on the
+    // apply side only (undo and recovery never come through here). The other
+    // games of the batch go through; a kept game's saves stay with it.
+    let kept = previews
+        .iter()
+        .filter(|preview| {
+            crate::dat::rename_policy::name_policy(&preview.source)
+                == crate::dat::rename_policy::NamePolicy::KeepsItsName
+        })
+        .count();
+    let allowed: Vec<&GameRenamePreview> = previews
+        .iter()
+        .copied()
+        .filter(|preview| {
+            crate::dat::rename_policy::name_policy(&preview.source)
+                == crate::dat::rename_policy::NamePolicy::MayRename
+        })
+        .collect();
+    let previews_all = previews;
+    let previews = allowed.as_slice();
+    let Some(first) = previews.first() else {
+        let why = previews_all
+            .iter()
+            .find_map(|preview| crate::dat::rename_policy::keeps_its_name(&preview.source))
+            .unwrap_or(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY);
+        return Err(format!(
+            "{kept} game(s) keep their file name: {why}. Nothing was changed."
+        ));
+    };
     let mut plan = first.plan.clone();
     let mut approved = BTreeSet::new();
     let mut roots = vec![first.source_root.clone()];

@@ -1602,3 +1602,44 @@ fn the_bulk_rename_gate_rereads_retroarch_at_most_every_interval() {
     assert_eq!(gate(&entry(&other)), None);
     assert_eq!(scans.get(), 1, "one scan for the whole interval");
 }
+
+/// A game that is really a 7z (the name says nothing) keeps its file name at
+/// Apply, so its saves keep theirs: saves follow only games that are renamed.
+#[test]
+fn the_saves_of_a_game_that_keeps_its_file_name_are_not_renamed() {
+    let mut lib = Lib::new();
+    let hero = lib.game("snes", "hero_final v2.sfc", "snes");
+    let plain = lib.game("snes", "plain.sfc", "snes");
+    // The "game" is a 7z under a plain name.
+    std::fs::write(&hero, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0]).unwrap();
+    let saves = lib.temp.path().join("saves");
+    std::fs::create_dir_all(saves.join("Snes9x")).unwrap();
+    std::fs::write(saves.join("Snes9x").join("hero_final v2.srm"), b"progress").unwrap();
+    std::fs::write(saves.join("Snes9x").join("plain.srm"), b"plain progress").unwrap();
+    let locations = RetroArchSaveLocations {
+        directories: vec![saves.clone()],
+        ..Default::default()
+    };
+    let plan = lib.plan(
+        OrganisationMode::RenameInPlace,
+        &[(&hero, "Hero (USA).sfc"), (&plain, "Plain (USA).sfc")],
+    );
+    let approved = approved_suggested(&plan);
+    let extra = bulk_save_entries(&lib.db, &plan, &approved, &locations).unwrap();
+    assert_eq!(
+        extra.entries.len(),
+        1,
+        "only the renamed game's save follows"
+    );
+    assert!(
+        extra
+            .entries
+            .iter()
+            .all(|entry| entry.source_path.to_string_lossy().contains("plain.srm"))
+    );
+    assert_eq!(
+        super::kept_file_names(&plan, &approved),
+        vec![hero.clone()],
+        "the kept game is named"
+    );
+}

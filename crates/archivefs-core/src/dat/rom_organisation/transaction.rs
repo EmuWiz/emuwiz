@@ -18,7 +18,7 @@
 //! filesystem the mutation is refused before anything happens.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use crate::safe_read::TrustedRoots;
@@ -35,7 +35,9 @@ use crate::dat::rename_apply::model::{
 use crate::dat::rename_apply::preflight::DirectoryPolicy;
 use crate::dat::rename_apply::rollback::{RollbackOutcome, rollback_transaction};
 
-use crate::dat::rom_organisation::model::{OrganisationMode, OrganisationPlan, OrganisationStatus};
+use crate::dat::rom_organisation::model::{
+    OrganisationMode, OrganisationPlan, OrganisationPlanEntry, OrganisationStatus,
+};
 
 /// Whether `transaction` was produced by the ROM Organisation page's rename or
 /// move workflow: the plain rename workflow, every entry a `RenameMove`, and
@@ -312,7 +314,36 @@ pub fn build_organisation_transaction(
 
 /// The refusal when Apply is cancelled while it is still reading files:
 /// nothing has been changed or journalled at that point.
+/// What the builder says when nothing approved is left to rename.
+pub const NO_APPROVED_ENTRIES: &str = "no approved Suggested entries in the plan";
+
 pub const BUILD_CANCELLED: &str = "the apply was cancelled before any file was changed";
+
+/// Whether this plan entry would give a 7z or RAR (by name or by content) another
+/// file name: such an entry is never part of a built transaction.
+fn entry_keeps_its_name(entry: &OrganisationPlanEntry) -> bool {
+    entry.destination_path.file_name() != entry.source_path.file_name()
+        && crate::dat::rename_policy::name_policy(&entry.source_path)
+            == crate::dat::rename_policy::NamePolicy::KeepsItsName
+}
+
+/// The approved games of `plan` that keep their file name because they are a 7z
+/// or RAR (decided as at Apply: by name and content). They are not in the
+/// transaction, and nothing that follows a rename (saves, playlists) may move.
+pub fn kept_file_names(
+    plan: &OrganisationPlan,
+    approved_sources: &BTreeSet<String>,
+) -> Vec<PathBuf> {
+    plan.entries
+        .iter()
+        .filter(|entry| entry.status == OrganisationStatus::Suggested)
+        .filter(|entry| {
+            approved_sources.contains(&entry.source_path.to_string_lossy().into_owned())
+        })
+        .filter(|entry| entry_keeps_its_name(entry))
+        .map(|entry| entry.source_path.clone())
+        .collect()
+}
 
 /// [`build_organisation_transaction`], checking `cancel` before each file it
 /// reads, so cancelling Apply during its (possibly rate-limited) read of every
@@ -343,6 +374,12 @@ pub fn build_organisation_transaction_cancellable(
             continue;
         }
         if entry.destination_path.as_os_str().is_empty() {
+            continue;
+        }
+        // Forward renames only (never undo or recovery): an old preview or a
+        // saved approval renames no 7z or RAR, by name or by content. The
+        // other files of the batch go through.
+        if entry_keeps_its_name(entry) {
             continue;
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -434,7 +471,7 @@ pub fn build_organisation_transaction_cancellable(
         });
     }
     if entries.is_empty() {
-        return Err("no approved Suggested entries in the plan".to_string());
+        return Err(NO_APPROVED_ENTRIES.to_string());
     }
     // `created_directories` is deliberately left empty here. Directories are
     // only ever recorded as EmuWiz-owned *after* `create_dir` succeeds (see
@@ -509,6 +546,22 @@ pub fn prepare_organisation_catalogue_with_platforms(
     database: &crate::Database,
     corrections: &std::collections::BTreeMap<std::path::PathBuf, PlatformCorrection>,
 ) -> Result<(), String> {
+    // A 7z or RAR keeps its file name: the row says so instead of reaching
+    // Apply and finding nothing left to do.
+    for entry in &mut plan.entries {
+        // By file name only: no file is opened while previewing (a library of
+        // many thousands). A 7z or RAR under a plain name is found at Apply.
+        if entry.status == OrganisationStatus::Suggested
+            && entry.destination_path.file_name() != entry.source_path.file_name()
+            && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name(&entry.source_path)
+        {
+            entry.status = OrganisationStatus::Unsupported;
+            entry.reason = Some(format!(
+                "{}: {why}",
+                crate::dat::rename_policy::KEEPS_ITS_NAME
+            ));
+        }
+    }
     // Rows blocked after planning (guard, name rules) block their whole set.
     super::disc_sets::hold_disc_sets_together(&mut plan.entries);
     // An evidence-first preview read no file, so it has no content proof to

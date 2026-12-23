@@ -139,6 +139,58 @@ pub(crate) fn confirm_removal(
     answer
 }
 
+pub(crate) const FINISH_REMOVAL_LABEL: &str = "Finish removing";
+
+pub(crate) fn finish_removal_question(game: &str, left: &Path, bytes: u64) -> (String, String) {
+    (
+        format!("Finish removing what is left for {game}?"),
+        format!(
+            "You asked EmuWiz to remove this before, and it did not finish. What is left{} \
+             is in {}. It may be incomplete, and removing it cannot be undone. The original \
+             game, your current saved disk and the other earlier ones are not affected.",
+            dosbox_overlay::least_left(bytes)
+                .map_or_else(String::new, |least| format!(" ({least})")),
+            left.display()
+        ),
+    )
+}
+
+/// The removals that did not end; the one the player wants to finish.
+pub(crate) fn show_removals(
+    ui: &mut egui::Ui,
+    removals: &[(PathBuf, u64)],
+    enabled: bool,
+) -> Option<PathBuf> {
+    let mut asked = None;
+    for (left, bytes) in removals {
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "A removal you confirmed for this game did not finish. What is left still uses {}.",
+                dosbox_overlay::least_left(*bytes).unwrap_or_else(|| "some space".into())
+            ));
+            if ui
+                .add_enabled(enabled, egui::Button::new("Finish removing…"))
+                .on_hover_text(left.display().to_string())
+                .clicked()
+            {
+                asked = Some(left.clone());
+            }
+        });
+    }
+    asked
+}
+
+/// What is said when something asked for was not done, or not completely.
+pub(crate) fn not_done(reason: &str) -> String {
+    let reason = reason.trim_end_matches('.');
+    if reason.contains(dosbox_overlay::PARTLY_REMOVED) {
+        return format!(
+            "The removal did not finish: {reason}. You can finish it on this game's page."
+        );
+    }
+    format!("That could not be done: {reason}. Nothing was deleted.")
+}
+
 const BY_RESET: &str = "set aside by Reset";
 const BY_START_AGAIN: &str = "set aside when you started again from a new original";
 const BY_EARLIER: &str = "set aside when an earlier one was brought back";
@@ -194,6 +246,20 @@ pub(crate) struct Shown {
     pub(crate) linked_to: Option<PathBuf>,
     /// Other library games that play the same saved disk.
     pub(crate) shared_with: Vec<PathBuf>,
+    /// What is left of removals that did not end, with sizes.
+    pub(crate) removals: Vec<(PathBuf, u64)>,
+}
+
+impl Shown {
+    fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            status: RowKeptStatus::Unavailable(reason.into()),
+            earlier: Vec::new(),
+            linked_to: None,
+            shared_with: Vec::new(),
+            removals: Vec::new(),
+        }
+    }
 }
 
 /// "A", "A, B", or three names and "and N more".
@@ -233,6 +299,8 @@ pub(crate) enum Action {
     Tick(PathBuf, bool),
     /// The player's confirmed, permanent removal of one earlier saved disk.
     Remove(PathBuf),
+    /// The rest of such a removal that did not end; confirmed again.
+    FinishRemoval(PathBuf),
 }
 
 /// A choice made in the "Earlier saved disks" list.
@@ -293,6 +361,8 @@ fn act(disks: &Disks<'_>, row: &Path, real: &Path, action: &Action) -> Result<St
         }
         Action::Remove(entry) => earlier::remove_earlier(disks.root, entry, disks.observer)
             .map(|removed| format!("Removed. {} was freed.", size_words(removed.bytes))),
+        Action::FinishRemoval(left) => earlier::finish_removal(disks.root, left)
+            .map(|removed| format!("Removed. {} was freed.", size_words(removed.bytes))),
         Action::Tick(entry, keep) => earlier::set_kept_by_player(entry, *keep).map(|()| {
             if *keep {
                 "Marked to keep.".to_owned()
@@ -316,22 +386,14 @@ pub(crate) fn perform(
             return (
                 None,
                 Shown {
-                    status: RowKeptStatus::Unavailable(reason),
                     earlier: earlier::earlier_of_row(disks.root, row),
-                    linked_to: None,
-                    shared_with: Vec::new(),
+                    ..Shown::unavailable(reason)
                 },
             );
         }
     };
-    let note = action.map(|action| {
-        act(disks, row, &real, action).unwrap_or_else(|reason| {
-            format!(
-                "That could not be done: {}. Nothing was deleted.",
-                reason.trim_end_matches('.')
-            )
-        })
-    });
+    let note = action
+        .map(|action| act(disks, row, &real, action).unwrap_or_else(|reason| not_done(&reason)));
     // A refresh holds the original's digest for the unchanged file; after
     // an action the original is read again.
     let status = if action.is_some() {
@@ -348,7 +410,9 @@ pub(crate) fn perform(
     // A shared saved disk's earlier ones are listed for every game that
     // plays it, whichever game moved them aside.
     let mut earlier = earlier::earlier_of_row(disks.root, row);
-    if let Some(key) = folder.and_then(|f| f.file_name()).and_then(|n| n.to_str()) {
+    let key = folder.and_then(|f| f.file_name()).and_then(|n| n.to_str());
+    let removals = earlier::unfinished_removals(disks.root, row, key);
+    if let Some(key) = key {
         for other in earlier::earlier(disks.root, key) {
             if !earlier.iter().any(|known| known.entry == other.entry) {
                 earlier.push(other);
@@ -367,6 +431,7 @@ pub(crate) fn perform(
         linked_to: (real.as_path() != row).then(|| real.clone()),
         status,
         earlier,
+        removals,
     };
     (note, shown)
 }
@@ -381,6 +446,8 @@ pub(crate) struct Panel {
     confirm_reset: bool,
     /// The earlier saved disk whose removal is being confirmed.
     confirm_remove: Option<PathBuf>,
+    /// The unfinished removal whose completion is being confirmed.
+    confirm_finish: Option<PathBuf>,
     /// The first look waits for the storage to be known to answer.
     waiting_for_storage: bool,
 }
@@ -407,12 +474,7 @@ impl Panel {
                     self.waiting_for_storage = true;
                 } else {
                     self.waiting_for_storage = false;
-                    self.shown = Some(Shown {
-                        status: RowKeptStatus::Unavailable(refused.sentence().to_owned()),
-                        earlier: Vec::new(),
-                        linked_to: None,
-                        shared_with: Vec::new(),
-                    });
+                    self.shown = Some(Shown::unavailable(refused.sentence()));
                 }
                 return;
             }
@@ -436,12 +498,7 @@ impl Panel {
                 ),
                 Err(reason) => (
                     None,
-                    Shown {
-                        status: RowKeptStatus::Unavailable(reason),
-                        earlier: Vec::new(),
-                        linked_to: None,
-                        shared_with: Vec::new(),
-                    },
+                    Shown::unavailable(reason),
                 ),
             };
                     let _ = sender.send(result);
@@ -465,12 +522,7 @@ impl Panel {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.job = None;
-                self.shown = Some(Shown {
-                    status: RowKeptStatus::Unavailable("the check stopped unexpectedly".into()),
-                    earlier: Vec::new(),
-                    linked_to: None,
-                    shared_with: Vec::new(),
-                });
+                self.shown = Some(Shown::unavailable("the check stopped unexpectedly"));
             }
         }
     }
@@ -717,6 +769,30 @@ pub(crate) fn show(
                         action = Some(Action::Remove(entry));
                     }
                     Some(false) => panel.confirm_remove = None,
+                    None => {}
+                }
+            }
+        }
+    }
+    let removals = panel
+        .shown
+        .as_ref()
+        .map(|shown| shown.removals.clone())
+        .unwrap_or_default();
+    if let Some(left) = show_removals(ui, &removals, idle) {
+        panel.confirm_finish = Some(left);
+    }
+    if let Some(left) = panel.confirm_finish.clone() {
+        match removals.iter().find(|(found, _)| *found == left) {
+            None => panel.confirm_finish = None,
+            Some((_, bytes)) => {
+                let question = finish_removal_question(&game_name(row), &left, *bytes);
+                match confirm_removal(ui.ctx(), &question, FINISH_REMOVAL_LABEL) {
+                    Some(true) => {
+                        panel.confirm_finish = None;
+                        action = Some(Action::FinishRemoval(left));
+                    }
+                    Some(false) => panel.confirm_finish = None,
                     None => {}
                 }
             }

@@ -76,6 +76,17 @@ def contacts(img, x0, x1, y0, y1, n, colour=(226, 182, 70)):
         rr(img, (a, y0, b, y0 + (y1 - y0) * 0.35), 8, (255, 232, 150))
 
 
+def inset(img, box, radius, fill, depth=10):
+    """A recessed field: shadow on its top-left rim, light on its bottom-right rim."""
+    l, t, r, b = box
+    rr(img, (l - depth, t - depth, r + depth, b + depth), radius + depth, (255, 255, 255, 70))
+    rr(img, (l - depth, t - depth, r + depth - 6, b + depth - 6), radius + depth, (0, 0, 0, 90))
+    rr(img, box, radius, fill)
+    sheen = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
+    ImageDraw.Draw(sheen).rounded_rectangle((l, t, r, t + (b - t) * 0.35), radius, fill=(255, 255, 255, 26))
+    img.alpha_composite(sheen)
+
+
 def cut_card(l, t, r, b, cut):
     return [(l + cut, t), (r, t), (r, b), (l, b), (l, t + cut)]
 
@@ -89,25 +100,35 @@ def label(img, box, colour, lines=0, ink=(255, 255, 255, 120)):
 
 
 def card_ps1(img):
-    # squat light-grey card, one big clipped corner, a ribbed grip edge, wide connector
-    pts = cut_card(190, 170, 834, 860, 190)
-    body(img, shape_mask(pts), (196, 200, 210), (128, 134, 150), (240, 244, 252), (150, 170, 255))
-    for i in range(6):
-        rr(img, (260 + i * 24, 214, 274 + i * 24, 300), 6, (150, 156, 172))
-    label(img, (270, 340, 754, 590), (78, 88, 128), 2, (210, 220, 255, 150))
-    rr(img, (250, 650, 774, 690), 12, (104, 110, 128))
-    contacts(img, 300, 724, 730, 840, 5)
+    # light grey, nearly square, all corners rounded; recessed label field high up,
+    # a stepped moulded grip at the connector end, no visible contacts
+    m = shape_mask(rrect=(210, 150, 814, 850), radius=120)
+    body(img, m, (214, 218, 226), (150, 156, 170), (250, 252, 255), (150, 170, 255))
+    inset(img, (290, 230, 734, 470), 34, (112, 122, 160))
+    rr(img, (330, 270, 560, 290), 10, (232, 236, 250))
+    rr(img, (330, 320, 500, 340), 10, (200, 208, 232))
+    ImageDraw.Draw(img).ellipse((640, 380, 700, 440), fill=(230, 170, 70))
+    for i, w in enumerate((520, 440, 360)):
+        y = 600 + i * 62
+        rr(img, (512 - w // 2, y, 512 + w // 2, y + 40), 14, (172, 178, 192))
+        rr(img, (512 - w // 2, y, 512 + w // 2, y + 14), 8, (236, 240, 248))
 
 
 def card_ps2(img):
-    # the PS1 card's squat, wide cousin in black: label field high up, fine ribs
-    pts = cut_card(190, 170, 834, 860, 190)
-    body(img, shape_mask(pts), (58, 60, 76), (16, 18, 28), (120, 132, 180), (70, 110, 255))
-    label(img, (270, 220, 754, 400), (28, 32, 54), 2, (150, 180, 255, 150))
-    for i in range(14):
-        rr(img, (262 + i * 34, 450, 276 + i * 34, 600), 6, (36, 40, 58))
-    rr(img, (250, 650, 774, 690), 12, (36, 40, 58))
-    contacts(img, 300, 724, 730, 840, 5)
+    # the PS1's family in matt black, closer to square (about 45 : 55), corners less
+    # round; a recessed label over the full width at the top, and a WIDE stepped
+    # connector lip across about two thirds of the bottom, set off below the body
+    lip = shape_mask(rrect=(350, 660, 674, 810), radius=24)
+    body(img, lip, (62, 64, 80), (22, 24, 32), (96, 106, 146), (80, 110, 255))
+    lip2 = shape_mask(rrect=(398, 770, 626, 850), radius=18)
+    body(img, lip2, (50, 52, 66), (16, 18, 26), (80, 90, 130), (80, 110, 255))
+    m = shape_mask(rrect=(250, 130, 774, 730), radius=62)
+    body(img, m, (70, 72, 84), (24, 26, 34), (124, 134, 172), (80, 110, 255))
+    inset(img, (300, 180, 724, 430), 24, (30, 34, 58))
+    rr(img, (350, 236, 640, 256), 10, (150, 176, 255))
+    rr(img, (350, 290, 560, 308), 9, (96, 116, 180))
+    rr(img, (330, 600, 694, 624), 9, (46, 48, 62))
+    rr(img, (330, 600, 694, 608), 4, (96, 100, 124))
 
 
 def card_vmu(img):
@@ -126,12 +147,15 @@ def card_vmu(img):
 
 
 def card_gamecube(img):
-    m = shape_mask(rrect=(200, 190, 824, 834), radius=110)
-    body(img, m, (150, 124, 226), (84, 60, 160), (214, 196, 255), (160, 120, 255))
-    label(img, (292, 280, 732, 560), (240, 236, 255), 2, (90, 70, 160, 170))
-    rr(img, (292, 630, 732, 740), 24, (60, 42, 120))
-    rr(img, (330, 664, 694, 706), 14, (226, 182, 70))
-    ImageDraw.Draw(img).rounded_rectangle((470, 190, 554, 240), 20, fill=(60, 42, 120))
+    # small and squat, light grey with rounded shoulders, a big label; purple is an accent
+    m = shape_mask(rrect=(160, 230, 864, 800), radius=150)
+    body(img, m, (226, 228, 236), (168, 172, 186), (252, 252, 255), (170, 150, 255))
+    inset(img, (240, 300, 784, 640), 46, (240, 236, 255))
+    rr(img, (300, 350, 640, 372), 11, (122, 96, 206))
+    rr(img, (300, 402, 560, 422), 10, (170, 150, 226))
+    ImageDraw.Draw(img).ellipse((672, 340, 744, 412), fill=(122, 96, 206))
+    rr(img, (240, 690, 784, 740), 22, (122, 96, 206))
+    rr(img, (440, 230, 584, 262), 14, (150, 154, 170))
 
 
 def card_n64(img):
@@ -180,23 +204,27 @@ def card_handheld(img):
 
 
 def card_psp(img):
-    # Memory-Stick-Duo-like stick: small, one clipped corner, notch tab, light label
-    pts = cut_card(250, 200, 774, 820, 130)
-    body(img, shape_mask(pts), (236, 240, 250), (150, 160, 190), (255, 255, 255), (170, 190, 255))
-    rr(img, (330, 280, 694, 470), 18, (60, 90, 190))
-    rr(img, (360, 316, 600, 334), 8, (210, 224, 255))
-    rr(img, (360, 360, 540, 378), 8, (210, 224, 255))
-    rr(img, (700, 520, 760, 600), 10, (110, 120, 150))
-    contacts(img, 320, 704, 690, 800, 10, (226, 182, 70))
+    # a slim stick, twice as tall as wide: white body, blue band across the top,
+    # a rounded body with only a small bevel; short dark contacts, not an SD card's
+    m = shape_mask(rrect=(330, 120, 694, 900), radius=70)
+    body(img, m, (240, 243, 252), (150, 162, 196), (255, 255, 255), (170, 190, 255))
+    rr(img, (330, 120, 694, 330), 70, (58, 96, 208))
+    rr(img, (330, 250, 694, 330), 0, (58, 96, 208))
+    rr(img, (380, 170, 560, 192), 10, (222, 232, 255))
+    ImageDraw.Draw(img).ellipse((596, 168, 650, 222), fill=(240, 244, 255))
+    rr(img, (386, 392, 638, 600), 22, (214, 222, 240))
+    rr(img, (420, 440, 600, 458), 9, (120, 136, 190))
+    rr(img, (420, 490, 560, 506), 8, (150, 164, 210))
+    contacts(img, 410, 614, 780, 846, 6, (96, 104, 132))
 
 
 def card_vita(img):
-    # much smaller than the PSP stick: a tiny near-black card, one clipped corner
-    pts = cut_card(372, 330, 652, 760, 70)
+    # smaller than the PSP stick: a near-black card, rounded, one clipped corner
+    pts = cut_card(340, 290, 684, 790, 80)
     body(img, shape_mask(pts), (70, 76, 96), (22, 26, 40), (150, 170, 230), (90, 140, 255))
-    rr(img, (410, 372, 614, 470), 12, (30, 36, 56))
-    rr(img, (428, 396, 540, 408), 6, (150, 190, 255))
-    contacts(img, 408, 616, 640, 720, 8, (200, 200, 214))
+    rr(img, (386, 340, 640, 470), 14, (30, 36, 56))
+    rr(img, (410, 372, 560, 388), 7, (150, 190, 255))
+    contacts(img, 392, 652, 632, 744, 8, (200, 200, 214))
 
 
 def card_floppy(img):

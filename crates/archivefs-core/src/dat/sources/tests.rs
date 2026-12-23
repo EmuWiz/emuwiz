@@ -3542,19 +3542,12 @@ fn combined_audit_verifies_a_supported_rar5_member_and_proposes_a_canonical_rena
     assert_eq!(plan.proposals.len(), 1);
     let proposal = &plan.proposals[0];
     assert!(proposal.is_outer_archive);
+    // Owner decision (26 Nov 2026): a RAR (or 7z) keeps the file name it has.
+    // The audit still verifies it; no rename is proposed, and the member's own
+    // name never becomes a target either.
     assert_eq!(
-        proposal.proposed_basename.as_deref(),
-        Some("Hello World (Demo).rar")
-    );
-    assert_ne!(
-        proposal.proposed_basename.as_deref(),
-        Some("helloworld.txt"),
-        "the RAR member's own filename must never become the rename target"
-    );
-    assert_ne!(
-        proposal.proposed_basename.as_deref().unwrap(),
-        "random-name.rar",
-        "the archive's own prior name must not leak into the proposal"
+        proposal.proposed_basename, None,
+        "a RAR archive keeps its file name"
     );
 }
 
@@ -3820,6 +3813,81 @@ fn combined_audit_zip_member_identity_and_rename_are_unaffected_by_rar_support()
         plan.proposals[0].proposed_basename.as_deref(),
         Some("Game (World).zip")
     );
+}
+
+/// A catalogue entry for one disk of several is no name for the archive,
+/// unless another catalogue lists the same file as the whole game.
+#[test]
+fn combined_audit_proposes_no_name_for_one_part_of_a_game() {
+    use crate::dat::rename_plan::{RenamePlanContext, build_rename_plan};
+    use std::io::Write;
+
+    let dir = temp();
+    let sha1 = "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3";
+    let list = |file: &str, name: &str| {
+        write(
+            dir.path(),
+            file,
+            &format!(
+                "clrmamepro (\n\tname \"Test\"\n)\n\ngame (\n\tname \"{name}\"\n\trom ( name \"{name}.rom\" size 4 sha1 {sha1} )\n)\n"
+            ),
+        )
+    };
+    let part = list("part.dat", "Game (Disk 1 of 2)");
+    let whole = list("whole.dat", "Game (World)");
+    let xml = write(
+        dir.path(),
+        "xml.dat",
+        &format!(
+            r#"<datafile><header><name>Test</name></header><game name="Game (Disk 1 of 2)"><rom name="Game (Disk 1 of 2).rom" size="4" sha1="{sha1}"/></game></datafile>"#
+        ),
+    );
+    let roms = dir.path().join("roms");
+    std::fs::create_dir(&roms).unwrap();
+    let mut writer =
+        zip::ZipWriter::new(std::fs::File::create(roms.join("random-name.zip")).unwrap());
+    writer
+        .start_file("game.rom", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(b"test").unwrap();
+    writer.finish().unwrap();
+
+    let proposed = |sources: Vec<CombinedDatAuditSource>| {
+        let request = CombinedDatAuditRequest {
+            sources,
+            scan_root: roms.clone(),
+            limits: DatLimits::default(),
+        };
+        let outcome = run_combined_dat_audit(&request).unwrap();
+        let context = RenamePlanContext { generation: 1 };
+        let plan = build_rename_plan(&outcome, &context, &no_cancel()).unwrap();
+        assert_eq!(plan.proposals.len(), 1);
+        let proposal = &plan.proposals[0];
+        assert_eq!(proposal.actionable, proposal.proposed_basename.is_some());
+        (
+            proposal.proposed_basename.clone(),
+            proposal.blockers.clone(),
+        )
+    };
+    let (name, _) = proposed(vec![combined_source("whole", whole)]);
+    assert_eq!(name.as_deref(), Some("Game (World).zip"));
+    let (name, why) = proposed(vec![combined_source("part", part.clone())]);
+    assert_eq!(name, None);
+    assert!(why[0].contains("whole game"), "{why:?}");
+    // Nor for one file of an entry that lists two.
+    let two = write(
+        dir.path(),
+        "two.dat",
+        &format!(
+            r#"<datafile><header><name>Test</name></header><game name="Game (World)"><rom name="Game (Track 01).bin" size="5" sha1="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/><rom name="Game (Track 02).bin" size="4" sha1="{sha1}"/></game></datafile>"#
+        ),
+    );
+    let (name, why) = proposed(vec![combined_source("two", two)]);
+    assert_eq!(name, None);
+    assert!(why[0].contains("whole game"), "{why:?}");
+    let both = vec![combined_source("part", part), combined_source("xml", xml)];
+    let (name, _) = proposed(both);
+    assert_eq!(name.as_deref(), Some("Game (Disk 1 of 2).zip"));
 }
 
 // ---------------------------------------------------------------------------

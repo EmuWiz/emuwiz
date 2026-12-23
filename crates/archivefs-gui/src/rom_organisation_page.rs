@@ -1248,6 +1248,9 @@ impl RomOrganisationPageState {
             return;
         }
         let mut approved = self.approved.clone();
+        // 7z and RAR archives keep their file names: named here, never counted
+        // as renamed, and nothing that follows a rename (saves) moves for them.
+        let kept = archivefs_core::dat::rom_organisation::kept_file_names(plan, &approved);
         // Each game's RetroArch saves are renamed with it, in this same
         // journalled transaction, so one Undo puts everything back.
         let saves = match bulk_guard::bulk_save_entries(&database, plan, &approved, &save_locations)
@@ -1275,7 +1278,7 @@ impl RomOrganisationPageState {
                 Ok(transaction) => transaction,
                 Err(error) => {
                     self.stopped = error == archivefs_core::dat::rom_organisation::BUILD_CANCELLED;
-                    self.error = Some(error);
+                    self.error = Some(bulk_build_error(error, &kept, self.stopped));
                     return;
                 }
             };
@@ -1327,6 +1330,13 @@ impl RomOrganisationPageState {
             &database,
         );
         self.record_apply_result(result, transaction);
+        if !kept.is_empty() {
+            let line = kept_names_line(&kept);
+            self.result_message = Some(match self.result_message.take() {
+                Some(message) => format!("{message} {line}"),
+                None => line,
+            });
+        }
     }
 
     /// Records one Apply outcome: complete only for a fully resolved batch,
@@ -2673,6 +2683,87 @@ pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
     }
 }
 
+/// What the person reads when building the batch failed: the real error first;
+/// the kept-files line only replaces "nothing approved left" (a batch of only
+/// files that keep their name), and is appended to any other error.
+fn bulk_build_error(error: String, kept: &[std::path::PathBuf], stopped: bool) -> String {
+    if stopped || kept.is_empty() {
+        return error;
+    }
+    let line = kept_names_line(kept);
+    if error == archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES {
+        format!("{line} Nothing was renamed.")
+    } else {
+        format!("{error}. {line}")
+    }
+}
+
+#[cfg(test)]
+mod bulk_build_error_tests {
+    use super::bulk_build_error;
+
+    fn kept() -> Vec<std::path::PathBuf> {
+        vec![std::path::PathBuf::from("/nonexistent/Game.7z")]
+    }
+
+    /// Only files that keep their name: the kept reason, not "nothing approved".
+    #[test]
+    fn only_kept_files_say_why_nothing_was_renamed() {
+        let said = bulk_build_error(
+            archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES.to_string(),
+            &kept(),
+            false,
+        );
+        assert!(said.contains("1 kept their file name"), "{said}");
+        assert!(said.contains("Nothing was renamed."), "{said}");
+        assert!(!said.contains("no approved"), "{said}");
+    }
+
+    /// Any other build error stays first: a changed ZIP is named, the kept
+    /// line only follows it.
+    #[test]
+    fn a_changed_zip_in_a_mixed_batch_is_still_named() {
+        let error = "source identity changed since preview: /roms/Changed.zip; regenerate the plan";
+        let said = bulk_build_error(error.to_string(), &kept(), false);
+        assert!(said.starts_with(error), "{said}");
+        assert!(said.contains("regenerate the plan"), "{said}");
+        assert!(said.contains("1 kept their file name"), "{said}");
+        assert_eq!(bulk_build_error(error.to_string(), &[], false), error);
+    }
+}
+
+/// "2 kept their file name" for the 7z and RAR archives of a batch, which are
+/// never renamed (only their library titles can change).
+fn kept_names_line(kept: &[std::path::PathBuf]) -> String {
+    let names: Vec<String> = kept
+        .iter()
+        .take(3)
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let more = kept.len().saturating_sub(names.len());
+    let mut reasons: Vec<&'static str> = kept
+        .iter()
+        .filter_map(|path| archivefs_core::dat::rename_policy::keeps_its_name(path))
+        .collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let why = match reasons.as_slice() {
+        [one] => format!(" ({one})"),
+        _ => String::new(),
+    };
+    format!(
+        "{} kept their file name{why}: {}{}.",
+        kept.len(),
+        names.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    )
+}
+
 /// A file name that is itself an archive (a nested container).
 fn is_container_name(path: &Path) -> bool {
     matches!(
@@ -2707,6 +2798,24 @@ pub(crate) fn choose_name(
     source: &Path,
 ) -> NameChoice {
     use archivefs_core::VerifiedDatName as V;
+    // Owner decision (26 Nov 2026, restored 23 Dec 2026): a 7z or RAR archive
+    // keeps the file name it has, whatever the catalogue or RomM say; only its
+    // library title can change (as a title only, from a verified name).
+    // Decided by name alone: no file is opened while previewing.
+    if archivefs_core::dat::rename_policy::name_policy_by_name(source)
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+    {
+        return NameChoice {
+            name: None,
+            source: NameSource::Original,
+            note: Some(format!(
+                "{}: {}",
+                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME,
+                archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY
+            )),
+            skipped_archive: true,
+        };
+    }
     let extension = |p: &Path| {
         p.extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -5848,7 +5957,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("RomM suggests"))
         );
-        // A 7z keeps its name; RomM is its fallback as before.
+        // A 7z keeps its name, whatever the catalogue or RomM say.
         let seven = Path::new("/roms/amiga/lemmings.7z");
         let choice = choose_name(member(), None, seven);
         assert_eq!((choice.name, choice.source), (None, NameSource::Original));
@@ -5856,13 +5965,13 @@ mod tests {
             choice
                 .note
                 .as_deref()
-                .is_some_and(|n| n.contains("file inside this archive"))
+                .is_some_and(|n| n.contains("the file keeps its name"))
         );
         assert!(choice.skipped_archive);
         let with_romm = choose_name(member(), Some("Lemmings.7z".into()), seven);
         assert_eq!(
-            (with_romm.name.as_deref(), with_romm.source),
-            (Some("Lemmings.7z"), NameSource::Romm)
+            (with_romm.name, with_romm.source),
+            (None, NameSource::Original)
         );
         // Even an inner .zip never renames the outer .zip.
         let inner_zip = V::Usable {

@@ -998,28 +998,20 @@ fn show_kept_storage(
             }
         });
     }
-    for (left, bytes) in &linked.removals {
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "A removal you confirmed for this game did not finish. What is left still uses {}.",
-                archivefs_core::launch::dosbox_folder_copy::size_words(*bytes)
-            ));
-            if ui
-                .button("Finish removing…")
-                .on_hover_text(left.display().to_string())
-                .clicked()
-            {
-                state.dosbox.confirm_remove = Some(Removal::Finish(left.clone()));
-            }
-        });
+    if let Some(left) = kept_disk::show_removals(ui, &linked.removals, true) {
+        state.dosbox.confirm_remove = Some(Removal::Finish(left));
     }
     match state.dosbox.confirm_remove.clone() {
         Some(Removal::Finish(path)) => {
             match linked.removals.iter().find(|(found, _)| *found == path) {
                 None => state.dosbox.confirm_remove = None,
                 Some((_, bytes)) => {
-                    let question = finish_removal_question(&game, &path, *bytes);
-                    match kept_disk::confirm_removal(ui.ctx(), &question, FINISH_REMOVAL_LABEL) {
+                    let question = kept_disk::finish_removal_question(&game, &path, *bytes);
+                    match kept_disk::confirm_removal(
+                        ui.ctx(),
+                        &question,
+                        kept_disk::FINISH_REMOVAL_LABEL,
+                    ) {
                         Some(true) => {
                             state.dosbox.confirm_remove = None;
                             asked = Some(KeptAction::FinishRemoval(path));
@@ -1100,21 +1092,6 @@ fn freed(bytes: u64) -> String {
     format!(
         "Removed. {} was freed.",
         archivefs_core::launch::dosbox_folder_copy::size_words(bytes)
-    )
-}
-
-const FINISH_REMOVAL_LABEL: &str = "Finish removing";
-
-fn finish_removal_question(game: &str, left: &Path, bytes: u64) -> (String, String) {
-    (
-        format!("Finish removing what is left for {game}?"),
-        format!(
-            "You asked EmuWiz to remove this before, and it did not finish. What is left ({}) \
-             is in {}. It may be incomplete, and removing it cannot be undone. The original \
-             game, your current changes and the other earlier saved disks are not affected.",
-            archivefs_core::launch::dosbox_folder_copy::size_words(bytes),
-            left.display()
-        ),
     )
 }
 

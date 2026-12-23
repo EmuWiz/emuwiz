@@ -1782,6 +1782,14 @@ mod first_matching {
         )
     }
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
     /// Building the list opens every installed catalogue. Once per catalogue
     /// looked up made the first count of a large set take minutes.
     #[test]
@@ -1902,7 +1910,8 @@ mod first_matching {
             assert_eq!(report.not_checked.len(), 1, "{report:#?}");
             assert_eq!(automatic_games(&f, inputs), 0, "answered, {lists} list(s)");
 
-            // The digest the version before this one kept with its answer.
+            // The digests earlier versions kept with their answer: from
+            // before the DIM comparison, and from its first version.
             let shas: Vec<(String, String)> = (0..lists)
                 .map(|n| {
                     let id = format!("x68k-{n}");
@@ -1910,32 +1919,34 @@ mod first_matching {
                     (id, digest(&path).unwrap())
                 })
                 .collect();
-            let old = if lists == 1 {
-                shas[0].1.clone()
+            let first = &shas[0].1;
+            let mut set = serde_json::json!({"platform": "Sharp X68000", "catalogues": shas});
+            let olds = if lists == 1 {
+                let dim = sha256_hex(format!("raw disks as DIM\n{first}").as_bytes());
+                [first.clone(), dim]
             } else {
-                use sha2::Digest;
-                let set = serde_json::json!({"platform": "Sharp X68000", "catalogues": shas});
-                sha2::Sha256::digest(serde_json::to_vec(&set).unwrap())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect()
+                let before = sha256_hex(&serde_json::to_vec(&set).unwrap());
+                set["raw_disks_as_dim"] = true.into();
+                [before, sha256_hex(&serde_json::to_vec(&set).unwrap())]
             };
-            let conn = rusqlite::Connection::open(&f.db).unwrap();
-            let changed = conn
-                .execute(
-                    "UPDATE dat_recheck_attempts SET catalogue_sha256 = ?1",
-                    [old],
-                )
-                .unwrap();
-            assert_eq!(changed, 1);
-            drop(conn);
-            assert_eq!(automatic_games(&f, inputs), 1, "{lists} list(s)");
-            read_all(&f, inputs);
-            assert_eq!(
-                automatic_games(&f, inputs),
-                0,
-                "second start, {lists} list(s)"
-            );
+            for old in olds {
+                let conn = rusqlite::Connection::open(&f.db).unwrap();
+                let changed = conn
+                    .execute(
+                        "UPDATE dat_recheck_attempts SET catalogue_sha256 = ?1",
+                        [old],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+                drop(conn);
+                assert_eq!(automatic_games(&f, inputs), 1, "{lists} list(s)");
+                read_all(&f, inputs);
+                assert_eq!(
+                    automatic_games(&f, inputs),
+                    0,
+                    "second start, {lists} list(s)"
+                );
+            }
         }
     }
 
@@ -3975,3 +3986,46 @@ mod bulk;
 mod counts;
 #[path = "reaudit/remote.rs"]
 mod remote;
+
+/// A person chose a title for bytes that fit two entries. A later re-check that
+/// finds the same bytes under the same entries again is not a contradiction of
+/// the saved match, and the game does not "need a choice": the choice stands.
+#[test]
+fn a_kept_title_choice_is_neither_a_contradiction_nor_a_game_needing_a_choice() {
+    let f = Fixture::legacy_library(2);
+    // The same bytes as game 0 are now also listed under a second title.
+    let dat = std::fs::read_to_string(&f.dat).unwrap();
+    let sha1: String = Sha1::digest(body(0))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let second = format!(
+        "<game name=\"Game 0000 (Rev 1)\"><rom name=\"Game 0000 (Rev 1).tap\" size=\"{}\" sha1=\"{sha1}\"/></game></datafile>",
+        body(0).len()
+    );
+    std::fs::write(&f.dat, dat.replace("</datafile>", &second)).unwrap();
+    // The saved match for game 0 is the person's choice of the first title.
+    let choice = r#"{"title":"Game 0000","offered":["Game 0000","Game 0000 (Rev 1)"],"chosen_at":"2026-12-23"}"#;
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE library_dat_identities \
+             SET facts_json = CAST(json_set(CAST(facts_json AS TEXT), '$.person_choice', json(?1)) AS BLOB) \
+             WHERE archive_id = 1",
+            [choice],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(conn);
+
+    let report = f.reaudit(2);
+    assert_eq!(
+        report.contradictions.len(),
+        0,
+        "{:?}",
+        report.contradictions
+    );
+    assert_eq!(report.ambiguous, 0);
+    // And the choice is still what is saved for that game.
+    assert_eq!(f.facts(1)["person_choice"]["title"], "Game 0000");
+}
