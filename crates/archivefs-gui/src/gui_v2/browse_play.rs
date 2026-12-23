@@ -989,7 +989,9 @@ impl App {
             (false, true) => "▶ More".to_string(),
             (false, false) => format!("▶ More · {}", marks.join(" · ")),
             (true, true) => "Fewer".to_string(),
-            (true, false) => format!("Fewer · {}", marks.join(" · ")),
+            // The opened row shows the choices themselves; repeating them in
+            // the label made it wrap onto a row of its own at 1920.
+            (true, false) => "Fewer".to_string(),
         };
         let button = ui.button(label).on_hover_text(
             "Collections, Favourites, One per Game, missing games and Library Views.",

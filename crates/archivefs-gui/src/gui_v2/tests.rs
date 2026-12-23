@@ -7398,6 +7398,10 @@ mod library_more_row {
             !find(&open, "View:").is_empty(),
             "opened More shows the View choices"
         );
+        assert!(
+            find(&open, "Fewer · One per Game").is_empty() && !find(&open, "Fewer").is_empty(),
+            "the open button says only Fewer: the row shows the choices"
+        );
     }
 }
 
