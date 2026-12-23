@@ -562,7 +562,10 @@ impl Command {
     /// running one gives up its kind once, so the newer one starts at once.
     fn replaces_parked(&self) -> bool {
         #[cfg(test)]
-        if matches!(self, Command::BesideBlock(_, _, "UntiedSaveCheck")) {
+        if matches!(
+            self,
+            Command::BesideBlock(_, _, "UntiedSaveCheck" | "SaveSnapshotHistory")
+        ) {
             return true;
         }
         matches!(
@@ -865,7 +868,7 @@ struct Queues {
     /// does not wait for a drive that hangs. One per kind at most.
     abandoned: std::collections::HashMap<&'static str, u64>,
     /// Commands beside the queue that have passed their wait and are running.
-    executing: usize,
+    running: std::collections::HashSet<u64>,
     /// The window is closing: nothing beside the queue starts any more.
     closed: bool,
     /// Commands beside the queue whose kind was busy when sent, oldest first,
@@ -884,8 +887,9 @@ struct Beside {
 }
 
 /// At most this many commands beside the queue run at once; more wait on
-/// their own threads (one per kind, two for a kind whose running check was
-/// replaced), never in the queue.
+/// their own threads, never in the queue. A check left behind (its kind
+/// given up) takes no place. Threads in all stay fixed: one per kind, plus
+/// one left behind for each of the two kinds that can be replaced.
 const BESIDE_AT_ONCE: usize = 4;
 
 impl Queues {
@@ -919,6 +923,15 @@ impl Queues {
         barrier.is_some_and(|barrier| self.unfinished.range(..=barrier).next().is_some())
     }
     /// The window is closing: nothing waits for anything any more.
+    /// Places among [`BESIDE_AT_ONCE`] taken: running commands, except one
+    /// that gave up its kind (a check no longer wanted that may hang). That
+    /// one never keeps a way out such as a save copy from starting.
+    fn places_taken(&self) -> usize {
+        self.running
+            .iter()
+            .filter(|id| !self.abandoned.values().any(|gone| gone == *id))
+            .count()
+    }
     fn close_beside(&mut self) {
         self.closed = true;
         self.parked.clear();
@@ -1044,7 +1057,7 @@ impl BesideLane {
                 let at = queues
                     .parked
                     .iter()
-                    .position(|parked| parked.command.replaces_parked());
+                    .position(|parked| parked.label == label && parked.command.replaces_parked());
                 at.and_then(|at| queues.parked.remove(at))
             } else {
                 None
@@ -1058,6 +1071,8 @@ impl BesideLane {
                 queues.abandoned.insert(label, holder);
                 queues.beside.insert(label, id);
                 to_start = Some(beside);
+                // Its place is free now.
+                self.settled.notify_all();
             } else {
                 queues.parked.push_back(beside);
             }
@@ -1093,7 +1108,7 @@ impl BesideLane {
         let started = std::thread::Builder::new().spawn_worker_thread(move || {
             let mut held = lane.lock();
             while !held.closed
-                && (held.earlier_unfinished(barrier) || held.executing >= BESIDE_AT_ONCE)
+                && (held.earlier_unfinished(barrier) || held.places_taken() >= BESIDE_AT_ONCE)
             {
                 held = lane
                     .settled
@@ -1106,7 +1121,7 @@ impl BesideLane {
                 lane.release(label, id, false);
                 return;
             }
-            held.executing += 1;
+            held.running.insert(id);
             drop(held);
             if lane.answers.send(Event::Started(id)).is_err() {
                 // The window has closed: nothing may begin now.
@@ -1141,7 +1156,7 @@ impl BesideLane {
     fn release(&self, label: &'static str, id: u64, ran: bool) {
         let mut queues = self.lock();
         if ran {
-            queues.executing -= 1;
+            queues.running.remove(&id);
         }
         if queues.abandoned.get(label) == Some(&id) {
             queues.abandoned.remove(label);

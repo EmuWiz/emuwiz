@@ -3399,6 +3399,7 @@ impl App {
                                     // Only the read asked for last: one for a game
                                     // left behind (replaced) is never shown.
                                     let current = panel.history_job == Some(id);
+                                    let game = panel.history_game;
                                     if current {
                                         panel.history_job = None;
                                         panel.history_game = None;
@@ -3413,6 +3414,7 @@ impl App {
                                         && panel.loaded_for.is_some()
                                     {
                                         panel.report = Some(report);
+                                        panel.report_game = game;
                                     } else {
                                         panel.loaded_for = None;
                                     }
@@ -3432,9 +3434,17 @@ impl App {
                                     self.settle_save_step(id, message, ok);
                                 }
                                 Payload::NotWanted => {
-                                    let untied = &mut self.saves_states.snapshots.untied;
-                                    if untied.job == Some(id) {
-                                        untied.job = None;
+                                    let snapshots = &mut self.saves_states.snapshots;
+                                    if snapshots.untied.job == Some(id) {
+                                        snapshots.untied.job = None;
+                                    }
+                                    // A history read that never began: the game it
+                                    // was for is read again when it is opened.
+                                    if snapshots.history_job == Some(id) {
+                                        snapshots.history_job = None;
+                                        snapshots.history_game = None;
+                                        snapshots.history_started = None;
+                                        snapshots.loaded_for = None;
                                     }
                                     self.activity.supersede(
                                         id,
@@ -3829,8 +3839,10 @@ impl App {
                                 self.saves_states.loading = false;
                             }
                             if self.saves_states.snapshots.history_job == Some(id) {
-                                self.saves_states.snapshots.history_job = None;
-                                self.saves_states.snapshots.history_game = None;
+                                let snapshots = &mut self.saves_states.snapshots;
+                                snapshots.history_job = None;
+                                snapshots.history_game = None;
+                                snapshots.history_failed = Some(error.clone());
                             }
                             // A failed check no longer says "checking". No
                             // result is kept; it is asked again once another game

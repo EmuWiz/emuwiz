@@ -182,6 +182,12 @@ pub(super) struct SnapshotPanelState {
     /// (game, inventory generation) the current report belongs to.
     pub(super) loaded_for: Option<(i64, u64)>,
     pub(super) report: Option<SnapshotReport>,
+    /// The game `report` was read for: another game's report is never shown
+    /// (its kept saves could otherwise be restored from this game's page).
+    pub(super) report_game: Option<i64>,
+    /// Why the last history read failed: said with "Try again" (it is not
+    /// read again by itself).
+    pub(super) history_failed: Option<String>,
     pub(super) history_job: Option<u64>,
     /// When the history read now running began: Restore and Undo wait for it
     /// only [`HISTORY_HOLDS_BUTTONS`], never for a drive that does not answer.
@@ -753,9 +759,15 @@ pub(super) fn ensure_history(
     let Some(root) = panel.root() else {
         return;
     };
+    if panel.report_game != Some(game_id) {
+        panel.report = None;
+        panel.report_game = None;
+    }
+    panel.history_failed = None;
     panel.loaded_for = Some((game_id, generation));
     if targets.is_empty() && game_content.is_none() {
         panel.report = Some(SnapshotReport::default());
+        panel.report_game = Some(game_id);
         return;
     }
     app.start_snapshot_history(root, targets, game_content);
@@ -834,6 +846,20 @@ pub(super) fn show(
         .as_ref()
         .and_then(|report| report.records.get(&record.path));
     let Some(record_snapshots) = record_snapshots else {
+        if let Some(why) = panel.history_failed.clone().filter(|_| !busy) {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!(
+                    "This save's snapshots could not be checked. Nothing was changed. {why}"
+                ));
+                if ui.button("Try again").clicked() {
+                    let panel = &mut app.saves_states.snapshots;
+                    // Read again on the next frame.
+                    panel.loaded_for = None;
+                    panel.history_failed = None;
+                }
+            });
+            return;
+        }
         ui.weak(if busy {
             "Checking snapshots…"
         } else {

@@ -462,3 +462,45 @@ fn a_hanging_history_read_for_one_game_never_keeps_another_games_history_away() 
     app.poll(&context);
     assert!(app.saves_states.snapshots.report.is_some());
 }
+
+/// Review C, B1: another game's kept saves are never listed (with Restore
+/// and Undo) on this game's page, while this game's read hangs or after it
+/// failed. The failure is said, with Try again.
+#[test]
+fn another_games_kept_saves_are_never_shown_while_this_games_read_hangs_or_fails() {
+    use super::backend::{Backend, Event};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let generation = app.saves_states.generation;
+    let panel = &mut app.saves_states.snapshots;
+    panel.root = Some(std::env::temp_dir().join("emuwiz-history-fixture-root"));
+    panel.root_resolved = true;
+    panel.loaded_for = Some((1, generation));
+    panel.report = Some(SnapshotReport::default());
+    panel.report_game = Some(1);
+    let target = vec![target_for(
+        Path::new("/fixture/Mcd001.ps2"),
+        StateEmulator::Pcsx2,
+    )];
+    ensure_history(&mut app, 2, target, None);
+    let panel = &app.saves_states.snapshots;
+    let job = panel.history_job.expect("game 2 is read");
+    assert!(panel.report.is_none(), "game 1's list is gone at once");
+    answers
+        .send(Event::Finished {
+            id: job,
+            outcome: Err("The drive did not answer.".into()),
+        })
+        .unwrap();
+    app.poll(&context);
+    let panel = &app.saves_states.snapshots;
+    assert!(panel.report.is_none(), "nor after game 2's read failed");
+    assert_eq!(panel.history_job, None);
+    assert_eq!(
+        panel.history_failed.as_deref(),
+        Some("The drive did not answer.")
+    );
+}

@@ -260,7 +260,8 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
             }
         }
         Job::Undo { receipt, target } => {
-            let result = undo(&receipt, &target, observer);
+            let result =
+                refuse_if_not_newest(&receipt).and_then(|()| undo(&receipt, &target, observer));
             Outcome::Undone {
                 receipt,
                 target,
@@ -272,7 +273,8 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
             target,
             dirs,
         } => {
-            let result = undo_keeping_newer(&receipt, &target, &dirs, observer);
+            let result = refuse_if_not_newest(&receipt)
+                .and_then(|()| undo_keeping_newer(&receipt, &target, &dirs, observer));
             Outcome::UndoneKeepingNewer {
                 receipt,
                 target,
@@ -396,6 +398,34 @@ fn apply(
         refused_on_unwatchable(&error, &preview.target.location.path)
             .unwrap_or_else(|| format!("The save was not restored. {}", explain(&error)))
     })
+}
+
+/// Said when an Undo is not for the newest restore of its save.
+pub(super) const UNDO_NOT_NEWEST: &str = "Undo did not change the save. This save was restored again after this restore: undo that later restore first.";
+
+/// Refuses an Undo when a later restore of the same file exists whose Undo
+/// has not finished: undoing an older one would put back the wrong state. Read
+/// fresh from the receipts beside this one, at the moment of the Undo.
+pub(super) fn refuse_if_not_newest(receipt: &SaveRestoreReceipt) -> Result<(), String> {
+    let Some(receipt_root) = receipt.receipt_path.parent() else {
+        return Ok(());
+    };
+    // Every receipt there counts (no backup-folder filter): more is safer.
+    let later = list_single_file_restore_receipts(receipt_root, Path::new("/"))
+        .into_iter()
+        .any(|other| {
+            other.transaction_id != receipt.transaction_id
+                && other.target_binding.target_path == receipt.target_binding.target_path
+                && other.applied_unix_seconds >= receipt.applied_unix_seconds
+                // An interrupted Undo of it still counts: that save may not
+                // be back where it was.
+                && !archivefs_core::save_snapshots::single_file_restore_undo_finished(&other)
+        });
+    if later {
+        Err(UNDO_NOT_NEWEST.to_string())
+    } else {
+        Ok(())
+    }
 }
 
 fn undo(

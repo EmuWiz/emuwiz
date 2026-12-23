@@ -503,3 +503,150 @@ fn an_older_untied_answer_for_the_same_game_never_replaces_the_newer_one() {
     app.poll(&context);
     assert_eq!(app.saves_states.snapshots.untied.job, None);
 }
+
+/// Review C, B2: a newer check of one kind never replaces a parked check of
+/// another kind (an untied check once threw out a parked history read).
+#[test]
+fn a_newer_check_replaces_only_a_parked_one_of_its_own_kind() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let hang = gate(false);
+    let mut id = 0;
+    let mut send = |command| {
+        id += 1;
+        backend.send(id, command).unwrap();
+        id
+    };
+    for kind in ["UntiedSaveCheck", "SaveSnapshotHistory"] {
+        // One left behind, one running: both hang. The third parks.
+        let first = send(beside(&hang, kind));
+        wait_started(&backend, first);
+        let second = send(beside(&hang, kind));
+        wait_started(&backend, second);
+        send(beside(&gate(true), kind));
+    }
+    // ids: 3 = parked untied check, 6 = parked history read.
+    let newer = send(untied(9));
+    match backend.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+        super::backend::Event::Finished {
+            id: 3,
+            outcome: Ok(super::backend::Payload::NotWanted),
+        } => {}
+        _ => panic!("only the parked untied check is replaced"),
+    }
+    release(&hang);
+    let mut done = std::collections::BTreeMap::new();
+    while done.len() < 6 {
+        if let super::backend::Event::Finished { id, outcome } =
+            backend.rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        {
+            let not_wanted = matches!(outcome, Ok(super::backend::Payload::NotWanted));
+            done.insert(id, not_wanted);
+        }
+    }
+    assert_eq!(done.get(&6), Some(&false), "the history read still ran");
+    assert!(done.contains_key(&newer));
+}
+
+/// Review C, R2: checks that gave up their kind (no longer wanted, hanging)
+/// never take the places a way out needs, such as a copy of a save.
+#[test]
+fn hanging_checks_left_behind_never_keep_a_save_copy_from_starting() {
+    let backend = super::backend::Backend::start(egui::Context::default());
+    let hang = gate(false);
+    let mut id = 0;
+    for kind in ["UntiedSaveCheck", "SaveSnapshotHistory"] {
+        for _ in 0..2 {
+            id += 1;
+            backend.send(id, beside(&hang, kind)).unwrap();
+            wait_started(&backend, id);
+        }
+    }
+    // Four hang; two of them were left behind. A copy still starts.
+    backend
+        .send(10, beside(&gate(true), "SaveLocalCopy"))
+        .unwrap();
+    assert_eq!(next_finished(&backend, Duration::from_secs(10)), Some(10));
+    release(&hang);
+}
+
+/// Review C, B2 on the window: a history read answered as not wanted lets
+/// its game be read again instead of waiting for ever.
+#[test]
+fn a_history_read_not_wanted_is_read_again_when_its_game_is_opened() {
+    use super::backend::{Backend, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, _seen) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    let generation = app.saves_states.generation;
+    let panel = &mut app.saves_states.snapshots;
+    panel.history_job = Some(4);
+    panel.history_game = Some(5);
+    panel.loaded_for = Some((5, generation));
+    answers
+        .send(Event::Finished {
+            id: 4,
+            outcome: Ok(Payload::NotWanted),
+        })
+        .unwrap();
+    app.poll(&context);
+    let panel = &app.saves_states.snapshots;
+    assert_eq!(panel.history_job, None);
+    assert_eq!(panel.history_game, None);
+    assert_eq!(panel.loaded_for, None, "read again when opened");
+}
+
+/// Review C, R1: an Undo of an older restore is refused while a later
+/// restore of the same save stands (its Undo not finished).
+#[test]
+fn undo_of_an_older_restore_is_refused_while_a_later_restore_stands() {
+    use archivefs_core::save_snapshots::{
+        SaveArtifactType, SaveQuiescenceRequirement, SaveRestoreReceipt, SaveTargetBinding,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let save = dir.path().join("game.srm");
+    let receipt = |id: &str, at: u64| {
+        let receipt = SaveRestoreReceipt {
+            transaction_id: id.into(),
+            snapshot_id: "s".into(),
+            snapshot_sha256: "0".repeat(64),
+            target_binding: SaveTargetBinding {
+                target_path: save.clone(),
+                artifact_type: SaveArtifactType::Sram,
+                emulator: Some("retroarch".into()),
+                profile: None,
+                game_identity: None,
+                snapshot_id: "s".into(),
+            },
+            pre_restore_target_sha256: None,
+            backup_snapshot_id: None,
+            backup_snapshot_path: None,
+            post_restore_expected_sha256: "1".repeat(64),
+            post_restore_actual_sha256: "1".repeat(64),
+            quiescence: SaveQuiescenceRequirement::ConfirmedClosed,
+            applied_unix_seconds: at,
+            target_was_missing: true,
+            rollback_eligible: true,
+            receipt_path: dir.path().join(format!("{id}.json")),
+            post_restore_identity: None,
+        };
+        std::fs::write(&receipt.receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        receipt
+    };
+    let older = receipt("older", 100);
+    let later = receipt("later", 200);
+    let refuse = super::single_file_restore::refuse_if_not_newest;
+    assert_eq!(
+        refuse(&older),
+        Err(super::single_file_restore::UNDO_NOT_NEWEST.to_string())
+    );
+    assert_eq!(refuse(&later), Ok(()), "the newest is undone as before");
+    // The later one's Undo started but did not finish: still refused.
+    std::fs::write(dir.path().join("later.undone"), b"").unwrap();
+    std::fs::write(dir.path().join("later.undo-not-finished"), b"").unwrap();
+    assert!(refuse(&older).is_err());
+    // It finished: the older one may be undone now.
+    std::fs::remove_file(dir.path().join("later.undo-not-finished")).unwrap();
+    assert_eq!(refuse(&older), Ok(()));
+}
