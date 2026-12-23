@@ -345,6 +345,9 @@ pub(super) enum Command {
         /// The library's verified cartridge keys (EmuWiz's Snes9x folders
         /// are named by them).
         snes9x_keys: Vec<String>,
+        /// When the page asked: the log says how long the check waited in
+        /// the queue before it started.
+        queued_at: std::time::Instant,
         /// The library's games, for states matched by file name.
         games: Vec<archivefs_core::save_library::state_names::Candidate>,
         /// Each game's title, for saves whose name reads like a game's.
@@ -1459,12 +1462,17 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::PersistentStateInventory {
             mut roots,
             snes9x_keys,
+            queued_at,
             games,
             titles,
             generation,
         } => {
             #[allow(unused_mut)]
             let mut games = games;
+            log::info!(
+                "save centre: check waited {} ms in the queue",
+                queued_at.elapsed().as_millis()
+            );
             // Where the Save Centre's wait goes, stage by stage (owner's
             // real library: ~3 min before any save showed, 2026-12-23).
             let started = std::time::Instant::now();
@@ -1491,10 +1499,13 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             }
             stage("member names", games.len());
             roots.extend(super::saves_states::configured_roots());
+            stage("emulator save folders", roots.len());
+            let keys = snes9x_keys.len();
             roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
+            stage("EmuWiz Snes9x folders", keys);
             let (card_roots, cards_unread) = super::saves_states::memory_card_roots(&roots);
             roots.extend(card_roots);
-            stage("save folders found", roots.len());
+            stage("memory cards found", roots.len());
             let state_names = archivefs_core::save_library::state_names::default_path()
                 .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
                 .unwrap_or_default();

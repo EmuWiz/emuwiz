@@ -1645,6 +1645,7 @@ impl App {
             Command::PersistentStateInventory {
                 roots: Vec::new(),
                 snes9x_keys: saves_states::verified_cartridge_keys(&self.library.games),
+                queued_at: std::time::Instant::now(),
                 games: saves_states::name_candidates(&self.library.games),
                 titles: self
                     .library
