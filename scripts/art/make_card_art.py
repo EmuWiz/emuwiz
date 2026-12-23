@@ -202,23 +202,27 @@ def card_handheld(img):
 
 
 def card_psp(img):
-    # Memory-Stick-Duo-like stick: small, one clipped corner, notch tab, light label
-    pts = cut_card(250, 200, 774, 820, 130)
-    body(img, shape_mask(pts), (236, 240, 250), (150, 160, 190), (255, 255, 255), (170, 190, 255))
-    rr(img, (330, 280, 694, 470), 18, (60, 90, 190))
-    rr(img, (360, 316, 600, 334), 8, (210, 224, 255))
-    rr(img, (360, 360, 540, 378), 8, (210, 224, 255))
-    rr(img, (700, 520, 760, 600), 10, (110, 120, 150))
-    contacts(img, 320, 704, 690, 800, 10, (226, 182, 70))
+    # a slim stick, twice as tall as wide: white body, blue band across the top,
+    # a rounded body with only a small bevel; short dark contacts, not an SD card's
+    m = shape_mask(rrect=(330, 120, 694, 900), radius=70)
+    body(img, m, (240, 243, 252), (150, 162, 196), (255, 255, 255), (170, 190, 255))
+    rr(img, (330, 120, 694, 330), 70, (58, 96, 208))
+    rr(img, (330, 250, 694, 330), 0, (58, 96, 208))
+    rr(img, (380, 170, 560, 192), 10, (222, 232, 255))
+    ImageDraw.Draw(img).ellipse((596, 168, 650, 222), fill=(240, 244, 255))
+    rr(img, (386, 392, 638, 600), 22, (214, 222, 240))
+    rr(img, (420, 440, 600, 458), 9, (120, 136, 190))
+    rr(img, (420, 490, 560, 506), 8, (150, 164, 210))
+    contacts(img, 396, 760, 628, 860, 8, (96, 104, 132))
 
 
 def card_vita(img):
-    # much smaller than the PSP stick: a tiny near-black card, one clipped corner
-    pts = cut_card(372, 330, 652, 760, 70)
+    # smaller than the PSP stick: a near-black card, rounded, one clipped corner
+    pts = cut_card(340, 290, 684, 790, 80)
     body(img, shape_mask(pts), (70, 76, 96), (22, 26, 40), (150, 170, 230), (90, 140, 255))
-    rr(img, (410, 372, 614, 470), 12, (30, 36, 56))
-    rr(img, (428, 396, 540, 408), 6, (150, 190, 255))
-    contacts(img, 408, 616, 640, 720, 8, (200, 200, 214))
+    rr(img, (386, 340, 640, 470), 14, (30, 36, 56))
+    rr(img, (410, 372, 560, 388), 7, (150, 190, 255))
+    contacts(img, 392, 652, 632, 744, 8, (200, 200, 214))
 
 
 def card_floppy(img):
