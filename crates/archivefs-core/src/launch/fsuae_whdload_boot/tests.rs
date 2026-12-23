@@ -363,6 +363,21 @@ fn each_missing_amiga_helper_program_is_named() {
 }
 
 #[test]
+fn a_set_for_another_game_and_one_with_a_mistake_name_the_file() {
+    let mut lab = Lab::new();
+    let file = manifest_path(lab.request.profile.configuration.as_ref().unwrap());
+    lab.manifest.game_key = "ab".repeat(32);
+    lab.save();
+    let said = inspect_boot(&lab.request).unwrap_err();
+    assert!(said.contains("was made for another game"), "{said}");
+    assert!(said.contains(&file.display().to_string()), "{said}");
+    std::fs::write(&file, b"{ not json").unwrap();
+    let said = inspect_boot(&lab.request).unwrap_err();
+    assert!(said.contains("has a mistake in it"), "{said}");
+    assert_eq!(said.matches(REFUSED).count(), 1, "{said}");
+}
+
+#[test]
 fn a_package_above_the_limit_says_so_in_words_with_both_numbers() {
     let mut lab = Lab::new();
     repackage_with(&mut lab, MAX_MEMBERS_PER_ARCHIVE, &[]);
@@ -1046,7 +1061,7 @@ fn trainer_handoff_refuses_stale_choices_forgery_and_missing_authority() {
         prepare_boot_with_trainer(&lab.request, &approval, Some(&trainer))
             .err()
             .unwrap()
-            .contains("selected slave evidence changed")
+            .contains("is not the one EmuWiz identified")
     );
     lab.request.boot = Err("boot template not ready".into());
     assert!(lab.resolve().is_err());
