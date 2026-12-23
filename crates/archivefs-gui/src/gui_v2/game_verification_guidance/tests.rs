@@ -1027,6 +1027,13 @@ fn the_card_offers_one_button_and_names_it_for_what_it_really_does() {
 }
 
 #[test]
+fn the_card_says_why_there_is_nothing_to_choose() {
+    let sentence = nothing_to_choose_sentence();
+    assert!(sentence.contains("several catalogues") && sentence.contains("archive"));
+    assert!(!sentence.contains("Needs your decision"));
+}
+
+#[test]
 fn the_card_never_says_needs_setup_for_a_game_with_no_system() {
     use archivefs_core::dat::collection_counts::WaitingFor;
     use archivefs_core::dat::game_check::CheckWhy;

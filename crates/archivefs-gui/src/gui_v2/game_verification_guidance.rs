@@ -620,6 +620,13 @@ impl super::App {
                 {
                     route = Some(to);
                 }
+                // No button where nothing could be chosen: say why instead.
+                if check.fix() == Some(archivefs_core::dat::game_check::CheckFix::ChooseMatch)
+                    && can_choose.is_none()
+                    && self.review.knowledge_for == Some(game.archive.id)
+                {
+                    ui.add(eframe::egui::Label::new(nothing_to_choose_sentence()).wrap());
+                }
                 ui.collapsing("More for this game", |ui| {
                     more = show(ui, &guidance, one_game);
                 });
@@ -723,6 +730,12 @@ fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static st
         CheckWhy::Waiting(WaitingFor::FileAccess) => "File not reachable",
         CheckWhy::Waiting(WaitingFor::NetworkStorage) => "Waiting to be read",
     }
+}
+
+/// Said on the card where a game fits several entries but EmuWiz has nothing
+/// saved to choose from, so the missing button is explained, not just absent.
+fn nothing_to_choose_sentence() -> &'static str {
+    "More than one entry fits this game, but EmuWiz cannot offer a choice for it yet: a choice works for a single game file on a system with one catalogue. With several catalogues for this system, or a game inside an archive (ZIP, 7z, RAR), only a note was kept."
 }
 
 /// The card's one button: the next step that really helps. "Check now" is the
