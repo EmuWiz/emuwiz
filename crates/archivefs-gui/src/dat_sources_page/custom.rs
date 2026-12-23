@@ -94,13 +94,13 @@ fn run(
                 .save_if_current(path, expected)
                 .map_err(|e| e.to_string())?;
             let read = format!(
-                "\u{201c}{}\u{201d} was read: {} entries.",
+                "\u{201c}{}\u{201d} was read: {} entries. It goes into your list of catalogues.",
                 new.display_name, staged.validation.entry_count
             );
             source = Some(new);
             read
         }
-        Action::Load => "Source registry reloaded; approvals cleared.".into(),
+        Action::Load => String::new(),
         Action::Save { old, new } => {
             if let Some(old) = old {
                 registry.remove(&old.id);
@@ -224,6 +224,19 @@ impl Controller {
         });
     }
 
+    /// An empty form; what is registered stays.
+    fn start_anew(&mut self) {
+        self.selected = None;
+        self.name.clear();
+        self.address.clear();
+        self.candidate = None;
+        self.rollback = None;
+        self.active = None;
+        self.active_path = None;
+        self.history.clear();
+        self.approved = false;
+    }
+
     fn poll(&mut self) {
         let Some(rx) = &self.job else {
             return;
@@ -238,7 +251,6 @@ impl Controller {
             Ok(result) => {
                 self.loaded = true;
                 if result.use_it {
-                    self.address.clear();
                     self.import = result.active_path.clone().zip(result.source.as_ref()).map(
                         |(path, source)| Import {
                             path,
@@ -253,6 +265,10 @@ impl Controller {
                 self.active_path = result.active_path;
                 self.history = result.history;
                 self.message = result.message;
+                if result.use_it {
+                    // Done: the form is free for another one.
+                    self.start_anew();
+                }
             }
             Err(error) => {
                 self.message = error;
@@ -281,28 +297,30 @@ impl Controller {
             if !self.message.is_empty() { ui.label(&self.message); }
             if self.job.is_some() { ui.spinner(); ui.label("Working on the selected source…"); }
             ui.add_enabled_ui(self.job.is_none(), |ui| {
-                if ui.button("Reload sources and clear review").clicked() { action = Some(Action::Load); }
-                for source in self.registry.sources() {
-                    if ui.selectable_label(self.selected.as_ref() == Some(source), format!("{} — {} — UserProvided", source.display_name, source.display_address())).clicked() {
-                        self.name = source.display_name.clone();
-                        // Never redisplay raw secret-bearing remote URLs in the editor.
-                        self.address = match &source.reference { ManagedSourceReference::LocalPath(p) => p.display().to_string(), _ => String::new() };
-                        self.kind = match source.kind { CustomDatSourceKind::Local => 0, CustomDatSourceKind::Https => 1, CustomDatSourceKind::Github => 2 };
-                        action = Some(Action::Inspect(source.clone()));
-                    }
-                }
-                if ui.button("New registration").clicked() {
-                    self.selected = None; self.name.clear(); self.address.clear(); self.candidate = None; self.rollback = None; self.active = None; self.active_path = None; self.history.clear(); self.approved = false;
-                }
-                ui.label("Display name");
+                ui.label("Name");
                 let mut edited = ui.text_edit_singleline(&mut self.name).changed();
                 ui.horizontal(|ui| {
-                    for (index, label) in ["Local", "HTTPS", "GitHub"].iter().enumerate() {
+                    for (index, label) in ["A file on this computer", "A web address", "A file on GitHub"].iter().enumerate() {
                         edited |= ui.radio_value(&mut self.kind, index, *label).changed();
                     }
                 });
-                ui.label("Path or address (re-enter a remote address to edit; query values stay hidden)");
+                ui.label(match self.kind {
+                    0 => "Where it is",
+                    _ => "Its address (kept hidden, because it can hold a key)",
+                });
                 let response = ui.add(egui::TextEdit::singleline(&mut self.address).password(self.kind != 0));
+                if self.kind == 0 {
+                    let choose = ui.button("Choose the file\u{2026}").clicked();
+                    if let Some(file) = crate::ui::picker::Dialog::new()
+                        .of("own-catalogue")
+                        .set_title("Choose a catalogue file")
+                        .add_filter("Catalogues", &["dat", "xml", "zip"])
+                        .pick_file_if(ui.ctx(), choose)
+                    {
+                        self.address = file.display().to_string();
+                        edited = true;
+                    }
+                }
                 if self.kind != 0 {
                     crate::gui_v2::mark_secret(&response);
                 }
@@ -324,7 +342,23 @@ impl Controller {
                         }
                     }
                 }
+                if !self.registry.sources().is_empty() {
+                    ui.label("Read before. Choose one for a newer or an earlier version:");
+                }
+                for source in self.registry.sources() {
+                    if ui.selectable_label(self.selected.as_ref() == Some(source), format!("{} \u{b7} {}", source.display_name, source.display_address())).clicked() {
+                        self.name = source.display_name.clone();
+                        // Never redisplay raw secret-bearing remote URLs in the editor.
+                        self.address = match &source.reference { ManagedSourceReference::LocalPath(p) => p.display().to_string(), _ => String::new() };
+                        self.kind = match source.kind { CustomDatSourceKind::Local => 0, CustomDatSourceKind::Https => 1, CustomDatSourceKind::Github => 2 };
+                        action = Some(Action::Inspect(source.clone()));
+                    }
+                }
+                if self.selected.is_some() && ui.button("Add another one").clicked() {
+                    self.start_anew();
+                }
                 ui.collapsing("Step by step, and earlier versions", |ui| {
+                if ui.button("Reload sources and clear review").clicked() { action = Some(Action::Load); }
                 ui.label("Registration, staging, activation and game verification are separate steps here. Originals and historical snapshots are preserved.");
                 if ui.button("Save registration only").clicked() {
                     match typed(self.kind, &self.address, &self.name) {

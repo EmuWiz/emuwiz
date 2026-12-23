@@ -437,15 +437,22 @@ impl Reconciled {
     fn notice(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.switched_on > 0 {
-            parts.push(format!(
-                "{} catalogue(s) were switched on because your library now holds their system.",
-                self.switched_on
-            ));
+            parts.push(match self.switched_on {
+                1 => {
+                    "1 catalogue was switched on because your library now holds its system.".into()
+                }
+                n => format!(
+                    "{n} catalogues were switched on because your library now holds their system."
+                ),
+            });
         }
         if self.systems_set > 0 {
+            let which = match self.systems_set {
+                1 => "1 catalogue that names".to_string(),
+                n => format!("{n} catalogues that name"),
+            };
             parts.push(format!(
-                "EmuWiz set the system for {} catalogue(s) that name it clearly. You can undo this in the catalogue list.",
-                self.systems_set
+                "EmuWiz set the system for {which} it clearly. You can undo this in the catalogue list."
             ));
         }
         (!parts.is_empty()).then(|| parts.join(" "))
