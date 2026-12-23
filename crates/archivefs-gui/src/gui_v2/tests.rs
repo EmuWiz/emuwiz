@@ -10147,7 +10147,7 @@ fn identify_games_lists_no_missing_file_and_offers_no_rename() {
     for listed in [
         Listed::Titles,
         Listed::Folders,
-        Listed::NotListed,
+        Listed::InNoCatalogue,
         Listed::NotConfirmed,
     ] {
         let output = context.run(egui::RawInput::default(), |context| {

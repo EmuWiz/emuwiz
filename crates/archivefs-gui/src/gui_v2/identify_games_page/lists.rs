@@ -32,7 +32,7 @@ pub(in crate::gui_v2) enum Listed {
     /// Checked, but the catalogues do not confirm it.
     NotConfirmed,
     /// Checked, and in no installed catalogue.
-    NotListed,
+    InNoCatalogue,
 }
 
 /// One line of "What is left".
@@ -91,7 +91,7 @@ pub(super) fn what_is_left(counts: &CollectionCounts, titles: usize) -> Vec<Poin
     }
     if counts.all.checked_no_match > 0 {
         points.push(Point {
-            listed: Listed::NotListed,
+            listed: Listed::InNoCatalogue,
             decision: false,
             words: format!(
                 "{} checked, in none of your catalogues",
@@ -386,7 +386,7 @@ impl App {
         let pressed = match listed {
             Listed::Titles => self.titles_list(ui),
             Listed::Folders => self.folders_list(ui),
-            Listed::NotListed => self.not_listed_list(ui),
+            Listed::InNoCatalogue => self.not_listed_list(ui),
             Listed::NotConfirmed => self.not_confirmed_list(ui),
         };
         match pressed {
