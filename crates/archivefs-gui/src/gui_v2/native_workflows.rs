@@ -6377,11 +6377,8 @@ mod saved_sources_tests;
 #[cfg(test)]
 #[path = "native_workflows/source_availability_tests.rs"]
 mod source_availability_tests;
-
 #[cfg(test)]
 #[path = "native_workflows/shown_firmware_tests.rs"]
-mod shown_firmware_tests;
-#[cfg(test)]
 mod shown_firmware_tests;
 
 #[cfg(test)]
