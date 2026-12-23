@@ -572,6 +572,16 @@ pub(super) struct App {
     rename_rule: rename_by_rule::RuleState,
     filter_generation: u64,
     filter_inflight: bool,
+    /// When the filter in flight was sent (for the timing line in the log).
+    filter_sent: Option<Instant>,
+    /// The start-up catalogue check's verdicts this library was read with
+    /// (see `dat_catalogue_picker::startup_verdicts_generation`).
+    catalogue_verdicts_seen: u64,
+    /// The newest Setup check whose answer was shown: an older one finishing
+    /// later never replaces it.
+    environment_shown: u64,
+    /// The next load is the start-up check's reload, not the person's.
+    quiet_reload: bool,
     big_picture: Option<Box<big_picture::BigPicture>>,
     pad_shell: Option<Box<pad_shell::PadShell>>,
     filter_dirty: Option<Instant>,
@@ -789,6 +799,10 @@ impl App {
             rename_rule: Default::default(),
             filter_generation: 0,
             filter_inflight: false,
+            filter_sent: None,
+            catalogue_verdicts_seen: crate::dat_catalogue_picker::startup_verdicts_generation(),
+            environment_shown: 0,
+            quiet_reload: false,
             big_picture: None,
             pad_shell: None,
             filter_dirty: None,
@@ -1132,6 +1146,12 @@ impl App {
             }
             None => self.activity.finish(id, loaded, None),
         }
+        // Verdicts this library was read with need no second load.
+        self.catalogue_verdicts_seen = self.catalogue_verdicts_seen.max(library.catalogue_verdicts);
+        // A reload nobody asked for keeps the list where the person left it.
+        if std::mem::take(&mut self.quiet_reload) {
+            self.browse_play_remember_place();
+        }
         // The old list is freed elsewhere: this frame still holds a copy, and
         // freeing it here could hold the window for seconds.
         free_later::free_shared_large(std::mem::replace(&mut self.library, library));
@@ -1164,7 +1184,9 @@ impl App {
         self.missing.plan = None;
         self.loaded = true;
         self.indices.clear();
-        self.change_filter();
+        // Loading is not the person choosing anything: a new computer's
+        // empty library must not keep the welcome from opening.
+        self.refilter();
         self.detail = None;
         self.review.verification_guidance.invalidate();
         self.detail_failed = None;
@@ -1194,7 +1216,34 @@ impl App {
             && !self.catalogue_being_changed()
             && !self.database_recovery.working()
             && !self.library_repair.working()
+            && !self.library_upgrade.running()
             && std::mem::take(&mut self.library_reload_wanted)
+    }
+
+    /// The start-up check gave catalogues a new verdict after the library
+    /// read the list (it is never waited for long): read it again, once,
+    /// when no load is running and nothing the person is looking through
+    /// would be thrown away by it. True when the library should be read.
+    fn take_later_catalogue_verdicts(&mut self) -> bool {
+        let verdicts = crate::dat_catalogue_picker::startup_verdicts_generation();
+        if verdicts > self.catalogue_verdicts_seen
+            && self.load_job.is_none()
+            && !self.reviewing_library_results()
+        {
+            self.catalogue_verdicts_seen = verdicts;
+            self.quiet_reload = true;
+            return true;
+        }
+        false
+    }
+
+    /// Whether a review a fresh library would throw away is open: missing
+    /// games, duplicate results or a duplicate-move preview.
+    fn reviewing_library_results(&self) -> bool {
+        self.missing.plan.is_some()
+            || self.duplicate_report.is_some()
+            || self.repair_preview.is_some()
+            || self.duplicate_review.view.is_some()
     }
 
     /// Whether a rename, Undo or organisation is applying changes to the
@@ -1216,7 +1265,9 @@ impl App {
         if self.load_job.is_some() {
             return;
         }
-        if self.catalogue_being_changed() {
+        // A load during the upgrade would read the library it is rewriting;
+        // the upgrade asks for the load itself when it has finished.
+        if self.catalogue_being_changed() || self.library_upgrade.running() {
             self.library_reload_wanted = true;
             return;
         }
@@ -2003,10 +2054,14 @@ impl App {
         }
     }
     fn change_filter(&mut self) {
-        self.filter_generation += 1;
-        self.filter_dirty = Some(Instant::now());
+        self.refilter();
         self.interacted = true;
         self.preferences_dirty = Some(Instant::now());
+    }
+    /// Works the list out again (a new library, a changed filter).
+    fn refilter(&mut self) {
+        self.filter_generation += 1;
+        self.filter_dirty = Some(Instant::now());
     }
     fn check_platform(&mut self, platform: String) {
         self.check_platform = Some(platform);
@@ -2996,10 +3051,35 @@ impl App {
                                     self.setup_actions.summary_job = None;
                                     self.setup_actions.summary = Some(text);
                                 }
-                                Payload::Environment(snapshot) => {
+                                Payload::DatabaseFacts(facts) => {
+                                    if let Some(environment) = &mut self.environment {
+                                        environment.set_database(facts);
+                                    }
+                                }
+                                Payload::Environment(_)
+                                    if id < self.environment_shown
+                                        || self.environment_job.is_some_and(|job| job != id) =>
+                                {
+                                    // An older check finishing after a newer one
+                                    // started (it runs beside the queue now): its
+                                    // picture is out of date.
+                                }
+                                Payload::Environment(mut snapshot) => {
                                     self.environment_job = None;
+                                    self.environment_shown = id;
+                                    // What is known about the database stays
+                                    // shown until DatabaseFacts answers again.
+                                    if let Some(shown) = &self.environment {
+                                        snapshot.database_schema = shown.database_schema;
+                                        snapshot.database_error = shown.database_error.clone();
+                                        snapshot.database_upgrade_required =
+                                            shown.database_upgrade_required;
+                                    }
                                     let fresh = snapshot.is_fresh();
                                     self.environment = Some(snapshot);
+                                    // The database part follows on the queue,
+                                    // after anything already using the file.
+                                    self.send(0, Command::DatabaseFacts);
                                     if fresh && !self.welcome_dismissed && !self.interacted {
                                         self.router.current = Route::Section(Section::Setup);
                                     }
@@ -3144,6 +3224,13 @@ impl App {
                                     generation,
                                 } => {
                                     self.filter_inflight = false;
+                                    if let Some(sent) = self.filter_sent.take() {
+                                        log::debug!(
+                                            "Game list: filter answered after {} ms ({} games)",
+                                            sent.elapsed().as_millis(),
+                                            indices.len()
+                                        );
+                                    }
                                     if generation == self.filter_generation {
                                         self.indices = indices;
                                         self.drop_selection_the_list_no_longer_has();
@@ -3491,7 +3578,12 @@ impl App {
                                 .is_some_and(|job| zip_loose_duplicates::runs_beside(&job.title))
                             {
                                 self.detail_failed = self.detail_pending.take();
+                            }
+                            // Only the list's own failure ends its wait: it
+                            // runs on its own lane, so nothing else's does.
+                            if id == backend::LIST_REQUEST_ID {
                                 self.filter_inflight = false;
+                                self.filter_sent = None;
                             }
                             let title = self.activity.jobs.get(&id).map(|job| job.title.clone());
                             if error == activity::CANCELLED {
@@ -3549,14 +3641,21 @@ impl App {
         {
             self.filter_dirty = None;
             self.filter_inflight = true;
-            self.send(
-                0,
+            self.filter_sent = Some(Instant::now());
+            let sent = self.send(
+                backend::LIST_REQUEST_ID,
                 Command::Filter {
                     library: self.library.clone(),
                     filter: self.filter.clone(),
                     generation: self.filter_generation,
                 },
             );
+            if !sent {
+                // Nothing will answer: the list must not wait for ever. The
+                // notice already says the action could not start.
+                self.filter_inflight = false;
+                self.filter_sent = None;
+            }
         }
         if self.romm_library_load_needed() {
             let id =
@@ -3852,6 +3951,8 @@ impl eframe::App for App {
                 reload_library = true;
             }
         }
+        reload_library |= self.take_later_catalogue_verdicts();
+        let reload_library = optical_patch_apply::take_reload_request(ui.ctx()) || reload_library;
         if self.library_reload_due(reload_library) {
             self.load(false);
         } else if self.library_reload_wanted {
