@@ -821,4 +821,11 @@ fn a_checked_mame_software_list_is_its_systems_list_and_others_stay_unassigned()
     assert_eq!(list("pce"), SeveralSystems);
     // Lists that were not checked stay unassigned.
     assert_eq!(list("nes"), SeveralSystems);
+    // A TOSEC catalogue that is called just "gx4000" never reaches the MAME
+    // branch: by the ordinary rule a name that is only a system's alias is
+    // that system's list, so it is the GX4000's, whoever published it.
+    assert_eq!(
+        recognise_catalogue(Some("gx4000"), Some(DatEcosystem::Tosec)),
+        games("AmstradGX4000")
+    );
 }

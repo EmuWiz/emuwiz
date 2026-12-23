@@ -762,6 +762,35 @@ fn canonical_system_id(value: &str) -> Option<&'static str> {
     })
 }
 
+/// What the person is told for each list [`top_up_lists_for_owned_systems`]
+/// added: which catalogue and why ("because you have 25 Amstrad GX4000
+/// games"). `owned` is the library's games per system, as it names them.
+#[must_use]
+pub fn added_list_sentences(
+    added: &[String],
+    owned: &std::collections::BTreeMap<String, usize>,
+) -> Vec<String> {
+    added
+        .iter()
+        .filter_map(|list| {
+            let system = mame_list_system(list)?;
+            let display = crate::platform::PLATFORMS
+                .iter()
+                .find(|p| p.id == system)
+                .map_or(system, |p| p.display_name);
+            let games: usize = owned
+                .iter()
+                .filter(|(name, _)| canonical_system_id(name) == Some(system))
+                .map(|(_, count)| *count)
+                .sum();
+            Some(format!(
+                "Added the {display} catalogue, because you have {games} {display} {}.",
+                if games == 1 { "game" } else { "games" }
+            ))
+        })
+        .collect()
+}
+
 /// Adds the per-system MAME list ([`MAME_LISTS_BY_SYSTEM`]) for every system
 /// in `owned_systems` whose list has not been offered before. Returns the
 /// names added. A list already configured (whatever its policy) is only
@@ -1582,6 +1611,20 @@ mod tests {
         let written = fs::read_to_string(&path).unwrap();
         let reread: ManagedDatSourcesConfig = toml::from_str(&written).unwrap();
         assert_eq!(reread.mame_software_lists.len(), 1);
+    }
+
+    #[test]
+    fn the_person_is_told_which_catalogue_was_added_and_why() {
+        let owned = std::collections::BTreeMap::from([
+            ("Amstrad GX4000".to_string(), 25usize),
+            ("Sega Mega Drive".to_string(), 3),
+        ]);
+        assert_eq!(
+            added_list_sentences(&["gx4000".to_string()], &owned),
+            vec!["Added the Amstrad GX4000 catalogue, because you have 25 Amstrad GX4000 games."]
+        );
+        // A list outside the table says nothing.
+        assert!(added_list_sentences(&["nes".to_string()], &owned).is_empty());
     }
 
     #[test]

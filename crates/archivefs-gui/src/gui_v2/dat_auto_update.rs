@@ -469,7 +469,7 @@ pub(super) fn summary(outcomes: &Outcomes) -> (String, Option<String>, bool) {
 /// the managed sources when the library holds games of that system. Done once
 /// per list: a list the person removed or turned off is never put back. A
 /// library or file that cannot be read leaves the sources as they are.
-fn add_lists_for_the_library() {
+fn add_lists_for_the_library() -> Vec<String> {
     use archivefs_core::dat::managed_sources as managed;
     // The person's switch "Add compatible catalogues automatically": off
     // means nothing is added, and nothing is recorded as offered.
@@ -479,25 +479,35 @@ fn add_lists_for_the_library() {
     if !AutoState::load(&files.journal).is_ok_and(|state| state.enabled) {
         return;
     }
-    let Some(owned) = archivefs_core::default_database_path()
+    let Some(counts) = archivefs_core::default_database_path()
         .ok()
         .and_then(|path| archivefs_core::Database::open_read_only(path).ok())
         .and_then(|database| database.library_platform_counts().ok())
-        .map(|counts| {
-            counts
-                .into_keys()
-                .collect::<std::collections::BTreeSet<String>>()
-        })
     else {
-        return;
+        return Vec::new();
     };
+    let owned: std::collections::BTreeSet<String> = counts.keys().cloned().collect();
     let (Ok(config), Ok(offered)) = (
         managed::default_managed_dat_sources_config_path(),
         archivefs_core::app_dirs::config_path(managed::OFFERED_LISTS_FILE),
     ) else {
-        return;
+        return Vec::new();
     };
-    let _ = managed::top_up_lists_for_owned_systems(&config, &offered, &owned);
+    match managed::top_up_lists_for_owned_systems(&config, &offered, &owned) {
+        Ok(added) => managed::added_list_sentences(&added, &counts),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// What the last run added, said once in Activity with the run's own line
+/// (the list is then fetched in the same run).
+static ADDED_BY_THE_RUN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn said_added_by_the_run() -> Vec<String> {
+    ADDED_BY_THE_RUN
+        .lock()
+        .map(|mut said| std::mem::take(&mut *said))
+        .unwrap_or_default()
 }
 
 /// The real run: the person's managed sources and catalogue store, over
@@ -508,7 +518,10 @@ fn production_run() -> Outcomes {
         run_due_automatic_updates,
     };
     archivefs_core::dat::auto_identify::lower_this_thread_priority();
-    add_lists_for_the_library();
+    let added = add_lists_for_the_library();
+    if let Ok(mut said) = ADDED_BY_THE_RUN.lock() {
+        said.extend(added);
+    }
     let sources = archivefs_core::dat::managed_sources::load_managed_dat_sources_default()
         .map_err(|e| e.to_string())?;
     let now = std::time::SystemTime::now()
@@ -590,7 +603,13 @@ impl super::App {
             Err(TryRecvError::Disconnected) => Err("the update worker stopped unexpectedly".into()),
         };
         self.dat_auto_update.receiver = None;
-        let (text, technical, changed) = summary(&outcomes);
+        let (mut text, technical, changed) = summary(&outcomes);
+        // A list the run added is said first, with why; then what became
+        // of it (fetched, or tried again) is in the run's own line.
+        let added = said_added_by_the_run();
+        if !added.is_empty() {
+            text = format!("{} {text}", added.join(" "));
+        }
         if let Some(job) = self.dat_auto_update.job.take() {
             if technical.is_some() && !changed {
                 self.activity.finish_minor(
