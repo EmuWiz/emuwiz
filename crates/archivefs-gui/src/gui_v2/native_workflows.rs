@@ -25,6 +25,8 @@ mod mesen_stop_tests;
 mod play_once_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod retroarch_stop_tests;
+#[cfg(test)]
+mod screenscraper_row_tests;
 
 #[path = "native_collection.rs"]
 mod native_collection;
@@ -4558,7 +4560,7 @@ impl NativeWorkflows {
     pub(super) fn show_metadata_tools(
         &mut self,
         ui: &mut egui::Ui,
-        selected: Option<(i64, &Path)>,
+        selected: Option<(i64, &Path, &str, Option<&str>)>,
         activity: &mut Activity,
     ) -> bool {
         let context = ui.ctx().clone();
@@ -4570,7 +4572,7 @@ impl NativeWorkflows {
                 self.app.screenscraper_enrichment.is_running(),
             );
         });
-        if let Some((game_id, path)) = selected {
+        if let Some((game_id, path, title, platform)) = selected {
             self.select(path);
             let record = match &self.app.state {
                 LoadState::Ready(data) => data
@@ -4585,13 +4587,26 @@ impl NativeWorkflows {
                 LoadState::Error(_) => None,
             }
             .cloned();
-            if let Some(record) = record {
+            {
                 let existing = self
                     .app
                     .database_state
                     .snapshot()
                     .and_then(|snapshot| snapshot.screenscraper_enrichments.get(&game_id))
                     .cloned();
+                // The Blue window holds no live records: the library row is
+                // the game, as it is for the cheat library above.
+                let subject = record.as_ref().map_or_else(
+                    || {
+                        crate::screenscraper_enrichment_page::EnrichmentSubject::from_library_row(
+                            path.to_path_buf(),
+                            title,
+                            platform,
+                            existing.as_ref(),
+                        )
+                    },
+                    crate::screenscraper_enrichment_page::EnrichmentSubject::from_record,
+                );
                 if let Some(
                     crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply {
                         archive_id,
@@ -4602,7 +4617,7 @@ impl NativeWorkflows {
                     ui,
                     &mut self.app.screenscraper_enrichment,
                     &self.app.screenscraper_page,
-                    &record,
+                    &subject,
                     game_id,
                     existing.as_ref(),
                 ) {
@@ -4614,8 +4629,6 @@ impl NativeWorkflows {
                         .as_ref()
                         .is_some_and(|feedback| feedback.succeeded);
                 }
-            } else {
-                ui.label("Loading the selected game's provider-safe metadata identity…");
             }
         }
         self.observe_metadata_activity(activity);

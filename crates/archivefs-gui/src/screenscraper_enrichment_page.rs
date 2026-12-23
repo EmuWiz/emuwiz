@@ -22,6 +22,66 @@ use eframe::egui;
 use crate::screenscraper_page::ScreenScraperPageState;
 use crate::ui::components as widgets;
 
+/// What a lookup needs to know about one game: where it is, its name, and the
+/// values it already has. Built from a live record, or from the library row
+/// when the window holds no live records (the Blue window never loads them).
+/// Nothing here is sent as it is: the request still carries only the title,
+/// region and file name.
+#[derive(Debug, Clone)]
+pub(crate) struct EnrichmentSubject {
+    pub(crate) path: PathBuf,
+    pub(crate) display_name: String,
+    pub(crate) metadata: ArchiveMetadata,
+}
+
+impl EnrichmentSubject {
+    pub(crate) fn from_record(record: &ArchiveRecord) -> Self {
+        Self {
+            path: record.mount_plan.archive.path.clone(),
+            display_name: record.identity.display_name.clone(),
+            metadata: record.metadata.clone(),
+        }
+    }
+
+    /// From a library row: its path and the title it shows. What the game
+    /// already has is what the person accepted earlier (nothing else is
+    /// stored per game), so a provider value never silently replaces it.
+    pub(crate) fn from_library_row(
+        path: PathBuf,
+        title: &str,
+        platform: Option<&str>,
+        existing: Option<
+            &archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment,
+        >,
+    ) -> Self {
+        let mut metadata = ArchiveMetadata::empty();
+        metadata.title = Some(title.to_owned());
+        metadata.platform = platform.map(str::to_owned);
+        if let Some(existing) = existing {
+            let values = &existing.values;
+            metadata.synopsis = values.synopsis.clone();
+            metadata.developer = values.developer.clone();
+            metadata.publisher = values.publisher.clone();
+            metadata.genre = values.genre.clone();
+            metadata.players = values.players.clone();
+            metadata.region = values.region.clone();
+            metadata.languages = values.languages.clone();
+            metadata.release_year = values.release_year;
+            if let Some(accepted_title) = &values.title {
+                metadata.title = Some(accepted_title.clone());
+            }
+        }
+        Self {
+            path,
+            display_name: title.to_owned(),
+            metadata,
+        }
+    }
+}
+
+/// A look that finds nothing ends here, with a way on.
+const NOTHING_FOUND: &str = "ScreenScraper found nothing for this game. The library is unchanged. Check the game's name in Details, or try again later.";
+
 #[derive(Debug)]
 pub(crate) enum ScreenScraperEnrichmentAction {
     Apply {
@@ -93,7 +153,7 @@ impl ScreenScraperEnrichmentState {
                     _ => return,
                 };
                 self.view = if candidates.is_empty() {
-                    WorkflowView::Error("ScreenScraper returned no metadata candidates.".into())
+                    WorkflowView::Error(NOTHING_FOUND.into())
                 } else {
                     WorkflowView::Candidates {
                         path,
@@ -103,9 +163,7 @@ impl ScreenScraperEnrichmentState {
                 };
             }
             Ok(Ok(LookupOutcome::NoResult { .. })) => {
-                self.view = WorkflowView::Error(
-                    "ScreenScraper found no metadata candidates. The library is unchanged.".into(),
-                );
+                self.view = WorkflowView::Error(NOTHING_FOUND.into());
             }
             Ok(Err(error)) => self.view = WorkflowView::Error(public_error(&error)),
             Err(TryRecvError::Empty) => self.reply = Some(reply),
@@ -117,7 +175,7 @@ impl ScreenScraperEnrichmentState {
 
     fn begin_search(
         &mut self,
-        record: &ArchiveRecord,
+        record: &EnrichmentSubject,
         credentials: Option<ScreenScraperCredentials>,
         provider_record_id: Option<&str>,
     ) {
@@ -128,7 +186,7 @@ impl ScreenScraperEnrichmentState {
             );
             return;
         };
-        let path = record.mount_plan.archive.path.clone();
+        let path = record.path.clone();
         // Nothing about a linked game outside the game folders is sent
         // unless its link is authorised for online lookups. Answered off
         // this thread (asked ahead when the page is shown).
@@ -136,16 +194,7 @@ impl ScreenScraperEnrichmentState {
             self.view = WorkflowView::Error(reason);
             return;
         }
-        let title = record
-            .metadata
-            .title
-            .clone()
-            .or_else(|| Some(record.identity.display_name.clone()));
-        let region = record.metadata.region.clone();
-        let rom_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned);
+        let lookup = lookup_for(record);
         let (sender, receiver) = mpsc::channel();
         self.view = WorkflowView::Searching { path };
         self.reply = Some(receiver);
@@ -163,17 +212,28 @@ impl ScreenScraperEnrichmentState {
                 Some(credentials),
                 UreqTransport::default(),
             );
-            let result = client.lookup(
-                lookup_kind,
-                &ScreenScraperLookup {
-                    title,
-                    region,
-                    rom_name,
-                    ..ScreenScraperLookup::default()
-                },
-            );
+            let result = client.lookup(lookup_kind, &lookup);
             let _ = sender.send(result);
         });
+    }
+}
+
+/// What leaves the computer: the title, the region and the file's own name.
+/// Never the folder it is in, never a path.
+pub(crate) fn lookup_for(subject: &EnrichmentSubject) -> ScreenScraperLookup {
+    ScreenScraperLookup {
+        title: subject
+            .metadata
+            .title
+            .clone()
+            .or_else(|| Some(subject.display_name.clone())),
+        region: subject.metadata.region.clone(),
+        rom_name: subject
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned),
+        ..ScreenScraperLookup::default()
     }
 }
 
@@ -181,13 +241,13 @@ pub(crate) fn show(
     ui: &mut egui::Ui,
     state: &mut ScreenScraperEnrichmentState,
     settings: &ScreenScraperPageState,
-    record: &ArchiveRecord,
+    record: &EnrichmentSubject,
     archive_id: i64,
     existing: Option<&archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
 ) -> Option<ScreenScraperEnrichmentAction> {
     state.poll();
     // Asked ahead, off this thread, so a click finds the answer ready.
-    let _ = crate::online_permission::online_answer(&record.mount_plan.archive.path);
+    let _ = crate::online_permission::online_answer(&record.path);
     let mut action = None;
     let mut next_view = None;
     ui.add_space(6.0);
@@ -352,7 +412,7 @@ pub(crate) fn show(
     // session identity; it also prevents a result for another selection from
     // being presented as this game.
     if let WorkflowView::Review { path, .. } | WorkflowView::Candidates { path, .. } = &state.view
-        && path != &record.mount_plan.archive.path
+        && path != &record.path
     {
         state.view = WorkflowView::Idle;
     }
@@ -478,6 +538,83 @@ pub(crate) fn public_error(error: &ScreenScraperError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_row_stands_in_for_the_live_record() {
+        let subject = EnrichmentSubject::from_library_row(
+            PathBuf::from("/private/Alice/Games/Super Example (USA).sfc"),
+            "Super Example",
+            Some("SNES"),
+            None,
+        );
+        assert_eq!(subject.metadata.title.as_deref(), Some("Super Example"));
+        assert_eq!(subject.metadata.platform.as_deref(), Some("SNES"));
+        assert_eq!(subject.display_name, "Super Example");
+    }
+
+    /// What was accepted before is what the game already has: a provider
+    /// value is not ticked over it, and the receipt's "before" holds it.
+    #[test]
+    fn what_was_accepted_before_is_kept_by_default() {
+        use archivefs_core::screenscraper_enrichment::{
+            AcceptedScreenScraperMetadata, PersistedScreenScraperEnrichment,
+            ScreenScraperEnrichmentReceipt,
+        };
+        let values = AcceptedScreenScraperMetadata {
+            developer: Some("Earlier Dev".into()),
+            ..Default::default()
+        };
+        let existing = PersistedScreenScraperEnrichment {
+            archive_id: 3,
+            values: values.clone(),
+            receipt: ScreenScraperEnrichmentReceipt {
+                provider: "ScreenScraper".into(),
+                provider_record_id: "1".into(),
+                retrieved_at_unix_seconds: 0,
+                match_basis: "test".into(),
+                before: Default::default(),
+                accepted: values,
+                media_reference_count: 0,
+                field_sources: Default::default(),
+            },
+        };
+        let subject = EnrichmentSubject::from_library_row(
+            PathBuf::from("/x/Game.sfc"),
+            "Game",
+            None,
+            Some(&existing),
+        );
+        assert_eq!(subject.metadata.developer.as_deref(), Some("Earlier Dev"));
+        let before = AcceptedScreenScraperMetadata::from_existing(&subject.metadata);
+        assert_eq!(before.developer.as_deref(), Some("Earlier Dev"));
+    }
+
+    /// The request carries the title, the region and the file's own name:
+    /// no path, and no folder name of the person.
+    #[test]
+    fn the_lookup_sends_no_path_and_no_folder_name() {
+        let subject = EnrichmentSubject::from_library_row(
+            PathBuf::from("/private/Alice/Games/Super Example (USA).sfc"),
+            "Super Example",
+            Some("SNES"),
+            None,
+        );
+        let lookup = lookup_for(&subject);
+        let sent = format!("{lookup:?}");
+        assert!(
+            !sent.contains("Alice") && !sent.contains("/private"),
+            "{sent}"
+        );
+        assert_eq!(lookup.rom_name.as_deref(), Some("Super Example (USA).sfc"));
+        assert_eq!(lookup.title.as_deref(), Some("Super Example"));
+    }
+
+    /// A look that finds nothing ends in a sentence with a way on.
+    #[test]
+    fn nothing_found_says_what_to_do_next() {
+        assert!(NOTHING_FOUND.contains("try again") || NOTHING_FOUND.contains("Check"));
+        assert!(NOTHING_FOUND.contains("unchanged"));
+    }
     use archivefs_core::identity_source::screenscraper::{
         EnrichedField, IdentityContribution, MetadataProvenance,
     };

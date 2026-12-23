@@ -412,7 +412,7 @@ pub(crate) fn show_selected_archive(
             ui,
             screenscraper_state,
             screenscraper_settings,
-            record,
+            &crate::screenscraper_enrichment_page::EnrichmentSubject::from_record(record),
             persisted.map_or(0, |item| item.id),
             screenscraper_existing,
         ) {
