@@ -224,17 +224,47 @@ enum Judged {
     Checked(String),
 }
 
-fn judged(game: &Game, cartridge: &[&'static str]) -> Judged {
-    if game.archive.platform_source.as_deref() == Some("manual") {
-        return Judged::ChosenByHand;
+/// Judges games one after another, looking each system name up once per
+/// pass: the lookup compares the name with every alias of every system, so
+/// doing it for each of a large library's games held the window for most of
+/// a second when Organise Library opened.
+pub(super) struct Judge<'a> {
+    cartridge: Vec<&'static str>,
+    systems: std::collections::HashMap<&'a str, Option<&'static str>>,
+}
+
+impl<'a> Judge<'a> {
+    pub(super) fn new() -> Self {
+        Self {
+            cartridge: fpc::cartridge_platforms(),
+            systems: std::collections::HashMap::new(),
+        }
     }
-    if game.is_installed_game() {
-        return Judged::Installed;
+
+    fn judged(&mut self, game: &'a Game) -> Judged {
+        if game.archive.platform_source.as_deref() == Some("manual") {
+            return Judged::ChosenByHand;
+        }
+        if game.is_installed_game() {
+            return Judged::Installed;
+        }
+        let system = *self
+            .systems
+            .entry(game.platform.as_str())
+            .or_insert_with(|| archivefs_core::canonical_platform_for_alias(&game.platform));
+        match system {
+            Some(platform) if self.cartridge.contains(&platform) => {
+                Judged::Checked(platform.to_string())
+            }
+            Some(_) => Judged::OtherSystem,
+            None => Judged::Checked(String::new()),
+        }
     }
-    match archivefs_core::canonical_platform_for_alias(&game.platform) {
-        Some(platform) if cartridge.contains(&platform) => Judged::Checked(platform.to_string()),
-        Some(_) => Judged::OtherSystem,
-        None => Judged::Checked(String::new()),
+
+    /// How many system names were looked up (tests).
+    #[cfg(test)]
+    pub(super) fn lookups(&self) -> usize {
+        self.systems.len()
     }
 }
 
@@ -242,11 +272,11 @@ fn judged(game: &Game, cartridge: &[&'static str]) -> Judged {
 /// at all (so they can be identified, or offered as Unknown). A system the
 /// person chose is never second-guessed here.
 pub(super) fn candidates_of(games: &[Game]) -> Vec<Candidate> {
-    let cartridge = fpc::cartridge_platforms();
+    let mut judge = Judge::new();
     let mut out: Vec<Candidate> = games
         .iter()
         .filter_map(|g| {
-            let Judged::Checked(assigned) = judged(g, &cartridge) else {
+            let Judged::Checked(assigned) = judge.judged(g) else {
                 return None;
             };
             Some(Candidate {
@@ -340,14 +370,22 @@ impl Scope {
 }
 
 pub(super) fn scope_of(games: &[Game], older_versions: usize, removed_locations: usize) -> Scope {
-    let cartridge = fpc::cartridge_platforms();
+    scope_judged(games, older_versions, removed_locations, &mut Judge::new())
+}
+
+pub(super) fn scope_judged<'a>(
+    games: &'a [Game],
+    older_versions: usize,
+    removed_locations: usize,
+    judge: &mut Judge<'a>,
+) -> Scope {
     let mut scope = Scope {
         older_versions,
         removed_locations,
         ..Default::default()
     };
     for game in games {
-        match judged(game, &cartridge) {
+        match judge.judged(game) {
             Judged::ChosenByHand => scope.chosen_by_hand += 1,
             Judged::Installed => scope.installed += 1,
             Judged::OtherSystem => scope.other_systems += 1,
