@@ -216,3 +216,44 @@ fn no_look_starts_after_a_failed_second_part_of_the_read() {
     app.look_at_folder_names_if_due();
     assert!(app.folder_names_running);
 }
+
+fn arrive(same_games: bool) -> App {
+    let context = egui::Context::default();
+    let mut first = Library::new(
+        (1..=5)
+            .map(|id| archive(id, &format!("Look Game {id}"), Some("SNES")))
+            .collect(),
+    );
+    first.mark_checks_pending();
+    let mut games: Vec<_> = (1..=5)
+        .map(|id| archive(id, &format!("Look Game {id}"), Some("SNES")))
+        .collect();
+    if !same_games {
+        games.insert(0, archive(100, "Look Game 0", Some("PS3")));
+    }
+    let mut whole = Library::new(games);
+    whole.checks_done();
+    let mut app = fixture(&context);
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.first_rows_arrived(id, Arc::new(first));
+    assert!(
+        !app.folder_names_running,
+        "no look on the first rows, which are not verified yet"
+    );
+    app.library_loaded(id, Arc::new(whole));
+    app
+}
+
+#[test]
+fn the_look_starts_once_the_complete_library_replaces_the_first_rows_in_place() {
+    assert!(arrive(true).folder_names_running);
+}
+
+#[test]
+fn the_look_starts_once_after_an_ordinary_reload_of_a_changed_library() {
+    assert!(arrive(false).folder_names_running);
+}
