@@ -3746,6 +3746,7 @@ mod nested_member_evidence_tests {
             clone_of: None,
         };
         let index = DatIndex {
+            parts_of_a_set: Default::default(),
             by_crc32: HashMap::new(),
             by_md5: HashMap::new(),
             by_sha1: HashMap::from([(digest.to_string(), vec![SharedRomRef::new(candidate)])]),

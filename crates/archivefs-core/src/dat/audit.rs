@@ -1367,7 +1367,7 @@ mod tests {
         DatIndex::build(&dat)
     }
 
-    fn rom_with(name: &str, sha1: &str, status: Option<&str>) -> DatRomEntry {
+    fn listed_rom(name: &str, sha1: &str, status: Option<&str>) -> DatRomEntry {
         DatRomEntry {
             name: name.into(),
             size_bytes: Some(131072),
@@ -1383,12 +1383,12 @@ mod tests {
     #[test]
     fn a_software_list_verifies_only_a_whole_single_file_that_is_a_good_dump() {
         let index = software_list_of(vec![
-            ("Whole", vec![rom_with("whole.bin", SHA1_A, None)]),
+            ("Whole", vec![listed_rom("whole.bin", SHA1_A, None)]),
             (
                 "Two Disks",
                 vec![
-                    rom_with("disk1.bin", SHA1_B, None),
-                    rom_with(
+                    listed_rom("disk1.bin", SHA1_B, None),
+                    listed_rom(
                         "disk2.bin",
                         "2222222222222222222222222222222222222222",
                         None,
@@ -1397,7 +1397,7 @@ mod tests {
             ),
             (
                 "Bad",
-                vec![rom_with(
+                vec![listed_rom(
                     "bad.bin",
                     "4444444444444444444444444444444444444444",
                     Some("baddump"),
@@ -1405,7 +1405,7 @@ mod tests {
             ),
             (
                 "Missing",
-                vec![rom_with(
+                vec![listed_rom(
                     "none.bin",
                     "5555555555555555555555555555555555555555",
                     Some("nodump"),
@@ -1423,11 +1423,11 @@ mod tests {
             assert!(!verdict(sha(part), &index).is_confident(), "{part}");
         }
         // The same by CRC32 and by file name.
-        let mut crc_part = rom_with("disk1.bin", SHA1_B, None);
+        let mut crc_part = listed_rom("disk1.bin", SHA1_B, None);
         crc_part.crc32 = Some("abcdef01".into());
         let index = software_list_of(vec![(
             "Two Disks",
-            vec![crc_part, rom_with("disk2.bin", SHA1_A, None)],
+            vec![crc_part, listed_rom("disk2.bin", SHA1_A, None)],
         )]);
         let by_crc = verdict(file().with_crc32("abcdef01").with_size(131072), &index);
         assert!(!by_crc.is_confident(), "{by_crc:?}");
@@ -1442,7 +1442,7 @@ mod tests {
     /// ordinary DAT still has each file recognised.
     #[test]
     fn an_ordinary_catalogue_still_recognises_one_file_of_a_two_file_game() {
-        let index = index_of(vec![("Game A", rom_with("a.bin", SHA1_A, None))]);
+        let index = index_of(vec![("Game A", listed_rom("a.bin", SHA1_A, None))]);
         assert!(verdict(file().with_sha1(SHA1_A).with_size(131072), &index).is_confident());
     }
 }
