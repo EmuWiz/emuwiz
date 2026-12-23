@@ -8,7 +8,7 @@
 //! are made by the one count of the collection
 //! ([`collection_counts`](super::collection_counts)), so a page that shows them
 //! can never disagree with its numbers. Nothing here reads a game file.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::title_choice::{MatchCase, match_case, no_choice_sentence};
@@ -42,10 +42,14 @@ pub struct NothingToChoose {
 pub enum FolderSystem {
     /// A person says which system it is. The reason in one plain sentence.
     Ask(String),
-    /// The person confirmed this folder for this system, but these files did
-    /// not get it (their kind is not one the system uses, or another drive is
-    /// at the folder's place now).
-    ConfirmedButNotUsed(String),
+    /// The folder has its system, but these files did not get it. A result
+    /// with its reason, never asked again.
+    ConfirmedButNotUsed {
+        platform: String,
+        /// The system does not use this kind of file. Otherwise the
+        /// confirmation does not apply now (another drive is at that place).
+        wrong_kind: bool,
+    },
     /// EmuWiz sets this system by itself, from the folder's name; a hint,
     /// never a verified game. [`system_of_folder`] gives it only for what
     /// EmuWiz really does by itself, which today is nothing.
@@ -58,6 +62,8 @@ pub struct UnknownFolder {
     pub folder: PathBuf,
     pub system: FolderSystem,
     pub games: Vec<i64>,
+    /// The kinds of file these games are, like `.tap`, each once.
+    pub kinds: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,11 +76,20 @@ pub struct OpenDecisions {
 }
 
 impl OpenDecisions {
-    /// The folders a person has to say something about.
+    /// The folders a person has to say something about. A folder that has its
+    /// system already is not asked about again: see [`Self::folders_not_used`].
     pub fn folders_to_ask(&self) -> impl Iterator<Item = &UnknownFolder> {
         self.folders
             .iter()
-            .filter(|folder| !matches!(folder.system, FolderSystem::Named(_)))
+            .filter(|folder| matches!(folder.system, FolderSystem::Ask(_)))
+    }
+
+    /// Folders that have a system which these files did not get. A result with
+    /// its reason, not a question.
+    pub fn folders_not_used(&self) -> impl Iterator<Item = &UnknownFolder> {
+        self.folders
+            .iter()
+            .filter(|folder| matches!(folder.system, FolderSystem::ConfirmedButNotUsed { .. }))
     }
 
     /// How many games are in those folders.
@@ -213,26 +228,36 @@ pub(super) fn unknown_folders<'a>(
     games: impl Iterator<Item = &'a PersistedArchive>,
     confirmed: &[folders::Rule],
 ) -> Vec<UnknownFolder> {
-    let mut found: BTreeMap<(PathBuf, FolderSystem), Vec<i64>> = BTreeMap::new();
+    let mut found: BTreeMap<(PathBuf, FolderSystem), (Vec<i64>, BTreeSet<String>)> =
+        BTreeMap::new();
     for game in games {
         let Some(folder) = game.absolute_path.parent() else {
             continue;
         };
         let system = match folders::nearest(confirmed, &game.absolute_path) {
-            Some(rule) => FolderSystem::ConfirmedButNotUsed(rule.platform.clone()),
+            Some(rule) => FolderSystem::ConfirmedButNotUsed {
+                wrong_kind: !crate::database::confirmed_folders::format_fits(
+                    game.archive_kind == "direct_game_image",
+                    &game.absolute_path,
+                    &rule.platform,
+                ),
+                platform: rule.platform.clone(),
+            },
             None => system_of_folder(folder),
         };
-        found
-            .entry((folder.to_path_buf(), system))
-            .or_default()
-            .push(game.id);
+        let (games, kinds) = found.entry((folder.to_path_buf(), system)).or_default();
+        games.push(game.id);
+        if let Some(extension) = game.absolute_path.extension() {
+            kinds.insert(format!(".{}", extension.to_string_lossy().to_lowercase()));
+        }
     }
     let mut folders: Vec<UnknownFolder> = found
         .into_iter()
-        .map(|((folder, system), games)| UnknownFolder {
+        .map(|((folder, system), (games, kinds))| UnknownFolder {
             folder,
             system,
             games,
+            kinds,
         })
         .collect();
     folders.sort_by_key(|folder| std::cmp::Reverse(folder.games.len()));
@@ -300,10 +325,24 @@ mod tests {
             binding: None,
             confirmed_at_unix: 0,
         };
-        let found = unknown_folders([game(1, "dreamcast/d.bin")].iter(), &[rule]);
+        let mut disk = game(1, "dreamcast/d.d64");
+        disk.archive_kind = "direct_game_image".into();
+        let found = unknown_folders([disk].iter(), &[rule]);
         assert_eq!(
             found[0].system,
-            FolderSystem::ConfirmedButNotUsed("Saturn".into())
+            FolderSystem::ConfirmedButNotUsed {
+                platform: "Saturn".into(),
+                wrong_kind: true,
+            }
         );
+        assert_eq!(found[0].kinds, BTreeSet::from([".d64".to_string()]));
+        // It has its system: a result with its reason, never asked again.
+        let decisions = OpenDecisions {
+            folders: found,
+            ..Default::default()
+        };
+        assert_eq!((decisions.answers(), decisions.games_to_ask()), (0, 0));
+        assert_eq!(decisions.sentence(), None);
+        assert_eq!(decisions.folders_not_used().count(), 1);
     }
 }

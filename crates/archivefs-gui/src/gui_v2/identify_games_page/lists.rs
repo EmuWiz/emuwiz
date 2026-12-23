@@ -5,13 +5,14 @@
 //! exactly the games it counted. Only two kinds need a person: a title to
 //! choose where the contents match several exactly, and the system of a folder
 //! whose name does not say it. The rest is shown quietly, as a result.
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use archivefs_core::dat::catalogue_support::platform_catalogue_support;
 use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
 use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
 use archivefs_core::dat::model::DatEcosystem;
-use archivefs_core::dat::open_decisions::{FolderSystem, OpenTitle};
+use archivefs_core::dat::open_decisions::{FolderSystem, OpenTitle, UnknownFolder};
 use eframe::egui;
 
 use super::super::App;
@@ -19,6 +20,7 @@ use super::super::activity::CancelPolicy;
 use super::super::backend::Command;
 use super::super::library::{UNKNOWN_PLATFORM, canonical_platform_name};
 use super::super::routes::{Route, Section};
+use super::NotConfirmedRows;
 use crate::ui::page_kit::{self, ListRow};
 use crate::ui::theme;
 
@@ -85,8 +87,28 @@ pub(super) fn what_is_left(counts: &CollectionCounts, titles: usize) -> Vec<Poin
                 },
                 games(counts.decisions.games_to_ask())
             ),
-            detail: "Say it once for a folder and it holds for every game in it.",
+            detail: "Usually one answer per folder; a folder with mixed files asks once for each kind.",
             button: "Show the folders",
+        });
+    }
+    let answered: Vec<_> = counts.decisions.folders_not_used().collect();
+    if !answered.is_empty() {
+        let left: usize = answered.iter().map(|folder| folder.games.len()).sum();
+        points.push(Point {
+            listed: Listed::Folders,
+            decision: false,
+            words: format!(
+                "{} left out in {} that already {} a system",
+                games(left),
+                if answered.len() == 1 {
+                    "1 folder".to_string()
+                } else {
+                    format!("{} folders", number(answered.len()))
+                },
+                if answered.len() == 1 { "has" } else { "have" }
+            ),
+            detail: "Nothing to decide. Each folder says which files and why.",
+            button: "See why",
         });
     }
     if counts.all.checked_no_match > 0 {
@@ -285,12 +307,26 @@ pub(super) fn suggested(titles: &[OpenTitle]) -> Vec<TitleToSave> {
         .collect()
 }
 
-fn folder_words(system: &FolderSystem) -> String {
+pub(super) fn folder_words(folder: &UnknownFolder) -> String {
     let name = |platform: &str| archivefs_core::platform::display_name_for(platform).to_string();
-    match system {
+    match &folder.system {
         FolderSystem::Ask(reason) => reason.clone(),
-        FolderSystem::ConfirmedButNotUsed(platform) => format!(
-            "You confirmed this folder as {}, but these files did not get that system. Detect Systems shows why.",
+        FolderSystem::ConfirmedButNotUsed {
+            platform,
+            wrong_kind: true,
+        } => {
+            let kinds: Vec<&str> = folder.kinds.iter().map(String::as_str).collect();
+            let kinds = match kinds.as_slice() {
+                [] => "files of this kind".to_string(),
+                kinds => format!("{} files", kinds.join(", ")),
+            };
+            format!(
+                "The folder is set to {0}, but {0} does not use {kinds}, so they were left out.",
+                name(platform)
+            )
+        }
+        FolderSystem::ConfirmedButNotUsed { platform, .. } => format!(
+            "The folder is set to {}, but that does not apply to these files now. Another drive may be at this place.",
             name(platform)
         ),
         FolderSystem::Named(platform) => format!(
@@ -305,7 +341,7 @@ enum Pressed {
     Save(Vec<TitleToSave>),
     Undo(Vec<TitleToSave>),
     Go(Route),
-    DetectSystems,
+    DetectSystems(Option<(PathBuf, String)>),
     System(String),
 }
 
@@ -412,9 +448,11 @@ impl App {
             self.identify_games.listed = open;
         }
         if see_gone {
-            // The review of missing games lists them and can forget them.
+            // The review of missing games lists them and can forget them. Its
+            // look at the drives starts now; it changes nothing.
             self.problem_nav.focus_missing_review = true;
             self.go(Route::Section(Section::Problems));
+            self.start_missing_preview();
         }
     }
 
@@ -439,7 +477,7 @@ impl App {
             Some(Pressed::Save(titles)) => self.save_titles(titles, false),
             Some(Pressed::Undo(titles)) => self.save_titles(titles, true),
             Some(Pressed::Go(route)) => self.go(route),
-            Some(Pressed::DetectSystems) => self.open_folder_systems(None),
+            Some(Pressed::DetectSystems(wanted)) => self.open_folder_systems(wanted),
             Some(Pressed::System(system)) => self.check_platform(system),
             None => {}
         }
@@ -555,25 +593,23 @@ impl App {
         let decisions = &self.auto_identify.counts.as_ref()?.decisions;
         let mut pressed = None;
         ui.label(theme::card_title("Folders without a system"));
-        ui.label("EmuWiz cannot check a game before it knows its system. Say it once for each folder; no file is moved or changed.");
+        ui.label("EmuWiz cannot check a game before it knows its system. Usually one answer per folder; a folder with mixed files asks once for each kind. No file is moved or changed.");
         ui.add_space(6.0);
         let named = decisions
             .folders
             .iter()
             .filter(|folder| matches!(folder.system, FolderSystem::Named(_)));
-        for folder in decisions.folders_to_ask().chain(named) {
+        let answered = decisions.folders_not_used().chain(named);
+        for folder in decisions.folders_to_ask().chain(answered) {
             let name = folder.folder.file_name().map_or_else(
                 || folder.folder.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            let subtitle = format!(
-                "{}. {}",
-                games(folder.games.len()),
-                folder_words(&folder.system)
-            );
+            let subtitle = format!("{}. {}", games(folder.games.len()), folder_words(folder));
             let actions: &[&str] = match folder.system {
                 FolderSystem::Named(_) => &[],
-                _ => &["Say which system"],
+                FolderSystem::ConfirmedButNotUsed { .. } => &["See the folder"],
+                FolderSystem::Ask(_) => &["Say which system"],
             };
             let row = ListRow {
                 name: &name,
@@ -583,7 +619,14 @@ impl App {
                 icon: None,
             };
             if page_kit::list_row(ui, &row).is_some() {
-                pressed = Some(Pressed::DetectSystems);
+                // A folder with a system opens Detect Systems on that one,
+                // where it can be taken back or changed.
+                pressed = Some(Pressed::DetectSystems(match &folder.system {
+                    FolderSystem::ConfirmedButNotUsed { platform, .. } => {
+                        Some((folder.folder.clone(), platform.clone()))
+                    }
+                    _ => None,
+                }));
             }
         }
         pressed
@@ -635,35 +678,19 @@ impl App {
 
     fn not_confirmed_list(&mut self, ui: &mut egui::Ui) -> Option<Pressed> {
         const ROW: f32 = 48.0;
-        let counts = self.auto_identify.counts.as_ref()?;
+        let rows = self.not_confirmed_rows();
         let mut pressed = None;
         ui.label(theme::card_title("Checked, but not confirmed"));
         ui.label("There is nothing to choose here. You can still play these games.");
         ui.add_space(6.0);
-        let mut ids: Vec<i64> = counts
-            .by_game
-            .iter()
-            .filter(|(_, check)| matches!(check.why, CheckWhy::Unsettled(_)))
-            .map(|(id, _)| *id)
-            .collect();
-        ids.sort_unstable();
         egui::ScrollArea::vertical()
             .id_salt("identify-not-confirmed")
             .max_height(560.0)
-            .show_rows(ui, ROW, ids.len(), |ui, range| {
-                for id in &ids[range] {
-                    let (Some(check), Some(game)) =
-                        (counts.by_game.get(id), self.library.game(*id))
-                    else {
+            .show_rows(ui, ROW, rows.len(), |ui, range| {
+                for (id, why) in &rows[range] {
+                    let Some(game) = self.library.game(*id) else {
                         continue;
                     };
-                    let why = counts
-                        .decisions
-                        .nothing_to_choose
-                        .iter()
-                        .find(|nothing| nothing.archive_id == *id)
-                        .and_then(|nothing| nothing.sentence.clone())
-                        .unwrap_or_else(|| check.sentence());
                     let size = egui::vec2(ui.available_width(), ROW);
                     ui.allocate_ui(size, |ui| {
                         ui.set_min_height(ROW);
@@ -673,12 +700,47 @@ impl App {
                                 pressed = Some(Pressed::Go(Route::ReviewIdentity(*id)));
                             }
                         });
-                        ui.add(egui::Label::new(&why).truncate())
-                            .on_hover_text(&why);
+                        ui.add(egui::Label::new(why).truncate()).on_hover_text(why);
                     });
                 }
             });
         pressed
+    }
+
+    /// The games checked but not confirmed, each with its reason. Made once
+    /// for each count, not on every frame.
+    pub(in crate::gui_v2) fn not_confirmed_rows(&mut self) -> NotConfirmedRows {
+        let made = self.identify_made();
+        if let Some((cached, rows)) = &self.identify_games.not_confirmed
+            && *cached == made
+        {
+            return rows.clone();
+        }
+        let mut rows = Vec::new();
+        if let Some(counts) = &self.auto_identify.counts {
+            let reasons: HashMap<i64, &str> = counts
+                .decisions
+                .nothing_to_choose
+                .iter()
+                .filter_map(|nothing| Some((nothing.archive_id, nothing.sentence.as_deref()?)))
+                .collect();
+            rows.extend(
+                counts
+                    .by_game
+                    .iter()
+                    .filter(|(_, check)| matches!(check.why, CheckWhy::Unsettled(_)))
+                    .map(|(id, check)| {
+                        let why = reasons
+                            .get(id)
+                            .map_or_else(|| check.sentence(), |reason| (*reason).to_string());
+                        (*id, why)
+                    }),
+            );
+            rows.sort_unstable_by_key(|(id, _)| *id);
+        }
+        let rows = NotConfirmedRows::new(rows);
+        self.identify_games.not_confirmed = Some((made, rows.clone()));
+        rows
     }
 }
 

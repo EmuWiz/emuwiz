@@ -1,4 +1,6 @@
-use super::lists::{families_missing, gone_words, suggested, unlisted_help, what_is_left};
+use super::lists::{
+    families_missing, folder_words, gone_words, suggested, unlisted_help, what_is_left,
+};
 use super::*;
 use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
 use archivefs_core::dat::model::DatEcosystem;
@@ -41,6 +43,7 @@ fn counts() -> CollectionCounts {
         folder: name.into(),
         system,
         games,
+        kinds: [".d64".to_string()].into(),
     };
     CollectionCounts {
         all: part.clone(),
@@ -75,6 +78,40 @@ fn only_titles_and_unnamed_folders_are_decisions() {
     assert!(results[0].words.starts_with("7,042 games checked"));
     assert!(results[1].words.starts_with("14 games checked"));
     assert!(what_is_left(&CollectionCounts::default(), 0).is_empty());
+}
+
+/// A folder that has its system is no question any more, but it stays findable
+/// with which files were left out and why.
+#[test]
+fn files_left_out_of_an_answered_folder_are_a_result_with_its_reason() {
+    let answered = |wrong_kind| UnknownFolder {
+        folder: "/g/saturn".into(),
+        system: FolderSystem::ConfirmedButNotUsed {
+            platform: "Saturn".into(),
+            wrong_kind,
+        },
+        games: vec![1, 2, 3],
+        kinds: [".d64".to_string(), ".tap".to_string()].into(),
+    };
+    let counts = CollectionCounts {
+        decisions: OpenDecisions {
+            folders: vec![answered(true)],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let points = what_is_left(&counts, 0);
+    assert_eq!(points.len(), 1);
+    assert!(!points[0].decision);
+    assert_eq!(points[0].listed, Listed::Folders);
+    assert_eq!(
+        points[0].words,
+        "3 games left out in 1 folder that already has a system"
+    );
+    let why = folder_words(&answered(true));
+    assert!(why.contains("does not use .d64, .tap files"), "{why}");
+    let away = folder_words(&answered(false));
+    assert!(away.contains("Another drive"), "{away}");
 }
 
 #[test]

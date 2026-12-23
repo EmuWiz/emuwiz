@@ -10104,6 +10104,91 @@ fn identify_games_opens_exactly_the_titles_it_counts() {
     assert!(shows(&strings, "This is mine"), "{strings:?}");
 }
 
+/// Two games without a system, one of them gone from its place: Home, the page
+/// and its list say one, from the real count of the collection.
+#[test]
+fn home_the_page_and_its_list_say_the_same_number_without_gone_games() {
+    use super::dat_exact_tests::{counts, fixture as dat_fixture, load_library, names};
+    let temp = dat_fixture(&names(2));
+    let database = rusqlite::Connection::open(&temp.db).unwrap();
+    let ids: Vec<i64> = database
+        .prepare("SELECT id FROM archives ORDER BY id LIMIT 2")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for id in &ids {
+        database
+            .execute(
+                "UPDATE platform_assignments SET is_current = 0 WHERE archive_id = ?1",
+                [id],
+            )
+            .unwrap();
+    }
+    database
+        .execute(
+            "UPDATE archives SET last_verified_missing_at = '2026-09-22T16:18:04Z' WHERE id = ?1",
+            [ids[1]],
+        )
+        .unwrap();
+    drop(database);
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = Arc::new(load_library(&temp.db).unwrap());
+    app.loaded = true;
+    // The library itself also holds the record whose file is gone.
+    assert_eq!(app.library.platforms["Unknown system"], 2);
+    app.auto_identify.counts = Some(counts(&temp.db).unwrap());
+    let home = app.home_wizzy_line().unwrap().words;
+    assert!(home.starts_with("One game has no system yet."), "{home}");
+    app.router.current = Route::Section(Section::Check);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(
+        shows(&strings, "1 folder has no system yet (1 game)"),
+        "{strings:?}"
+    );
+    assert!(
+        shows(&strings, "1 old record whose file is no longer there"),
+        "{strings:?}"
+    );
+    app.identify_games.listed = Some(super::identify_games_page::Listed::Folders);
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(shows(&strings, "1 game."), "{strings:?}");
+}
+
+/// The list of games that are not confirmed is made once for each count.
+#[test]
+fn the_not_confirmed_list_is_made_once_for_each_count() {
+    use archivefs_core::dat::collection_counts::CollectionCounts;
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    use archivefs_core::dat::open_decisions::{NothingToChoose, OpenDecisions};
+    let context = egui::Context::default();
+    let mut app = review_app(&context, vec![(1, "One", "SNES"), (2, "Two", "SNES")]);
+    let why = || GameCheck {
+        why: CheckWhy::Unsettled("its own reason".into()),
+    };
+    app.auto_identify.counts = Some(CollectionCounts {
+        by_game: [(2, why()), (1, why())].into(),
+        decisions: OpenDecisions {
+            nothing_to_choose: vec![NothingToChoose {
+                archive_id: 1,
+                sentence: Some("A bad dump.".into()),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let first = app.not_confirmed_rows();
+    assert_eq!(first[0], (1, "A bad dump.".to_string()));
+    assert_eq!(first[1].0, 2);
+    assert!(first[1].1.contains("its own reason"), "{first:?}");
+    assert!(Arc::ptr_eq(&first, &app.not_confirmed_rows()));
+    app.auto_identify.counts = Some(CollectionCounts::default());
+    app.auto_identify.counts_made += 1;
+    assert!(app.not_confirmed_rows().is_empty());
+}
+
 /// No list on Identify Games holds a game whose file is gone, and none offers
 /// to rename a file (a 7z or RAR keeps its name).
 #[test]

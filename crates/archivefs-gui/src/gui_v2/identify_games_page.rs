@@ -32,6 +32,9 @@ type Made = (usize, u64);
 /// The rows of one system's page.
 type Rows = std::sync::Arc<Vec<(i64, &'static str)>>;
 
+/// Games checked but not confirmed, with the reason.
+pub(super) type NotConfirmedRows = std::sync::Arc<Vec<(i64, String)>>;
+
 #[derive(Default)]
 pub(super) struct State {
     /// The list one of the numbers opened, in place of the cards.
@@ -42,6 +45,7 @@ pub(super) struct State {
     pub(super) titles_saved: Option<(u64, TitlesSaved)>,
     cards: Option<(Made, Vec<Card>)>,
     rows: Option<(Made, String, Rows)>,
+    not_confirmed: Option<(Made, NotConfirmedRows)>,
 }
 
 /// One system's games whose file is present, each in one part.
