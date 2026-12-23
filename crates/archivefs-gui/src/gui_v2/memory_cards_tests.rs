@@ -278,26 +278,35 @@ fn tiles_wrap_into_rows_and_say_what_is_on_each_card() {
     let mut scene = scene();
     scene.state.refresh(&scene.ctx);
     wait(&mut scene.state);
-    let row_of = |found: &[(String, egui::Pos2)], name: &str| {
+    // Both tiles are headed by the card ("PlayStation card 1"...); the game on
+    // the first is named beneath it. Tiles are painted in page order.
+    let headings = |found: &[(String, egui::Pos2)]| {
         found
             .iter()
-            .find(|(text, _)| text.starts_with(name))
-            .unwrap_or_else(|| panic!("no tile named {name}"))
-            .1
+            .filter(|(text, _)| text.starts_with("PlayStation card "))
+            .map(|(_, at)| at.y)
+            .collect::<Vec<_>>()
     };
     let (wide, text) = tile_positions(&mut scene, 1400.0);
     assert!(text.contains("PlayStation (2)"), "{text}");
     assert!(text.contains("1 save · 128 KB"), "{text}");
     assert!(text.contains("Empty · 128 KB"), "{text}");
+    assert!(
+        text.contains("Test Save"),
+        "the game is named beneath: {text}"
+    );
+    let wide = headings(&wide);
+    assert_eq!(wide.len(), 2, "{wide:?}");
     assert_eq!(
-        row_of(&wide, "PlayStation card").y,
-        row_of(&wide, "Test Save").y,
+        wide[0], wide[1],
         "two tiles fit side by side on a wide page"
     );
     let (narrow, _) = tile_positions(&mut scene, 330.0);
     // Cards with saves come first, so the empty card is the one that wraps.
+    let narrow = headings(&narrow);
+    assert_eq!(narrow.len(), 2, "{narrow:?}");
     assert!(
-        row_of(&narrow, "PlayStation card").y > row_of(&narrow, "Test Save").y,
+        narrow[1] > narrow[0],
         "a narrow page wraps the second tile onto its own row, the empty card last"
     );
 }
