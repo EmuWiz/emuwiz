@@ -2501,7 +2501,7 @@ pub fn compare_installation(
                         metadata.source,
                         metadata.provenance,
                         UpdateStatus::UpdateAvailable,
-                        Some("The installed version is unknown: this file is not the newest official release, so it may be older. Updating keeps it and Undo puts it back.".into()),
+                        Some("The installed version is unknown: this file is not the newest official release: it may be older, or a build or change of your own. EmuWiz never updates by itself; if you update, the old file is kept and Undo puts back exactly that file.".into()),
                     ),
                     None => (
                         Some(metadata.version),
