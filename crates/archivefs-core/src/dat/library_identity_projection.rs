@@ -313,6 +313,21 @@ pub(super) fn is_ancillary_name(name: &str) -> bool {
     })
 }
 
+/// Whether every member of a completely read archive that counts as part of a
+/// game is an exact match, of whatever entry, and there is at least one.
+pub(super) fn only_exact_members(archive: &DatArchiveAudit) -> bool {
+    let exact =
+        |member: &DatArchiveMemberAudit| matches!(member.verdict, Some(AuditVerdict::Exact { .. }));
+    matches!(archive.completion, ArchivePassCompletion::Complete)
+        && archive.members.iter().any(exact)
+        && archive.members.iter().all(|member| {
+            !member.evidence.is_nested_archive
+                && (exact(member)
+                    || matches!(member.evidence.status, ArchiveMemberStatus::EmptyFile)
+                    || is_ancillary_name(&member.evidence.member_name_display))
+        })
+}
+
 /// The one member whose exact identity may stand for the whole ZIP/7z, or
 /// `None` (fail closed) unless *every* member is accounted for: a complete,
 /// stable pass; no nested archive or unsafe name; each member either exact
@@ -379,7 +394,11 @@ fn project_archive_members_onto_parents(
         let archive = narrowed.as_ref().unwrap_or(archive);
         // TOSEC lists every disk of an X68000 game as an entry of its own;
         // the whole archive is judged, also when it is only partly there.
-        let judged = super::dim_contents::judge_archive(outcome, archive);
+        let judged = match super::dim_contents::judge_archive(outcome, archive) {
+            Some((_, None)) => continue,
+            Some((member, Some(verdict))) => Some((member, verdict)),
+            None => None,
+        };
         let Some(member) = judged
             .as_ref()
             .map(|(member, _)| *member)
