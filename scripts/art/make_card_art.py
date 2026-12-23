@@ -76,6 +76,17 @@ def contacts(img, x0, x1, y0, y1, n, colour=(226, 182, 70)):
         rr(img, (a, y0, b, y0 + (y1 - y0) * 0.35), 8, (255, 232, 150))
 
 
+def inset(img, box, radius, fill, depth=10):
+    """A recessed field: shadow on its top-left rim, light on its bottom-right rim."""
+    l, t, r, b = box
+    rr(img, (l - depth, t - depth, r + depth, b + depth), radius + depth, (255, 255, 255, 70))
+    rr(img, (l - depth, t - depth, r + depth - 6, b + depth - 6), radius + depth, (0, 0, 0, 90))
+    rr(img, box, radius, fill)
+    sheen = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
+    ImageDraw.Draw(sheen).rounded_rectangle((l, t, r, t + (b - t) * 0.35), radius, fill=(255, 255, 255, 26))
+    img.alpha_composite(sheen)
+
+
 def cut_card(l, t, r, b, cut):
     return [(l + cut, t), (r, t), (r, b), (l, b), (l, t + cut)]
 
@@ -89,25 +100,33 @@ def label(img, box, colour, lines=0, ink=(255, 255, 255, 120)):
 
 
 def card_ps1(img):
-    # squat light-grey card, one big clipped corner, a ribbed grip edge, wide connector
-    pts = cut_card(190, 170, 834, 860, 190)
-    body(img, shape_mask(pts), (196, 200, 210), (128, 134, 150), (240, 244, 252), (150, 170, 255))
-    for i in range(6):
-        rr(img, (260 + i * 24, 214, 274 + i * 24, 300), 6, (150, 156, 172))
-    label(img, (270, 340, 754, 590), (78, 88, 128), 2, (210, 220, 255, 150))
-    rr(img, (250, 650, 774, 690), 12, (104, 110, 128))
-    contacts(img, 300, 724, 730, 840, 5)
+    # light grey, nearly square, all corners rounded; recessed label field high up,
+    # a stepped moulded grip at the connector end, no visible contacts
+    m = shape_mask(rrect=(210, 150, 814, 850), radius=120)
+    body(img, m, (214, 218, 226), (150, 156, 170), (250, 252, 255), (150, 170, 255))
+    inset(img, (290, 230, 734, 470), 34, (112, 122, 160))
+    rr(img, (330, 270, 560, 290), 10, (232, 236, 250))
+    rr(img, (330, 320, 500, 340), 10, (200, 208, 232))
+    ImageDraw.Draw(img).ellipse((640, 380, 700, 440), fill=(230, 170, 70))
+    for i, w in enumerate((520, 440, 360)):
+        y = 600 + i * 62
+        rr(img, (512 - w // 2, y, 512 + w // 2, y + 40), 14, (172, 178, 192))
+        rr(img, (512 - w // 2, y, 512 + w // 2, y + 14), 8, (236, 240, 248))
 
 
 def card_ps2(img):
-    # the PS1 card's squat, wide cousin in black: label field high up, fine ribs
-    pts = cut_card(190, 170, 834, 860, 190)
-    body(img, shape_mask(pts), (58, 60, 76), (16, 18, 28), (120, 132, 180), (70, 110, 255))
-    label(img, (270, 220, 754, 400), (28, 32, 54), 2, (150, 180, 255, 150))
-    for i in range(14):
-        rr(img, (262 + i * 34, 450, 276 + i * 34, 600), 6, (36, 40, 58))
-    rr(img, (250, 650, 774, 690), 12, (36, 40, 58))
-    contacts(img, 300, 724, 730, 840, 5)
+    # the same family in matt black, slimmer: recessed label, a narrow connector lip
+    m = shape_mask(rrect=(270, 110, 754, 890), radius=96)
+    body(img, m, (66, 68, 80), (22, 24, 32), (120, 130, 170), (80, 110, 255))
+    inset(img, (338, 190, 686, 430), 28, (30, 34, 58))
+    rr(img, (380, 236, 600, 254), 9, (150, 176, 255))
+    rr(img, (380, 282, 540, 298), 8, (96, 116, 180))
+    ImageDraw.Draw(img).regular_polygon((628, 372, 28), 3, rotation=0, fill=(110, 150, 255))
+    for i in range(7):
+        rr(img, (348, 490 + i * 34, 676, 502 + i * 34), 6, (42, 46, 60))
+    lip = shape_mask(rrect=(386, 760, 638, 900), radius=30)
+    body(img, lip, (44, 46, 58), (12, 14, 20), (100, 110, 150), (80, 110, 255))
+    rr(img, (426, 808, 598, 828), 8, (24, 26, 34))
 
 
 def card_vmu(img):
@@ -126,12 +145,15 @@ def card_vmu(img):
 
 
 def card_gamecube(img):
-    m = shape_mask(rrect=(200, 190, 824, 834), radius=110)
-    body(img, m, (150, 124, 226), (84, 60, 160), (214, 196, 255), (160, 120, 255))
-    label(img, (292, 280, 732, 560), (240, 236, 255), 2, (90, 70, 160, 170))
-    rr(img, (292, 630, 732, 740), 24, (60, 42, 120))
-    rr(img, (330, 664, 694, 706), 14, (226, 182, 70))
-    ImageDraw.Draw(img).rounded_rectangle((470, 190, 554, 240), 20, fill=(60, 42, 120))
+    # small and squat, light grey with rounded shoulders, a big label; purple is an accent
+    m = shape_mask(rrect=(160, 230, 864, 800), radius=150)
+    body(img, m, (226, 228, 236), (168, 172, 186), (252, 252, 255), (170, 150, 255))
+    inset(img, (240, 300, 784, 640), 46, (240, 236, 255))
+    rr(img, (300, 350, 640, 372), 11, (122, 96, 206))
+    rr(img, (300, 402, 560, 422), 10, (170, 150, 226))
+    ImageDraw.Draw(img).ellipse((672, 340, 744, 412), fill=(122, 96, 206))
+    rr(img, (240, 690, 784, 740), 22, (122, 96, 206))
+    rr(img, (440, 230, 584, 262), 14, (150, 154, 170))
 
 
 def card_n64(img):
