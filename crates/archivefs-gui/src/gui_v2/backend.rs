@@ -1000,6 +1000,7 @@ pub(super) fn contained(work: impl FnOnce() -> Result<Payload, String>) -> Resul
 
 impl Backend {
     pub fn start(context: eframe::egui::Context) -> Self {
+        *WINDOW.lock().unwrap_or_else(|held| held.into_inner()) = Some(context.clone());
         let (wake, tokens) = mpsc::channel::<()>();
         let (answers, rx) = mpsc::channel();
         let queues = Arc::new(std::sync::Mutex::new(Queues::default()));
@@ -1203,6 +1204,20 @@ fn clear_unfinished_safety_copies(path: &std::path::Path) {
                 archivefs_core::remove_unfinished_library_backups(&path, started);
             });
     });
+}
+
+/// The window of the last started backend: woken when a load sends a part
+/// before it finishes, so a page without animation shows it at once.
+static WINDOW: std::sync::Mutex<Option<eframe::egui::Context>> = std::sync::Mutex::new(None);
+
+fn wake_window() {
+    if let Some(window) = WINDOW
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .as_ref()
+    {
+        window.request_repaint();
+    }
 }
 
 pub(super) fn execute(
@@ -1453,6 +1468,7 @@ pub(super) fn execute(
                         id,
                         library: shown.clone(),
                     });
+                    wake_window();
                     // The rows on screen stay; the complete read uses the
                     // newly listed installed games.
                     let (shown, rest) = if installed_look() {
@@ -1490,6 +1506,7 @@ pub(super) fn execute(
                             id,
                             library: Arc::new(library),
                         });
+                        wake_window();
                         return Err(error);
                     }
                     library
@@ -2354,6 +2371,7 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
         ),
     );
     parts.mark("storage");
+    parts.begin("reference inventory");
     for game in &mut library.games {
         game.installed_unchecked = installed
             .get(&game.archive.id)

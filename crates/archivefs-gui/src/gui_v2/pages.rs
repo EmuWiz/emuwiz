@@ -4114,7 +4114,13 @@ impl App {
         );
         let folder_confirm = workflows.take_folder_confirm();
         let folder_review = workflows.take_folder_review();
-        if let Some(route) = route {
+        // A Play pressed here while the catalogue results were read starts
+        // now by the usual rules, as on the Library card and Game details.
+        let shown = workflows
+            .shown_readiness(game_id, &game.archive.absolute_path)
+            .map(|summary| workflows.compact_of(summary));
+        let remembered = shown.and_then(|view| Self::remembered_play_now(self, ui, game_id, &view));
+        if let Some(route) = route.or(remembered) {
             self.go(route);
         }
         if let Some(wanted) = folder_confirm {

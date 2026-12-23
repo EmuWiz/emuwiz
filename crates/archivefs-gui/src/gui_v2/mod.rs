@@ -1195,7 +1195,13 @@ impl App {
     fn first_rows_failed(&mut self, library: SharedLibrary) {
         self.first_rows_of = None;
         self.browse_play_remember_place();
-        free_later::free_shared_large(std::mem::replace(&mut self.library, library));
+        if self.library.same_games_as(&library) {
+            free_later::free_shared_large(std::mem::replace(&mut self.library, library));
+        } else {
+            // Other games (read again after an installed game was found):
+            // an ordinary replacement, so no index names another game.
+            self.replace_library(library);
+        }
         // Multi-disc sets read before the failure still start together.
         self.library.publish_launch_media();
         self.browse_play_drop_remembered_play();
