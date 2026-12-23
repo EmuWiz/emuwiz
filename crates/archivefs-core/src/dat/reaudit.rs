@@ -1966,6 +1966,10 @@ pub(crate) fn no_catalogue_lists_kind(
 /// See [`PoolCatalogue::rank`].
 fn naming_rank(ecosystem: super::model::DatEcosystem, name: &str) -> u8 {
     use super::model::DatEcosystem as E;
+    // A software list only supports: it never outranks a catalogue that names.
+    if ecosystem == E::MAMESoftwareList {
+        return u8::MAX;
+    }
     let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
     base + 2 * u8::from(name.contains('('))
 }
@@ -2025,9 +2029,20 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     if seen.iter().any(|s| matches!(s, Seen::NotWhole)) {
         return Settled::Ambiguous(super::library_verification::EXACT_NOT_WHOLE.into());
     }
+    // A MAME software list only supports: when another catalogue verified the
+    // file, the list's short code neither names it nor makes them disagree.
+    // The list's own answer is still kept (it stays among `verified` below).
+    let is_list = |s: &Seen| {
+        matches!(s, Seen::Verified(identity)
+            if crate::database::names_games_by_short_code(identity.source.ecosystem))
+    };
+    let another_names_it = seen
+        .iter()
+        .any(|s| matches!(s, Seen::Verified(_) | Seen::Probable(_)) && !is_list(s));
     let named: Vec<(usize, &Option<String>)> = seen
         .iter()
         .enumerate()
+        .filter(|(_, s)| !(another_names_it && is_list(s)))
         .filter_map(|(index, s)| match s {
             Seen::Verified(identity) => Some((index, &identity.canonical.canonical_dat_name)),
             Seen::Probable(name) => Some((index, name)),

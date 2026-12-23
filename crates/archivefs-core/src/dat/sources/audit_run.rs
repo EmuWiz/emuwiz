@@ -2232,6 +2232,27 @@ fn merge_combined_evidence_over(
             content: None,
         };
     }
+    // A MAME software list only supports: it never names a game and never
+    // contradicts another catalogue. When any catalogue that is no software
+    // list matched exactly, only those decide the name and any disagreement;
+    // the lists stay as supporting evidence. When only lists matched, they
+    // decide among themselves, as before.
+    let supporting = exact.clone();
+    let deciding: Vec<_> = {
+        let named: Vec<_> = exact
+            .iter()
+            .filter(|(source, ..)| {
+                !crate::database::names_games_by_short_code(Some(source.ecosystem))
+            })
+            .cloned()
+            .collect();
+        if named.is_empty() {
+            exact.clone()
+        } else {
+            named
+        }
+    };
+    let exact = deciding;
     let named = named_by(&exact);
     let Some((first_source, first_game, first_rom, first_algorithm)) =
         named.and_then(|index| exact.get(index)).or(exact.first())
@@ -2336,7 +2357,7 @@ fn merge_combined_evidence_over(
             content: None,
         };
     }
-    let evidence = exact
+    let evidence = supporting
         .iter()
         .map(|(source, game, rom, algorithm)| evidence_source(source, known, game, rom, algorithm))
         .collect();
@@ -4129,6 +4150,74 @@ game (
             AuditCacheConfig::Disabled,
         )
         .unwrap()
+    }
+
+    fn software_list_dat(game: &str, title: &str, rom: &str, bytes: &[u8]) -> String {
+        let sha1 = Sha1::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!(
+            r#"<?xml version="1.0"?><softwarelist name="gx4000" description="Amstrad GX4000"><software name="{game}"><description>{title}</description><year>1990</year><publisher>Ocean</publisher><part name="cart" interface="gx4000_cart"><dataarea name="rom" size="{}"><rom name="{rom}" size="{}" sha1="{sha1}"/></dataarea></part></software></softwarelist>"#,
+            bytes.len(),
+            bytes.len()
+        )
+    }
+
+    /// A MAME software list only supports: with another catalogue that names
+    /// the file the list neither names it nor makes the catalogues "disagree";
+    /// alone it still verifies. Two ordinary catalogues that really disagree
+    /// still end as Ambiguous.
+    #[test]
+    fn a_software_list_never_names_a_file_nor_contradicts_another_catalogue() {
+        let tree = tempfile::tempdir().unwrap();
+        let games = tree.path().join("games");
+        std::fs::create_dir(&games).unwrap();
+        let bytes = b"barbarian two";
+        std::fs::write(games.join("Barbarian II (1990)(Ocean).bin"), bytes).unwrap();
+        let named = tree.path().join("named.dat");
+        std::fs::write(
+            &named,
+            dat_entries(&[("Barbarian II", "Barbarian II.bin", bytes)]),
+        )
+        .unwrap();
+        let other = tree.path().join("other.dat");
+        std::fs::write(
+            &other,
+            dat_entries(&[("Barbarian 2", "Barbarian 2.bin", bytes)]),
+        )
+        .unwrap();
+        let list = tree.path().join("gx4000.xml");
+        std::fs::write(
+            &list,
+            software_list_dat("barb2", "Barbarian II", "barb2.bin", bytes),
+        )
+        .unwrap();
+        let verdict_of = |outcome: &DatAuditOutcome| outcome.report.entries[0].verdict.clone();
+
+        let both = run(
+            vec![source(list.clone(), "list"), source(named.clone(), "named")],
+            games.clone(),
+        );
+        match verdict_of(&both) {
+            AuditVerdict::Exact { game_name, .. } => assert_eq!(game_name, "Barbarian II"),
+            other => panic!("the list must not contradict the named catalogue: {other:?}"),
+        }
+        assert_eq!(both.evidence_sources.len(), 2, "the list stays as evidence");
+
+        let alone = run(vec![source(list, "list")], games.clone());
+        assert!(
+            matches!(verdict_of(&alone), AuditVerdict::Exact { .. }),
+            "{:?}",
+            verdict_of(&alone)
+        );
+
+        let disagree = run(vec![source(named, "named"), source(other, "other")], games);
+        assert!(
+            matches!(verdict_of(&disagree), AuditVerdict::Ambiguous { .. }),
+            "{:?}",
+            verdict_of(&disagree)
+        );
     }
 
     // Only unix files are fingerprinted for the cache (see audit_cache).

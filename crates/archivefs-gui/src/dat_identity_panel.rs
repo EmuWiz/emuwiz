@@ -622,7 +622,14 @@ fn show_summary(
                 rows.push(("Canonical DAT name", value.clone()));
             }
             if let Some(value) = &summary.canonical.canonical_rom_name {
-                rows.push(("Canonical member", value.clone()));
+                rows.push((
+                    if summary.short_code().is_some() {
+                        "MAME short name (file)"
+                    } else {
+                        "Canonical member"
+                    },
+                    value.clone(),
+                ));
             }
             if let Some(value) = &summary.canonical.region {
                 rows.push(("Region", value.clone()));
@@ -749,11 +756,11 @@ pub(crate) fn show_dat_identity_section(
     if summaries.len() > 1 {
         let names = summaries
             .iter()
-            .filter_map(|summary| summary.canonical.canonical_dat_name.as_deref())
+            .filter_map(|summary| summary.title_name())
             .collect::<std::collections::BTreeSet<_>>();
         // Verified by each of them, and named alike but for a release number.
         let one_name = summaries.iter().all(|summary| {
-            summary.canonical.canonical_dat_name.is_none()
+            summary.title_name().is_none()
                 || matches!(
                     summary.verification_state,
                     DatVerificationState::VerifiedSingleMatch { .. }
