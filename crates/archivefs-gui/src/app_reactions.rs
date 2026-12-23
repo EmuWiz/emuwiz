@@ -258,6 +258,9 @@ pub(crate) fn apply_page_requests(
                 crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Undo {
                     archive_id,
                 } => app.undo_screenscraper_enrichment(context.clone(), archive_id),
+                crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::UndoBatch {
+                    archive_ids,
+                } => app.undo_screenscraper_batch(context.clone(), &archive_ids),
             },
         }
     }

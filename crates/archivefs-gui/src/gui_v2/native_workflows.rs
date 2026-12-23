@@ -4621,7 +4621,7 @@ impl NativeWorkflows {
                     use crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction as Act;
                     let what = match &action {
                         Act::Apply { .. } => "Applying metadata",
-                        Act::Undo { .. } => "Undoing metadata",
+                        Act::Undo { .. } | Act::UndoBatch { .. } => "Undoing metadata",
                     };
                     let job = activity.queue(what, self.selected_route(), false);
                     activity.start(job);
@@ -4644,6 +4644,9 @@ impl NativeWorkflows {
                         }
                         Act::Undo { archive_id } => {
                             self.app.undo_screenscraper_enrichment(context, archive_id);
+                        }
+                        Act::UndoBatch { archive_ids } => {
+                            self.app.undo_screenscraper_batch(context, &archive_ids);
                         }
                     }
                     let feedback = self.app.feedback.as_ref();

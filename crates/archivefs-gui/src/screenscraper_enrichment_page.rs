@@ -90,6 +90,8 @@ pub(crate) enum ScreenScraperEnrichmentAction {
     },
     /// Put back what the last Apply for this game replaced.
     Undo { archive_id: i64 },
+    /// Put back the last change of every game of the batch still applied.
+    UndoBatch { archive_ids: Vec<i64> },
 }
 
 /// The game and its earlier accepted metadata as they were when the look-up

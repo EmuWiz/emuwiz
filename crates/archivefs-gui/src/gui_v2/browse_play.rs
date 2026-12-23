@@ -867,9 +867,28 @@ impl App {
             .show(context, |ui| {
                 let workflows = self.native_workflows.get_or_insert_with(||
                     Box::new(super::native_workflows::NativeWorkflows::new(context.clone())));
-                if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply { archive_id, values, receipt }) =
-                    crate::screenscraper_batch_enrichment_page::show_blue(
-                        ui, &mut self.batch_state, &workflows.app.screenscraper_page)
+                let batch_action = crate::screenscraper_batch_enrichment_page::show_blue(
+                    ui, &mut self.batch_state, &workflows.app.screenscraper_page);
+                if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::UndoBatch { archive_ids }) = &batch_action {
+                    let results = archivefs_core::default_database_path()
+                        .and_then(archivefs_core::Database::open_existing)
+                        .map(|mut db| db.undo_screenscraper_enrichments(archive_ids))
+                        .unwrap_or_else(|error| {
+                            let text = error.to_string();
+                            archive_ids.iter().map(|id| (*id, Err(text.clone()))).collect()
+                        });
+                    self.batch_state.finish_undo(&results);
+                    let rows = archivefs_core::default_database_path()
+                        .and_then(|path| archivefs_core::Database::open_read_only(&path))
+                        .and_then(|db| db.load_screenscraper_enrichments())
+                        .unwrap_or_default();
+                    for (id, result) in &results {
+                        if result.is_ok() {
+                            let saved = rows.iter().find(|row| row.archive_id == *id).cloned();
+                            self.set_batch_row_enrichment(*id, saved);
+                        }
+                    }
+                } else if let Some(crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction::Apply { archive_id, values, receipt }) = batch_action
                 {
                     let result = self.batch_state.current_blue_write(archive_id)
                         .ok_or_else(|| "The reviewed game is no longer current.".to_string())
@@ -900,8 +919,17 @@ impl App {
         &mut self,
         saved: archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment,
     ) {
-        if let Some(index) = self.library.by_id.get(&saved.archive_id).copied() {
-            Arc::make_mut(&mut self.library).games[index].screenscraper = Some(saved);
+        self.set_batch_row_enrichment(saved.archive_id, Some(saved));
+    }
+
+    /// The library row's saved metadata after an Apply or an Undo.
+    fn set_batch_row_enrichment(
+        &mut self,
+        archive_id: i64,
+        saved: Option<archivefs_core::screenscraper_enrichment::PersistedScreenScraperEnrichment>,
+    ) {
+        if let Some(index) = self.library.by_id.get(&archive_id).copied() {
+            Arc::make_mut(&mut self.library).games[index].screenscraper = saved;
             // A resolved row may already contain the previous provider values.
             // reload also advances the generation when indexing is in flight, so
             // an older worker cannot publish its stale snapshot afterward.

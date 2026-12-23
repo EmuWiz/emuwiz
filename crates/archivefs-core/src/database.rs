@@ -9267,6 +9267,27 @@ impl Database {
         Ok(stored)
     }
 
+    /// Undo for several games (one batch): each game is its own transaction, so
+    /// a game that cannot be undone is refused with its sentence and the rest
+    /// still are. Returns one result per id, in order.
+    pub fn undo_screenscraper_enrichments(
+        &mut self,
+        archive_ids: &[i64],
+    ) -> Vec<(i64, std::result::Result<(), String>)> {
+        archive_ids
+            .iter()
+            .map(|id| {
+                let result = self.undo_screenscraper_enrichment(*id).map_err(|error| {
+                    let text = error.to_string();
+                    text.strip_prefix("database error: ")
+                        .unwrap_or(&text)
+                        .to_string()
+                });
+                (*id, result)
+            })
+            .collect()
+    }
+
     /// Puts back, exactly, what the last Apply for this game replaced. Refused
     /// with a plain sentence when that Apply cannot be undone or the stored
     /// metadata is no longer what it wrote. Works after a restart: it reads

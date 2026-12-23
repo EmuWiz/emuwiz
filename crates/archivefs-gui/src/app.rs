@@ -926,6 +926,34 @@ impl ArchiveFsApp {
         }
     }
 
+    /// "Undo this batch": each game's last change is put back; a game that
+    /// cannot be is left as it is and named on the batch page.
+    pub(crate) fn undo_screenscraper_batch(&mut self, context: egui::Context, archive_ids: &[i64]) {
+        let results = archivefs_core::default_database_path()
+            .and_then(archivefs_core::Database::open_existing)
+            .map(|mut database| database.undo_screenscraper_enrichments(archive_ids))
+            .unwrap_or_else(|error| {
+                let text = error.to_string();
+                archive_ids
+                    .iter()
+                    .map(|id| (*id, Err(text.clone())))
+                    .collect()
+            });
+        self.screenscraper_enrichment.batch.finish_undo(&results);
+        let done = results.iter().filter(|(_, result)| result.is_ok()).count();
+        self.feedback = Some(ActionFeedback {
+            succeeded: done == results.len(),
+            message: format!(
+                "Undone for {done} of {} games. Identity and source files were unchanged.",
+                results.len()
+            ),
+            cleanup: None,
+            warning: None,
+            more_information: None,
+        });
+        self.start_database_action(context, false);
+    }
+
     /// Puts back what the last Apply for this game replaced (one step). The
     /// core refuses, with a plain sentence, when it cannot be done exactly.
     pub(crate) fn undo_screenscraper_enrichment(

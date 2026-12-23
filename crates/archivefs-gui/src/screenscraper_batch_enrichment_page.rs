@@ -34,6 +34,7 @@ pub(crate) enum BatchItemState {
     LookingUp,
     CandidateReviewRequired,
     Applied,
+    Undone,
     Skipped,
     NoResult,
     AuthenticationFailed,
@@ -49,6 +50,7 @@ impl BatchItemState {
             Self::LookingUp => "Looking up",
             Self::CandidateReviewRequired => "Candidate review required",
             Self::Applied => "Applied",
+            Self::Undone => "Undone",
             Self::Skipped => "Skipped",
             Self::NoResult => "No result",
             Self::AuthenticationFailed => "Authentication failed",
@@ -86,6 +88,8 @@ struct BatchSession {
     quota: Option<ObservedQuota>,
     requests_used: usize,
     message: Option<String>,
+    /// What the last "Undo this batch" did, by number and by name.
+    undo_message: Option<String>,
 }
 
 const QUOTA_PREFLIGHT_MAX_AGE: Duration = Duration::from_secs(60);
@@ -121,6 +125,38 @@ pub(crate) struct ScreenScraperBatchState {
 }
 
 impl ScreenScraperBatchState {
+    /// The games of this batch whose last change is still applied.
+    fn applied_ids(&self) -> Vec<i64> {
+        self.session.as_ref().map_or_else(Vec::new, |session| {
+            session
+                .items
+                .iter()
+                .zip(&session.states)
+                .filter(|(_, state)| **state == BatchItemState::Applied)
+                .map(|(item, _)| item.archive_id)
+                .collect()
+        })
+    }
+
+    /// Records the outcome of "Undo this batch": a partly done undo says how
+    /// many, and names each game that was left as it is, with its reason.
+    pub(crate) fn finish_undo(&mut self, results: &[(i64, Result<(), String>)]) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let mut refused = Vec::new();
+        for (id, result) in results {
+            let Some(index) = session.items.iter().position(|item| item.archive_id == *id) else {
+                continue;
+            };
+            match result {
+                Ok(()) => session.states[index] = BatchItemState::Undone,
+                Err(reason) => refused.push(format!("{} ({reason})", session.items[index].title)),
+            }
+        }
+        session.undo_message = Some(undo_summary(results.len(), &refused));
+    }
+
     pub(crate) fn mark_applied(&mut self, archive_id: i64) -> bool {
         let Some(session) = self.session.as_mut() else {
             return false;
@@ -196,6 +232,7 @@ impl ScreenScraperBatchState {
             quota: None,
             requests_used: 0,
             message: None,
+            undo_message: None,
         }));
         Ok(())
     }
@@ -249,6 +286,7 @@ impl ScreenScraperBatchState {
             quota: None,
             requests_used: 0,
             message: None,
+            undo_message: None,
         }));
         Ok(())
     }
@@ -490,6 +528,7 @@ pub(crate) fn show(
 ) -> Option<crate::screenscraper_enrichment_page::ScreenScraperEnrichmentAction> {
     let mut action = None;
     let mut close_session = false;
+    let mut undo_batch = false;
     widgets::card(ui, |ui| {
         widgets::section_header(
             ui,
@@ -600,8 +639,13 @@ pub(crate) fn show(
             .iter()
             .filter(|state| **state == BatchItemState::Pending)
             .count();
+        let undone = session
+            .states
+            .iter()
+            .filter(|state| **state == BatchItemState::Undone)
+            .count();
         ui.label(format!(
-            "Selected: {total}    Applied: {applied}    Skipped: {skipped}    Review: {review}    No result: {no_result}    Requests used: {}",
+            "Selected: {total}    Applied: {applied}    Undone: {undone}    Skipped: {skipped}    Review: {review}    No result: {no_result}    Requests used: {}",
             session.requests_used
         ));
         if quota_stopped > 0 || not_processed > 0 {
@@ -616,6 +660,17 @@ pub(crate) fn show(
             ));
         }
 
+        if let Some(note) = &session.undo_message {
+            ui.label(note);
+        }
+        if applied > 0 && session.reply.is_none() {
+            ui.horizontal(|ui| {
+                if ui.button(format!("Undo this batch ({applied})")).clicked() {
+                    undo_batch = true;
+                }
+                ui.weak("Puts back each game's last change. A game changed since is left as it is and named.");
+            });
+        }
         if session.current >= total {
             widgets::banner(
                 ui,
@@ -790,7 +845,26 @@ pub(crate) fn show(
     if close_session {
         state.session = None;
     }
+    if undo_batch {
+        let archive_ids = state.applied_ids();
+        if !archive_ids.is_empty() {
+            action = Some(single::ScreenScraperEnrichmentAction::UndoBatch { archive_ids });
+        }
+    }
     action
+}
+
+/// "Undone for 7 of 9 games. Left as they are: A (reason); B (reason)."
+fn undo_summary(total: usize, refused: &[String]) -> String {
+    if refused.is_empty() {
+        return format!("Undone for all {total} games: each game's last change was put back.");
+    }
+    format!(
+        "Undone for {} of {total} games. {} left as they are: {}.",
+        total - refused.len(),
+        refused.len(),
+        refused.join("; ")
+    )
 }
 
 pub(crate) fn merge_accepted(
@@ -875,6 +949,7 @@ mod tests {
             quota: None,
             requests_used: 1,
             message: None,
+            undo_message: None,
         }
     }
 
@@ -1078,5 +1153,26 @@ mod tests {
             sources[&EnrichmentField::Synopsis].match_basis,
             "provider description"
         );
+    }
+
+    /// A partly done undo says how many, and names each game left as it is.
+    #[test]
+    fn a_partly_undone_batch_says_how_many_and_which() {
+        assert_eq!(
+            undo_summary(3, &[]),
+            "Undone for all 3 games: each game's last change was put back."
+        );
+        let text = undo_summary(
+            9,
+            &[
+                "Game A (The metadata has changed since that Apply, so nothing was undone.)".into(),
+                "Game B (This metadata was applied before Undo existed, so it cannot be undone here.)".into(),
+            ],
+        );
+        assert!(
+            text.starts_with("Undone for 7 of 9 games. 2 left as they are: Game A"),
+            "{text}"
+        );
+        assert!(text.contains("Game B"));
     }
 }
