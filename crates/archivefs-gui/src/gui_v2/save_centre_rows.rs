@@ -35,6 +35,33 @@ pub(super) fn modified_times(records: &[PersistentStateRecord]) -> Modified {
         .collect()
 }
 
+/// Which console's card a memory-card row is, for the rows whose emulator
+/// keeps cards of several consoles (RetroArch). Read from the card's own
+/// header, never from its size alone.
+pub(super) type CardLooks = BTreeMap<PathBuf, super::card_picture::CardLook>;
+
+/// Reads the header of each RetroArch memory card (a few kilobytes at most,
+/// nothing is written) and names its console. Worker thread only. A card
+/// whose kind cannot be told has no entry, so its row gets the neutral
+/// picture. Computed with every inventory, so a card that changed (or was
+/// replaced) is read again by the next refresh.
+pub(super) fn card_looks(records: &[PersistentStateRecord]) -> CardLooks {
+    use archivefs_core::persistent_state_inventory::{PersistentStateType, StateEmulator};
+    records
+        .iter()
+        .filter(|record| {
+            record.emulator == StateEmulator::RetroArch
+                && record.state_type == PersistentStateType::MemoryCard
+        })
+        .filter_map(|record| {
+            let format = archivefs_core::memory_card_manager::discovery::sniff_format(&record.path);
+            let look = super::card_picture::CardLook::of(format);
+            (format != archivefs_core::memory_card_manager::CardFormat::NotACard)
+                .then(|| (record.path.clone(), look))
+        })
+        .collect()
+}
+
 /// The library game a save is verifiably tied to, for its name and cover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RowGame {
@@ -260,6 +287,47 @@ mod tests {
 
     /// The worker reads each save's time; one that cannot be read has no date
     /// and the row shows none.
+    #[test]
+    fn a_retroarch_card_is_named_by_its_header_never_by_its_size() {
+        use super::super::card_picture::CardLook;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        // All three are 128 KiB, the size of both a PlayStation and a
+        // Dreamcast card.
+        let mut ps1 = vec![0u8; 131_072];
+        ps1[..2].copy_from_slice(b"MC");
+        let mut vmu = vec![0u8; 131_072];
+        let offset = archivefs_core::memory_card_manager::vmu::VMU_ROOT_OFFSET;
+        let mark = archivefs_core::memory_card_manager::vmu::VMU_ROOT_MARK;
+        vmu[offset..offset + mark.len()].copy_from_slice(&mark);
+        let ps1 = write("a.srm", &ps1);
+        let vmu = write("b.srm", &vmu);
+        let blank = write("c.srm", &vec![0u8; 131_072]);
+        let other = record(
+            &write("d.srm", b"not a card"),
+            PersistentStateType::MemoryCard,
+        );
+        let save = record(&write("e.srm", b"MC"), PersistentStateType::GameSave);
+        let records = vec![
+            record(&ps1, PersistentStateType::MemoryCard),
+            record(&vmu, PersistentStateType::MemoryCard),
+            record(&blank, PersistentStateType::MemoryCard),
+            other,
+            save,
+        ];
+        let looks = card_looks(&records);
+        assert_eq!(looks.get(&ps1), Some(&CardLook::Ps1));
+        assert_eq!(looks.get(&vmu), Some(&CardLook::Vmu));
+        // A card that cannot be told has no entry (its row shows the neutral
+        // card), and a game save is not read at all.
+        assert_eq!(looks.len(), 2, "{looks:?}");
+        assert!(!looks.contains_key(&blank));
+    }
+
     #[test]
     fn times_come_from_the_files_and_a_missing_file_has_no_date() {
         let dir = tempfile::tempdir().unwrap();

@@ -695,6 +695,9 @@ pub(super) enum Payload {
         /// by the worker: the Save Centre shows dates, and the page thread
         /// never touches a file.
         modified: super::save_centre_rows::Modified,
+        /// The console of each RetroArch memory card, read from its header by
+        /// the worker, so its row can show the right card.
+        card_looks: super::save_centre_rows::CardLooks,
         generation: u64,
     },
     SaveTracking(Result<String, String>),
@@ -1958,12 +1961,14 @@ pub(super) fn execute(
                 super::saves_states::name_suggestions(&inventory.records, &games, &titles);
             let content_hints = super::save_content_hints::content_hints(&inventory.records);
             let modified = super::save_centre_rows::modified_times(&inventory.records);
+            let card_looks = super::save_centre_rows::card_looks(&inventory.records);
             Ok(Payload::PersistentStateInventory {
                 state_names,
                 name_matches,
                 suggestions,
                 content_hints,
                 modified,
+                card_looks,
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                 adoption_offers: archivefs_core::sram_provenance::adoption_offers(),

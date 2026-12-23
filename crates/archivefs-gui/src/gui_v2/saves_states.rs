@@ -74,6 +74,8 @@ pub(super) struct SavesStatesState {
     pub(super) content_hints: super::save_content_hints::ContentHints,
     /// When each listed save last changed, as the inventory worker read it.
     pub(super) modified: super::save_centre_rows::Modified,
+    /// The console of each RetroArch memory card, read by the inventory worker.
+    pub(super) card_looks: super::save_centre_rows::CardLooks,
     /// The library game each listed save is verifiably tied to (the same
     /// identity rule as the per-game page), for its name and cover.
     pub(super) row_games: super::save_centre_rows::RowGames,
@@ -1013,6 +1015,7 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                             game: app.saves_states.row_games.get(&record.path),
                             hint: app.saves_states.content_hints.get(&record.path),
                             modified: &app.saves_states.modified,
+                            card_look: app.saves_states.card_looks.get(&record.path).copied(),
                             now,
                             imagery: &mut app.imagery,
                             artwork: &mut app.artwork,
@@ -2128,10 +2131,22 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 None => {
                     // A memory card with no game to show is drawn as the card
                     // it is (where the emulator has one kind only).
-                    if let (SaveKind::MemoryCard, Some(look)) = (
-                        kind,
-                        super::card_picture::CardLook::for_emulator(record.emulator),
-                    ) {
+                    // RetroArch keeps cards of several consoles: the worker read
+                    // the card's header; a card it could not tell gets the
+                    // neutral card picture, never a guess.
+                    let card_look = (kind == SaveKind::MemoryCard)
+                        .then(|| {
+                            super::card_picture::CardLook::for_emulator(record.emulator).or_else(
+                                || {
+                                    (record.emulator == StateEmulator::RetroArch).then(|| {
+                                        row.card_look
+                                            .unwrap_or(super::card_picture::CardLook::Other)
+                                    })
+                                },
+                            )
+                        })
+                        .flatten();
+                    if let Some(look) = card_look {
                         let (rect, response) =
                             ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
                         super::card_picture::paint(ui.painter(), rect, look);
@@ -2288,6 +2303,8 @@ pub(super) struct RowContext<'a> {
     pub game: Option<&'a super::save_centre_rows::RowGame>,
     pub hint: Option<&'a super::save_content_hints::ContentHint>,
     pub modified: &'a super::save_centre_rows::Modified,
+    /// The card's console, when the worker could tell it from the header.
+    pub card_look: Option<super::card_picture::CardLook>,
     pub now: i64,
     pub imagery: &'a mut super::imagery::Imagery,
     pub artwork: &'a mut super::artwork::Artwork,
