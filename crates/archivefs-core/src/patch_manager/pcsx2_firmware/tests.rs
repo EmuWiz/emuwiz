@@ -891,43 +891,6 @@ fn a_missing_configured_file_with_several_candidates_is_not_ready() {
 }
 
 #[test]
-fn a_file_with_the_configured_name_nearby_is_named_by_name_only() {
-    // The owner's layout: the folder is .../bios/ps2, the same NAME is in
-    // .../bios/pcsx2/bios.
-    let root = fixture_root("fallback-nearby");
-    let (a, b) = (big_bios(5), big_bios(6));
-    let folder = root.join("bios/ps2");
-    write_bios(&folder, "a.bin", &a);
-    write_bios(&folder, "b.bin", &b);
-    write_bios(&root.join("bios/pcsx2/bios"), "gone.bin", &a);
-    write_ini(
-        &root,
-        &format!(
-            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
-            folder.display()
-        ),
-    );
-    let evidence = vec![record_for("a", &a), record_for("b", &b)];
-    let mut selection = answer(&profile_at(&root), &evidence);
-    selection.look_for_named_file(std::time::Duration::from_secs(10));
-    assert_eq!(
-        selection.elsewhere,
-        Some(root.join("bios/pcsx2/bios/gone.bin"))
-    );
-    let words = selection.explain();
-    assert!(
-        words.contains("pcsx2/bios/gone.bin") && words.contains("only the name was compared"),
-        "{words}"
-    );
-    // A name that is a path never leaves the folders looked at.
-    assert_eq!(
-        super::find_named_elsewhere(&folder, "../ps2/a.bin", &Default::default()),
-        None
-    );
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn exactly_one_file_not_in_the_catalogue_with_the_set_file_absent_is_chosen_by_pcsx2() {
     let root = fixture_root("fallback-one-unknown");
     let a = big_bios(5);
@@ -1053,7 +1016,7 @@ fn links_in_the_folder_are_opened_as_files_when_few_and_as_folders_when_many() {
         assert!(arguments.contains(&wanted), "{arguments:?}");
     }
     // The details say how many links and which way it goes.
-    selection.look_for_named_file(std::time::Duration::from_secs(10));
+    selection.count_links();
     let (_, details) = selection.choice_words().unwrap();
     assert!(
         details.contains("2 of the BIOS files there are links to files in 1 other folder")
@@ -1131,48 +1094,6 @@ fn links_are_followed_even_when_the_sandbox_already_sees_the_folder() {
         pcsx2_bios_read_grants_with(&profile, &selection, &seen),
         Ok(Vec::new())
     );
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn a_neighbouring_mount_is_never_touched_when_looking_for_the_named_file() {
-    let root = fixture_root("fallback-mount");
-    let (a, b) = (big_bios(5), big_bios(6));
-    let folder = root.join("bios/ps2");
-    write_bios(&folder, "a.bin", &a);
-    write_bios(&folder, "b.bin", &b);
-    // A neighbour that holds the name, standing in for a mount.
-    let neighbour = root.join("bios/dead-mount");
-    write_bios(&neighbour, "gone.bin", &a);
-    write_ini(
-        &root,
-        &format!(
-            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
-            folder.display()
-        ),
-    );
-    let mounts: std::collections::HashSet<PathBuf> = [neighbour.clone()].into_iter().collect();
-    assert_eq!(
-        super::find_named_elsewhere(&folder, "gone.bin", &mounts),
-        None
-    );
-    assert_eq!(
-        super::find_named_elsewhere(&folder, "gone.bin", &Default::default()),
-        Some(neighbour.join("gone.bin"))
-    );
-    // Never above the parent.
-    write_bios(&root, "gone.bin", &a);
-    assert_ne!(
-        super::find_named_elsewhere(&folder, "gone.bin", &mounts),
-        Some(root.join("gone.bin"))
-    );
-    // The answer and Play do not depend on the lookup at all.
-    let selection = answer(
-        &profile_at(&root),
-        &[record_for("a", &a), record_for("b", &b)],
-    );
-    assert!(selection.picks_itself);
-    assert_eq!(selection.elsewhere, None);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1934,4 +1855,105 @@ fn existing_read_write_access_never_becomes_a_read_only_argument() {
     );
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(outside).unwrap();
+}
+
+#[test]
+fn many_links_into_two_folders_each_file_goes_with_its_own_folder() {
+    let root = fixture_root("links-two-folders");
+    let (a, b) = (big_bios(5), big_bios(6));
+    let folder = root.join("bios/ps2");
+    fs::create_dir_all(&folder).unwrap();
+    for store in ["s0", "s1"] {
+        for n in 0..5u8 {
+            let path = write_bios(&root.join(store), &format!("x{n}.bin"), &big_bios(30 + n));
+            symlink(&path, folder.join(format!("{store}{n}.bin"))).unwrap();
+        }
+    }
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let mut selection = answer(&profile, &[record_for("a", &a), record_for("b", &b)]);
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    for store in ["s0", "s1"] {
+        assert!(
+            grants.contains(&fs::canonicalize(root.join(store)).unwrap()),
+            "{grants:?}"
+        );
+    }
+    // The details count the same links the start looked at.
+    selection.count_links();
+    assert_eq!((selection.link_files, selection.link_folders), (10, 2));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_link_target_a_grant_cannot_carry_is_left_out_itself() {
+    let root = fixture_root("links-odd-name");
+    let a = big_bios(5);
+    let folder = root.join("bios/ps2");
+    fs::create_dir_all(&folder).unwrap();
+    let odd = write_bios(&root.join("store"), "odd:name.bin", &big_bios(8));
+    let fine = write_bios(&root.join("store"), "fine.bin", &big_bios(9));
+    symlink(&odd, folder.join("odd.bin")).unwrap();
+    symlink(&fine, folder.join("fine.bin")).unwrap();
+    write_ini(
+        &root,
+        &format!(
+            "[Folders]\nBios = {}\n[Filenames]\nBIOS = gone.bin\n",
+            folder.display()
+        ),
+    );
+    let profile = profile_at(&root);
+    let selection = answer(&profile, &[record_for("a", &a)]);
+    assert!(selection.picks_itself, "{selection:?}");
+    let none = |_: &std::path::Path| FlatpakAccess::None;
+    let grants = pcsx2_bios_read_grants_with(&profile, &selection, &none).unwrap();
+    assert!(
+        grants.contains(&fs::canonicalize(&fine).unwrap()),
+        "{grants:?}"
+    );
+    assert!(
+        !grants
+            .iter()
+            .any(|g| g.to_string_lossy().contains("odd:name")),
+        "{grants:?}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_private_home_folder_is_never_opened_as_a_folder_for_a_bios() {
+    use super::home_private_folder;
+    let home = std::path::Path::new("/home/someone");
+    for private in [
+        "/home/someone/.config/x",
+        "/home/someone/.ssh",
+        "/home/someone/.local/share/y",
+        "/home/someone/.gnupg",
+        "/home/someone/Documents",
+        "/home/someone/Desktop/bios",
+        "/home/someone/Downloads",
+    ] {
+        assert!(
+            home_private_folder(std::path::Path::new(private), home),
+            "{private}"
+        );
+    }
+    for fine in [
+        "/home/someone/games/bios",
+        "/home/someone",
+        "/mnt/usbdrive/bios",
+        "/home/other/.config",
+    ] {
+        assert!(
+            !home_private_folder(std::path::Path::new(fine), home),
+            "{fine}"
+        );
+    }
 }

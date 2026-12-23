@@ -6504,7 +6504,7 @@ fn firmware_summary(firmware: FirmwareReadiness, blockers: &[LaunchBlocker]) -> 
         },
         FirmwareReadiness::EmulatorChooses => FirmwareSummary {
             status: "PCSX2 chooses the BIOS",
-            description: "The BIOS file PCSX2 is set to is not in its folder, so PCSX2 will choose one itself. EmuWiz has not verified which.",
+            description: "PCSX2 will choose a BIOS itself. EmuWiz has not verified which.",
             tone: widgets::StatusTone::Warning,
             show_doctor_action: true,
         },
