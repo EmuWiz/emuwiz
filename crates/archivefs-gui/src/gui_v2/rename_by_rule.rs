@@ -1450,6 +1450,71 @@ mod tests {
         assert_eq!(receipts[0].state, TitleState::Applied);
     }
 
+    /// Owner decision 26 Nov 2026: a 7z or RAR keeps its file name in Rename
+    /// by rule; its title (only) changes, with its own Undo. A loose file of
+    /// the same rule is still renamed.
+    #[test]
+    fn a_7z_and_a_rar_keep_their_file_names_and_only_their_titles_change() {
+        use archivefs_core::library_titles::{TitleState, title_receipts};
+        let (f, games) = fixture(&[
+            ("", "Old_FINAL.7z"),
+            ("", "Other_FINAL.rar"),
+            ("", "Plain_FINAL.nes"),
+        ]);
+        let seven = games[0].path.clone();
+        let rar = games[1].path.clone();
+        let plain = games[2].path.clone();
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_FINAL".into();
+        state.replace = "".into();
+        state.start_preview(games);
+        wait(&mut state);
+        for archive in [&seven, &rar] {
+            let row = state.rows.iter().find(|r| &r.source == archive).unwrap();
+            assert_eq!(
+                row.preview.as_ref().err().map(String::as_str),
+                Some(archivefs_core::dat::rom_organisation::name_sources::KEEPS_ITS_NAME_ROW),
+                "no file rename is offered for {archive:?}"
+            );
+        }
+        assert_eq!(state.ready_count(), 1, "only the loose file is renamed");
+        let pending = titles::pending(&state.rows, &state.excluded, state.kind, &state.titles);
+        assert_eq!(pending.len(), 2, "both archives are offered a new title");
+
+        state.start_title_changes();
+        for _ in 0..2400 {
+            state.poll();
+            if !state.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(seven.exists() && rar.exists(), "the file names stay");
+        let receipts_dir = f.temp.path().join("title-changes");
+        let receipts = title_receipts(&receipts_dir);
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].state, TitleState::Applied);
+        let title_of = |path: &std::path::Path| {
+            archivefs_core::Database::open_read_only(&f.database)
+                .unwrap()
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .find(|a| a.absolute_path == path)
+                .unwrap()
+                .display_name
+        };
+        assert_eq!(title_of(&seven), "Old");
+        // Undo puts the titles back; the files never moved.
+        let mut db = archivefs_core::Database::open_or_create(&f.database).unwrap();
+        db.undo_title_changes(&receipts_dir, &receipts[0].id)
+            .unwrap();
+        drop(db);
+        assert_eq!(title_of(&seven), "Old_FINAL");
+        assert!(seven.exists() && rar.exists() && plain.exists());
+    }
+
     fn state_for(f: &Fixture) -> RuleState {
         RuleState {
             paths: Some((
