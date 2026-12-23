@@ -756,6 +756,7 @@ pub(super) struct App {
     storage: storage_review::StorageState,
     reconcile: library_reconciliation::ReconcileState,
     folder_systems: confirmed_folders_page::State,
+    folder_names_looked: bool,
     library_folders: library_folders_page::State,
     identify_games: identify_games_page::State,
     multi: media_sets::MultiDiscState,
@@ -937,6 +938,7 @@ impl App {
             storage: Default::default(),
             reconcile: Default::default(),
             folder_systems: Default::default(),
+            folder_names_looked: false,
             library_folders: Default::default(),
             identify_games: Default::default(),
             multi: Default::default(),
@@ -1105,6 +1107,22 @@ impl App {
     }
     /// Applies a finished library load or scan: the catalogue, the
     /// routes that name games, and the one Activity outcome for the job.
+    /// Once per run, after the library first opens: games with no system take
+    /// the one their folder's name gives, in the background, with one line in
+    /// Activity and one Undo in Detect Systems.
+    fn look_at_folder_names_once(&mut self) {
+        if self.folder_names_looked || self.library.games.is_empty() {
+            return;
+        }
+        self.folder_names_looked = true;
+        let job = self.activity.queue_with(
+            "Setting systems from folder names",
+            Route::FolderSystems,
+            CancelPolicy::NotCancellable,
+        );
+        self.send(job, Command::LookAtFolderNames);
+    }
+
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
@@ -1160,6 +1178,7 @@ impl App {
         self.moved_game = (before != after).then_some(after).flatten();
         self.library_failure = None;
         self.library_repair.library_loaded();
+        self.look_at_folder_names_once();
         self.problem_summary = None;
         self.missing.plan = None;
         self.loaded = true;
@@ -3341,6 +3360,15 @@ impl App {
                                     };
                                     self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
+                                }
+                                Payload::FolderNamesLooked(note) => {
+                                    let summary = note.clone().unwrap_or_else(|| {
+                                        "Looked at folder names. Nothing needed a system.".into()
+                                    });
+                                    self.activity.settle(id, summary, activity::Settled::Done);
+                                    if note.is_some() {
+                                        self.folder_systems.loaded = false;
+                                    }
                                 }
                                 Payload::LibraryFolders(found) => {
                                     let note = found.report.as_ref().map_or_else(

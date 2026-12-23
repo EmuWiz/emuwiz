@@ -201,7 +201,10 @@ fn a_folder_named_for_its_system_is_confirmed_by_itself_and_undo_is_final() {
     assert_eq!((done.folders, done.games), (1, 2));
     assert_eq!(
         lib.system_of("amiga/Ants.adf"),
-        Some(("Amiga".into(), "confirmed_folder".into()))
+        Some((
+            "Amiga".into(),
+            crate::database::FOLDER_NAME_AUTO_SOURCE.into()
+        ))
     );
     // Nothing more to do.
     assert_eq!(auto(&mut lib), None);
@@ -236,4 +239,36 @@ fn doubt_still_asks() {
     assert_eq!(auto(&mut lib), None);
     assert_eq!(lib.system_of("xbox/Disc.iso"), folder_alias("Xbox"));
     assert_eq!(lib.system_of("Collection/Ants.adf"), folder_alias("Amiga"));
+}
+
+#[test]
+fn a_name_never_vouches_for_a_discs_identity_but_a_person_does() {
+    use crate::database::{
+        CONFIRMED_FOLDER_SOURCE, FOLDER_NAME_AUTO_SOURCE, PlatformProvenanceClass,
+        platform_source_vouches_for_disc_identity as vouches,
+    };
+    assert!(!vouches(FOLDER_NAME_AUTO_SOURCE));
+    assert!(vouches(CONFIRMED_FOLDER_SOURCE));
+    // A name is a hint, like the folder name it came from.
+    assert_eq!(
+        PlatformProvenanceClass::of(FOLDER_NAME_AUTO_SOURCE),
+        PlatformProvenanceClass::Inferred
+    );
+    assert!(crate::is_folder_confirmation(FOLDER_NAME_AUTO_SOURCE));
+}
+
+#[test]
+fn the_person_confirming_a_folder_set_by_name_makes_it_theirs() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    auto(&mut lib).unwrap();
+    let folder = lib.root.join("amiga");
+    folders::confirm(&mut lib.db, &lib.store, &[(folder, "Amiga".into())]).unwrap();
+    assert_eq!(
+        lib.system_of("amiga/Ants.adf"),
+        Some((
+            "Amiga".into(),
+            crate::database::CONFIRMED_FOLDER_SOURCE.into()
+        ))
+    );
 }

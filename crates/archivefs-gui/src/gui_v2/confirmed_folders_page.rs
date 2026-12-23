@@ -330,6 +330,17 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
 /// system (or only a guess from their path) take the system their folder name
 /// gives, without reading any file. A library that cannot be written to now
 /// is simply looked at again next time.
+/// The quiet look after the library opens: nothing when there is no library
+/// yet, and no scan of the disk.
+pub(super) fn look_at_folder_names(database_path: &Path) -> Option<String> {
+    if archivefs_core::library_absence(database_path)
+        == archivefs_core::LibraryAbsence::NeverCreated
+    {
+        return None;
+    }
+    look_again_note(database_path, &folders::store_path(database_path))
+}
+
 fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
     use archivefs_core::folder_redetect as redetect;
     let mut database = archivefs_core::Database::open_or_create(database_path).ok()?;
@@ -356,7 +367,7 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
     }
     (!parts.is_empty()).then(|| {
         format!(
-            "{} This is a hint from the names, not identification; one Undo takes it all back, below. Your game files were not changed.",
+            "{} This is a hint from the names, not identification; one Undo takes it all back (Detect Systems). Your game files were not changed.",
             parts.join(" ")
         )
     })

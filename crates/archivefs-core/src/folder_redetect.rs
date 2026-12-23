@@ -210,7 +210,7 @@ pub fn confirm_named_folders(
         {
             continue;
         }
-        match folders::confirm(
+        match folders::confirm_by_name(
             database,
             store,
             &[(candidate.folder.clone(), candidate.platform.clone())],

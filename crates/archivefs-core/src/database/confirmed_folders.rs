@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::{OptionalExtension, params};
 
 use super::{
-    ARCHIVE_MEMBER_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE, Database, MANUAL_PLATFORM_SOURCE,
-    db_error, provenance_priority,
+    ARCHIVE_MEMBER_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE, Database, FOLDER_NAME_AUTO_SOURCE,
+    MANUAL_PLATFORM_SOURCE, db_error, is_folder_confirmation, provenance_priority,
 };
 use crate::Result;
 
@@ -80,6 +80,7 @@ impl Database {
                             | super::CUSTOM_FOLDER_ALIAS_SOURCE
                             | super::SOURCE_PLATFORM_ASSIGNMENT_SOURCE
                             | CONFIRMED_FOLDER_SOURCE
+                            | FOLDER_NAME_AUTO_SOURCE
                     )
                 })
             })
@@ -246,6 +247,7 @@ impl Database {
         &mut self,
         archive_id: i64,
         platform: &str,
+        by_name: bool,
     ) -> Result<ConfirmOutcome> {
         let current = self.current_platform_assignment(archive_id)?;
         if let Some((current_platform, source)) = &current {
@@ -254,7 +256,11 @@ impl Database {
             }
             // Another folder's confirmation is replaced: only the nearest
             // confirmed folder is applied to a game.
-            if source == CONFIRMED_FOLDER_SOURCE && current_platform == platform {
+            // The person's confirmation is never weakened to one by name; a
+            // name's is made the person's when they confirm the folder.
+            let same_kind =
+                source == CONFIRMED_FOLDER_SOURCE || (by_name && source == FOLDER_NAME_AUTO_SOURCE);
+            if same_kind && current_platform == platform {
                 return Ok(ConfirmOutcome::Already);
             }
             if own_content_beats_folder(source) {
@@ -268,7 +274,12 @@ impl Database {
                 });
             }
         }
-        self.replace_current_platform(archive_id, platform, CONFIRMED_FOLDER_SOURCE)?;
+        let source = if by_name {
+            FOLDER_NAME_AUTO_SOURCE
+        } else {
+            CONFIRMED_FOLDER_SOURCE
+        };
+        self.replace_current_platform(archive_id, platform, source)?;
         Ok(ConfirmOutcome::Confirmed)
     }
 
@@ -280,23 +291,28 @@ impl Database {
         let current = self.current_platform_assignment(archive_id)?;
         let was_confirmed = current
             .as_ref()
-            .is_some_and(|(_, source)| source == CONFIRMED_FOLDER_SOURCE);
+            .is_some_and(|(_, source)| is_folder_confirmation(source));
         let tx = self
             .connection
             .savepoint()
             .map_err(|error| db_error("failed to start unconfirm transaction", error))?;
         // The confirmed rows go first: only one row of a game is current.
         tx.execute(
-            "DELETE FROM platform_assignments WHERE archive_id = ?1 AND source = ?2",
-            params![archive_id, CONFIRMED_FOLDER_SOURCE],
+            "DELETE FROM platform_assignments WHERE archive_id = ?1 AND source IN (?2, ?3)",
+            params![archive_id, CONFIRMED_FOLDER_SOURCE, FOLDER_NAME_AUTO_SOURCE],
         )
         .map_err(|error| db_error("failed to remove a folder confirmation", error))?;
         if was_confirmed {
             let earlier: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM platform_assignments WHERE archive_id = ?1 \
-                     AND source NOT IN (?2, ?3) ORDER BY id DESC LIMIT 1",
-                    params![archive_id, MANUAL_PLATFORM_SOURCE, CONFIRMED_FOLDER_SOURCE],
+                     AND source NOT IN (?2, ?3, ?4) ORDER BY id DESC LIMIT 1",
+                    params![
+                        archive_id,
+                        MANUAL_PLATFORM_SOURCE,
+                        CONFIRMED_FOLDER_SOURCE,
+                        FOLDER_NAME_AUTO_SOURCE
+                    ],
                     |row| row.get(0),
                 )
                 .optional()
@@ -322,7 +338,7 @@ impl Database {
 /// A guess from the path or the folder's name, a source default, or another
 /// folder's confirmation does not: the confirmed folder replaces it.
 pub(crate) fn own_content_beats_folder(source: &str) -> bool {
-    source != CONFIRMED_FOLDER_SOURCE
+    !is_folder_confirmation(source)
         && (source == ARCHIVE_MEMBER_PLATFORM_SOURCE
             || provenance_priority(source) >= provenance_priority(CONFIRMED_FOLDER_SOURCE))
 }

@@ -314,7 +314,9 @@ fn resolve_for(
     // The library row says what the last scan saw. The folder must still be
     // the one confirmed, on the same storage; otherwise the other checks
     // decide, as for any game.
-    if platform_source == Some(archivefs_core::CONFIRMED_FOLDER_SOURCE) {
+    // A folder confirmed by the person, or by EmuWiz from the folder's own
+    // name, lets shared-format files start (neither proves a disc's identity).
+    if platform_source.is_some_and(archivefs_core::is_folder_confirmation) {
         match media_checks::confirmed(path, platform) {
             Checked::Known(true) => {
                 return Outcome::Allowed(identity, SystemBasis::ConfirmedFolder);

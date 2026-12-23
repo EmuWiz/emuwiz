@@ -227,6 +227,7 @@ pub fn confirm_effect(
             platform: platform.to_string(),
             binding: None,
             confirmed_at_unix: 0,
+            by_name: false,
         });
     }
     let mut effect = ConfirmEffect::default();
