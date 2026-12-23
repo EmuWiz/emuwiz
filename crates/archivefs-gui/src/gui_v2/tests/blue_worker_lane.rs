@@ -879,6 +879,22 @@ fn a_game_read_for_the_library_before_is_read_again() {
     assert!(asked(&mut app).is_none());
     assert_eq!(app.detail.as_ref().map(|detail| detail.game), Some(1));
 
+    // One that failed for the library before is not said to have failed.
+    app.detail = None;
+    let before = asked(&mut app).unwrap();
+    let same = Arc::clone(&app.library);
+    app.replace_library(same);
+    answers
+        .send(Event::Finished {
+            id: before.0,
+            outcome: Err("could not be read".into()),
+        })
+        .unwrap();
+    let again = asked(&mut app).expect("it is read again");
+    assert_eq!(app.detail_failed, None);
+    answered(again);
+    assert!(asked(&mut app).is_none());
+
     // Another game is read at once, without waiting for the one just left.
     app.detail = None;
     let left = asked(&mut app).unwrap();
@@ -894,4 +910,51 @@ fn a_game_read_for_the_library_before_is_read_again() {
     assert!(asked(&mut app).is_none());
     assert_eq!((app.detail_pending, app.detail_failed), (Some(2), None));
     assert!(app.notice.is_none());
+}
+
+/// A failed read of what is recorded is said once and read again only when
+/// asked; a new library starts afresh.
+#[test]
+fn review_identity_stops_after_a_failure_and_starts_afresh_for_a_new_library() {
+    use super::backend::{Backend, Command, Event, Payload};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let (requests, taken) = std::sync::mpsc::channel();
+    let (answers, events) = std::sync::mpsc::channel();
+    app.backend = Backend::with_channels(requests, events);
+    app.library = Arc::new(Library::new(vec![archive(1, "One", Some("nes"))]));
+    app.router.current = Route::ReviewIdentity(1);
+    let asked = |app: &mut App| {
+        app.poll(&context);
+        let _ = frame(&context, app, [1280.0, 900.0]);
+        taken.try_iter().find_map(|(id, command)| {
+            matches!(command, Command::LoadIdentityKnowledge { .. }).then_some(id)
+        })
+    };
+    let fails = |id| {
+        let outcome = Err("could not be read".into());
+        answers.send(Event::Finished { id, outcome }).unwrap();
+    };
+    let first = asked(&mut app).expect("it is read");
+    fails(first);
+    assert_eq!(asked(&mut app), None, "not asked again by itself");
+    assert_eq!(app.review.knowledge_failed, Some(1));
+    // "Try again".
+    app.review.knowledge_failed = None;
+    let second = asked(&mut app).expect("read again when asked");
+    // Another library arrives before the answer about the old one.
+    let same = Arc::clone(&app.library);
+    app.replace_library(same);
+    let old = Payload::IdentityKnowledge {
+        archive_id: 1,
+        knowledge: None,
+    };
+    answers
+        .send(Event::Finished {
+            id: second,
+            outcome: Ok(old),
+        })
+        .unwrap();
+    assert!(asked(&mut app).is_some_and(|third| third != second));
+    assert_eq!(app.review.knowledge_for, None);
 }

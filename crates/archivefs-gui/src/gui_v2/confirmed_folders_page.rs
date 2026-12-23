@@ -282,11 +282,11 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         })
         .collect();
     let review = match action {
-        FolderAction::Review(folder, platform) => {
+        FolderAction::Review(folder, platform) => Some((
+            folder.clone(),
             folders::review_samples(&database, folder, platform)
-                .ok()
-                .map(|samples| (folder.clone(), samples))
-        }
+                .map_err(|error| error.to_string())?,
+        )),
         _ => None,
     };
     let unsystemed = unsystemed_folders::unsystemed_folders(

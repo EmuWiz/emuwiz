@@ -1146,6 +1146,7 @@ impl App {
             free_later::free_shared(summary);
         }
         self.problem_summary_job = None;
+        self.review.invalidate();
     }
     /// A load's first part: every game, ready to select, scroll, search and
     /// open, with its catalogue results still to come. This is the one real
@@ -3337,6 +3338,10 @@ impl App {
                                     // this change: it is read again when it ends.
                                     self.folder_systems.library_changed_during_read =
                                         self.folder_systems.job.is_some();
+                                    // The same for the list of game folders.
+                                    self.library_folders.loaded = false;
+                                    self.library_folders.library_changed_during_read =
+                                        self.library_folders.job.is_some();
                                 }
                                 Payload::Filter {
                                     indices,
@@ -3591,6 +3596,10 @@ impl App {
                             if self.review.knowledge_job == Some(id) {
                                 self.review.knowledge_job = None;
                                 self.review.knowledge_for = None;
+                                self.review.knowledge_failed = match self.router.current {
+                                    Route::ReviewIdentity(game) => Some(game),
+                                    _ => None,
+                                };
                             }
                             if self.review.assign_job.is_some_and(|(job, _)| job == id) {
                                 self.review.assign_job = None;
@@ -3702,9 +3711,17 @@ impl App {
                             }
                             // Commands run beside each other: the end of one says
                             // nothing about a detail still on its way.
-                            if self.detail_job.is_some_and(|(job, _)| job == id) {
-                                self.detail_job = None;
-                                self.detail_failed = self.detail_pending.take();
+                            let mut outdated = false;
+                            if let Some((_, number)) =
+                                self.detail_job.take_if(|(job, _)| *job == id)
+                            {
+                                let game = self.detail_pending.take();
+                                // It failed for the library shown before: the
+                                // game is read again for this one.
+                                outdated = number != self.library_number;
+                                if !outdated {
+                                    self.detail_failed = game;
+                                }
                             }
                             // Only the list's own failure ends its wait: it
                             // runs on its own lane, so nothing else's does.
@@ -3715,9 +3732,14 @@ impl App {
                             let title = self.activity.jobs.get(&id).map(|job| job.title.clone());
                             let left = title.as_deref() == Some(READING_A_GAME)
                                 && self.activity.jobs.get(&id).is_some_and(|job| !job.active());
-                            if left {
-                                // Nobody looks at that game any more.
-                                log::debug!("Details of a game left again: {error}");
+                            if left || outdated {
+                                // Nobody waits for that answer any more.
+                                self.activity.settle(
+                                    id,
+                                    "Not needed any more: the library was read again.".into(),
+                                    activity::Settled::Done,
+                                );
+                                log::debug!("Details that are not needed any more: {error}");
                             } else if error == activity::CANCELLED {
                                 // The worker stopped on request: say so, with no error banner.
                                 self.activity.settle(
