@@ -13549,6 +13549,16 @@ fn the_save_centre_checks_a_new_library_again_but_not_the_completed_first_rows()
     app.first_rows_completed(Arc::new(Library::default()));
     assert_eq!(app.library_number, first);
     assert_eq!(app.saves_states.matched_library, Some(app.library_number));
+    // A partial first page (games still arriving) does not start a check.
+    app.loaded = true;
+    assert!(app.library_ready_for_saves());
+    let mut partial = Library::default();
+    partial.arriving = true;
+    app.first_rows_completed(Arc::new(partial));
+    assert!(
+        !app.library_ready_for_saves(),
+        "not before every row is known"
+    );
     // A rescan or rename brings another library: another number.
     app.replace_library(Arc::new(Library::default()));
     assert_ne!(app.saves_states.matched_library, Some(app.library_number));

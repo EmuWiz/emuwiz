@@ -1796,8 +1796,10 @@ impl App {
     }
     /// The game list the Save Centre matches saves against is there: loaded,
     /// or it failed to load (saves are still listed, without game names).
+    /// Only with every row known: a partial first page (`Library::arriving`)
+    /// would show saves as unmatched and read the folders again later.
     fn library_ready_for_saves(&self) -> bool {
-        self.loaded || self.library_failure.is_some()
+        (self.loaded && !self.library.still_loading()) || self.library_failure.is_some()
     }
     fn start_saves_inventory(&mut self) {
         if self.saves_states.loading
