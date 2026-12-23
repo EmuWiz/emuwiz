@@ -902,7 +902,14 @@ fn summarise_managed(
         .unwrap_or(EvidenceValue::Unavailable);
 
     let platform = state
-        .map(|s| EvidenceValue::Confirmed(s.authoritative_name.clone()))
+        .map(|s| {
+            let named = (provider == ManagedDatProvider::MameSoftwareList)
+                .then(|| super::managed_sources::mame_list_system(&s.authoritative_name))
+                .flatten()
+                .and_then(crate::platform::platform_by_id)
+                .map(|platform| platform.display_name.to_string());
+            EvidenceValue::Confirmed(named.unwrap_or_else(|| s.authoritative_name.clone()))
+        })
         .unwrap_or(EvidenceValue::Unavailable);
 
     let variant = if is_game_catalogue {

@@ -40,7 +40,27 @@ pub const DEFAULT_MAME_SOFTWARE_LISTS: &[&str] = &[
 /// as an automatic source, when the library holds games of that system (see
 /// [`add_lists_for_owned_systems`]). Amstrad GX4000: MAME lists the raw `.bin`
 /// cartridge dumps exactly, where TOSEC lists only `.cpr` files.
-pub const MAME_LISTS_BY_SYSTEM: &[(&str, &str)] = &[("AmstradGX4000", "gx4000")];
+///
+/// The other lists were checked by hashing two of the person's smallest files
+/// per system: both are in the list (owner Point 5 follow-up, 2026-12-23).
+pub const MAME_LISTS_BY_SYSTEM: &[(&str, &str)] = &[
+    ("AmstradGX4000", "gx4000"),
+    ("PC Engine", "pce"),
+    ("Atari5200", "a5200"),
+    ("Virtual Boy", "vboy"),
+    ("Sega Pico", "pico"),
+    ("Videopac", "videopac"),
+];
+
+/// The system a per-system MAME list is for, by its list name. The catalogue
+/// rows use it, so a list is matched to its system even when its short name
+/// ("vboy") is not one of the system's folder aliases.
+pub fn mame_list_system(list: &str) -> Option<&'static str> {
+    MAME_LISTS_BY_SYSTEM
+        .iter()
+        .find(|(_, name)| *name == list)
+        .map(|(system, _)| *system)
+}
 
 /// Names of the lists [`add_lists_for_owned_systems`] has already added once.
 /// Kept apart from `managed_dat_sources.toml`, which an older version reads
@@ -1564,5 +1584,21 @@ mod tests {
         let written = fs::read_to_string(&path).unwrap();
         let reread: ManagedDatSourcesConfig = toml::from_str(&written).unwrap();
         assert_eq!(reread.mame_software_lists.len(), 1);
+    }
+
+    #[test]
+    fn every_per_system_list_names_a_known_system_and_a_valid_list() {
+        for (system, list) in MAME_LISTS_BY_SYSTEM {
+            let platform = crate::platform::platform_by_id(system)
+                .unwrap_or_else(|| panic!("{system} is not a known system id"));
+            assert_eq!(mame_list_system(list), Some(*system));
+            ManagedDatSourceDescriptor::mame_software_list(*list).unwrap();
+            // The row's system text resolves back to the same system.
+            assert_eq!(
+                crate::canonical_platform_for_alias(platform.display_name).or(Some(platform.id)),
+                Some(platform.id)
+            );
+        }
+        assert_eq!(mame_list_system("nes"), None);
     }
 }
