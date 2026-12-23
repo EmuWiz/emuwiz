@@ -39,6 +39,10 @@ pub(super) struct WaitingSettings {
     next: Option<Instant>,
     /// Activity entries, one per launch, while it waits.
     shown: HashMap<PathBuf, u64>,
+    /// Launches already told as settled: one that cannot be marked finished
+    /// on disk (the journal could not be updated) is found again at every
+    /// look, and is said once.
+    settled: std::collections::HashSet<PathBuf>,
     kept: Vec<KeptSummary>,
     /// A choice's answer, said under the list.
     said: Option<String>,
@@ -164,6 +168,8 @@ impl WaitingSettings {
             proven |= item.closed_proven_now;
             let words = item.words();
             if item.state == WaitingState::Waiting {
+                // Waiting again (e.g. a new launch at the same place): said anew.
+                self.settled.remove(&item.launch_root);
                 if !self.shown.contains_key(&item.launch_root) {
                     let id = activity.queue(
                         &format!("Saving settings from {}", item.game),
@@ -179,6 +185,17 @@ impl WaitingSettings {
                             done: false,
                             technical: String::new(),
                         },
+                    );
+                }
+                continue;
+            }
+            if !self.settled.insert(item.launch_root.clone()) {
+                if let Some(id) = self.shown.remove(&item.launch_root) {
+                    activity.finish_minor(
+                        id,
+                        &format!("Settings from {}", item.game),
+                        words,
+                        String::new(),
                     );
                 }
                 continue;
