@@ -562,10 +562,21 @@ fn show_page(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
                 "Your game saves, memory cards and savestates in one place.",
                 |ui| {
                     if let Some([saves, cards, states]) = counts {
+                        let name = |count: usize, one: &'static str, many: &'static str| {
+                            if count == 1 { one } else { many }
+                        };
                         for (count, what, accent) in [
-                            (saves, "game saves", blue::CYAN),
-                            (states, "savestates", blue::VIOLET),
-                            (cards, "memory cards", blue::MAGENTA),
+                            (saves, name(saves, "game save", "game saves"), blue::CYAN),
+                            (
+                                states,
+                                name(states, "save state", "save states"),
+                                blue::VIOLET,
+                            ),
+                            (
+                                cards,
+                                name(cards, "memory card", "memory cards"),
+                                blue::MAGENTA,
+                            ),
                         ] {
                             super::hero_panel::stat_pill(ui, &count.to_string(), what, accent);
                         }

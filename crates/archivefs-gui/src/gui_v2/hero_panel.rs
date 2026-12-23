@@ -31,7 +31,9 @@ pub(super) fn hero_panel(
 ) {
     let compact = blue_compact(ui);
     let height = if compact { COMPACT_HEIGHT } else { HEIGHT };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    // Keep the page's margin on the right, where the scroll bar sits.
+    let width = (ui.available_width() - 14.0).max(120.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let art = front::bundled_art(ui.ctx(), art_name, art_bytes);
     front::paint_hero(ui.painter(), rect, art.as_ref());
     let margin = if compact { 16.0 } else { 30.0 };
@@ -79,10 +81,11 @@ pub(super) fn stat_pill(ui: &mut egui::Ui, count: &str, what: &str, accent: Colo
         .corner_radius(12)
         .inner_margin(egui::Margin::symmetric(12, 5))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            // The number over its name, as in the design.
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new(count).size(22.0).strong().color(accent));
-                ui.label(RichText::new(what).size(15.0).color(blue::PRIMARY_TEXT));
+                ui.label(RichText::new(what).size(14.0).color(blue::PRIMARY_TEXT));
             });
         });
 }
