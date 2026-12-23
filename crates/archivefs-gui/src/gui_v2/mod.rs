@@ -237,12 +237,12 @@ mod setup_portability;
 mod shared_scroll_tests;
 mod shortcuts;
 mod simple_shell;
-mod status_words;
 mod single_file_restore;
 mod source_impact;
 mod sources_providers;
 #[cfg(test)]
 mod stale_inspection_tests;
+mod status_words;
 mod storage_recompress;
 mod storage_review;
 mod surprise_me;
