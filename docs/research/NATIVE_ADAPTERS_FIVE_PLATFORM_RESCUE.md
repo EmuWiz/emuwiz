@@ -1,7 +1,7 @@
 # Native adapters: Atari800, b-em, Caprice32, NP2kai, Oricutron (current-main rescue)
 
 Base: `bdeb86f1087ed4d2db49a232f40a38380130d91b`. Source material (read-only, never
-modified): the uncommitted workspace `/home/davedap/emuwiz-082-batch3-launch`
+modified): the uncommitted workspace `/home/user/emuwiz-082-batch3-launch`
 (base `684916d2`, 202 commits behind main).
 
 ## Final classification

@@ -3,7 +3,7 @@
 Date: 2026-09-22  
 Starting SHA: `8c19bd0378699a2c47b03f16b4ccd7de57698814`  
 Branch: `fix/gui-v2-theme-consolidation`  
-Worktree: `/home/davedap/emuwiz-gui-v2-theme-consolidation`
+Worktree: `/home/user/emuwiz-gui-v2-theme-consolidation`
 
 ## Inventory and visual evidence
 

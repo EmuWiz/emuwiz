@@ -69,10 +69,10 @@ not a filename/version allowlist or a caller-provided capability flag.
 
 ## Preservation and retirement
 
-Original worktree: `/home/davedap/emuwiz-whdload-trainer-launch-20261016` remains
+Original worktree: `/home/user/emuwiz-whdload-trainer-launch-20261016` remains
 at `dc205e92`, unchanged. Its four commits are reachable through
 `preservation/whdload-trainer-dc205e92-20261017` and a verified bundle at
-`/home/davedap/emuwiz-audit-ledger/2026-10-17-whdload-finish/original-four-commits.bundle`.
+`/home/user/emuwiz-audit-ledger/2026-10-17-whdload-finish/original-four-commits.bundle`.
 The bundle requires `61d21eab`, independently verified as an ancestor of main.
 On completion its Cargo task is released for normal 48-hour idle retirement.
 Keep the original worktree until `worktree-check` says CLEAR; retain the

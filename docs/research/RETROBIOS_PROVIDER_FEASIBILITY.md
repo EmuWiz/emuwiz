@@ -2,7 +2,7 @@
 
 Date: 2026-09-20<br>
 Scope: research only; no BIOS/firmware blobs were downloaded or added to this checkout.<br>
-Authoritative EmuWiz source inspected: `/home/davedap/emuwiz-main-release-fix`.
+Authoritative EmuWiz source inspected: `/home/user/emuwiz-main-release-fix`.
 
 ## Executive conclusion
 
