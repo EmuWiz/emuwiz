@@ -58,7 +58,9 @@ pub fn answered_before(
         .filter(|row| row.enabled && here(&row.platform))
         .map(|row| match &row.reference {
             CatalogueRef::Local { source_id, .. } => source_id.clone(),
-            CatalogueRef::Managed { source_id, .. } => managed_dat_audit_source_id(source_id),
+            CatalogueRef::ManagedCurrent { source_id, .. } => {
+                managed_dat_audit_source_id(source_id)
+            }
         })
         .collect();
     let catalogues =
