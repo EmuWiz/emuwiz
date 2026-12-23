@@ -777,7 +777,11 @@ impl App {
                                 .as_mut()
                                 .is_some_and(|workflows| workflows.take_open_dat_details())
                                 || self.review.dat_context.is_some();
-                            egui::CollapsingHeader::new("Details")
+                            let jumps = self
+                                .native_workflows
+                                .as_mut()
+                                .is_some_and(|workflows| *workflows.jump_to_catalogues());
+                            let details = egui::CollapsingHeader::new("Details")
                                 .id_salt("dat-page-details")
                                 // Page tests look at what is inside.
                                 .default_open(cfg!(test))
@@ -789,6 +793,19 @@ impl App {
                                         self.go(Route::TosecInventory);
                                     }
                                 });
+                            // While it slides open only a strip of it counts as
+                            // page, and a jump ends there: jump until all of it
+                            // is there. Closed again there is nothing to jump to.
+                            if jumps
+                                && !details.fully_open()
+                                && let Some(workflows) = self.native_workflows.as_mut()
+                            {
+                                let slides = open || details.body_response.is_some();
+                                *workflows.jump_to_catalogues() = slides;
+                                if slides {
+                                    ui.ctx().request_repaint();
+                                }
+                            }
                         }
                         Route::Section(Section::Artwork) => self.artwork_metadata(ui, None),
                         Route::Section(Section::Mods) => self.mods_page(ui, None),
@@ -1249,9 +1266,9 @@ impl App {
         let route = self.router.current.clone();
         // A compact Library has no trail: selecting a game would push the
         // search and cards down under the pointer. Its title row has Back.
-        if matches!(route, Route::BrowsePlayGame(_))
-            && super::browse_play::library_compact(ui.ctx())
-        {
+        // (At every size: the empty row once kept for it only pushed the
+        // games down.)
+        if matches!(route, Route::BrowsePlay | Route::BrowsePlayGame(_)) {
             return;
         }
         let game_title = route
@@ -1527,9 +1544,8 @@ impl App {
             // The Library's quick actions sit on the title row: no extra
             // height, and the same row whether or not a game is selected.
             let mut chosen = None;
-            let back = matches!(self.router.current, Route::BrowsePlayGame(_))
-                && super::browse_play::library_compact(ui.ctx())
-                && self.router.can_back();
+            let back =
+                matches!(self.router.current, Route::BrowsePlayGame(_)) && self.router.can_back();
             let mut go_back = false;
             ui.horizontal_wrapped(|ui| {
                 ui.heading(title);
@@ -1549,6 +1565,10 @@ impl App {
             if let Some(target) = chosen {
                 if target == super::quick_actions::QuickTarget::CleanUp {
                     super::library_cleanup_ui::open(ui.ctx());
+                } else if target == super::quick_actions::QuickTarget::VerifyGames {
+                    self.open_verify_games();
+                } else if target == super::quick_actions::QuickTarget::SurpriseMe {
+                    self.open_surprise_me();
                 } else {
                     self.quick_target(target);
                 }
@@ -1560,10 +1580,8 @@ impl App {
             self.router.current,
             Route::BrowsePlay | Route::BrowsePlayGame(_)
         ) {
-            // A compact window keeps its height for the covers.
-            if !super::browse_play::library_compact(ui.ctx()) {
-                ui.label("Find a game, check that it is ready, then play.");
-            }
+            // The Library says nothing under its title: the games, not a
+            // sentence, are what belongs in the top third of the window.
         } else if let Route::Tool(tool) = &self.router.current {
             ui.label(tool.purpose());
         } else if matches!(self.router.current, Route::GameCheck(_)) {
@@ -1892,8 +1910,8 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if !self.filter_inflight && self.filter_dirty.is_none() {
                 ui.label(format!("{} catalogued games shown", self.indices.len()));
-                // Home counts every game; this list leaves out the ones known to
-                // be missing unless asked. Say so, so the two figures agree.
+                // Home and this list leave out the games known to be missing;
+                // say how to see them.
                 if !self.filter.shows_missing() && self.filter.search.trim().is_empty() {
                     let hidden: usize = if self.filter.platform.is_empty() {
                         self.library.known_missing.values().sum()
@@ -2221,7 +2239,7 @@ impl App {
 
         let library = self.library.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} catalogued games", library.games.len()));
+            ui.label(format!("{} catalogued games", library.total()));
             ui.label(format!("{} platforms", library.platforms.len()));
             if self.artwork.index_loading {
                 ui.spinner();
@@ -2251,16 +2269,13 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             let all_selected = selected_platform.is_empty();
             if ui
-                .selectable_label(
-                    all_selected,
-                    format!("All systems ({})", library.games.len()),
-                )
+                .selectable_label(all_selected, format!("All systems ({})", library.total()))
                 .clicked()
             {
                 self.filter.select_platform(String::new());
                 self.interacted = true;
             }
-            for (platform, count) in &library.platforms {
+            for (platform, count) in library.totals() {
                 if ui
                     .selectable_label(
                         selected_platform == *platform,
@@ -2396,6 +2411,12 @@ impl App {
         };
         self.game_dat_check
             .open(Target::of(&game), game_dat_check::load_inputs);
+        self.game_dat_check.confirmed = game.dat_exact.is_some()
+            && self
+                .game_dat_check
+                .target
+                .as_ref()
+                .is_some_and(|target| target.archive_id == id);
         match game_dat_check::show(ui, &mut self.game_dat_check, id) {
             Some(PageAction::BackToGame) => self.go(Route::Game(id)),
             Some(PageAction::CheckWholePlatform) => self.go_verification(
