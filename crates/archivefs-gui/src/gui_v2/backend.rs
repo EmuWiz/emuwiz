@@ -329,7 +329,7 @@ pub(super) enum Command {
         path: PathBuf,
         expected: archivefs_core::manual_document::ManualDocumentId,
     },
-    Save(Preferences),
+    Save(super::preferences_saves::PreferencesSave),
     Restore,
     PlayingLibraryPreview {
         state: Box<PlayingLibraryPageState>,
@@ -1706,8 +1706,8 @@ pub(super) fn execute(
                 .map_err(|error| error.to_string())?;
             Ok(Payload::Done)
         }
-        Command::Save(preferences) => {
-            save_preferences(&preferences_path()?, &preferences)?;
+        Command::Save(save) => {
+            save.write()?;
             Ok(Payload::Done)
         }
         Command::Restore => {
@@ -2424,7 +2424,7 @@ pub(super) fn create_mount_root_at(expected: &Path) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn preferences_path() -> Result<PathBuf, String> {
+pub(super) fn preferences_path() -> Result<PathBuf, String> {
     archivefs_core::app_dirs::config_path(archivefs_core::app_dirs::GUI_PREFERENCES_FILE)
         .map_err(|error| error.to_string())
 }

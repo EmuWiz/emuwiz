@@ -845,6 +845,39 @@ fn a_reconcile_leaves_systems_alone_when_automatic_catalogues_are_off() {
     assert_eq!(saved_platforms(&config)[0].1, None);
 }
 
+/// A list left off for want of a system is switched on by itself only while
+/// automatic catalogues are on.
+#[test]
+fn a_left_off_catalogue_stays_off_while_automatic_catalogues_are_off() {
+    use crate::dat_sources_page::pack_autodetect::{Reconciled, reconcile_catalogues};
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup(dir.path(), CATALOGUES);
+    let (mut registry, _) =
+        DatSourceRegistry::from_config(&load_dat_sources_config_from(&config).unwrap());
+    let entry = registry.get_mut("src-165").unwrap();
+    entry.enabled = false;
+    // As the import of a pack leaves it.
+    entry.origin = Some("browser-assisted No-Intro pack import".into());
+    save_dat_sources_config_to(&config, &registry.to_config()).unwrap();
+    let automatic = dir.path().join("auto_catalogues.json");
+    let on = || {
+        let list = load_dat_sources_config_from(&config).unwrap();
+        let (registry, _) = DatSourceRegistry::from_config(&list);
+        registry.get("src-165").unwrap().enabled
+    };
+    let state = |enabled| format!(r#"{{"enabled": {enabled}, "inactive_pack_ids": ["src-165"]}}"#);
+    std::fs::write(&automatic, state(false)).unwrap();
+    assert_eq!(
+        reconcile_catalogues(&automatic, &config, None),
+        Reconciled::default()
+    );
+    assert!(!on());
+    std::fs::write(&automatic, state(true)).unwrap();
+    let done = reconcile_catalogues(&automatic, &config, None);
+    assert_eq!(done.switched_on, 1);
+    assert!(on());
+}
+
 /// Catalogues that have been read, while automatic catalogues are off.
 fn read_with_automatic_off(root: &Path) -> (PathBuf, PathBuf, DatSourcesPageState) {
     let config = setup(root, CATALOGUES);

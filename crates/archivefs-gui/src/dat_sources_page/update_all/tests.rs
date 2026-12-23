@@ -604,6 +604,7 @@ fn an_import_that_cannot_be_noted_starts_only_when_asked() {
         reason: String::new(),
         interruptions: 1,
         pack_id: Some("pack".into()),
+        asked: true,
     };
     page.tosec_action_error = None;
     assert!(!page.import_again(Some(again)));

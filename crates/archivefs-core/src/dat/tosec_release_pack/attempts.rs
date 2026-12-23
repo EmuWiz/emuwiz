@@ -13,6 +13,9 @@
 //!
 //! An import whose pack is registered but whose catalogues are not prepared
 //! yet keeps its note with that pack, and the next start prepares them.
+//!
+//! While "Add compatible catalogues automatically" is off, a start does only
+//! those again that the person began. The others stay on the page.
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -54,9 +57,20 @@ pub struct ImportAttempt {
     /// The pack is registered under this id; its catalogues are not prepared.
     #[serde(default)]
     pub pack_id: Option<String>,
+    /// The person began it; otherwise EmuWiz found it in Downloads. Not known
+    /// for a note of an earlier EmuWiz, which then counts as not asked for.
+    #[serde(default)]
+    pub asked: bool,
 }
 
+/// Said where only that switch lets a start carry on.
+const IF_AUTOMATIC: &str = " if \u{201c}Add compatible catalogues automatically\u{201d} is on";
+
 impl ImportAttempt {
+    fn condition(&self) -> &'static str {
+        if self.asked { "" } else { IF_AUTOMATIC }
+    }
+
     /// Whether a start does it again, for a file that is there now.
     fn due(&self, key_now: Option<&str>) -> bool {
         let changed = self.file_key.as_deref() != key_now;
@@ -82,7 +96,8 @@ impl ImportAttempt {
                 reason => sentence(reason),
             };
             return format!(
-                "Imported, but its catalogues are not ready to use yet: {why} EmuWiz carries on at the next start."
+                "Imported, but its catalogues are not ready to use yet: {why} EmuWiz carries on at the next start{}.",
+                self.condition()
             );
         }
         match self.state {
@@ -90,12 +105,14 @@ impl ImportAttempt {
                 "Not imported: EmuWiz closed during this import {} times, so it no longer starts by itself.",
                 self.interruptions
             ),
-            AttemptState::Running => {
-                "Not finished: EmuWiz was closed during this import. It is done again at the next start.".into()
-            }
+            AttemptState::Running => format!(
+                "Not finished: EmuWiz was closed during this import. It is done again at the next start{}.",
+                self.condition()
+            ),
             AttemptState::Stopped => format!(
-                "Not imported: {} EmuWiz tries again at the next start.",
-                sentence(&self.reason)
+                "Not imported: {} EmuWiz tries again at the next start{}.",
+                sentence(&self.reason),
+                self.condition()
             ),
             AttemptState::Damaged => format!(
                 "Not imported: {} EmuWiz does not try this file again by itself unless it changes.",
@@ -184,6 +201,7 @@ pub fn begin(
         .filter(|one| by_itself && one.state == AttemptState::Running)
         .map_or(0, |one| one.interruptions);
     let pack_id = same.and_then(|one| one.pack_id.clone());
+    let asked = !by_itself || earlier.is_some_and(|one| one.asked);
     attempts.retain(|one| one.source != source);
     attempts.push(ImportAttempt {
         source: source.to_path_buf(),
@@ -194,6 +212,7 @@ pub fn begin(
         // Counted now: nothing can be written once the program has ended.
         interruptions: interruptions + 1,
         pack_id,
+        asked,
     });
     let excess = attempts.len().saturating_sub(KEPT);
     attempts.drain(..excess);
@@ -223,6 +242,7 @@ pub fn cancelled(packs_path: &Path, source: &Path, key: Option<String>) -> crate
             reason: String::new(),
             interruptions: 0,
             pack_id: None,
+            asked: false,
         });
         save(packs_path, &attempts)?;
     }
@@ -247,6 +267,7 @@ pub fn not_imported(packs_path: &Path, source: &Path, key: String) -> crate::Res
         reason: String::new(),
         interruptions: 0,
         pack_id: None,
+        asked: false,
     });
     save(packs_path, &attempts)
 }
@@ -285,9 +306,16 @@ pub fn end(
 
 /// The import a start does again, if any, with the key its file has now.
 /// `is_there` says whether the file or folder is there and answers. A pack
-/// that is registered no longer needs its file.
-pub fn due_at_start(packs_path: &Path, is_there: impl Fn(&Path) -> bool) -> Option<ImportAttempt> {
-    load(packs_path).into_iter().rev().find_map(|mut one| {
+/// that is registered no longer needs its file. `automatic`: whether
+/// catalogues are added by themselves; if not, only what the person began.
+pub fn due_at_start(
+    packs_path: &Path,
+    automatic: bool,
+    is_there: impl Fn(&Path) -> bool,
+) -> Option<ImportAttempt> {
+    let wanted = |one: &ImportAttempt| automatic || one.asked;
+    let mut attempts = load(packs_path).into_iter().rev().filter(wanted);
+    attempts.find_map(|mut one| {
         let key = if is_there(&one.source) {
             file_key(&one.source)
         } else if one.pack_id.is_some() {
@@ -312,7 +340,7 @@ mod tests {
         let packs = temp.path().join("packs.json");
         let zip = temp.path().join("pack.zip");
         std::fs::write(&zip, "one").unwrap();
-        let due = || due_at_start(&packs, |path| path.exists()).is_some();
+        let due = || due_at_start(&packs, true, |path| path.exists()).is_some();
         let ends = |state, why: &str| {
             begin(&packs, &zip, file_key(&zip), true, false).unwrap();
             end(&packs, &zip, Some((state, why.into()))).unwrap();
@@ -326,7 +354,7 @@ mod tests {
         assert!(stopped.text().contains("the disk is full."));
         assert_eq!(stopped.button(), "Try again");
         // Its drive is away: nothing to do, and it stays listed.
-        assert!(due_at_start(&packs, |_| false).is_none());
+        assert!(due_at_start(&packs, true, |_| false).is_none());
         assert_eq!(load(&packs).len(), 1);
 
         let cancelled = ends(AttemptState::Cancelled, "");
@@ -353,7 +381,7 @@ mod tests {
         let zip = temp.path().join("pack.zip");
         std::fs::write(&zip, "one").unwrap();
         cancelled(&packs, &zip, file_key(&zip)).unwrap();
-        assert!(due_at_start(&packs, |path| path.exists()).is_none());
+        assert!(due_at_start(&packs, true, |path| path.exists()).is_none());
         assert_eq!(load(&packs)[0].file_key, file_key(&zip));
     }
 
@@ -366,7 +394,7 @@ mod tests {
         let key = file_key(&zip);
         begin(&packs, &zip, key.clone(), true, false).unwrap();
         registered(&packs, &zip, "pack").unwrap();
-        let again = due_at_start(&packs, |_| false).unwrap();
+        let again = due_at_start(&packs, true, |_| false).unwrap();
         assert_eq!(again.pack_id.as_deref(), Some("pack"));
         assert_eq!(again.file_key, key);
         assert!(
@@ -389,7 +417,7 @@ mod tests {
         let packs = temp.path().join("packs.json");
         let zip = temp.path().join("pack.zip");
         std::fs::write(&zip, "one").unwrap();
-        let due = || due_at_start(&packs, |path| path.exists()).is_some();
+        let due = || due_at_start(&packs, true, |path| path.exists()).is_some();
         begin(&packs, &zip, file_key(&zip), true, false).unwrap();
         for _ in 1..MAX_INTERRUPTIONS {
             assert!(due());
@@ -400,5 +428,37 @@ mod tests {
         // The person can still ask, and that starts the count again.
         begin(&packs, &zip, file_key(&zip), true, false).unwrap();
         assert!(due());
+    }
+
+    #[test]
+    fn with_automatic_catalogues_off_only_what_the_person_began_starts_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let packs = temp.path().join("packs.json");
+        let zip = temp.path().join("pack.zip");
+        std::fs::write(&zip, "one").unwrap();
+        let due = |automatic| due_at_start(&packs, automatic, |path| path.exists()).is_some();
+        // Found in Downloads by EmuWiz itself.
+        begin(&packs, &zip, file_key(&zip), true, true).unwrap();
+        assert_eq!((due(true), due(false)), (true, false));
+        assert!(
+            load(&packs)[0]
+                .text()
+                .ends_with("automatically\u{201d} is on.")
+        );
+        // The person asked for it, and a start that took it up keeps that.
+        for by_itself in [false, true] {
+            begin(&packs, &zip, file_key(&zip), true, by_itself).unwrap();
+            assert_eq!((due(true), due(false)), (true, true));
+            assert!(load(&packs)[0].text().ends_with("at the next start."));
+        }
+        // A note of an earlier EmuWiz does not say who began it.
+        let old = std::fs::read_to_string(attempts_path(&packs)).unwrap();
+        assert!(old.contains("\"asked\": true"));
+        std::fs::write(
+            attempts_path(&packs),
+            old.replace("\"asked\": true", "\"unknown\": true"),
+        )
+        .unwrap();
+        assert_eq!((due(true), due(false)), (true, false));
     }
 }

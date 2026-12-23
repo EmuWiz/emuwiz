@@ -149,6 +149,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         batch_selecting: false,
         batch_message: None,
         preferences_dirty: None,
+        preferences_saves: Default::default(),
         preferences_restored: true,
         interacted: false,
         loaded: true,
@@ -4003,6 +4004,39 @@ fn job37_playing_library_preferences_survive_settings_restart() {
     let reopened: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(reopened["playing_library"], saved["playing_library"]);
     assert_eq!(reopened["route"], saved["route"]);
+}
+
+/// "Off" stays off, however soon EmuWiz is closed after the click.
+#[test]
+fn a_switch_turned_off_just_before_closing_is_off_at_the_next_start() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = Backend::disconnected();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gui-v2.json");
+    app.preferences_saves = Arc::new(super::preferences_saves::PreferencesSaves::at(path.clone()));
+    let on_disk = || -> Preferences { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+    let close = |app: &mut App| eframe::App::on_exit(app, None);
+
+    // Nothing was changed: nothing is written.
+    close(&mut app);
+    assert!(!path.exists());
+
+    // Closed before the wait after the click was over.
+    app.auto_identify.enabled = false;
+    app.beginner_hints_enabled = false;
+    app.preferences_dirty = Some(Instant::now());
+    close(&mut app);
+    assert!(!on_disk().auto_identify && !on_disk().beginner_hints_enabled);
+
+    // Closed while the save was still waiting behind other work, which gets
+    // to it only afterwards.
+    app.auto_identify.enabled = true;
+    let waiting = app.preferences_saves.ask(app.saved_preferences());
+    app.auto_identify.enabled = false;
+    close(&mut app);
+    waiting.write().unwrap();
+    assert!(!on_disk().auto_identify, "an older save came last");
 }
 
 #[test]

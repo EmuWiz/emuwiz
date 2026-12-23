@@ -1049,7 +1049,7 @@ impl DatSourcesPageState {
 
     /// Whether "Add compatible catalogues automatically" is on.
     #[cfg(not(test))]
-    fn adds_by_itself(&self) -> bool {
+    pub(super) fn adds_by_itself(&self) -> bool {
         use archivefs_core::dat::auto_catalogues::{AutoState, default_state_path};
         default_state_path()
             .and_then(|path| AutoState::load(&path))
@@ -1058,7 +1058,7 @@ impl DatSourcesPageState {
 
     /// Tests never read the person's settings.
     #[cfg(test)]
-    fn adds_by_itself(&self) -> bool {
+    pub(super) fn adds_by_itself(&self) -> bool {
         self.adds_by_itself
     }
 

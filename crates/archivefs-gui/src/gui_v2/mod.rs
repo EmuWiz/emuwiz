@@ -208,6 +208,7 @@ mod mods_patches;
 mod nav_groups;
 mod page_memory;
 mod play_history_settings;
+mod preferences_saves;
 mod quick_actions;
 mod recently_played;
 mod recording_integrity;
@@ -622,6 +623,7 @@ pub(super) struct App {
     batch_selecting: bool,
     batch_message: Option<String>,
     preferences_dirty: Option<Instant>,
+    preferences_saves: Arc<preferences_saves::PreferencesSaves>,
     /// When the session verifications were last looked at again, and the
     /// answer still on its way: the games whose verification ended.
     session_checks: (Option<Instant>, Option<std::sync::mpsc::Receiver<Vec<i64>>>),
@@ -842,6 +844,7 @@ impl App {
             batch_selecting: false,
             batch_message: None,
             preferences_dirty: None,
+            preferences_saves: Default::default(),
             session_checks: (None, None),
             preferences_restored: false,
             interacted: false,
@@ -1997,6 +2000,21 @@ impl App {
         match leave {
             FinderLeave::Go(route) => self.go(route),
             FinderLeave::Back => self.back(),
+        }
+    }
+
+    /// Writes what was changed and is not on disk yet. Before the settings
+    /// were read there is nothing of the person's to write.
+    fn save_preferences_before_closing(&mut self) {
+        if !self.preferences_restored
+            || self.preferences_dirty.is_none() && !self.preferences_saves.waiting()
+        {
+            return;
+        }
+        let save = self.preferences_saves.ask(self.saved_preferences());
+        match save.write() {
+            Ok(()) => self.preferences_dirty = None,
+            Err(error) => eprintln!("The settings could not be saved while closing: {error}"),
         }
     }
 
@@ -3779,7 +3797,8 @@ impl App {
                 .is_some_and(|time| time.elapsed() > Duration::from_millis(500))
         {
             self.preferences_dirty = None;
-            self.send(0, Command::Save(self.saved_preferences()));
+            let save = self.preferences_saves.ask(self.saved_preferences());
+            self.send(0, Command::Save(save));
         }
         if self.artwork.active() > 0
             || self.filter_dirty.is_some()
@@ -3892,6 +3911,7 @@ impl eframe::App for App {
         // A running MAME check ends with the window, never left behind.
         crate::arcade_mame_probe::cancel_all();
         self.mods.shutdown_finder();
+        self.save_preferences_before_closing();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

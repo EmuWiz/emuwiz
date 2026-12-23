@@ -82,9 +82,10 @@ impl DatSourcesPageState {
             .spawn(move || {
                 // An import cut off by the end of EmuWiz is taken up at a
                 // start alone; later one may be under way.
+                // Off, only one that the person began.
                 let again = if at_start {
                     tosec_job::clear_interrupted_imports(&packs_path);
-                    attempts::due_at_start(&packs_path, |source| {
+                    attempts::due_at_start(&packs_path, enabled, |source| {
                         matches!(
                             StorageWatch::shared().stat_waiting(source, true),
                             Bounded::Answered(_)
@@ -93,8 +94,6 @@ impl DatSourcesPageState {
                 } else {
                     None
                 };
-                // Also with automatic catalogues off: an unfinished import is
-                // one that was asked for.
                 let (packs, reconciled) = match folder.filter(|_| enabled) {
                     Some(folder) => (
                         detect_packs(&folder),
@@ -217,8 +216,13 @@ impl DatSourcesPageState {
             });
         }
         self.update_all.pack_notice = Some(format!(
-            "{} catalogues are for systems your library does not have yet. They are registered but left off, and switch on by themselves when you add those systems. Each one can also be switched on by hand in the catalogue list.",
-            ids.len()
+            "{} catalogues are for systems your library does not have yet. They are registered but left off{} Each one can also be switched on by hand in the catalogue list.",
+            ids.len(),
+            if self.adds_by_itself() {
+                ", and switch on by themselves when you add those systems."
+            } else {
+                "."
+            }
         ));
     }
 
@@ -463,15 +467,18 @@ pub(super) fn left_off_pack_ids() -> std::collections::BTreeSet<String> {
 
 /// Brings the saved catalogue list up to date without anybody asking:
 /// catalogues left off for want of a system switch on once the library holds
-/// it, then the systems that are certain are set (undoable, and only while
-/// "Add compatible catalogues automatically" is on).
+/// it, then the systems that are certain are set (undoable). Only while "Add
+/// compatible catalogues automatically" is on; otherwise the page offers them.
 pub(super) fn reconcile_catalogues(
     state_path: &Path,
     registry_path: &Path,
     database_path: Option<&Path>,
 ) -> Reconciled {
-    let switched_on = reactivate_for_library(state_path, registry_path, database_path);
     let automatic = || AutoState::load(state_path).is_ok_and(|state| state.enabled);
+    if !automatic() {
+        return Reconciled::default();
+    }
+    let switched_on = reactivate_for_library(state_path, registry_path, database_path);
     let systems_set = if automatic() && registry_path.exists() {
         // A refusal (the list changed meanwhile) changes nothing; the next
         // reconcile looks again.
