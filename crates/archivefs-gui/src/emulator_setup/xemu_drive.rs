@@ -74,7 +74,7 @@ fn what_changed(before: Option<&Path>, after: Option<&Path>) -> String {
 impl EmulatorReadinessState {
     /// The xemu program the player chose: in Emulator Setup, or the
     /// installation choice every page shares. A Flatpak choice has no program
-    /// path; Play then uses the Flatpak by default.
+    /// path; Play then uses that Flatpak (never another copy in its place).
     fn chosen_xemu(&self) -> Option<PathBuf> {
         self.emulator_setup_overrides
             .executable(OverridableEmulator::Xemu)

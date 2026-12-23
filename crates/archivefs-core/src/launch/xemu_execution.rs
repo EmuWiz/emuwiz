@@ -708,30 +708,52 @@ struct Startable {
     flatpak: bool,
 }
 
-/// The saved choice, else the chosen program, else the Flatpak (the default
-/// ordinary Play uses), else the only one there is. Never a guess between two.
+/// Why a chosen xemu is not started: never another one in its place.
+const CHOSEN_XEMU_CANNOT_START: &str = "the xemu you chose cannot be started, so EmuWiz did not \
+     start another one: each xemu has its own virtual hard drive and saves. Fix it, play once \
+     with another xemu, or choose another in Emulator Setup";
+
+/// The remembered xemu for this game, else the chosen one (a program in
+/// `chosen`, or the saved choice, which the finder has already narrowed
+/// `found` to), else the only one there is. With a choice that cannot be
+/// started: a refusal, never another copy. With none chosen and more than one
+/// xemu: no guess (and no preference for the Flatpak): the player picks.
 fn pick_xemu(
     mut found: Vec<Startable>,
     remembered: Option<&str>,
     chosen: &[PathBuf],
 ) -> Result<(String, PathBuf), String> {
-    if found.is_empty() {
-        return Err("no xemu that can be started was found; set it up in Emulator Setup".into());
-    }
+    let has_choice = !chosen.is_empty()
+        || crate::emulator_install_choice::get("xemu").is_some()
+        || crate::emulator_install_choice::choices_unreadable().is_some();
     let index = match remembered {
         Some(id) => found
             .iter()
             .position(|one| one.profile_id == id)
             .ok_or("the xemu you chose to use cannot be started; choose again in Emulator Setup")?,
-        None => found
+        None => match found
             .iter()
             .position(|one| chosen.contains(&one.executable))
-            .or_else(|| found.iter().position(|one| one.flatpak))
-            .or_else(|| (found.len() == 1).then_some(0))
-            .ok_or(
-                "there is more than one xemu here, each with its own virtual hard drive and \
-                 saves; choose one in Emulator Setup",
-            )?,
+        {
+            Some(index) => index,
+            None if has_choice && found.len() != 1 => {
+                return Err(CHOSEN_XEMU_CANNOT_START.into());
+            }
+            None if !chosen.is_empty() => return Err(CHOSEN_XEMU_CANNOT_START.into()),
+            None if found.is_empty() => {
+                return Err(
+                    "no xemu that can be started was found; set it up in Emulator Setup".into(),
+                );
+            }
+            None if found.len() == 1 => 0,
+            None => {
+                return Err(
+                    "there is more than one xemu here, each with its own virtual hard \
+                     drive and saves; choose one in Emulator Setup"
+                        .into(),
+                );
+            }
+        },
     };
     let one = found.swap_remove(index);
     Ok((one.profile_id, one.executable))
@@ -754,18 +776,55 @@ mod disc_choice_tests {
         .into()
     }
 
+    /// Owner rule (2026-12-22, point 8): never a silent switch to another
+    /// installation, and no preference for the Flatpak. Before this change the
+    /// Flatpak was taken when nothing was chosen and when the chosen program
+    /// was missing; a ZIP then used a different drive from the player's own xemu.
     #[test]
-    fn a_zip_uses_the_same_xemu_and_hard_drive_as_ordinary_play() {
-        // The first one found is not taken just for being first.
-        assert_eq!(pick_xemu(two(), None, &[]).unwrap().0, "flatpak");
+    fn a_zip_never_switches_xemu_and_never_prefers_the_flatpak() {
+        crate::emulator_install_choice::set_in_memory_for_test("xemu", None);
+        // Nothing chosen and two xemus: ask, do not take the Flatpak.
+        let asked = pick_xemu(two(), None, &[]).unwrap_err();
+        assert!(asked.contains("more than one xemu"), "{asked}");
+        // Exactly one: that one, Flatpak or not.
+        let only_flatpak = two().into_iter().filter(|one| one.flatpak).collect();
+        assert_eq!(pick_xemu(only_flatpak, None, &[]).unwrap().0, "flatpak");
+        let only_native = two().into_iter().filter(|one| !one.flatpak).collect();
+        assert_eq!(pick_xemu(only_native, None, &[]).unwrap().0, "native");
+        // A remembered one is kept; a remembered one that is gone is a refusal.
         assert_eq!(pick_xemu(two(), Some("native"), &[]).unwrap().0, "native");
+        assert!(pick_xemu(two(), Some("gone"), &[]).is_err());
+        // A chosen program wins; a chosen program that is not startable is a
+        // refusal that names no other xemu, even with a Flatpak beside it.
         let chosen = [PathBuf::from("/a/xemu-kvm")];
         assert_eq!(pick_xemu(two(), None, &chosen).unwrap().0, "native");
-        // A saved choice that cannot start never falls through to another drive.
-        assert!(pick_xemu(two(), Some("gone"), &[]).is_err());
-        let mut natives = two();
-        natives[1].flatpak = false;
-        assert!(pick_xemu(natives, None, &[]).is_err());
+        let missing = [PathBuf::from("/gone/xemu-kvm")];
+        let refused = pick_xemu(two(), None, &missing).unwrap_err();
+        assert!(refused.contains("did not start another one"), "{refused}");
+        let only_flatpak = two().into_iter().filter(|one| one.flatpak).collect();
+        assert!(pick_xemu(only_flatpak, None, &missing).is_err());
+        // Nothing found at all.
+        assert!(pick_xemu(Vec::new(), None, &[]).is_err());
+    }
+
+    /// A saved choice (a program or a Flatpak) that finds nothing is a
+    /// refusal in the same words; a saved Flatpak choice counts as a choice.
+    #[test]
+    fn a_saved_choice_that_cannot_start_is_a_refusal_not_another_xemu() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test};
+        set_in_memory_for_test(
+            "xemu",
+            Some(Choice::Flatpak {
+                app_id: "app.xemu.xemu".into(),
+            }),
+        );
+        // The finder has kept only the Flatpak, so it is the one.
+        let only_flatpak = two().into_iter().filter(|one| one.flatpak).collect();
+        let picked = pick_xemu(only_flatpak, None, &[]);
+        let nothing = pick_xemu(Vec::new(), None, &[]);
+        set_in_memory_for_test("xemu", None);
+        assert_eq!(picked.unwrap().0, "flatpak");
+        assert!(nothing.unwrap_err().contains("did not start another one"));
     }
 }
 

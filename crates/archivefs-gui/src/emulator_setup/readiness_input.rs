@@ -104,7 +104,7 @@ pub(crate) fn disc_zip_roots(
 }
 
 /// The xemu setups Play may use, and which one it takes when the player has
-/// saved none: the chosen program's, or else the Flatpak's.
+/// saved none: the chosen program's, or else the only one there is.
 fn xemu_profile_inputs(
     roots: &archivefs_core::patch_manager::XemuProfileDiscoveryRoots,
     chosen: Option<&std::path::Path>,
@@ -113,7 +113,7 @@ fn xemu_profile_inputs(
     Option<String>,
 ) {
     let discovery = archivefs_core::patch_manager::discover_xemu_profiles(roots);
-    let default_profile = match chosen {
+    let mut default_profile = match chosen {
         Some(chosen) => discovery
             .profiles
             .iter()
@@ -122,24 +122,30 @@ fn xemu_profile_inputs(
                     .is_ok_and(|binding| binding.executable == chosen)
             })
             .map(|profile| profile.profile_id.clone()),
-        None => discovery
-            .profiles
-            .iter()
-            .find(|profile| {
-                profile.installation_type
-                    == archivefs_core::patch_manager::XemuInstallationType::FlatpakUser
-                    && profile.eligible
-                    && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
-                        .is_ok()
-            })
-            .map(|profile| profile.profile_id.clone()),
+        None => None,
     };
+    // Nothing chosen: exactly one xemu that can start is simply used, and
+    // with more than one there is no default and no preference for the
+    // Flatpak (owner rule 2026-12-22): Play asks which, because each has its
+    // own virtual hard drive and saves.
+    if chosen.is_none() {
+        let mut startable = discovery.profiles.iter().filter(|profile| {
+            profile.eligible
+                && archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
+                    .is_ok()
+        });
+        if let (Some(only), None) = (startable.next(), startable.next()) {
+            default_profile = Some(only.profile_id.clone());
+        }
+    }
     // With a copy chosen in Emulator Setup (or choices that can't be read),
     // a settings folder no chosen copy starts is not offered, so a gone or
     // unready choice holds the game with its reason instead of another copy
-    // being started.
+    // being started. A program set in the older program setting is a choice
+    // too: when it cannot be started, nothing else is offered in its place.
     let follows_choice = archivefs_core::emulator_install_choice::get("xemu").is_some()
         || archivefs_core::emulator_install_choice::choices_unreadable().is_some();
+    let chosen_cannot_start = chosen.is_some() && default_profile.is_none();
     let inputs = discovery
         .profiles
         .iter()
@@ -148,6 +154,7 @@ fn xemu_profile_inputs(
             profile_id: profile.profile_id.clone(),
             profile_path: Some(profile.configuration_path.clone()),
             eligible: profile.eligible
+                && !chosen_cannot_start
                 && (!follows_choice
                     || archivefs_core::patch_manager::resolve_xemu_native_launch_binding(profile)
                         .is_ok()),
@@ -3742,5 +3749,42 @@ mod xemu_choice_tests {
             "{offered:?}"
         );
         assert_eq!(default.as_deref(), Some(offered[0].as_str()));
+    }
+
+    /// A program set only in the older program setting is a choice too: when
+    /// it cannot be started nothing else is offered in its place (before, the
+    /// Flatpak's settings were still offered and Play started that xemu, with
+    /// a different virtual hard drive and saves).
+    #[test]
+    fn an_older_setting_that_cannot_start_offers_no_other_xemu() {
+        let (_temp, roots, _kvm) = machine();
+        set_in_memory_for_test("xemu", None);
+        let gone = PathBuf::from("/nonexistent/emuwiz-test/xemu-kvm");
+        let mut gone_roots = roots.clone();
+        gone_roots.explicit_executables = vec![gone.clone()];
+        let (inputs, default) = xemu_profile_inputs(&gone_roots, Some(gone.as_path()));
+        assert!(inputs.iter().all(|input| !input.eligible), "{inputs:?}");
+        assert_eq!(default, None);
+    }
+
+    /// Nothing chosen and two xemus: no default, so Play asks; the Flatpak
+    /// has no preference. With exactly one startable xemu it is the default.
+    #[test]
+    fn with_nothing_chosen_two_xemus_ask_and_one_is_used() {
+        let (_temp, roots, kvm) = machine();
+        set_in_memory_for_test("xemu", None);
+        let (inputs, default) = xemu_profile_inputs(&roots, None);
+        let eligible = inputs.iter().filter(|input| input.eligible).count();
+        assert!(eligible >= 2, "{inputs:?}");
+        assert_eq!(default, None, "no default between two xemus");
+        // One startable copy only: take it, say nothing else.
+        let mut one = roots.clone();
+        one.explicit_executables = vec![kvm];
+        one.path_override = Some(Vec::new());
+        let (inputs, default) = xemu_profile_inputs(&one, None);
+        let startable: Vec<_> = inputs.iter().filter(|input| input.eligible).collect();
+        if startable.len() == 1 {
+            assert_eq!(default.as_deref(), Some(startable[0].profile_id.as_str()));
+        }
     }
 }
