@@ -365,7 +365,7 @@ pub(crate) fn build_candidates(
 const CANDIDATE_CARD_MIN_WIDTH: f32 = 320.0;
 const CANDIDATE_CARD_MAX_WIDTH: f32 = 360.0;
 const CANDIDATE_CARD_GAP: f32 = 16.0;
-const CANDIDATE_CARD_MAX_COLUMNS: usize = 3;
+const CANDIDATE_CARD_MAX_COLUMNS: usize = 6;
 
 /// The candidate grid deliberately has a modest maximum card width.  A setup
 /// card is explanatory copy rather than a dashboard tile, so stretching it
@@ -742,12 +742,16 @@ pub(crate) fn show(
             })
             .fold(96.0, f32::max);
         ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
-            // Centre each row, including a short final row, without forcing a
-            // single candidate to claim the entire content width.
-            let row_width = grid.card_width * row.len() as f32
-                + CANDIDATE_CARD_GAP * row.len().saturating_sub(1) as f32;
-            ui.add_space(((ui.available_width() - row_width) / 2.0).max(0.0));
+            // Rows start at the left, including a short last row. The gap
+            // between cards is exactly `CANDIDATE_CARD_GAP`: the theme's own
+            // item spacing is switched off here, because it was added on top
+            // of the gap the width sum assumed and pushed the last column
+            // past the right edge.
+            ui.spacing_mut().item_spacing.x = 0.0;
             for (index, candidate) in row.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(CANDIDATE_CARD_GAP);
+                }
                 ui.allocate_ui_with_layout(
                     egui::vec2(grid.card_width, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
@@ -1359,12 +1363,15 @@ mod tests {
         assert!(desktop.row_width <= 1_100.0);
 
         let wide_desktop = candidate_grid_layout(1_440.0, 12);
-        assert_eq!(wide_desktop.columns, 3);
-        assert_eq!(wide_desktop.card_width, CANDIDATE_CARD_MAX_WIDTH);
+        assert_eq!(wide_desktop.columns, 4);
+        assert!(
+            (CANDIDATE_CARD_MIN_WIDTH..=CANDIDATE_CARD_MAX_WIDTH)
+                .contains(&wide_desktop.card_width)
+        );
         assert!(wide_desktop.row_width < 1_440.0);
 
         let wide = candidate_grid_layout(1_920.0, 12);
-        assert_eq!(wide.columns, 3);
+        assert_eq!(wide.columns, 5);
         assert_eq!(wide.card_width, CANDIDATE_CARD_MAX_WIDTH);
         assert!(wide.row_width < 1_920.0);
     }
@@ -1444,6 +1451,124 @@ mod tests {
             "cards in the same row must have aligned top edges: VICE at {vice_top}, \
              RetroArch at {retroarch_top}"
         );
+    }
+
+    /// Every drawn card frame (rounded, filled, stroked, as tall as a card)
+    /// on a page of the given width, after two frames so the equal row
+    /// heights, measured on the first, have been applied.
+    fn drawn_cards(width: f32) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, found: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if rect.corner_radius == egui::CornerRadius::same(8)
+                        && rect.fill != egui::Color32::TRANSPARENT
+                        && rect.stroke.width > 0.0
+                        && rect.rect.height() >= 90.0
+                        && rect.rect.width() >= 200.0
+                        // The full-width "Frontends" box below the grid is
+                        // not one of the cards.
+                        && rect.rect.width() <= CANDIDATE_CARD_MAX_WIDTH + 1.0 =>
+                {
+                    found.push(rect.rect);
+                }
+                egui::Shape::Vec(nested) => nested.iter().for_each(|s| walk(s, found)),
+                _ => {}
+            }
+        }
+        let context = egui::Context::default();
+        let mut state = EmulatorSetupPageState::default();
+        let mut found = Vec::new();
+        for _ in 0..2 {
+            found.clear();
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 4_000.0),
+                    )),
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        let _ = show(
+                            ui,
+                            &mut state,
+                            None,
+                            false,
+                            RetroArchSetupStatus::Ready,
+                            None,
+                            &EmulatorPathOverrides::default(),
+                        );
+                    });
+                },
+            );
+            for clipped in &output.shapes {
+                walk(&clipped.shape, &mut found);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn cards_stay_inside_the_window_start_at_the_left_and_match_heights_per_row() {
+        for width in [1_280.0_f32, 1_366.0, 1_920.0] {
+            let cards = drawn_cards(width);
+            assert!(
+                cards.len() >= 6,
+                "{width}: only {} cards drawn",
+                cards.len()
+            );
+            // Group by the row each card's top edge belongs to.
+            let mut rows: Vec<Vec<egui::Rect>> = Vec::new();
+            for card in &cards {
+                match rows.last_mut() {
+                    Some(row) if (row[0].min.y - card.min.y).abs() < 1.0 => row.push(*card),
+                    _ => rows.push(vec![*card]),
+                }
+            }
+            let left = rows[0][0].min.x;
+            let columns = rows[0].len();
+            for (number, row) in rows.iter().enumerate() {
+                for card in row {
+                    assert!(
+                        card.max.x <= width,
+                        "{width}: row {number} card ends at {} past the right edge",
+                        card.max.x
+                    );
+                }
+                for pair in row.windows(2) {
+                    assert!(
+                        pair[1].min.x >= pair[0].max.x,
+                        "{width}: row {number} cards overlap"
+                    );
+                }
+                assert!(
+                    (row[0].min.x - left).abs() < 1.0,
+                    "{width}: row {number} does not start at the left"
+                );
+                for card in row {
+                    assert!(
+                        (card.height() - row[0].height()).abs() < 1.0,
+                        "{width}: row {number} cards differ in height"
+                    );
+                }
+                if number + 1 < rows.len() {
+                    assert_eq!(row.len(), columns, "{width}: row {number} is not full");
+                } else {
+                    assert!(
+                        row.len() <= columns,
+                        "{width}: last row is wider than the rest"
+                    );
+                }
+            }
+            // As many columns as really fit: what is left after the last
+            // column is less than one more card and its gap.
+            let spare = width - rows[0].last().unwrap().max.x;
+            assert!(
+                spare < CANDIDATE_CARD_MIN_WIDTH + CANDIDATE_CARD_GAP + left,
+                "{width}: room for another column was left unused (spare {spare})"
+            );
+        }
     }
 
     // --- ES-DE frontend visibility (ES-DE INTEGRATION VISIBILITY + SETUP V1) ---
