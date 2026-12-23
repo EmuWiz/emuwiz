@@ -610,17 +610,31 @@ impl super::App {
             // One problem, one button: the step that really helps. The older
             // card, with its own button, stays one click away.
             Some(check) => {
-                let can_choose = self.can_choose_title(game, &check);
-                let button = check
-                    .fix()
-                    .and_then(|fix| card_button(fix, game, one_game, can_choose));
-                // No button where nothing could be chosen: say why instead.
-                let nothing = (check.fix()
-                    == Some(archivefs_core::dat::game_check::CheckFix::ChooseMatch)
-                    && can_choose.is_none()
-                    && self.review.knowledge_for == Some(game.archive.id))
-                .then(|| nothing_to_choose_sentence(&game.archive.relative_path.to_string_lossy()));
-                route = show_one_problem(ui, &check, button, nothing);
+                let view = self.choice_card_for(game, &check);
+                let can_choose = match &view {
+                    Some(ChoiceCard::Choose) => Some(true),
+                    Some(ChoiceCard::SeePossible) => Some(false),
+                    _ => None,
+                };
+                let (headline, sentence, button) = match view {
+                    // Nothing to choose: say why, with the way to see why.
+                    Some(ChoiceCard::Explained(why)) => (
+                        "Checked, not settled",
+                        why,
+                        Some((
+                            "See why",
+                            super::routes::Route::ReviewIdentity(game.archive.id),
+                        )),
+                    ),
+                    _ => (
+                        card_headline(&check.why),
+                        check.sentence(),
+                        check
+                            .fix()
+                            .and_then(|fix| card_button(fix, game, one_game, can_choose)),
+                    ),
+                };
+                route = show_one_problem(ui, headline, &sentence, button);
                 ui.collapsing("More for this game", |ui| {
                     more = show(ui, &guidance, one_game);
                 });
@@ -665,15 +679,14 @@ impl super::App {
         }
     }
 
-    /// Whether choosing between this game's entries would verify it (the
-    /// file's exact bytes match each of them). Reads the saved result the
-    /// review page reads, once; until it is read the answer is "no", which
-    /// only makes the button say "See the possible matches".
-    fn can_choose_title(
+    /// What the card offers for a game that fits several entries, read from
+    /// the saved result the review page reads (once). `None` until it is read
+    /// and for every other reason.
+    fn choice_card_for(
         &mut self,
         game: &Game,
         check: &archivefs_core::dat::game_check::GameCheck,
-    ) -> Option<bool> {
+    ) -> Option<ChoiceCard> {
         use archivefs_core::dat::game_check::CheckFix;
         if check.fix() != Some(CheckFix::ChooseMatch) {
             return None;
@@ -683,15 +696,15 @@ impl super::App {
         if self.review.knowledge_for != Some(id) {
             return None;
         }
-        self.review
+        let saved = self
+            .review
             .knowledge
             .as_ref()
-            .and_then(|known| known.saved.as_deref())
-            .and_then(|saved| {
-                let name = game.archive.relative_path.file_name()?.to_string_lossy();
-                archivefs_core::dat::title_choice::match_case(saved, &name)
-            })
-            .map(|case| case.can_choose())
+            .and_then(|known| known.saved.as_deref());
+        Some(choice_card(
+            saved,
+            &game.archive.relative_path.to_string_lossy(),
+        ))
     }
 
     /// Opens a verification route for a game. Check Games without a system
@@ -726,9 +739,42 @@ fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static st
     }
 }
 
+/// What the card offers for a game that fits several entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChoiceCard {
+    /// The same bytes under several titles: the person can choose.
+    Choose,
+    /// Entries that only resemble the file: the page lists them.
+    SeePossible,
+    /// Nothing to choose; this sentence says why.
+    Explained(String),
+}
+
+/// Decides the card from the saved result (the same decision the review page
+/// makes with `match_case`).
+fn choice_card(
+    saved: Option<&archivefs_core::dat::library_identity_summary::PersistedLibraryDatIdentity>,
+    file_name: &str,
+) -> ChoiceCard {
+    use archivefs_core::dat::title_choice::{match_case, no_choice_sentence};
+    let Some(saved) = saved else {
+        return ChoiceCard::Explained(nothing_to_choose_sentence(file_name).into());
+    };
+    let name = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    match match_case(saved, name) {
+        Some(case) if case.can_choose() => ChoiceCard::Choose,
+        Some(_) => ChoiceCard::SeePossible,
+        None => ChoiceCard::Explained(no_choice_sentence(saved).unwrap_or_else(|| {
+            "The catalogue lists the same title more than once, so there is nothing to choose between."
+                .to_string()
+        })),
+    }
+}
+
 /// Said on the card where a game fits several entries but EmuWiz has nothing
 /// saved to choose from, so the missing button is explained, not just absent.
-/// Only the reason that applies: an archive file, or else several catalogues.
+/// Only the reason that applies: an archive file, or else several catalogues
+/// (read from the file ending, so a 7z named .zip gets the other sentence).
 fn nothing_to_choose_sentence(file_name: &str) -> &'static str {
     let lower = file_name.to_ascii_lowercase();
     if [".zip", ".7z", ".rar"]
@@ -741,25 +787,21 @@ fn nothing_to_choose_sentence(file_name: &str) -> &'static str {
     }
 }
 
-/// The card for one problem: what it is, the one sentence, the one button (if
-/// any) and, where there is no button, why not. Returns where the button leads
-/// when it was pressed.
+/// The card for one problem: its heading, the one sentence and the one button
+/// (if any). Returns where the button leads when it was pressed.
 fn show_one_problem(
     ui: &mut eframe::egui::Ui,
-    check: &archivefs_core::dat::game_check::GameCheck,
+    headline: &str,
+    sentence: &str,
     button: Option<(&'static str, super::routes::Route)>,
-    nothing: Option<&str>,
 ) -> Option<super::routes::Route> {
     let mut route = None;
-    ui.strong(format!("Verification: {}", card_headline(&check.why)));
-    ui.add(eframe::egui::Label::new(check.sentence()).wrap());
+    ui.strong(format!("Verification: {headline}"));
+    ui.add(eframe::egui::Label::new(sentence).wrap());
     if let Some((label, to)) = button
         && ui.button(label).clicked()
     {
         route = Some(to);
-    }
-    if let Some(sentence) = nothing {
-        ui.add(eframe::egui::Label::new(sentence).wrap());
     }
     route
 }

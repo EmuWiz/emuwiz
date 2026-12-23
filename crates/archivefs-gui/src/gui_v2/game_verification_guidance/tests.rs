@@ -1028,14 +1028,14 @@ fn the_card_offers_one_button_and_names_it_for_what_it_really_does() {
 
 /// Everything the drawn card says, as plain text.
 fn drawn(
-    check: &archivefs_core::dat::game_check::GameCheck,
+    headline: &str,
+    sentence: &str,
     button: Option<(&'static str, super::super::routes::Route)>,
-    nothing: Option<&str>,
 ) -> Vec<String> {
     let context = eframe::egui::Context::default();
     let output = context.run(eframe::egui::RawInput::default(), |context| {
         eframe::egui::CentralPanel::default().show(context, |ui| {
-            show_one_problem(ui, check, button, nothing);
+            show_one_problem(ui, headline, sentence, button);
         });
     });
     let mut texts = Vec::new();
@@ -1046,30 +1046,41 @@ fn drawn(
 }
 
 #[test]
-fn the_card_says_why_there_is_nothing_to_choose_and_draws_no_button() {
-    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
-    let check = GameCheck {
-        why: CheckWhy::NeedsChoice,
-    };
-    // One reason each, never both.
-    let archive = nothing_to_choose_sentence("Games/Orbit Quest.zip");
-    let catalogues = nothing_to_choose_sentence("Games/Orbit Quest.dsk");
+fn nothing_to_choose_is_said_on_the_drawn_card_with_one_reason_and_see_why() {
+    use super::super::routes::Route;
+    // No saved result (several catalogues, or a member of an archive).
+    let archive = choice_card(None, "Games/Orbit Quest.zip");
+    let catalogues = choice_card(None, "Games/Orbit Quest.dsk");
     assert_eq!(
         archive,
-        "EmuWiz cannot offer a choice for games inside an archive yet."
+        ChoiceCard::Explained(
+            "EmuWiz cannot offer a choice for games inside an archive yet.".into()
+        )
     );
     assert_eq!(
         catalogues,
-        "Several catalogues cover this system, so EmuWiz cannot offer a choice yet."
+        ChoiceCard::Explained(
+            "Several catalogues cover this system, so EmuWiz cannot offer a choice yet.".into()
+        )
     );
-    for sentence in [archive, catalogues] {
-        let texts = drawn(&check, None, Some(sentence));
-        assert!(texts.iter().any(|t| t == sentence), "{texts:?}");
-        // The sentence, and neither of the choice buttons.
+    // A bad dump or a part of a disc is a conflicting saved result: its own
+    // sentence (core test: a_bad_dump_or_a_part_of_a_disc_offers_no_choice_and_says_why).
+    let sentence = "The catalogue knows this exact file, but lists it as a bad dump, so EmuWiz does not mark it as verified. You can still play it.".to_string();
+    for text in [
+        "EmuWiz cannot offer a choice for games inside an archive yet.",
+        sentence.as_str(),
+    ] {
+        let texts = drawn(
+            "Checked, not settled",
+            text,
+            Some(("See why", Route::ReviewIdentity(1))),
+        );
+        assert!(texts.iter().any(|t| t == text), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "See why"), "{texts:?}");
         assert!(
-            !texts
-                .iter()
-                .any(|t| t == "Choose the match" || t == "See the possible matches"),
+            !texts.iter().any(|t| t == "Choose the match"
+                || t == "See the possible matches"
+                || t.contains("Needs your choice")),
             "{texts:?}"
         );
     }
