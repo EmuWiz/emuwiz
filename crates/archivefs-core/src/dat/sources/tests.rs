@@ -945,6 +945,46 @@ fn a_record_without_a_subsecond_part_stays_at_whole_second_resolution() {
     assert!(legacy.is_stale_for(&path, DatSourceKind::File));
 }
 
+/// A file kept under its checksum gave the page "220f81…" to show.
+#[test]
+fn a_catalogue_is_never_called_by_a_checksum() {
+    let dir = temp();
+    let checksum = "0123456789abcdef".repeat(4);
+    let path = write(dir.path(), &checksum, LOGIQX);
+    let mut entry = entry_for(&path, DatSourceKind::File);
+    assert_eq!(entry.display_name, UNNAMED_CATALOGUE);
+    let (report, _) = validate_dat_source(&entry, DatLimits::default());
+    let health = report.to_health(&path, DatSourceKind::File);
+    let inside = health.header.as_ref().unwrap().name.clone().unwrap();
+    entry.set_health(health.clone());
+    assert_eq!(entry.display_name, inside);
+
+    // One an earlier version saved under it is named when it is loaded.
+    let load = |change: &dyn Fn(&mut DatSourceEntry)| {
+        let mut old = entry.clone();
+        old.display_name = format!("{checksum}.dat");
+        change(&mut old);
+        DatSourceConfigEntry::from_entry(&old)
+            .into_entry("one".into())
+            .display_name
+    };
+    assert_eq!(load(&|_| {}), inside);
+    let without_name = |old: &mut DatSourceEntry| {
+        let header = old.health.header.as_mut().unwrap();
+        header.name = None;
+        header.ecosystem = Some(crate::dat::model::DatEcosystem::Tosec);
+        old.platform = Some("Game Boy".into());
+    };
+    let system = crate::platform::display_name_for("Game Boy");
+    assert_eq!(load(&without_name), format!("TOSEC list for {system}"));
+    assert_eq!(load(&|old| old.health.header = None), UNNAMED_CATALOGUE);
+
+    // A name a person gave stays, also when it only looks a little like one.
+    for name in ["My list", "deadbeef", "0123456789abcdef.dat"] {
+        assert_eq!(load(&|old| old.display_name = name.into()), name);
+    }
+}
+
 #[test]
 fn the_subsecond_part_survives_save_and_load_and_old_files_without_it_still_load() {
     let dir = temp();

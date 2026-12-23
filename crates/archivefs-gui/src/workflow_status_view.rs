@@ -1,9 +1,12 @@
 //! Draws the one status of catalogues and identification. The catalogue page
 //! and Activity both show exactly this, from the same facts.
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use archivefs_core::dat::catalogue_change::ChangeTally;
 use archivefs_core::dat::catalogue_overview::ProblemKind;
+use archivefs_core::dat::collection_counts::Buckets;
 use archivefs_core::dat::workflow_status::{
     CountAt, GameCounts, GamePart, GameParts, HoldReason, Need, Step, SystemWithoutCatalogue, Work,
     WorkKind, WorkflowStatus, number,
@@ -28,6 +31,8 @@ pub(crate) struct Identification {
     /// `games` was counted before EmuWiz was started this time.
     pub(crate) last_known: bool,
     pub(crate) systems_without_catalogue: Vec<SystemWithoutCatalogue>,
+    /// The parts of each system in the count of this run, once made.
+    pub(crate) by_system: Option<Arc<BTreeMap<String, Buckets>>>,
     pub(crate) unreadable: bool,
     pub(crate) change: Option<ChangeTally>,
     /// Verified games and all games of the loaded library: the numbers Home
@@ -443,6 +448,7 @@ pub(crate) fn show_way_back(
     said: Option<&str>,
     removed: Option<(String, usize)>,
     undo: Option<Ask>,
+    outcome: Option<&str>,
 ) -> Option<Ask> {
     let mut ask = None;
     if said.is_none() && removed.is_none() {
@@ -468,6 +474,9 @@ pub(crate) fn show_way_back(
             }
         }
     });
+    if let Some(outcome) = outcome {
+        ui.label(outcome);
+    }
     ask
 }
 

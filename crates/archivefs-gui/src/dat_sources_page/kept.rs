@@ -6,6 +6,7 @@
 //! input, and a list that was changed has another revision.
 
 use super::*;
+use archivefs_core::dat::sources::is_checksum;
 use archivefs_core::dat::sources::recognition::RecognitionState;
 use std::ops::{Deref, DerefMut};
 
@@ -235,12 +236,17 @@ impl DatSourcesPageState {
                 .iter()
                 .map(|entry| versions.get(&entry.path).and_then(|v| version_note(v)))
                 .collect();
-            for (entry, note) in same.iter().zip(&notes) {
+            for (at, (entry, note)) in same.iter().zip(&notes).enumerate() {
                 let alone = notes.iter().filter(|other| *other == note).count() == 1;
+                // A checksum tells nobody which one it is.
+                let which = match is_checksum(&entry.id) {
+                    true => format!("no. {}", at + 1),
+                    false => format!("id {}", entry.id),
+                };
                 let text = match note {
                     Some(note) if alone => note.clone(),
-                    Some(note) => format!("{note} · id {}", entry.id),
-                    None => format!("id {}", entry.id),
+                    Some(note) => format!("{note} · {which}"),
+                    None => which,
                 };
                 told.insert(entry.id.as_str(), text);
             }

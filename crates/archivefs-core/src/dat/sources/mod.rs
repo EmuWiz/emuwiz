@@ -540,6 +540,35 @@ impl DatSourceEntry {
         }
     }
 
+    /// Takes what a check of the file found, and with it a name a person can
+    /// read when the entry has none.
+    pub fn set_health(&mut self, health: DatSourceHealth) {
+        self.health = health;
+        self.name_if_nameless();
+    }
+
+    /// A checksum in place of a name (a file kept under its checksum has no
+    /// other) tells a person nothing: the name inside the file does, or where
+    /// the list comes from and its system.
+    pub(super) fn name_if_nameless(&mut self) {
+        if self.display_name != UNNAMED_CATALOGUE && !is_checksum(&self.display_name) {
+            return;
+        }
+        let header = self.health.current_header();
+        let inside = header
+            .and_then(|header| header.name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !is_checksum(name));
+        let source = header.and_then(|header| header.ecosystem);
+        self.display_name = match (inside, source, self.platform_display()) {
+            (Some(name), ..) => fitting_name(name.to_string()),
+            (None, Some(source), Some(system)) => {
+                fitting_name(format!("{} list for {system}", source.label()))
+            }
+            _ => UNNAMED_CATALOGUE.to_string(),
+        };
+    }
+
     /// The assigned platform's display name, or `None` when unassigned.
     ///
     /// An ID this build cannot resolve renders as itself rather than
@@ -1058,6 +1087,26 @@ pub fn suggest_display_name(path: &Path) -> String {
     if name.is_empty() {
         name = "DAT source".to_string();
     }
+    if is_checksum(&name) {
+        name = UNNAMED_CATALOGUE.to_string();
+    }
+    fitting_name(name)
+}
+
+/// What a catalogue is called until its name is known.
+pub const UNNAMED_CATALOGUE: &str = "One of your catalogues";
+
+/// Whether `name` is an MD5, SHA-1 or SHA-256, alone or as a file's name.
+pub fn is_checksum(name: &str) -> bool {
+    let name = name.trim();
+    let bare = match name.rsplit_once('.') {
+        Some((bare, ending)) if ending.len() <= 4 => bare,
+        _ => name,
+    };
+    matches!(bare.len(), 32 | 40 | 64) && bare.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn fitting_name(mut name: String) -> String {
     // Truncated on a character boundary, so a long filename cannot produce an
     // invalid name or a panic.
     if name.len() > MAX_DISPLAY_NAME_BYTES {

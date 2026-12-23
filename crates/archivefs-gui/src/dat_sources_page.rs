@@ -5084,7 +5084,7 @@ impl DatSourcesPageState {
                         if let Some(entry) = self.draft.get_mut(&id) {
                             let health = report.to_health(&entry.path.clone(), entry.kind);
                             new_health = Some(health.clone());
-                            entry.health = health;
+                            entry.set_health(health);
                         }
                         // The grouped diagnostics are derived once here, when
                         // the report lands, and cached: the view is rebuilt

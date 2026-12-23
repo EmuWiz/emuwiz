@@ -1713,6 +1713,38 @@ fn a_press_that_saved_nothing_offers_no_undo_of_an_earlier_one() {
     assert!(saved.entries().iter().all(|entry| entry.platform.is_none()));
 }
 
+/// Beside Undo stands what the check of their games came to, only for systems
+/// that have no other catalogue.
+#[test]
+fn what_the_new_catalogues_did_is_said_beside_undo() {
+    use archivefs_core::dat::collection_counts::Buckets;
+    let fixture = Fixture::new();
+    let mut page = page_without_systems(&fixture, &["one.dat", "two.dat", "three.dat"]);
+    let of = |games| Buckets {
+        checked_no_match: games,
+        ..Default::default()
+    };
+    let counts = BTreeMap::from([("Game Boy".to_string(), of(4)), ("SNES".to_string(), of(9))]);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert_eq!(page.outcome_of_suggested(), None, "nothing was set");
+
+    page.apply(use_suggested(&["one", "two"]));
+    page.note_outcome_of_suggested(None);
+    assert_eq!(page.outcome_of_suggested(), None, "not counted yet");
+    page.note_outcome_of_suggested(Some(&counts));
+    let said = page.view().suggested.outcome.unwrap();
+    assert!(said.starts_with("Checked 4 games with the new"), "{said}");
+    assert!(said.contains("none could be verified"), "{said}");
+
+    // With another list for that system nobody can tell which one it was.
+    let mut saved = page.saved.clone();
+    let three = saved.get_mut("three").unwrap();
+    three.set_platform_by_person(Some("Game Boy".into()));
+    page.take_saved(saved);
+    page.note_outcome_of_suggested(Some(&counts));
+    assert_eq!(page.outcome_of_suggested(), None);
+}
+
 #[test]
 fn a_damaged_note_is_kept_and_said_once() {
     let fixture = Fixture::new();

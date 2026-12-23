@@ -13,7 +13,7 @@ use archivefs_core::dat::auto_identify::{
     AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassPlans, AutoPassProgress, AutoPassReport,
     AutoPhase, PlannedGames, lower_this_thread_priority, run_background_pass_reusing,
 };
-use archivefs_core::dat::collection_counts::{CollectionCounts, WaitingFor};
+use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts, WaitingFor};
 use archivefs_core::dat::configured_catalogues::same_catalogues;
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress, show_progress_in};
 use archivefs_core::dat::workflow_status::{
@@ -21,6 +21,7 @@ use archivefs_core::dat::workflow_status::{
 };
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -186,6 +187,8 @@ pub(super) struct State {
     /// The collection counted once (see [`CollectionCounts`]); kept while a
     /// newer count is being made so the line never blinks away.
     pub counts: Option<CollectionCounts>,
+    /// Its parts by system, shared with the page that shows them.
+    by_system: Option<Arc<BTreeMap<String, Buckets>>>,
     /// The same count as the shared status shows it.
     status_counts: Option<LastCount>,
     /// The last count of an earlier run, read from its small file.
@@ -244,6 +247,7 @@ impl Default for State {
             gaming_checked: None,
             gaming_look: None,
             counts: None,
+            by_system: None,
             status_counts: None,
             last_count: None,
             counts_error: None,
@@ -632,6 +636,7 @@ impl State {
             }
             Ok(Ok(counts)) => {
                 self.status_counts = Some(LastCount::from_collection(&counts));
+                self.by_system = Some(Arc::new(counts.by_system.clone()));
                 // An update of the catalogues arrived meanwhile: nobody has to ask.
                 self.counts_stale |= counts.catalogues_changed;
                 // A library that can be counted has been scanned.
@@ -742,6 +747,7 @@ impl State {
             systems_without_catalogue: last
                 .map(|last| last.systems_without_catalogue)
                 .unwrap_or_default(),
+            by_system: self.by_system.clone(),
             unreadable: self.counts_error.is_some(),
             library: self.library_numbers,
         }

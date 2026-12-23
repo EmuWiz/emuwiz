@@ -10,7 +10,7 @@ use super::catalogue_change::ChangeTally;
 use super::catalogue_overview::{
     CatalogueOverview, OldEntry, ProblemKind, SwitchedOff, SystemChoice,
 };
-use super::collection_counts::{CollectionCounts, WaitingFor};
+use super::collection_counts::{Buckets, CollectionCounts, WaitingFor};
 use super::tosec_release_pack::attempts::{AttemptState, ImportAttempt};
 use super::tosec_release_pack::change::PackChange;
 use crate::game_identity::IdentityPlatform;
@@ -379,6 +379,77 @@ pub fn systems_without_catalogue(counts: &CollectionCounts) -> Vec<SystemWithout
         .collect();
     systems.sort_by(|a, b| b.games.cmp(&a.games).then_with(|| a.system.cmp(&b.system)));
     systems
+}
+
+/// What came of systems whose only catalogues are the new ones: how many of
+/// their games were checked and, when not all are verified, why. A catalogue in
+/// use is easily taken for verified games. `None` while nothing was checked.
+pub fn first_catalogues_line<'a>(systems: impl IntoIterator<Item = &'a Buckets>) -> Option<String> {
+    let (mut verified, mut others) = (0, 0);
+    let (mut to_check, mut later) = (0, 0);
+    let mut why: std::collections::BTreeMap<&str, usize> = Default::default();
+    for part in systems {
+        verified += part.verified;
+        to_check += part.ready_to_check + part.needs_checking_again - part.checked_again_later;
+        later += part.tried_again_later + part.checked_again_later;
+        let reasons = [
+            ("not listed in them", part.checked_no_match),
+            ("more than one entry fits", part.needs_choice),
+            ("checked as whole arcade sets", part.arcade_sets_checked),
+        ];
+        let unsettled = part.unsettled_reasons.iter();
+        for (reason, games) in reasons
+            .into_iter()
+            .chain(unsettled.map(|(reason, games)| (reason.as_str(), *games)))
+            .filter(|(_, games)| *games > 0)
+        {
+            *why.entry(reason).or_default() += games;
+            others += games;
+        }
+    }
+    if verified + others == 0 {
+        return None;
+    }
+    let mut line = format!(
+        "{} {} with the new catalogues: ",
+        if to_check > 0 {
+            "So far checked"
+        } else {
+            "Checked"
+        },
+        counted(verified + others, "game", "games"),
+    );
+    line += &match (verified, others) {
+        (0, 1) => "it could not be verified".to_string(),
+        (0, _) => "none could be verified".to_string(),
+        (_, 0) => "all verified".to_string(),
+        (n, _) => format!("{} verified", number(n)),
+    };
+    let mut why: Vec<_> = why.into_iter().collect();
+    why.sort_by_key(|(_, games)| std::cmp::Reverse(*games));
+    if !why.is_empty() {
+        let why: Vec<String> = why
+            .iter()
+            .map(|(reason, games)| format!("{reason} ({})", number(*games)))
+            .collect();
+        let others = if verified > 0 {
+            " Why not the others"
+        } else {
+            " Why"
+        };
+        line += &format!(".{others}: {}", why.join("; "));
+    }
+    line.push('.');
+    if to_check > 0 {
+        line += &format!(" {} still to check.", number(to_check));
+    }
+    if later > 0 {
+        line += &format!(
+            " {} could not be read and will be tried again.",
+            number(later)
+        );
+    }
+    Some(line)
 }
 
 /// The catalogues EmuWiz downloads itself.
@@ -1703,6 +1774,52 @@ mod tests {
         assert_eq!(
             need.or.as_ref().map(Step::label).as_deref(),
             Some("Choose the folder again")
+        );
+    }
+
+    /// 55 catalogues in use and not one more verified game: it has to say why.
+    #[test]
+    fn new_catalogues_that_verify_nothing_say_why() {
+        let one = |ready, again, reasons: &[(&str, usize)]| Buckets {
+            ready_to_check: ready,
+            tried_again_later: again,
+            checked_unsettled: reasons.iter().map(|(_, games)| games).sum(),
+            unsettled_reasons: reasons
+                .iter()
+                .map(|(why, games)| (why.to_string(), *games))
+                .collect(),
+            ..Default::default()
+        };
+        let line = |parts: &[&Buckets]| first_catalogues_line(parts.iter().copied());
+        assert_eq!(line(&[]), None);
+        assert_eq!(line(&[&one(9, 0, &[])]), None, "nothing checked yet");
+
+        let format = "its format is not covered by the catalogue";
+        let (a, b) = (one(0, 0, &[(format, 3)]), one(0, 2, &[(format, 4)]));
+        let none = Buckets {
+            checked_no_match: 1_200,
+            ..Default::default()
+        };
+        assert_eq!(
+            line(&[&a, &b, &none]).unwrap(),
+            "Checked 1,207 games with the new catalogues: none could be verified. \
+             Why: not listed in them (1,200); its format is not covered by the catalogue (7). \
+             2 could not be read and will be tried again."
+        );
+        let mut some = one(5, 0, &[(format, 1)]);
+        some.verified = 2;
+        assert_eq!(
+            line(&[&some]).unwrap(),
+            "So far checked 3 games with the new catalogues: 2 verified. \
+             Why not the others: its format is not covered by the catalogue (1). 5 still to check."
+        );
+        some = Buckets {
+            verified: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            line(&[&some]).unwrap(),
+            "Checked 1 game with the new catalogues: all verified."
         );
     }
 

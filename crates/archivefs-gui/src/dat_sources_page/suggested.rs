@@ -3,8 +3,10 @@
 //! them at once, after seeing what they are, and take all back at once.
 use super::*;
 use archivefs_core::dat::catalogue_recognition::CatalogueRecognition;
-use archivefs_core::dat::workflow_status::why_asked;
+use archivefs_core::dat::collection_counts::Buckets;
+use archivefs_core::dat::workflow_status::{first_catalogues_line, why_asked};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// A pack that is being taken into use writes the same list.
@@ -51,6 +53,8 @@ pub(super) struct Suggested {
     /// EmuWiz knows of them.
     not_noted: bool,
     said: Option<Result<String, String>>,
+    /// What the check of their games came to.
+    outcome: Option<String>,
 }
 
 /// What the page shows of it.
@@ -58,6 +62,7 @@ pub(super) struct Suggested {
 pub(crate) struct SuggestedView {
     /// How many can still be taken back.
     pub(crate) undo: usize,
+    pub(crate) outcome: Option<String>,
     pub(crate) said: Option<Result<String, String>>,
     /// The status at the top of the page says so and has Undo.
     pub(crate) said_above: bool,
@@ -213,10 +218,46 @@ impl DatSourcesPageState {
         };
         SuggestedView {
             undo,
+            outcome: self.suggested.outcome.clone(),
             said: self.suggested.said.clone(),
             said_above: self.status_counts.named_systems_just_used
                 && self.status_counts.said.is_some(),
         }
+    }
+
+    /// Says what came of the systems that have no other catalogue. For one that
+    /// had some before, nobody can tell which of them a game was read with.
+    pub(crate) fn note_outcome_of_suggested(
+        &mut self,
+        by_system: Option<&BTreeMap<String, Buckets>>,
+    ) {
+        let mut outcome = None;
+        if let Some(by_system) = by_system
+            && !self.suggested.record.catalogues.is_empty()
+        {
+            let saved = by_id(&self.saved);
+            let set = self.suggested.record.catalogues.iter();
+            let set: HashMap<&str, &str> = set
+                .filter(|one| one.still_so(saved.get(one.id.as_str()).copied()))
+                .map(|one| (one.id.as_str(), one.system.as_str()))
+                .collect();
+            let mut systems: BTreeSet<&str> = set.values().copied().collect();
+            for entry in self.saved.entries() {
+                if entry.enabled
+                    && !set.contains_key(entry.id.as_str())
+                    && let Some(system) = &entry.platform
+                {
+                    systems.remove(system.as_str());
+                }
+            }
+            let parts = systems.iter().filter_map(|system| by_system.get(*system));
+            outcome = first_catalogues_line(parts);
+        }
+        self.suggested.outcome = outcome;
+    }
+
+    pub(crate) fn outcome_of_suggested(&self) -> Option<&str> {
+        self.suggested.outcome.as_deref()
     }
 
     pub(super) fn use_suggested_systems(&mut self, choices: &[(String, String)]) {
@@ -504,6 +545,11 @@ pub(super) fn show_undo(ui: &mut egui::Ui, view: &DatSourcesPageView) -> bool {
                     .clicked()
             })
             .inner;
+    if view.suggested.undo > 0
+        && let Some(outcome) = &view.suggested.outcome
+    {
+        ui.label(outcome);
+    }
     // Below the button, which stays where it was pressed.
     if let Some(Err(error)) = &view.suggested.said {
         ui.colored_label(widgets::StatusTone::Warning.color(ui), error);
