@@ -822,13 +822,16 @@ mod tests {
             (304, 0x5c40_328a),
         ] {
             let rom = super::super::amiberry_kickstarts::made_up_rom(512 * 1024, crc32);
-            lab.rom("newer.rom", &rom);
+            let file = lab.roms().join(format!("newer {id}.rom"));
+            std::fs::write(&file, &rom).unwrap();
             assert_eq!(lab.check(), HelperCheck::Present, "{id}");
-            let file = lab.roms().join("newer.rom");
             lab.list(&[(id, file.to_str().unwrap())]);
             assert_eq!(lab.check(), HelperCheck::Present, "{id} in the list");
             // Another file under that number is not it.
-            lab.rom("newer.rom", &vec![id as u8; 512 * 1024]);
+            std::fs::remove_file(&file).unwrap();
+            let other = lab.roms().join(format!("other {id}.rom"));
+            std::fs::write(&other, vec![7_u8; 512 * 1024]).unwrap();
+            lab.list(&[(id, other.to_str().unwrap())]);
             assert!(lab.missing().contains("is gone or has changed"));
             std::fs::remove_file(lab.root.path().join("amiberry.ini")).unwrap();
         }
