@@ -38,6 +38,7 @@ fn known(state: State, title: Option<&str>) -> DatKnowledge {
         candidates: Vec::new(),
         technical: "technical".into(),
         header: Default::default(),
+        saved: None,
     }
 }
 
@@ -318,6 +319,7 @@ fn summary(state: State) -> LibraryDatIdentitySummary {
     use archivefs_core::dat::library_identity_summary::*;
     use archivefs_core::dat::model::DatEcosystem;
     LibraryDatIdentitySummary {
+        person_choice: None,
         verification_state: state,
         source: DatSourceProvenance {
             source_id: "s".into(),
@@ -837,7 +839,9 @@ fn provenance_spoof_from_a_real_dat_cannot_invent_author_or_verified_rows() {
     ));
     let (shown, page, review) = native_provenance(knowledge);
     assert!(matches!(review.state, ReviewState::Ambiguous { .. }));
-    assert!(page.contains("Possible matches"));
+    // The fixture's two entries have the same SHA-1: the person is offered a
+    // choice of title. Nothing below may come from the spoofed header.
+    assert!(page.contains("Which title is yours?"), "{page:?}");
     assert!(
         !shown
             .lines()
