@@ -1259,7 +1259,7 @@ impl App {
         // never a plain success (Night Watch S06-06).
         let loaded = format!(
             "{} games available to browse. Original game files were not changed.{}{}",
-            browse_play::thousands(library.games.len()),
+            browse_play::thousands(library.total()),
             library
                 .scan_note
                 .as_deref()

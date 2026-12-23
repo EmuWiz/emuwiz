@@ -401,11 +401,16 @@ fn sort_matches(matches: &mut [SafeMatch]) {
 /// asking, through [`apply_safe_matches`], so Undo reverses it like any other
 /// apply. Leaves out catalogues whose system the person undid or cleared
 /// ([`DatSourceEntry::automatic_system_declined`]). Returns `None`, writing
-/// nothing, when there is nothing to set.
+/// nothing, when there is nothing to set. `wanted` is asked last, right before
+/// the save: looking at the files can take long, and the person may have
+/// switched this off meanwhile.
 ///
 /// Reads the settings and looks at each unassigned catalogue's size and
 /// modification time only, so it can run at every start.
-pub fn apply_automatic_matches(config_path: &Path) -> Result<Option<AppliedMatches>, ApplyRefusal> {
+pub fn apply_automatic_matches(
+    config_path: &Path,
+    wanted: &dyn Fn() -> bool,
+) -> Result<Option<AppliedMatches>, ApplyRefusal> {
     let (config, revision) = load_dat_sources_config_with_revision(config_path)
         .map_err(|error| ApplyRefusal::Settings(DatSourcesSaveError::Failed(error)))?;
     let (registry, _) = DatSourceRegistry::from_config(&config);
@@ -416,7 +421,7 @@ pub fn apply_automatic_matches(config_path: &Path) -> Result<Option<AppliedMatch
         .filter(|entry| entry.platform.is_none() && !entry.automatic_system_declined)
         .filter_map(|entry| safe_match(entry, &recognition_state(entry)))
         .collect();
-    if matches.is_empty() {
+    if matches.is_empty() || !wanted() {
         return Ok(None);
     }
     matches.sort_by(|a, b| a.source_id.cmp(&b.source_id));

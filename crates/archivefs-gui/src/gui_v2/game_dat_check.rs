@@ -7,14 +7,17 @@
 //! separately labelled action.
 use super::library::Game;
 use crate::dat_catalogue_picker::CatalogueInventorySnapshot;
+use archivefs_core::Database;
 use archivefs_core::dat::catalogue_recognition::{CatalogueRecognition, same_platform};
 use archivefs_core::dat::catalogue_selection::{
     CatalogueAvailability, CatalogueRef, EvidenceValue, InstalledCatalogueSummary,
     list_installed_catalogues, resolve_catalogue,
 };
+use archivefs_core::dat::library_identity_summary::DatProvenanceFreshness;
 use archivefs_core::dat::library_verification::{
     VerificationPreview, VerificationTotals, preview_game_verification,
 };
+use archivefs_core::dat::other_version::{OtherVersion, other_version_of_game};
 use archivefs_core::dat::sources::DatSourceEntry;
 use archivefs_core::dat::sources::audit_run::DatAuditProgress;
 use archivefs_core::dat::sources::recognition::{RecognitionState, recognition_state};
@@ -83,6 +86,11 @@ pub(super) struct Finished {
     /// What a match is called for a game on storage that cannot show every
     /// later change. `None` on ordinary storage.
     pub weak_storage: Option<&'static str>,
+    /// Another version of the game in the catalogue, going by the names.
+    pub other_version: Option<OtherVersion>,
+    /// This catalogue has no entry for it, and an earlier confirmed result
+    /// from another check still holds for the file.
+    pub still_confirmed: bool,
     /// Catalogues skipped because they could not be used, for the details
     /// line. Empty almost always.
     pub skipped: Vec<String>,
@@ -100,16 +108,31 @@ pub(super) enum Stage {
     Failed(String),
 }
 
+/// What the game page and the result page say of a check that settled nothing.
+pub(super) const CHECKED_NO_CERTAIN_MATCH: &str = "Checked, no certain match";
+/// After the name of the catalogue, or "The catalogue".
+pub(super) const NO_CERTAIN_ENTRY: &str = "has no entry that is certainly this file. It may list another version, or other kinds of files. That does not mean the file is damaged.";
+const STILL_CONFIRMED: &str = "An earlier check confirmed this game, and that result stays.";
+
+type Done = (
+    VerificationTotals,
+    Option<&'static str>,
+    Option<OtherVersion>,
+    bool,
+);
+
 enum Message {
     Catalogues(Result<Box<Loaded>, String>),
     Preview(Result<Box<VerificationPreview>, String>),
     Progress(String),
-    Done(Result<Box<(VerificationTotals, Option<&'static str>)>, String>),
+    Done(Result<Box<Done>, String>),
 }
 
 #[derive(Default)]
 pub(super) struct State {
     pub target: Option<Target>,
+    /// Whether the Library holds a confirmed result for the target now.
+    pub confirmed: bool,
     pub stage: Stage,
     inputs: Option<Inputs>,
     pub catalogues: Vec<InstalledCatalogueSummary>,
@@ -344,6 +367,25 @@ pub(super) fn finding(totals: &VerificationTotals) -> Finding {
     }
 }
 
+/// Whether a saved confirmed result still fits the file.
+fn has_confirmed_result(database: &Database, archive_id: i64) -> bool {
+    database
+        .library_dat_identities_for_item(archive_id)
+        .unwrap_or_default()
+        .iter()
+        .any(|check| {
+            let source = &check.source.source_id;
+            database
+                .library_dat_identity_summary_for_item(archive_id, source, None, None, true)
+                .ok()
+                .flatten()
+                .is_some_and(|saved| {
+                    saved.is_verified()
+                        && saved.provenance_freshness == DatProvenanceFreshness::Current
+                })
+        })
+}
+
 impl Finding {
     /// How much a check that verified nothing still tells about the game.
     fn weight(&self) -> u8 {
@@ -531,6 +573,7 @@ impl State {
             return;
         };
         let path = self.target.as_ref().map(|target| target.path.clone());
+        let looked_for = self.target.clone().zip(self.inputs.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         let (sender, receiver) = mpsc::channel();
@@ -553,7 +596,30 @@ impl State {
                         "Matched when read"
                     }
                 });
-                (totals, weak)
+                let unmatched = looked_for
+                    .filter(|_| finding(&totals).not_in_this_catalogue())
+                    .and_then(|(target, inputs)| {
+                        let database = Database::open_read_only(&inputs.database).ok()?;
+                        Some((target, inputs, database))
+                    });
+                let confirmed = unmatched.as_ref().is_some_and(|(target, _, database)| {
+                    has_confirmed_result(database, target.archive_id)
+                });
+                // Catalogues are read for it, so here on the worker.
+                let other =
+                    unmatched
+                        .filter(|_| !confirmed)
+                        .and_then(|(target, inputs, database)| {
+                            other_version_of_game(
+                                &database,
+                                target.archive_id,
+                                target.path.file_name()?.to_str()?,
+                                &target.platform,
+                                inputs.inventory.inputs(),
+                            )
+                            .ok()?
+                        });
+                (totals, weak, other, confirmed)
             });
             let _ = sender.send(Message::Done(result.map(Box::new)));
         });
@@ -694,7 +760,7 @@ impl State {
                         .take()
                         .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
                     match result.map(|done| *done) {
-                        Ok((totals, weak_storage)) => {
+                        Ok((totals, weak_storage, other_version, still_confirmed)) => {
                             self.saved |= totals.saved > 0;
                             let finding = finding(&totals);
                             self.assignable = assignable_after(&finding, self.executing.take());
@@ -712,6 +778,8 @@ impl State {
                                         finding,
                                         totals,
                                         weak_storage,
+                                        other_version,
+                                        still_confirmed,
                                         skipped: Vec::new(),
                                     }));
                                 }
@@ -724,6 +792,8 @@ impl State {
                                     finding,
                                     totals,
                                     weak_storage,
+                                    other_version,
+                                    still_confirmed,
                                     skipped: std::mem::take(&mut self.skipped),
                                 }));
                             }
@@ -1041,6 +1111,10 @@ pub(super) fn show(
                     "Needs review".to_string(),
                     "The file matches several catalogue entries, so no single identity was recorded. Review identity to choose the right one.".to_string(),
                 ),
+                (Finding::NotChecked(_), _) if finished.finding.not_in_this_catalogue() => (
+                    CHECKED_NO_CERTAIN_MATCH.to_string(),
+                    format!("{} {NO_CERTAIN_ENTRY}", finished.totals.catalogue),
+                ),
                 (Finding::NotChecked(reason), _) => (
                     "Not checked".to_string(),
                     format!("{reason}. Nothing new was confirmed for this game."),
@@ -1048,13 +1122,25 @@ pub(super) fn show(
             };
             ui.strong(theme::card_title(headline));
             ui.label(detail);
+            if let Some(found) = &finished.other_version {
+                ui.label(found.sentence());
+                ui.label(found.next_step());
+            }
+            if finished.still_confirmed && state.confirmed {
+                ui.label(STILL_CONFIRMED);
+            }
             if finished.totals.errors > 0 {
                 ui.colored_label(theme::WARNING, "The file could not be read completely.");
             }
-            ui.small(format!(
-                "Catalogue SHA-256: {}",
-                finished.totals.catalogue_sha256
-            ));
+            crate::ui::components::technical_details(ui, "game-check-result", |ui| {
+                if let Finding::NotChecked(reason) = &finished.finding {
+                    ui.label(reason);
+                }
+                ui.label(format!(
+                    "Catalogue SHA-256: {}",
+                    finished.totals.catalogue_sha256
+                ));
+            });
             if !finished.skipped.is_empty() {
                 ui.small(format!(
                     "Not used: could not be read, or lists other kinds of files: {}.",
