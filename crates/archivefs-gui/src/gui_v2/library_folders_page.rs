@@ -153,7 +153,10 @@ impl App {
                 // Opened by that page, so the choice belongs to it.
                 self.library_folders.choose_folder = true;
             }
-            QuickTarget::CleanUp | QuickTarget::Pending(_) => {}
+            QuickTarget::CleanUp
+            | QuickTarget::VerifyGames
+            | QuickTarget::SurpriseMe
+            | QuickTarget::Pending(_) => {}
         }
     }
 

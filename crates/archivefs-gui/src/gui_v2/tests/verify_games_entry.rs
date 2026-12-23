@@ -79,6 +79,8 @@ fn library_verify_games_keeps_the_chosen_system() {
     let mut app = blue_app(&context, games());
     app.router.current = Route::BrowsePlay;
     app.filter.select_platform("SNES".into());
+    // Verify Games is in the Library's Quick actions menu.
+    click_text(&context, &mut app, DESKTOP, "Quick actions");
     click_text(&context, &mut app, DESKTOP, VERIFY_GAMES);
     assert_eq!(app.router.current, Route::Section(Section::Check));
     assert_eq!(app.check_platform.as_deref(), Some("SNES"));
@@ -106,6 +108,8 @@ fn library_verify_games_without_a_system_opens_the_platform_choice() {
     app.router.current = Route::BrowsePlay;
     // A system chosen earlier on Check Games must not leak into "All systems".
     app.check_platform = Some("Mega Drive".into());
+    // Verify Games is in the Library's Quick actions menu.
+    click_text(&context, &mut app, DESKTOP, "Quick actions");
     click_text(&context, &mut app, DESKTOP, VERIFY_GAMES);
     assert_eq!(app.router.current, Route::Section(Section::Check));
     assert_eq!(app.check_platform, None);

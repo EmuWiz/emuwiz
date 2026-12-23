@@ -98,7 +98,7 @@ pub(super) fn artwork_label_for(
 
 const PLATFORM_ICON_SIZE: f32 = 22.0;
 /// Largest systems shown as chips; the rest live in the dropdown.
-const TOP_SYSTEMS: usize = 5;
+const TOP_SYSTEMS: usize = 4;
 const CARD_WIDTH: f32 = 220.0;
 const CARD_MAX_WIDTH: f32 = 300.0;
 const CARD_PAD: f32 = 8.0;
@@ -699,7 +699,8 @@ impl App {
             if header.clicked() && !working_in_collection {
                 self.browse_play.filters_open = !open;
             }
-            // Surprise me is a headline action: it keeps its place.
+            // Surprise me stays in this header; the wide layout has it (and
+            // Verify Games) in the Quick actions menu.
             self.browse_play_surprise_button(ui);
         });
         if open {
@@ -745,10 +746,33 @@ impl App {
         marks
     }
 
-    /// The wide layout's one extra row: a More button (collections, views,
-    /// missing games) marked with what is chosen inside it, then Verify
-    /// Games and Surprise me. Everything inside is the same controls the
-    /// rows above the games used to show.
+    /// The More button, at the end of the systems row: collections, views and
+    /// missing games, marked with whatever is chosen inside it.
+    fn library_more_toggle(&mut self, ui: &mut egui::Ui) {
+        let working_in_collection = self
+            .collections
+            .scoped()
+            .is_some_and(|view| !view.favourites);
+        let open = self.browse_play.filters_open || working_in_collection;
+        let marks = self.library_more_marks();
+        // The font has no down-pointing triangle: an open row says so in words.
+        let label = match (open, marks.is_empty()) {
+            (false, true) => "▶ More".to_string(),
+            (false, false) => format!("▶ More · {}", marks.join(" · ")),
+            (true, true) => "Fewer".to_string(),
+            (true, false) => format!("Fewer · {}", marks.join(" · ")),
+        };
+        let button = ui.button(label).on_hover_text(
+            "Collections, Favourites, One per Game, missing games and Library Views.",
+        );
+        if button.clicked() && !working_in_collection {
+            self.browse_play.filters_open = !open;
+        }
+    }
+
+    /// What the More button (see `library_more_toggle`) opens: collections,
+    /// views and missing games, the same controls the rows above the games
+    /// used to show.
     fn library_more_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -764,24 +788,6 @@ impl App {
             .scoped()
             .is_some_and(|view| !view.favourites);
         let open = self.browse_play.filters_open || working_in_collection;
-        let marks = self.library_more_marks();
-        ui.horizontal_wrapped(|ui| {
-            // The font has no down-pointing triangle: an open row says so in words.
-            let label = match (open, marks.is_empty()) {
-                (false, true) => "▶ More".to_string(),
-                (false, false) => format!("▶ More · {}", marks.join(" · ")),
-                (true, true) => "Fewer".to_string(),
-                (true, false) => format!("Fewer · {}", marks.join(" · ")),
-            };
-            let button = ui.button(label).on_hover_text(
-                "Collections, Favourites, One per Game, missing games and Library Views.",
-            );
-            if button.clicked() && !working_in_collection {
-                self.browse_play.filters_open = !open;
-            }
-            self.browse_play_verify_button(ui);
-            self.browse_play_surprise_button(ui);
-        });
         if open {
             self.browse_play_scope_bar(ui, !short);
             // A short window has no room for another row: the same choices
@@ -1643,12 +1649,16 @@ impl App {
             if short && with_sort {
                 self.view_menu(ui);
             }
-            // The wide layout keeps these two beside the More button.
             if library_compact(ui.ctx()) {
                 self.browse_play_verify_button(ui);
             }
             if with_sort {
                 self.browse_play_sort_control(ui);
+            }
+            // The wide layout ends the row with More (Verify Games and
+            // Surprise me are in Quick actions).
+            if !library_compact(ui.ctx()) {
+                self.library_more_toggle(ui);
             }
         });
         if let Some(platform) = chosen {
@@ -1974,14 +1984,24 @@ impl App {
     /// "392 games matching "005" in Arcade" with one-click removal of each part.
     fn browse_play_summary(&mut self, ui: &mut egui::Ui, count: usize) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} {}",
+            // With One per Game the number says what it counts and how many
+            // files stand behind it, so it never reads as games gone missing.
+            let files = match self.browse_play.list_counts {
+                Some((before, after)) if self.one_per_game.view.enabled && before != after => {
+                    Some(before)
+                }
+                _ => None,
+            };
+            let noun = if count == 1 { "game" } else { "games" };
+            let text = match files {
+                Some(files) => format!(
+                    "{} {noun}, one per game ({} files)",
                     thousands(count),
-                    if count == 1 { "game" } else { "games" }
-                ))
-                .strong(),
-            );
+                    thousands(files)
+                ),
+                None => format!("{} {noun}", thousands(count)),
+            };
+            ui.label(RichText::new(text).strong());
             let search = self.filter.search.trim().to_owned();
             if !search.is_empty()
                 && ui

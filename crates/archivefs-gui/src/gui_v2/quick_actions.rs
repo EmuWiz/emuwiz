@@ -50,6 +50,10 @@ pub(super) enum QuickTarget {
     AddFolder,
     /// Open Clean Up Library (shown only while its backend is available).
     CleanUp,
+    /// Open Check Games for the system chosen in the Library.
+    VerifyGames,
+    /// Pick a random game from the Library.
+    SurpriseMe,
     /// Shown disabled with the reason as its tooltip.
     Pending(&'static str),
 }
@@ -198,7 +202,7 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
     {
         chosen = Some(QuickTarget::CleanUp);
     }
-    if let Some(route) = quick_actions_menu_with(ui, "Quick actions", compact) {
+    if let Some(route) = quick_actions_menu_with(ui, "Quick actions", compact, true) {
         chosen = Some(route);
     }
     chosen
@@ -207,13 +211,14 @@ pub(super) fn title_row_actions(ui: &mut egui::Ui) -> Option<QuickTarget> {
 /// A "Quick actions" menu button for a title row: costs no height, works at
 /// every scale. The popup is the same wrapped grid of ten buttons.
 pub(super) fn quick_actions_menu(ui: &mut egui::Ui, label: &str) -> Option<QuickTarget> {
-    quick_actions_menu_with(ui, label, false)
+    quick_actions_menu_with(ui, label, false, false)
 }
 
 fn quick_actions_menu_with(
     ui: &mut egui::Ui,
     label: &str,
     with_cleanup: bool,
+    with_library: bool,
 ) -> Option<QuickTarget> {
     let mut chosen = None;
     let width = (ui.ctx().content_rect().width() - 96.0).clamp(220.0, 960.0);
@@ -229,6 +234,24 @@ fn quick_actions_menu_with(
             && ui.button("Clean Up Library").clicked()
         {
             chosen = Some(QuickTarget::CleanUp);
+        }
+        // The Library's own two actions live here, so the page keeps one
+        // row more for the games.
+        if with_library {
+            if ui
+                .button(super::browse_play::VERIFY_GAMES)
+                .on_hover_text("Check your games against trusted catalogues. Opens Check Games; no game file is read until you preview and confirm.")
+                .clicked()
+            {
+                chosen = Some(QuickTarget::VerifyGames);
+            }
+            if ui
+                .button(super::browse_play::SURPRISE_ME)
+                .on_hover_text("Pick a random game from your library")
+                .clicked()
+            {
+                chosen = Some(QuickTarget::SurpriseMe);
+            }
         }
     });
     chosen

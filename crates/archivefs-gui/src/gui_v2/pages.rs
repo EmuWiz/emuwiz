@@ -1531,6 +1531,10 @@ impl App {
             if let Some(target) = chosen {
                 if target == super::quick_actions::QuickTarget::CleanUp {
                     super::library_cleanup_ui::open(ui.ctx());
+                } else if target == super::quick_actions::QuickTarget::VerifyGames {
+                    self.open_verify_games();
+                } else if target == super::quick_actions::QuickTarget::SurpriseMe {
+                    self.open_surprise_me();
                 } else {
                     self.quick_target(target);
                 }
