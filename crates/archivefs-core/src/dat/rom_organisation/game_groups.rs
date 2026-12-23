@@ -64,8 +64,16 @@ impl<'a> Joined<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many entries were looked at, to group them and to answer.
+    pub(crate) static TEST_LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> GameGroups<'a> {
     pub(crate) fn new(entries: &'a [TransactionEntry]) -> Self {
+        #[cfg(test)]
+        TEST_LOOKED_AT.set(TEST_LOOKED_AT.get() + entries.len());
         let mut joined = Joined::default();
         let mut sheets = HashSet::new();
         for entry in entries {
@@ -112,13 +120,17 @@ impl<'a> GameGroups<'a> {
 
     /// Every entry of the game `entry` belongs to, `entry` included.
     pub(crate) fn of(&self, entry: &TransactionEntry) -> Vec<&'a TransactionEntry> {
-        self.group_of
+        let group: Vec<_> = self
+            .group_of
             .get(entry.source_path.as_path())
             .and_then(|group| self.groups.get(group))
             .into_iter()
             .flatten()
             .map(|&index| &self.entries[index])
-            .collect()
+            .collect();
+        #[cfg(test)]
+        TEST_LOOKED_AT.set(TEST_LOOKED_AT.get() + group.len());
+        group
     }
 
     /// Whether saves can be named after `entry`'s file: a sheet (playlist,

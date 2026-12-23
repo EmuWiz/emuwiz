@@ -129,9 +129,8 @@ pub(crate) enum SourceActionOutcome {
     Removed(RemoveSourceFolderOutcome),
     Rebound {
         path: PathBuf,
-        /// Games whose saved checks stay valid: the same drive under
-        /// another number.
-        checks_kept: usize,
+        /// What became of the saved checks of its games.
+        checks: archivefs_core::catalogue_health::SavedChecks,
     },
 }
 

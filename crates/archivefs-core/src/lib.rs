@@ -3871,37 +3871,13 @@ pub fn review_source_rebind_default(target: &Path) -> Result<catalogue_health::S
 /// drive, former drive, games known and found) counts as the one confirmed.
 ///
 /// When the folder is proven to be on the same drive under another device
-/// number, the saved checks of its games stay valid: a verified backup of the
-/// library is made first, and without one nothing is changed. Returns how many
-/// games keep their checks.
+/// number, the saved checks of its games stay valid; the answer says so.
 pub fn rebind_source_after_review_at(
     database_path: &Path,
     review: &catalogue_health::SourceRebindReview,
-) -> Result<usize> {
+) -> Result<catalogue_health::SavedChecks> {
     let mut database = Database::open_or_create(database_path)?;
-    let mut backup = None;
-    if database.checks_kept_by(review)? > 0 {
-        // No backup for a review that would be refused anyway.
-        if !database
-            .review_source_rebind(review.source_id)
-            .is_ok_and(|again| again.says_the_same_as(review))
-        {
-            return Err(ArchiveFsError::Database(
-                catalogue_health::REBIND_REVIEW_AGAIN.into(),
-            ));
-        }
-        let made = create_verified_library_backup(database_path, "before-drive-number").map_err(
-            |error| {
-                ArchiveFsError::Database(format!(
-                    "EmuWiz could not make a safety copy of the library first, so the folder was \
-                     not confirmed and nothing was changed. Put this right, then confirm it \
-                     again: {error}"
-                ))
-            },
-        )?;
-        backup = Some(made);
-    }
-    let refused = match database.confirm_reviewed_storage(review, backup.as_ref()) {
+    let refused = match database.confirm_reviewed_storage(review) {
         Err(error)
             if error
                 .to_string()
@@ -3912,16 +3888,14 @@ pub fn rebind_source_after_review_at(
         done => return done,
     };
     match database.review_source_rebind(review.source_id) {
-        Ok(again) if again.says_the_same_as(review) => {
-            database.confirm_reviewed_storage(&again, backup.as_ref())
-        }
+        Ok(again) if again.says_the_same_as(review) => database.confirm_reviewed_storage(&again),
         _ => Err(refused),
     }
 }
 
 pub fn rebind_source_after_review_default(
     review: &catalogue_health::SourceRebindReview,
-) -> Result<usize> {
+) -> Result<catalogue_health::SavedChecks> {
     rebind_source_after_review_at(&default_database_path()?, review)
 }
 

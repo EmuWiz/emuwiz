@@ -4292,7 +4292,8 @@ fn an_interrupted_undo_is_finished_although_the_other_game_is_held() {
 /// The look before an Undo of a very large rename: thousands of games, each
 /// looked at once. Looking through all of them for each one took minutes.
 #[test]
-fn the_look_before_an_undo_of_nine_thousand_games_is_quick() {
+fn the_look_before_an_undo_of_nine_thousand_games_looks_at_each_once() {
+    use super::game_groups::TEST_LOOKED_AT;
     use crate::dat::rename_apply::identity::capture_identity;
     let lib = Lib::new("Quest.nes", Some("nes"));
     let preview = preview_game_rename(&lib.db, &lib.game, "Quest (USA)", 1, &none()).unwrap();
@@ -4300,7 +4301,7 @@ fn the_look_before_an_undo_of_nine_thousand_games_is_quick() {
         apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
     let many = lib.temp.path().join("many");
     std::fs::create_dir(&many).unwrap();
-    let mut timed = Vec::new();
+    let (mut timed, mut steps) = (Vec::new(), Vec::new());
     for count in [3_000, 9_000] {
         let mut tx = applied.transaction.clone();
         let one = tx.entries.remove(0);
@@ -4314,6 +4315,7 @@ fn the_look_before_an_undo_of_nine_thousand_games_is_quick() {
             entry.destination_path = file;
             tx.entries.push(entry);
         }
+        let before = TEST_LOOKED_AT.get();
         let started = std::time::Instant::now();
         let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
         timed.push(started.elapsed());
@@ -4326,10 +4328,12 @@ fn the_look_before_an_undo_of_nine_thousand_games_is_quick() {
         let outlook = super::game_rename::undo_save_outlook(&tx).unwrap();
         timed.push(started.elapsed());
         assert_eq!((outlook.games.len(), outlook.held.len()), (0, count));
+        steps.push(TEST_LOOKED_AT.get() - before);
     }
     eprintln!("3,000 and 9,000 games, each back and held: {timed:?}");
-    let limit = std::time::Duration::from_secs(20);
-    assert!(timed.iter().all(|took| *took < limit), "{timed:?}");
+    // Three times the games, three times the work: never each game against all.
+    assert!(steps[0] > 0);
+    assert_eq!(steps[1], steps[0] * 3);
 }
 
 /// A disc set, its tracks and every disc's save are one group; another game

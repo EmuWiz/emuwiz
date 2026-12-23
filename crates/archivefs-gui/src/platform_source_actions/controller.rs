@@ -1064,7 +1064,7 @@ pub(crate) fn source_action_started_message(action: &SourceAction) -> String {
             path.display()
         ),
         SourceAction::Rebind { review } => format!(
-            "Backing up your library, then confirming the drive of '{}' and keeping its saved checks. This can take a moment.",
+            "Confirming the drive of '{}' and looking after its saved checks. This can take a moment.",
             review.path.display()
         ),
     }
@@ -1148,20 +1148,35 @@ pub(crate) fn source_action_success_message(outcome: &SourceActionOutcome) -> St
                 outcome.removed_source.path.display()
             ),
         },
-        SourceActionOutcome::Rebound { path, checks_kept } => format!(
-            "Source rebound: {}. No game was marked missing and no file was changed. {}Scan it \
+        SourceActionOutcome::Rebound { path, checks } => format!(
+            "Folder confirmed: {}. No game was marked missing and no file was changed. {}Scan it \
              again to bring its catalogue up to date.",
             path.display(),
-            match checks_kept {
-                0 => String::new(),
-                1 => "It is the same drive as before, so the saved check of 1 game was kept. "
-                    .to_string(),
-                games => format!(
-                    "It is the same drive as before, so the saved checks of {games} games were \
-                     kept. "
-                ),
-            }
+            saved_checks_text(*checks)
         ),
+    }
+}
+
+/// What the confirmation of a folder did with the saved checks of its games.
+fn saved_checks_text(checks: archivefs_core::catalogue_health::SavedChecks) -> String {
+    use archivefs_core::catalogue_health::SavedChecks;
+    match checks {
+        SavedChecks::None => String::new(),
+        SavedChecks::Kept(1) => {
+            "It is the same drive as before, so the saved check of 1 game was kept. ".into()
+        }
+        SavedChecks::Kept(games) => format!(
+            "It is the same drive as before, so the saved checks of {games} games were kept. "
+        ),
+        SavedChecks::DriveNotProven => "EmuWiz could not prove that this is the same drive, so \
+                                        its games are checked again. "
+            .into(),
+        SavedChecks::NoSpace => "There was not enough space for a safety copy, so its games are \
+                                 checked again. "
+            .into(),
+        SavedChecks::NotCopied => "EmuWiz could not make a safety copy of the saved checks, so \
+                                   its games are checked again. "
+            .into(),
     }
 }
 
@@ -1214,10 +1229,10 @@ pub(crate) fn run_source_action(
             keep_catalogue,
         } => remove_source_folder_default(path, *keep_catalogue).map(SourceActionOutcome::Removed),
         SourceAction::Rebind { review } => {
-            rebind_source_after_review_default(review).map(|checks_kept| {
+            rebind_source_after_review_default(review).map(|checks| {
                 SourceActionOutcome::Rebound {
                     path: review.path.clone(),
-                    checks_kept,
+                    checks,
                 }
             })
         }

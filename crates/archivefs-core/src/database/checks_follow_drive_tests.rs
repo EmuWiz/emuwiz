@@ -1,8 +1,11 @@
 //! A drive with another device number: the saved checks under a confirmed
 //! folder. The "former" number is written into a disposable library; the
 //! files are real, so whether a check holds is decided by the real rule.
+use super::checks_follow_drive::{TEST_FREE_BYTES, copy_path};
 use super::*;
-use crate::catalogue_health::{SourceRebindReview, SourceRootBinding, own_filesystem_id};
+use crate::catalogue_health::{
+    SavedChecks, SourceRebindReview, SourceRootBinding, TEST_FILESYSTEM_ID,
+};
 use crate::dat::library_identity_summary::DiscFileState;
 use crate::identity_source::hashing::FileFingerprint;
 use serde_json::{Value, json};
@@ -22,6 +25,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        // A drive with an identity of its own, on every machine.
+        TEST_FILESYSTEM_ID.set(Some(*b"emuwiz-1"));
+        TEST_FREE_BYTES.set(None);
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("games");
         fs::create_dir(&root).unwrap();
@@ -103,16 +109,58 @@ impl Fixture {
         self.db.review_source_rebind(self.source).unwrap()
     }
 
-    fn confirm(&self, review: &SourceRebindReview) -> Result<usize> {
+    fn confirm(&self, review: &SourceRebindReview) -> Result<SavedChecks> {
         crate::rebind_source_after_review_at(self.db.path(), review)
     }
 
-    fn backups(&self) -> Vec<PathBuf> {
-        fs::read_dir(self.temp.path())
+    /// The lines of the safety copy, or `None` without one.
+    fn copy(&self) -> Option<Vec<Value>> {
+        let text = fs::read_to_string(copy_path(self.db.path(), self.source)).ok()?;
+        Some(
+            text.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+        )
+    }
+
+    /// Puts the records back from the safety copy alone.
+    fn put_back(&self) {
+        for line in &self.copy().unwrap()[1..] {
+            let table = line["table"].as_str().unwrap();
+            let key = line["key"].as_i64().unwrap();
+            let connection = &self.db.connection;
+            let changed = match line["facts_json"].as_str() {
+                Some(facts) => {
+                    let column = if table == CHECKS { "id" } else { "archive_id" };
+                    connection.execute(
+                        &format!("UPDATE {table} SET facts_json=?1 WHERE {column}=?2"),
+                        params![facts.as_bytes(), key],
+                    )
+                }
+                None => connection.execute(
+                    &format!("UPDATE {table} SET file_device=?1 WHERE id=?2"),
+                    params![line["file_device"].as_i64().unwrap(), key],
+                ),
+            };
+            assert_eq!(changed.unwrap(), 1);
+        }
+    }
+
+    /// Every record that a change could touch, as stored.
+    fn records(&self) -> Vec<(i64, Vec<u8>)> {
+        self.db
+            .connection
+            .prepare(
+                "SELECT archive_id,facts_json FROM library_dat_identities \
+                 UNION ALL SELECT archive_id,facts_json FROM dat_catalogue_set_no_matches \
+                 UNION ALL SELECT archive_id,CAST(file_device AS BLOB) \
+                 FROM verified_identity_facts",
+            )
             .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.to_string_lossy().contains("before-drive-number"))
-            .collect()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     }
 }
 
@@ -170,18 +218,12 @@ fn the_saved_checks_of_a_proven_drive_follow_its_new_number() {
         .unwrap();
     let before = f.saved(kept);
     let review = f.review_after(|known| known.device = former);
-    if !own_filesystem_id(review.current.device, &review.current.filesystem_id) {
-        // Nothing proves a drive here (a container's overlay, FAT): nothing
-        // is taken over, which the next test is about.
-        assert_eq!(f.confirm(&review).unwrap(), 0);
-        assert_eq!(f.saved(kept), before);
-        return;
-    }
+    let all_before = f.records();
     fs::write(f.root.join("changed.zip"), b"rewritten since the check").unwrap();
 
     assert_eq!(
         f.confirm(&review).unwrap(),
-        4,
+        SavedChecks::Kept(4),
         "kept, changed, disc, unlisted"
     );
 
@@ -221,14 +263,15 @@ fn the_saved_checks_of_a_proven_drive_follow_its_new_number() {
     };
     assert_eq!((device(kept), device(inside)), (now as i64, former as i64));
 
-    // One verified backup, from before.
-    let backups = f.backups();
-    assert_eq!(backups.len(), 1, "{backups:?}");
-    let copy = Connection::open(&backups[0]).unwrap();
-    assert_eq!(Fixture::facts(&copy, CHECKS, kept), before);
-    // Once only.
+    // Once only, and the copy alone puts back every record byte by byte.
     assert!(f.confirm(&review).is_err());
-    assert_eq!(f.backups().len(), 1);
+    let copy = f.copy().unwrap();
+    assert_eq!(copy[0]["old_number"], former);
+    assert_eq!(copy[0]["records"], copy.len() - 1);
+    assert_eq!(copy.len() - 1, 5, "four checks and one identity fact");
+    assert_ne!(f.records(), all_before);
+    f.put_back();
+    assert_eq!(f.records(), all_before);
 }
 
 #[test]
@@ -255,9 +298,13 @@ fn an_unproven_drive_keeps_no_check() {
                 _ => former_fat(known, former),
             }
         });
-        assert_eq!(f.confirm(&review).unwrap(), 0, "{case}");
+        assert_eq!(
+            f.confirm(&review).unwrap(),
+            SavedChecks::DriveNotProven,
+            "{case}"
+        );
         assert_eq!(f.saved(game), json!({ "audit_file": file }), "{case}");
-        assert!(f.backups().is_empty(), "{case}: nothing to back up for");
+        assert!(f.copy().is_none(), "{case}: nothing to copy for");
         assert!(
             f.db.source_binding_current(f.source, &f.root).unwrap(),
             "{case}: the folder itself is confirmed as before"
@@ -265,22 +312,88 @@ fn an_unproven_drive_keeps_no_check() {
     }
 }
 
-/// No check is changed without a backup, and none is made for a review that
-/// is out of date.
+/// The folder is confirmed whether or not the copy can be made; without it no
+/// check is changed, and the person is told.
 #[test]
-fn checks_are_only_kept_with_a_backup_and_a_current_review() {
+fn a_folder_is_confirmed_without_a_copy_but_keeps_no_check() {
+    for (case, expected) in [
+        ("no space", SavedChecks::NoSpace),
+        ("no copy", SavedChecks::NotCopied),
+    ] {
+        let mut f = Fixture::new();
+        let former = f.former;
+        let (game, file) = f.game("game.zip", former);
+        f.check(game, json!({ "audit_file": file }));
+        let review = f.review_after(|known| known.device = former);
+        if case == "no space" {
+            TEST_FREE_BYTES.set(Some(1024 * 1024));
+        } else {
+            // Something else is in the copy's place.
+            fs::create_dir(copy_path(f.db.path(), f.source)).unwrap();
+        }
+        assert_eq!(f.confirm(&review).unwrap(), expected, "{case}");
+        TEST_FREE_BYTES.set(None);
+        assert_eq!(f.saved(game), json!({ "audit_file": file }), "{case}");
+        assert!(f.copy().is_none(), "{case}");
+        assert!(
+            f.db.source_binding_current(f.source, &f.root).unwrap(),
+            "{case}: the folder itself is confirmed"
+        );
+        let left = fs::read_dir(f.temp.path())
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(".before-drive-number")
+            })
+            .count();
+        assert_eq!(left, 0, "{case}: no half copy stays");
+    }
+}
+
+/// Every restart can bring another number: one copy per folder, the newest.
+#[test]
+fn a_second_new_number_replaces_the_copy() {
     let mut f = Fixture::new();
     let former = f.former;
     let (game, file) = f.game("game.zip", former);
     f.check(game, json!({ "audit_file": file }));
     let review = f.review_after(|known| known.device = former);
+    assert_eq!(f.confirm(&review).unwrap(), SavedChecks::Kept(1));
+    let mut again = f.saved(game);
+    again["audit_file"]["object"]["device"] = (former + 7).into();
+    f.db.connection
+        .execute(
+            "UPDATE library_dat_identities SET facts_json=?1",
+            [serde_json::to_vec(&again).unwrap()],
+        )
+        .unwrap();
+    let review = f.review_after(|known| known.device = former + 7);
+    assert_eq!(f.confirm(&review).unwrap(), SavedChecks::Kept(1));
+    assert_eq!(f.copy().unwrap()[0]["old_number"], former + 7);
+    let copies = fs::read_dir(f.temp.path())
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().contains("before-drive-number")
+        })
+        .count();
+    assert_eq!(copies, 1);
+}
+
+/// A review that is out of date changes no check and makes no copy.
+#[test]
+fn an_outdated_review_keeps_no_check() {
+    let mut f = Fixture::new();
+    let former = f.former;
+    let (game, file) = f.game("game.zip", former);
+    f.check(game, json!({ "audit_file": file }));
+    let review = f.review_after(|known| known.device = former);
+    f.game("added-since.zip", former);
     fs::remove_file(f.root.join("game.zip")).unwrap();
-    let refused = f.confirm(&review).map(|_| ());
-    if own_filesystem_id(review.current.device, &review.current.filesystem_id) {
-        assert!(refused.is_err(), "the game shown as found is gone");
-        assert!(f.backups().is_empty());
-        let again = f.db.review_source_rebind(f.source).unwrap();
-        f.db.confirm_source_rebind(&again).unwrap();
-    }
+    assert!(
+        f.confirm(&review).is_err(),
+        "the game shown as found is gone"
+    );
+    assert!(f.copy().is_none());
     assert_eq!(f.saved(game), json!({ "audit_file": file }));
 }

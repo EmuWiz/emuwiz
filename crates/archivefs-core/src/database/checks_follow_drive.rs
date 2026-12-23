@@ -20,10 +20,19 @@
 //! does not wait for the confirmation, so games read since the restart have it.
 //! Should it be from another drive that once had that number, it still names
 //! that drive's inode and times, and never passes for the file here now.
+//!
+//! The records that will change are first copied, as they are, to a small file
+//! beside the library (`<library>.before-drive-number-<folder>.jsonl`): one
+//! line for the folder and the two numbers, then one line per record with its
+//! table, its key and its old value, which is all that putting it back needs.
+//! Each folder has one such file; the next change replaces it, and only after
+//! the new one was written and read back. Without that copy (no space, say)
+//! the folder is confirmed all the same and its games are checked again.
 use super::*;
-use crate::catalogue_health::SourceRootBinding;
+use crate::catalogue_health::{SavedChecks, SourceRootBinding};
 use crate::identity_source::hashing::FileFingerprint;
 use std::ffi::OsStr;
+use std::io::Write;
 
 /// The tables with saved facts (`facts_json`), and their key.
 const FACTS: [(&str, &str); 2] = [
@@ -31,7 +40,21 @@ const FACTS: [(&str, &str); 2] = [
     ("dat_catalogue_set_no_matches", "archive_id"),
 ];
 
-/// The folder and the numbers of a proven drive.
+/// Space that stays free beside the copy, as for a backup of the library.
+const SPARE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// A saved check that names a file by the old number.
+enum Record {
+    Facts {
+        table: usize,
+        key: i64,
+        old: String,
+        new: Vec<u8>,
+    },
+    Identity(i64),
+}
+
+/// The saved checks of a folder whose drive has another number.
 pub(super) struct DriveRenumbered {
     source: i64,
     root: PathBuf,
@@ -39,22 +62,28 @@ pub(super) struct DriveRenumbered {
     nested: Vec<PathBuf>,
     old: u64,
     now: u64,
+    proven: bool,
+    records: Vec<Record>,
+    games: BTreeSet<i64>,
 }
 
 impl DriveRenumbered {
-    /// `None` when the number is the same or nothing proves the drive.
-    pub(super) fn proven(
+    /// Reads which checks name the old number. `None` when the drive has the
+    /// number it had, or none was recorded.
+    pub(super) fn find(
         connection: &Connection,
         source: i64,
         root: &Path,
         recorded: Option<&SourceRootBinding>,
         current: &SourceRootBinding,
     ) -> Result<Option<Self>> {
-        let Some(recorded) =
-            recorded.filter(|known| known.device != current.device && known.same_storage(current))
-        else {
+        let Some(recorded) = recorded.filter(|known| known.device != current.device) else {
             return Ok(None);
         };
+        // Before that there were no such records.
+        if schema_version(connection)? < 29 {
+            return Ok(None);
+        }
         let nested = connection
             .prepare("SELECT relative_path FROM source_nested_boundaries WHERE source_folder_id=?1")
             .and_then(|mut statement| {
@@ -66,112 +95,170 @@ impl DriveRenumbered {
             .into_iter()
             .map(|relative| root.join(PathBuf::from(OsString::from_vec(relative))))
             .collect();
-        Ok(Some(Self {
+        let mut drive = Self {
             source,
             root: root.to_path_buf(),
             nested,
             old: recorded.device,
             now: current.device,
-        }))
+            proven: recorded.same_storage(current),
+            records: Vec::new(),
+            games: BTreeSet::new(),
+        };
+        drive.read_facts(connection)?;
+        drive.read_identity_facts(connection)?;
+        Ok(Some(drive))
     }
 
-    /// How many games have a saved check that [`Self::apply`] would keep.
-    pub(super) fn games(&self, connection: &Connection) -> Result<usize> {
-        self.walk(connection, false)
+    /// Replaces the number in every record found, after copying them beside
+    /// `library`. Runs inside the caller's transaction, so all of it is kept
+    /// or none; that the copy cannot be made is an answer and not an error.
+    pub(super) fn keep(
+        self,
+        transaction: &rusqlite::Transaction<'_>,
+        library: &Path,
+    ) -> Result<SavedChecks> {
+        if self.records.is_empty() {
+            return Ok(SavedChecks::None);
+        }
+        if !self.proven {
+            return Ok(SavedChecks::DriveNotProven);
+        }
+        if let Err(reason) = self.copy_beside(library) {
+            return Ok(reason);
+        }
+        self.apply(transaction)?;
+        Ok(SavedChecks::Kept(self.games.len()))
     }
 
-    /// Replaces the number. Runs inside the caller's transaction, so all of
-    /// it is kept or none. Returns how many games keep their checks.
-    pub(super) fn apply(&self, transaction: &rusqlite::Transaction<'_>) -> Result<usize> {
-        self.walk(transaction, true)
-    }
-
-    fn walk(&self, connection: &Connection, write: bool) -> Result<usize> {
+    fn read_facts(&mut self, connection: &Connection) -> Result<()> {
         let read = |e| db_error("read saved checks", e);
-        let mut games = BTreeSet::new();
-        for (table, key) in FACTS {
+        for (table, (name, key)) in FACTS.iter().enumerate() {
             let mut statement = connection
                 .prepare(&format!(
-                    "SELECT t.{key},t.archive_id,t.facts_json FROM {table} t \
+                    "SELECT t.{key},t.archive_id,t.facts_json FROM {name} t \
                      JOIN archives a ON a.id=t.archive_id WHERE a.source_folder_id=?1"
                 ))
                 .map_err(read)?;
             let mut rows = statement.query([self.source]).map_err(read)?;
-            let mut changed = Vec::new();
             while let Some(row) = rows.next().map_err(read)? {
                 let stored: Vec<u8> = row.get(2).map_err(read)?;
                 // An unreadable record proves nothing and stays as it is.
-                let Ok(mut facts) = serde_json::from_slice(&stored) else {
+                let Ok(old) = String::from_utf8(stored) else {
+                    continue;
+                };
+                let Ok(mut facts) = serde_json::from_str(&old) else {
                     continue;
                 };
                 if !self.renumber(&mut facts) {
                     continue;
                 }
-                games.insert(row.get(1).map_err(read)?);
-                if write {
-                    let facts = serde_json::to_vec(&facts)
-                        .map_err(|e| ArchiveFsError::Database(e.to_string()))?;
-                    changed.push((row.get::<_, i64>(0).map_err(read)?, facts));
-                }
-            }
-            let mut update = connection
-                .prepare(&format!("UPDATE {table} SET facts_json=?1 WHERE {key}=?2"))
-                .map_err(read)?;
-            for (id, facts) in changed {
-                update
-                    .execute(params![facts, id])
-                    .map_err(|e| db_error("keep a saved check", e))?;
+                let new = serde_json::to_vec(&facts)
+                    .map_err(|e| ArchiveFsError::Database(e.to_string()))?;
+                self.games.insert(row.get(1).map_err(read)?);
+                self.records.push(Record::Facts {
+                    table,
+                    key: row.get(0).map_err(read)?,
+                    old,
+                    new,
+                });
             }
         }
-        self.walk_identity_facts(connection, write, &mut games)?;
-        Ok(games.len())
+        Ok(())
     }
 
     /// The same for the facts read from inside the games.
-    fn walk_identity_facts(
-        &self,
-        connection: &Connection,
-        write: bool,
-        games: &mut BTreeSet<i64>,
-    ) -> Result<()> {
+    fn read_identity_facts(&mut self, connection: &Connection) -> Result<()> {
         let read = |e| db_error("read saved identity facts", e);
-        let (old, now) = (self.old as i64, self.now as i64);
-        let rows: Vec<(i64, i64, Vec<u8>)> = connection
+        let mut statement = connection
             .prepare(
                 "SELECT f.id,f.archive_id,a.absolute_path_cached \
                  FROM verified_identity_facts f JOIN archives a ON a.id=f.archive_id \
                  WHERE a.source_folder_id=?1 AND f.file_device=?2",
             )
-            .and_then(|mut statement| {
-                statement
-                    .query_map(params![self.source, old], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })?
-                    .collect()
-            })
             .map_err(read)?;
-        let mut changed = Vec::new();
-        for (id, archive, path) in rows {
-            if !self.holds(Path::new(OsStr::from_bytes(&path))) {
-                continue;
-            }
-            games.insert(archive);
-            changed.push(id);
-        }
-        if write {
-            let mut update = connection
-                .prepare(
-                    "UPDATE verified_identity_facts SET file_device=?1 \
-                     WHERE id=?2 AND file_device=?3",
-                )
-                .map_err(read)?;
-            for id in changed {
-                update
-                    .execute(params![now, id, old])
-                    .map_err(|e| db_error("keep a saved identity fact", e))?;
+        let mut rows = statement
+            .query(params![self.source, self.old as i64])
+            .map_err(read)?;
+        while let Some(row) = rows.next().map_err(read)? {
+            let path: Vec<u8> = row.get(2).map_err(read)?;
+            if self.holds(Path::new(OsStr::from_bytes(&path))) {
+                self.games.insert(row.get(1).map_err(read)?);
+                self.records
+                    .push(Record::Identity(row.get(0).map_err(read)?));
             }
         }
         Ok(())
+    }
+
+    fn apply(&self, transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+        let write = |e| db_error("keep a saved check", e);
+        let [first, second] = FACTS.map(|(name, key)| {
+            transaction.prepare(&format!("UPDATE {name} SET facts_json=?1 WHERE {key}=?2"))
+        });
+        let mut facts = [first.map_err(write)?, second.map_err(write)?];
+        let mut identity = transaction
+            .prepare("UPDATE verified_identity_facts SET file_device=?1 WHERE id=?2")
+            .map_err(write)?;
+        for record in &self.records {
+            match record {
+                Record::Facts {
+                    table, key, new, ..
+                } => facts[*table].execute(params![new, key]),
+                Record::Identity(id) => identity.execute(params![self.now as i64, id]),
+            }
+            .map_err(write)?;
+        }
+        Ok(())
+    }
+
+    /// The copy of the records as they are now. Nothing in the library was
+    /// changed yet when this fails.
+    fn copy_beside(&self, library: &Path) -> std::result::Result<(), SavedChecks> {
+        let failed = |_| SavedChecks::NotCopied;
+        let mut text = serde_json::json!({
+            "folder": self.root.to_string_lossy(),
+            "source_folder_id": self.source,
+            "old_number": self.old,
+            "new_number": self.now,
+            "records": self.records.len(),
+        })
+        .to_string();
+        for record in &self.records {
+            let line = match record {
+                Record::Facts {
+                    table, key, old, ..
+                } => serde_json::json!({
+                    "table": FACTS[*table].0, "key": key, "facts_json": old
+                }),
+                Record::Identity(id) => serde_json::json!({
+                    "table": "verified_identity_facts", "key": id, "file_device": self.old
+                }),
+            };
+            text.push('\n');
+            text.push_str(&line.to_string());
+        }
+        text.push('\n');
+        let folder = library.parent().ok_or(SavedChecks::NotCopied)?;
+        let free = free_bytes(folder).map_err(failed)?;
+        if free < (text.len() as u64).saturating_add(SPARE_BYTES) {
+            return Err(SavedChecks::NoSpace);
+        }
+        let failed = |_| SavedChecks::NotCopied;
+        let mut file = tempfile::Builder::new()
+            .prefix(".before-drive-number-")
+            .tempfile_in(folder)
+            .map_err(failed)?;
+        file.write_all(text.as_bytes()).map_err(failed)?;
+        file.as_file().sync_all().map_err(failed)?;
+        if fs::read(file.path()).map_err(failed)? != text.as_bytes() {
+            return Err(SavedChecks::NotCopied);
+        }
+        file.persist(copy_path(library, self.source))
+            .map_err(|_| SavedChecks::NotCopied)?;
+        fs::File::open(folder)
+            .and_then(|folder| folder.sync_all())
+            .map_err(failed)
     }
 
     /// Whether `path` is on the drive of the folder, by its place.
@@ -203,4 +290,25 @@ impl DriveRenumbered {
         }
         changed
     }
+}
+
+/// Where the copy for the folder `source` lies.
+pub(super) fn copy_path(library: &Path, source: i64) -> PathBuf {
+    let mut name = library.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".before-drive-number-{source}.jsonl"));
+    library.with_file_name(name)
+}
+
+fn free_bytes(folder: &Path) -> std::result::Result<u64, String> {
+    #[cfg(test)]
+    if let Some(free) = TEST_FREE_BYTES.get() {
+        return Ok(free);
+    }
+    crate::archive_workflow::available_bytes(folder)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_FREE_BYTES: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
 }
