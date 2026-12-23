@@ -11,6 +11,7 @@ use super::*;
 use archivefs_core::Database;
 use archivefs_core::dat::library_identity_summary::DatProvenanceFreshness;
 use archivefs_core::dat::sources::{DatSourceRegistry, load_dat_sources_config_from};
+use eframe::egui;
 use std::time::{Duration, Instant};
 
 /// The profile's catalogues, with the fixture DAT assigned to the game's
