@@ -969,7 +969,7 @@ fn changed_saves(
             // Renaming the game again cannot take a file along that is gone.
             if advice() != UNDO_STAYS_AVAILABLE {
                 return Kept::from(format!(
-                    "{game} keeps its new name or place with its saves: {gone} Nothing was changed for it, and this stays in History."
+                    "{game} keeps its new name or place with its saves: {gone} If its drive is not connected, connect it and press Undo again. Nothing was changed for it, and this stays in History."
                 ));
             }
             kept(gone)

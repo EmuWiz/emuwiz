@@ -4494,6 +4494,25 @@ fn quest_with_its_own_save() -> (Lib, String) {
     (lib, id)
 }
 
+/// A file of the game that is gone, its save or the game itself: connecting
+/// its drive may help, renaming the game again cannot.
+#[test]
+fn a_held_game_with_a_missing_file_says_what_can_help() {
+    for gone in ["Quest (USA).srm", "Quest (USA).nes"] {
+        let (lib, id) = quest_with_its_own_save();
+        let nes = lib.root.join("nes");
+        std::fs::remove_file(nes.join(gone)).unwrap();
+        let before = files_of(&[&nes]);
+        let why =
+            super::game_rename::undo_rename_by_id(&lib.journal(), &id, &no_cancel()).unwrap_err();
+        assert!(why.contains(gone), "{why}");
+        assert!(why.contains("connect it and press Undo again"), "{why}");
+        assert!(why.contains("nothing left to do here"), "{why}");
+        assert!(!why.contains("rename the game again"), "{why}");
+        assert_eq!(files_of(&[&nes]), before, "{why}");
+    }
+}
+
 /// Reviewer C R1: a held game keeps every file of its own, the save renamed
 /// with it included, whatever the reason; nothing of it moves.
 #[test]
