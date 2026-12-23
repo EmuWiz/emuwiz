@@ -45,7 +45,7 @@ def im(a):
 Y = np.arange(H)[:, None]
 X = np.arange(W)[None, :]
 MODE = sys.argv[2] if len(sys.argv) > 2 else "save"
-CX, CY = (1300, 280) if MODE == "handheld" else (1240, 250)  # the subject
+CX, CY = (1300, 232) if MODE == "handheld" else (1240, 250)  # the subject
 # sky: deep indigo to violet haze at the horizon
 sky = np.zeros((H, W, 3))
 stops = [0, 0.45, 0.8, 1.0]
@@ -228,7 +228,7 @@ def float_handheld(cx, cy, hw, hh, tilt):
 
 
 if MODE == "handheld":
-    placed = [float_handheld(CX, CY, 470, 260, -6)]
+    placed = [float_handheld(CX, CY, 430, 238, -6)]
 elif MODE == "cards":
     placed = [float_card(1010, 300, 104, 136, 8, "grey"), float_card(1240, 235, 128, 168, -6, "violet"), float_card(1470, 305, 104, 136, 10, "teal")]
 else:

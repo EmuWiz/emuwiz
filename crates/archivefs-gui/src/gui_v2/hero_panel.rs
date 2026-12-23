@@ -81,8 +81,8 @@ pub(super) fn stat_pill(ui: &mut egui::Ui, count: &str, what: &str, accent: Colo
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(RichText::new(count).size(20.0).strong().color(accent));
-                ui.label(RichText::new(what).size(13.0).color(blue::PRIMARY_TEXT));
+                ui.label(RichText::new(count).size(22.0).strong().color(accent));
+                ui.label(RichText::new(what).size(15.0).color(blue::PRIMARY_TEXT));
             });
         });
 }
