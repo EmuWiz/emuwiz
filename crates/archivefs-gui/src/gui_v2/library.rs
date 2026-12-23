@@ -419,6 +419,23 @@ impl VerificationCounts {
 }
 
 impl Game {
+    /// Which catalogue's match states this game's system, as last loaded, for
+    /// a page whose own check says the game is Verified now. The person's own
+    /// choice of system is said as that instead.
+    pub fn system_confirmed_note(&self) -> Option<String> {
+        let manual =
+            self.archive.platform_source.as_deref() == Some(archivefs_core::MANUAL_PLATFORM_SOURCE);
+        if manual || self.dat_proof_invalidated || self.verified_system.is_none() {
+            return None;
+        }
+        // "Generic Logiqx" names a file format, not a catalogue.
+        let catalogue = self
+            .dat_exact?
+            .filter(|name| !name.starts_with("Generic "))
+            .unwrap_or("a catalogue");
+        Some(format!("Confirmed by an exact match in {catalogue}"))
+    }
+
     /// The title for cards and headings. Never for a file name, a rename or a
     /// comparison with a stored title: those use `title`.
     pub fn shown_title(&self) -> String {

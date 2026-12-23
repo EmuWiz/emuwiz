@@ -1165,3 +1165,27 @@ fn waiting_for_our_own_lease_and_asking_again_do_not_multiply() {
         "{used:?}"
     );
 }
+
+#[test]
+fn a_brief_caller_does_not_wait_ten_seconds_for_emuwiz_itself() {
+    use card_lease::LeasePatience;
+    let world = World::new();
+    let (taken, wait) = std::sync::mpsc::channel();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let card = world.card.clone();
+    let other = std::thread::spawn(move || {
+        let held = lease(&card);
+        taken.send(()).unwrap();
+        let _ = finished.recv();
+        drop(held);
+    });
+    wait.recv().unwrap();
+    let started = std::time::Instant::now();
+    let answer = CardWriteLease::acquire_within(&world.card, None, &LeasePatience::brief());
+    let took = started.elapsed();
+    drop(finish);
+    other.join().unwrap();
+    assert!(matches!(answer, CardLeaseAttempt::Writers));
+    assert!(took >= std::time::Duration::from_millis(500), "{took:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}

@@ -126,6 +126,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter_dirty: None,
         detail: None,
         detail_pending: None,
+        detail_job: None,
+        library_number: 0,
         detail_generation: 0,
         detail_failed: None,
         activity: Activity::default(),
@@ -10529,8 +10531,13 @@ fn a_fresh_exact_dat_match_is_verified_on_every_page_and_launch_says_what_it_sti
     // Review Identity: verified, nothing to confirm
     app.router.current = Route::ReviewIdentity(vid);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    let source = "Confirmed by an exact match in No-Intro.";
     assert!(
-        shows(&strings, "Verified") && !shows(&strings, "Confirm"),
+        shows(&strings, "Verified")
+            && shows(&strings, source)
+            && !strings
+                .iter()
+                .any(|line| line.contains("Confirm") && line != source),
         "{strings:?}"
     );
     // Problems: the selected game says verified; no identity finding for it
