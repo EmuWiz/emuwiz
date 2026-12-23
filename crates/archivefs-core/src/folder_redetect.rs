@@ -48,6 +48,10 @@ struct Record {
     /// once, so a folder the person takes back is never confirmed again.
     #[serde(default)]
     auto_seen: Vec<PathBuf>,
+    /// The table version the folder confirmations last ran for: when it is
+    /// the current one, opening the app costs one small file read.
+    #[serde(default)]
+    confirmed_for_table: String,
 }
 
 fn record_path(database_path: &Path) -> PathBuf {
@@ -189,6 +193,9 @@ pub fn confirm_named_folders(
 ) -> crate::Result<Option<AutoConfirmed>> {
     let path = record_path(database_path);
     let mut record = load(&path);
+    if record.confirmed_for_table == table_version() {
+        return Ok(None);
+    }
     let candidates = folders::preview(database, store)?;
     let mut done: Vec<(PathBuf, String)> = Vec::new();
     let mut games = 0;
@@ -224,7 +231,9 @@ pub fn confirm_named_folders(
             Err(error) => log::warn!("a folder named for its system was not confirmed: {error}"),
         }
     }
+    record.confirmed_for_table = table_version();
     if done.is_empty() {
+        save(&path, &record)?;
         return Ok(None);
     }
     let result = AutoConfirmed {

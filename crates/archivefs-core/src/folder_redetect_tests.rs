@@ -272,3 +272,14 @@ fn the_person_confirming_a_folder_set_by_name_makes_it_theirs() {
         ))
     );
 }
+
+#[test]
+fn nothing_left_to_do_costs_one_small_read() {
+    let mut lib = Lib::new();
+    lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
+    auto(&mut lib).unwrap();
+    // Even a folder that appears later waits for the next list version.
+    lib.game("c64/Pac.d64", Some(("Commodore 64", "folder_alias")));
+    assert_eq!(auto(&mut lib), None);
+    assert_eq!(lib.system_of("c64/Pac.d64"), folder_alias("Commodore 64"));
+}

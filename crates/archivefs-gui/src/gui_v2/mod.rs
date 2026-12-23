@@ -3361,15 +3361,24 @@ impl App {
                                     self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
-                                Payload::FolderNamesLooked(note) => {
-                                    let summary = note.clone().unwrap_or_else(|| {
-                                        "Looked at folder names. Nothing needed a system.".into()
-                                    });
-                                    self.activity.settle(id, summary, activity::Settled::Done);
-                                    if note.is_some() {
+                                Payload::FolderNamesLooked(note) => match note {
+                                    Some(summary) => {
+                                        self.activity.settle(
+                                            id,
+                                            summary.clone(),
+                                            activity::Settled::Done,
+                                        );
                                         self.folder_systems.loaded = false;
                                     }
-                                }
+                                    None => {
+                                        self.activity.settle(
+                                            id,
+                                            String::new(),
+                                            activity::Settled::Done,
+                                        );
+                                        self.activity.forget_quiet(id);
+                                    }
+                                },
                                 Payload::LibraryFolders(found) => {
                                     let note = found.report.as_ref().map_or_else(
                                         || {

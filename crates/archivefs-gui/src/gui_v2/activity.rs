@@ -382,6 +382,14 @@ impl Activity {
 
     /// Finishes a job whose failures are minor (missing pictures): it reads
     /// "Finished", never "Needs attention", but the technical note is kept.
+    /// Drops a finished job that had nothing to say (the quiet look at folder
+    /// names when nothing needed a system).
+    pub fn forget_quiet(&mut self, id: u64) {
+        if self.jobs.get(&id).is_some_and(|job| !job.active()) {
+            self.jobs.remove(&id);
+        }
+    }
+
     pub fn finish_minor(&mut self, id: u64, title: &str, summary: String, technical: String) {
         if let Some(job) = self.jobs.get_mut(&id)
             && job.active()
