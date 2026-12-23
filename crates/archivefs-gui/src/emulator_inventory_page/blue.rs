@@ -182,6 +182,9 @@ pub(super) struct BlueUpdateState {
     backend: Option<Arc<dyn UpdateBackend>>,
     /// Saved update records have been read once for this page.
     records_loaded: bool,
+    /// The review's file facts, read once per review (never per frame):
+    /// (transaction, size words, why not).
+    review_notes: Option<(String, String, Option<String>)>,
     /// Automatic-maintenance preferences, read once and rewritten on change.
     prefs: Option<MaintenancePrefs>,
     /// What each pending update would use, worked out on the worker.
@@ -725,15 +728,29 @@ impl EmulatorInventoryPageState {
             });
         }
         {
-            let size = std::fs::metadata(&plan.target_path)
-                .map(|m| format!("{:.1} MiB", m.len() as f64 / 1_048_576.0))
-                .unwrap_or_else(|_| "size unknown".into());
+            if self
+                .blue
+                .review_notes
+                .as_ref()
+                .is_none_or(|(id, _, _)| *id != plan.transaction_id)
+            {
+                let size = std::fs::metadata(&plan.target_path)
+                    .map(|m| format!("{:.1} MiB", m.len() as f64 / 1_048_576.0))
+                    .unwrap_or_else(|_| "size unknown".into());
+                let why =
+                    archivefs_core::emulator_update_centre::update_blocker(&review.installation);
+                self.blue.review_notes = Some((plan.transaction_id.clone(), size, why));
+            }
+            let (_, size, why) = self.blue.review_notes.clone().unwrap_or_default();
             ui.strong(format!(
-                "{} {} \u{2192} {}: your old version is kept ({} at {}).",
+                "{} {} \u{2192} {}: the old program is kept ({size}) at {}.",
                 review.installation.emulator.label(),
                 plan.installed_version,
                 plan.new_version,
-                size,
+                plan.rollback_path.display()
+            ));
+            ui.label(format!(
+                "The new program goes to {}; the old one is not deleted, and Undo puts it back.",
                 plan.target_path.display()
             ));
             let name = review
@@ -748,10 +765,11 @@ impl EmulatorInventoryPageState {
                     plan.new_version
                 ));
             }
-            if let Some(why) =
-                archivefs_core::emulator_update_centre::update_blocker(&review.installation)
-            {
+            if let Some(why) = why {
                 ui.label(why);
+            }
+            if let Some(sentence) = &review.update.warning {
+                ui.colored_label(egui::Color32::from_rgb(235, 178, 76), sentence);
             }
         }
         if plan.save_state_warning {

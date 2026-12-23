@@ -117,16 +117,41 @@ fn download_page(emulator: InventoryEmulator) -> Option<&'static str> {
     emulator_download_spec(&emulator.label().to_ascii_lowercase()).map(|spec| spec.project_url)
 }
 
-/// Folders another program looks after: a program there is not taken over silently.
-const MANAGED_BY_OTHERS: [(&str, &str); 4] = [
-    ("appimagelauncher", "AppImageLauncher"),
+/// Marks an AppImage manager leaves in the launcher entry it makes for a file:
+/// (text, who).
+const MANAGER_TRACES: [(&str, &str); 4] = [
+    ("x-appimagelauncher", "AppImageLauncher"),
     ("appimagekit", "AppImageLauncher"),
-    ("gearlever", "Gear Lever"),
-    (
-        "/.local/share/applications/appimages",
-        "an AppImage manager",
-    ),
+    ("x-gearlever", "Gear Lever"),
+    ("it.mijorus.gearlever", "Gear Lever"),
 ];
+
+/// Which AppImage manager looks after this file, from the launcher entries in
+/// the person's own applications folder that name it. A folder's name says
+/// nothing: `~/Applications` is where many people keep plain files.
+fn managed_by(real: &std::path::Path) -> Option<&'static str> {
+    let home = std::env::var_os("HOME")?;
+    let dir = std::path::Path::new(&home).join(".local/share/applications");
+    let name = real.file_name()?.to_string_lossy().into_owned();
+    let full = real.to_string_lossy().into_owned();
+    for entry in std::fs::read_dir(dir).ok()?.flatten().take(2000) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !(text.contains(&full) || text.contains(&name)) {
+            continue;
+        }
+        let lower = text.to_ascii_lowercase();
+        if let Some((_, who)) = MANAGER_TRACES.iter().find(|(key, _)| lower.contains(key)) {
+            return Some(who);
+        }
+    }
+    None
+}
 
 /// The real file an installation's executable stands for: a link is followed
 /// (the link itself stays), anything else is the path itself.
@@ -156,11 +181,7 @@ pub fn file_blocker(path: &std::path::Path) -> Option<String> {
             real.display()
         ));
     }
-    let lower = real.to_string_lossy().to_ascii_lowercase();
-    if let Some((_, who)) = MANAGED_BY_OTHERS
-        .iter()
-        .find(|(key, _)| lower.contains(key))
-    {
+    if let Some(who) = managed_by(&real) {
         return Some(format!(
             "{who} looks after this file, so EmuWiz does not replace it behind its back. Update it there, or tell EmuWiz to use a copy of its own."
         ));
@@ -174,6 +195,15 @@ pub fn file_blocker(path: &std::path::Path) -> Option<String> {
         // SAFETY: c is a valid NUL-terminated path.
         unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
     });
+    let private = std::fs::metadata(parent)
+        .map(|m| crate::emulator_update::directory_is_private(&m))
+        .unwrap_or(false);
+    if writable && !private {
+        return Some(format!(
+            "The folder {} can be written to by other people, so EmuWiz will not replace a program in it.",
+            parent.display()
+        ));
+    }
     if !writable {
         return Some(format!(
             "The folder {} is not writable for you, so the new version cannot be put beside the old one.",
@@ -200,7 +230,24 @@ pub fn file_blocker(path: &std::path::Path) -> Option<String> {
 /// `None` when it can. The Update Centre row and the update plan both use this.
 #[must_use]
 pub fn update_blocker(installation: &EmulatorInstallation) -> Option<String> {
-    auto_unavailable_reason(installation).or_else(|| file_blocker(&installation.executable_path))
+    auto_unavailable_reason(installation)
+        .or_else(|| own_build_blocker(installation))
+        .or_else(|| file_blocker(&installation.executable_path))
+}
+
+/// A program EmuWiz did not get from an official release file (a build of the
+/// person's own, a hand-made install) is never replaced.
+#[must_use]
+pub fn own_build_blocker(installation: &EmulatorInstallation) -> Option<String> {
+    use crate::emulator_inventory::InstallationType as T;
+    (!matches!(
+        installation.installation_type,
+        T::AppImage | T::Portable | T::Managed
+    ))
+    .then(|| {
+        "This is your own build, or an install EmuWiz cannot match to an official release file; EmuWiz never replaces it."
+            .to_string()
+    })
 }
 
 /// Why EmuWiz cannot update this installation itself, or `None` when it can.

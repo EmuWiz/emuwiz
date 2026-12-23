@@ -12,6 +12,11 @@ use sha2::{Digest, Sha256};
 
 mod process_probe;
 mod safety;
+
+/// See [`safety::directory_is_private`].
+pub(crate) fn directory_is_private(m: &fs::Metadata) -> bool {
+    safety::directory_is_private(m)
+}
 pub use safety::FileIdentity;
 
 use crate::emulator_inventory::{
@@ -461,7 +466,10 @@ pub fn plan_staged_update(
     // shortcuts and the chosen emulator keep working.
     let real = crate::emulator_update_centre::real_executable(&installation.executable_path);
     let followed;
-    let installation = if real != installation.executable_path {
+    let installation = if real != installation.executable_path
+        || real.parent() != Some(installation.installation_root.as_path())
+    {
+        // The folder of the real file is the root: one folder, one record namespace.
         let mut item = installation.clone();
         if let Some(parent) = real.parent() {
             item.installation_root = parent.to_path_buf();
@@ -472,7 +480,10 @@ pub fn plan_staged_update(
     } else {
         installation
     };
-    let installed_version = installation.version.clone().unwrap_or_default();
+    let installed_version = installation
+        .version
+        .clone()
+        .unwrap_or_else(|| UNKNOWN_VERSION.to_string());
     let verification = if artifact.sha256.is_some() {
         UpdateVerificationLevel::Sha256
     } else {
@@ -528,6 +539,9 @@ pub fn plan_staged_update(
         ));
     UpdateExecutionPlan { transaction_id, emulator: installation.emulator, installation_type: installation.installation_type, target_path: installation.executable_path.clone(), target_sha256, installed_version, installed_channel: installation.channel, new_version: artifact.version.clone(), new_channel: artifact.channel, artifact, verification, rollback_path, eligibility, save_state_warning: update.save_state_warning, warning: (verification == UpdateVerificationLevel::Unverified).then_some("No published checksum/signature was supplied; execution is not safe to claim verified.".into()) }
 }
+
+/// What the plan, the record and the page call a version EmuWiz could not read.
+pub const UNKNOWN_VERSION: &str = "unknown";
 
 pub const ROLLBACK_DIR: &str = ".emuwiz-update-rollback";
 
@@ -924,10 +938,12 @@ where
     }
     require_stopped(quiescence())?;
     if installation.emulator != plan.emulator
-        || update.executable_path != plan.target_path
-        || installation.executable_path != plan.target_path
+        || crate::emulator_update_centre::real_executable(&update.executable_path)
+            != plan.target_path
+        || crate::emulator_update_centre::real_executable(&installation.executable_path)
+            != plan.target_path
         || installation.installation_type != plan.installation_type
-        || installation.version.as_deref() != Some(plan.installed_version.as_str())
+        || installation.version.as_deref().unwrap_or(UNKNOWN_VERSION) != plan.installed_version
         || installation.channel != plan.installed_channel
         || update.status != UpdateStatus::UpdateAvailable
         || update.available_version.as_deref() != Some(plan.new_version.as_str())
@@ -938,8 +954,13 @@ where
     if observe(&plan.target_path)? != Observed::Hash(plan.target_sha256.clone()) {
         return Err(UpdateExecutionError::Stale);
     }
+    // The plan made the folder of the real file the root.
+    let root = plan
+        .target_path
+        .parent()
+        .unwrap_or(&installation.installation_root);
     let paths = safety::Paths::new(
-        &installation.installation_root,
+        root,
         &plan.target_path,
         &plan.transaction_id,
         plan.emulator,
@@ -1522,7 +1543,7 @@ pub fn recorded_version(real: &Path) -> Option<String> {
             Some(latest.new_version)
         }
         UpdateTransactionState::RolledBack if latest.original_identity == Some(current) => {
-            Some(latest.old_version)
+            (latest.old_version != UNKNOWN_VERSION).then_some(latest.old_version)
         }
         _ => None,
     }
@@ -2486,6 +2507,8 @@ pub fn compare_installation(
             } else if installation.version.is_none() {
                 // The file's own SHA-256 against what the release publishes: equal
                 // is certain without starting the program.
+                let replaceable =
+                    crate::emulator_update_centre::own_build_blocker(installation).is_none();
                 match unknown_version_matches_release(installation, &metadata.asset_digests) {
                     Some(true) => (
                         Some(metadata.version),
@@ -2495,7 +2518,7 @@ pub fn compare_installation(
                         UpdateStatus::UpToDate,
                         Some("The file is exactly the newest official release (its SHA-256 matches the published one).".into()),
                     ),
-                    Some(false) => (
+                    Some(false) if replaceable => (
                         Some(metadata.version),
                         channel,
                         metadata.source,
@@ -2503,13 +2526,18 @@ pub fn compare_installation(
                         UpdateStatus::UpdateAvailable,
                         Some("The installed version is unknown: this file is not the newest official release: it may be older, or a build or change of your own. EmuWiz never updates by itself; if you update, the old file is kept and Undo puts back exactly that file.".into()),
                     ),
-                    None => (
+                    _ => (
                         Some(metadata.version),
                         channel,
                         metadata.source,
                         metadata.provenance,
                         UpdateStatus::VersionUnknown,
-                        Some("Installed version is unknown, so no comparison was made.".into()),
+                        Some(if replaceable {
+                            "Installed version is unknown, so no comparison was made.".into()
+                        } else {
+                            "This is your own build; EmuWiz never replaces it, so no update is offered."
+                                .into()
+                        }),
                     ),
                 }
             } else if let Some(ordering) = if metadata.source
