@@ -230,6 +230,12 @@ const BIG_PICTURE: &str = "Big Picture";
 /// List/Grid switch moves to its own row.
 const SEARCH_MIN_WIDTH: f32 = 140.0;
 /// Width the search leaves free in the toolbar row for what the estimate misses.
+/// Do not "tidy" this down to 12: the measured text widths run a fixed amount
+/// short of the drawn buttons (probably the frames' own padding), and the
+/// 1280x720 picture of a 12-point reserve showed the frames of "Not checked"
+/// and "Big Picture" touching. 28 gives about 14 points between them, which
+/// the frame-to-frame test `gui_v2_library_not_checked_does_not_run_under_big_picture_at_1280`
+/// requires (at least 10).
 const TOOLBAR_RESERVE: f32 = 28.0;
 /// The search width the artwork label may not take away.
 const SEARCH_COMFORT_WIDTH: f32 = 200.0;
