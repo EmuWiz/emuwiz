@@ -52,9 +52,12 @@ pub(super) struct State {
     /// replaces it only while the person has not typed anything else.
     opened_with: String,
     /// The verified catalogue name being looked up for the open game.
-    suggestion: Option<std::sync::mpsc::Receiver<Option<Suggestion>>>,
+    suggestion: Option<std::sync::mpsc::Receiver<Option<Suggested>>>,
     /// The catalogue the pre-filled name came from, shown under the field.
     pub(super) suggested_from: Option<String>,
+    /// Why no verified name was filled in, when that is worth saying (a title
+    /// the person chose has no catalogue file name to rename by yet).
+    pub(super) not_suggested_because: Option<String>,
     /// Test seam: the configured catalogues (default: the person's). With
     /// the database test seam set and this unset, nothing is looked up.
     catalogues: Option<
@@ -70,6 +73,13 @@ pub(super) struct State {
 pub(super) struct Suggestion {
     pub stem: String,
     pub catalogue: String,
+}
+
+/// What the lookup found: a name, or the reason there is none worth saying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Suggested {
+    Name(Suggestion),
+    Because(String),
 }
 
 /// The name (without extension; the file's own extension always stays) that
@@ -117,7 +127,7 @@ fn suggest_now(
             archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
         >,
     >,
-) -> Option<Suggestion> {
+) -> Option<Suggested> {
     let catalogues = match catalogues {
         Some(catalogues) => catalogues,
         None => ReauditCatalogues::load_default().ok()?.configured(),
@@ -126,7 +136,12 @@ fn suggest_now(
         .ok()?
         .verified_dat_name_for_archive(archive_id, &catalogues)
         .ok()?;
-    suggested_stem(dat, source)
+    if let archivefs_core::VerifiedDatName::NotUsable(why) = &dat
+        && why.starts_with("you chose this title yourself")
+    {
+        return Some(Suggested::Because(why.clone()));
+    }
+    suggested_stem(dat, source).map(Suggested::Name)
 }
 
 /// A running re-check: its Activity job and the worker's answer.
@@ -187,6 +202,7 @@ impl State {
             .unwrap_or_default();
         self.opened_with = self.typed.clone();
         self.suggested_from = None;
+        self.not_suggested_because = None;
         self.preview = None;
         self.outcome = None;
         self.recheck_line = None;
@@ -224,12 +240,15 @@ impl State {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
         self.suggestion = None;
-        if let Some(found) = found
-            && self.typed == self.opened_with
-            && self.preview.is_none()
-        {
-            self.typed = found.stem;
-            self.suggested_from = Some(found.catalogue);
+        match found {
+            Some(Suggested::Name(found))
+                if self.typed == self.opened_with && self.preview.is_none() =>
+            {
+                self.typed = found.stem;
+                self.suggested_from = Some(found.catalogue);
+            }
+            Some(Suggested::Because(why)) => self.not_suggested_because = Some(why),
+            _ => {}
         }
     }
 
@@ -519,6 +538,9 @@ impl App {
             if edit.changed() {
                 self.game_rename.preview = None;
                 self.game_rename.suggested_from = None;
+            }
+            if let Some(why) = &self.game_rename.not_suggested_because {
+                ui.label(RichText::new(format!("No catalogue name was filled in: {why}.")).color(theme::muted(ui)));
             }
             if let Some(catalogue) = &self.game_rename.suggested_from {
                 ui.label(

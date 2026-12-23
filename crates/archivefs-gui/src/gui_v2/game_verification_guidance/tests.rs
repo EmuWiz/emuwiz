@@ -1063,6 +1063,9 @@ fn nothing_to_choose_is_said_on_the_drawn_card_with_one_reason_and_see_why() {
             "Several catalogues cover this system, so EmuWiz cannot offer a choice yet.".into()
         )
     );
+    // Several entries that are not one title listed again never say so.
+    // (Core: match_case ignores a title listed twice; the card's wording
+    // follows the saved state, see choice_card.)
     // A bad dump or a part of a disc is a conflicting saved result: its own
     // sentence (core test: a_bad_dump_or_a_part_of_a_disc_offers_no_choice_and_says_why).
     let sentence = "The catalogue knows this exact file, but lists it as a bad dump, so EmuWiz does not mark it as verified. You can still play it.".to_string();

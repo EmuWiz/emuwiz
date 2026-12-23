@@ -756,6 +756,7 @@ fn choice_card(
     saved: Option<&archivefs_core::dat::library_identity_summary::PersistedLibraryDatIdentity>,
     file_name: &str,
 ) -> ChoiceCard {
+    use archivefs_core::dat::library_identity_summary::DatVerificationState;
     use archivefs_core::dat::title_choice::{match_case, no_choice_sentence};
     let Some(saved) = saved else {
         return ChoiceCard::Explained(nothing_to_choose_sentence(file_name).into());
@@ -764,10 +765,23 @@ fn choice_card(
     match match_case(saved, name) {
         Some(case) if case.can_choose() => ChoiceCard::Choose,
         Some(_) => ChoiceCard::SeePossible,
-        None => ChoiceCard::Explained(no_choice_sentence(saved).unwrap_or_else(|| {
-            "The catalogue lists the same title more than once, so there is nothing to choose between."
-                .to_string()
-        })),
+        None => ChoiceCard::Explained(match &saved.verification_state {
+            DatVerificationState::Conflicting { .. } => no_choice_sentence(saved)
+                .unwrap_or_else(|| nothing_to_choose_sentence(file_name).to_string()),
+            // Only when the several entries are one title listed again.
+            DatVerificationState::AmbiguousMultipleCandidates { .. }
+                if saved
+                    .ambiguous_candidates
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == 1 =>
+            {
+                "The catalogue lists the same title more than once, so there is nothing to choose between."
+                    .to_string()
+            }
+            _ => nothing_to_choose_sentence(file_name).to_string(),
+        }),
     }
 }
 
