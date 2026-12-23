@@ -123,6 +123,8 @@ fn first_rows_are_shown_only_for_the_current_load_and_never_over_a_shown_library
     let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
     let first = Arc::new(first);
     let mut app = fixture(&context);
+    // A start: no library on screen yet (the fixture has one).
+    app.loaded = false;
     let (sender, receiver) = std::sync::mpsc::channel();
     app.backend.rx = receiver;
 
@@ -171,6 +173,8 @@ fn folder_pages_read_again_once_at_completion_not_for_the_first_rows() {
     )
     .unwrap();
     let mut app = fixture(&context);
+    // A start: no library on screen yet (the fixture has one).
+    app.loaded = false;
     let (sender, receiver) = std::sync::mpsc::channel();
     app.backend.rx = receiver;
     let id = app.activity.queue_with(
@@ -219,6 +223,8 @@ fn when_the_rest_fails_the_shown_rows_stop_waiting_unverified_and_the_banner_say
     let mut failed = first.clone();
     failed.checks_failed();
     let mut app = fixture(&context);
+    // A start: no library on screen yet (the fixture has one).
+    app.loaded = false;
     let (sender, receiver) = std::sync::mpsc::channel();
     app.backend.rx = receiver;
     let id = app.activity.queue_with(
@@ -459,6 +465,8 @@ fn a_load_that_stops_without_its_rest_still_stops_waiting_and_finds_no_duplicate
     let temp = dat_fixture(&names(2));
     let (first, _rest) = super::backend::library_first_rows(&temp.db).unwrap();
     let mut app = fixture(&context);
+    // A start: no library on screen yet (the fixture has one).
+    app.loaded = false;
     let (sender, receiver) = std::sync::mpsc::channel();
     app.backend.rx = receiver;
     let id = app.activity.queue_with(
