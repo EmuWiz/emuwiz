@@ -400,6 +400,8 @@ pub(super) struct VerificationCounts {
 pub(super) const CHECKING: &str = "Checking…";
 pub(super) const CHECKING_CATALOGUE: &str = "Checking catalogue…";
 pub(super) const CHECKING_MATCHES: &str = "Checking catalogue matches…";
+pub(super) const DUPLICATES_AFTER_CHECKS: &str =
+    "Comparing starts as soon as the catalogue matches are checked.";
 
 impl VerificationCounts {
     pub fn of(games: &[Game]) -> Self {

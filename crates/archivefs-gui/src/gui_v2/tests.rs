@@ -12413,6 +12413,7 @@ mod history_page {
 }
 
 mod blue_home_library;
+mod progressive_load;
 mod blue_usability;
 mod game_context;
 mod game_detail_facts;

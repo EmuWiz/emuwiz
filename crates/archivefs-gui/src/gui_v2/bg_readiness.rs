@@ -650,7 +650,9 @@ pub(super) fn record_outcome(
     game: &Game,
     outcome: Outcome,
 ) {
-    if let Outcome::Known(result) = outcome {
+    if let Outcome::Known(result) = outcome
+        && !game.checks_pending
+    {
         cache.record_background(game, result);
     }
 }
@@ -744,7 +746,9 @@ impl Scheduler {
     ) -> Vec<Job> {
         visible
             .take(MAX_CANDIDATES)
-            .filter(|game| !game.no_file_launch() && !self.settled.contains_key(&game.archive.id))
+            // A game still waiting for its catalogue results has no answer yet.
+            .filter(|game| !game.no_file_launch() && !game.checks_pending)
+            .filter(|game| !self.settled.contains_key(&game.archive.id))
             .filter(|game| !is_cached(game))
             .map(Job::for_game)
             .collect()

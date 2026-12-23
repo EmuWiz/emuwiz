@@ -42,6 +42,9 @@ pub(super) const SELECT_FOR_ARTWORK_SHORT: &str = "Artwork";
 pub(super) const SELECT_FOR_ARTWORK_NAME: &str = "Select for artwork (up to 25 games)";
 /// Shown while the artwork picker is open, so its purpose never depends on hover.
 /// Below this height the page keeps its rows for the games.
+/// Play while a game's saved catalogue results are still being read.
+pub(super) const PLAY_WAITS_FOR_CATALOGUE: &str =
+    "Checking this game's catalogue match. Play is ready in a moment.";
 const SHORT_WINDOW: f32 = 640.0;
 /// Below this height the view choices (All Games, One per Game, Options,
 /// Counts by system) are one "View" menu instead of a row of buttons, so the
@@ -820,7 +823,9 @@ impl App {
             .on_hover_text(SELECT_FOR_ARTWORK_HINT);
             if ui
                 .add_enabled(
-                    self.batch_selection.len() > 0 || self.batch_state.active(),
+                    // Saved metadata is part of what is still being read.
+                    library.settled()
+                        && (self.batch_selection.len() > 0 || self.batch_state.active()),
                     egui::Button::new(if self.batch_state.active() {
                         "Resume batch"
                     } else {
@@ -1088,7 +1093,7 @@ impl App {
         game: &Game,
         view: &super::launch_readiness_summary::CompactReadiness,
     ) {
-        if game.no_file_launch() {
+        if game.no_file_launch() || game.checks_pending {
             return;
         }
         self.sync_readiness_freshness();
@@ -2614,6 +2619,23 @@ impl App {
                     this.go(Route::Section(Section::Emulators));
                 }
             }
+            ui.add_sized([width, 34.0], egui::Button::new("Game details"))
+                .clicked()
+        } else if game.checks_pending {
+            // Its saved catalogue results are still being read: no readiness
+            // answer yet, and no Play that would decide without them.
+            ui.add_enabled(
+                false,
+                egui::Button::new(RichText::new("Play").strong()).min_size(egui::vec2(width, 40.0)),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(PLAY_WAITS_FOR_CATALOGUE)
+                        .size(theme::METADATA_SIZE)
+                        .color(theme::SECONDARY_TEXT),
+                )
+                .wrap(),
+            );
             ui.add_sized([width, 34.0], egui::Button::new("Game details"))
                 .clicked()
         } else {

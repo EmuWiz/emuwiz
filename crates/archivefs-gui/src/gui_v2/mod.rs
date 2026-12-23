@@ -589,6 +589,8 @@ pub(super) struct App {
     /// The load whose first rows are shown: its finish completes them in
     /// place instead of replacing the library a second time.
     first_rows_of: Option<u64>,
+    /// "Find duplicates" was pressed while catalogue results were being read.
+    duplicates_after_checks: bool,
     big_picture: Option<Box<big_picture::BigPicture>>,
     pad_shell: Option<Box<pad_shell::PadShell>>,
     filter_dirty: Option<Instant>,
@@ -815,6 +817,7 @@ impl App {
             environment_shown: 0,
             quiet_reload: false,
             first_rows_of: None,
+            duplicates_after_checks: false,
             big_picture: None,
             pad_shell: None,
             filter_dirty: None,
@@ -1203,6 +1206,9 @@ impl App {
         self.problem_summary_job = None;
         self.refilter();
         self.review.verification_guidance.invalidate();
+        if std::mem::take(&mut self.duplicates_after_checks) {
+            self.start_duplicate_scan();
+        }
     }
 
     /// Applies a finished library load or scan: the catalogue, the
@@ -2198,6 +2204,13 @@ impl App {
         if self.duplicate_job.is_some() {
             return;
         }
+        // Saved hashes are part of the catalogue results: compare once they
+        // are in (started by `first_rows_completed`).
+        if !self.library.settled() {
+            self.duplicates_after_checks = true;
+            return;
+        }
+        self.duplicates_after_checks = false;
         let id = self.activity.queue_with(
             DUPLICATE_SCAN_TITLE,
             Route::Section(Section::Duplicates),

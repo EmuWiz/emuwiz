@@ -347,12 +347,13 @@ impl App {
         let Some(file) = code.pressed_copy() else {
             return;
         };
-        let job = self
-            .library
-            .games
-            .iter()
-            .find(|game| game.archive.absolute_path == file)
-            .map(super::bg_readiness::Job::for_game);
+        let game = (self.library.games.iter()).find(|game| game.archive.absolute_path == file);
+        // Its catalogue results are still being read: answer once they are in.
+        if game.is_some_and(|game| game.checks_pending) {
+            context.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+        let job = game.map(super::bg_readiness::Job::for_game);
         let env = self
             .native_workflows
             .as_ref()
