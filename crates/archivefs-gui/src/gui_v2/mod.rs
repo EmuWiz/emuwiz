@@ -689,6 +689,8 @@ pub(super) struct App {
     repair_history_read: bool,
     /// When History last asked again for journals a drive did not answer for.
     history_looked_again: Option<std::time::Instant>,
+    /// That read has been asked for and not answered yet.
+    history_asked_again: bool,
     undo_confirm: Option<usize>,
     undo_job: Option<duplicate_undo::DuplicateUndoJob>,
     undo_generation: u64,
@@ -897,6 +899,7 @@ impl App {
             repair_history: Vec::new(),
             repair_history_read: false,
             history_looked_again: None,
+            history_asked_again: false,
             undo_confirm: None,
             undo_job: None,
             undo_generation: 0,
@@ -3579,6 +3582,7 @@ impl App {
                                 } => {
                                     self.history_view.built_for = None;
                                     self.repair_history_read = true;
+                                    self.history_asked_again = false;
                                     self.journal_evidence = evidence;
                                     self.repair_history = duplicates;
                                     self.playing_library_history = playing_libraries;

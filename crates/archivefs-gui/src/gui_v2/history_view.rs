@@ -2497,7 +2497,10 @@ impl super::App {
                 archivefs_core::dat::rename_apply::seal::EvidenceStatus::Unavailable(_)
             )
         });
+        // Never while the last one has not answered; a look that still hangs
+        // also keeps its mount set aside (bounded_paths), so none piles up.
         if !self.repair_history_read
+            || self.history_asked_again
             || !unanswered
             || self
                 .history_looked_again
@@ -2506,7 +2509,7 @@ impl super::App {
             return;
         }
         self.history_looked_again = Some(std::time::Instant::now());
-        self.send(0, super::Command::LoadRepairHistory);
+        self.history_asked_again = self.send(0, super::Command::LoadRepairHistory);
     }
 
     /// Rebuilds the cached model only when the receipts or library changed.
